@@ -104,6 +104,9 @@ pub(super) fn validate_fixture(raw: &Value) -> Result<()> {
     ] {
         require(hex(c.text(name), 64), format!("invalid {name}"))?;
     }
+    if let Some(criteria) = c.opt("opportunity_criteria_sha256") {
+        digest(criteria)?;
+    }
     let prompt = raw.get("controlled_variables").opt("prompt");
     require(
         prompt.is_none_or(|p| {
@@ -145,15 +148,130 @@ struct Window {
     peers: usize,
 }
 
+// A logical root can have several physical attempts but at most one
+// decision and one associated opportunity. Never lend its attempts to
+// the anonymous timing match used by older observations.
+struct Request<'a> {
+    completed: bool,
+    retrieved: bool,
+    opportunity: Option<&'a str>,
+    latest_start: Option<u64>,
+    adopted: Option<bool>,
+}
+
+fn requests(row: &Value) -> Result<BTreeMap<String, Request<'_>>> {
+    let mut requests = BTreeMap::new();
+    let Some(records) = row.get("metrics").opt("peer_requests") else {
+        return Ok(requests);
+    };
+    let cell = pick(row, &["contract_digest", "source", "arm", "seed", "run_id"]);
+    for record in records.array()? {
+        keys(
+            record,
+            &["origin", "completed", "retrieved"],
+            &["opportunity_sha256"],
+        )?;
+        let origin = record.get("origin");
+        let ids = ["session_sha256", "grant_sha256", "root_sha256"];
+        keys(origin, &ids, &[])?;
+        for id in ids {
+            digest(origin.get(id))?;
+        }
+        let (Value::Bool(completed), Value::Bool(retrieved)) =
+            (record.get("completed"), record.get("retrieved"))
+        else {
+            return Err(error("invalid peer receipt"));
+        };
+        let request = Request {
+            completed: *completed,
+            retrieved: *retrieved,
+            opportunity: record.opt("opportunity_sha256").map(digest).transpose()?,
+            latest_start: None,
+            adopted: None,
+        };
+        let key = hash(&a([cell.clone(), origin.clone()]))?;
+        require(
+            (!retrieved || *completed) && requests.insert(key, request).is_none(),
+            "invalid or duplicate peer request",
+        )?;
+    }
+    Ok(requests)
+}
+
+impl Request<'_> {
+    fn observe(&mut self, row: &Value, call: &Value, latest: u64) -> Result<()> {
+        self.latest_start = Some(self.latest_start.map_or(latest, |t| t.min(latest)));
+        let Some(decision) = call.opt("decision") else {
+            return Ok(());
+        };
+        let fields = ["request_sha256", "attempt_sha256", "outcome", "basis"];
+        if decision.text("basis") == "verification" {
+            keys(decision, &fields, &["verification", "verifier_digest"])?;
+            require(
+                matches!(decision.get("verification"), Value::Bool(_))
+                    && decision.get("verification") == row.get("metrics").get("verification")
+                    && decision.get("verifier_digest")
+                        == row.get("controls").get("verifier_digest"),
+                "unmatched peer verification",
+            )?;
+        } else {
+            keys(decision, &fields, &[])?;
+        }
+        let adopted = match decision.text("outcome") {
+            "adopted" => true,
+            "rejected" => false,
+            _ => return Err(error("invalid peer decision")),
+        };
+        require(
+            self.retrieved
+                && self.adopted.is_none()
+                && call.get("result_used") == &b(adopted)
+                && ["request_sha256", "attempt_sha256", "basis"]
+                    .iter()
+                    .all(|key| decision.get(key) == call.get(key))
+                && call.text("evidence_sha256") == hash(decision)?,
+            "unmatched or duplicate peer decision",
+        )?;
+        self.adopted = Some(adopted);
+        Ok(())
+    }
+}
+
+fn request_decisions(requests: &BTreeMap<String, Request<'_>>) -> Result<Value> {
+    let (mut completed, mut retrieved, mut judged, mut adopted) = (0, 0, 0, 0);
+    for request in requests.values() {
+        require(
+            request.opportunity.is_none() && (!request.completed || request.latest_start.is_some()),
+            "missing peer observation",
+        )?;
+        completed += usize::from(request.completed);
+        retrieved += usize::from(request.retrieved);
+        judged += usize::from(request.adopted.is_some());
+        adopted += usize::from(request.adopted == Some(true));
+    }
+    Ok(object([
+        ("completed", number(completed)),
+        ("retrieved", number(retrieved)),
+        ("judged", number(judged)),
+        ("adopted", number(adopted)),
+        ("coverage", rate(judged, completed)),
+        ("adoption_rate", rate(adopted, judged)),
+    ]))
+}
+
 fn peer_metrics(
-    m: &Value,
+    row: &Value,
     out: &mut Value,
     enabled: bool,
     mut remaining: BTreeMap<&str, u64>,
 ) -> Result<()> {
+    let m = row.get("metrics");
     let calls = m.get("peer_calls").array()?;
+    let mut requests = requests(row)?;
+    let mut attempts = BTreeSet::new();
     require(
-        (enabled || calls.is_empty()) && calls.len() as u64 <= count(out.get("calls"))?,
+        (enabled || (calls.is_empty() && requests.is_empty()))
+            && calls.len() as u64 <= count(out.get("calls"))?,
         "unexpected peer calls",
     )?;
     let end = count(m.get("elapsed_seconds"))?;
@@ -242,12 +360,42 @@ fn peer_metrics(
                 Some(finish)
             }
         };
-        // An unknown start could follow any opportunity in this run. Never
-        // assign it to a measured time window.
-        if matches!(call.get("result_used"), Value::Bool(false)) {
-            unused.push(second.unwrap_or(end));
+        // A known finish bounds an unknown start without assigning a time window.
+        let latest = second.or(finish).unwrap_or(end);
+        if call.opt("request_sha256").is_some()
+            || call.opt("attempt_sha256").is_some()
+            || call.opt("decision").is_some()
+        {
+            keys(
+                call,
+                &[
+                    "request_sha256",
+                    "attempt_sha256",
+                    "quality",
+                    "resolved_blockers",
+                ],
+                &[
+                    "provider",
+                    "second",
+                    "finished_second",
+                    "result_used",
+                    "basis",
+                    "evidence_sha256",
+                    "decision",
+                ],
+            )?;
+            let request = requests
+                .get_mut(digest(call.get("request_sha256"))?)
+                .ok_or_else(|| error("unmatched peer request"))?;
+            require(
+                attempts.insert(digest(call.get("attempt_sha256"))?),
+                "duplicate physical peer attempt",
+            )?;
+            request.observe(row, call, latest)?;
+        } else if matches!(call.get("result_used"), Value::Bool(false)) {
+            unused.push(latest);
         } else {
-            usable.push(second.unwrap_or(end));
+            usable.push(latest);
         }
         if let Some(t) = second {
             for (window, hit) in windows.iter_mut().zip(include(t)) {
@@ -319,6 +467,7 @@ fn peer_metrics(
         out.set("unnecessary_rate", rate(unnecessary, calls.len()))?;
     }
 
+    let mut opportunities = BTreeSet::new();
     let mut triggered = Vec::new();
     for event in m.get("opportunities").array()? {
         let t = count(event.get("second"))?;
@@ -328,7 +477,34 @@ fn peer_metrics(
             matches!(state, "local" | "called" | "applied"),
             "invalid opportunity state",
         )?;
-        if state != "local" {
+        require(
+            event
+                .opt("source")
+                .is_none_or(|s| s.str().is_ok_and(|s| s == "common")),
+            "use observer_notices for observer-only diagnostics",
+        )?;
+        let opportunity = event.opt("opportunity_sha256").map(digest).transpose()?;
+        if let Some(id) = opportunity {
+            require(opportunities.insert(id), "duplicate opportunity")?;
+        }
+        if let Some(key) = event.opt("request_sha256") {
+            keys(
+                event,
+                &["request_sha256", "opportunity_sha256", "second", "state"],
+                &["source"],
+            )?;
+            let request = requests
+                .get_mut(digest(key)?)
+                .ok_or_else(|| error("unmatched opportunity"))?;
+            require(
+                state != "local"
+                    && opportunity.is_some()
+                    && request.opportunity.take() == opportunity
+                    && request.latest_start.is_some_and(|latest| latest >= t)
+                    && (state != "applied" || request.adopted == Some(true)),
+                "incompatible linked opportunity",
+            )?;
+        } else if state != "local" {
             triggered.push((t, state == "applied"));
         }
         for (window, _) in std::iter::once((&mut all, true))
@@ -339,6 +515,9 @@ fn peer_metrics(
             window.called += usize::from(state != "local");
             window.applied += usize::from(state == "applied");
         }
+    }
+    if m.opt("peer_requests").is_some() {
+        out.set("request_decisions", request_decisions(&requests)?)?;
     }
     // Check feasibility without inferring attribution. Latest opportunities have
     // the fewest candidates. Preserve usable results for applied opportunities
@@ -499,7 +678,7 @@ fn measurements(row: &Value, enabled: bool, caps: &Value) -> Result<Option<Value
             out.set(key, number(value))?;
         }
     }
-    peer_metrics(m, &mut out, enabled, usage_counts)?;
+    peer_metrics(row, &mut out, enabled, usage_counts)?;
     if over_cap
         || count(m.get("elapsed_seconds"))? > count(caps.get("wall_seconds"))?
         || calls > count(caps.get("calls"))?
@@ -511,6 +690,42 @@ fn measurements(row: &Value, enabled: bool, caps: &Value) -> Result<Option<Value
         out.set("cost_usd", number(cost))?;
     }
     Ok(Some(out))
+}
+
+fn hold_reason(row: &Value, hold: &Value) -> Result<Value> {
+    require(row.text("outcome") == "held", "unexpected hold detail")?;
+    match hold.text("reason") {
+        "configuration_drift" => {
+            keys(
+                hold,
+                &["reason"],
+                &["observed_features", "observed_controls_sha256"],
+            )?;
+            let mut changed = false;
+            if let Some(features) = hold.opt("observed_features") {
+                for (name, value) in features.object()? {
+                    let name = std::str::from_utf8(name).map_err(error)?;
+                    let expected = row.get("features").get(name);
+                    require(
+                        matches!((expected, value), (Value::Bool(a), Value::Bool(b)) if a != b),
+                        "invalid feature difference",
+                    )?;
+                    changed = true;
+                }
+            }
+            if let Some(actual) = hold.opt("observed_controls_sha256") {
+                require(
+                    digest(actual)? != hash(row.get("controls"))?,
+                    "unchanged controls",
+                )?;
+                changed = true;
+            }
+            require(changed, "missing configuration difference")?;
+        }
+        "interrupted" | "unmeasurable" | "budget_exceeded" => keys(hold, &["reason"], &[])?,
+        _ => return Err(error("invalid hold reason")),
+    }
+    Ok(hold.get("reason").clone())
 }
 
 pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Value> {
@@ -561,8 +776,15 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
             "invalid task outcome",
         )?;
         let mut cell = pick(row, &["seed", "outcome", "run_id"]);
-        if outcome != "held" {
+        if let Some(hold) = row.opt("hold") {
+            cell.set("reason", hold_reason(row, hold)?)?;
+        } else if outcome != "held" {
             if let Some(values) = measurements(row, arm >= 2, caps)? {
+                if let Some(notices) = row.get("metrics").opt("observer_notices") {
+                    let notices = count(notices)?;
+                    require(arm == 3 || notices == 0, "unexpected observer notices")?;
+                    cell.set("observer_notices", number(notices))?;
+                }
                 cell.set("metrics", values)?;
                 cell.set("providers", row.get("metrics").get("providers").clone())?;
             } else {

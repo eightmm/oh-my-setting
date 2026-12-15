@@ -82,6 +82,36 @@ fn source_ref(repo: &Path, path: &Path, id: &str) -> String {
         .map(|p| format!("{p}#{id}"))
         .unwrap_or_else(|| id.into())
 }
+
+fn reconcile_ids(row: &Value, supplied: Option<&str>) -> Result<(String, String), String> {
+    if let Some(id) = supplied {
+        return Ok((id.into(), id.into()));
+    }
+    let Some(submission) = row.get("submission_sha256") else {
+        let job = text(row.at("job_id"))?;
+        return Ok((job.clone(), job));
+    };
+    // Match oms-command-runs' Submission::digest before using the receipt as a deduplication key.
+    let field = |key| -> Result<String, String> {
+        let Some(value) = row.get(key) else {
+            return Ok(String::new());
+        };
+        Ok(
+            match value.as_str().ok_or("invalid scheduler identity")?.trim() {
+                "None" | "Unknown" | "N/A" | "None assigned" => String::new(),
+                v => v.into(),
+            },
+        )
+    };
+    let job = field("job_id")?;
+    let identity = json!([field("cluster")?, job, field("submit")?]);
+    let digest = sha256_hex(&canonical_json_bytes(&identity)?);
+    if job.is_empty() || submission.as_str().as_deref() != Some(&digest) {
+        return Err("invalid submission digest".into());
+    }
+    Ok((digest, job))
+}
+
 fn zero_exit(value: &Value) -> bool {
     match value {
         Value::Integer(n) => n.as_decimal() == "0",
@@ -460,12 +490,25 @@ pub fn build_source_payload(
                     .map(str::to_owned)
                     .map(Ok)
                     .unwrap_or_else(|| text(row.at("id")))?;
+                // Keep the capsule as the evidence identity. Only use a stored
+                // run identifier that meets the operations contract.
+                let run = row
+                    .at("run_id")
+                    .as_str()
+                    .filter(|id| {
+                        id.len() <= 160
+                            && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+                    })
+                    .unwrap_or_else(|| sid.clone());
                 let result = &row.at("result");
                 let exit = &result.at("exit");
-                let mut payload = json!({"event_type":"experiment","occurred_at":occurred,"source":{"type":kind,"id":sid},"correlation":{"run_id":sid},
+                let mut payload = json!({"event_type":"experiment","occurred_at":occurred,"source":{"type":kind,"id":sid},"correlation":{"run_id":run},
                     "outcome":{"summary":nonempty(row.at("note")).map(|v| v.copy()).unwrap_or(json!("Experiment run completed")),"status":if zero_exit(exit){"success"}else{"failure"}},
                     "verification_status":if !exit.is_null()&&!zero_exit(exit){"failed"}else{"not_verified"},"evidence":[{"type":"capsule","ref":source_ref(repo,evidence,&sid)}],
-                    "provenance":{"run_id":sid,"job_id":row.at("slurm_job_id"),"seed":row.at("seeds").as_array().and_then(|a|a.first()),"code_commit":first(&[row.at("git").at("commit"),row.at("git").at("commit_short")]),
+                    "provenance":{"run_id":run,"job_id":row.at("slurm_job_id"),"seed":row.at("seeds").as_array().and_then(|a|a.first()),"code_commit":first(&[row.at("git").at("commit"),row.at("git").at("commit_short")]),
                     "command_summary":command_summary(row.at("command"))?,"exit_code":exit,"duration_seconds":result.at("duration_s"),"gpu":row.at("env").at("gpu"),"execution_environment":row.at("env").at("platform")}});
                 let refs: Vec<Value> = [("configs", "config"), ("outputs", "artifact")]
                     .into_iter()
@@ -488,14 +531,11 @@ pub fn build_source_payload(
                 payload
             }
             "run-reconcile" => {
-                let sid = supplied_id
-                    .map(str::to_owned)
-                    .map(Ok)
-                    .unwrap_or_else(|| text(row.at("job_id")))?;
+                let (sid, job) = reconcile_ids(&row, supplied_id)?;
                 let state = text(row.at("state"))?;
                 json!({"event_type":"job","occurred_at":o.occurred_at.clone().map(|s| Value::String(s.as_str().into())).unwrap_or_else(||nonempty(row.at("reconciled_at")).map(|v| v.copy()).unwrap_or(json!(utc_rfc3339(now)))),"source":{"type":kind,"id":sid},
-                    "outcome":{"summary":format!("Job {sid} finished: {state}"),"status":if state=="COMPLETED"{"success"}else{"failure"}},"verification_status":if state=="COMPLETED"{"not_verified"}else{"failed"},
-                    "evidence":[{"type":"job-reconcile","ref":source_ref(repo,evidence,&sid)}],"provenance":{"job_id":sid,"exit_code":row.at("exit_code"),"duration_seconds":row.at("elapsed")}})
+                    "outcome":{"summary":format!("Job {job} finished: {state}"),"status":if state=="COMPLETED"{"success"}else{"failure"}},"verification_status":if state=="COMPLETED"{"not_verified"}else{"failed"},
+                    "evidence":[{"type":"job-reconcile","ref":source_ref(repo,evidence,&sid)}],"provenance":{"job_id":job,"exit_code":row.at("exit_code"),"duration_seconds":row.at("elapsed")}})
             }
             "experiment-board" => {
                 let id = text(row.at("id"))?;

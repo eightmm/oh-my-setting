@@ -2170,7 +2170,6 @@ impl PanelServices for CollabServices<'_> {
                 repo,
                 interrupted,
             ),
-            NativeCommand::Bundle => oms_command_attempt_bundle::run(args, repo, interrupted),
             NativeCommand::Telemetry => oms_command_telemetry::run(args, repo, interrupted),
             NativeCommand::Failure => oms_command_failure::run(args, repo, interrupted),
             NativeCommand::Plan => {
@@ -4621,7 +4620,7 @@ mod tests {
         );
         // The bundle verb is the shared `agent-events`; its show action follows.
         assert_eq!(
-            shape(NativeCommand::Bundle),
+            shape(NativeCommand::Events),
             ["agent-events", "--repo", "/repo"]
         );
         assert_eq!(
@@ -4665,7 +4664,7 @@ mod tests {
             "peer-review verdicts --json"
         );
         assert_eq!(
-            run(NativeCommand::Bundle, &["show", "--bundle"]),
+            run(NativeCommand::Events, &["show", "--bundle"]),
             format!("agent-events --repo {cwd} show --bundle")
         );
         let sha = "a".repeat(64);

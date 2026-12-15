@@ -484,36 +484,6 @@ fn imports_publish_artifact_and_index_without_executing_provider() {
     );
 }
 #[test]
-fn all_actions_owned_including_parse_errors() {
-    for action in [
-        "list",
-        "latest",
-        "latest-run",
-        "failures",
-        "unresolved",
-        "telemetry",
-        "resolve",
-        "resolve-superseded",
-        "resolve-recovered",
-        "validate",
-        "migrate",
-        "salvage",
-        "prune",
-        "import",
-        "--help",
-        "-h",
-        "--unknown",
-        "",
-    ] {
-        assert!(oms_command_telemetry::owns(&[action.into()]));
-    }
-    assert!(oms_command_telemetry::owns(&[]));
-    assert!(oms_command_telemetry::owns(&[
-        "telemetry".into(),
-        "--waste".into()
-    ]));
-}
-#[test]
 fn corruption_is_strict_for_views_and_reported_by_validate() {
     let root = Temp::new();
     for raw in [

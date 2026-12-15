@@ -57,16 +57,15 @@ pub fn tres_count(text: &str, key: &str) -> Option<i128> {
     let mut exact = None;
     let mut typed = 0i128;
     for part in text.split(',') {
-        let Some((name, v)) = part.split_once('=') else {
-            continue;
-        };
-        let Ok(n) = v.trim().parse::<i128>() else {
-            continue;
-        };
+        let (name, v) = part.split_once('=').unwrap_or((part, ""));
         let name = name.trim();
+        if name != key && !name.starts_with(&format!("{key}:")) {
+            continue;
+        }
+        let n = v.trim().parse::<i128>().ok().filter(|n| *n >= 0)?;
         if name == key {
             exact = Some(n);
-        } else if name.starts_with(&format!("{key}:")) {
+        } else {
             typed = typed.checked_add(n)?;
         }
     }
@@ -159,74 +158,197 @@ pub fn consumed(records: &[Json]) -> Json {
     }
     out
 }
-pub fn experiment_jobs(ledger: &Path, experiment: &str) -> Result<BTreeSet<String>> {
+/// The scheduler may reuse a numeric ID, including within one cluster.
+/// Array and heterogeneous job suffixes are part of the ID.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct Submission {
+    id: String,
+    cluster_name: String,
+    submit: String,
+}
+
+fn field(row: &Json, key: &str) -> String {
+    match s(row, key).trim() {
+        "None" | "Unknown" | "N/A" | "None assigned" => String::new(),
+        v => v.into(),
+    }
+}
+
+impl Submission {
+    pub(crate) fn recorded(row: &Json) -> Self {
+        Self {
+            id: field(row, "job_id"),
+            cluster_name: field(row, "cluster"),
+            submit: field(row, "submit"),
+        }
+    }
+
+    pub(crate) fn digest(&self) -> Result<String> {
+        Ok(digest(&Json::Array(vec![
+            string(&self.cluster_name),
+            string(&self.id),
+            string(&self.submit),
+        ]))?)
+    }
+
+    fn matches(&self, candidate: &Self) -> bool {
+        self.id == candidate.id
+            && (self.cluster_name.is_empty() || self.cluster_name == candidate.cluster_name)
+            && (self.submit.is_empty() || self.submit == candidate.submit)
+    }
+}
+
+pub struct ExperimentJobs(BTreeSet<Submission>);
+
+pub fn experiment_jobs(ledger: &Path, experiment: &str) -> Result<ExperimentJobs> {
     experiment_jobs_in(ledger, experiment, &std::env::current_dir()?)
 }
 pub(crate) fn experiment_jobs_in(
     ledger: &Path,
     experiment: &str,
     root: &Path,
-) -> Result<BTreeSet<String>> {
+) -> Result<ExperimentJobs> {
     let mut jobs = BTreeSet::new();
     let wanted = format!("experiment={experiment}");
     store::rows_in(ledger, true, root, |row| {
-        if !get(&row, "slurm_job_id").is_some_and(truth) {
-            return Ok(());
-        }
-        if s(&row, "note").split_whitespace().any(|w| w == wanted) {
-            let job = s(&row, "slurm_job_id");
-            if !job.trim().is_empty() && job != "None" {
-                jobs.insert(job.trim().into());
-            }
+        let id = field(&row, "slurm_job_id");
+        if !id.is_empty() && s(&row, "note").split_whitespace().any(|w| w == wanted) {
+            let hint = |name: &str, fallback: &str| {
+                if get(&row, name).is_some() {
+                    field(&row, name)
+                } else {
+                    field(&row, fallback)
+                }
+            };
+            jobs.insert(Submission {
+                id,
+                cluster_name: hint("slurm_cluster", "cluster"),
+                submit: hint("slurm_submit", "submit"),
+            });
         }
         Ok(())
     })?;
-    Ok(jobs)
+    Ok(ExperimentJobs(jobs))
 }
-pub fn summary(reconcile: &Path, jobs: Option<&BTreeSet<String>>) -> Result<Json> {
-    summary_in(reconcile, jobs, &std::env::current_dir()?)
+pub fn summary(reconcile: &Path, jobs: Option<&ExperimentJobs>) -> Result<Json> {
+    summary_in(reconcile, jobs, "", &std::env::current_dir()?)
 }
 pub(crate) fn summary_in(
     reconcile: &Path,
-    jobs: Option<&BTreeSet<String>>,
+    jobs: Option<&ExperimentJobs>,
+    job: &str,
     root: &Path,
 ) -> Result<Json> {
-    let mut seen = BTreeSet::new();
-    let mut values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
-    let mut states: BTreeMap<String, usize> = BTreeMap::new();
-    let mut count = 0;
+    let mut unresolved = BTreeSet::new();
+    let mut selected = BTreeSet::new();
+    if let Some(jobs) = jobs {
+        // Keep only identities during disambiguation, never whole accounting rows.
+        let mut candidates: BTreeMap<String, BTreeSet<Submission>> = jobs
+            .0
+            .iter()
+            .filter(|hint| job.is_empty() || hint.id == job)
+            .map(|hint| (hint.id.clone(), BTreeSet::new()))
+            .collect();
+        store::rows_in(reconcile, true, root, |row| {
+            let entry = Submission::recorded(&row);
+            if let Some(group) = candidates.get_mut(&entry.id) {
+                group.insert(entry);
+            }
+            Ok(())
+        })?;
+        for hint in &jobs.0 {
+            let Some(group) = candidates.get(&hint.id) else {
+                continue;
+            };
+            let mut matches = group.iter().filter(|entry| hint.matches(entry));
+            if let Some(first) = matches.next() {
+                if let Some(other) = matches.next() {
+                    unresolved.insert(first.clone());
+                    unresolved.insert(other.clone());
+                    unresolved.extend(matches.cloned());
+                } else {
+                    selected.insert(first.clone());
+                }
+            }
+        }
+    }
+    const FIELDS: [&str; 5] = [
+        "gpu_hours",
+        "queue_wait_seconds",
+        "elapsed_seconds",
+        "time_efficiency",
+        "cpu_efficiency",
+    ];
+    let mut samples = BTreeMap::new();
+    let mut covered = BTreeSet::new();
+    let mut truncated = BTreeSet::new();
     store::rows_in(reconcile, true, root, |row| {
         if !get(&row, "job_id").is_some_and(truth) {
             return Ok(());
         }
-        let id = s(&row, "job_id");
-        if id.is_empty() || id == "None" || jobs.is_some_and(|j| !j.contains(&id)) {
+        let key = Submission::recorded(&row);
+        if key.id.is_empty()
+            || (!job.is_empty() && job != key.id)
+            || (jobs.is_some() && !selected.contains(&key))
+            || samples.contains_key(&key)
+        {
             return Ok(());
         }
-        if !seen.insert((id, s(&row, "submit"))) {
-            return Ok(());
-        }
-        count += 1;
-        *states.entry(s(&row, "state")).or_default() += 1;
-        if let Some(usage) = get(&row, "usage") {
-            for key in [
-                "gpu_hours",
-                "queue_wait_seconds",
-                "elapsed_seconds",
-                "time_efficiency",
-                "cpu_efficiency",
-            ] {
-                if let Some(n) = get(usage, key).and_then(number) {
-                    values.entry(key.into()).or_default().push(n);
+        // Only selected parent receipts suppress their own observed members.
+        // An explicit element filter must still be able to use the element row.
+        if let Some(Json::Array(tasks)) = get(&row, "tasks") {
+            for task in tasks {
+                let id = field(task, "id");
+                if id
+                    .strip_prefix(&key.id)
+                    .is_some_and(|suffix| suffix.starts_with(['_', '+']))
+                {
+                    covered.insert(Submission { id, ..key.clone() });
                 }
             }
         }
+        if get(&row, "tasks_omitted").is_some_and(truth) {
+            truncated.insert(key.clone());
+        }
+        let measures = FIELDS.map(|name| {
+            get(&row, "usage")
+                .and_then(|u| get(u, name))
+                .and_then(number)
+        });
+        samples.insert(key, (s(&row, "state"), measures));
         Ok(())
     })?;
+    let mut values: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut states: BTreeMap<String, usize> = BTreeMap::new();
+    let mut count = 0;
+    let mut unattributed = unresolved.difference(&selected).count();
+    for (key, (state, measures)) in samples {
+        if covered.contains(&key) {
+            continue;
+        }
+        if let Some((parent, _)) = key.id.split_once(['_', '+'])
+            && truncated.contains(&Submission {
+                id: parent.into(),
+                ..key.clone()
+            })
+        {
+            // A truncated array receipt cannot prove independent additional usage.
+            unattributed += 1;
+            continue;
+        }
+        count += 1;
+        *states.entry(state).or_default() += 1;
+        for (name, value) in FIELDS.into_iter().zip(measures) {
+            if let Some(n) = value {
+                values.entry(name.into()).or_default().push(n);
+            }
+        }
+    }
     let mut out = object(vec![
         ("schema", num(1)),
         ("kind", string("oms-run-usage")),
         ("jobs", num(count)),
+        ("unattributed_jobs", num(unattributed)),
         (
             "states",
             Json::Object(
@@ -292,6 +414,12 @@ pub fn render(report: &Json, scope: &str) -> String {
             String::new()
         }
     )];
+    if get(report, "unattributed_jobs").is_some_and(truth) {
+        lines.push(format!(
+            "experiment attribution unknown for {} job(s), excluded",
+            s(report, "unattributed_jobs")
+        ));
+    }
     let missing = |key: &str| {
         let n = get(report, key).and_then(number).unwrap_or(0.0) as usize;
         if n < jobs {

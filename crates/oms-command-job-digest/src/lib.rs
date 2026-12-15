@@ -1537,11 +1537,6 @@ fn metrics(
     Ok(out)
 }
 
-/// This handler owns every command-local argument sequence.
-pub fn owns(_args: &[OsString]) -> bool {
-    true
-}
-
 /// Run a job digest without changing the process working directory.
 pub fn run(
     args: &[OsString],
@@ -1564,6 +1559,8 @@ pub struct AccountingSnapshot<'a> {
 }
 
 /// Reuse a parent's accounting observation without another scheduler query.
+/// Reconciliation receipts compare these bytes after interruptions, so they
+/// exclude the rendering time and the state of the checkout at replay.
 /// Waiting is refused because it would make the supplied observation stale.
 /// An unavailable observation remains unavailable even if sacct is on PATH.
 pub fn run_with_accounting(
@@ -1646,11 +1643,16 @@ fn run_inner(
     {
         return fail_path("metrics file not found: ", m);
     }
-    let job_re = Regex::new(r"^[0-9]+(_[0-9]+)?$").unwrap();
+    let job_re = Regex::new(if accounting.is_some() {
+        r"^[0-9]+([_+][0-9]+)?$"
+    } else {
+        r"^[0-9]+(_[0-9]+)?$"
+    })
+    .unwrap();
     let mut job = None;
     let mut log = None;
     if let Some(first) = positional.first() {
-        if path(default_repo, first).is_file() {
+        if accounting.is_none() && path(default_repo, first).is_file() {
             if positional.len() > 1 {
                 return fail("too many arguments");
             }
@@ -1795,10 +1797,13 @@ fn run_inner(
         return (130, vec![], stderr.into_bytes());
     }
     let mut stderr = stderr.into_bytes();
-    let mut output = format!(
-        "# Job digest\n\n- generated: {}\n",
-        DateTime::<Utc>::from(SystemTime::now()).format("%Y-%m-%dT%H:%M:%SZ")
-    );
+    let mut output = String::from("# Job digest\n\n");
+    if accounting.is_none() {
+        output.push_str(&format!(
+            "- generated: {}\n",
+            DateTime::<Utc>::from(SystemTime::now()).format("%Y-%m-%dT%H:%M:%SZ")
+        ));
+    }
     if let Some(id) = &job {
         output.push_str(&format!("- slurm job: {id}\n"));
     }
@@ -1830,17 +1835,19 @@ fn run_inner(
             }
         }
     }
-    let (rc, _, _) = query(
-        "git",
-        &["rev-parse", "--git-dir"],
-        default_repo,
-        None,
-        interrupted,
-    );
+    let in_checkout = accounting.is_none()
+        && query(
+            "git",
+            &["rev-parse", "--git-dir"],
+            default_repo,
+            None,
+            interrupted,
+        )
+        .0 == 0;
     if interrupted.load(Ordering::Relaxed) {
         return (130, vec![], stderr);
     }
-    if rc == 0 {
+    if in_checkout {
         let (_, rev, _) = query(
             "git",
             &["rev-parse", "--short", "HEAD"],
@@ -1901,6 +1908,7 @@ fn run_inner(
             if interrupted.load(Ordering::Relaxed) {
                 return (130, vec![], stderr);
             }
+            let missing = out.iter().all(u8::is_ascii_whitespace);
             let mut combined = out;
             combined.extend(err);
             while combined.last() == Some(&b'\n') {
@@ -1909,7 +1917,7 @@ fn run_inner(
             let lines: Vec<_> = combined.split(|&b| b == b'\n').take(20).collect();
             accounting_bytes = Some(lines.join(&b'\n'));
             output.push_str(&format!("```\n{accounting_marker}\n```\n"));
-            if rc != 0 || lines.len() <= 2 {
+            if rc != 0 || missing || (accounting.is_none() && lines.len() <= 2) {
                 output.push_str(
                     "Accounting unavailable or not recorded yet: outcome unknown, not verified.\n",
                 );

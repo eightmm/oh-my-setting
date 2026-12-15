@@ -8,8 +8,9 @@ use sha2::{Digest, Sha256};
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::time::Instant;
 
 const HELP: &str = "Usage: oms run capsule run [--note TEXT] [--program-url HTTPS_URL --program-version VERSION] [--config PATH]... [--output PATH]... [--seed N]... [--data NAME]... [--metrics PATH] [--no-ledger] [--ledger PATH] -- COMMAND...\n       oms run capsule list [N] [--json]\n       oms run capsule show ID [--ro-crate]\n       oms run capsule reproduce|verify ID\n       oms run capsule whence FILE\nCapsules are local provenance, never reproduction evidence. Commands execute once.\n--ro-crate prints RO-Crate 1.3 metadata (Process Run Crate 0.6 when the executable and outcome are known and successful outputs have recorded hashes). Save it as ro-crate-metadata.json in the bundle directory (.oms/runs/ID/ by default).\n";
 
@@ -26,7 +27,7 @@ pub(crate) fn load(ctx: &Context<'_>, id: &str) -> Result<(Value, String)> {
         &directory(ctx).join(id).join("capsule.json"),
         storage::MAX_FILE,
     )?;
-    let value = json::parse(&bytes)?;
+    let value = json::parse_bounded(&bytes, storage::MAX_FILE)?;
     require(
         value.text("id") == id && value.get("schema").is_int(1),
         "capsule id or schema does not match",
@@ -47,7 +48,7 @@ pub(crate) fn resolve(ctx: &Context<'_>, id: &str) -> Result<(String, Value, Str
         let path = Path::new(row.text("path"));
         let target = helpers::absolute(&ctx.cwd, path);
         if let Ok(raw) = storage::input(&target, storage::MAX_FILE)
-            && let Ok(value) = json::parse(&raw)
+            && let Ok(value) = json::parse_bounded(&raw, storage::MAX_FILE)
             && helpers::identifier(value.text("id")).is_ok()
             && value.get("schema").is_int(1)
         {
@@ -280,9 +281,46 @@ fn configs(ctx: &Context<'_>, paths: &[String]) -> Result<Value> {
     Ok(Value::Array(rows))
 }
 
-fn outputs(ctx: &Context<'_>, paths: &[String]) -> Result<Value> {
+// Content changes are evidence of freshness only. They do not identify a writer.
+#[derive(Clone)]
+enum Before {
+    Missing,
+    Digest(String),
+    Unknown,
+}
+impl Before {
+    fn inspect(path: &Path, budget: &mut u64) -> Self {
+        match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Missing,
+            Ok(m) if m.is_file() && m.len() <= *budget => {
+                *budget -= m.len();
+                storage::hash_input(path, m.len())
+                    .map(Self::Digest)
+                    .unwrap_or(Self::Unknown)
+            }
+            _ => Self::Unknown,
+        }
+    }
+
+    fn compare(&self, after: &str) -> &'static str {
+        match self {
+            _ if after.is_empty() => "unknown",
+            Self::Missing => "created",
+            Self::Digest(old) if old == after => "unchanged",
+            Self::Digest(_) => "changed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+fn outputs(
+    ctx: &Context<'_>,
+    paths: &[String],
+    before: &[Before],
+    captured: Option<(&Path, Option<&str>)>,
+) -> Result<Value> {
     let mut rows = Vec::new();
-    for path in paths {
+    for (path, initial) in paths.iter().zip(before) {
         let target = helpers::absolute(&ctx.cwd, path);
         let meta = std::fs::symlink_metadata(&target);
         let mut row = object([
@@ -303,17 +341,21 @@ fn outputs(ctx: &Context<'_>, paths: &[String]) -> Result<Value> {
                 ),
             )?;
             if meta.is_file() && meta.len() <= 512 * 1024 * 1024 {
-                match storage::hash_input(&target, 512 * 1024 * 1024) {
-                    Ok(digest) => {
-                        row.set("sha256", string(digest))?;
-                        row.set("hashed", Value::Bool(true))?;
+                let digest = match captured {
+                    Some((metrics_path, digest)) if metrics_path == target => {
+                        digest.map(str::to_owned)
                     }
-                    Err(_) => {
-                        eprintln!("capsule: output could not be hashed: {path}");
-                    }
+                    _ => storage::hash_input(&target, 512 * 1024 * 1024).ok(),
+                };
+                if let Some(digest) = digest {
+                    row.set("sha256", string(digest))?;
+                    row.set("hashed", Value::Bool(true))?;
+                } else {
+                    eprintln!("capsule: output could not be hashed: {path}");
                 }
             }
         }
+        row.set("change", string(initial.compare(row.text("sha256"))))?;
         rows.push(row);
     }
     Ok(Value::Array(rows))
@@ -347,6 +389,15 @@ pub(crate) fn run(
     args: &[OsString],
     ctx: &Context<'_>,
     services: &mut dyn oms_command_runs::Services,
+) -> Result<Output> {
+    run_with_elapsed(args, ctx, services, |start| start.elapsed().as_secs())
+}
+
+fn run_with_elapsed(
+    args: &[OsString],
+    ctx: &Context<'_>,
+    services: &mut dyn oms_command_runs::Services,
+    elapsed: impl FnOnce(Instant) -> u64,
 ) -> Result<Output> {
     if args.first().is_some_and(|s| s == "--help" || s == "-h") {
         return Ok(success(HELP));
@@ -435,7 +486,6 @@ pub(crate) fn run(
         if !diff.is_empty() {
             storage::replace_locked(&ctx.state_repo, &bundle.join("uncommitted.diff"), &diff)?;
         }
-        let started = epoch();
         storage::replace_locked(&ctx.state_repo, &bundle.join("output.log"), b"")?;
         let env = environment(ctx, &bundle)?;
         if opts.all("data").is_empty()
@@ -465,25 +515,16 @@ pub(crate) fn run(
                 return Err(error(2, "output is a symlink; command not started"));
             }
         }
-        if !opts.get("metrics").is_empty() {
-            let path = helpers::absolute(&ctx.cwd, opts.get("metrics"));
+        let metrics_path = (!opts.get("metrics").is_empty())
+            .then(|| helpers::absolute(&ctx.cwd, opts.get("metrics")));
+        let mut budget = storage::MAX_FILE as u64;
+        let mut metrics_max = 0;
+        let mut metrics_before = Before::Unknown;
+        if let Some(path) = &metrics_path {
             if path.symlink_metadata().is_ok_and(|m| m.is_symlink()) {
                 return Err(error(2, "metrics is a symlink; command not started"));
             }
-        }
-        // A long run may outlive CURRENT or another session can switch it.
-        let run_id = spine::current(ctx).ok();
-        let mut console = Capture {
-            file: storage::log_file(&bundle.join("output.log"))?,
-            digest: Sha256::new(),
-        };
-        let status = execute_merged(command, &ctx.cwd, ctx.interrupted, None, &mut console)?;
-        let duration = epoch() - started;
-        console.file.sync_all().map_err(|e| error(1, e))?;
-        let metrics = if opts.get("metrics").is_empty() {
-            Value::Null
-        } else {
-            let max = std::env::var("OMS_METRICS_MAX_BYTES")
+            metrics_max = std::env::var("OMS_METRICS_MAX_BYTES")
                 .ok()
                 .map(|s| {
                     s.parse::<usize>()
@@ -492,12 +533,86 @@ pub(crate) fn run(
                 .transpose()?
                 .unwrap_or(65536)
                 .min(storage::MAX_FILE);
-            storage::input(&helpers::absolute(&ctx.cwd, opts.get("metrics")), max)
-                .ok()
-                .and_then(|b| json::parse(&b).ok())
-                .filter(|v| v.object().is_ok())
-                .unwrap_or(Value::Null)
+            let mut allowance = metrics_max as u64;
+            metrics_before = Before::inspect(path, &mut allowance);
+            budget -= metrics_max as u64 - allowance;
+        }
+        let output_before = opts
+            .all("output")
+            .iter()
+            .map(|p| {
+                let target = helpers::absolute(&ctx.cwd, p);
+                if metrics_path.as_ref() == Some(&target) {
+                    metrics_before.clone()
+                } else {
+                    Before::inspect(&target, &mut budget)
+                }
+            })
+            .collect::<Vec<_>>();
+        // A long run may outlive CURRENT or another session can switch it.
+        let run_id = spine::current(ctx).ok();
+        let mut console = Capture {
+            file: storage::log_file(&bundle.join("output.log"))?,
+            digest: Sha256::new(),
         };
+        let mut native = oms_command_runs::Context::new(&ctx.cwd, ctx.interrupted)
+            .map_err(|e| error(e.code, e))?;
+        let started = epoch();
+        let clock = Instant::now();
+        let execution = oms_command_runs::process::merged(&native, command, None, &mut console)
+            .map_err(|e| error(e.code, e))?;
+        let status = execution.code;
+        let duration = elapsed(clock);
+        let snapshot = metrics_path.as_deref().map(|path| {
+            if opts.flag("no-ledger") {
+                storage::input(path, metrics_max).map_err(|e| {
+                    let status = if e.message.contains("byte limit") {
+                        "InputTooLarge"
+                    } else if path
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        "Missing"
+                    } else {
+                        "unreadable"
+                    };
+                    oms_command_runs::Error::usage(status)
+                })
+            } else {
+                oms_command_runs::metrics::snapshot(path, metrics_max)
+            }
+        });
+        console.file.sync_all().map_err(|e| error(1, e))?;
+        let metrics_hash = snapshot
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map(json::sha);
+        let metrics = snapshot
+            .as_ref()
+            .and_then(|read| read.as_ref().ok())
+            .and_then(|bytes| json::parse_bounded(bytes, metrics_max).ok())
+            .filter(|v| v.object().is_ok())
+            .unwrap_or(Value::Null);
+        let mut result = object([
+            ("exit", number(status)),
+            ("duration_s", number(duration)),
+            ("metrics", metrics),
+        ]);
+        if let Some(read) = &snapshot {
+            let (status, change) = match read {
+                Err(e) => (oms_command_runs::metrics::read_status(e), "unknown"),
+                Ok(_) => (
+                    if result.get("metrics").object().is_ok() {
+                        "recorded"
+                    } else {
+                        "invalid"
+                    },
+                    metrics_before.compare(metrics_hash.as_deref().unwrap_or_default()),
+                ),
+            };
+            result.set("metrics_status", string(status))?;
+            result.set("metrics_change", string(change))?;
+        }
         let mut capsule = object([
             ("schema", number(1)),
             ("id", string(&id)),
@@ -508,7 +623,17 @@ pub(crate) fn run(
             ("git", git.clone()),
             ("env", env),
             ("configs", configs),
-            ("outputs", outputs(ctx, opts.all("output"))?),
+            (
+                "outputs",
+                outputs(
+                    ctx,
+                    opts.all("output"),
+                    &output_before,
+                    metrics_path
+                        .as_deref()
+                        .map(|p| (p, metrics_hash.as_deref())),
+                )?,
+            ),
             ("seeds", seeds),
             (
                 "slurm_job_id",
@@ -523,20 +648,23 @@ pub(crate) fn run(
                 "log_sha256",
                 string(format!("{:x}", console.digest.finalize())),
             ),
-            (
-                "result",
-                object([
-                    ("exit", number(status)),
-                    ("duration_s", number(duration)),
-                    ("metrics", metrics),
-                ]),
-            ),
+            ("result", result),
             ("input_identity", capture_value.get("inputs").clone()),
             (
                 "metric_contract",
                 capture_value.get("metric_contract").clone(),
             ),
         ]);
+        let allocation = capsule.get("slurm_job_id").clone();
+        if allocation.truth() {
+            capsule.set("slurm_allocation_job_id", allocation)?;
+        }
+        if !execution.submitted.is_empty() {
+            capsule.set("slurm_submitted_job_id", string(&execution.submitted))?;
+        }
+        if !execution.submitted_cluster_name.is_empty() {
+            capsule.set("slurm_cluster", string(&execution.submitted_cluster_name))?;
+        }
         if !url.is_empty() {
             capsule.set("program_url", string(url))?;
             capsule.set("program_version", string(version))?;
@@ -548,11 +676,17 @@ pub(crate) fn run(
             capsule.set("run_id", string(run))?;
         }
         helpers::trace(&mut capsule, None)?;
-        storage::replace_locked(
-            &ctx.state_repo,
-            &bundle.join("capsule.json"),
-            &json::encoded(&capsule)?,
-        )?;
+        let mut encoded = json::encoded(&capsule)?;
+        if encoded.len() > storage::MAX_FILE && snapshot.is_some() {
+            // An allowed metrics file can leave no room for the capsule metadata.
+            // Preserve the execution and the original snapshot for ledger sanitization.
+            let mut result = capsule.remove("result").unwrap();
+            result.set("metrics", Value::Null)?;
+            result.set("metrics_status", string("capsule_size_limit"))?;
+            capsule.set("result", result)?;
+            encoded = json::encoded(&capsule)?;
+        }
+        storage::replace_locked(&ctx.state_repo, &bundle.join("capsule.json"), &encoded)?;
         let row = object([
             ("id", string(&id)),
             ("ts", capsule.get("ts").clone()),
@@ -566,22 +700,6 @@ pub(crate) fn run(
         storage::append(&ctx.state_repo, &directory(ctx).join("index.jsonl"), &row)?;
         let mut diagnostics = Vec::new();
         if !opts.flag("no-ledger") {
-            let mut native = oms_command_runs::Context::new(&ctx.cwd, ctx.interrupted)
-                .map_err(|e| error(e.code, e))?;
-            native.env.insert(
-                "OMS_RUN_ID".into(),
-                run_id.as_deref().unwrap_or_default().into(),
-            );
-            native.env.insert(
-                "OMS_RUN_LEDGER_STATUS_OVERRIDE".into(),
-                status.to_string().into(),
-            );
-            native.env.insert(
-                "OMS_RUN_LEDGER_CAPTURED".into(),
-                String::from_utf8(json::canonical(&capture_value)?)
-                    .map_err(|e| error(2, e))?
-                    .into(),
-            );
             native
                 .env
                 .insert("OMS_WORK_JOURNAL_SUPPRESS".into(), "1".into());
@@ -592,17 +710,21 @@ pub(crate) fn run(
                 "--file".into(),
                 ledger.into_os_string(),
             ];
-            if !opts.get("metrics").is_empty() {
-                argv.extend(["--metrics".into(), opts.get("metrics").into()]);
-            }
             argv.push("--".into());
             argv.extend_from_slice(command);
-            if let Err(e) = oms_command_runs::execute(
+            if let Err(e) = oms_command_runs::record_capsule(
                 &argv,
                 &native,
                 services,
-                &mut std::io::sink(),
-                &mut std::io::sink(),
+                &mut diagnostics,
+                oms_command_runs::CompletedCapsule {
+                    run_id: run_id.as_deref(),
+                    capture: &capture,
+                    started_at: capsule.text("ts"),
+                    execution: &execution,
+                    duration_s: duration,
+                    metrics: snapshot,
+                },
             ) {
                 diagnostics.extend_from_slice(
                     format!("capsule: companion ledger row failed: {e}; capsule still saved\n")
@@ -770,7 +892,7 @@ pub(crate) fn run(
                 let Ok(bytes) = storage::input(&path, storage::MAX_FILE) else {
                     continue;
                 };
-                let Ok(cap) = json::parse(&bytes) else {
+                let Ok(cap) = json::parse_bounded(&bytes, storage::MAX_FILE) else {
                     continue;
                 };
                 for row in cap.get("outputs").array().unwrap_or(&[]) {
@@ -810,19 +932,6 @@ fn quote(raw: &str) -> String {
 
 /// A no-ledger capture needs the same child ownership and cancellation protocol
 /// as native runs, without entering the ledger-producing execution adapter.
-pub fn execute_merged(
-    command: &[OsString],
-    cwd: &Path,
-    interrupted: &AtomicBool,
-    timeout: Option<Duration>,
-    output: &mut dyn Write,
-) -> Result<i32> {
-    let context = oms_command_runs::Context::new(cwd, interrupted).map_err(|e| error(e.code, e))?;
-    let result = oms_command_runs::process::merged(&context, command, timeout, output)
-        .map_err(|e| error(e.code, e))?;
-    Ok(result.code)
-}
-
 fn environment(ctx: &Context<'_>, bundle: &Path) -> Result<Value> {
     let python = std::env::var("OMS_PROJECT_PYTHON")
         .ok()
@@ -1713,6 +1822,337 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn capsule_records_one_observation() {
+        use oms_command_runs::{RunLink, Service, Services};
+        use std::fs;
+        // Use a clean subprocess so ambient state paths, tools and CURRENT never leak in.
+        if std::env::var_os("OMS_TEST_CAPSULE_ROOT").as_deref()
+            != Some(std::env::current_dir().unwrap().as_os_str())
+        {
+            let root = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(crate::random_id("oms-observation-").unwrap());
+            fs::create_dir(&root).unwrap();
+            let scratch = Scratch(root);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&scratch.0)
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap())
+                .env("HOME", &scratch.0)
+                .env("OMS_TEST_CAPSULE_ROOT", &scratch.0)
+                .env("SLURM_JOB_ID", "9000")
+                .env("OMS_METRICS_MAX_BYTES", storage::MAX_FILE.to_string())
+                .env("OMS_PROJECT_PYTHON", "/bin/false")
+                .args(["--exact", "capsule::tests::capsule_records_one_observation"])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        struct Companion;
+        impl Services for Companion {
+            fn available(&self, service: Service) -> bool {
+                if matches!(service, Service::RunLink) {
+                    fs::write("scores", br#"{"loss":99}"#).unwrap();
+                    true
+                } else {
+                    matches!(service, Service::Digest)
+                }
+            }
+            fn digest(
+                &mut self,
+                request: oms_command_runs::DigestRequest<'_>,
+            ) -> oms_command_runs::Result<Vec<u8>> {
+                Ok(request.accounting.stdout.to_vec())
+            }
+            fn link(&mut self, link: RunLink<'_>) -> oms_command_runs::Result<()> {
+                assert_eq!(link.run_id, "before");
+                Ok(())
+            }
+        }
+        let root = std::env::current_dir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::create_dir_all(".oms/runs").unwrap();
+        fs::write(".oms/runs/CURRENT", format!("before {}", epoch())).unwrap();
+        let interrupted = AtomicBool::new(false);
+        let ctx = Context {
+            runtime: None,
+            cwd: root.clone(),
+            repo: root.clone(),
+            state_repo: root.clone(),
+            interrupted: &interrupted,
+        };
+        fs::write("a", "old").unwrap();
+        fs::write("b", "same").unwrap();
+        fs::File::create("large")
+            .unwrap()
+            .set_len(storage::MAX_FILE as u64 + 1)
+            .unwrap();
+        let args = [
+            "run", "--metrics", "scores", "--output", "a", "--output", "b", "--output", "c",
+            "--output", "large", "--output", "scores", "--", "sh", "-c",
+            r#"echo ran >> count; echo '{"loss":1}' > scores; echo "after $(date +%s)" > .oms/runs/CURRENT; echo new > a; echo new > c; exit 7"#,
+        ].map(OsString::from);
+        let (code, id, err) = run_with_elapsed(&args, &ctx, &mut Companion, |_| 37).unwrap();
+        assert_eq!(code, 7, "{}", String::from_utf8_lossy(&err));
+        assert_eq!(fs::read_to_string("count").unwrap(), "ran\n");
+        let (capsule, _) = load(&ctx, std::str::from_utf8(&id).unwrap().trim()).unwrap();
+        let row = json::parse(
+            &fs::read("docs/EXPERIMENTS.jsonl")
+                .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&err))),
+        )
+        .unwrap();
+        let result = capsule.get("result");
+        assert_eq!(result.get("duration_s"), &number(37));
+        assert_eq!(row.get("exit"), result.get("exit"));
+        assert_eq!(row.text("run_id"), "before");
+        assert_eq!(capsule.text("run_id"), "before");
+        assert_eq!(row.text("capsule_id"), capsule.text("id"));
+        assert_eq!(result.get("metrics").get("loss"), &number(1));
+        assert_eq!(row.get("metrics"), result.get("metrics"));
+        assert_eq!(row.get("duration_s"), result.get("duration_s"));
+        assert_eq!(row.text("started_at"), capsule.text("ts"));
+        assert_eq!(result.text("metrics_change"), "created");
+        let changes: Vec<_> = capsule
+            .get("outputs")
+            .array()
+            .unwrap()
+            .iter()
+            .map(|r| r.text("change"))
+            .collect();
+        assert_eq!(
+            changes,
+            ["changed", "unchanged", "created", "unknown", "created"]
+        );
+        assert_eq!(
+            capsule.get("outputs").array().unwrap()[4].text("sha256"),
+            json::sha(b"{\"loss\":1}\n")
+        );
+        fs::remove_file(".oms/runs/CURRENT").unwrap();
+        let human = ["pass", "word", "=", "example-value"].concat();
+        fs::write(
+            "log",
+            r#"{"cmd":["true"],"git_sha":"no-commit","dirty_hash":"","note":"private-previous-note"}
+"#,
+        )
+        .unwrap();
+        for (name, data, status) in [
+            ("missing", None, "missing"),
+            (
+                "oversize",
+                Some(" ".repeat(storage::MAX_FILE + 1)),
+                "too_large",
+            ),
+            ("invalid", Some("not valid".into()), "invalid"),
+            ("nested", Some(r#"{"nested":{}}"#.into()), "no_scalars"),
+            (
+                "sensitive",
+                Some(format!(r#"{{"loss":"{human}"}}"#)),
+                "sensitive",
+            ),
+            (
+                "larger",
+                Some(" ".repeat(4 * 1024 * 1024) + r#"{"loss":7}"#),
+                "recorded",
+            ),
+        ] {
+            if let Some(data) = data {
+                fs::write(name, data).unwrap();
+            }
+            let args =
+                ["run", "--metrics", name, "--ledger", "log", "--", "true"].map(OsString::from);
+            let (code, id, err) = run(&args, &ctx, &mut Companion).unwrap();
+            assert_eq!(code, 0);
+            let ledger = fs::read_to_string("log").unwrap();
+            let row = json::parse(ledger.lines().last().unwrap().as_bytes()).unwrap();
+            assert_eq!(row.text("metrics_status"), status);
+            assert_eq!(row.opt("metrics").is_some(), status == "recorded");
+            assert!(!ledger.contains("example-value"));
+            assert!(!String::from_utf8_lossy(&err).contains("example-value"));
+            assert!(!String::from_utf8_lossy(&err).contains("private-previous-note"));
+            if name == "larger" {
+                let (capsule, _) = load(&ctx, std::str::from_utf8(&id).unwrap().trim()).unwrap();
+                assert_eq!(capsule.get("result").text("metrics_change"), "unchanged");
+                assert_eq!(capsule.get("result").get("metrics"), row.get("metrics"));
+            }
+        }
+        // Local-only capsules historically allow regular hard-linked inputs.
+        // A tracked companion still requires single-link evidence.
+        fs::write("local-source", br#"{"loss":5}"#).unwrap();
+        fs::hard_link("local-source", "local-link").unwrap();
+        let args = [
+            "run",
+            "--metrics",
+            "local-link",
+            "--no-ledger",
+            "--",
+            "true",
+        ]
+        .map(OsString::from);
+        let (code, id, _) = run(&args, &ctx, &mut Companion).unwrap();
+        assert_eq!(code, 0);
+        let (local, _) = load(&ctx, std::str::from_utf8(&id).unwrap().trim()).unwrap();
+        assert_eq!(local.get("result").get("metrics").get("loss"), &number(5));
+        assert_eq!(
+            fs::read_to_string("docs/EXPERIMENTS.jsonl")
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        let args = [
+            "run",
+            "--metrics",
+            "local-link",
+            "--ledger",
+            "linked-log",
+            "--",
+            "true",
+        ]
+        .map(OsString::from);
+        let (code, _, _) = run(&args, &ctx, &mut Companion).unwrap();
+        assert_eq!(code, 0);
+        let tracked = json::parse(&fs::read("linked-log").unwrap()).unwrap();
+        assert_eq!(tracked.text("metrics_status"), "unreadable");
+        assert!(tracked.opt("metrics").is_none());
+        std::os::unix::fs::symlink("scores", "unsafe").unwrap();
+        let args = [
+            "run",
+            "--metrics",
+            "unsafe",
+            "--",
+            "sh",
+            "-c",
+            "echo unsafe >> count",
+        ]
+        .map(OsString::from);
+        assert!(run(&args, &ctx, &mut Companion).is_err());
+        let args = [
+            "run",
+            "--metrics",
+            "late",
+            "--ledger",
+            "late-log",
+            "--",
+            "sh",
+            "-c",
+            "ln -s scores late",
+        ]
+        .map(OsString::from);
+        let (code, _, _) = run(&args, &ctx, &mut Companion).unwrap();
+        assert_eq!(code, 0);
+        let row = json::parse(&fs::read("late-log").unwrap()).unwrap();
+        assert_eq!(row.text("metrics_status"), "unreadable");
+        assert!(row.opt("metrics").is_none());
+        fs::create_dir("broken").unwrap();
+        let args = [
+            "run",
+            "--ledger",
+            "broken",
+            "--",
+            "sh",
+            "-c",
+            "echo failed >> count; echo kept; exit 7",
+        ]
+        .map(OsString::from);
+        let (code, id, err) = run(&args, &ctx, &mut Companion).unwrap();
+        assert_eq!(code, 7);
+        assert!(String::from_utf8_lossy(&err).contains("capsule still saved"));
+        let (cap, _) = load(&ctx, std::str::from_utf8(&id).unwrap().trim()).unwrap();
+        assert!(log_matches(&directory(&ctx).join(cap.text("id")), &cap));
+        assert_eq!(fs::read_to_string("count").unwrap(), "ran\nfailed\n");
+
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            "sbatch",
+            r#"#!/bin/sh
+echo submit >> count
+echo "after $(date +%s)" > .oms/runs/CURRENT
+echo '{"loss":2}' > scores
+echo 777 >&2
+echo 'Submitted batch job 123'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions("sbatch", fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(".oms/runs/CURRENT", format!("before {}", epoch())).unwrap();
+        let args = [
+            "run",
+            "--metrics",
+            "scores",
+            "--ledger",
+            "sbatch-log",
+            "--note",
+            "experiment=trial",
+            "--",
+            "./sbatch",
+        ]
+        .map(OsString::from);
+        let (code, id, err) = run_with_elapsed(&args, &ctx, &mut Companion, |_| 37).unwrap();
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        let (cap, _) = load(&ctx, std::str::from_utf8(&id).unwrap().trim()).unwrap();
+        let row = json::parse(&fs::read("sbatch-log").unwrap()).unwrap();
+        assert_eq!(row.text("run_id"), "before");
+        assert_eq!(row.get("duration_s"), &number(37));
+        assert_eq!(row.get("metrics"), cap.get("result").get("metrics"));
+        assert_eq!(row.get("metrics").get("loss"), &number(2));
+        assert_eq!(cap.text("slurm_job_id"), "9000");
+        assert_eq!(row.text("slurm_job_id"), "123");
+        for record in [&cap, &row] {
+            assert_eq!(record.text("slurm_allocation_job_id"), "9000");
+            assert_eq!(record.text("slurm_submitted_job_id"), "123");
+        }
+        fs::write("sacct", "#!/bin/sh\necho '123|COMPLETED|0:0|01:00:00|X|2026-01-01T00:00:00|||gres/gpu=2|n|01:00:00|4|01:00:00|name|0'\n").unwrap();
+        fs::set_permissions("sacct", fs::Permissions::from_mode(0o700)).unwrap();
+        let mut native = oms_command_runs::Context::new(&root, &interrupted).unwrap();
+        native
+            .env
+            .insert("OMS_SACCT_CMD".into(), root.join("sacct").into_os_string());
+        native.env.insert("OMS_WORK_JOURNAL".into(), "0".into());
+        let reconcile = |args: &[&str]| {
+            let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+            let mut out = vec![];
+            let mut err = vec![];
+            let code = oms_command_runs::run(
+                "run-reconcile",
+                &args,
+                &native,
+                &mut Companion,
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+            out
+        };
+        for _ in 0..2 {
+            reconcile(&["apply", "--ledger", "sbatch-log"]);
+        }
+        let usage = reconcile(&[
+            "usage",
+            "--ledger",
+            "sbatch-log",
+            "--experiment",
+            "trial",
+            "--json",
+        ]);
+        let report = json::parse(&usage).unwrap();
+        assert_eq!(report.get("gpu_hours"), &number("2.0"));
+        let receipt = json::parse(&fs::read(".oms/runs/reconcile.jsonl").unwrap()).unwrap();
+        assert_eq!(receipt.text("job_id"), "123");
+        assert_eq!(
+            fs::read_to_string("count").unwrap(),
+            "ran\nfailed\nsubmit\n"
+        );
     }
 
     #[test]

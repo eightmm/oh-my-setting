@@ -76,8 +76,32 @@ OMS의 ACP 실행 경로는 `OMS_PROVIDER_ACP=agy`로 선택한 읽기 전용 �
 
 ## N11 · A2A 1.0.1 상호운용 시험
 
-승인된 외부 실행 대상이 없어 [시험](../crates/oms-command-peer/tests/a2a.rs)과
-[오프라인 fixture](../crates/oms-command-peer/tests/hello-world-v1.json)만 제공한다.
+### 로컬 자문
+
+[`oms consult --a2a`](../crates/oms-command-peer/src/auto_consult/a2a.rs)는 표준 JSON-RPC 본문
+한 건을 표준 입력에서 EOF까지 읽는다(32 KiB 이하). HTTP 바인딩과 외부 에이전트 검색은 제공하지 않는다.
+호출자는 CLI에서 세션과 경로를 고르고, 재시도 시 `--auto-status`에서 확인한 승인 세대를
+`--grant-id`로 고정한다. 아래는 이미 승인된 네이티브 제공자에게 요청을 예약하는 입력 예시다.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"SendMessage","params":{"message":{"messageId":"parse-1","role":"ROLE_USER","parts":[{"text":"Which parser loses the last record?"}]},"configuration":{"returnImmediately":true}}}
+```
+
+- `messageId`는 해당 승인 안의 요청 ID다. 4,096바이트 이하의 텍스트 한 부분만 허용한다.
+  같은 요청을 CLI·MCP로 재시도해도 예약을 공유한다. 후속 질문은 새 ID와 원래 `contextId`를 쓴다.
+- `GetTask`와 `CancelTask`는 `params.id`에 반환된 `grant:request`를 넣는다.
+  원래 세션을 다시 확인한다. 완료된 답은 텍스트 artifact로 읽고 수신을 기록한다.
+  취소 요청은 종료 확인까지 작업 중으로 표시한다. 완료 후 취소에는 오류 `-32002`를 반환한다.
+- [실행 회귀](../crates/oms/tests/native_entry_contract.rs)는 가짜 CLI를 쓴다. 로컬 교환 8쌍을
+  공식 Python SDK의 protobuf 타입으로 읽었다. 전체 적합성은 미검증이다.
+- 별도 로컬 release 빌드에서 동일 가짜 CLI로 경로별 16회씩 번갈아 실행했다. 제출·대기 조회·
+  결과 수신 중앙값(ms)은 CLI 63.59·56.57·58.46, 로컬 A2A 65.02·56.56·56.84였다.
+  CLI의 전체 상태와 단일 작업 조회는 범위가 다르며 공유 호스트 측정값으로 우열을 판단할 수 없다.
+
+### 외부 연결 계약 시험
+
+외부 주소와 카드 검증은 [시험](../crates/oms-command-peer/tests/a2a.rs)과
+[오프라인 fixture](../crates/oms-command-peer/tests/hello-world-v1.json)에서만 다룬다.
 [공식 Python HelloWorld](https://github.com/a2aproject/a2a-samples/tree/81e5f1bec7f6e47ff3e48ad4c3d405479337e002/samples/python/agents/helloworld)의
 `uvicorn.run`을 생략하고 `a2a-sdk 1.4.1`과 HTTPX ASGITransport로 프로세스 안에서 시험했다.
 DNS 조회, 연결, bind와 listen은 비활성화했다. 전체 시험 기한은 5초였다.

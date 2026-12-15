@@ -9,7 +9,6 @@ committed citations, and provenance.
 
 ## Entry points and consumers
 
-- `owns` classifies every invocation, including invalid arguments.
 - `run_with_source` implements the public command with captured stdout, stderr,
   and exit status.
 - `run_database` replaces direct `agent-memory-db.py` calls, including `sync`,

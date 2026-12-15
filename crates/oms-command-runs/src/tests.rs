@@ -564,6 +564,9 @@ fn scheduler_aggregation_limits_and_usage() {
         Some(5)
     );
     assert_eq!(usage::tres_count("cpu=4", "gres/gpu"), Some(0));
+    for bad in ["cpu=4,gres/gpu=Unknown", "gres/gpu=-1", "gres/gpu:a=N/A"] {
+        assert_eq!(usage::tres_count(bad, "gres/gpu"), None);
+    }
     assert_eq!(usage::tres_count("", "gres/gpu"), None);
 }
 #[test]
@@ -632,7 +635,7 @@ fn reconcile_fake_queries_one_pass_idempotence_and_placeholder() {
         0
     );
     assert_eq!(
-        fs::read_to_string(f.0.join(".oms/runs/reconcile/12.md")).unwrap(),
+        fs::read_to_string(s(&f.rows(".oms/runs/reconcile.jsonl")[1], "digest")).unwrap(),
         "# job 12 digest unavailable\n"
     );
     assert_eq!(
@@ -650,6 +653,225 @@ fn reconcile_fake_queries_one_pass_idempotence_and_placeholder() {
         2
     );
 }
+#[test]
+fn reused_submission_numbers_keep_immutable_evidence_and_scoped_usage() {
+    let f = Fixture::new();
+    let flag = AtomicBool::new(false);
+    let mut c = f.context(&flag);
+    let mut svc = Recorder::new();
+    f.executable("sacct", "#!/bin/sh\ncat accounting\n");
+    c.env
+        .insert("OMS_SACCT_CMD".into(), f.0.join("sacct").into_os_string());
+    f.executable("squeue", "#!/bin/sh\nexit 0\n");
+    c.env
+        .insert("OMS_SQUEUE_CMD".into(), f.0.join("squeue").into_os_string());
+    let file = ".oms/runs/reconcile.jsonl";
+    f.write(".oms/runs/reconcile/123.md", b"legacy");
+    f.write(
+        file,
+        br#"{"job_id":"123","state":"COMPLETED","digest":"123.md"}
+"#,
+    );
+    let row = |cluster_name: &str, day: u8, gpus: u8| {
+        format!(
+            "123|COMPLETED|0:0|01:00:00|{cluster_name}|2026-01-0{day}T03:00:00|2026-01-0{day}T03:10:00|2026-01-0{day}T04:10:00|gres/gpu={gpus}|node|01:00:00|4|01:00:00|name|0\n"
+        )
+    };
+    f.write("accounting", row("X", 1, 2) + &row("Y", 1, 5));
+    let apply = |svc: &mut Recorder| f.invoke("run-reconcile", &["apply", "--job", "123"], &c, svc);
+    assert_eq!(apply(&mut svc).0, 0);
+    let first = f.rows(file);
+    assert_eq!(first.len(), 3);
+    assert_ne!(s(&first[1], "digest"), s(&first[2], "digest"));
+    for job in &first[1..] {
+        let path = s(job, "digest");
+        assert!(path.ends_with(&format!("{}.md", s(job, "submission_sha256"))));
+        assert_eq!(hash(&fs::read(path).unwrap()), s(job, "digest_sha256"));
+    }
+    f.write("accounting", row("X", 2, 3));
+    assert_eq!(apply(&mut svc).0, 0);
+    assert_eq!(apply(&mut svc).0, 0);
+    let rows = f.rows(file);
+    assert_eq!(rows.len(), 4);
+    assert_eq!(&rows[..3], &first);
+    assert_eq!(
+        fs::read(f.0.join(".oms/runs/reconcile/123.md")).unwrap(),
+        b"legacy"
+    );
+    f.write("docs/EXPERIMENTS.jsonl",br#"{"note":"experiment=x","slurm_job_id":"123","slurm_cluster":"X","slurm_submit":"2026-01-01T03:00:00"}
+{"note":"experiment=y","slurm_job_id":"123","slurm_cluster":"Y"}
+{"note":"experiment=unsure","slurm_job_id":"123","slurm_cluster":"X"}
+{"note":"experiment=old","slurm_job_id":"123"}
+"#);
+    let report = |experiment: &str| {
+        let r = f.invoke(
+            "run-reconcile",
+            &[
+                "usage",
+                "--job",
+                "123",
+                "--json",
+                "--experiment",
+                experiment,
+            ],
+            &c,
+            &mut Recorder::new(),
+        );
+        assert_eq!(r.0, 0);
+        parse(&r.1).unwrap()
+    };
+    for (experiment, hours, unknown) in [
+        ("x", Some(2.), 0),
+        ("y", Some(5.), 0),
+        ("unsure", None, 2),
+        ("old", None, 4),
+        ("", Some(10.), 0),
+    ] {
+        let summary = report(experiment);
+        assert_eq!(
+            get(&summary, "gpu_hours").and_then(number),
+            hours,
+            "{experiment}"
+        );
+        assert_eq!(get(&summary, "unattributed_jobs"), Some(&num(unknown)));
+    }
+
+    // A crash between digest commit and receipt append may leave only the digest.
+    let orphan = s(&rows[3], "digest");
+    let bytes = fs::read(&orphan).unwrap();
+    let without_last = fs::read_to_string(f.0.join(file))
+        .unwrap()
+        .lines()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    f.write(file, &without_last);
+    fs::write(&orphan, b"conflicting evidence").unwrap();
+    let r = apply(&mut svc);
+    assert_ne!(r.0, 0);
+    assert!(String::from_utf8_lossy(&r.2).contains("digest mismatch"));
+    assert_eq!(fs::read(&orphan).unwrap(), b"conflicting evidence");
+    assert_eq!(f.rows(file).len(), 3);
+    fs::write(&orphan, &bytes).unwrap();
+    let prior = fs::metadata(&orphan).unwrap().modified().unwrap();
+    assert_eq!(apply(&mut svc).0, 0);
+    assert_eq!(fs::metadata(&orphan).unwrap().modified().unwrap(), prior);
+    assert_eq!(f.rows(file).len(), 4);
+
+    f.write(
+        "accounting",
+        row("X", 3, 1).replace("COMPLETED", "REQUEUED"),
+    );
+    assert_eq!(apply(&mut svc).0, 0);
+    assert_eq!(f.rows(file).len(), 4);
+    f.write(
+        "accounting",
+        row("X", 3, 1).replace("COMPLETED", "PREEMPTED") + &row("X", 4, 1).replace("|0\n", "|1\n"),
+    );
+    assert_eq!(apply(&mut svc).0, 0);
+    let rows = f.rows(file);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(s(&rows[4], "submit"), "2026-01-03T03:00:00");
+    assert_eq!(s(&rows[4], "attempts"), "2");
+    assert_eq!(
+        get(get(&rows[4], "usage").unwrap(), "gpu_hours").and_then(number),
+        Some(2.)
+    );
+    let Some(Json::Array(attempts)) = get(&rows[4], "attempt_history") else {
+        panic!()
+    };
+    assert_eq!(s(&attempts[0], "state"), "PREEMPTED");
+    assert_eq!(s(&attempts[1], "state"), "COMPLETED");
+    for id in ["123_1", "123_2"] {
+        f.write(
+            "accounting",
+            row("X", 5, 1).replace("123|", &format!("{id}|")),
+        );
+        assert_eq!(
+            f.invoke("run-reconcile", &["apply", "--job", id], &c, &mut svc)
+                .0,
+            0
+        );
+    }
+    let rows = f.rows(file);
+    assert_eq!(rows.len(), 7);
+    assert_ne!(
+        s(&rows[5], "submission_sha256"),
+        s(&rows[6], "submission_sha256")
+    );
+    let members =
+        row("X", 5, 1).replace("123|", "123_1|") + &row("X", 5, 1).replace("123|", "123_2|");
+    f.write("accounting", members);
+    assert_eq!(apply(&mut svc).0, 0);
+    let all = || {
+        let r = f.invoke(
+            "run-reconcile",
+            &["usage", "--json"],
+            &c,
+            &mut Recorder::new(),
+        );
+        assert_eq!(r.0, 0);
+        get(&parse(&r.1).unwrap(), "gpu_hours").and_then(number)
+    };
+    // 2+5+3, two requeue attempts, then 1+1 for the same two array elements.
+    assert_eq!(all(), Some(14.));
+    let mut receipts = fs::read_to_string(f.0.join(file))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    receipts.reverse();
+    f.write(file, receipts.join("\n") + "\n");
+    assert_eq!(all(), Some(14.));
+    let r = f.invoke(
+        "run-reconcile",
+        &["usage", "--job", "123_1", "--json"],
+        &c,
+        &mut svc,
+    );
+    assert_eq!(
+        get(&parse(&r.1).unwrap(), "gpu_hours").and_then(number),
+        Some(1.)
+    );
+    f.write(
+        "accounting",
+        row("X", 4, 1).replace("|0\n", "|1\n") + &row("X", 3, 1).replace("COMPLETED", "PREEMPTED"),
+    );
+    assert_eq!(apply(&mut svc).0, 0);
+    assert_eq!(f.rows(file).len(), 8);
+    assert_eq!(all(), Some(14.));
+
+    let first = row("X", 6, 1).replace("COMPLETED", "PREEMPTED");
+    let second = row("X", 6, 1).replace("|0\n", "|1\n");
+    f.write("accounting", second.clone() + &first);
+    assert_eq!(apply(&mut svc).0, 0);
+    let rows = f.rows(file);
+    assert_eq!(rows.len(), 9);
+    assert_eq!(s(&rows[8], "state"), "COMPLETED");
+    assert_eq!(s(&rows[8], "attempts"), "2");
+    f.write(
+        "accounting",
+        (first + &second).replace("2026-01-06T03:00:00", "Unknown"),
+    );
+    let refused = apply(&mut svc);
+    assert_ne!(refused.0, 0);
+    assert!(String::from_utf8_lossy(&refused.2).contains("ambiguous scheduler attempt order"));
+    assert_eq!(f.rows(file).len(), 9);
+
+    // An omitted array detail is not proof of extra independent usage.
+    f.write(
+        file,
+        br#"{"job_id":"7","cluster":"X","submit":"s","tasks_omitted":1,"usage":{"gpu_hours":2}}
+{"job_id":"7_1","cluster":"X","submit":"s","usage":{"gpu_hours":1}}
+{"job_id":"7_1","cluster":"Y","submit":"s","usage":{"gpu_hours":3}}
+"#,
+    );
+    assert_eq!(all(), Some(5.));
+    let report = usage::summary(&f.0.join(file), None).unwrap();
+    assert_eq!(s(&report, "unattributed_jobs"), "1");
+}
+
 #[test]
 fn requeue_unknown_queries_deadlines_and_cancellation() {
     let f = Fixture::new();
@@ -827,6 +1049,8 @@ fn submission_stream_exact_argv_and_git_fingerprints() {
     assert_eq!(recorded.code, 0);
     assert!(out.starts_with(b"Submitted batch job 123"));
     assert_eq!(s(&recorded.row, "slurm_job_id"), "123");
+    assert_eq!(s(&recorded.row, "slurm_allocation_job_id"), "9000");
+    assert_eq!(s(&recorded.row, "slurm_submitted_job_id"), "123");
     assert_eq!(s(&recorded.row, "git_sha"), "aaaaaaa");
     assert_eq!(s(&recorded.row, "dirty_hash"), hash(b"staged-diff")[..16]);
     assert!(
@@ -849,6 +1073,34 @@ fn submission_stream_exact_argv_and_git_fingerprints() {
         ),
         ""
     );
+    let submitted = execute(
+        &["--".into(), "sbatch".into(), "--parsable".into()],
+        &c,
+        &mut svc,
+        &mut out,
+        &mut err,
+    )
+    .unwrap();
+    assert_eq!(s(&submitted.row, "slurm_cluster"), "other");
+    assert_eq!(s(&submitted.row, "slurm_job_id"), "123");
+    for script in [
+        "echo 123; exit 7",
+        "echo 123; echo 124",
+        "echo 123 >&2",
+        "echo unrelated; echo 123",
+    ] {
+        f.executable("bin/sbatch", &format!("#!/bin/sh\n{script}\n"));
+        let r = execute(
+            &["--".into(), "sbatch".into()],
+            &c,
+            &mut svc,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert_eq!(s(&r.row, "slurm_job_id"), "");
+        assert_eq!(s(&r.row, "slurm_allocation_job_id"), "9000");
+    }
     f.executable("bin/git","#!/bin/sh\ncase \"$*\" in *--show-toplevel) pwd -P;; 'rev-parse --git-dir') echo .git;; 'rev-parse --verify --quiet HEAD') exit 1;; 'status --porcelain --untracked-files=no') printf 'A  staged\\n';; 'diff --cached') printf index;; 'diff') printf worktree;; *) exit 128;; esac\n");
     assert_eq!(f.invoke("run-ledger", &["--", "true"], &c, &mut svc).0, 0);
     let rows = f.rows("docs/EXPERIMENTS.jsonl");

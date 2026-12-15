@@ -118,10 +118,6 @@ pub fn served_report(provider: &str, selector: &str) -> ServedReport {
 }
 
 const CYCLE: &str = "autopilot-cycle";
-const CANDIDATE_ROWS: [&str; 2] = [
-    "autopilot-candidate-review-reserved",
-    "autopilot-candidate-repair-reserved",
-];
 const PROVIDERS: [&str; 3] = ["codex", "claude", "antigravity"];
 const TUPLE_KEYS: [&str; 11] = [
     "tuple_id",
@@ -549,13 +545,6 @@ fn bound<'a>(rows: &'a [Value], owner: &str, operation: &str) -> Option<&'a Valu
     })
 }
 
-fn candidate_units(row: &Value) -> u64 {
-    row["budget_units"]
-        .as_u64()
-        .filter(|units| (1..=2).contains(units))
-        .unwrap_or(10)
-}
-
 /// Exact join for a mixed attempt: its reservation and the issued lease.
 pub(crate) fn bound_cycle(rows: &[Value], owner: &str, task: &Value) -> Option<u64> {
     let operation = task["mixed_operation_id"].as_str()?;
@@ -609,12 +598,8 @@ pub fn project_usage(
         let seats = WRITER_UNITS - 1;
         let actual = rows
             .iter()
-            .filter(|r| {
-                r["owner_id"] == owner
-                    && CANDIDATE_ROWS.contains(&value::text(r, "kind"))
-                    && r["binding"]["task_id"] == id
-            })
-            .map(candidate_units)
+            .filter(|r| r["owner_id"] == owner && r["binding"]["task_id"] == id)
+            .map(crate::candidate::reserved_units)
             .sum::<u64>();
         usage.spent_units += actual;
         usage.future_units += seats.saturating_sub(actual);
@@ -635,11 +620,9 @@ pub fn project_usage(
     usage.spent_units += rows
         .iter()
         .filter(|r| {
-            r["owner_id"] == owner
-                && CANDIDATE_ROWS.contains(&value::text(r, "kind"))
-                && !reserved.contains(value::text(&r["binding"], "task_id"))
+            r["owner_id"] == owner && !reserved.contains(value::text(&r["binding"], "task_id"))
         })
-        .map(candidate_units)
+        .map(crate::candidate::reserved_units)
         .sum::<u64>();
     for (id, task) in plan["tasks"].as_object().into_iter().flatten() {
         if task["state"] == "done" && !reserved.contains(id) {
@@ -891,7 +874,7 @@ pub(crate) fn reserve_writer(
         if let Err(decline) = reservation.admit_writer(&contract, &usage, &claim) {
             return declined(decline.code(), format!("{decline:?}"));
         }
-        let spent = crate::goal::spent_attempts(ctx)?;
+        let spent = crate::goal::spent_in(ctx, &rows);
         if spent >= max {
             return declined("cycles-exhausted", "goal lifetime cycle budget exhausted");
         }

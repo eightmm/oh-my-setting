@@ -8,7 +8,7 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const HELP: &str = include_str!("ledger-help.txt");
 pub fn root(ctx: &Context<'_>, cwd: &Path) -> Result<PathBuf> {
@@ -459,6 +459,34 @@ fn gate(
     Ok("passed")
 }
 
+/// Execution evidence is passed in-process. Only the pre-command identity
+/// goes through the bounded capture schema. A missing run stays missing.
+pub struct CompletedCapsule<'a> {
+    pub run_id: Option<&'a str>,
+    pub capture: &'a Json,
+    pub started_at: &'a str,
+    pub duration_s: u64,
+    pub execution: &'a process::Output,
+    pub metrics: Option<Result<Vec<u8>>>,
+}
+
+pub fn record_capsule(
+    args: &[OsString],
+    ctx: &Context<'_>,
+    services: &mut dyn Services,
+    err: &mut dyn Write,
+    capsule: CompletedCapsule<'_>,
+) -> Result<ExecutionRecord> {
+    record(
+        args,
+        ctx,
+        services,
+        &mut std::io::sink(),
+        err,
+        Some(capsule),
+    )
+}
+
 pub fn execute(
     args: &[OsString],
     ctx: &Context<'_>,
@@ -466,7 +494,21 @@ pub fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<ExecutionRecord> {
+    record(args, ctx, services, out, err, None)
+}
+
+fn record(
+    args: &[OsString],
+    ctx: &Context<'_>,
+    services: &mut dyn Services,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    mut capsule: Option<CompletedCapsule<'_>>,
+) -> Result<ExecutionRecord> {
     let o = options(args, ctx)?;
+    if capsule.is_some() && o.metrics.is_some() {
+        return Err(Error::usage("a completed capsule cannot reread metrics"));
+    }
     ctx.check()?;
     let metrics_max = if o.metrics.is_some() {
         let raw = ctx.setting("OMS_METRICS_MAX_BYTES");
@@ -479,7 +521,9 @@ pub fn execute(
     } else {
         65536
     };
-    let override_status = if let Some(v) = ctx
+    let override_status = if let Some(c) = &capsule {
+        Some(c.execution.code.to_string())
+    } else if let Some(v) = ctx
         .variable("OMS_RUN_LEDGER_STATUS_OVERRIDE")
         .filter(|v| !v.is_empty())
     {
@@ -502,7 +546,9 @@ pub fn execute(
     } else {
         None
     };
-    let capture = if let Some(raw) = ctx.variable("OMS_RUN_LEDGER_CAPTURED") {
+    let capture = if let Some(c) = &capsule {
+        Some(copy(c.capture))
+    } else if let Some(raw) = ctx.variable("OMS_RUN_LEDGER_CAPTURED") {
         if override_status.is_none() {
             return Err(Error::usage(
                 "captured metadata is only valid for a completed capsule companion",
@@ -523,7 +569,10 @@ pub fn execute(
     if journal_enabled(ctx) {
         require(services, Service::Journal, "journal")?;
     }
-    let run_id = effective_run(ctx, &repo)?;
+    let run_id = match &capsule {
+        Some(c) => c.run_id.unwrap_or_default().to_owned(),
+        None => effective_run(ctx, &repo)?,
+    };
     if !run_id.is_empty() {
         require(services, Service::RunLink, "run-link")?;
     }
@@ -539,7 +588,9 @@ pub fn execute(
         }
         Ok(())
     })?;
-    if let Some(row) = duplicate {
+    if let Some(row) = duplicate
+        && capsule.is_none()
+    {
         let result = if get(&row, "exit").is_none_or(|v| matches!(v, Json::Null)) {
             "started (unfinished)".into()
         } else {
@@ -635,20 +686,27 @@ pub fn execute(
         store::append(ctx, &ledger, &row)?;
         remove(&mut row, "status");
     }
-    let started = SystemTime::now();
-    let result = if let Some(status) = &override_status {
+    let (code, duration, submitted, cluster_name) = if let Some(c) = &capsule {
+        put(&mut row, "started_at", string(c.started_at));
+        (
+            c.execution.code,
+            c.duration_s,
+            c.execution.submitted.clone(),
+            c.execution.submitted_cluster_name.clone(),
+        )
+    } else if let Some(status) = &override_status {
         let code = status.parse::<i64>().map(|n| (n % 256) as i32).unwrap_or(2);
-        process::Output {
-            code,
-            bytes: vec![],
-            stderr: vec![],
-            hash: String::new(),
-            submitted: String::new(),
-        }
+        (code, 0, String::new(), String::new())
     } else {
-        process::execute(ctx, &o.command, false, 0, ctx.command_timeout, out, err)?
+        let started = Instant::now();
+        let result = process::execute(ctx, &o.command, false, 0, ctx.command_timeout, out, err)?;
+        (
+            result.code,
+            started.elapsed().as_secs(),
+            result.submitted,
+            result.submitted_cluster_name,
+        )
     };
-    let code = result.code;
     put(
         &mut row,
         "exit",
@@ -656,46 +714,61 @@ pub fn execute(
             .map(Json::Number)
             .unwrap_or_else(|| num(code)),
     );
-    put(
-        &mut row,
-        "duration_s",
-        num(started.elapsed().unwrap_or_default().as_secs()),
-    );
-    if submission {
-        put(&mut row, "slurm_job_id", string(result.submitted));
+    put(&mut row, "duration_s", num(duration));
+    let allocation = ctx.setting("SLURM_JOB_ID");
+    if !allocation.is_empty() {
+        put(&mut row, "slurm_allocation_job_id", string(&allocation));
     }
-    if let Some(path) = o.metrics {
-        let path = store::absolute(&ctx.cwd, &path);
-        match store::safe_read_in(&path, metrics_max, false, &ctx.cwd)
-            .and_then(|b| metrics::sanitize(&b))
-        {
-            Ok(Some(v)) => {
-                if sensitive(ctx, &encode(&v, false, true)?)? {
-                    writeln!(
-                        err,
-                        "ledger: metrics omitted because they contain sensitive-looking content"
-                    )?;
-                } else {
-                    put(&mut row, "metrics", v);
-                }
-            }
-            Ok(None) => (),
-            Err(e) if e.message.contains("InputTooLarge") => writeln!(
-                err,
-                "ledger: metrics file exceeds {metrics_max}B; row recorded without metrics"
-            )?,
-            Err(e) if e.message.contains("Missing") => writeln!(
-                err,
-                "ledger: metrics file not found; row recorded without metrics"
-            )?,
-            Err(e) => {
-                writeln!(
-                    err,
-                    "ledger: metrics file unreadable ({}); row recorded without metrics",
-                    e.message
-                )?;
-            }
+    if submission {
+        put(&mut row, "slurm_job_id", string(&submitted));
+        if !submitted.is_empty() {
+            put(&mut row, "slurm_submitted_job_id", string(submitted));
         }
+    }
+    let cluster_name = if submission {
+        cluster_name
+    } else {
+        ctx.setting("SLURM_CLUSTER_NAME")
+    };
+    if !cluster_name.is_empty() {
+        put(&mut row, "slurm_cluster", string(cluster_name));
+    }
+    let snapshot = match &mut capsule {
+        Some(c) => c.metrics.take(),
+        None => o.metrics.map(|path| {
+            store::safe_read_in(
+                &store::absolute(&ctx.cwd, &path),
+                metrics_max,
+                false,
+                &ctx.cwd,
+            )
+        }),
+    };
+    if let Some(snapshot) = snapshot {
+        let status = match snapshot {
+            Err(e) => metrics::read_status(&e),
+            Ok(bytes) => match metrics::sanitize(&bytes) {
+                Err(_) => "invalid",
+                Ok(None) => "no_scalars",
+                Ok(Some(v)) if sensitive(ctx, &encode(&v, false, true)?)? => "sensitive",
+                Ok(Some(v)) => {
+                    put(&mut row, "metrics", v);
+                    "recorded"
+                }
+            },
+        };
+        if status != "recorded" {
+            let reason = match status {
+                "too_large" => "file exceeds the byte limit",
+                "missing" => "file not found",
+                "sensitive" => "sensitive-looking content",
+                "invalid" => "invalid JSON object",
+                "no_scalars" => "no supported scalar values",
+                _ => "file unreadable",
+            };
+            writeln!(err, "ledger: metrics omitted ({reason})")?;
+        }
+        put(&mut row, "metrics_status", string(status));
     }
     if let Some(capture) = capture {
         metrics::attach_capture(&mut row, &capture)?;

@@ -1058,10 +1058,8 @@ with exit 2.
 
 `SessionStart` intentionally does no graph work. Project-graph readers call
 `ensure` lazily; `project ensure` is also available explicitly. Session hooks
-never run an execution-graph comparison. The regenerable `.oms/project-graph/`
-cache and historical `.oms/graph/shadow.jsonl` ledger are ambient to the
-[native state inventory](../crates/oms-command-state/src/inventory.rs). Graph
-runs, events and projections remain in the state inventory.
+never run an execution-graph comparison. The `.oms/project-graph/` cache is
+regenerable. Execution graph runs, events and projections are stored separately.
 
 ## Retired comparison diagnostic
 

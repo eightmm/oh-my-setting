@@ -43,18 +43,14 @@ impl From<oms_command_plan::Error> for Hold {
     }
 }
 
-pub(crate) fn spent(rows: &[Value], owner: &Value) -> u64 {
-    rows.iter()
-        .filter(|row| {
-            row["owner_id"] == *owner && matches!(value::text(row, "kind"), REVIEW | REPAIR)
-        })
-        .map(|row| {
-            row["budget_units"]
-                .as_u64()
-                .filter(|units| (1..=2).contains(units))
-                .unwrap_or(10)
-        })
-        .sum()
+pub(crate) fn reserved_units(row: &Value) -> u64 {
+    if !matches!(value::text(row, "kind"), REVIEW | REPAIR) {
+        return 0;
+    }
+    row["budget_units"]
+        .as_u64()
+        .filter(|units| (1..=2).contains(units))
+        .unwrap_or(10)
 }
 
 fn receipt(ctx: &Context<'_>) -> Result<Value> {
@@ -112,7 +108,7 @@ fn reserve(
 }
 
 fn require_budget(ctx: &Context<'_>, receipt: &Value, units: u64) -> std::result::Result<(), Hold> {
-    if crate::goal::spent_attempts(ctx)?.saturating_add(units)
+    if crate::goal::spent_in(ctx, &ctx.rows(PROGRESS)?).saturating_add(units)
         > receipt["contract"]["max_cycles"].as_u64().unwrap_or(0)
     {
         return Err(Hold {

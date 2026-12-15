@@ -1,6 +1,7 @@
 //! Native run-ledger and run-reconcile. The parent supplies shared service writers.
 #![forbid(unsafe_code)]
 mod ledger;
+pub use ledger::{CompletedCapsule, record_capsule};
 pub mod metrics;
 pub mod process;
 mod reconcile;

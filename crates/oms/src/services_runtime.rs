@@ -2284,6 +2284,7 @@ impl oms_runtime::Services for RuntimeServices<'_> {
         );
         let mut out = rvalue::object([("used", Value::Null)]);
         out.set("jobs_reconciled", report.get("jobs").clone())?;
+        out.set("unattributed_jobs", report.get("unattributed_jobs").clone())?;
         out.set("jobs_with_gpu_hours", report.get("gpu_hours_jobs").clone())?;
         if matches!(report.get("gpu_hours"), Value::Null) {
             out.set(

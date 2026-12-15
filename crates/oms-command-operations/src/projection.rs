@@ -1,6 +1,6 @@
+pub(crate) use crate::lifecycle::{state, terminal, transition};
 use crate::value::{V, add, obj};
 use chrono::{NaiveDate, NaiveDateTime};
-pub(crate) use oms_command_attempt_bundle::lifecycle::{state, terminal, transition};
 use oms_context::trace;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
@@ -460,4 +460,169 @@ impl Projection {
 }
 pub fn select<'a>(attempts: &'a BTreeMap<String, V>, id: &str) -> Option<&'a V> {
     attempts.get(&format!("s:{id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn row(extra: &str) -> V {
+        V::parse(format!(r#"{{"schema":1,"event_id":"e1","attempt_id":"a1","seq":1,"ts":"2026-01-01T00:00:00Z","event_type":"attempt.created","from_state":null,"to_state":"queued"{extra}}}"#).as_bytes()).unwrap()
+    }
+    #[test]
+    fn validates_unrelated_rows_and_every_field() {
+        for extra in [
+            r#", "refs":{"path":"../escape"}"#,
+            r#", "refs":{"path":"/absolute"}"#,
+            r#", "refs":{"path":"x\nline"}"#,
+            r#", "usage":{"tokens":-1}"#,
+            r#", "usage":{"tokens":true}"#,
+            r#", "usage":{"duration_ms":0.0}"#,
+            r#", "trace_id":"123""#,
+            r#", "expected_seq":0"#,
+            r#", "expected_state":"working""#,
+            r#", "reason_code":"Bad""#,
+            r#", "provider":"!""#,
+            r#", "traceparent":null"#,
+        ] {
+            assert!(project_values(&[row(extra)]).is_err(), "accepted {extra}");
+        }
+        let mut bad = row("");
+        bad.set("attempt_id", "other");
+        bad.set("seq", 2usize);
+        assert!(project_values(&[row(""), bad]).is_err());
+    }
+    #[test]
+    fn usage_refs_and_projection_are_lossless() {
+        let huge = "9".repeat(100);
+        let created = row(r#", "refs":{"text":"상대/경로"},"budget":{"data":"retained"}"#);
+        let mut usage = row("");
+        usage.set("event_id", "e2");
+        usage.set("event_type", "attempt.usage");
+        usage.set("seq", 2usize);
+        usage.set("usage", obj([("tokens", V::Num(huge.clone()))]));
+        usage.set("refs", obj([("other", "pointer".into())]));
+        let a = project_values(&[created, usage]).unwrap();
+        let a = select(&a, "a1").unwrap();
+        assert_eq!(a.get("usage").get("tokens"), &V::Num(huge));
+        assert_eq!(a.get("usage_reports").get("tokens"), &V::Num("1".into()));
+        assert_eq!(a.get("refs").get("text").text(), Some("상대/경로"));
+        assert_eq!(a.get("refs").get("other").text(), Some("pointer"));
+        assert_eq!(a.get("budget").get("data").text(), Some("retained"));
+    }
+    #[test]
+    fn each_transition_is_enforced() {
+        let states = [
+            "queued",
+            "starting",
+            "working",
+            "waiting_input",
+            "waiting_approval",
+            "verifying",
+            "review",
+            "blocked",
+            "done",
+            "failed",
+            "cancelled",
+            "timed_out",
+            "abandoned",
+        ];
+        // Reach each nonterminal state with canonical transitions, then try every destination.
+        for old in states {
+            let path: Vec<&str> = match old {
+                "queued" => vec![],
+                "starting" => vec!["starting"],
+                "working" => vec!["starting", "working"],
+                "waiting_input" | "waiting_approval" | "verifying" | "review" => {
+                    vec!["starting", "working", old]
+                }
+                "blocked" => vec!["blocked"],
+                "done" => vec!["starting", "working", "review", "done"],
+                _ => vec![old],
+            };
+            for new in states {
+                let mut rows = vec![row("")];
+                let mut previous = "queued";
+                for (i, state) in path.iter().chain(std::iter::once(&new)).enumerate() {
+                    let mut r = row("");
+                    r.set("event_id", format!("e{}", i + 2));
+                    r.set("seq", i + 2);
+                    r.set("event_type", "attempt.state_changed");
+                    r.set("from_state", previous);
+                    r.set("to_state", *state);
+                    rows.push(r);
+                    previous = state;
+                }
+                assert_eq!(
+                    project_values(&rows).is_ok(),
+                    transition(old, new),
+                    "{old} -> {new}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn numeric_types_schema_and_legacy_timestamps() {
+        let empty = row(r#", "refs":"", "budget":"""#);
+        assert!(project_values(&[empty]).is_ok());
+        for v in [V::Bool(true), V::Num("1.0".into()), V::Num("1e0".into())] {
+            let mut r = row("");
+            r.set("schema", v);
+            assert!(project_values(&[r]).is_ok());
+        }
+        for seq in [
+            V::Bool(true),
+            V::Num("0".into()),
+            V::Num("1.0".into()),
+            V::Num("NaN".into()),
+            V::Num("9".repeat(160)),
+        ] {
+            let mut r = row("");
+            r.set("seq", seq);
+            assert!(project_values(&[r]).is_err());
+        }
+        let mut r = row("");
+        r.set("ts", "2026-1-1t0:0:0z");
+        assert!(project_values(&[r]).is_ok());
+        for ts in [
+            "0000-01-01T00:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2026-01-01T24:00:00Z",
+        ] {
+            let mut r = row("");
+            r.set("ts", ts);
+            assert!(project_values(&[r]).is_err());
+        }
+    }
+    #[test]
+    fn ref_and_trace_edges() {
+        for n in [0, 240] {
+            let mut r = row("");
+            r.set("refs", obj([("path", V::from("한".repeat(n)))]));
+            assert!(project_values(&[r]).is_ok());
+        }
+        let mut r = row("");
+        r.set("refs", obj([("path", V::from("x".repeat(241)))]));
+        assert!(project_values(&[r]).is_err());
+        let mut r = row("");
+        r.set("trace_id", "1".repeat(32));
+        r.set("span_id", "1".repeat(16));
+        assert!(project_values(&[r.clone()]).is_ok());
+        r.set("parent_span_id", V::Null);
+        assert!(project_values(&[r.clone()]).is_ok());
+        r.set("trace_flags", "00");
+        assert!(project_values(&[r.clone()]).is_ok());
+        for (key, value) in [
+            ("trace_flags", V::Null),
+            ("trace_flags", "0F".into()),
+            ("parent_span_id", V::from("A".repeat(16))),
+            ("parent_span_id", 1usize.into()),
+            ("span_id", V::from("0".repeat(16))),
+        ] {
+            let mut bad = r.clone();
+            bad.set(key, value);
+            assert!(project_values(&[bad]).is_err(), "accepted {key}");
+        }
+        r.set("trace_id", "0".repeat(32));
+        assert!(project_values(&[r]).is_err());
+    }
 }

@@ -4,8 +4,8 @@ use oms_command_intake::{
     BindingDecision, BindingFlagSpec, CREATED_THOUGHT_CALLER_KEY, CreateDeliveryOutcome,
     ENV_ACCESS_CRED, ENV_LINEAR_API_URL, ENV_WEBHOOK_CRED, EndpointUrl, EnvVarSpec,
     FIRST_THOUGHT_BODY, LINEAR_INTAKE_PATH, LinearSource, OutboundAck, OutboundReply,
-    PayloadDecision, REFUSED_CONTENT_ERROR_BODY, ROOM_TEXT_LIMIT, ReplyConfig, RequestHeaders,
-    RoomDelivery, Route, SOURCE_LINEAR, SecretStore, SecretValue, ServeConfig, ServerHandle,
+    PayloadDecision, PreparedServer, REFUSED_CONTENT_ERROR_BODY, ROOM_TEXT_LIMIT, ReplyConfig,
+    RequestHeaders, RoomDelivery, Route, SOURCE_LINEAR, SecretStore, SecretValue, ServeConfig,
     SessionConfig, SignatureInput, Source, TIMESTAMP_WINDOW_MS, TransportError,
     UNROUTED_ERROR_BODY, UNTRUSTED_HEADER, WorkRequest, WorkRequestKind, created_message_id,
     derive_delivery_id, execute_session, hmac_sha256_hex, intake_path, prompted_message_id,
@@ -613,6 +613,62 @@ fn post_signed_linear_webhook(addr: SocketAddr, sig_val: &str, payload: &Value) 
         ],
         &raw,
     )
+}
+
+/// In-process background server handle for fixture tests using `oms_command_room::LocalServices`.
+struct ServerHandle {
+    local_addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    join: Option<JoinHandle<Vec<u8>>>,
+}
+
+impl ServerHandle {
+    fn spawn(cfg: ServeConfig) -> Result<Self, String> {
+        Self::spawn_with_ack_window(cfg, oms_command_intake::serve::ACK_WINDOW)
+    }
+
+    fn spawn_with_ack_window(cfg: ServeConfig, ack_window: Duration) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let prepared = PreparedServer::bind(cfg, &oms_command_room::LocalServices, &stop)?
+            .with_ack_window(ack_window);
+        let local_addr = prepared.local_addr();
+        let worker_stop = Arc::clone(&stop);
+        let join = thread::spawn(move || {
+            let mut logs = Vec::new();
+            let _ = prepared.serve_until_stopped(
+                &oms_command_room::LocalServices,
+                &worker_stop,
+                &mut logs,
+            );
+            logs
+        });
+        Ok(Self {
+            local_addr,
+            stop,
+            join: Some(join),
+        })
+    }
+
+    fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    fn shutdown(mut self) -> Vec<u8> {
+        self.stop.store(true, Ordering::Release);
+        self.join
+            .take()
+            .and_then(|j| j.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
 }
 
 #[test]

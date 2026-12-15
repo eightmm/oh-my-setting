@@ -2,7 +2,6 @@
 members = [
     "crates/oms",
     "crates/oms-bootstrap",
-    "crates/oms-command-attempt-bundle",
     "crates/oms-command-autonomy",
     "crates/oms-command-experiment",
     "crates/oms-command-failure",

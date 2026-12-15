@@ -199,9 +199,6 @@ pub fn run_with_services(
 ) -> (i32, Vec<u8>, Vec<u8>) {
     cli::run(args, default_repo, interrupted, services)
 }
-pub fn owns(_args: &[std::ffi::OsString]) -> bool {
-    true
-}
 pub use carry::{CarryPlan, CarryWrite, carry_plan, successor_id};
 pub use relay::{
     RELAY_MAX_PENDING, RELAY_MAX_RATE, RELAY_MAX_REQUEST, RELAY_MAX_SCAN_ENTRIES, RELAY_RATE_WINDOW,

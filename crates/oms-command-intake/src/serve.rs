@@ -22,7 +22,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8787";
@@ -319,10 +319,6 @@ impl PreparedServer {
         self.local_addr
     }
 
-    pub fn route_path(&self) -> &str {
-        &self.route_path
-    }
-
     pub fn serve_until_stopped(
         self,
         room_services: &dyn RoomServices,
@@ -433,69 +429,6 @@ impl PreparedServer {
             flush_worker_logs(&log_rx, stderr);
             loop_res
         })
-    }
-}
-
-/// In-process background server handle for fixture tests using `oms_command_room::LocalServices`.
-pub struct ServerHandle {
-    local_addr: SocketAddr,
-    route_path: String,
-    stop: Arc<AtomicBool>,
-    join: Option<JoinHandle<Vec<u8>>>,
-}
-
-impl ServerHandle {
-    pub fn spawn(cfg: ServeConfig) -> Result<Self, String> {
-        Self::spawn_with_ack_window(cfg, ACK_WINDOW)
-    }
-
-    pub fn spawn_with_ack_window(cfg: ServeConfig, ack_window: Duration) -> Result<Self, String> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let prepared = PreparedServer::bind(cfg, &oms_command_room::LocalServices, &stop)?
-            .with_ack_window(ack_window);
-        let local_addr = prepared.local_addr();
-        let route_path = prepared.route_path().to_owned();
-        let worker_stop = Arc::clone(&stop);
-        let join = thread::spawn(move || {
-            let mut logs = Vec::new();
-            let _ = prepared.serve_until_stopped(
-                &oms_command_room::LocalServices,
-                &worker_stop,
-                &mut logs,
-            );
-            logs
-        });
-        Ok(Self {
-            local_addr,
-            route_path,
-            stop,
-            join: Some(join),
-        })
-    }
-
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
-    }
-
-    pub fn intake_url(&self) -> String {
-        format!("http://{}{}", self.local_addr, self.route_path)
-    }
-
-    pub fn shutdown(mut self) -> Vec<u8> {
-        self.stop.store(true, Ordering::Release);
-        self.join
-            .take()
-            .and_then(|j| j.join().ok())
-            .unwrap_or_default()
-    }
-}
-
-impl Drop for ServerHandle {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
     }
 }
 

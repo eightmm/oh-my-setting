@@ -1,10 +1,12 @@
 //! Bounded pure parsers for Antigravity (`agy`) lead and child JSONL transcripts.
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), allow(dead_code))]
 
+pub(crate) use crate::agy_child_chat::AgyChildLocator;
 #[cfg(test)]
 use crate::native_children::TASK_PREFIX;
-use crate::native_children::{chat_tail, has_task_marker, request_turn};
+use crate::native_children::{
+    LEAD_ROW_BUDGET, SPAWN_BUDGET, TOOL_BATCH_LIMIT, chat_tail, has_task_marker, request_turn,
+};
 use crate::text;
 use oms_panel_core::{Value, decode, digest};
 use serde_json::Map;
@@ -13,11 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(crate) const LEAD_BYTE_BUDGET: usize = 4 * 1024 * 1024;
 pub(crate) const CHILD_BYTE_BUDGET: usize = 1024 * 1024;
 pub(crate) const LINE_BYTE_LIMIT: usize = 256 * 1024;
-pub(crate) const LEAD_ROW_BUDGET: usize = 4096;
 pub(crate) const CHILD_ROW_BUDGET: usize = 2048;
-pub(crate) const TOOL_BATCH_LIMIT: usize = 64;
 pub(crate) const WORKSPACE_URI_LIMIT: usize = 8;
-pub(crate) const SPAWN_BUDGET: usize = 64;
 pub(crate) const USAGE_SUFFIX_BUDGET: usize = 64 * 1024;
 const USAGE_ROW_BUDGET: usize = 256;
 
@@ -173,17 +172,6 @@ impl AgyRecordedSetup {
     }
 }
 
-/// Opaque identity binding a proven AGY child to its Turn and `sha256(Prompt)` boundary.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct AgyChildLocator {
-    pub(crate) lead_id: String,
-    pub(crate) turn: String,
-    pub(crate) child_id: String,
-    pub(crate) spawn_step: u64,
-    pub(crate) result_step: u64,
-    pub(crate) boundary: String,
-}
-
 /// Active managed Turn and directly attributed child locators from a lead transcript.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct AgyLeadScan {
@@ -215,6 +203,7 @@ pub(crate) fn scan_lead_turn(
     .ok()
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn scan_selected_lead_turn(
     parent_jsonl: &[u8],
     parent_recent: bool,
@@ -234,6 +223,7 @@ pub(crate) fn scan_selected_lead_turn(
     .ok()
 }
 
+#[cfg(test)]
 /// Re-verifies parent Turn ownership and extracts bounded, redacted child replies.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn extract_child_chat(
@@ -354,7 +344,7 @@ fn opt<'a>(v: &'a Value, k: &str) -> Option<&'a Value> {
 fn lhex(b: u8) -> bool {
     matches!(b, b'0'..=b'9' | b'a'..=b'f')
 }
-fn is_uuid(s: &str) -> bool {
+pub(crate) fn is_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| {
             if [8, 13, 18, 23].contains(&i) {
@@ -364,7 +354,7 @@ fn is_uuid(s: &str) -> bool {
             }
         })
 }
-fn is_turn(s: &str) -> bool {
+pub(crate) fn is_turn(s: &str) -> bool {
     s.len() == 20 && s.bytes().all(lhex)
 }
 fn valid_uri(uri: &str) -> bool {
@@ -1183,6 +1173,7 @@ fn child_replies_stage(child: &[u8], recent: bool, exp: &AgyChildLocator) -> Sta
     chat_tail(&replies.join("\n\n")).ok_or("no-reply")
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn extract_child_chat_stage(
     p: &[u8],

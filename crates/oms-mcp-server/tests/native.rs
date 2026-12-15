@@ -276,6 +276,12 @@ fn run_dir(repo: &Path, op: &str, meta: Value, status: Option<&str>) -> PathBuf 
     }
     p
 }
+// Match the owner's atomic publication. A parked reader treats an empty status as failure.
+fn publish_success(dir: &Path) {
+    let pending = dir.join(".pending-status");
+    std::fs::write(&pending, b"0\n").unwrap();
+    std::fs::rename(pending, dir.join("status")).unwrap();
+}
 fn record(source: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(source.join("last-call.json")).unwrap()).unwrap()
 }
@@ -3059,7 +3065,7 @@ fn desktop_lead_conversations() {
         "unavailable"
     );
     assert_eq!(runs(), 3);
-    std::fs::write(dir.join("status"), "0\n").unwrap();
+    publish_success(&dir);
     std::fs::write(
         dir.join("answers/fixture.md"),
         "## Output\nfixture answer\n## Exit\n0\n",
@@ -8302,6 +8308,156 @@ fn request_cancellation() {
     let send = |client: &mut Client, message: &Value| {
         client.raw(format!("{message}\n").as_bytes());
     };
+    for many in [false, true] {
+        let t = Temp::new();
+        let source = t.source();
+        let repo = t.repo();
+        let op = "consult-20200101T000000Z-deadbeef";
+        let dir = run_dir(&repo, op, json!({"cancellation_supported":true}), None);
+        let mut client = Client::new(&source, &repo, false, true, false);
+        let args = if many {
+            json!({"ids":[op],"wait_seconds":50})
+        } else {
+            json!({"operation":op,"wait_seconds":50})
+        };
+        let read = json!({"jsonrpc":"2.0","id":"hold","method":"tools/call","params":{"name":"oms_peer_result","arguments":args}});
+        send(&mut client, &read);
+
+        // The operation cannot finish until the fixture writes status below.
+        let task = json!({"taskId":op,"_meta":modern()});
+        assert_eq!(
+            client.call("tasks/cancel", task.clone())["result"],
+            json!({"resultType":"complete"})
+        );
+        assert!(dir.join("cancel-request.json").is_file());
+        assert_eq!(
+            client.call("tasks/get", task.clone())["result"]["cancellation"]["state"],
+            "requested"
+        );
+        send(&mut client, &read);
+        assert_eq!(client.read()["error"]["code"], -32600);
+        publish_success(&dir);
+        let response = client.read();
+        assert_eq!(response["id"], "hold");
+        let snapshot = payload(&response);
+        let result = if many { &snapshot["result"] } else { &snapshot };
+        assert_eq!(result["exit"], 0);
+        assert_eq!(
+            client.call("tasks/get", task)["result"]["status"],
+            "completed"
+        );
+        assert!(!source.join("last-call.json").exists());
+    }
+    {
+        let t = Temp::new();
+        let source = t.source();
+        let repo = t.repo();
+        let op = "consult-20200101T000000Z-deadbeef";
+        let dir = run_dir(&repo, op, json!({"cancellation_supported":true}), None);
+        let mut client = Client::new(&source, &repo, false, true, false);
+        client.call("initialize", json!({"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}));
+        let task = json!({"taskId":op,"_meta":modern()});
+        let mut read = json!({"jsonrpc":"2.0","id":"waiting","method":"tools/call","params":{"name":"oms_peer_result","arguments":{"operation":op,"wait_seconds":50}}});
+        // The snapshot preceding the wait must run exactly once. A surviving
+        // batch member provides a barrier for reusing the cancelled RPC ID.
+        fixture_settings(
+            &source,
+            json!({"recordAll":true,"stdout":json!({"schema":1,"kind":"oms-panel-snapshot","dashboard":{"scope":"repository","project":"demo","active":null,"activeAttempts":[],"attention":[]}}).to_string()}),
+        );
+        send(
+            &mut client,
+            &json!([
+               {"jsonrpc":"2.0","id":"prior","method":"tools/call","params":{"name":"oms_panel_snapshot","arguments":{}}},
+               read,
+               {"jsonrpc":"2.0","id":"later","method":"ping"}
+            ]),
+        );
+        assert_eq!(
+            client.call("tasks/get", task.clone())["result"]["status"],
+            "working"
+        );
+        send(
+            &mut client,
+            &json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"waiting"}}),
+        );
+        let reply = client.read();
+        assert_eq!(reply.as_array().unwrap().len(), 2);
+        assert_eq!(reply[0]["id"], "prior");
+        assert_eq!(reply[1]["id"], "later");
+        assert_eq!(
+            std::fs::read_to_string(source.join("call-log.jsonl"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        send(
+            &mut client,
+            &json!({"jsonrpc":"2.0","id":"waiting","method":"ping"}),
+        );
+        assert_eq!(client.read()["id"], "waiting");
+        assert!(!dir.join("cancel-request.json").exists());
+
+        // Resuming a read cannot follow a moved link to another checkout
+        // with a matching legacy ID.
+        let alias = t.0.join("alias");
+        let other = t.0.join("other");
+        run_dir(&other, op, json!({}), Some("7\n"));
+        std::os::unix::fs::symlink(&repo, &alias).unwrap();
+        let mut linked = read.clone();
+        linked["params"]["arguments"]["repo"] = json!(alias);
+        send(&mut client, &linked);
+        assert_eq!(
+            client.call("tasks/get", task.clone())["result"]["status"],
+            "working"
+        );
+        let replacement = t.0.join("replacement");
+        std::os::unix::fs::symlink(other, &replacement).unwrap();
+        std::fs::rename(replacement, alias).unwrap();
+        bad(&client.read(), "repository changed");
+
+        // A parked read consumes one of the original nine admission slots.
+        send(&mut client, &read);
+        assert_eq!(
+            client.call("tasks/get", task)["result"]["status"],
+            "working"
+        );
+        for i in 10..19 {
+            read["id"] = json!(i);
+            send(&mut client, &read);
+        }
+        let full = client.read();
+        assert_eq!(full["id"], 18);
+        assert_eq!(full["error"]["code"], -32000);
+        publish_success(&dir);
+        let mut ids = Vec::new();
+        for _ in 0..9 {
+            let reply = client.read();
+            assert_eq!(payload(&reply)["exit"], 0);
+            ids.push(reply["id"].clone());
+        }
+        assert!(ids.contains(&json!("waiting")));
+        assert!((10..18).all(|id| ids.contains(&json!(id))));
+
+        // EOF drains accepted reads as snapshots, without cancelling tasks.
+        let open = "consult-20200101T000001Z-deadbeef";
+        let active = run_dir(&repo, open, json!({"cancellation_supported":true}), None);
+        read["params"]["arguments"] = json!({"ids":[open],"wait_seconds":50});
+        let stop = AtomicBool::new(false);
+        let server =
+            Server::new(&source, &repo, &stop, pinned(&source, config(false, true))).unwrap();
+        let mut response = Vec::new();
+        let input = format!("{read}\n");
+        let started = Instant::now();
+        server
+            .serve_connection(&mut input.as_bytes(), &mut response, None)
+            .unwrap();
+        assert!(started.elapsed() < timeout().min(Duration::from_secs(10)));
+        let reply = payload(&serde_json::from_slice(&response).unwrap());
+        assert!(reply["result"].is_null());
+        assert_eq!(reply["remaining_ids"], json!([open]));
+        assert!(!active.join("cancel-request.json").exists());
+    }
     for profile in ["core", "full", "chatgpt-panel", "mcp-app"] {
         for batch in [false, true] {
             let t = Temp::new();
@@ -9607,10 +9763,12 @@ fn peer_result_many() {
     let ids = json!([first, second]);
     let timed_out = payload(&c.tool("oms_peer_result", json!({"ids":ids,"wait_seconds":1})));
     assert_eq!(timed_out["pending_ids"], ids);
+    assert_eq!(timed_out["remaining_ids"], ids);
+    assert!(timed_out.get("id").is_none());
     assert!(timed_out["result"].is_null());
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
-        std::fs::write(second_dir.join("status"), "0\n").unwrap();
+        publish_success(&second_dir);
     });
     let result = c.tool("oms_peer_result", json!({"ids":ids,"wait_seconds":5}));
     writer.join().unwrap();
@@ -9619,12 +9777,53 @@ fn peer_result_many() {
     assert_eq!(result["id"], second);
     assert_eq!(result["result"]["status"], "done");
     assert_eq!(result["pending_ids"], json!([first]));
-    std::fs::write(first_dir.join("status"), "0\n").unwrap();
+    publish_success(&first_dir);
     let start = Instant::now();
     let result = c.tool("oms_peer_result", json!({"ids":ids,"wait_seconds":5}));
     assert!(start.elapsed() < Duration::from_secs(3));
     good(&result);
     assert_eq!(payload(&result)["pending_ids"], json!([]));
+    assert_eq!(payload(&result)["remaining_ids"], json!([second]));
+
+    let failed = "consult-20200101T000000Z-baddadda";
+    let running = "consult-20200101T000000Z-c0000000";
+    run_dir(&repo, failed, json!({}), Some("7\n"));
+    let active = run_dir(&repo, running, json!({}), None);
+    let page = payload(&c.tool(
+        "oms_peer_result",
+        json!({"ids":[first,failed,first,running,failed,running]}),
+    ));
+    assert_eq!(page["id"], first);
+    assert_eq!(page["pending_ids"], json!([running]));
+    assert_eq!(page["remaining_ids"], json!([failed, running]));
+    let result = c.tool("oms_peer_result", json!({"ids":page["remaining_ids"]}));
+    assert_eq!(result["result"]["isError"], true);
+    let page = payload(&result);
+    assert_eq!(page["id"], failed);
+    assert_eq!(page["result"]["exit"], 7);
+    assert_eq!(page["pending_ids"], json!([running]));
+    assert_eq!(page["remaining_ids"], json!([running]));
+    let page = payload(&c.tool("oms_peer_result", json!({"ids":page["remaining_ids"]})));
+    assert_eq!(
+        page,
+        json!({"pending_ids":[running],"remaining_ids":[running],"result":null})
+    );
+    publish_success(&active);
+    let page = payload(&c.tool("oms_peer_result", json!({"ids":page["remaining_ids"]})));
+    assert_eq!(page["id"], running);
+    assert_eq!(page["remaining_ids"], json!([]));
+    assert_eq!(page["pending_ids"], json!([]));
+    let other = "consult-20200101T000000Z-11111111111111111111111111111111";
+    run_dir(
+        &repo,
+        other,
+        json!({"operation":other,"task_session":"0".repeat(64)}),
+        Some("0\n"),
+    );
+    let denied = c.tool("oms_peer_result", json!({"ids":[first,other]}));
+    bad(&denied, "unknown operation");
+    assert!(!denied.to_string().contains(first));
+    assert!(!source.join("last-call.json").exists());
     let foreign_repo = t.0.join("foreign");
     std::fs::create_dir(&foreign_repo).unwrap();
     let foreign = "consult-20200101T000000Z-aaaaaaaa";
@@ -10911,7 +11110,7 @@ fn peer_detached_cancel() {
         }
         for arguments in [
             json!({"operation":op}),
-            json!({"ids":[op]}),
+            json!({"ids":[op],"wait_seconds":50}),
             json!({"thread":op}),
         ] {
             bad(
@@ -12418,7 +12617,7 @@ fn main() {
             .join(&args[3]);
         let owner_args: Vec<_> = args[1..].iter().map(|a| a.to_string_lossy()).collect();
         std::fs::write(dir.join("owner-args"), owner_args.join("\n")).unwrap();
-        std::fs::write(dir.join("status"), "0\n").unwrap();
+        publish_success(&dir);
         std::fs::write(dir.join("pid"), format!("{}\n", std::process::id())).unwrap();
         return;
     }

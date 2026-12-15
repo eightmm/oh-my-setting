@@ -10,7 +10,6 @@
 //! re-walks every traversed path and custody check after reading.
 
 #![forbid(unsafe_code)]
-#![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::BTreeMap;
 #[cfg(not(target_os = "linux"))]
@@ -18,6 +17,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 pub(crate) struct AgyBoardUsage {
+    #[cfg(all(target_os = "linux", test))]
+    pub(crate) locators: Vec<AgyChildChatLocator>,
     pub(crate) turn: String,
     pub(crate) rows: BTreeMap<String, serde_json::Value>,
     pub(crate) selected: Option<(String, serde_json::Value)>,
@@ -34,6 +35,17 @@ pub(crate) struct AgySelectedChild {
     pub(crate) participant: String,
 }
 
+/// Opaque identity binding a proven AGY child to its Turn and `sha256(Prompt)` boundary.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct AgyChildLocator {
+    pub(crate) lead_id: String,
+    pub(crate) turn: String,
+    pub(crate) child_id: String,
+    pub(crate) spawn_step: u64,
+    pub(crate) result_step: u64,
+    pub(crate) boundary: String,
+}
+
 /// Opaque identity binding a proven AGY child to its live lead process, lock,
 /// transcripts, and Phase B Turn boundary. No `Debug` derive: contains private facts.
 #[derive(Clone, PartialEq, Eq)]
@@ -41,7 +53,7 @@ pub(crate) struct AgyChildChatLocator {
     pub(crate) pid: u32,
     pub(crate) birth: String,
     pub(crate) app_root: PathBuf,
-    pub(crate) record: crate::agy_child_records::AgyChildLocator,
+    pub(crate) record: AgyChildLocator,
     pub(crate) lock: (rustix::fs::Dev, u64),
     pub(crate) lead: (rustix::fs::Dev, u64),
     pub(crate) lead_min_size: u64,
@@ -61,6 +73,7 @@ pub(crate) enum AgyChatOpen {
     Unavailable,
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn unsupported_open_selected(post_fence: impl FnOnce() -> bool) -> AgyChatOpen {
     if post_fence() {
         AgyChatOpen::Unbound
@@ -69,6 +82,7 @@ fn unsupported_open_selected(post_fence: impl FnOnce() -> bool) -> AgyChatOpen {
     }
 }
 
+#[cfg(any(not(target_os = "linux"), test))]
 fn unsupported_locator_current_fenced(post_fence: impl FnOnce() -> bool) -> bool {
     let _ = post_fence;
     false
@@ -126,7 +140,6 @@ pub(crate) fn agy_board_child_usage(
 }
 
 #[cfg(target_os = "linux")]
-#[allow(unused_imports)]
 pub(crate) use linux::{
     agy_board_child_usage, agy_locator_still_current_with_group, agy_open_selected_child_with_group,
 };
@@ -143,25 +156,25 @@ mod linux {
     use super::{
         AgyBoardUsage, AgyChatOpen, AgyChildChatLocator, AgySelectedChild, SelectedGroupProof,
     };
+    #[cfg(test)]
+    use crate::agy_child_records::extract_child_chat;
     use crate::agy_child_records::{
-        CHILD_BYTE_BUDGET, LEAD_BYTE_BUDGET, USAGE_SUFFIX_BUDGET, extract_child_chat,
-        extract_selected_child_chat_and_setup, format_selected_child_reader,
-        latest_child_response_usage, scan_lead_turn, scan_selected_lead_turn,
+        CHILD_BYTE_BUDGET, LEAD_BYTE_BUDGET, USAGE_SUFFIX_BUDGET,
+        extract_selected_child_chat_and_setup, format_selected_child_reader, is_turn,
+        is_uuid as is_uuid_lower_hex, latest_child_response_usage, scan_lead_turn,
+        scan_selected_lead_turn,
     };
-    use crate::agy_lead_custody::{AgyLeadCustody, agy_lead_custody};
-    use crate::claude_lead_usage::linux::{DIR, FILE, open_dir, unchanged};
+    use crate::agy_lead_custody::{AgyLeadCustody, Dir, Trail, agy_lead_custody, strict};
+    use crate::claude_lead_usage::linux::{DIR, unchanged};
     use crate::native_children::{AgyStrictWorkspaces, agy_dir_strict, participant_id};
     use oms_panel_core::native::reference::process::Owner;
     use oms_panel_core::terminals;
     use rustix::fs::{self, FileType, Mode, Stat};
     use rustix::process::{geteuid, getuid};
-    use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
-    use std::os::fd::OwnedFd;
     use std::path::Path;
-    use std::rc::Rc;
 
     const LOCK_FILE_LIMIT: u64 = 4096;
     const TRANSCRIPT_LIMIT: u64 = 1 << 30;
@@ -237,12 +250,6 @@ mod linux {
         if ok { Ok(()) } else { Err(stage) }
     }
 
-    fn is_turn(s: &str) -> bool {
-        s.len() == 20
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    }
-
     #[cfg(test)]
     pub(crate) fn agy_current_children(
         pid: u32,
@@ -254,6 +261,7 @@ mod linux {
         agy_current_children_stage(pid, birth, repo, expected_turn, painted).ok()
     }
 
+    #[cfg(test)]
     pub(crate) fn agy_child_chat_fenced(
         repo: &Path,
         turn: &str,
@@ -608,12 +616,14 @@ mod linux {
         uid: u32,
         expected_lock: (fs::Dev, u64),
     ) -> Stage<Dir> {
+        agy_dir_strict(&custody.app_root).ok_or("app-root")?;
         let app_dir = Dir::root(&custody.app_root, uid, "app-root")?;
         let presence_dir = app_dir.dir("presence", uid, "presence-dir")?;
         let (_, lock_stat) = presence_dir.file(
             &format!("{}.lock", custody.conversation_id),
             LOCK_FILE_LIMIT,
             uid,
+            true,
             "presence-lock",
         )?;
         gate(
@@ -678,125 +688,9 @@ mod linux {
         gate(proof.recheck(), "workspace-changed")
     }
 
-    fn strict(stat: &Stat, uid: u32) -> bool {
-        stat.st_uid == uid && stat.st_mode & 0o022 == 0
-    }
-
-    fn is_uuid_lower_hex(s: &str) -> bool {
-        let bytes = s.as_bytes();
-        bytes.len() == 36
-            && bytes.iter().enumerate().all(|(idx, &b)| match idx {
-                8 | 13 | 18 | 23 => b == b'-',
-                _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
-            })
-    }
-
-    #[derive(Default)]
-    struct Trail(Vec<(Vec<String>, bool, (fs::Dev, u64))>);
-
-    struct Dir {
-        fd: OwnedFd,
-        names: Vec<String>,
-        trail: Rc<RefCell<Trail>>,
-    }
-
-    impl Dir {
-        fn root(path: &Path, uid: u32, stage: &'static str) -> Stage<Self> {
-            let _ = agy_dir_strict(path).ok_or(stage)?;
-            let fd = open_dir(path).ok_or(stage)?;
-            Self::admit(fd, Vec::new(), Rc::default(), uid, stage)
-        }
-
-        fn dir(&self, name: &str, uid: u32, stage: &'static str) -> Stage<Self> {
-            gate(
-                !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
-                stage,
-            )?;
-            let fd = fs::openat(&self.fd, name, DIR, Mode::empty()).map_err(|_| stage)?;
-            let mut names = self.names.clone();
-            names.push(name.to_owned());
-            Self::admit(fd, names, Rc::clone(&self.trail), uid, stage)
-        }
-
-        fn admit(
-            fd: OwnedFd,
-            names: Vec<String>,
-            trail: Rc<RefCell<Trail>>,
-            uid: u32,
-            stage: &'static str,
-        ) -> Stage<Self> {
-            let stat = fs::fstat(&fd).map_err(|_| stage)?;
-            gate(
-                FileType::from_raw_mode(stat.st_mode) == FileType::Directory && strict(&stat, uid),
-                stage,
-            )?;
-            trail
-                .borrow_mut()
-                .0
-                .push((names.clone(), false, (stat.st_dev, stat.st_ino)));
-            Ok(Self { fd, names, trail })
-        }
-
-        fn file(
-            &self,
-            name: &str,
-            limit: u64,
-            uid: u32,
-            stage: &'static str,
-        ) -> Stage<(File, Stat)> {
-            gate(
-                !name.is_empty() && name != "." && name != ".." && !name.contains('/'),
-                stage,
-            )?;
-            let fd = fs::openat(&self.fd, name, FILE, Mode::empty()).map_err(|_| stage)?;
-            let stat = fs::fstat(&fd).map_err(|_| stage)?;
-            gate(
-                FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
-                    && stat.st_nlink == 1
-                    && strict(&stat, uid)
-                    && u64::try_from(stat.st_size).is_ok_and(|size| size <= limit),
-                stage,
-            )?;
-            let mut names = self.names.clone();
-            names.push(name.to_owned());
-            self.trail
-                .borrow_mut()
-                .0
-                .push((names, true, (stat.st_dev, stat.st_ino)));
-            Ok((File::from(fd), stat))
-        }
-    }
-
     fn same_names(app_root: &Path, uid: u32, trail: &Trail) -> Stage<()> {
-        let _ = agy_dir_strict(app_root).ok_or("path-changed")?;
-        let root = open_dir(app_root).ok_or("path-changed")?;
-        for (names, is_file, ident) in &trail.0 {
-            let mut fd = None;
-            for (depth, name) in names.iter().enumerate() {
-                let flags = if *is_file && depth + 1 == names.len() {
-                    FILE
-                } else {
-                    DIR
-                };
-                let next = fs::openat(fd.as_ref().unwrap_or(&root), name, flags, Mode::empty())
-                    .map_err(|_| "path-changed")?;
-                fd = Some(next);
-            }
-            let now = fs::fstat(fd.as_ref().unwrap_or(&root)).map_err(|_| "path-changed")?;
-            let expected_type = if *is_file {
-                FileType::RegularFile
-            } else {
-                FileType::Directory
-            };
-            gate(
-                FileType::from_raw_mode(now.st_mode) == expected_type
-                    && strict(&now, uid)
-                    && (!*is_file || now.st_nlink == 1)
-                    && (now.st_dev, now.st_ino) == *ident,
-                "path-changed",
-            )?;
-        }
-        Ok(())
+        agy_dir_strict(app_root).ok_or("path-changed")?;
+        crate::agy_lead_custody::same_names(app_root, uid, trail)
     }
 
     fn open_transcript(
@@ -811,7 +705,7 @@ mod linux {
             .dir(uuid, uid, stage)?
             .dir(".system_generated", uid, stage)?
             .dir("logs", uid, stage)?
-            .file("transcript_full.jsonl", limit, uid, stage);
+            .file("transcript_full.jsonl", limit, uid, true, stage);
         #[cfg(test)]
         if opened.is_ok() {
             TRANSCRIPT_OPENS.with(|n| n.set(n.get() + 1));
@@ -908,7 +802,6 @@ mod linux {
             selected,
         )
         .ok()
-        .map(|(_, usage)| usage)
     }
 
     #[cfg(test)]
@@ -934,7 +827,7 @@ mod linux {
             None,
         )
         .ok()
-        .map(|(locators, usage)| (usage.turn, locators, usage.rows))
+        .map(|usage| (usage.turn, usage.locators, usage.rows))
     }
 
     #[cfg(test)]
@@ -954,7 +847,7 @@ mod linux {
             None::<fn() -> bool>,
             None,
         )
-        .map(|(locators, usage)| (usage.turn, locators))
+        .map(|usage| (usage.turn, usage.locators))
     }
 
     fn agy_current_children_usage_stage(
@@ -965,7 +858,7 @@ mod linux {
         painted: &BTreeSet<String>,
         pane_current: Option<impl FnOnce() -> bool>,
         selected: SelectedGroupProof<'_>,
-    ) -> Stage<(Vec<AgyChildChatLocator>, AgyBoardUsage)> {
+    ) -> Stage<AgyBoardUsage> {
         gate(!painted.is_empty(), "no-painted")?;
         let (uid, owner) = verify_process(pid, birth)?;
         let custody = checked_lead_custody(pid, birth, repo).ok_or("custody")?;
@@ -1054,7 +947,6 @@ mod linux {
                 .or_default() += 1;
         }
 
-        let lead_min_size = u64::try_from(lead_stat.st_size).map_err(|_| "lead-read")?;
         let mut held_children = Vec::new();
         let records = scan
             .into_iter()
@@ -1084,10 +976,6 @@ mod linux {
                 app_dir.trail.borrow_mut().0.truncate(snap);
                 continue;
             };
-            let Ok(child_min_size) = u64::try_from(child_stat.st_size) else {
-                app_dir.trail.borrow_mut().0.truncate(snap);
-                continue;
-            };
             let response = if pane_current.is_some() {
                 read_child_suffix(&child_file, &child_stat)
                     .ok()
@@ -1095,19 +983,8 @@ mod linux {
             } else {
                 None
             };
-            let locator = AgyChildChatLocator {
-                pid,
-                birth: owner.birth.clone(),
-                app_root: custody.app_root.clone(),
-                record: rec,
-                lock: custody.lock,
-                lead: (lead_stat.st_dev, lead_stat.st_ino),
-                lead_min_size,
-                child: (child_stat.st_dev, child_stat.st_ino),
-                child_min_size,
-            };
             held_children.push((
-                locator,
+                rec,
                 participant,
                 response,
                 child_file,
@@ -1152,19 +1029,31 @@ mod linux {
             (&lead_file, &lead_stat),
             None,
         )?;
-        let mut locators = Vec::new();
         let mut usage = AgyBoardUsage {
+            #[cfg(test)]
+            locators: Vec::new(),
             turn,
             rows: BTreeMap::new(),
             selected: None,
         };
-        for (locator, participant, response, file, stat, selected_only) in held_children {
+        for (_record, participant, response, file, stat, selected_only) in held_children {
             if !fs::fstat(&file)
                 .is_ok_and(|now| unchanged(&stat, &now) && strict(&now, uid) && now.st_nlink == 1)
             {
                 continue;
             }
-            locators.push(locator);
+            #[cfg(test)]
+            usage.locators.push(AgyChildChatLocator {
+                pid,
+                birth: owner.birth.clone(),
+                app_root: custody.app_root.clone(),
+                record: _record,
+                lock: custody.lock,
+                lead: (lead_stat.st_dev, lead_stat.st_ino),
+                lead_min_size: lead_stat.st_size.try_into().map_err(|_| "lead-read")?,
+                child: (stat.st_dev, stat.st_ino),
+                child_min_size: stat.st_size.try_into().map_err(|_| "child-read")?,
+            });
             if let Some(value) = response {
                 if selected_only {
                     usage.selected = Some((participant, value));
@@ -1173,9 +1062,10 @@ mod linux {
                 }
             }
         }
-        Ok((locators, usage))
+        Ok(usage)
     }
 
+    #[cfg(test)]
     pub(super) fn agy_child_chat_fenced_stage(
         repo: &Path,
         turn: &str,

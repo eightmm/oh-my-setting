@@ -1,8 +1,9 @@
 //! Connection-local request cancellation. It confers no authority to stop a
 //! durable project, worker or task, and never rolls back a completed mutation.
-use crate::{Server, error, protocol, value::Value};
+use crate::{Server, error, peer::PeerWait, protocol, value::Value};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 #[derive(Clone)]
 struct Ticket {
@@ -21,6 +22,9 @@ pub(super) struct Requests {
 pub(super) struct Frame {
     pub message: Value,
     tickets: Vec<Ticket>,
+    cursor: usize,
+    replies: Vec<Value>,
+    wait: PeerWait,
 }
 
 fn members(message: &Value) -> &[Value] {
@@ -147,7 +151,13 @@ impl Requests {
         for member in members(&message) {
             self.cancel(member);
         }
-        Ok(Frame { message, tickets })
+        Ok(Frame {
+            message,
+            tickets,
+            cursor: 0,
+            replies: Vec::new(),
+            wait: PeerWait::default(),
+        })
     }
 
     pub fn finish(&mut self, frame: &Frame, response: Option<Value>) -> Option<Value> {
@@ -198,9 +208,17 @@ impl Frame {
         }
     }
 
-    pub fn run(&self, server: &mut Server<'_>) -> Option<Value> {
-        let mut run = |message: &Value| {
-            if notification(message) || self.cancelled(message) {
+    pub fn wake(&self) -> Option<Instant> {
+        self.wait.next
+    }
+
+    pub fn run(&mut self, server: &mut Server<'_>, draining: bool) -> Option<Value> {
+        for message in &members(&self.message)[self.cursor..] {
+            self.wait.next = None;
+            if draining {
+                self.wait.deadline = Some(Instant::now());
+            }
+            let response = if notification(message) || self.cancelled(message) {
                 None
             } else if message.is_array() {
                 Some(error(
@@ -209,15 +227,18 @@ impl Frame {
                     "invalid request: expected object",
                 ))
             } else {
-                server.handle_value(message)
+                server.dispatch(message, Some(&mut self.wait))
+            };
+            // A parked batch must resume at this read, never replay earlier
+            // mutations or retire any of its request IDs before the flush.
+            if self.wait.next.is_some() || !self.message.is_array() {
+                return response;
             }
-        };
-        if let Some(items) = self.message.as_array() {
-            let replies: Vec<_> = items.iter().filter_map(run).collect();
-            (!replies.is_empty()).then(|| Value::Array(replies))
-        } else {
-            run(&self.message)
+            self.cursor += 1;
+            self.wait = PeerWait::default();
+            self.replies.extend(response);
         }
+        (!self.replies.is_empty()).then(|| Value::Array(std::mem::take(&mut self.replies)))
     }
 }
 

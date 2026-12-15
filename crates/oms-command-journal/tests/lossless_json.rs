@@ -436,6 +436,102 @@ fn cold_manifest_validation_keeps_null_and_numeric_bounds_explicit() {
 }
 
 #[test]
+fn capsule_adapter_keeps_source_identity_and_correlates_the_recorded_run() {
+    let scratch = Scratch::new();
+    let source = scratch.0.join("capsule.json");
+    let options = ObserveOverrides {
+        source_type: "run-capsule".into(),
+        source_file: Some(source.clone()),
+        ..Default::default()
+    };
+    let now = parse_rfc3339_utc("2026-07-31T03:00:00Z").unwrap();
+    for (record, expected) in [
+        (r#"{"id":"cap","run_id":"run:before"}"#, "run:before"),
+        (r#"{"id":"cap"}"#, "cap"),
+        (r#"{"id":"cap","run_id":null}"#, "cap"),
+        (r#"{"id":"cap","run_id":{"id":"other"}}"#, "cap"),
+        (r#"{"id":"cap","run_id":"bad\nid"}"#, "cap"),
+        (r#"{"id":"cap","run_id":"\ud800"}"#, "cap"),
+    ] {
+        fs::write(&source, record).unwrap();
+        let payload = build_source_payload(&scratch.0, &options, now).unwrap();
+        let normalized = normalize(&payload);
+        let row: serde_json::Value =
+            serde_json::from_slice(&canonical_json_bytes(&normalized).unwrap()).unwrap();
+        assert_eq!(row["source"]["id"], "cap");
+        assert_eq!(row["evidence"][0]["ref"], "capsule.json#cap");
+        assert_eq!(row["correlation"]["run_id"], expected);
+        assert_eq!(row["provenance"]["run_id"], expected);
+    }
+}
+
+#[test]
+fn reconcile_adapter_distinguishes_submissions_of_the_same_job() {
+    use oms_command_journal::sanitize::sha256_hex;
+    use serde_json::json;
+
+    let scratch = Scratch::new();
+    let source = scratch.0.join("receipt.json");
+    let now = parse_rfc3339_utc("2026-07-31T03:00:00Z").unwrap();
+    let observe = |record: &serde_json::Value, supplied: Option<&str>| {
+        fs::write(&source, record.to_string()).unwrap();
+        let options = ObserveOverrides {
+            source_type: "run-reconcile".into(),
+            source_file: Some(source.clone()),
+            record_path: Some(scratch.0.join("reconcile.jsonl")),
+            source_id: supplied.map(str::to_owned),
+            ..Default::default()
+        };
+        build_source_payload(&scratch.0, &options, now).map(|payload| {
+            serde_json::from_slice::<serde_json::Value>(
+                &canonical_json_bytes(&normalize(&payload)).unwrap(),
+            )
+            .unwrap()
+        })
+    };
+    let mut receipt = json!({"job_id":"123_2","state":"COMPLETED"});
+    let legacy = observe(&receipt, None).unwrap();
+    assert_eq!(legacy["source"]["id"], "123_2");
+    assert_eq!(legacy["evidence"][0]["ref"], "reconcile.jsonl#123_2");
+    let sparse = sha256_hex(br#"["","123_2",""]"#);
+    receipt["submission_sha256"] = json!(sparse);
+    assert_eq!(observe(&receipt, None).unwrap()["source"]["id"], sparse);
+    receipt["submit"] = json!("Unknown");
+    assert_eq!(observe(&receipt, None).unwrap()["source"]["id"], sparse);
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, submit) in [
+        ("X", "2026-01-01T00:00:00"),
+        ("Y", "2026-01-01T00:00:00"),
+        ("Y", "2026-01-02T00:00:00"),
+    ] {
+        let digest = sha256_hex(json!([name, "123_2", submit]).to_string().as_bytes());
+        receipt["cluster"] = json!(name);
+        receipt["submit"] = json!(submit);
+        receipt["submission_sha256"] = json!(digest);
+        let event = observe(&receipt, None).unwrap();
+        assert_eq!(event["source"]["id"], digest);
+        assert_eq!(
+            event["evidence"][0]["ref"],
+            format!("reconcile.jsonl#{digest}")
+        );
+        assert_eq!(event["outcome"]["summary"], "Job 123_2 finished: COMPLETED");
+        assert_eq!(event["provenance"]["job_id"], "123_2");
+        assert_ne!(event["event_id"], legacy["event_id"]);
+        assert!(seen.insert(event["event_id"].as_str().unwrap().to_owned()));
+        assert_eq!(
+            observe(&receipt, None).unwrap()["event_id"],
+            event["event_id"]
+        );
+    }
+    let explicit = observe(&receipt, Some("override")).unwrap();
+    assert_eq!(explicit["source"]["id"], "override");
+    assert_eq!(explicit["evidence"][0]["ref"], "reconcile.jsonl#override");
+    assert_eq!(explicit["provenance"]["job_id"], "override");
+    receipt["job_id"] = json!("123_3");
+    assert!(observe(&receipt, None).is_err());
+}
+
+#[test]
 fn adapter_numeric_zero_status_keeps_the_original_number_kind() {
     let scratch = Scratch::new();
     let source = scratch.0.join("record.json");

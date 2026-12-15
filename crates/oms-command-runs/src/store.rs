@@ -362,10 +362,21 @@ pub fn write_locked(
     }
     let anchor = Anchor::parent(path, root, true)?
         .ok_or_else(|| Error::io("replacement parent is missing"))?;
-    let existing = open_in(path, true, root)?;
-    if let Some(file) = &existing {
-        writable(&file.before)?;
-        file.verify_unchanged()?;
+    // Only digest publication uses the non-append branch. A previous attempt
+    // can have published the immutable digest before its receipt was durable.
+    if let Some(mut old) = open_in(path, true, root)? {
+        writable(&old.before)?;
+        let mut bytes = Vec::new();
+        old.by_ref()
+            .take(ROW_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        old.verify_unchanged()?;
+        if bytes != body {
+            return Err(Error::usage(
+                "submission digest mismatch; existing evidence preserved",
+            ));
+        }
+        return guard.check().map_err(Error::lock);
     }
     let parent = anchor.physical_parent(path)?;
     let safe = Root::open(&parent).map_err(|_| Error::io("opening replacement root"))?;
@@ -384,15 +395,12 @@ pub fn write_locked(
             },
             create_parent: false,
             max_output: ROW_BYTES,
-            expected_exists: Some(existing.is_some()),
+            expected_exists: Some(false),
             ..MutationOptions::default()
         },
         |_| -> Result<Vec<u8>> {
             guard.check().map_err(Error::lock)?;
             anchor.verify()?;
-            if let Some(file) = &existing {
-                file.verify_unchanged()?;
-            }
             Ok(body.to_vec())
         },
     )

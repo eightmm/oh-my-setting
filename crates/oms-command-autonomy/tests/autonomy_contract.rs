@@ -5211,7 +5211,7 @@ fn autopilot_binds_retained_discussion_to_the_planning_inputs_and_frozen_model()
     }
 
     use oms_command_plan::decision::CATALOG;
-    use oms_command_plan::discussion::planning_question;
+    use oms_command_plan::discussion::planning_question_with_requirements as planning_question;
     let repo = Repo::github("git@github.com:example-org/fixture-fork.git", Some(SPEC));
     repo.git(&["branch", "-M", "main"]);
     let output = Command::new("git")
@@ -5286,10 +5286,10 @@ fn autopilot_binds_retained_discussion_to_the_planning_inputs_and_frozen_model()
         (code, String::from_utf8(err).unwrap())
     };
     for question in [
-        planning_question(&["src"], head, "foreign specification", None, ""),
-        planning_question(&["src"], head, SPEC, Some("foreign prior plan"), ""),
-        planning_question(&["src"], "different-head", SPEC, None, ""),
-        planning_question(&["docs"], head, SPEC, None, ""),
+        planning_question(&["src"], head, "foreign specification", None, "", None),
+        planning_question(&["src"], head, SPEC, Some("foreign prior plan"), "", None),
+        planning_question(&["src"], "different-head", SPEC, None, "", None),
+        planning_question(&["docs"], head, SPEC, None, "", None),
     ] {
         let sha = write_proposal(&question, None);
         let (code, err) = run(
@@ -5303,7 +5303,7 @@ fn autopilot_binds_retained_discussion_to_the_planning_inputs_and_frozen_model()
         );
     }
 
-    let question = planning_question(&["src"], head, SPEC, None, "");
+    let question = planning_question(&["src"], head, SPEC, None, "", None);
     let sha = write_proposal(&question, None);
     let (code, err) = run(
         "autopilot",

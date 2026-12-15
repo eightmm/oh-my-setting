@@ -6,7 +6,7 @@ establish retrieval quality or complete parity with the retired Python engine.
 See the [retrieval comparison and work packets](../../docs/GRAPH-RETRIEVAL-COMPARISON.md)
 for the current language coverage, source-backed gaps and evaluation plan.
 
-The buffered entrypoints are `owns(args)`, `run(args, cwd, interrupted)`, and
+The buffered entrypoints are `run(args, cwd, interrupted)` and
 `run_with_helper(args, cwd, interrupted, python_helper)`. Arguments start at
 `project` or `exec`, after the dispatcher removes `graph`. Calls preserve the
 process working directory and environment. `cwd` and `--repo` resolve to a

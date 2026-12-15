@@ -31,6 +31,8 @@ struct State {
     nudged: Vec<(String, String)>,
     #[serde(default)]
     areas: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    area_cwd: Option<String>,
     // Import the pre-queue advisory at the first boundary after upgrade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deferred: Option<(String, String)>,
@@ -270,12 +272,25 @@ impl State {
             // Count only reported paths within one working directory, without
             // opening them or retaining file names. A check ends this edit run.
             let path = Path::new(text(&v["tool_input"], "file_path"));
+            let raw = text(v, "cwd");
+            let cwd = Path::new(raw);
+            let known = cwd.is_absolute()
+                && !cwd
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+                && !raw.contains('\0');
+            let scope = known.then(|| hash(raw));
+            if self.areas.len() < 3 && (scope.is_none() || self.area_cwd != scope) {
+                self.areas.clear();
+                self.area_cwd = scope;
+            }
             let relative = if path.is_absolute() {
-                path.strip_prefix(text(v, "cwd")).ok()
+                path.strip_prefix(cwd).ok()
             } else {
                 Some(path)
             };
-            if self.areas.len() < 3
+            if known
+                && self.areas.len() < 3
                 && let Some(path) = relative
                 && path
                     .components()
@@ -283,7 +298,7 @@ impl State {
                 && path.components().count() > 1
                 && let Some(area) = path.iter().next().and_then(|v| v.to_str())
             {
-                let digest = hash(format!("{}:{area}", text(v, "cwd")));
+                let digest = hash(format!("{raw}:{area}"));
                 if !self.areas.contains(&digest) {
                     self.areas.push(digest);
                     if self.areas.len() == 3 {
@@ -301,6 +316,7 @@ impl State {
         if verifying {
             self.edited = false;
             self.areas.clear();
+            self.area_cwd = None;
             self.opportunities.retain(|o| o.kind != "scope_expanded");
         }
         if let Some((kind, key)) = task {
@@ -876,6 +892,30 @@ mod tests {
     #[test]
     fn native_edits_need_distinct_observed_directories_and_no_plan() {
         let mut state = State::default();
+        let edit = |id: &str, cwd: &str, path: &str| {
+            json!({
+            "hook_event_name":"PostToolUse","tool_name":"Edit","cwd":cwd,
+            "tool_use_id":id,"tool_input":{"file_path":path}})
+        };
+        for cwd in ["/repo", "/repo/a", "/repo/a/b"] {
+            assert!(
+                state
+                    .observe(&edit(cwd, cwd, "/repo/a/b/src/x.rs"), &policy(), 9)
+                    .is_none()
+            );
+        }
+        // Legacy partial counts lack the cwd needed to combine them safely.
+        let mut old = serde_json::to_value(&state).unwrap();
+        old.as_object_mut().unwrap().remove("area_cwd");
+        old["areas"] = json!(["old1", "old2"]);
+        state = serde_json::from_value(old).unwrap();
+        for cwd in ["", "relative", "/repo/../other"] {
+            assert!(
+                state
+                    .tool(&edit(&format!("bad-{cwd}"), cwd, "other/file"))
+                    .is_none()
+            );
+        }
         for (id, path) in ["one/a", "../x/a", "/outside/x", "one/b", "two/b", "three/c"]
             .iter()
             .enumerate()
@@ -887,7 +927,24 @@ mod tests {
                 (id == 5).then_some("scope_expanded")
             );
         }
-        assert!(!serde_json::to_string(&state).unwrap().contains("three"));
+        let saved = serde_json::to_string(&state).unwrap();
+        assert!(!saved.contains("three") && !saved.contains("repo"));
+        assert!(
+            state
+                .tool(&edit("extra", "/other", "another/path"))
+                .is_none()
+        );
+        assert_eq!(state.areas.len(), 3);
+        let mut verified = failure(888);
+        verified["tool_input"]["command"] = json!("cargo test");
+        state.tool(&verified);
+        assert!(state.areas.is_empty());
+        for (id, path) in [("a", "a/x"), ("a", "b/x"), ("b", "b/y"), ("c", "c/z")] {
+            assert_eq!(
+                state.tool(&edit(id, "/repo", path)).map(|v| v.0),
+                (id == "c").then_some("scope_expanded")
+            );
+        }
     }
 
     #[test]

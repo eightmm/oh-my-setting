@@ -157,7 +157,7 @@ pub fn words(text: &str) -> Vec<String> {
         expanded.push(ch);
         previous = ch;
     }
-    super::unicode::casefold(&expanded)
+    oms_context::casefold(&expanded)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
@@ -246,7 +246,7 @@ impl Graph {
                 (s(node, "path").to_owned(), 2),
                 (s(node, "summary").to_owned(), 4),
             ] {
-                for term in words(&super::unicode::casefold(&text)) {
+                for term in words(&oms_context::casefold(&text)) {
                     *fields.entry(term).or_default() |= mask;
                 }
             }
@@ -282,7 +282,7 @@ impl Graph {
             .ok_or_else(|| Error::new(format!("unknown graph node: {id}")))
     }
     pub fn find(&self, query: &str, kind: &str, limit: i64, include_tests: bool) -> Vec<Value> {
-        let needle = super::unicode::casefold(query.trim());
+        let needle = oms_context::casefold(query.trim());
         let normalized = words(query).join(" ");
         let terms = words(query);
         let candidates: Vec<&Value> = self
@@ -342,10 +342,10 @@ impl Graph {
         }
         let mut rows = vec![];
         for node in candidates {
-            let name = super::unicode::casefold(s(node, "name"));
-            let path = super::unicode::casefold(s(node, "path"));
-            let qual = super::unicode::casefold(s(&node["metadata"], "qualname"));
-            let summary = super::unicode::casefold(s(node, "summary"));
+            let name = oms_context::casefold(s(node, "name"));
+            let path = oms_context::casefold(s(node, "path"));
+            let qual = oms_context::casefold(s(&node["metadata"], "qualname"));
+            let summary = oms_context::casefold(s(node, "summary"));
             let mut score = if name == needle
                 || (!normalized.is_empty() && words(&name).join(" ") == normalized)
             {
@@ -928,8 +928,7 @@ pub(super) trait ReadGraph {
                         block.4 = number;
                         block.5 = text.into();
                     }
-                } else if super::unicode::casefold(text).contains(&super::unicode::casefold(query))
-                {
+                } else if oms_context::casefold(text).contains(&oms_context::casefold(query)) {
                     total += 1;
                     if captured >= cap {
                         continue;
@@ -1198,7 +1197,7 @@ impl ReadGraph for Graph {
                         .iter()
                         .any(|v| {
                             if fold {
-                                super::unicode::casefold(v) == super::unicode::casefold(name)
+                                oms_context::casefold(v) == oms_context::casefold(name)
                             } else {
                                 *v == name
                             }

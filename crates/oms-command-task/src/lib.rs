@@ -152,10 +152,6 @@ pub fn parent_guard(args: &[OsString]) -> Result<()> {
     cli::parent_guard(&options)
 }
 
-/// This handler owns malformed and empty invocations as well as every mode.
-pub fn owns(_: &[OsString]) -> bool {
-    true
-}
 pub fn usage() -> &'static [u8] {
     cli::USAGE
 }

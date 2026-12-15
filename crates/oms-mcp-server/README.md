@@ -367,7 +367,7 @@ WTF-8 strings, raw number spellings and duplicate-last object values. Existing
 production consumers are `oms-context::manifest`, the root `oms` crate,
 `oms-command-input`, `oms-work-inspect` and `oms-experiment` for `parse_json`;
 `oms-command-experiment` for `parse_experiment_json`; and
-`oms-context-session`, `oms-command-attempt-bundle` and `oms-command-telemetry`
+`oms-context-session`, `oms-command-operations` and `oms-command-telemetry`
 for `parse_session_json`. The new entry permits budgets from zero (scalars only) through 16384. It validates depth
 before decoding and serializes deep parsing on a bounded worker stack: 16 MiB
 minimum, 16 KiB per observed container, at most 256 MiB reserved. MCP requests

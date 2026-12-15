@@ -31,7 +31,7 @@ mod snapshot_race_tests {
 
     fn group(gid: u32) -> oms_command_plan::Result<GroupMembership> {
         // Each Store operation proves a gid once, so the first proof is the
-        // one taken while the reader holds the Plan writer lock.
+        // one taken while the reader holds the corresponding writer lock.
         if READER.with(|reader| reader.replace(0)) == 1 {
             let mut state = STATE.lock().unwrap();
             state.0 = true;
@@ -114,41 +114,59 @@ mod snapshot_race_tests {
             std::fs::set_permissions(path.join(relative), std::fs::Permissions::from_mode(0o700))
                 .unwrap();
         }
-        std::fs::set_permissions(path.join(ACTIVE), std::fs::Permissions::from_mode(0o660))
-            .unwrap();
-        let gates = Gates::default();
-        std::thread::scope(|scope| {
-            let reader = scope.spawn(|| {
-                let mut ctx = Context::new(path.clone(), path.clone(), &host, &stop).unwrap();
-                ctx.gates = Some(&gates);
-                READER.with(|reader| reader.set(1));
-                ctx.plan_value()
+        std::fs::write(
+            path.join(PROGRESS),
+            b"{\"kind\":\"goal-cycle\",\"run_id\":\"snapshot\"}\n",
+        )
+        .unwrap();
+        for ledger in [ACTIVE, PROGRESS] {
+            *STATE.lock().unwrap() = (false, false);
+            std::fs::set_permissions(path.join(ledger), std::fs::Permissions::from_mode(0o660))
+                .unwrap();
+            let gates = Gates::default();
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    let mut ctx = Context::new(path.clone(), path.clone(), &host, &stop).unwrap();
+                    ctx.gates = Some(&gates);
+                    ctx.run_id = "snapshot".into();
+                    READER.with(|reader| reader.set(1));
+                    if ledger == ACTIVE {
+                        ctx.plan_value().map(|_| ())
+                    } else {
+                        crate::goal::spent_attempts(&ctx).map(|n| assert_eq!(n, 1))
+                    }
+                });
+                let state = STATE.lock().unwrap();
+                let (state, _) = WAKE.wait_timeout_while(state, timeout(), |s| !s.0).unwrap();
+                assert!(state.0, "reader did not open {ledger}");
+                drop(state);
+                let lock = oms_lock::Lock::for_file(
+                    &path.join(ledger),
+                    oms_lock::Settings::from_env().unwrap(),
+                )
+                .unwrap()
+                .try_acquire();
+                let guarded = matches!(lock, Err(oms_lock::Error::Busy));
+                drop(lock);
+                if guarded {
+                    STATE.lock().unwrap().1 = true;
+                    WAKE.notify_all();
+                }
+                if ledger == ACTIVE {
+                    command(&["claim", "--id", "t1", "--provider", "codex"]);
+                }
+                if !guarded {
+                    STATE.lock().unwrap().1 = true;
+                    WAKE.notify_all();
+                }
+                let read = reader.join().unwrap();
+                assert!(
+                    guarded,
+                    "snapshot read did not hold writer lock on {ledger}"
+                );
+                assert!(read.is_ok());
             });
-            let state = STATE.lock().unwrap();
-            let (state, _) = WAKE.wait_timeout_while(state, timeout(), |s| !s.0).unwrap();
-            assert!(state.0, "worker did not open Plan");
-            drop(state);
-            let lock = oms_lock::Lock::for_file(
-                &path.join(ACTIVE),
-                oms_lock::Settings::from_env().unwrap(),
-            )
-            .unwrap()
-            .try_acquire();
-            let guarded = matches!(lock, Err(oms_lock::Error::Busy));
-            drop(lock);
-            if guarded {
-                STATE.lock().unwrap().1 = true;
-                WAKE.notify_all();
-            }
-            command(&["claim", "--id", "t1", "--provider", "codex"]);
-            if !guarded {
-                STATE.lock().unwrap().1 = true;
-                WAKE.notify_all();
-            }
-            let read = reader.join().unwrap();
-            assert!(guarded, "worker Plan read did not hold writer lock");
-            assert!(read.is_ok());
-        });
+        }
         std::fs::remove_dir_all(path).unwrap();
     }
 }

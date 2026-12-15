@@ -413,7 +413,7 @@
         "items": {
           "type": "string"
         },
-        "description": "Operation ids from this checkout; mutually exclusive with operation, thread, after and answer paging. Returns id, result and pending_ids; default wait is 0 seconds."
+        "description": "Operation IDs from this checkout. Excludes operation, thread, after and answer paging. Returns the first ready id and result in input order. Pass remaining_ids on the next read to include every other ID, even if already complete. pending_ids lists only running operations. Both lists omit duplicates. Default wait is 0 seconds."
       },
       "operation": {
         "type": "string",

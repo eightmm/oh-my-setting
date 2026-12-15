@@ -54,10 +54,60 @@
 `*_peer_calls`는 실제 시작 시각 기준이고 `*_external_calls`는 다른 제공자만 센다.
 `called`와 `applied`에는 기회 시점 이후의 서로 다른 호출이 필요하다. `result_used=false`인
 호출은 `applied`의 근거가 될 수 없다. 사용 여부가 없는 과거 기록은 읽되 활용률 계산에서는 제외한다.
+시작 시각이 없으면 종료 시각이 가능한 시작의 상한이다. 종료 시각도 없을 때만 세션 끝을
+상한으로 쓴다. 이 상한으로 구간별 호출 수나 동시 실행 여부를 추정하지 않는다.
 
 `after_30m_verified_task_success`와 `after_2h_verified_task_success`는 해당 시간에
 도달한 작업의 최종 검증 성공률이다. 기존 `*_task_success`는 검증·회귀 여부와 별개인
 작업 수락률이다. 두 조건이 모두 해당 시간에 도달한 seed만 차이 계산에 들어간다.
+
+## 보류된 실행
+
+`outcome: "held"`인 행도 계약의 `controls`와 예정된 `features`를 유지한다. 예를 들어
+D에서 관찰기가 꺼져 있었다면 아래처럼 `record.hold`에 실측 차이를 넣은 뒤 행 전체의
+해시를 계산한다. 실제 설정 원문과 계정은 저장하지 않는다.
+
+```json
+{"reason":"configuration_drift","observed_features":{"observer":false}}
+```
+
+`configuration_drift`에는 달라진 기능만 담은 `observed_features` 또는 실측 controls의
+정규 JSON SHA-256인 `observed_controls_sha256`이 필요하다. 그 밖의 사유는
+`interrupted`, `unmeasurable`, `budget_exceeded`만 쓴다. 기존 사유 없는 보류 행도 유효하다.
+보고서는 사유만 표시하고 해당 셀을 평균, 표본 수와 쌍별 차이에서 제외한다.
+
+## 논리 요청과 물리 호출 연결
+
+C와 D의 `metrics.opportunities`에는 같은 기준으로 독립 관찰한 사건만 넣는다.
+`controls.opportunity_criteria_sha256`으로 그 기준을 계약에 고정할 수 있다.
+사건의 선택 필드 `source`는 `common`이다. D의 안내 횟수 `metrics.observer_notices`는
+셀에만 표시한다. 안내, 재조회와 수신 확인은 호출이나 채택으로 집계하지 않는다.
+
+관찰자는 실험별 비밀 키로 식별값을 가명화한다. 예를 들어 종류와 ID에 HMAC-SHA-256을
+적용해 소문자 64자리로 변환한다. 키, 계정, 세션 원문, 질문과 답변을 관찰 행에 넣지 않는다.
+다음 필드는 선택적이다. 해시는 기존 행 해시와 같은 정규 JSON SHA-256을 쓴다.
+
+1. `metrics.peer_requests[]`에 루트당 영수증 하나를 기록한다. `origin`에는 가명화한
+   소유 세션 `session_sha256`, 승인 세대 `grant_sha256`, 최초 요청 ID `root_sha256`을 담는다.
+   영수증의 `completed`와 `retrieved`는 각각 종료와 결과 수신을 나타내는 불리언이다.
+2. 행에서 `contract_digest`, `source`, `arm`, `seed`, `run_id`만 뽑은 객체를
+   `cell`로 두고 배열 `[cell, origin]`을 해시한 값을 `request_sha256`으로 쓴다.
+   `metrics.peer_calls[]`의 각 물리 호출에는 이 값과 고유한 `attempt_sha256`을 넣는다.
+   재시도에는 기존 루트를, 새 커밋을 재검토하는 새 ID에는 새 루트를 쓴다.
+3. 기회를 연결할 때 영수증과 사건에 같은 `opportunity_sha256`을 넣고 사건에
+   `request_sha256`을 추가한다. 먼저 시작한 요청을 뒤에 생긴 기회에 연결할 수 없다.
+   중첩 질문과 복귀까지 세 번 실행해도 기회 하나에 논리 요청 한 건만 대응한다.
+4. 수신 후 판단을 내린 경우 물리 호출 한 곳에 `decision`을 둔다. 이 객체에는 같은
+   `request_sha256`, `attempt_sha256`, `basis`와 `outcome`을 넣고 그 해시를 호출의
+   `evidence_sha256`에 기록한다. 채택은 `adopted`와 `result_used=true`, 기각은
+   `rejected`와 `result_used=false`로 기록한다. 미판정은 `decision`을 생략한다.
+   `basis=verification`이면 판단에 계약의 `verifier_digest`와 실측 `verification`도
+   포함한다. 평가기는 해시와 연결된 기록을 대조한다. 원본 판단의 타당성은 별도로 확인한다.
+
+셀의 `metrics.request_decisions`는 종료·수신·판정·채택 건수를 각각 `completed`,
+`retrieved`, `judged`, `adopted`로 표시한다. 판정 범위 `coverage`는 판정 수를 종료 수로,
+`adoption_rate`는 채택 수를 판정 수로 나눈 값이다. 분모가 0이면 `null`이다.
+연결되지 않은 과거 호출은 이 표에서 제외하고 기존 `result_utilization_rate` 계산은 유지한다.
 
 [회귀 테스트](../crates/oms-runtime/tests/runtime_contract.rs)는 네 가지 모의 과제를
 각각 A/B/C/D로 비교하고, 미측정 사용량, 잘못된 증거, 한도 초과, 서로 다른

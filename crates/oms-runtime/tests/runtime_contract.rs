@@ -2766,6 +2766,203 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
             &from_serde(&json!({"observations":observations})).unwrap(),
         )
     };
+    // Configuration drift belongs in the sealed observation, never the
+    // contract. Only the reason is public, and the matched control survives.
+    let mut drift = mock("D", 0);
+    drift["outcome"] = json!("held");
+    drift["hold"] = json!({"reason":"configuration_drift","observed_features":{"observer":false}});
+    let report = |observations| {
+        let value = evaluate(observations).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&oms_runtime::value::canonical(&value).unwrap())
+            .unwrap()
+    };
+    let paired = report(json!([seal(&mock("C", 0)), seal(&drift)]));
+    assert_eq!(paired["arms"]["C"]["metrics"]["task_success"]["n"], 1);
+    assert_eq!(paired["arms"]["D"]["metrics"]["task_success"]["n"], 0);
+    assert_eq!(paired["comparisons"]["D-C"]["task_success"]["n"], 0);
+    let cell = &paired["arms"]["D"]["cells"][0];
+    assert_eq!(cell["reason"], "configuration_drift");
+    assert!(cell.get("metrics").is_none() && cell.get("hold").is_none());
+    let mut changed = seal(&drift);
+    changed["record"]["hold"] = json!({"reason":"interrupted"});
+    assert!(evaluate(json!([changed])).is_err());
+    let mut same_id = mock("C", 0);
+    same_id["run_id"] = drift["run_id"].clone();
+    assert!(evaluate(json!([seal(&same_id), seal(&drift)])).is_err());
+    for (path, value) in [
+        ("/hold", json!({"reason":"other"})),
+        (
+            "/hold",
+            json!({"reason":"configuration_drift","observed_controls_sha256":matched_hash(&drift["controls"])}),
+        ),
+        ("/hold/observed_features", json!({"account":"raw"})),
+        ("/hold/observed_features/observer", json!(true)),
+        ("/features/observer", json!(false)),
+        ("/outcome", json!("verified")),
+        ("/controls/starting_tree", json!("changed")),
+        ("/seed", json!(4)),
+        ("/source", json!("live")),
+    ] {
+        let mut wrong = drift.clone();
+        *wrong.pointer_mut(path).unwrap() = value;
+        assert!(evaluate(json!([seal(&wrong)])).is_err(), "{path}");
+    }
+    drift["hold"] = json!({"reason":"configuration_drift","observed_controls_sha256":sha("drift")});
+    assert!(evaluate(json!([seal(&drift)])).is_ok());
+    drift.as_object_mut().unwrap().remove("hold");
+    assert!(evaluate(json!([seal(&drift)])).is_ok());
+    // Q1 finishes after Q2. A nested question and return cost two extra
+    // physical attempts. Reading either answer never implies adoption.
+    let mut linked = mock("D", 0);
+    let cell =
+        json!({"contract_digest":digest, "source":"mock","arm":"D","seed":0,"run_id":"mock-D-0"});
+    let mut events = vec![];
+    let mut calls = vec![];
+    let mut requests = vec![];
+    for (root, start, finish, attempts, verdict) in [
+        ("Q1", 7201, 7208, 1, "rejected"),
+        ("Q2", 7202, 7205, 3, "adopted"),
+        ("Q3", 7206, 7207, 1, "unknown"),
+    ] {
+        let origin = json!({"session_sha256":sha("owner"),"grant_sha256":sha("generation"),"root_sha256":sha(root)});
+        let request = matched_hash(&json!([cell, origin]));
+        let opportunity = sha(format!("event-{root}"));
+        requests.push(json!({"origin":origin, "opportunity_sha256":opportunity, "completed":true, "retrieved":true}));
+        let adopted = verdict == "adopted";
+        events.push(
+            json!({"opportunity_sha256":opportunity,"request_sha256":request,
+            "second":start, "state":if adopted {"applied"} else {"called"}}),
+        );
+        for i in 0..attempts {
+            let attempt = sha(format!("{root}-{i}"));
+            let last = i + 1 == attempts;
+            let mut call = json!({"provider":"mock-peer","quality":"unknown","resolved_blockers":0,
+                "request_sha256":request,"attempt_sha256":attempt, "result_used":last && adopted,
+                "second":start+i,"finished_second":if last {finish} else {start+i+1}});
+            if last && verdict != "unknown" {
+                let mut decision = json!({"request_sha256":request,"attempt_sha256":attempt,
+                    "outcome":verdict,"basis":if adopted {"verification"} else {"hypothesis"}});
+                if adopted {
+                    decision["verification"] = json!(true);
+                    decision["verifier_digest"] = linked["controls"]["verifier_digest"].clone();
+                }
+                call["basis"] = decision["basis"].clone();
+                call["evidence_sha256"] = json!(matched_hash(&decision));
+                call["decision"] = decision;
+            }
+            calls.push(call);
+        }
+    }
+    let m = &mut linked["metrics"];
+    m["observer_notices"] = json!(7);
+    m["providers"]["mock-peer"]["calls"] = json!(calls.len());
+    m["peer_requests"] = json!(requests);
+    m["opportunities"] = json!(events);
+    m["peer_calls"] = json!(calls);
+    let report_cell =
+        |row: &serde_json::Value| report(json!([seal(row)]))["arms"]["D"]["cells"][0].clone();
+    let first = report_cell(&linked);
+    assert_eq!(first, report_cell(&linked));
+    let m = &first["metrics"];
+    assert_eq!(
+        m["request_decisions"],
+        json!({"completed":3,"retrieved":3,"judged":2,"adopted":1,
+        "coverage":2./3.,"adoption_rate":0.5})
+    );
+    assert_eq!(m["result_utilization_rate"], 0.2);
+    assert_eq!(m["peer_calls"], 5);
+    assert_eq!(m["opportunities"], 3);
+    assert_eq!(first["observer_notices"], 7);
+    assert!(report_cell(&mock("D", 0))["metrics"]["request_decisions"].is_null());
+    let mut pair = linked.clone();
+    let m = &mut pair["metrics"];
+    for name in ["peer_calls", "peer_requests", "opportunities"] {
+        m[name].as_array_mut().unwrap().pop();
+    }
+    m["providers"]["mock-peer"]["calls"] = json!(4);
+    assert_eq!(
+        report_cell(&pair)["metrics"]["request_decisions"],
+        json!({"completed":2,"retrieved":2,"judged":2,"adopted":1,"coverage":1,"adoption_rate":0.5})
+    );
+    // An ACK with no decision has no assessed denominator.
+    let mut unjudged = linked.clone();
+    let m = &mut unjudged["metrics"];
+    m["peer_calls"] = json!([calls[4]]);
+    m["peer_requests"] = json!([requests[2]]);
+    m["opportunities"] = json!([events[2]]);
+    m["providers"]["mock-peer"]["calls"] = json!(1);
+    assert_eq!(
+        report_cell(&unjudged)["metrics"]["request_decisions"]["adoption_rate"],
+        json!(null)
+    );
+    let m = &mut unjudged["metrics"];
+    m["peer_requests"][0]["completed"] = json!(false);
+    m["peer_requests"][0]["retrieved"] = json!(false);
+    assert_eq!(
+        report_cell(&unjudged)["metrics"]["request_decisions"]["coverage"],
+        json!(null)
+    );
+    for (path, value) in [
+        ("/run_id", json!("other")),
+        ("/seed", json!(1)),
+        (
+            "/metrics/peer_requests/0/origin/session_sha256",
+            json!(sha("other")),
+        ),
+        (
+            "/metrics/peer_requests/1/origin/grant_sha256",
+            json!(sha("other")),
+        ),
+        ("/metrics/peer_requests/1/retrieved", json!(false)),
+        ("/metrics/peer_requests/1/completed", json!(false)),
+        ("/metrics/peer_requests/2", requests[0].clone()),
+        (
+            "/metrics/peer_calls/2/attempt_sha256",
+            calls[1]["attempt_sha256"].clone(),
+        ),
+        (
+            "/metrics/peer_calls/3/evidence_sha256",
+            json!(sha("no backing record")),
+        ),
+        ("/metrics/peer_calls/3/result_used", json!(false)),
+        (
+            "/metrics/peer_calls/3/decision",
+            calls[0]["decision"].clone(),
+        ),
+        ("/metrics/verification", json!(false)),
+        ("/metrics/opportunities/1/second", json!(7203)),
+        ("/metrics/opportunities/2/state", json!("applied")),
+        ("/metrics/opportunities/2", events[1].clone()),
+        (
+            "/metrics/opportunities/2",
+            json!({"state":"called","second":7202}),
+        ),
+    ] {
+        let mut wrong = linked.clone();
+        *wrong.pointer_mut(path).unwrap() = value;
+        assert!(evaluate(json!([seal(&wrong)])).is_err(), "{path}");
+    }
+    // Even a re-sealed decision cannot claim a second adoption on the same root.
+    let mut duplicate = linked.clone();
+    let extra = &mut duplicate["metrics"]["peer_calls"][2];
+    extra["result_used"] = json!(true);
+    extra["basis"] = calls[3]["basis"].clone();
+    extra["decision"] = calls[3]["decision"].clone();
+    extra["decision"]["attempt_sha256"] = extra["attempt_sha256"].clone();
+    extra["evidence_sha256"] = json!(matched_hash(&extra["decision"]));
+    assert!(evaluate(json!([seal(&duplicate)])).is_err());
+    let mut replay = linked.clone();
+    replay["metrics"]["opportunities"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"second":7202,"state":"called"}));
+    assert!(evaluate(json!([seal(&replay)])).is_err());
+    let mut notice = mock("C", 0);
+    notice["metrics"]["observer_notices"] = json!(1);
+    assert!(evaluate(json!([seal(&notice)])).is_err());
+    let mut notice = mock("D", 0);
+    notice["metrics"]["opportunities"][0]["source"] = json!("observer");
+    assert!(evaluate(json!([seal(&notice)])).is_err());
     // Each smoke task has its own bound prompt, controls and four matched
     // observations. The durations and outcomes here are synthetic.
     for (prompt, elapsed, compacted) in [
@@ -2792,6 +2989,7 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
         let controls = &mut smoke["matched_fixture"]["controls"];
         controls["task_digest"] = json!(sha(prompt));
         controls["phase"] = json!("smoke");
+        controls["opportunity_criteria_sha256"] = json!(sha("shared observed events"));
         controls["budgets"]["physical_ms"] = json!(15_000_000);
         let raw = from_serde(&smoke).unwrap();
         let validated = oms_runtime::experiment::validate(&raw).unwrap();
@@ -2920,6 +3118,30 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
     assert!(evaluate(json!([seal(&late)])).is_err());
     late["metrics"]["peer_calls"][0]["second"] = json!(null);
     assert!(evaluate(json!([seal(&late)])).is_ok());
+    // Completion bounds an unknown start without attributing a time window.
+    for (state, used) in [("applied", true), ("called", false)] {
+        let mut row = mock("D", 0);
+        row["metrics"]["opportunities"][1]["state"] = json!(state);
+        row["metrics"]["peer_calls"][0]["second"] = json!(null);
+        row["metrics"]["peer_calls"][0]["result_used"] = json!(used);
+        for (finished, accepted) in [(7201, false), (7202, true), (7203, true)] {
+            row["metrics"]["peer_calls"][0]["finished_second"] = json!(finished);
+            let result = evaluate(json!([seal(&row)]));
+            assert_eq!(result.is_ok(), accepted, "{state} at {finished}");
+            if let Ok(report) = result {
+                let metrics = report.get("arms").get("D").get("metrics");
+                for name in [
+                    "concurrent_external_calls",
+                    "post_compaction_peer_calls",
+                    "after_2h_external_calls",
+                ] {
+                    assert!(metrics.get(name).get("n").is_int(0));
+                }
+            }
+        }
+        row["metrics"]["peer_calls"][0]["second"] = json!(7201);
+        assert!(evaluate(json!([seal(&row)])).is_err());
+    }
     let mut overlap = mock("D", 0);
     overlap["metrics"]["providers"]["mock-peer"]["calls"] = json!(4);
     overlap["metrics"]["elapsed_seconds"] = json!(7400);

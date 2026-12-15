@@ -20,7 +20,6 @@ pub enum NativeCommand {
     Plan,
     PlanRun,
     Task,
-    Bundle,
     Telemetry,
     Failure,
     Advise,
@@ -36,7 +35,7 @@ impl NativeCommand {
             Self::Admit => "patch-admit",
             Self::Land => "patch-land",
             Self::Room => "room",
-            Self::Events | Self::Bundle => "agent-events",
+            Self::Events => "agent-events",
             Self::Plan => "agent-plan",
             Self::PlanRun => "plan-run",
             Self::Task => "agent-task",
@@ -629,10 +628,7 @@ impl Services for SubcommandServices {
                 repo,
                 interrupted,
             )),
-            NativeCommand::Bundle => Some(oms_command_attempt_bundle::run(args, repo, interrupted)),
-            NativeCommand::Telemetry if oms_command_telemetry::owns(args) => {
-                Some(oms_command_telemetry::run(args, repo, interrupted))
-            }
+            NativeCommand::Telemetry => Some(oms_command_telemetry::run(args, repo, interrupted)),
             NativeCommand::Failure => Some(oms_command_failure::run(args, repo, interrupted)),
             NativeCommand::Task
                 if args

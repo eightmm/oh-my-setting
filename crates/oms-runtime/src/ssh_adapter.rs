@@ -19,6 +19,7 @@
 //! and `HOME`. A pre-command mux/proxy fallback failure retries master start and
 //! the command at most once, and every agent-visible output redacts the control
 //! socket path to `<control-socket>`.
+use crate::value::{PrefixSha256, sha as sha256};
 use crate::{Result, error, require, router::Response, status};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -456,36 +457,20 @@ fn execute(
     };
     if action == "reconcile" || action == "cancel" {
         let op_id = op_id.as_deref().ok_or_else(|| error("--op-id required"))?;
-        return if action == "reconcile" {
-            run_reconcile(ReconcileRequest {
-                cwd,
-                repo: &repo,
-                host: &host,
-                port,
-                remote: remote.as_deref(),
-                target: target.as_deref(),
-                op_id,
-                pretty,
-                deadline,
-                interrupted,
-                clock,
-            })
-        } else {
-            run_cancel(CancelRequest {
-                cwd,
-                repo: &repo,
-                host: &host,
-                port,
-                remote: remote.as_deref(),
-                target: target.as_deref(),
-                op_id,
-                grace_seconds,
-                pretty,
-                deadline,
-                interrupted,
-                clock,
-            })
-        };
+        return observe_operation(ExistingOperation {
+            cwd,
+            repo: &repo,
+            host: &host,
+            port,
+            remote: remote.as_deref(),
+            target: target.as_deref(),
+            op_id,
+            cancel_grace: (action == "cancel").then_some(grace_seconds),
+            pretty,
+            deadline,
+            interrupted,
+            clock,
+        });
     }
     let remote = remote.expect("non-reconcile/cancel requires --remote-dir");
     let control_persist = enforce_target_policy(&repo, target.as_deref(), &host, &remote)?;
@@ -1459,10 +1444,6 @@ fn record_private_diagnostic(state_dir: &Path, event: &str, detail: &str, now_ms
             "detail": detail,
         }),
     );
-}
-
-pub fn ssh_connections_lock_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(RECONNECT_LOCK_FILE)
 }
 
 struct SshReconnectLockGuard {
@@ -3098,106 +3079,17 @@ fi
         interrupted: req.interrupted,
         clock: req.clock,
     };
-    let mut intent_written = false;
-    let out = 'attempt: {
-        for attempt in 0..2 {
-            match ensure_ssh_control_master(&master_req) {
-                Ok(SshMasterOutcome::Ready { .. }) => {
-                    let mut ssh = build_ssh(
-                        &ssh_bin,
-                        req.host,
-                        req.port,
-                        req.control,
-                        req.control_persist,
-                    )?;
-                    if !intent_written {
-                        write_remote_op(req.repo, req.op_id, &record)?;
-                        intent_written = true;
-                    }
-                    let out = operation_output(
-                        ssh.arg(format!("sh -lc {}", quote(&remote_script))),
-                        req.repo,
-                        req.op_id,
-                        &mut record,
-                        req.deadline,
-                        req.interrupted,
-                    )?;
-                    if is_control_socket_fallback_failure(
-                        exit_code(out.status),
-                        &out.stdout,
-                        &out.stderr,
-                        req.control,
-                    ) {
-                        if attempt == 0 {
-                            continue;
-                        }
-                        record["state"] = "unknown".into();
-                        record["updated_at"] = now()?.into();
-                        record["observation_exit"] = 75.into();
-                        record["reconcile_required"] = true.into();
-                        record["stderr"] = SHARED_SSH_CLOSED_BEFORE_COMMAND.into();
-                        write_remote_op(req.repo, req.op_id, &record)?;
-                        return Err(status(75, SHARED_SSH_CLOSED_BEFORE_COMMAND));
-                    }
-                    break 'attempt out;
-                }
-                Ok(SshMasterOutcome::ConnectFailed { stderr, .. }) => {
-                    record["state"] = "unknown".into();
-                    if !stderr.is_empty() {
-                        record["stderr"] =
-                            redact_control_path(&bounded_output(&stderr), req.control).into();
-                    }
-                    record["updated_at"] = now()?.into();
-                    write_remote_op(req.repo, req.op_id, &record)?;
-                    return json_response(75, &record, req.pretty);
-                }
-                Ok(SshMasterOutcome::TimedOut) => {
-                    record["state"] = "unknown".into();
-                    record["updated_at"] = now()?.into();
-                    record["observation_exit"] = 124.into();
-                    record["reconcile_required"] = true.into();
-                    write_remote_op(req.repo, req.op_id, &record)?;
-                    return Err(status(
-                        124,
-                        "SSH wall deadline exceeded; remote result remains unknown",
-                    ));
-                }
-                Ok(SshMasterOutcome::LaunchFailed { message }) => {
-                    if intent_written {
-                        record["state"] = "unknown".into();
-                        record["updated_at"] = now()?.into();
-                        write_remote_op(req.repo, req.op_id, &record)?;
-                    }
-                    return Err(error(redact_control_path(&message, req.control)));
-                }
-                Err(e) if e.message == INTERACTIVE_AUTH_UNSUPPORTED => {
-                    record["state"] = "failed".into();
-                    record["failure_kind"] = "interactive_auth_unsupported".into();
-                    record["exit_code"] = 255.into();
-                    record["stderr"] = INTERACTIVE_AUTH_UNSUPPORTED.into();
-                    let done_ts = now()?;
-                    record["updated_at"] = done_ts.clone().into();
-                    record["completed_at"] = done_ts.into();
-                    write_remote_op(req.repo, req.op_id, &record)?;
-                    return Err(e);
-                }
-                Err(e) => {
-                    if intent_written {
-                        record["state"] = "unknown".into();
-                        record["updated_at"] = now()?.into();
-                        record["observation_exit"] = e.code.into();
-                        record["reconcile_required"] = true.into();
-                        write_remote_op(req.repo, req.op_id, &record)?;
-                    }
-                    return Err(redact_error_control_path(e, req.control));
-                }
-            }
-        }
-        unreachable!()
+    let Some(out) = operation_output(
+        &master_req,
+        req.repo,
+        req.op_id,
+        &mut record,
+        &remote_script,
+    )?
+    else {
+        return json_response(75, &record, req.pretty);
     };
-
-    let ssh_uncertain = out.status.code().is_none() || out.status.code() == Some(255);
-    if ssh_uncertain || !out.status.success() {
+    if !out.status.success() {
         if let Ok(parsed) = parse_framed_stream(&out.stdout, &tok)
             && let Some(meta) = parse_meta_part(&parsed.parts)
         {
@@ -3313,33 +3205,124 @@ fn verify_remote_meta_binding(record: &serde_json::Value, meta: &serde_json::Val
     Ok(())
 }
 
-fn operation_output(
-    command: &Command,
+fn interrupted_observation(
     repo: &Path,
     op_id: &str,
     record: &mut serde_json::Value,
-    deadline: Instant,
-    interrupted: &AtomicBool,
-) -> Result<std::process::Output> {
-    match stream::output(command, deadline, interrupted) {
-        Ok(output) => Ok(output),
-        Err(e) => {
-            record["state"] = "unknown".into();
-            record["updated_at"] = now()?.into();
-            record["observation_exit"] = e.code.into();
-            record["reconcile_required"] = true.into();
-            // In particular, a killed cancel observer is not a remote cancel
-            // receipt. Reconciliation must prove the eventual remote result.
-            if record["action"] == "cancel" {
-                record["signal_sent"] = serde_json::Value::Null;
-            }
-            write_remote_op(repo, op_id, record)?;
-            Err(e)
-        }
+    code: i32,
+) -> Result<()> {
+    record["state"] = "unknown".into();
+    record["updated_at"] = now()?.into();
+    record["observation_exit"] = code.into();
+    record["reconcile_required"] = true.into();
+    // A killed cancel observer is not a remote cancellation receipt.
+    if record["action"] == "cancel" {
+        record["signal_sent"] = serde_json::Value::Null;
     }
+    write_remote_op(repo, op_id, record)
 }
 
-struct ReconcileRequest<'a> {
+/// All durable operations share one pre-command retry. Only a new exec writes
+/// an intent. A failed master connection leaves a persisted unknown result.
+fn operation_output(
+    req: &SshMasterRequest<'_>,
+    repo: &Path,
+    op_id: &str,
+    record: &mut serde_json::Value,
+    script: &str,
+) -> Result<Option<std::process::Output>> {
+    let control = req.control_path;
+    let exec = req.action == "exec";
+    let mut intent_written = false;
+    for attempt in 0..2 {
+        match ensure_ssh_control_master(req) {
+            Ok(SshMasterOutcome::Ready { .. }) => {
+                let mut ssh = build_ssh(
+                    req.ssh_program,
+                    req.host,
+                    req.port,
+                    control,
+                    req.control_persist_secs,
+                )?;
+                if exec && !intent_written {
+                    write_remote_op(repo, op_id, record)?;
+                    intent_written = true;
+                }
+                let out = match stream::output(
+                    ssh.arg(format!("sh -lc {}", quote(script))),
+                    req.deadline,
+                    req.interrupted,
+                ) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        interrupted_observation(repo, op_id, record, e.code)?;
+                        return Err(redact_error_control_path(e, control));
+                    }
+                };
+                if !is_control_socket_fallback_failure(
+                    exit_code(out.status),
+                    &out.stdout,
+                    &out.stderr,
+                    control,
+                ) {
+                    return Ok(Some(out));
+                }
+                if attempt == 0 {
+                    continue;
+                }
+                record["stderr"] = SHARED_SSH_CLOSED_BEFORE_COMMAND.into();
+                interrupted_observation(repo, op_id, record, 75)?;
+                return Err(status(75, SHARED_SSH_CLOSED_BEFORE_COMMAND));
+            }
+            Ok(SshMasterOutcome::ConnectFailed { stderr, .. }) => {
+                record["state"] = "unknown".into();
+                if !stderr.is_empty() {
+                    record["stderr"] =
+                        redact_control_path(&bounded_output(&stderr), control).into();
+                }
+                record["updated_at"] = now()?.into();
+                write_remote_op(repo, op_id, record)?;
+                return Ok(None);
+            }
+            Ok(SshMasterOutcome::TimedOut) => {
+                interrupted_observation(repo, op_id, record, 124)?;
+                return Err(status(
+                    124,
+                    "SSH wall deadline exceeded; remote result remains unknown",
+                ));
+            }
+            Ok(SshMasterOutcome::LaunchFailed { message }) => {
+                if intent_written {
+                    record["state"] = "unknown".into();
+                    record["updated_at"] = now()?.into();
+                    write_remote_op(repo, op_id, record)?;
+                }
+                return Err(error(redact_control_path(&message, control)));
+            }
+            Err(e) if exec && e.message == INTERACTIVE_AUTH_UNSUPPORTED => {
+                record["state"] = "failed".into();
+                record["failure_kind"] = "interactive_auth_unsupported".into();
+                record["exit_code"] = 255.into();
+                record["stderr"] = INTERACTIVE_AUTH_UNSUPPORTED.into();
+                let done_ts = now()?;
+                record["updated_at"] = done_ts.clone().into();
+                record["completed_at"] = done_ts.into();
+                write_remote_op(repo, op_id, record)?;
+                return Err(e);
+            }
+            Err(e) => {
+                if intent_written || (!exec && e.code == 130) {
+                    interrupted_observation(repo, op_id, record, e.code)?;
+                }
+                return Err(redact_error_control_path(e, control));
+            }
+        }
+    }
+    unreachable!()
+}
+
+struct ExistingOperation<'a> {
+    cancel_grace: Option<u64>,
     cwd: &'a Path,
     repo: &'a Path,
     host: &'a str,
@@ -3401,34 +3384,82 @@ fn validate_existing_scope(
     ))
 }
 
-fn run_reconcile(req: ReconcileRequest<'_>) -> Result<Response> {
+fn observe_operation(req: ExistingOperation<'_>) -> Result<Response> {
     let _guard = lock_remote_op(req.repo, req.cwd, req.op_id, req.deadline)?;
     let mut record =
         read_remote_op(req.repo, req.op_id)?.ok_or_else(|| error("unknown --op-id"))?;
     let (remote_dir, effective_target, control_persist, effective_port) = validate_existing_scope(
         &record, req.repo, req.host, req.port, req.remote, req.target,
     )?;
-    record["action"] = "reconcile".into();
-    let state = record
-        .get("state")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_owned();
-    if matches!(state.as_str(), "succeeded" | "failed") {
-        let code = record
-            .get("exit_code")
-            .and_then(|v| v.as_i64())
-            .and_then(|v| i32::try_from(v).ok())
-            .unwrap_or(1);
-        return json_response(code, &record, req.pretty);
-    }
-    if matches!(state.as_str(), "cancelled" | "lost") {
-        return json_response(1, &record, req.pretty);
-    }
 
-    let rd_key = &sha256(remote_dir.as_bytes())[..16];
+    let cancelling = req.cancel_grace.is_some();
+    let action = if cancelling { "cancel" } else { "reconcile" };
+    record["action"] = action.into();
+    match record["state"].as_str().unwrap_or("unknown") {
+        "cancelled" => return json_response(if cancelling { 0 } else { 1 }, &record, req.pretty),
+        "succeeded" | "failed" | "lost" if cancelling => {
+            record["signal_sent"] = false.into();
+            return json_response(1, &record, req.pretty);
+        }
+        "succeeded" | "failed" => {
+            let code = record["exit_code"]
+                .as_i64()
+                .and_then(|v| i32::try_from(v).ok())
+                .unwrap_or(1);
+            return json_response(code, &record, req.pretty);
+        }
+        "lost" => return json_response(1, &record, req.pretty),
+        _ => {}
+    }
     let tok = new_frame_nonce();
-    let script = format!(
+    let script = match req.cancel_grace {
+        Some(grace) => cancel_script(&remote_dir, req.op_id, &record, grace, &tok),
+        None => reconcile_script(&remote_dir, req.op_id, &tok),
+    };
+    let control = ssh_control_path(req.host, effective_port)?;
+    let ssh_bin = ssh_program();
+    let master_req = SshMasterRequest {
+        ssh_program: &ssh_bin,
+        cwd: req.cwd,
+        target_label: effective_target.as_deref(),
+        host: req.host,
+        port: effective_port,
+        action,
+        control_path: &control,
+        control_persist_secs: control_persist,
+        deadline: req.deadline,
+        interrupted: req.interrupted,
+        clock: req.clock,
+    };
+    let Some(out) = operation_output(&master_req, req.repo, req.op_id, &mut record, &script)?
+    else {
+        return json_response(75, &record, req.pretty);
+    };
+    if !out.status.success() {
+        return req.unknown(record);
+    }
+    let Ok(parsed) = parse_framed_stream(&out.stdout, &tok) else {
+        return req.unknown(record);
+    };
+    if cancelling {
+        cancel_result(&req, record, parsed, &control)
+    } else {
+        reconcile_result(&req, record, parsed, &control)
+    }
+}
+
+impl ExistingOperation<'_> {
+    fn unknown(&self, mut record: serde_json::Value) -> Result<Response> {
+        record["state"] = "unknown".into();
+        record["updated_at"] = now()?.into();
+        write_remote_op(self.repo, self.op_id, &record)?;
+        json_response(75, &record, self.pretty)
+    }
+}
+
+fn reconcile_script(remote_dir: &str, op_id: &str, tok: &str) -> String {
+    let rd_key = &sha256(remote_dir.as_bytes())[..16];
+    format!(
         r#"set -eu
 rd={rd}
 rd_key={rd_key}
@@ -3477,123 +3508,22 @@ check_orphan_cpg
 printf '__OMS_MARK_%s__ PROBE live|%s|%s|%s|%s|%s\n' "$tok" "$cur_hn" "$cur_bid" "$alive" "$cur_ls" "$cpg_verdict"
 emit_part "$tok" meta "$op_dir/meta.json"
 "#,
-        rd = remote_path(&remote_dir),
+        rd = remote_path(remote_dir),
         rd_key = quote(rd_key),
-        op_id = quote(req.op_id),
-        tok = quote(&tok),
+        op_id = quote(op_id),
+        tok = quote(tok),
         helpers = REMOTE_SH_HELPERS,
-    );
-    let control = ssh_control_path(req.host, effective_port)?;
-    let ssh_bin = ssh_program();
-    let master_req = SshMasterRequest {
-        ssh_program: &ssh_bin,
-        cwd: req.cwd,
-        target_label: effective_target.as_deref(),
-        host: req.host,
-        port: effective_port,
-        action: "reconcile",
-        control_path: &control,
-        control_persist_secs: control_persist,
-        deadline: req.deadline,
-        interrupted: req.interrupted,
-        clock: req.clock,
-    };
-    let out = 'attempt: {
-        for attempt in 0..2 {
-            match ensure_ssh_control_master(&master_req) {
-                Ok(SshMasterOutcome::Ready { .. }) => {
-                    let mut ssh = build_ssh(
-                        &ssh_bin,
-                        req.host,
-                        effective_port,
-                        &control,
-                        control_persist,
-                    )?;
-                    let out = operation_output(
-                        ssh.arg(format!("sh -lc {}", quote(&script))),
-                        req.repo,
-                        req.op_id,
-                        &mut record,
-                        req.deadline,
-                        req.interrupted,
-                    )
-                    .map_err(|e| redact_error_control_path(e, &control))?;
-                    if is_control_socket_fallback_failure(
-                        exit_code(out.status),
-                        &out.stdout,
-                        &out.stderr,
-                        &control,
-                    ) {
-                        if attempt == 0 {
-                            continue;
-                        }
-                        record["state"] = "unknown".into();
-                        record["updated_at"] = now()?.into();
-                        record["observation_exit"] = 75.into();
-                        record["reconcile_required"] = true.into();
-                        record["stderr"] = SHARED_SSH_CLOSED_BEFORE_COMMAND.into();
-                        write_remote_op(req.repo, req.op_id, &record)?;
-                        return Err(status(75, SHARED_SSH_CLOSED_BEFORE_COMMAND));
-                    }
-                    break 'attempt out;
-                }
-                Ok(SshMasterOutcome::ConnectFailed { stderr, .. }) => {
-                    record["state"] = "unknown".into();
-                    if !stderr.is_empty() {
-                        record["stderr"] =
-                            redact_control_path(&bounded_output(&stderr), &control).into();
-                    }
-                    record["updated_at"] = now()?.into();
-                    write_remote_op(req.repo, req.op_id, &record)?;
-                    return json_response(75, &record, req.pretty);
-                }
-                Ok(SshMasterOutcome::TimedOut) => {
-                    record["state"] = "unknown".into();
-                    record["updated_at"] = now()?.into();
-                    record["observation_exit"] = 124.into();
-                    record["reconcile_required"] = true.into();
-                    write_remote_op(req.repo, req.op_id, &record)?;
-                    return Err(status(
-                        124,
-                        "SSH wall deadline exceeded; remote result remains unknown",
-                    ));
-                }
-                Ok(SshMasterOutcome::LaunchFailed { message }) => {
-                    return Err(error(redact_control_path(&message, &control)));
-                }
-                Err(e) if e.code == 130 => {
-                    record["state"] = "unknown".into();
-                    record["updated_at"] = now()?.into();
-                    record["observation_exit"] = 130.into();
-                    record["reconcile_required"] = true.into();
-                    write_remote_op(req.repo, req.op_id, &record)?;
-                    return Err(redact_error_control_path(e, &control));
-                }
-                Err(e) => return Err(redact_error_control_path(e, &control)),
-            }
-        }
-        unreachable!()
-    };
-    if !out.status.success() {
-        record["state"] = "unknown".into();
-        record["updated_at"] = now()?.into();
-        write_remote_op(req.repo, req.op_id, &record)?;
-        return json_response(75, &record, req.pretty);
-    }
-    let parsed = match parse_framed_stream(&out.stdout, &tok) {
-        Ok(v) => v,
-        Err(_) => {
-            record["state"] = "unknown".into();
-            record["updated_at"] = now()?.into();
-            write_remote_op(req.repo, req.op_id, &record)?;
-            return json_response(75, &record, req.pretty);
-        }
-    };
+    )
+}
+
+fn reconcile_result(
+    req: &ExistingOperation<'_>,
+    mut record: serde_json::Value,
+    parsed: ParsedStream,
+    control: &str,
+) -> Result<Response> {
     let Some((_, payload)) = parsed.markers.iter().find(|(kind, _)| kind == "PROBE") else {
-        record["state"] = "unknown".into();
-        record["updated_at"] = now()?.into();
-        write_remote_op(req.repo, req.op_id, &record)?;
-        return json_response(75, &record, req.pretty);
+        return req.unknown(record);
     };
     let fields: Vec<&str> = payload.split('|').collect();
     let kind = fields.first().copied().unwrap_or("");
@@ -3608,46 +3538,26 @@ emit_part "$tok" meta "$op_dir/meta.json"
         }
         let meta_hn = meta.get("hostname").and_then(|v| v.as_str()).unwrap_or("");
         if !meta_hn.is_empty() && meta_hn != cur_hn {
-            record["state"] = "unknown".into();
-            record["updated_at"] = now()?.into();
-            write_remote_op(req.repo, req.op_id, &record)?;
-            return json_response(75, &record, req.pretty);
+            return req.unknown(record);
         }
         record["remote_meta"] = meta;
     } else if kind != "missing" {
-        record["state"] = "unknown".into();
-        record["updated_at"] = now()?.into();
-        write_remote_op(req.repo, req.op_id, &record)?;
-        return json_response(75, &record, req.pretty);
+        return req.unknown(record);
     }
     match kind {
-        "missing" => {
-            record["state"] = "unknown".into();
-            record["updated_at"] = now()?.into();
-            write_remote_op(req.repo, req.op_id, &record)?;
-            json_response(75, &record, req.pretty)
-        }
-        "result" => match apply_result_parts(&mut record, &parsed.parts, &control)? {
+        "result" => match apply_result_parts(&mut record, &parsed.parts, control)? {
             Some(rc) => {
                 write_remote_op(req.repo, req.op_id, &record)?;
                 json_response(rc, &record, req.pretty)
             }
-            None => {
-                record["state"] = "unknown".into();
-                record["updated_at"] = now()?.into();
-                write_remote_op(req.repo, req.op_id, &record)?;
-                json_response(75, &record, req.pretty)
-            }
+            None => req.unknown(record),
         },
         "live" => {
             let alive = fields.get(3).copied() == Some("1");
             let cur_ls = fields.get(4).copied().unwrap_or("");
             let cpg_verdict = fields.get(5).copied().unwrap_or("none");
             let Some(meta) = record.get("remote_meta").and_then(|v| v.as_object()) else {
-                record["state"] = "unknown".into();
-                record["updated_at"] = now()?.into();
-                write_remote_op(req.repo, req.op_id, &record)?;
-                return json_response(75, &record, req.pretty);
+                return req.unknown(record);
             };
             let meta_bid = meta
                 .get("boot_id")
@@ -3656,10 +3566,7 @@ emit_part "$tok" meta "$op_dir/meta.json"
             let meta_ls = meta.get("lstart").and_then(|v| v.as_str()).unwrap_or("");
             let rebooted = meta_bid != "unknown" && cur_bid != "unknown" && meta_bid != cur_bid;
             if alive && !rebooted && !meta_ls.is_empty() && cur_ls.is_empty() {
-                record["state"] = "unknown".into();
-                record["updated_at"] = now()?.into();
-                write_remote_op(req.repo, req.op_id, &record)?;
-                return json_response(75, &record, req.pretty);
+                return req.unknown(record);
             }
             let pid_reused = !meta_ls.is_empty()
                 && !cur_ls.is_empty()
@@ -3680,12 +3587,7 @@ emit_part "$tok" meta "$op_dir/meta.json"
                         write_remote_op(req.repo, req.op_id, &record)?;
                         json_response(75, &record, req.pretty)
                     }
-                    "unverifiable" => {
-                        record["state"] = "unknown".into();
-                        record["updated_at"] = now()?.into();
-                        write_remote_op(req.repo, req.op_id, &record)?;
-                        json_response(75, &record, req.pretty)
-                    }
+                    "unverifiable" => req.unknown(record),
                     _ => {
                         record["state"] = "lost".into();
                         let ts = now()?;
@@ -3701,69 +3603,28 @@ emit_part "$tok" meta "$op_dir/meta.json"
             write_remote_op(req.repo, req.op_id, &record)?;
             json_response(75, &record, req.pretty)
         }
-        _ => {
-            record["state"] = "unknown".into();
-            record["updated_at"] = now()?.into();
-            write_remote_op(req.repo, req.op_id, &record)?;
-            json_response(75, &record, req.pretty)
-        }
+        _ => req.unknown(record),
     }
 }
 
-struct CancelRequest<'a> {
-    cwd: &'a Path,
-    repo: &'a Path,
-    host: &'a str,
-    port: Option<u16>,
-    remote: Option<&'a str>,
-    target: Option<&'a str>,
-    op_id: &'a str,
+fn cancel_script(
+    remote_dir: &str,
+    op_id: &str,
+    record: &serde_json::Value,
     grace_seconds: u64,
-    pretty: bool,
-    deadline: Instant,
-    interrupted: &'a AtomicBool,
-    clock: &'a dyn SshClock,
-}
-
-fn run_cancel(req: CancelRequest<'_>) -> Result<Response> {
-    let _guard = lock_remote_op(req.repo, req.cwd, req.op_id, req.deadline)?;
-    let mut record =
-        read_remote_op(req.repo, req.op_id)?.ok_or_else(|| error("unknown --op-id"))?;
-    let (remote_dir, effective_target, control_persist, effective_port) = validate_existing_scope(
-        &record, req.repo, req.host, req.port, req.remote, req.target,
-    )?;
-    record["action"] = "cancel".into();
-    let state = record
-        .get("state")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_owned();
-    if state == "cancelled" {
-        return json_response(0, &record, req.pretty);
-    }
-    if matches!(state.as_str(), "succeeded" | "failed" | "lost") {
-        record["signal_sent"] = false.into();
-        return json_response(1, &record, req.pretty);
-    }
-
+    tok: &str,
+) -> String {
     let rd_key = &sha256(remote_dir.as_bytes())[..16];
     let exp_cmd = record
         .get("command_sha256")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or("");
     let exp_snap = record
         .get("snapshot")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_owned();
-    let exp_tag = record
-        .get("op_tag")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_owned();
-    let tok = new_frame_nonce();
-    let script = format!(
+        .unwrap_or("");
+    let exp_tag = record.get("op_tag").and_then(|v| v.as_str()).unwrap_or("");
+    format!(
         r#"set -eu
 rd={rd}
 rd_key={rd_key}
@@ -3965,125 +3826,24 @@ emit_part "$tok" meta "$op_dir/meta.json"
 emit_part "$tok" stdout "$op_dir/stdout"
 emit_part "$tok" stderr "$op_dir/stderr"
 "#,
-        rd = remote_path(&remote_dir),
+        rd = remote_path(remote_dir),
         rd_key = quote(rd_key),
-        op_id = quote(req.op_id),
-        exp_cmd = quote(&exp_cmd),
-        exp_snap = quote(&exp_snap),
-        exp_tag = quote(&exp_tag),
-        grace = req.grace_seconds,
-        tok = quote(&tok),
+        op_id = quote(op_id),
+        exp_cmd = quote(exp_cmd),
+        exp_snap = quote(exp_snap),
+        exp_tag = quote(exp_tag),
+        grace = grace_seconds,
+        tok = quote(tok),
         helpers = REMOTE_SH_HELPERS,
-    );
-    let control = ssh_control_path(req.host, effective_port)?;
-    let ssh_bin = ssh_program();
-    let master_req = SshMasterRequest {
-        ssh_program: &ssh_bin,
-        cwd: req.cwd,
-        target_label: effective_target.as_deref(),
-        host: req.host,
-        port: effective_port,
-        action: "cancel",
-        control_path: &control,
-        control_persist_secs: control_persist,
-        deadline: req.deadline,
-        interrupted: req.interrupted,
-        clock: req.clock,
-    };
-    let out = 'attempt: {
-        for attempt in 0..2 {
-            match ensure_ssh_control_master(&master_req) {
-                Ok(SshMasterOutcome::Ready { .. }) => {
-                    let mut ssh = build_ssh(
-                        &ssh_bin,
-                        req.host,
-                        effective_port,
-                        &control,
-                        control_persist,
-                    )?;
-                    let out = operation_output(
-                        ssh.arg(format!("sh -lc {}", quote(&script))),
-                        req.repo,
-                        req.op_id,
-                        &mut record,
-                        req.deadline,
-                        req.interrupted,
-                    )
-                    .map_err(|e| redact_error_control_path(e, &control))?;
-                    if is_control_socket_fallback_failure(
-                        exit_code(out.status),
-                        &out.stdout,
-                        &out.stderr,
-                        &control,
-                    ) {
-                        if attempt == 0 {
-                            continue;
-                        }
-                        record["state"] = "unknown".into();
-                        record["updated_at"] = now()?.into();
-                        record["observation_exit"] = 75.into();
-                        record["reconcile_required"] = true.into();
-                        record["signal_sent"] = serde_json::Value::Null;
-                        record["stderr"] = SHARED_SSH_CLOSED_BEFORE_COMMAND.into();
-                        write_remote_op(req.repo, req.op_id, &record)?;
-                        return Err(status(75, SHARED_SSH_CLOSED_BEFORE_COMMAND));
-                    }
-                    break 'attempt out;
-                }
-                Ok(SshMasterOutcome::ConnectFailed { stderr, .. }) => {
-                    record["state"] = "unknown".into();
-                    if !stderr.is_empty() {
-                        record["stderr"] =
-                            redact_control_path(&bounded_output(&stderr), &control).into();
-                    }
-                    record["updated_at"] = now()?.into();
-                    write_remote_op(req.repo, req.op_id, &record)?;
-                    return json_response(75, &record, req.pretty);
-                }
-                Ok(SshMasterOutcome::TimedOut) => {
-                    record["state"] = "unknown".into();
-                    record["updated_at"] = now()?.into();
-                    record["observation_exit"] = 124.into();
-                    record["reconcile_required"] = true.into();
-                    record["signal_sent"] = serde_json::Value::Null;
-                    write_remote_op(req.repo, req.op_id, &record)?;
-                    return Err(status(
-                        124,
-                        "SSH wall deadline exceeded; remote result remains unknown",
-                    ));
-                }
-                Ok(SshMasterOutcome::LaunchFailed { message }) => {
-                    return Err(error(redact_control_path(&message, &control)));
-                }
-                Err(e) if e.code == 130 => {
-                    record["state"] = "unknown".into();
-                    record["updated_at"] = now()?.into();
-                    record["observation_exit"] = 130.into();
-                    record["reconcile_required"] = true.into();
-                    record["signal_sent"] = serde_json::Value::Null;
-                    write_remote_op(req.repo, req.op_id, &record)?;
-                    return Err(redact_error_control_path(e, &control));
-                }
-                Err(e) => return Err(redact_error_control_path(e, &control)),
-            }
-        }
-        unreachable!()
-    };
-    if !out.status.success() {
-        record["state"] = "unknown".into();
-        record["updated_at"] = now()?.into();
-        write_remote_op(req.repo, req.op_id, &record)?;
-        return json_response(75, &record, req.pretty);
-    }
-    let parsed = match parse_framed_stream(&out.stdout, &tok) {
-        Ok(v) => v,
-        Err(_) => {
-            record["state"] = "unknown".into();
-            record["updated_at"] = now()?.into();
-            write_remote_op(req.repo, req.op_id, &record)?;
-            return json_response(75, &record, req.pretty);
-        }
-    };
+    )
+}
+
+fn cancel_result(
+    req: &ExistingOperation<'_>,
+    mut record: serde_json::Value,
+    parsed: ParsedStream,
+    control: &str,
+) -> Result<Response> {
     if let Some(meta) = parse_meta_part(&parsed.parts) {
         if let Err(e) = verify_remote_meta_binding(&record, &meta) {
             record["state"] = "unknown".into();
@@ -4098,13 +3858,10 @@ emit_part "$tok" stderr "$op_dir/stderr"
         record["stdout"] = bounded_output(out_bytes).into();
     }
     if let Some(err_bytes) = parsed.parts.get("stderr") {
-        record["stderr"] = redact_control_path(&bounded_output(err_bytes), &control).into();
+        record["stderr"] = redact_control_path(&bounded_output(err_bytes), control).into();
     }
     let Some((_, payload)) = parsed.markers.iter().find(|(kind, _)| kind == "CANCEL") else {
-        record["state"] = "unknown".into();
-        record["updated_at"] = now()?.into();
-        write_remote_op(req.repo, req.op_id, &record)?;
-        return json_response(75, &record, req.pretty);
+        return req.unknown(record);
     };
     let fields: Vec<&str> = payload.split('|').collect();
     match fields.first().copied().unwrap_or("") {
@@ -4125,7 +3882,7 @@ emit_part "$tok" stderr "$op_dir/stderr"
             write_remote_op(req.repo, req.op_id, &record)?;
             json_response(0, &record, req.pretty)
         }
-        "finished" => match apply_result_parts(&mut record, &parsed.parts, &control)? {
+        "finished" => match apply_result_parts(&mut record, &parsed.parts, control)? {
             Some(_) => {
                 record["signal_sent"] = false.into();
                 record["finished_before_cancel"] = true.into();
@@ -4425,118 +4182,6 @@ impl Drop for TempDir {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-struct Sha256 {
-    h: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bytes: u64,
-}
-impl Sha256 {
-    fn new() -> Self {
-        Self {
-            h: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bytes: 0,
-        }
-    }
-    fn compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
-        const K: [u32; 64] = [
-            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-            0xc67178f2,
-        ];
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let a = w[i - 15];
-            let b = w[i - 2];
-            w[i] = w[i - 16]
-                .wrapping_add(a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3))
-                .wrapping_add(w[i - 7])
-                .wrapping_add(b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10));
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut z] = *h;
-        for i in 0..64 {
-            let t1 = z
-                .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
-                .wrapping_add((e & f) ^ (!e & g))
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let t2 = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
-                .wrapping_add((a & b) ^ (a & c) ^ (b & c));
-            z = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        for (x, y) in h.iter_mut().zip([a, b, c, d, e, f, g, z]) {
-            *x = x.wrapping_add(y);
-        }
-    }
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.saturating_add(data.len() as u64);
-        if self.buf_len > 0 {
-            let take = data.len().min(64 - self.buf_len);
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                Self::compress(&mut self.h, &block);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let block: &[u8; 64] = data[..64].try_into().expect("64-byte slice");
-            Self::compress(&mut self.h, block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-    fn finish(mut self) -> String {
-        let bits = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..].fill(0);
-            let block = self.buf;
-            Self::compress(&mut self.h, &block);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bits.to_be_bytes());
-        let block = self.buf;
-        Self::compress(&mut self.h, &block);
-        self.h.iter().map(|v| format!("{v:08x}")).collect()
-    }
-}
-
-fn sha256(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher.finish()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5781,6 +5426,19 @@ mod tests {
         let vc: serde_json::Value = serde_json::from_slice(&canceled.stdout).unwrap();
         assert_eq!(vc["state"], "cancelled");
         assert_eq!(vc["signal_sent"], true);
+        for (action, expected) in [("cancel", 0), ("reconcile", 1)] {
+            let replay = invoke(
+                &[
+                    action, "--host", "example", "--repo", rs, "--op-id", "op-live",
+                ],
+                &root,
+            );
+            assert_eq!(replay.code, expected);
+            let result: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+            assert_eq!(result["action"], action);
+            assert_eq!(result["state"], "cancelled");
+            assert_eq!(read_remote_op(&repo, "op-live").unwrap().unwrap(), vc);
+        }
 
         // 3. Simulated PID reuse (live unrelated sleep child with different lstart) blocks cancel.
         let mut sleeper = ChildKillGuard(Some(Command::new("sleep").arg("30").spawn().unwrap()));
@@ -8624,18 +8282,12 @@ exec sh -c "$last"
         );
         let state_file = state_dir.join(RECONNECT_STATE_FILE);
         let log_file = state_dir.join(PRIVATE_CONTROL_LOG_FILE);
-        let lock_path = ssh_connections_lock_path(&state_dir);
-        assert_eq!(lock_path, state_dir.join(RECONNECT_LOCK_FILE));
+        let lock_path = state_dir.join(RECONNECT_LOCK_FILE);
         for f in [&state_file, &log_file, &lock_path] {
             let meta = std::fs::symlink_metadata(f).unwrap();
             assert!(meta.is_file() && !meta.file_type().is_symlink());
             assert_eq!(meta.permissions().mode() & 0o077, 0);
         }
-        let tmp_state = short_runtime_dir("lck");
-        let tmp_lock_path = ssh_connections_lock_path(&tmp_state.0);
-        assert_eq!(tmp_lock_path, tmp_state.0.join(RECONNECT_LOCK_FILE));
-        drop(tmp_state);
-
         let repo_a = root.join("repo-a");
         let repo_b = root.join("repo-b");
         let remote_dir = root.join("remote-shared");
@@ -8898,7 +8550,7 @@ exec sh -c "$last"
             .unwrap(),
         )
         .unwrap();
-        let lock_file_to_check = ssh_connections_lock_path(&state_dir);
+        let lock_file_to_check = state_dir.join(RECONNECT_LOCK_FILE);
         let ready_flag = root.join("be-cmd-running");
         let release_flag = root.join("be-cmd-release");
         let best_effort_cmd = format!(
@@ -9630,8 +9282,7 @@ exec sh -c "$last"
             //    without starting ssh.
             let sample_ctrl = ssh_control_path("lock-guard-host", None).unwrap();
             let state_dir = ssh_state_dir(&sample_ctrl).unwrap();
-            let lock_path = ssh_connections_lock_path(&state_dir);
-            assert_eq!(lock_path, state_dir.join(RECONNECT_LOCK_FILE));
+            let lock_path = state_dir.join(RECONNECT_LOCK_FILE);
             let _ = std::fs::remove_file(&lock_path);
             let decoy = root.join("decoy-lock");
             std::fs::write(&decoy, b"x").unwrap();

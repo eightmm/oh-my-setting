@@ -14,10 +14,29 @@ use std::{
     time::Duration,
 };
 
+mod a2a;
 pub(crate) mod background;
-pub use background::collaboration;
 use background::{Delivery, Limits};
+pub use background::{collaboration, consultation_revision};
+use oms_command_operations::peer_operations::is_background_request_id;
+
+/// Keep the grant receipt structured until a transport chooses its encoding.
+#[derive(Debug)]
+enum Reply {
+    Direct(Output),
+    Receipt(serde_json::Value),
+}
+impl Reply {
+    fn cli(self) -> Output {
+        match self {
+            Self::Direct(output) => output,
+            Self::Receipt(value) => out(format!("{value}\n")),
+        }
+    }
+}
+
 const ACTIONS: &[&str] = &[
+    "a2a",
     "auto",
     "auto-status",
     "allow-auto",
@@ -113,6 +132,14 @@ fn digest(value: &impl Serialize) -> Result<String> {
 }
 
 impl Call {
+    fn checked_commit(&self) -> Option<&str> {
+        self.delivery
+            .as_ref()?
+            .commit
+            .as_deref()
+            .filter(|sha| oms_command_plan::json::hex(sha, 40))
+    }
+
     fn origin_result(&self) -> Option<&Settlement> {
         self.delivery
             .as_ref()
@@ -882,7 +909,8 @@ pub(crate) fn run(
     ] {
         let allowed = key == "repo"
             || task && matches!(key, "request-id" | "mcp-task")
-            || args.has("auto-status") && key == "session"
+            || args.has("auto-status") && matches!(key, "request-id" | "session")
+            || args.has("a2a") && matches!(key, "session" | "to" | "grant-id")
             || (args.has("result") || args.has("cancel"))
                 && matches!(key, "request-id" | "session")
             || args.has("resume-request") && matches!(key, "request-id" | "grant-id")
@@ -926,9 +954,13 @@ pub(crate) fn run(
     }
     let repo = storage::checkout(context, &args.path("repo", context.cwd))?;
     let state = State::for_repo(&repo)?;
+    if args.has("a2a") {
+        return a2a::run(args, &state, &repo, context);
+    }
     let store = state.store();
     if task || args.has("result") || args.has("cancel") {
-        return background::receive(&state, &repo, &args, context);
+        let pin = task.then(|| args.required("mcp-task")).transpose()?;
+        return background::receive(&state, &repo, &args, context, pin).map(Reply::cli);
     }
     if args.has("resume-request") {
         return background::resume(&state, &repo, &args, context);
@@ -937,7 +969,11 @@ pub(crate) fn run(
         return background::set_defaults(&state, &args, context);
     }
     if args.has("auto-status") {
-        return Ok(status(&background::inspect(&state)?, &store, &repo, &args));
+        let snapshot = background::inspect(&state)?;
+        if args.has("request-id") {
+            return background::detail(&snapshot, &args, context, &repo);
+        }
+        return Ok(status(&snapshot, &store, &repo, &args));
     }
     if args.has("disable-auto") {
         return state.update(context.interrupted, |grant| {
@@ -988,7 +1024,7 @@ pub(crate) fn run(
     if args.has("expect-grant") || args.has("exclude-provider") {
         return managed(&args, &state, &repo, context, origin, required_peer);
     }
-    automatic(&args, &state, &repo, context, origin, required_peer, None)
+    automatic(&args, &state, &repo, context, origin, required_peer, None).map(Reply::cli)
 }
 
 /// Bound on the owner's capability nonce, which reaches the service only on
@@ -1110,7 +1146,7 @@ fn managed(
         if !current_at_entry {
             return fail("charged consultation's Plan or lease has changed");
         }
-        automatic(args, state, repo, context, None, None, Some(&pin))
+        automatic(args, state, repo, context, None, None, Some(&pin)).map(Reply::cli)
     });
     let typed = |status: &str, text: &str| {
         out(format!(
@@ -1473,7 +1509,7 @@ fn automatic(
     origin: Option<WorkerConsultOrigin<'_>>,
     required_peer: Option<&str>,
     managed: Option<&Managed>,
-) -> Result<Output> {
+) -> Result<Reply> {
     let id = args.required("request-id")?;
     let question = args.required("prompt")?;
     let helper = args
@@ -1494,7 +1530,7 @@ fn automatic(
             "supply a stable request id and a question of up to {limit} bytes"
         ));
     }
-    if args.has("async") && (id.len() > 96 || id.starts_with('-')) {
+    if args.has("async") && !is_background_request_id(id) {
         return fail(
             "use a background request id of up to 96 characters starting with a letter, number or underscore",
         );
@@ -1557,6 +1593,10 @@ fn automatic(
         return fail("originating consultation no longer matches this Plan revision");
     }
     if !grant.enabled
+        || args.has("a2a")
+            && (observed.id != grant.id
+                || args.has("grant-id") && args.get("grant-id") != grant.id
+                || oms_command_operations::peer_operations::grant_task_id(&grant.id, id).is_none())
         || origin.is_some_and(|o| o.grant_id != grant.id)
         || managed.is_some_and(|m| m.grant != grant.id)
     {
@@ -1682,10 +1722,14 @@ fn automatic(
     };
     if let Some(call) = existing {
         if let Some(m) = managed {
-            return settle_managed(m);
+            return settle_managed(m).map(Reply::Direct);
         }
         // A recorded answer replays only into its own provenance and base.
+        // Flattened evidence text alone does not identify a follow-up.
         if call.fingerprint != fingerprint
+            || origin.is_none()
+                && call.delivery.as_ref().and_then(|d| d.parent.as_deref())
+                    != prior.map(|(parent, _)| parent.request_id.as_str())
             || (call.kind.as_deref(), call.base.as_deref()) != provenance.unzip()
         {
             return fail("request id already names a different consultation");
@@ -1705,39 +1749,17 @@ fn automatic(
                 // before handing off. The runner consumes the brief once.
                 context.executor.detach_consultation(repo, &grant.id, id)?;
             }
-            return Ok(background::receipt(&grant.id, call));
+            return Ok(background::receipt(&grant.id, call, None, None));
         }
         return call
             .result
             .as_ref()
-            .map(render)
+            .map(|r| Reply::Direct(render(r)))
             .ok_or_else(|| Error::new(2, "consultation already reserved; the outcome is unknown"));
     }
-    if grant.calls.iter().any(|c| c.fingerprint == fingerprint) {
-        return fail("this consultation already has a request id");
-    }
     background::preflight(grant.limits, &target)?;
-    let parent = origin.and_then(|o| background::root(&grant, o.root_attempt_id));
-    let commit = if let Some(parent) = parent.filter(|_| grant.limits.committed_only) {
-        Some(
-            parent
-                .commit
-                .clone()
-                .ok_or_else(|| Error::new(2, "missing checked revision"))?,
-        )
-    } else if grant.limits.committed_only && managed.is_none() {
-        let head = crate::process::git(context, repo, &["rev-parse", "HEAD"])?;
-        let head = String::from_utf8_lossy(&head);
-        let sha = head.trim();
-        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return fail("committed-only consultation requires a checked revision");
-        }
-        Some(sha.to_owned())
-    } else {
-        None
-    };
     // A recorded request replays above; a new helper or return call needs fresh origins.
-    if let Some(o) = origin {
+    let root = if let Some(o) = origin {
         let same_task = |call: &Call| {
             call.task_id == task_id && call.plan_id == plan_id && call.task_sha256 == task_sha
         };
@@ -1756,7 +1778,63 @@ fn automatic(
         if !same_workflow {
             return fail("no current originating worker and peer attempt in the active grant");
         }
+        root
+    } else {
+        None
+    };
+    // Only a live background root shares its slot. Both synchronous and
+    // background descendants must use the original checked revision.
+    let parent = origin.and_then(|o| background::root(&grant, o.root_attempt_id));
+    let commit = if grant.limits.committed_only && managed.is_none() {
+        let base = match root {
+            Some(call) => call
+                .checked_commit()
+                .ok_or_else(|| Error::new(2, "missing checked revision"))?,
+            None => "HEAD",
+        };
+        let head = crate::process::git(
+            context,
+            repo,
+            &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+        )?;
+        let head = String::from_utf8_lossy(&head);
+        let sha = head.trim();
+        if !oms_command_plan::json::hex(sha, 40) || root.is_some() && sha != base {
+            return fail("committed-only consultation requires a checked revision");
+        }
+        Some(sha.to_owned())
+    } else {
+        None
+    };
+    // Retries above replay their original receipt even after HEAD moves.
+    // Only a new top-level review with two known revisions can repeat the question.
+    let review = commit.as_deref().filter(|_| origin.is_none());
+    if grant
+        .calls
+        .iter()
+        .filter(|c| c.fingerprint == fingerprint)
+        .any(|c| {
+            let earlier = c.checked_commit();
+            c.kind.is_some()
+                || c.root_attempt_id.is_some()
+                || !review.zip(earlier).is_some_and(|(new, old)| old != new)
+        })
+    {
+        return fail("this consultation already has a request id");
     }
+    // The original receipt is immutable. Supply its base to the new peer
+    // without changing the replay fingerprint for pre-upgrade follow-ups.
+    let annotated;
+    let question = if let Some(base) = prior
+        .and_then(|(call, _)| call.checked_commit())
+        .filter(|_| commit.is_some())
+    {
+        annotated = format!("{question}\nPrevious answer based on commit {base}.");
+        safety::outbound_prompt(annotated.as_bytes())?;
+        &annotated
+    } else {
+        question
+    };
     let binding = crate::dispatch_context::DispatchContext::consultation_binding();
     // A managed call's physical operation id is minted here, recorded with the
     // reservation and passed to the launcher, so usage joins the owner rows.
@@ -1765,10 +1843,10 @@ fn automatic(
     // Lock order, everywhere this path takes more than one: the grant's
     // dispatch lock, then the Plan writer lock, then the grant state lock.
     // The Plan writer lock (the one every Plan mutation, `release` included,
-    // takes) spans the managed call's last binding comparison and its charge,
-    // and is dropped before the provider runs.
-    let plan_writer = managed
-        .map(|_| plan_writer_lock(repo, context.interrupted))
+    // takes) spans each Plan-bound call's last comparison and charge.
+    // Plan-free calls never need a writer lock.
+    let plan_writer = (!task_id.is_empty() || managed.is_some())
+        .then(|| plan_writer_lock(repo, context.interrupted))
         .transpose()?;
     let (charge, address) = state.update(context.interrupted, |current| {
         if current.id != grant.id || current.targets != grant.targets {
@@ -1799,6 +1877,14 @@ fn automatic(
         {
             m.drifted.set(true);
             return fail("the task's revision, lease or epoch changed before the call");
+        }
+        if managed.is_none()
+            && !task_id.is_empty()
+            && !plan_binding_with_epoch(repo, task_id).is_ok_and(|(plan, revision, epoch)| {
+                plan == plan_id && revision == task_sha && epoch == lease_epoch
+            })
+        {
+            return fail("the task's revision or epoch changed before the call");
         }
         seam("charge-locked");
         current.admit(origin)?;
@@ -1875,7 +1961,7 @@ fn automatic(
             .iter()
             .find(|c| snapshot.id == grant.id && c.request_id == id)
             .ok_or_else(|| Error::new(2, "reservation changed"))?;
-        return Ok(background::receipt(&snapshot.id, call));
+        return Ok(background::receipt(&snapshot.id, call, None, None));
     }
     if managed.is_some() {
         seam("after-charge");
@@ -1947,7 +2033,9 @@ fn automatic(
             });
             Ok(None)
         })?;
-        return failed.map_or_else(|| settle_managed(m), Ok);
+        return failed
+            .map_or_else(|| settle_managed(m), Ok)
+            .map(Reply::Direct);
     }
     let result = match invoked {
         Ok(settled) => settled,
@@ -1972,7 +2060,7 @@ fn automatic(
         call.result = Some(result);
         Ok(())
     })?;
-    Ok(output)
+    Ok(Reply::Direct(output))
 }
 
 /// The Plan writer locks on the Plan file this service compares, the legacy

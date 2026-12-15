@@ -31,7 +31,7 @@ const LAYERS: &[(Layer, &[&str])] = &[
     ]),
     (Service, &["oms-bootstrap", "oms-reference", "oms-runtime", "oms-supervisor"]),
     (Command, &[
-        "oms-command-attempt-bundle", "oms-command-autonomy",
+        "oms-command-autonomy",
         "oms-command-experiment", "oms-command-failure", "oms-command-graph",
         "oms-command-hooks", "oms-command-input", "oms-command-intake", "oms-command-job-digest",
         "oms-command-journal", "oms-command-landing", "oms-command-lifecycle",
@@ -69,13 +69,6 @@ const BLANKET_LINTS: &[&str] = &[
     "clippy::restriction", "clippy::cargo", "clippy::complexity", "clippy::correctness",
     "clippy::perf", "clippy::style", "clippy::suspicious",
 ];
-/// Non-test files allowed exactly one `MODULE_ALLOW` attribute; an unused entry is stale.
-const MODULE_ALLOW_PATHS: &[&str] = &[
-    "crates/oms-command-panel/src/agy_child_chat.rs",
-    "crates/oms-command-panel/src/agy_child_records.rs",
-    "crates/oms-command-panel/src/agy_lead_custody.rs",
-];
-const MODULE_ALLOW: &str = "#![cfg_attr(not(test),allow(dead_code))]";
 // These hooks preserve a successful no-op when the host or native payload is unavailable.
 const HOOK_LAUNCHERS: &[&str] = &[
     "command-guard-hook",
@@ -341,12 +334,6 @@ pub fn source_check(repo: &Path) -> Result<Vec<String>> {
         .collect::<std::result::Result<BTreeSet<_>, _>>();
     let paths = paths.map_err(|_| "repository filename is not UTF-8")?;
     let mut failures = Vec::new();
-    for stale in MODULE_ALLOW_PATHS
-        .iter()
-        .filter(|path| !paths.contains(*path))
-    {
-        failures.push(stale_allow(stale));
-    }
     for path in paths {
         validate_path(path)?;
         if language(path).is_none() && native_launcher_name(path).is_none() {
@@ -441,12 +428,6 @@ fn shell_shebang(line: &str) -> bool {
         && (line.ends_with("sh") || line.contains("bash") || line.contains("/sh "))
 }
 
-fn stale_allow(path: &str) -> String {
-    format!(
-        "remove {path} from MODULE_ALLOW_PATHS in crates/oms-migrate/src/policy.rs: it has no {MODULE_ALLOW}"
-    )
-}
-
 /// Crate-root inner attributes, tokens joined without spaces: the leading `#![..]` run
 /// before the first item or outer attribute; a nested module's inner attributes stay out.
 fn crate_attributes(text: &str) -> impl Iterator<Item = String> {
@@ -479,7 +460,6 @@ fn rust_violations<'a>(
         .filter(|token| token.2 == Kind::Code)
         .collect::<Vec<_>>();
     let words = code.iter().map(|token| token.0).collect::<Vec<_>>();
-    let mut module_allow = !MODULE_ALLOW_PATHS.contains(&path);
     for (index, &&(_, line, _)) in code.iter().enumerate() {
         let Some(end) = attribute_end(&words, index) else {
             continue;
@@ -517,17 +497,10 @@ fn rust_violations<'a>(
         if !inner || suppressed.is_empty() || test {
             continue;
         }
-        if !module_allow && shown == MODULE_ALLOW {
-            module_allow = true;
-        } else {
-            let lints = suppressed.join(", ");
-            failures.push(format!(
-                "{path}:{line}: {shown} suppresses lints for the whole module; move {lints} gating to the item, or add the path to MODULE_ALLOW_PATHS with review"
+        let lints = suppressed.join(", ");
+        failures.push(format!(
+                "{path}:{line}: {shown} suppresses lints for the whole module; move {lints} gating to the item"
             ));
-        }
-    }
-    if !module_allow {
-        failures.push(stale_allow(path));
     }
     let comments = tokens.iter().filter(|token| token.2 == Kind::Comment);
     let comments = comments.map(|token| (token.1, token.0)).collect::<Vec<_>>();

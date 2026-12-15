@@ -39,12 +39,7 @@ fn id(raw: &str) -> Result<&str> {
     Ok(raw)
 }
 
-fn invoke(
-    ctx: &Context<'_>,
-    args: &[OsString],
-    query: bool,
-    timeout: Option<Duration>,
-) -> Result<oms_command_runs::process::Output> {
+fn invoke(ctx: &Context<'_>, args: &[OsString]) -> Result<oms_command_runs::process::Output> {
     let native =
         oms_command_runs::Context::new(&ctx.cwd, ctx.interrupted).map_err(|e| error(e.code, e))?;
     let mut command = vec![OsString::from("tsp")];
@@ -52,9 +47,11 @@ fn invoke(
     oms_command_runs::process::execute(
         &native,
         &command,
-        query,
+        true,
         storage::MAX_FILE,
-        timeout,
+        args.first()
+            .is_none_or(|arg| arg != "-w")
+            .then_some(native.query_timeout),
         &mut std::io::sink(),
         &mut std::io::sink(),
     )
@@ -97,19 +94,26 @@ pub(crate) fn run(
         ctx.cwd.join(dir)
     };
     let anchor = root(&dir)?;
-    if action != "enqueue"
-        && (std::env::var("OMS_TSP_FORCE_FALLBACK").unwrap_or_default() == "1"
-            || invoke(ctx, &[], true, Some(Duration::from_secs(30))).is_ok_and(|o| o.code == 127))
-    {
-        return fallback(ctx, &opts, action, services);
-    }
+    let forced = std::env::var("OMS_TSP_FORCE_FALLBACK").is_ok_and(|v| v == "1");
+    let listing = if action != "enqueue" {
+        if forced {
+            return fallback(ctx, &opts, action, services);
+        }
+        let output = invoke(ctx, &[]);
+        if output.as_ref().is_ok_and(|o| o.code == 127) {
+            return fallback(ctx, &opts, action, services);
+        }
+        (action == "list" || (action == "cancel" && opts.flag("all"))).then_some(output)
+    } else {
+        None
+    };
     match action {
         "list" => {
             require(
                 opts.pos.is_empty() && split.is_none(),
                 "list takes no arguments",
             )?;
-            let output = invoke(ctx, &[], true, Some(Duration::from_secs(30)))?;
+            let output = listing.expect("listing action")?;
             Ok((output.code, output.bytes, output.stderr))
         }
         "enqueue" => {
@@ -136,15 +140,8 @@ pub(crate) fn run(
                 return Err(error(3, "command or note looks sensitive"));
             }
             let _guard = storage::lock(&dir.join("last"))?;
-            let slots_result = invoke(
-                ctx,
-                &["-S".into(), slots.to_string().into()],
-                true,
-                Some(Duration::from_secs(30)),
-            )?;
-            if slots_result.code != 0
-                || std::env::var("OMS_TSP_FORCE_FALLBACK").unwrap_or_default() == "1"
-            {
+            let slots_result = invoke(ctx, &["-S".into(), slots.to_string().into()])?;
+            if slots_result.code != 0 || forced {
                 require(
                     opts.flag("allow-noqueue")
                         || std::env::var("OMS_TSP_ALLOW_FALLBACK").unwrap_or_default() == "1",
@@ -158,7 +155,7 @@ pub(crate) fn run(
             }
             argv.push("--".into());
             argv.extend_from_slice(command);
-            let output = invoke(ctx, &argv, true, Some(Duration::from_secs(30)))?;
+            let output = invoke(ctx, &argv)?;
             require(
                 output.code == 0,
                 format!("tsp enqueue failed (exit {})", output.code),
@@ -220,7 +217,7 @@ pub(crate) fn run(
                 "cancel requires ID or --all",
             )?;
             let jobs = if opts.flag("all") {
-                let output = invoke(ctx, &[], true, Some(Duration::from_secs(30)))?;
+                let output = listing.expect("listing action")?;
                 require(output.code == 0, "tsp listing failed")?;
                 String::from_utf8_lossy(&output.bytes)
                     .lines()
@@ -232,24 +229,14 @@ pub(crate) fn run(
                 vec![id(&opts.pos[0])?.to_owned()]
             };
             for job in jobs {
-                let _ = invoke(
-                    ctx,
-                    &["-k".into(), job.clone().into()],
-                    true,
-                    Some(Duration::from_secs(30)),
-                )?;
-                let result = invoke(
-                    ctx,
-                    &["-r".into(), job.into()],
-                    true,
-                    Some(Duration::from_secs(30)),
-                )?;
+                let _ = invoke(ctx, &["-k".into(), job.clone().into()])?;
+                let result = invoke(ctx, &["-r".into(), job.into()])?;
                 if !opts.flag("all") {
                     require(result.code == 0, "tsp remove failed")?;
                 }
             }
             if opts.flag("all") {
-                let result = invoke(ctx, &["-C".into()], true, Some(Duration::from_secs(30)))?;
+                let result = invoke(ctx, &["-C".into()])?;
                 require(result.code == 0, "tsp clear failed")?;
             }
             Ok(success(""))
@@ -265,16 +252,11 @@ pub(crate) fn run(
                     .into()
             };
             id(&job)?;
-            let waited = invoke(ctx, &["-w".into(), job.clone().into()], true, None)?;
+            let waited = invoke(ctx, &["-w".into(), job.clone().into()])?;
             if waited.code >= 129 {
                 return Ok((waited.code, waited.bytes, waited.stderr));
             }
-            let status = invoke(
-                ctx,
-                &["-s".into(), job.clone().into()],
-                true,
-                Some(Duration::from_secs(30)),
-            )?;
+            let status = invoke(ctx, &["-s".into(), job.clone().into()])?;
             require(
                 status.code == 0,
                 "job status is unknown; ledger not recorded",
@@ -331,12 +313,7 @@ pub(crate) fn run(
         }
         "logs" => {
             require(opts.pos.len() == 1, "logs requires one id")?;
-            let output = invoke(
-                ctx,
-                &["-o".into(), id(&opts.pos[0])?.into()],
-                true,
-                Some(Duration::from_secs(30)),
-            )?;
+            let output = invoke(ctx, &["-o".into(), id(&opts.pos[0])?.into()])?;
             require(output.code == 0, "tsp log location unavailable")?;
             let path = helpers::absolute(&ctx.cwd, String::from_utf8_lossy(&output.bytes).trim());
             let bytes = log_bytes(&path, opts.flag("full"))?;

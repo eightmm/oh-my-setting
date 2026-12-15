@@ -178,11 +178,6 @@ impl HostServices for DefaultHostServices {
     }
 }
 
-/// Every `oms input` invocation is native, including help and argument errors.
-pub fn owns(_args: &[OsString]) -> bool {
-    true
-}
-
 /// Return exit status, stdout, stderr.
 pub fn run(
     args: &[OsString],

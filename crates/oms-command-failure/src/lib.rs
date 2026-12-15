@@ -265,11 +265,6 @@ fn integer(raw: &str) -> Option<String> {
     }
 }
 
-/// The entire failure namespace, including invalid invocations, is handled here.
-pub fn owns(_args: &[OsString]) -> bool {
-    true
-}
-
 /// Execute the failure namespace without changing process state.
 pub fn run(
     args: &[OsString],

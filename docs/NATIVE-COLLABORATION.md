@@ -85,10 +85,22 @@ oms consult --allow-auto --share-project --committed-only --max-calls 6 \
 ```bash
 oms consult --auto-status
 oms consult --auto --async --request-id parse-1 --prompt "Which parser loses the last record?"
+oms consult --auto-status --request-id parse-1
 oms consult --result --request-id parse-1
 oms consult --auto --async --request-id parse-2 --follow-up parse-1 --prompt "Which input distinguishes the two explanations?"
 oms consult --cancel --request-id parse-2
 ```
+
+원래 세션의 요청 상세 조회는 수신을 기록하지 않는다. `revision.basis`는 예약한 커밋,
+`head`는 조회 시점의 HEAD다. `comparison`은 `same_commit`, `changed` 또는
+`unknown`이다. 일치는 미커밋 편집까지 보장하지 않는다. 추적 편집을 포함하거나
+근거가 빠지면 비교할 수 없다. 후속 질문의 `previous_basis`는 이전 답의 기준이다.
+터미널 패널에서도 원래 세션이 자문 상세를 열 때만 같은 비교를 수행한다.
+
+`--committed-only`의 첫 요청에서 선택한 커밋은 중첩 질문과 복귀에도 유지된다.
+동일한 요청 ID는 HEAD가 이동해도 기존 예약을 재사용한다. 새 ID로 같은 질문을
+다시 보내려면 새 최상위 요청과 이전 요청의 기준 커밋이 모두 확인되고 서로 달라야
+한다. 재검토는 명시적으로 요청하며 별도 한도를 쓴다.
 
 [협업 상태](GRANT-STATUS.md)에서 `--auto-status`의 사유와 `--expires-at`의
 만료 조건을 확인할 수 있다. 승인 예산과 유효기간은 자동 갱신되지 않는다.

@@ -5,7 +5,7 @@ use crate::{
 };
 use oms_command_task::services::VerificationEvidence;
 use regex::Regex;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -267,11 +267,7 @@ fn ttl() -> i64 {
 }
 
 pub fn valid_row(row: &Value) -> bool {
-    let schema = row
-        .opt("schema")
-        .unwrap_or(&Value::Number("1".into()))
-        .int()
-        .unwrap_or(0);
+    let schema = row.opt("schema").map_or(1, |v| v.int().unwrap_or(0));
     if ![1, 2].contains(&schema)
         || !["fail", "resolved", "verified"].contains(&row.text("event"))
         || row_fingerprint(row).trim().is_empty()
@@ -330,17 +326,39 @@ fn head_stamp(row: &Value) -> &str {
 }
 
 pub fn project(rows: &[Value], invalid: usize, head: &str, now: i64) -> Result<Value> {
-    struct Aggregate {
-        row: Value,
+    let (failures, bad) = projected_rows(rows, invalid, head, now)?;
+    Ok(report(failures, bad))
+}
+
+fn report(failures: Vec<Value>, bad: usize) -> Value {
+    object([
+        ("schema", number(1)),
+        ("failures", Value::Array(failures)),
+        ("invalid_rows", number(bad)),
+    ])
+}
+
+fn projected_rows(
+    rows: &[Value],
+    invalid: usize,
+    head: &str,
+    now: i64,
+) -> Result<(Vec<Value>, usize)> {
+    #[derive(Default)]
+    struct Aggregate<'a> {
+        row: Option<&'a Value>,
         count: usize,
         expired: usize,
         resolved: bool,
-        how: Value,
-        resolution_verification: Value,
-        heads: BTreeSet<String>,
-        last_expired: Value,
+        how: Option<&'a Value>,
+        resolution_verification: Option<&'a Value>,
+        heads: BTreeSet<&'a str>,
+        last_expired: Option<&'a Value>,
     }
-    let mut found: Vec<(String, Aggregate)> = Vec::new();
+    // Keep first-seen order without scanning all previous fingerprints for each record.
+    let mut found = Vec::new();
+    let mut positions = HashMap::new();
+    let hook_ttl = ttl();
     let mut bad = invalid;
     for row in rows {
         if !valid_row(row) {
@@ -348,31 +366,16 @@ pub fn project(rows: &[Value], invalid: usize, head: &str, now: i64) -> Result<V
             continue;
         }
         let fp = row_fingerprint(row);
-        let index = match found.iter().position(|(key, _)| key == fp) {
-            Some(i) => i,
-            None => {
-                found.push((
-                    fp.into(),
-                    Aggregate {
-                        row: Value::Null,
-                        count: 0,
-                        expired: 0,
-                        resolved: false,
-                        how: Value::Null,
-                        resolution_verification: Value::Null,
-                        heads: BTreeSet::new(),
-                        last_expired: Value::Null,
-                    },
-                ));
-                found.len() - 1
-            }
-        };
-        let entry = &mut found[index].1;
+        let index = positions.entry(fp).or_insert_with(|| {
+            found.push((fp, Aggregate::default()));
+            found.len() - 1
+        });
+        let entry = &mut found[*index].1;
         if row.text("event") == "verified" {
             // A receipt racing a completed resolution still belongs in history.
             // Its proof must not replace that resolution's own provenance.
             if !entry.resolved {
-                entry.resolution_verification = verification(row).cloned().unwrap_or(Value::Null);
+                entry.resolution_verification = verification(row);
             }
             continue;
         }
@@ -380,39 +383,29 @@ pub fn project(rows: &[Value], invalid: usize, head: &str, now: i64) -> Result<V
             entry.count = 0;
             entry.expired = 0;
             entry.resolved = true;
-            entry.how = row.get("how").clone();
-            entry.resolution_verification = verification(row).cloned().unwrap_or(Value::Null);
+            entry.how = row.opt("how");
+            entry.resolution_verification = verification(row);
             entry.heads.clear();
-            entry.last_expired = Value::Null;
+            entry.last_expired = None;
         } else {
             entry.resolved = false;
-            entry.how = Value::Null;
-            entry.resolution_verification = Value::Null;
-            if hook_expired(row, now, ttl()) {
+            entry.how = None;
+            entry.resolution_verification = None;
+            if hook_expired(row, now, hook_ttl) {
                 entry.expired += 1;
-                entry.last_expired = row.clone();
+                entry.last_expired = Some(row);
             } else {
                 entry.count += 1;
-                entry.row = row.clone();
-                let stamp = head_stamp(row);
-                entry.heads.insert(if stamp.is_empty() {
-                    format!("row:{}", entry.count)
-                } else {
-                    stamp.into()
-                });
+                entry.row = Some(row);
+                entry.heads.insert(head_stamp(row));
             }
         }
     }
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(found.len());
     for (fp, entry) in found {
-        let last = if matches!(entry.row, Value::Null) {
-            &entry.last_expired
-        } else {
-            &entry.row
-        };
+        let last = entry.row.or(entry.last_expired).unwrap_or(&Value::Null);
         let expired = !entry.resolved && entry.count == 0 && entry.expired > 0;
-        let all_stamped =
-            !entry.heads.is_empty() && entry.heads.iter().all(|h| !h.starts_with("row:"));
+        let all_stamped = !entry.heads.is_empty() && !entry.heads.contains("");
         let non_current = !head.is_empty() && all_stamped && !entry.heads.contains(head);
         let aged = parse_timestamp(last.text("ts")).is_some_and(|t| now - t >= STALE_AGE_SECS);
         let legacy_read_guard = last.text("failure_code") == "read_guard_changed";
@@ -442,8 +435,8 @@ pub fn project(rows: &[Value], invalid: usize, head: &str, now: i64) -> Result<V
             row.set("failure_sha256", string(json::hash(last)?))?;
             row.set("verification", evidence.clone())?;
         }
-        if !matches!(entry.resolution_verification, Value::Null) {
-            row.set("resolution_verification", entry.resolution_verification)?;
+        if let Some(evidence) = entry.resolution_verification {
+            row.set("resolution_verification", evidence.clone())?;
         }
         if entry.expired > 0 {
             row.set("expired_count", number(entry.expired))?;
@@ -451,16 +444,12 @@ pub fn project(rows: &[Value], invalid: usize, head: &str, now: i64) -> Result<V
         if last.get("next").truth() {
             row.set("next", last.get("next").clone())?;
         }
-        if entry.how.truth() {
-            row.set("how", entry.how)?;
+        if let Some(how) = entry.how.filter(|value| value.truth()) {
+            row.set("how", how.clone())?;
         }
         output.push(row);
     }
-    Ok(object([
-        ("schema", number(1)),
-        ("failures", Value::Array(output)),
-        ("invalid_rows", number(bad)),
-    ]))
+    Ok((output, bad))
 }
 
 pub(crate) fn run(
@@ -618,8 +607,24 @@ fn run_observed(
         .transpose()?
         .flatten();
     let now = epoch();
-    let head = oms_command_operations::storage::git_head(&repo);
-    let mut report = project(&rows, bad, &head, now)?;
+    // Keep the evidence digest check before writes. Only displayed attention uses HEAD.
+    let head = if matches!(action, "list" | "show") && !opts.flag("stalls") && !rows.is_empty() {
+        oms_command_operations::storage::git_head(&repo)
+    } else {
+        String::new()
+    };
+    let (mut selected, invalid) = projected_rows(&rows, bad, &head, now)?;
+    let append = |mut row: Value, evidence: Option<Value>, message: String| -> Result<Output> {
+        if let Some(evidence) = evidence {
+            row.set("verification", evidence)?;
+        }
+        let guard = guard.as_ref().expect("writer lock");
+        crate::checkpoint(ctx.interrupted)?;
+        guard.check()?;
+        storage::append_locked(state, &path, &row)?;
+        guard.check()?;
+        Ok((0, Vec::new(), message.into_bytes()))
+    };
     if let Some((exit, kind, summary, next)) = record {
         // Rules match failure output; a command's own words (`timeout 60 …`,
         // `grep cas`) say nothing about why it failed.
@@ -631,10 +636,7 @@ fn run_observed(
             ("schema", number(2)),
             ("event", string("fail")),
             ("ts", string(timestamp(now)?)),
-            (
-                "agent",
-                string(std::env::var("OMS_AGENT").unwrap_or_else(|_| "agent".into())),
-            ),
+            ("agent", string(crate::helpers::agent())),
             ("fingerprint", string(&fp)),
             ("kind", string(kind)),
             ("cmd", string(cmd)),
@@ -649,19 +651,11 @@ fn run_observed(
         if !next.is_empty() {
             row.set("next", string(next))?;
         }
-        if let Some(evidence) = evidence {
-            row.set("verification", evidence)?;
-        }
-        let guard = guard.as_ref().expect("writer lock");
-        crate::checkpoint(ctx.interrupted)?;
-        guard.check()?;
-        storage::append_locked(state, &path, &row)?;
-        guard.check()?;
-        return Ok((
-            0,
-            Vec::new(),
-            format!("fail-ledger: recorded {fp} (exit {exit})\n").into_bytes(),
-        ));
+        return append(
+            row,
+            evidence,
+            format!("fail-ledger: recorded {fp} (exit {exit})\n"),
+        );
     }
     if action == "resolve" {
         require(
@@ -687,7 +681,7 @@ fn run_observed(
             true
         };
         let event = if resolves { "resolved" } else { "verified" };
-        let mut row = object([
+        let row = object([
             ("schema", number(2)),
             ("event", string(event)),
             ("ts", string(timestamp(now)?)),
@@ -702,24 +696,13 @@ fn run_observed(
             ),
             ("how", string(how)),
         ]);
-        if let Some(evidence) = evidence {
-            row.set("verification", evidence)?;
-        }
-        let guard = guard.as_ref().expect("writer lock");
-        crate::checkpoint(ctx.interrupted)?;
-        guard.check()?;
-        storage::append_locked(state, &path, &row)?;
-        guard.check()?;
-        return Ok((
-            0,
-            Vec::new(),
-            format!("fail-ledger: {event} {fp}\n").into_bytes(),
-        ));
+        return append(row, evidence, format!("fail-ledger: {event} {fp}\n"));
     }
     if action == "check" {
         require(!cmd.is_empty(), "check requires --cmd")?;
         let mut last = None;
         let mut count = 0;
+        let hook_ttl = ttl();
         for row in &rows {
             if row.text("fingerprint") != fp {
                 continue;
@@ -727,7 +710,7 @@ fn run_observed(
             if row.text("event") == "resolved" {
                 last = None;
                 count = 0;
-            } else if row.text("event") == "fail" && !hook_expired(row, now, ttl()) {
+            } else if row.text("event") == "fail" && !hook_expired(row, now, hook_ttl) {
                 last = Some(row);
                 count += 1;
             }
@@ -761,7 +744,9 @@ fn run_observed(
         }
         return Ok(success(""));
     }
-    let mut selected = report.get("failures").array()?.to_vec();
+    if opts.flag("stalls") {
+        return stalls(&rows, &opts);
+    }
     if action == "show" {
         require(
             !opts.get("fingerprint").is_empty(),
@@ -785,7 +770,7 @@ fn run_observed(
                 &object([
                     ("schema", number(1)),
                     ("failure", row),
-                    ("invalid_rows", report.get("invalid_rows").clone()),
+                    ("invalid_rows", number(invalid)),
                 ]),
             );
         }
@@ -799,14 +784,11 @@ fn run_observed(
         }
         return Ok(success(text));
     }
-    if opts.flag("stalls") {
-        return stalls(&rows, &opts);
-    }
     if opts.flag("unresolved") {
         selected.retain(|r| !r.get("resolved").truth() && r.get("count").int().unwrap_or(0) > 0);
     }
-    if limit > 0 && selected.len() > limit {
-        let omitted = selected.len() - limit;
+    let total = selected.len();
+    if limit > 0 && total > limit {
         let mut newest: Vec<_> = selected.iter().collect();
         newest.sort_by_key(|r| std::cmp::Reverse(r.text("ts")));
         let ids: BTreeSet<_> = newest[..limit]
@@ -814,10 +796,13 @@ fn run_observed(
             .map(|r| r.text("fingerprint").to_owned())
             .collect();
         selected.retain(|r| ids.contains(r.text("fingerprint")));
-        report.set("omitted", number(omitted))?;
     }
-    report.set("failures", Value::Array(selected.clone()))?;
     if opts.flag("json") {
+        let omitted = total - selected.len();
+        let mut report = report(selected, invalid);
+        if omitted > 0 {
+            report.set("omitted", number(omitted))?;
+        }
         return json_output(0, &report);
     }
     let mut text = String::new();
@@ -850,7 +835,6 @@ fn run_observed(
         text.push_str("no failures\n");
     }
     let mut output = success(text);
-    let invalid = report.get("invalid_rows").int().unwrap_or(0);
     if invalid > 0 {
         output.2 = format!("fail-ledger: skipped {invalid} invalid ledger row(s)\n").into_bytes();
     }
@@ -864,11 +848,12 @@ fn display(v: &Value) -> String {
 }
 
 pub(crate) fn stall_findings(rows: &[Value]) -> Vec<Value> {
-    let newest: Vec<_> = rows.iter().rev().take(20).collect();
     let mut findings = Vec::new();
-    if let Some(last) = newest.first() {
-        let count = newest
+    if let Some(last) = rows.last() {
+        let count = rows
             .iter()
+            .rev()
+            .take(20)
             .take_while(|r| {
                 r.text("fingerprint") == last.text("fingerprint")
                     && r.text("event") == last.text("event")

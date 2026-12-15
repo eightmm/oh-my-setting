@@ -23,7 +23,7 @@ mod redact;
 mod review;
 mod sources;
 mod store;
-mod unicode;
+pub(crate) use oms_context::casefold as fold;
 mod workflows;
 
 use serde_json::Value;
@@ -55,10 +55,6 @@ impl From<rusqlite::Error> for Error {
             ),
         )
     }
-}
-/// Classification performs no IO and includes malformed invocations.
-pub fn owns(_: &[OsString]) -> bool {
-    true
 }
 /// Executes without changing process-global cwd or environment. Stdin is read
 /// only for --stdin and the internal capture adapter.
@@ -112,9 +108,6 @@ pub(crate) fn timestamp(s: &str) -> Option<i64> {
     chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ")
         .ok()
         .map(|d| d.and_utc().timestamp())
-}
-pub(crate) fn fold(s: &str) -> String {
-    unicode::casefold(s)
 }
 pub(crate) fn flat(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")

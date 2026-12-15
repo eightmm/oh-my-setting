@@ -43,7 +43,6 @@ pub use value::{decode, digest, now, outbound, redact, timestamp};
 
 /// Native producer types remain available to an in-process command adapter.
 pub mod native {
-    pub use oms_command_attempt_bundle as attempt_bundle;
     pub use oms_command_failure as failure;
     pub use oms_command_operations as operations;
     pub use oms_command_plan as plan;
@@ -86,14 +85,14 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 pub type Result<T> = std::result::Result<T, Error>;
-pub(crate) fn require(condition: bool, message: &str) -> Result<()> {
+pub fn require(condition: bool, message: &str) -> Result<()> {
     if condition {
         Ok(())
     } else {
         Err(Error::new(message))
     }
 }
-pub(crate) fn identifier(value: &str) -> Result<()> {
+pub fn identifier(value: &str) -> Result<()> {
     require(
         !value.is_empty()
             && value.len() <= 160
@@ -110,7 +109,7 @@ pub(crate) fn hex(value: &str, length: usize) -> bool {
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
-pub(crate) fn parent_only() -> Result<()> {
+pub fn parent_only() -> Result<()> {
     require(
         std::env::var_os("OMS_HARNESS_CHILD").is_none_or(|v| v != "1")
             && std::env::var_os("OMS_HARNESS_DELEGATE_DEPTH")

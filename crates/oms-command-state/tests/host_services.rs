@@ -193,6 +193,37 @@ struct Dummy;
 impl oms_command_runs::Services for Dummy {}
 
 #[test]
+fn queue_list_reuses_the_availability_query() {
+    let repo = TempRepo::empty();
+    const CHILD: &str = "oms-state-queue-child";
+    if std::env::args_os().next().as_deref() != Some(CHILD.as_ref()) {
+        put(
+            repo.path(),
+            "tsp",
+            "#!/bin/sh\necho call >> calls\necho '7 running'\n",
+            0o700,
+        );
+        exact(
+            Command::new(std::env::current_exe().unwrap())
+                .arg0(CHILD)
+                .env("PATH", repo.path())
+                .env_remove("OMS_STATE_REPO")
+                .env("OMS_TSP_STATE_DIR", repo.path())
+                .env_remove("OMS_TSP_FORCE_FALLBACK"),
+        );
+        return;
+    }
+    let (code, out, err) = oms_command_state::run(
+        "tsp-queue",
+        &args(&["list"]),
+        repo.path(),
+        &AtomicBool::new(false),
+    );
+    assert_eq!((code, out, err), (0, b"7 running\n".to_vec(), vec![]));
+    assert_eq!(fs::read(repo.path().join("calls")).unwrap(), b"call\n");
+}
+
+#[test]
 fn unbounded_execution_does_not_resolve_rlimit_helper() {
     struct UnexpectedHelper;
     impl oms_command_runs::Services for UnexpectedHelper {
@@ -1764,6 +1795,32 @@ fn failure_ledger_list_warns_when_invalid_rows_are_skipped() {
     let report = json::parse(out.as_bytes()).unwrap();
     assert_eq!(report.get("invalid_rows").int().unwrap(), 1);
     assert_eq!(report.get("failures").array().unwrap().len(), 1);
+
+    // Fingerprints are listed in first-seen order, with the latest failure for each.
+    let mut rows = (0..1024)
+        .rev()
+        .map(|i| valid.replace("okfp", &i.to_string()))
+        .collect::<String>();
+    rows.push_str(&valid.replace("okfp", "1023").replace("run-it", "latest"));
+    seed_rows(&rows);
+    let (code, out, err) = list(true);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let report = json::parse(out.as_bytes()).unwrap();
+    let failures = report.get("failures").array().unwrap();
+    assert_eq!(failures.len(), 1024);
+    assert_eq!(failures[0].text("fingerprint"), "1023");
+    assert_eq!(failures[0].text("cmd"), "latest");
+    assert_eq!(failures[0].get("count").int().unwrap(), 2);
+    assert_eq!(failures[1023].text("fingerprint"), "0");
+    let (code, out, err) = view(
+        "fail-ledger",
+        repo.path(),
+        &["list", "--json", "--limit", "1"],
+    );
+    assert_eq!((code, err.as_str()), (0, ""));
+    let limited = json::parse(out.as_bytes()).unwrap();
+    assert_eq!(limited.get("omitted").int().unwrap(), 1023);
+    assert_eq!(limited.get("failures").array().unwrap(), &failures[..1]);
 }
 
 #[test]

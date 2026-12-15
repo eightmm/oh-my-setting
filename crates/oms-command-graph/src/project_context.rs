@@ -167,7 +167,7 @@ pub fn select(
     ];
     let terms: Vec<String> = task
         .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| !stop.contains(&super::unicode::casefold(w).as_str()))
+        .filter(|w| !stop.contains(&oms_context::casefold(w).as_str()))
         .flat_map(words)
         .filter(|w| w.chars().count() > 1 || !w.is_ascii())
         .collect();

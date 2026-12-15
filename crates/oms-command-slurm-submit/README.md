@@ -5,7 +5,6 @@ Rust workspace.
 
 ## Public adapters and modes
 
-`owns(args)` accepts every leaf argument after the router selects this verb.
 `run_with_source(args, cwd, source_root, interrupted)` provides the conventional
 `(status, stdout, stderr)` buffered adapter. For the real public route use
 `run_with_source_streaming` with separate output writers: it flushes scheduler

@@ -321,7 +321,7 @@ fn torn_room_tail_is_preserved_and_recovered() {
 fn ownership_help_and_resolution() {
     isolated("ownership_help_and_resolution", || {
         let repo = Repo::new();
-        assert!(oms_command_room::owns(&args(&["--invalid"])));
+        assert_eq!(run(&repo, &["--invalid"]).0, 2);
         let help = run(&repo, &["--help"]);
         assert_eq!(help.0, 0);
         assert!(String::from_utf8_lossy(&help.1).contains("--after"));

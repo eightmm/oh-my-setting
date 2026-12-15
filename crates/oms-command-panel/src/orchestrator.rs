@@ -16925,6 +16925,8 @@ pub(crate) mod tests {
                             }
                         }
                         Some(crate::agy_child_chat::AgyBoardUsage {
+                            #[cfg(target_os = "linux")]
+                            locators: Vec::new(),
                             turn: scan_turn.to_owned(),
                             rows: all.clone(),
                             selected: None,
@@ -16969,6 +16971,8 @@ pub(crate) mod tests {
                 assert_eq!(painted, &set(&[&b]));
                 assert_eq!(selected, Some(b.as_str()));
                 Some(crate::agy_child_chat::AgyBoardUsage {
+                    #[cfg(target_os = "linux")]
+                    locators: Vec::new(),
                     turn: turn.to_owned(),
                     rows: BTreeMap::new(),
                     selected: Some((b.clone(), usage(2))),
@@ -17156,6 +17160,8 @@ pub(crate) mod tests {
                 let mut rows = vec![row(&b)];
                 let detail = agy_usage_sighting(&mut rows, turn, Some(&b), |_, _| {
                     Some(crate::agy_child_chat::AgyBoardUsage {
+                        #[cfg(target_os = "linux")]
+                        locators: Vec::new(),
                         turn: turn.to_owned(),
                         rows: scan.clone(),
                         selected: None,

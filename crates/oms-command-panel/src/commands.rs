@@ -93,7 +93,7 @@ fn main_attempt(
     )?;
     Ok(text(matches[0], "attempt_id").into())
 }
-fn policy(source: &Path) -> Result<routing::Policy> {
+pub(crate) fn policy(source: &Path) -> Result<routing::Policy> {
     let path = source.join("config/panel-routing.json");
     if path.exists() {
         routing::Policy::load(&path)

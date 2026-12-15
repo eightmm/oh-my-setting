@@ -1,23 +1,13 @@
-use oms_command_attempt_bundle::{owns, run};
+use oms_command_operations::{App, CommandResult};
+fn run(args: &[OsString], repo: &Path, interrupted: &AtomicBool) -> CommandResult {
+    oms_command_operations::run(App::Events, args, repo, interrupted)
+}
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
 fn args(values: &[&str]) -> Vec<OsString> {
     values.iter().map(OsString::from).collect()
-}
-
-#[test]
-fn ownership_respects_option_values_and_action() {
-    assert!(owns(&args(&["--repo", "show", "show", "--bundle"])));
-    assert!(owns(&args(&["show", "--attempt", "--bundle", "--bundle"])));
-    assert!(owns(&args(&["show", "--attempt", "--bundle"])));
-    assert!(!owns(&args(&["--repo", "show", "list", "--bundle"])));
-    assert!(!owns(&args(&["show", "--json"])));
-    assert_eq!(
-        run(&args(&["list"]), Path::new("."), &AtomicBool::new(false)),
-        (75, vec![], vec![])
-    );
 }
 
 use std::fs;
@@ -185,6 +175,21 @@ fn artifact_scalar_is_withheld_and_unreadable_optional_sections_survive() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("[withheld: secret-like]"));
     assert!(!text.contains(&synthetic));
+    // Numeric coercion must not associate another attempt's artifacts.
+    fs::write(
+        f.0.join(".oms/artifacts/index.jsonl"),
+        r#"{"attempt_id":"attempt1","event_id":1}
+{"event_id":"exact-parent","parent_event_id":1}
+{"event_id":"wrong-bool","parent_event_id":true}
+{"event_id":"wrong-float","parent_event_id":1.0}
+"#,
+    )
+    .unwrap();
+    let (code, out, err) = f.call(&["--json"]);
+    assert_eq!(code, 0, "{err:?}");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("exact-parent"));
+    assert!(!text.contains("wrong-"));
     fs::write(f.0.join(".oms/artifacts/index.jsonl"), "not json").unwrap();
     let (code, out, _) = f.call(&["--json"]);
     assert_eq!(code, 0);
@@ -277,12 +282,10 @@ fn parsing_help_errors_and_raw_paths() {
     }
     let f = Fixture::new();
     let call = |a: &[&str]| run(&args(a), &f.0, &AtomicBool::new(false));
-    assert!(owns(&args(&["show", "--bund", "--attempt=a"])));
-    assert!(!owns(&args(&["show", "--", "--bundle"])));
     let (code, out, err) = call(&["show", "--bundle", "--help"]);
     assert_eq!(code, 0);
     assert!(err.is_empty());
-    assert_eq!(out, include_bytes!("../src/help.txt"));
+    assert_eq!(out, include_bytes!("fixtures/help.txt"));
     let (code, out, err) = call(&["show", "--bundle"]);
     assert_eq!(code, 2);
     assert!(out.is_empty());
@@ -631,12 +634,24 @@ fn regression_blank_line_dialects() {
 
 #[test]
 fn regression_parser_value_and_help_order() {
+    let mut full = &mut [][..];
+    let mut errors = Vec::new();
+    let status = oms_command_operations::run_streaming(
+        App::Events,
+        &args(&["show", "--bundle", "--help"]),
+        Path::new("."),
+        &AtomicBool::new(false),
+        &mut full,
+        &mut errors,
+    );
+    assert_eq!(status, 1);
+    assert!(errors.is_empty());
     if !isolated("regression_parser_value_and_help_order") {
         return;
     }
     let usage = format!(
         "{}\n",
-        include_str!("../src/help.txt")
+        include_str!("fixtures/help.txt")
             .split("\n\n")
             .next()
             .unwrap()
@@ -668,7 +683,6 @@ fn regression_parser_value_and_help_order() {
             "argument -h/--help: ignored explicit argument 'x'",
         ),
     ] {
-        let owned = owns(&args(argv));
         let actual = run(
             &args(argv),
             Path::new("missing-repository"),
@@ -679,7 +693,7 @@ fn regression_parser_value_and_help_order() {
             vec![],
             format!("{usage}oms agent-events show: error: {message}\n").into_bytes(),
         );
-        if !owned || actual != expected {
+        if actual != expected {
             failures.push(format!("{argv:?}"));
         }
     }
@@ -698,7 +712,6 @@ fn regression_parser_value_and_help_order() {
             b"error: attempt must match [A-Za-z0-9][A-Za-z0-9._:-]{0,159}\n"
         );
     }
-    assert!(!owns(&args(&["show", "--attempt=--bundle"])));
     let help = run(
         &args(&["show", "--help", "--bundle=x"]),
         Path::new("missing-repository"),
@@ -706,7 +719,7 @@ fn regression_parser_value_and_help_order() {
     );
     assert_eq!(
         help,
-        (0, include_bytes!("../src/help.txt").to_vec(), vec![])
+        (0, include_bytes!("fixtures/help.txt").to_vec(), vec![])
     );
 }
 

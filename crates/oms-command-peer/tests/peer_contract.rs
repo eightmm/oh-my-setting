@@ -14974,6 +14974,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             let mut options = args(&[
                 "--allow-auto",
                 "--share-project",
+                "--committed-only",
                 "--max-calls",
                 "9",
                 "--to",
@@ -15058,11 +15059,44 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         };
         provision("2");
 
+        fn git_at(repo: &Path, argv: &[&str]) -> String {
+            let out = clean_env_child(&mut Command::new("git"))
+                .current_dir(repo)
+                .args(argv)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        }
+        fn mark(repo: &Path, marker: &str) -> String {
+            fs::write(repo.join("tracked.txt"), marker).unwrap();
+            git_at(
+                repo,
+                &[
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.invalid",
+                    "commit",
+                    "-qm",
+                    marker,
+                    "--",
+                    "tracked.txt",
+                ],
+            );
+            git_at(repo, &["rev-parse", "HEAD"])
+        }
         struct WorkerFixture {
+            pin: Mutex<Option<(String, &'static str, usize)>>,
             repo: PathBuf,
             probe: ProviderProbe,
             answers: Mutex<VecDeque<(&'static str, &'static str, i32)>>,
             advance_plan_in_worktree_add: AtomicBool,
+            advance_plan_before_charge: AtomicBool,
         }
         impl Executor for WorkerFixture {
             fn detach_consultation(
@@ -15080,13 +15114,21 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 stop: &AtomicBool,
             ) -> oms_command_peer::Result<Completed> {
                 if req.argv[0] == "git" {
-                    if req
+                    let adding = req
                         .argv
                         .windows(2)
-                        .any(|w| w[0] == "worktree" && w[1] == "add")
+                        .any(|w| w[0] == "worktree" && w[1] == "add");
+                    if adding && let Some((sha, _, _)) = self.pin.lock().unwrap().as_ref() {
+                        assert_eq!(req.argv.last().unwrap().to_str(), Some(sha.as_str()));
+                    }
+                    if (adding
                         && self
                             .advance_plan_in_worktree_add
-                            .swap(false, Ordering::SeqCst)
+                            .swap(false, Ordering::SeqCst))
+                        || (req.argv.last().is_some_and(|s| s == "HEAD^{commit}")
+                            && self
+                                .advance_plan_before_charge
+                                .swap(false, Ordering::SeqCst))
                     {
                         let plan = serde_json::json!({
                             "plan_id": format!("plan_{}", "a".repeat(32)),
@@ -15105,6 +15147,20 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                     .pop_front()
                     .expect("unexpected physical call");
                 assert_eq!(bin, expected);
+                // The fake CLI has opened the isolated tree. Move the owner's
+                // checkout before answering, without relying on scheduling.
+                if let Some((sha, marker, remaining)) = self.pin.lock().unwrap().as_mut() {
+                    assert_ne!(self.repo, req.cwd);
+                    assert_eq!(
+                        fs::read_to_string(req.cwd.join("tracked.txt")).unwrap(),
+                        *marker
+                    );
+                    assert_eq!(&git_at(&req.cwd, &["rev-parse", "HEAD"]), sha);
+                    if *marker != "B" && git_at(&self.repo, &["rev-parse", "HEAD"]) == *sha {
+                        mark(&self.repo, "B");
+                    }
+                    *remaining -= 1;
+                }
                 let mut result = self.probe.execute(req, stop)?;
                 let answer = if answer == "revoke during worker turn" {
                     let revoked = run_with_source(
@@ -15130,6 +15186,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         const ANSWER: &str = "Check revision 17 before publishing.";
         const FINAL: &str = "My final answer incorporates revision 17.";
         let fixture = WorkerFixture {
+            pin: Mutex::new(None),
             repo: repo.0.clone(),
             probe: ProviderProbe::default(),
             answers: Mutex::new(VecDeque::from([
@@ -15153,6 +15210,16 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 ("claude", "Direct answer replayed after an hour.", 0),
             ])),
             advance_plan_in_worktree_add: AtomicBool::new(false),
+            advance_plan_before_charge: AtomicBool::new(false),
+        };
+        let pin = |marker: &'static str, count| {
+            let sha = mark(&repo.0, marker);
+            *fixture.pin.lock().unwrap() = Some((sha.clone(), marker, count));
+            sha
+        };
+        let check_pin = || {
+            assert_eq!(fixture.pin.lock().unwrap().take().unwrap().2, 0);
+            assert_eq!(fs::read_to_string(repo.0.join("tracked.txt")).unwrap(), "B");
         };
         let assign = |id: &str, goal: &str, worker: &str, peer: &str| {
             oms_command_peer::run_with_executor(
@@ -15205,10 +15272,12 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             assert_eq!(out.0, 0, "{}", String::from_utf8_lossy(&out.2));
             String::from_utf8(out.1).unwrap()
         };
+        let first_sha = pin("A", 3);
         assert_eq!(
             checked(call("flow-a", "Review the proposal.", "codex")).trim(),
             FINAL
         );
+        check_pin();
         let calls = fixture.probe.calls.lock().unwrap();
         assert_eq!(calls.len(), 3);
         assert!(
@@ -15248,6 +15317,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         for (attempt, grant_call) in attempts.iter().zip(grant_calls) {
             assert_eq!(Some(*attempt), grant_call["result"]["attempt_id"].as_str());
             assert_eq!(grant_call["task_id"], "t1");
+            assert_eq!(grant_call["delivery"]["commit"], first_sha);
         }
         assert_eq!(
             attempts
@@ -15256,6 +15326,25 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 .len(),
             3
         );
+        let root_detail = checked(oms_command_peer::run_with_executor(
+            "consult",
+            &args(&["--auto-status", "--request-id", "flow-a"]),
+            &repo.0,
+            source,
+            &STOP,
+            &fixture,
+        ));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&root_detail).unwrap()["revision"]["basis"],
+            first_sha
+        );
+        for attempt in &attempts {
+            assert!(
+                oms_command_peer::consultation_revision(&repo.0, attempt, &STOP)
+                    .unwrap()
+                    .contains(&first_sha[..12])
+            );
+        }
         let events = fs::read_to_string(repo.0.join(".oms/lifecycle/events.jsonl")).unwrap();
         let peer_created = events
             .lines()
@@ -15294,10 +15383,12 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         assert_ne!(other_task.0, 0);
         assert!(String::from_utf8_lossy(&other_task.2).contains("different consultation"));
         assert_eq!(fixture.probe.calls.lock().unwrap().len(), 3);
+        pin("direct", 1);
         assert_eq!(
             checked(call("flow-b", "Independent question.", "codex")).trim(),
             "The task can be completed directly."
         );
+        check_pin();
         assert_ne!(call("flow-c", "Try a malformed request.", "codex").0, 0);
         assert_ne!(
             call("flow-d", "Question needing timed-out peer.", "codex").0,
@@ -15378,6 +15469,35 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             "Direct answer replayed after an hour."
         );
         assert_eq!(fixture.probe.calls.lock().unwrap().len(), 14);
+        // Recover the root only. Missing provenance must not turn into a fresh HEAD.
+        let saved_calls = std::cell::RefCell::new(None);
+        rewrite_grant(&|calls| {
+            *saved_calls.borrow_mut() = Some(calls.clone());
+            calls.truncate(1);
+            calls[0]["delivery"]["commit"] = serde_json::Value::Null;
+        });
+        let missing = call("flow-h", "Review the proposal later.", "codex");
+        assert_ne!(missing.0, 0);
+        assert!(String::from_utf8_lossy(&missing.2).contains("missing checked revision"));
+        rewrite_grant(&|calls| {
+            assert_eq!(calls.len(), 1);
+            *calls = saved_calls.borrow_mut().take().unwrap();
+            // Earlier synchronous helpers could have reviewed a different HEAD.
+            assert_ne!(calls[0]["delivery"]["commit"], first_sha);
+            calls[1]["delivery"]["commit"] = first_sha.clone().into();
+            calls[2]["delivery"]["commit"] = serde_json::Value::Null;
+        });
+        let notice = |index: usize| {
+            let grant: serde_json::Value =
+                serde_json::from_slice(&fs::read(&grant_path).unwrap()).unwrap();
+            let attempt = grant["calls"][index]["result"]["attempt_id"]
+                .as_str()
+                .unwrap();
+            oms_command_peer::consultation_revision(&repo.0, attempt, &STOP).unwrap()
+        };
+        assert!(notice(0).contains("same commit"));
+        assert!(notice(1).contains(&format!("Peer base {}", &first_sha[..12])));
+        assert!(notice(2).contains("comparison unavailable"));
         rewrite_grant(&age_all);
         assert_eq!(
             checked(call("flow-h", "Review the proposal later.", "codex")).trim(),
@@ -15442,6 +15562,25 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             String::from_utf8_lossy(&expired.2)
         );
         assert_eq!(fixture.probe.calls.lock().unwrap().len(), 14);
+
+        // A move while resolving the commit must not even create a charge.
+        let task_file = repo.0.join(".oms/plan/tasks.json");
+        let plan = fs::read(&task_file).unwrap();
+        let charged = || {
+            let snapshot = oms_command_peer::collaboration(&repo.0, "fixture-session");
+            snapshot["charged"].as_u64().unwrap()
+        };
+        let previous = charged();
+        fixture
+            .advance_plan_before_charge
+            .store(true, Ordering::SeqCst);
+        assert_ne!(
+            call("flow-before", "Plan moves before reservation.", "codex").0,
+            0
+        );
+        assert!(!fixture.advance_plan_before_charge.load(Ordering::SeqCst));
+        assert_eq!(charged(), previous);
+        fs::write(&task_file, plan).unwrap();
 
         // A Plan update after admission refuses before any provider launch.
         fixture
@@ -15517,6 +15656,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         };
         assert_ne!(submit("claude").0, 0);
         assert_ne!(submit("antigravity").0, 0);
+        pin("async", 3);
         assert!(checked(submit("auto")).contains("queued"));
         assert_ne!(
             submit("codex").0,
@@ -15544,6 +15684,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             ("claude", FINAL, 0),
         ]);
         assert!(checked(resume()).contains("done"), "{}", status());
+        check_pin();
         assert_ne!(resume().0, 0);
         assert!(checked(submit("auto")).contains("done"));
         let state = oms_command_peer::collaboration(&repo.0, "fixture-session");
@@ -15552,6 +15693,14 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         assert_eq!(state["ready"], serde_json::json!(["async-flow"]));
         assert_eq!(state["calls"][4]["parent"], "async-flow");
         assert_eq!(state["calls"][5]["parent"], state["calls"][4]["request_id"]);
+        rewrite_grant(&|calls| {
+            assert_eq!(
+                calls[3]["result"]["attempt_id"],
+                calls[5]["result"]["attempt_id"]
+            );
+            calls[5]["delivery"]["commit"] = serde_json::Value::Null;
+        });
+        assert!(notice(5).contains("comparison unavailable"));
         assert_eq!(
             checked(run(&["--result", "--request-id", "async-flow"])).trim(),
             FINAL
@@ -15574,7 +15723,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         assert_eq!(status()["heldReturns"], 0);
         checked(run(&["--disable-auto"]));
         provision("3");
-        fixture.answers.lock().unwrap().extend([
+        let depth_three = [
             ("claude", QUESTION, 0),
             (
                 "codex",
@@ -15584,7 +15733,9 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             ("agy", "Pause before the compare.", 0),
             ("codex", ANSWER, 0),
             ("claude", FINAL, 0),
-        ]);
+        ];
+        pin("deep", 5);
+        fixture.answers.lock().unwrap().extend(depth_three);
         assert!(checked(submit("auto")).contains("queued"));
         let active = oms_command_peer::collaboration(&repo.0, "fixture-session");
         assert_eq!(active["sessionPending"], 1);
@@ -15613,6 +15764,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         ]));
         assert!(done.contains("done"), "{done} {}", status());
         assert!(checked(submit("auto")).contains("done"));
+        check_pin();
         assert_eq!(status()["charged"], 5);
         assert_eq!(status()["heldReturns"], 0);
         let view = oms_command_peer::collaboration(&repo.0, "fixture-session");
@@ -15628,6 +15780,131 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             FINAL
         );
         assert!(fixture.answers.lock().unwrap().is_empty());
+        checked(run(&["--disable-auto"]));
+        provision("3");
+        fixture.answers.lock().unwrap().extend(depth_three);
+        pin("sync-deep", 5);
+        assert_eq!(checked(independent()).trim(), FINAL);
+        check_pin();
+        assert_eq!(status()["charged"], 5);
+        assert_eq!(status()["heldReturns"], 0);
+        checked(run(&["--disable-auto"]));
+        // Two requests for the same question at different revisions. Resume
+        // the newer one first, then collect both from the original session.
+        provision("3");
+        let grant_id = status()["grant"].as_str().unwrap().to_owned();
+        let submit_at = |id: &str| {
+            run(&[
+                "--auto",
+                "--async",
+                "--request-id",
+                id,
+                "--prompt",
+                "Which parser failed?",
+            ])
+        };
+        let finish = |id: &str| {
+            run(&[
+                "--resume-request",
+                "--request-id",
+                id,
+                "--grant-id",
+                &grant_id,
+            ])
+        };
+        let read = |id: &str| run(&["--result", "--request-id", id]);
+        let count = || fixture.probe.calls.lock().unwrap().len();
+        let before = count();
+        let a = mark(&repo.0, "A");
+        checked(submit_at("q1"));
+        assert_ne!(submit_at("q2").0, 0);
+        let b = pin("B", 1);
+        assert!(checked(submit_at("q1")).contains("queued"));
+        assert_eq!(status()["charged"], 1);
+        let results = std::thread::scope(|scope| {
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            ["q2", "q3"]
+                .map(|id| {
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        (id, submit_at(id))
+                    })
+                })
+                .map(|thread| thread.join().unwrap())
+        });
+        let winners: Vec<_> = results.iter().filter(|(_, o)| o.0 == 0).collect();
+        assert_eq!(winners.len(), 1, "{results:?}");
+        let q2 = winners[0].0;
+        assert_eq!(status()["charged"], 2);
+        assert_eq!(status()["pending"], 2);
+        fixture
+            .answers
+            .lock()
+            .unwrap()
+            .extend([("claude", "B answer", 0), ("claude", "A answer", 0)]);
+        checked(finish(q2));
+        check_pin();
+        *fixture.pin.lock().unwrap() = Some((a.clone(), "A", 1));
+        checked(finish("q1"));
+        check_pin();
+        let detail = |id| {
+            serde_json::from_str::<serde_json::Value>(&checked(run(&[
+                "--auto-status",
+                "--request-id",
+                id,
+            ])))
+            .unwrap()
+        };
+        assert!(!status().to_string().contains(&a));
+        let old = detail("q1");
+        assert_eq!(old["revision"]["basis"], a);
+        assert_eq!(old["revision"]["head"], b);
+        assert_eq!(old["revision"]["comparison"], "changed");
+        assert_eq!(detail(q2)["revision"]["comparison"], "same_commit");
+        assert!(!old.to_string().contains("A answer"));
+        let denied = run(&[
+            "--auto-status",
+            "--session",
+            "stranger",
+            "--request-id",
+            "q1",
+        ]);
+        assert_ne!(denied.0, 0);
+        assert!(denied.1.is_empty());
+        assert_eq!(status()["collaboration"]["unread"], 2);
+        assert!(checked(submit_at("q1")).contains("done"));
+        assert_ne!(finish("q1").0, 0);
+        assert_ne!(
+            run(&["--result", "--session", "stranger", "--request-id", "q1"]).0,
+            0
+        );
+        assert_eq!(checked(read("q1")).trim(), "A answer");
+        assert_eq!(checked(read(q2)).trim(), "B answer");
+        assert_eq!(checked(read(q2)).trim(), "B answer");
+        assert_eq!(status()["collaboration"]["unread"], 0);
+        assert_ne!(submit_at("q4").0, 0);
+        assert_eq!(count() - before, 2);
+        assert_eq!(status()["charged"], 2);
+        rewrite_grant(&|calls| {
+            assert_eq!(calls[0]["delivery"]["commit"], a);
+            assert_eq!(calls[1]["delivery"]["commit"], b);
+            for (row, expected) in calls.iter().zip(["review changes", "same commit"]) {
+                let attempt = row["result"]["attempt_id"].as_str().unwrap();
+                let notice =
+                    oms_command_peer::consultation_revision(&repo.0, attempt, &STOP).unwrap();
+                assert!(notice.contains(expected), "{notice}");
+            }
+            calls[0]["delivery"]
+                .as_object_mut()
+                .unwrap()
+                .remove("commit");
+        });
+        mark(&repo.0, "C");
+        assert_ne!(submit_at("legacy").0, 0);
+        assert_eq!(detail("q1")["revision"]["comparison"], "unknown");
+        assert_eq!(checked(read("q1")).trim(), "A answer");
+        assert_eq!(status()["charged"], 2);
         checked(run(&["--disable-auto"]));
         provision("pi");
         fixture.answers.lock().unwrap().push_back(("pi", ANSWER, 0));

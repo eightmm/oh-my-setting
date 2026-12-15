@@ -1,9 +1,7 @@
 # Native input attachments
 
-Private handler ABI: `owns(args)` classifies without side effects;
 `run(args, default_repo, interrupted)` returns `(exit, stdout, stderr)`.
-Arguments follow the public `oms input` prefix. Unowned actions return 75 and
-empty output before accessing environment or state.
+Arguments follow the public `oms input` prefix. Exit 75 reports a queue lock timeout.
 
 Implemented parent modes are `attach file PATH` (inclusive `--start-line` and
 `--end-line`), `attach selection --source browser|chat|text --origin ORIGIN`

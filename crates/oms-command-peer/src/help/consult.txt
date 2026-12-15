@@ -4,7 +4,8 @@ Usage: oms consult (--prompt TEXT | --prompt-file PATH) [options]
        oms consult --auto [--to PROVIDER] --request-id ID [--task-id TASK] --prompt TEXT
        oms consult --auto --async --request-id ID [--peer-if-needed P] [--session SESSION] [--follow-up ID] --prompt TEXT
        oms consult (--result | --cancel) --request-id ID [--session SESSION]
-       oms consult --auto-status [--session SESSION] | --disable-auto
+       oms consult --auto-status [--session SESSION] [--request-id ID] | --disable-auto
+       oms consult --a2a [--session SESSION] [--grant-id GRANT] [--to PROVIDER] < request.json
        oms consult --set-defaults [limits]
 
 Ask another agent mid-task and keep the exchange. Picks a peer that is not the
@@ -19,6 +20,15 @@ Observe a routing choice locally before enabling automatic consultation:
   conflicting-evidence, repeat-failure or independent-check. The record in
   .oms/consult-observations/ID.json contains the proposed route and reason.
   Observation starts zero provider processes and consumes zero grant capacity.
+
+Local A2A 1.0 JSON-RPC (one body on stdin through EOF, up to 32 KiB):
+  SendMessage with returnImmediately=true and one ROLE_USER text/plain part
+  uses the same grant, routing and budget as --auto --async. Supply a stable
+  messageId, and pin --grant-id from --auto-status for retries. Only this
+  method accepts --to. Use the original contextId for a follow-up.
+  GetTask reads the result and acknowledges delivery. CancelTask requests
+  cancellation. Both take the returned task id and require the same session.
+  Inspect JSON-RPC errors on stdout. No HTTP endpoint or remote agent discovery.
 
 Automatic consultation:
   Enable once in your own terminal for this checkout. --share-project lets
@@ -50,7 +60,11 @@ Automatic consultation:
   is available. Reuse the same session and ID for --result (read and mark
   received) or --cancel. Cancelling a settled call dismisses its notice
   without acknowledging its answer. --auto-status shows reservations and remaining
-  capacity. See collaboration.reasons for grant, session, observer and route
+  capacity. Add --request-id ID in the originating session to compare the
+  committed base with HEAD without reading or acknowledging the answer.
+  same_commit does not cover uncommitted edits. A different commit permits
+  a fresh --committed-only review with a new ID. Retries keep their base.
+  See collaboration.reasons for grant, session, observer and route
   evidence. Only the operator can replace the grant. --disable-auto stops
   admissions and cancels background calls.
   An identical submission can recover a queued request. A lost runner after

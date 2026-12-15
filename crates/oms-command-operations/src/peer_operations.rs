@@ -72,6 +72,26 @@ pub fn host_session() -> Result<(&'static str, String), &'static str> {
     Ok(("", String::new()))
 }
 
+pub fn is_background_request_id(request: &str) -> bool {
+    (1..=96).contains(&request.len())
+        && !request.starts_with(['-', '.'])
+        && request
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
+/// A generation and request ID address one grant-backed call across protocols.
+/// Neither part is evidence that the current session may read it.
+pub fn grant_task_id(grant: &str, request: &str) -> Option<String> {
+    let nonce = grant.strip_prefix("grant_")?;
+    (nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && is_background_request_id(request))
+    .then(|| format!("{grant}:{request}"))
+}
+
 pub fn is_mcp_operation_id(s: &str) -> bool {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| regex::Regex::new(r"\A[a-z]+-[0-9TZ]+-[0-9a-f]+\z").expect("fixed regex"))

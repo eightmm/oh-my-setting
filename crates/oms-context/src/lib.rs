@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod casefold;
+pub use casefold::casefold;
+
 use serde::de::{Deserialize, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 use std::collections::{HashMap, HashSet};

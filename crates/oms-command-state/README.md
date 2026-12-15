@@ -29,21 +29,23 @@ Existing `owns`, `run`, `run_with_source` signatures remain unchanged.
 canonical schema-2 parent runtime envelope for state views. `run_queue_worker` is the dedicated internal
 entry point for `src/bin/oms-state-queue-worker.rs`, not a recipe launcher.
 
-Public helper modules are `helpers`, `inventory`, `job_metrics` and
-`lease`. `inventory::{inventory, render}` returns the ambient-filtered tuple
-inventory and JSONL. `job_metrics::{gather, render}` reads JSONL/DVCLive TSV,
-retains ten recent points per series and reports observations, not liveness.
+This workspace crate exposes `helpers` and `lease`. The unused Rust
+exports `inventory::{inventory, render}`, `job_metrics::{gather, render}` and
+`helpers::{duration, notebook}` were removed. No installed command, plugin
+or persisted record depends on them. Downstream Rust imports must change.
+For JSONL and DVCLive TSV observations use [`oms run digest --metrics PATH`](../oms-command-job-digest/src/lib.rs).
+Its step handling differs from the former integer cast. It makes no inference
+about job liveness from a metric timestamp.
 
 Native reuse includes Runs merged execution, `execute`, `execute_with_policy`,
 `ProcessPolicy`, `Output`, `Services::rlimit_helper`, captured metrics,
-completed-status ledger execution and exact `statistics::{mean, stdev}`.
+and completed-status ledger execution.
 Task, plan, retirement, lifecycle, approvals, room, journal and memory remain
 owned by their existing native crates. Journal storage/cold replay are reused
-for storage health and sealing advice. The crate uses `oms-toml`, `oms-lock`,
+for storage health and sealing advice. The crate uses `oms-lock`,
 `oms-safe-fs`, `oms-scrub` and the lossless shared Plan/`oms-json` value API.
 
-Edition 2024, Rust 1.99.1 and `forbid(unsafe_code)` are preserved. `oms-toml`
-is the only dependency added by the combined candidate. External versions
+Edition 2024, Rust 1.99.1 and `forbid(unsafe_code)` are preserved. External versions
 and the root lockfile are unchanged; no arbitrary-precision serde feature
 is enabled. The standalone queue worker must be installed beside the parent
 executable supplied by the host.
@@ -80,7 +82,7 @@ retained findings are not a current support matrix.
 | `f-eb41c1d4f09b` | Recipe output specs are validated, expanded, duplicate checked and confined against traversal/private state. Cwd and dependency templates receive the same refusal. |
 | `f-ff4757aa8a68` | Static validation checks environment names/references without reading live variables. Planning resolves allowed references, pins executable/dependency/environment identities, preserves cooperative child controls, computes canonical plan signatures and includes source/execution metadata. Workspace overlays and existing-command replacement are refused. |
 | `f-77851f9bef4b` | `recipe_catalog.rs` implements immutable pack inspection/import and exact id/version marker listing, workset publication/live drift views and trigger add/enable/disable/tick/event/requests/plan/cancel. Requests never confer execution authority. Companion planning is independent of refused companion spawning. |
-| `f-814cf30307b2` | **Partial:** GC now recovers dead exact leases, collects supported transient families, reuses lifecycle reconciliation/compaction, preserves malformed hook diagnostics, compacts aged retired failure rows individually, handles usage/guards/closed threads and checks durable references for opted-in loose orphan patches. `gc_artifacts.rs` prunes ordinary index history while preserving completion pins, unresolved failures, resolution lineages and recent panel decisions. Inventory and job-metrics helpers are added. The protected proof-dependent families below remain retained. |
+| `f-814cf30307b2` | **Partial:** GC now recovers dead exact leases, collects supported transient families, reuses lifecycle reconciliation/compaction, preserves malformed hook diagnostics, compacts aged retired failure rows individually, handles usage/guards/closed threads and checks durable references for opted-in loose orphan patches. `gc_artifacts.rs` prunes ordinary index history while preserving completion pins, unresolved failures, resolution lineages and recent panel decisions. The protected proof-dependent families below remain retained. |
 
 The associated shell/Python contracts and existing smoke cases were inspected
 as source. The review's repeated prior diff was already in context; the actual
@@ -112,6 +114,15 @@ refusals below describe the earlier phase, not current command behavior.
   comparisons still require behavioral admission. The terminal renderers and
   metrics renderer have not been byte-compared with those corpora.
 
+Capsules compare declared outputs and metrics against a shared pre-run
+hash budget of 8 MiB. `change` on outputs and `metrics_change` in the result
+can be `created`, `changed`, `unchanged` or `unknown`. Comparisons describe
+observed contents only. They cannot establish which process wrote a file.
+The post-run metrics read respects `OMS_METRICS_MAX_BYTES` up to 8 MiB.
+If retaining the metrics would exceed the capsule size limit,
+`metrics_status` records `capsule_size_limit` and the companion still
+evaluates the same snapshot against its tracked-ledger policy.
+
 ## Concurrent calls and interruption inventory
 
 | Written state | Second call / kill between publications |
@@ -128,7 +139,7 @@ refusals below describe the earlier phase, not current command behavior.
 | Trigger/request/event records and history | The trigger coordinator serializes definitions, ticks and event selection. Requests publish before schedule indexes, so a kill retries the same deterministic request ID. Events persist selected triggers before queuing requests; the same event ID/data resumes idempotently and different data refuses. A history event may be missing after a durable record. |
 | GC candidates | Canonical writer locks and no-follow directory descriptors fence cooperating changes. Candidate generation changes refuse unlink. Recursive cleanup can leave an already-removed prefix after interruption; a retry examines remaining state. Private managed captures and unsettled evidence are retained. |
 | Artifact-index pruning | The canonical index lock spans the snapshot, completion-pin scan and atomic replacement; another cooperating index writer waits. A kill leaves the old or new complete index. Missing, corrupt, oversized or ambiguous completion pins retain all rows. Opted-in loose orphan deletion rechecks receipt readability and keeps every durable reference. |
-| Read-only state/dependency/recipe/inventory/metrics paths | They publish no state. Cross-family snapshots are observations at different instants, not a global transaction. |
+| Read-only state and recipe paths | They publish no state. Cross-family snapshots are observations at different instants, not a global transaction. |
 
 Atomic replacement changes the inode; readers retaining an old descriptor
 keep its old snapshot. Rename/fsync errors can leave private temporaries or

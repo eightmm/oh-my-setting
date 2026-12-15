@@ -48,13 +48,6 @@ fn known(s: &str) -> &str {
         s
     }
 }
-/// Parsed evidence is shared with digest rendering; the renderer never needs another query.
-pub struct JobObservation {
-    pub job: Json,
-    pub accounting: Vec<u8>,
-    pub accounting_stderr: Vec<u8>,
-    pub accounting_exit: i32,
-}
 fn query_binary(ctx: &Context<'_>, key: &str, default: &str) -> OsString {
     ctx.variable(key)
         .filter(|x| !x.is_empty())
@@ -75,7 +68,7 @@ fn queue(ctx: &Context<'_>, id: &str) -> Result<process::Output> {
     )
 }
 /// Fixed read-only scheduler argv; partial or failed observations cannot prove a terminal state.
-pub fn job_query(ctx: &Context<'_>, id: &str) -> Result<JobObservation> {
+fn job_query(ctx: &Context<'_>, id: &str) -> Result<process::Output> {
     require_job(id)?;
     ctx.check()?;
     if ctx.query_timeout.is_zero() {
@@ -102,11 +95,95 @@ pub fn job_query(ctx: &Context<'_>, id: &str) -> Result<JobObservation> {
             message: "scheduler query deadline exhausted; no terminal outcome recorded".into(),
         });
     }
-    let mut result = parse_accounting(id, if r.code == 0 { &r.bytes } else { b"" })?;
+    Ok(r)
+}
+
+/// One sacct -D response may contain unrelated submissions. Group array
+/// members under the requested allocation, retaining each attempt with its
+/// original submit time even when Slurm resets Submit after a requeue.
+fn submissions(id: &str, raw: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let mut groups = BTreeMap::<(&str, &str), Vec<u8>>::new();
+    let mut elements = BTreeMap::new();
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        let mut columns = line.split(|b| *b == b'|');
+        let element = columns.next().unwrap_or_default();
+        let Some(cluster_name) = columns.nth(3) else {
+            groups.entry(("", "")).or_default().extend_from_slice(line);
+            continue;
+        };
+        let field = |bytes| {
+            std::str::from_utf8(bytes)
+                .map(|v| known(v.trim()))
+                .map_err(|_| Error::usage("invalid scheduler identity"))
+        };
+        let element = field(element)?;
+        if !element.is_empty()
+            && element != id
+            && !element
+                .strip_prefix(id)
+                .is_some_and(|suffix| suffix.starts_with(['_', '+']))
+        {
+            return Err(Error::usage("unrelated job in scheduler response"));
+        }
+        let cluster_name = field(cluster_name)?;
+        let submit = field(columns.next().unwrap_or_default())?;
+        let restarts = columns
+            .nth(8)
+            .and_then(|b| std::str::from_utf8(b).ok()?.trim().parse::<u32>().ok());
+        elements
+            .entry((cluster_name, element))
+            .or_insert_with(Vec::new)
+            .push((usage::stamp(submit), restarts, submit, line));
+    }
+    for ((cluster_name, _), mut attempts) in elements {
+        attempts.sort_by_key(|(stamp, restarts, _, _)| (*stamp, *restarts));
+        attempts.dedup();
+        let mut origin = attempts[0].2;
+        // Neither wire order nor a missing timestamp proves a requeue.
+        for pair in attempts.windows(2) {
+            let ordered = match (pair[0], pair[1]) {
+                ((Some(t), Some(n), ..), (Some(next_t), Some(next_n), ..)) => {
+                    (next_n == 0 && t < next_t) || n.checked_add(1) == Some(next_n)
+                }
+                _ => false,
+            };
+            if !ordered {
+                return Err(Error::usage(
+                    "ambiguous scheduler attempt order; no completion recorded",
+                ));
+            }
+        }
+        for (_, restarts, submit, line) in attempts {
+            if restarts == Some(0) {
+                origin = submit;
+            }
+            let output = groups.entry((cluster_name, origin)).or_default();
+            if !output.is_empty() && !output.ends_with(b"\n") {
+                output.push(b'\n');
+            }
+            output.extend_from_slice(line);
+        }
+    }
+    if groups.is_empty() {
+        return Ok(vec![vec![]]);
+    }
+    Ok(groups.into_values().collect())
+}
+
+fn observation(
+    ctx: &Context<'_>,
+    id: &str,
+    raw: &[u8],
+    queued: &mut Option<process::Output>,
+) -> Result<Json> {
+    let mut result = parse_accounting(id, raw)?;
     let state = s(&result, "state");
     let needs_queue = s(&result, "source") == "none" || (terminal(&state) && has_requeue(&result));
     if needs_queue {
-        let q = queue(ctx, id)?;
+        if queued.is_none() {
+            *queued = Some(queue(ctx, id)?);
+        }
+        let q = queued.as_ref().unwrap();
         ctx.check()?;
         if q.code == 124 {
             return Err(Error {
@@ -142,12 +219,7 @@ pub fn job_query(ctx: &Context<'_>, id: &str) -> Result<JobObservation> {
             remove(&mut result, "end");
         }
     }
-    Ok(JobObservation {
-        job: result,
-        accounting: r.bytes,
-        accounting_stderr: r.stderr,
-        accounting_exit: r.code,
-    })
+    Ok(result)
 }
 fn has_requeue(job: &Json) -> bool {
     if let Some(Json::Object(states)) = get(job, "task_states") {
@@ -269,8 +341,33 @@ pub fn parse_accounting(id: &str, raw: &[u8]) -> Result<Json> {
     if attempts > 1 {
         put(&mut out, "attempts", num(attempts));
         put(&mut out, "requeues", num(attempts - 1));
+        let retried = elements.values().filter(|rows| rows.len() > 1).flatten();
+        let count = retried.clone().count();
+        let history = retried
+            .take(200)
+            .map(|row| {
+                object(
+                    [
+                        "id",
+                        "state",
+                        "submit",
+                        "start",
+                        "end",
+                        "exit_code",
+                        "elapsed",
+                    ]
+                    .iter()
+                    .map(|key| (*key, copy(get(row, key).unwrap())))
+                    .collect(),
+                )
+            })
+            .collect();
+        put(&mut out, "attempt_history", Json::Array(history));
+        if count > 200 {
+            put(&mut out, "attempt_history_omitted", num(count - 200));
+        }
     }
-    if order.len() > 1 {
+    if order.len() > 1 || (order[0] != id && !order[0].contains('#')) {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         let mut tasks = vec![];
         for row in &newest {
@@ -334,10 +431,10 @@ fn detail(job: &Json) -> String {
     }
     parts.join("; ")
 }
-fn already(path: &Path, id: &str, submit: &str, root: &Path) -> Result<bool> {
+fn already(path: &Path, submission: &usage::Submission, root: &Path) -> Result<bool> {
     let mut found = false;
     store::rows_in(path, true, root, |r| {
-        if s(&r, "job_id") == id && (submit.is_empty() || s(&r, "submit") == submit) {
+        if usage::Submission::recorded(&r) == *submission {
             found = true;
         }
         Ok(())
@@ -532,7 +629,7 @@ fn usage_cmd(
         }
         i += 1;
     }
-    let mut jobs = if experiment.is_empty() {
+    let jobs = if experiment.is_empty() {
         None
     } else {
         Some(usage::experiment_jobs_in(&ledger, &experiment, &ctx.cwd)?)
@@ -543,14 +640,9 @@ fn usage_cmd(
         format!(" for experiment {experiment}")
     };
     if !job.is_empty() {
-        if let Some(jobs) = &mut jobs {
-            jobs.retain(|j| j == &job);
-        } else {
-            jobs = Some(BTreeSet::from([job.clone()]));
-        }
         scope.push_str(&format!(" for job {job}"));
     }
-    let mut report = usage::summary_in(file, jobs.as_ref(), &ctx.cwd)?;
+    let mut report = usage::summary_in(file, jobs.as_ref(), &job, &ctx.cwd)?;
     if !experiment.is_empty() {
         put(&mut report, "experiment", string(experiment));
     }
@@ -597,145 +689,157 @@ pub fn run(
     }
     for id in ids {
         ctx.check()?;
-        let observation = job_query(ctx, &id)?;
-        let job = &observation.job;
-        let state = s(job, "state");
-        if mode == "scan" {
-            let d = detail(job);
-            writeln!(
-                out,
-                "{id}\t{state}{}",
-                if d.is_empty() {
-                    String::new()
-                } else {
-                    format!("\t{d}")
-                }
-            )?;
-            continue;
-        }
-        // This lock covers duplicate admission, digest publication and the receipt append.
-        let guard = store::lock(ctx, &file)?;
-        if already(&file, &id, &s(job, "submit"), &repo)? {
-            guard.release().map_err(Error::lock)?;
-            continue;
-        }
-        if !terminal(&state) {
-            pending += 1;
-            if state == "REQUEUED" {
+        let query = job_query(ctx, &id)?;
+        let mut queued = None;
+        for raw in submissions(&id, if query.code == 0 { &query.bytes } else { &[] })? {
+            let job = &observation(ctx, &id, &raw, &mut queued)?;
+            let state = s(job, "state");
+            if mode == "scan" {
+                let d = detail(job);
                 writeln!(
                     out,
-                    "requeued: job {id} ({}); not recorded as finished",
-                    detail(job)
+                    "{id}\t{state}{}",
+                    if d.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\t{d}")
+                    }
                 )?;
+                continue;
             }
-            guard.release().map_err(Error::lock)?;
-            continue;
-        }
-        if ledger::journal_enabled(ctx) {
-            ledger::require(services, Service::Journal, "journal")?;
-        }
-        if o.memory {
-            ledger::require(services, Service::Memory, "memory")?;
-        }
-        ledger::require(services, Service::Digest, "captured-accounting job-digest")?;
-        let dir = store::absolute(
-            &ctx.cwd,
-            Path::new(
-                &ctx.variable("OMS_RECONCILE_DIGEST_DIR")
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| repo.join(".oms/runs/reconcile").into_os_string()),
-            ),
-        );
-        let digest_path = dir.join(format!("{id}.md"));
-        if store::normalized(&digest_path) == store::normalized(&file) {
-            return Err(Error::usage(
-                "digest path and reconcile ledger must be distinct",
-            ));
-        }
-        let digest = match services.digest(DigestRequest {
-            repo: &repo,
-            job,
-            accounting: AccountingSnapshot {
-                format: AccountingFormat::SacctAllocationParsable2,
-                columns: FIELDS,
-                available: observation.accounting_exit != 127,
-                exit_code: observation.accounting_exit,
-                stdout: &observation.accounting,
-                stderr: &observation.accounting_stderr,
-            },
-            interrupted: ctx.interrupted,
-        }) {
-            Ok(bytes) if bytes.len() <= store::ROW_BYTES => bytes,
-            Ok(_) => return Err(Error::usage("job digest exceeds its byte limit")),
-            Err(e) if e.code == 124 || e.code >= 129 => return Err(e),
-            Err(_) => format!("# job {id} digest unavailable\n").into_bytes(),
-        };
-        let dg = store::lock(ctx, &digest_path)?;
-        store::write_locked(&digest_path, &digest, false, &dg, &ctx.cwd)?;
-        dg.release().map_err(Error::lock)?;
-        let mut row = object(vec![
-            ("schema", num(1)),
-            ("job_id", string(&id)),
-            ("state", string(&state)),
-            ("exit_code", copy(get(job, "exit_code").unwrap())),
-            ("elapsed", copy(get(job, "elapsed").unwrap())),
-            ("source", copy(get(job, "source").unwrap())),
-            (
-                "reconciled_at",
-                string(
-                    DateTime::<Utc>::from(SystemTime::now())
-                        .format("%Y-%m-%dT%H:%M:%SZ")
-                        .to_string(),
+            // This lock covers duplicate admission, digest publication and the receipt append.
+            let guard = store::lock(ctx, &file)?;
+            let submission = usage::Submission::recorded(job);
+            if already(&file, &submission, &repo)? {
+                guard.release().map_err(Error::lock)?;
+                continue;
+            }
+            if !terminal(&state) {
+                pending += 1;
+                if state == "REQUEUED" {
+                    writeln!(
+                        out,
+                        "requeued: job {id} ({}); not recorded as finished",
+                        detail(job)
+                    )?;
+                }
+                guard.release().map_err(Error::lock)?;
+                continue;
+            }
+            if ledger::journal_enabled(ctx) {
+                ledger::require(services, Service::Journal, "journal")?;
+            }
+            if o.memory {
+                ledger::require(services, Service::Memory, "memory")?;
+            }
+            ledger::require(services, Service::Digest, "captured-accounting job-digest")?;
+            let dir = store::absolute(
+                &ctx.cwd,
+                Path::new(
+                    &ctx.variable("OMS_RECONCILE_DIGEST_DIR")
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| repo.join(".oms/runs/reconcile").into_os_string()),
                 ),
-            ),
-            ("digest", os(digest_path.as_os_str())),
-        ]);
-        for key in [
-            "cluster",
-            "submit",
-            "start",
-            "end",
-            "alloc_tres",
-            "nodelist",
-            "attempts",
-            "requeues",
-            "task_states",
-            "tasks",
-            "tasks_omitted",
-            "usage",
-        ] {
-            if let Some(v) = get(job, key) {
-                put(&mut row, key, copy(v));
-            }
-        }
-        let mut bytes = ordered(&row)?;
-        bytes.push(b'\n');
-        store::write_locked(&file, &bytes, true, &guard, &ctx.cwd)?;
-        guard.release().map_err(Error::lock)?;
-        ledger::observe(ctx, services, &repo, &file, &row, "run-reconcile", err)?;
-        done += 1;
-        writeln!(
-            out,
-            "reconciled: job {id} -> {state} (exit {}, {})",
-            s(job, "exit_code"),
-            s(job, "elapsed")
-        )?;
-        if o.memory {
-            let text = format!(
-                "Slurm job {id} finished: {state} (exit {}, {}). Digest: {}",
-                s(job, "exit_code"),
-                s(job, "elapsed"),
-                digest_path.display()
             );
-            if services
-                .memory(MemoryNote {
-                    repo: &repo,
-                    agent: &o.agent,
-                    text: &text,
-                })
-                .is_err()
+            let identity = submission.digest()?;
+            let digest_path = dir.join(format!("{identity}.md"));
+            let destination = store::normalized(&file);
+            if store::normalized(&digest_path) == destination
+                || store::normalized(&dir.join(format!("{id}.md"))) == destination
             {
-                writeln!(err, "run-reconcile: memory note skipped for {id}")?;
+                return Err(Error::usage(
+                    "digest path and reconcile ledger must be distinct",
+                ));
+            }
+            let digest = match services.digest(DigestRequest {
+                repo: &repo,
+                job,
+                accounting: AccountingSnapshot {
+                    format: AccountingFormat::SacctAllocationParsable2,
+                    columns: FIELDS,
+                    available: query.code != 127,
+                    exit_code: query.code,
+                    stdout: &raw,
+                    stderr: &query.stderr,
+                },
+                interrupted: ctx.interrupted,
+            }) {
+                Ok(bytes) if bytes.len() <= store::ROW_BYTES => bytes,
+                Ok(_) => return Err(Error::usage("job digest exceeds its byte limit")),
+                Err(e) if e.code == 124 || e.code >= 129 => return Err(e),
+                Err(_) => format!("# job {id} digest unavailable\n").into_bytes(),
+            };
+            let dg = store::lock(ctx, &digest_path)?;
+            store::write_locked(&digest_path, &digest, false, &dg, &ctx.cwd)?;
+            dg.release().map_err(Error::lock)?;
+            let mut row = object(vec![
+                ("schema", num(1)),
+                ("job_id", string(&id)),
+                ("state", string(&state)),
+                ("exit_code", copy(get(job, "exit_code").unwrap())),
+                ("elapsed", copy(get(job, "elapsed").unwrap())),
+                ("source", copy(get(job, "source").unwrap())),
+                (
+                    "reconciled_at",
+                    string(
+                        DateTime::<Utc>::from(SystemTime::now())
+                            .format("%Y-%m-%dT%H:%M:%SZ")
+                            .to_string(),
+                    ),
+                ),
+                ("submission_sha256", string(identity)),
+                ("digest_sha256", string(hash(&digest))),
+                ("digest", os(digest_path.as_os_str())),
+            ]);
+            for key in [
+                "cluster",
+                "submit",
+                "start",
+                "end",
+                "alloc_tres",
+                "nodelist",
+                "attempts",
+                "attempt_history",
+                "attempt_history_omitted",
+                "requeues",
+                "task_states",
+                "tasks",
+                "tasks_omitted",
+                "usage",
+            ] {
+                if let Some(v) = get(job, key) {
+                    put(&mut row, key, copy(v));
+                }
+            }
+            let mut bytes = ordered(&row)?;
+            bytes.push(b'\n');
+            store::write_locked(&file, &bytes, true, &guard, &ctx.cwd)?;
+            guard.release().map_err(Error::lock)?;
+            ledger::observe(ctx, services, &repo, &file, &row, "run-reconcile", err)?;
+            done += 1;
+            writeln!(
+                out,
+                "reconciled: job {id} -> {state} (exit {}, {})",
+                s(job, "exit_code"),
+                s(job, "elapsed")
+            )?;
+            if o.memory {
+                let text = format!(
+                    "Slurm job {id} finished: {state} (exit {}, {}). Digest: {}",
+                    s(job, "exit_code"),
+                    s(job, "elapsed"),
+                    digest_path.display()
+                );
+                if services
+                    .memory(MemoryNote {
+                        repo: &repo,
+                        agent: &o.agent,
+                        text: &text,
+                    })
+                    .is_err()
+                {
+                    writeln!(err, "run-reconcile: memory note skipped for {id}")?;
+                }
             }
         }
     }

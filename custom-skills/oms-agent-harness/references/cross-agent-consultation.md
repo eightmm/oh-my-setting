@@ -125,7 +125,7 @@ apply to the next configured round, not calls already running. Notes do not
 start more calls or grant authority. Read turns using thread cursors, not full
 transcript replay or tight polling.
 MCP `kind=ask` returns a ready thread; `debate_rounds=0..3` defaults to zero.
-Its suggested operation wait is zero to keep the serial connection available.
+The suggested zero wait lets you read individual turns before the round ends.
 For a remaining narrow disagreement, use an authorized `consult --to PROVIDER
 --thread ID` with the claim, counterevidence and question instead of repeating
 the whole council. Preserve requested participants when another full round is
