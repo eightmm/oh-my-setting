@@ -136,6 +136,7 @@ enum Phase {
     CreatingSession,
     SettingMode { config: bool },
     Prompting,
+    Closing(StopReason),
     Finished,
 }
 
@@ -161,6 +162,8 @@ pub struct Client {
     rejected: usize,
     protocol: Option<String>,
     capabilities: Option<String>,
+    can_close: bool,
+    context_tokens: Option<(u64, u64)>,
     mode_option: bool,
     modes: Option<(&'static str, &'static str)>,
     out: Vec<Vec<u8>>,
@@ -170,6 +173,7 @@ const INITIALIZE: u64 = 0;
 const SESSION_NEW: u64 = 1;
 const SESSION_PROMPT: u64 = 2;
 const SESSION_SET_MODE: u64 = 3;
+const SESSION_CLOSE: u64 = 4;
 
 // Diagnostics are persisted even on success. Keep only known capability names,
 // never agent-controlled labels, values, extension keys or authentication data.
@@ -185,10 +189,11 @@ fn capability_names(capabilities: Option<&Value>) -> String {
         "promptCapabilities.image",
         "sessionCapabilities.additionalDirectories",
         "sessionCapabilities.close",
-        "sessionCapabilities.fork",
+        "sessionCapabilities.delete",
         "sessionCapabilities.list",
-        "sessionCapabilities.load",
         "sessionCapabilities.resume",
+        "sessionCapabilities.systemPrompt",
+        "sessionCapabilities.title",
     ];
     let Some(capabilities) = capabilities else {
         return "none".into();
@@ -199,7 +204,13 @@ fn capability_names(capabilities: Option<&Value>) -> String {
         .filter(|name| {
             name.split('.')
                 .try_fold(capabilities, |v, key| v.get(key))
-                .is_some_and(|v| matches!(v, Value::Bool(true) | Value::Object(_)))
+                .is_some_and(|v| {
+                    if name.starts_with("sessionCapabilities.") || name.starts_with("auth.") {
+                        v.is_object()
+                    } else {
+                        v == true
+                    }
+                })
         })
         .collect::<Vec<_>>();
     if names.is_empty() {
@@ -298,6 +309,8 @@ impl Client {
             rejected: 0,
             protocol: None,
             capabilities: None,
+            can_close: false,
+            context_tokens: None,
             mode_option: false,
             modes: None,
             out: Vec::new(),
@@ -367,11 +380,14 @@ impl Client {
         if self.phase == Phase::Prompting {
             self.send_cancel();
         } else {
-            // The outstanding setup response may still arrive and is ignored.
+            // An outstanding setup or close response may still arrive.
+            let message = if self.closing() {
+                "ACP session close interrupted"
+            } else {
+                "ACP turn cancelled before its prompt was sent"
+            };
             self.phase = Phase::Finished;
-            self.terminal = Some(Terminal::Failed(
-                "ACP turn cancelled before its prompt was sent".into(),
-            ));
+            self.terminal = Some(Terminal::Failed(message.into()));
         }
         std::mem::take(&mut self.out)
     }
@@ -392,6 +408,17 @@ impl Client {
     /// Whether a turn is in flight whose response is worth a cancel grace.
     pub fn prompting(&self) -> bool {
         self.phase == Phase::Prompting
+    }
+    pub fn closing(&self) -> bool {
+        matches!(self.phase, Phase::Closing(_))
+    }
+    /// Replies that can issue another request require the supervisor's backlog fence.
+    pub fn may_issue_request(&self) -> bool {
+        match self.phase {
+            Phase::Prompting => self.can_close && !self.cancel_requested,
+            Phase::Finished | Phase::Closing(_) => false,
+            _ => true,
+        }
     }
     pub fn violated(&self) -> bool {
         matches!(self.terminal, Some(Terminal::Violation(_)))
@@ -459,6 +486,9 @@ impl Client {
             None if self.session.is_some() => parts.push("mode=unadvertised".into()),
             None => {}
         }
+        if let Some((used, size)) = self.context_tokens {
+            parts.push(format!("session_context_tokens={used}/{size}"));
+        }
         format!("ACP: {}", parts.join("; "))
     }
 
@@ -506,7 +536,12 @@ impl Client {
         )
     }
     fn enter_asking_mode(&mut self, result: &Value) -> Result<()> {
-        let configured = match result.get("configOptions").map(config_mode).transpose() {
+        let configured = match result
+            .get("configOptions")
+            .filter(|v| !v.is_null())
+            .map(config_mode)
+            .transpose()
+        {
             Ok(mode) => mode.flatten(),
             Err(error) => return self.violate(error),
         };
@@ -716,10 +751,19 @@ impl Client {
                 Err(_) => self.mode_update(None),
             };
         }
-        if self.phase != Phase::Prompting
-            || self.line_start < self.reply_from
-            || kind != Some("agent_message_chunk")
-        {
+        if self.phase != Phase::Prompting || self.line_start < self.reply_from {
+            return Ok(());
+        }
+        if kind == Some("usage_update") {
+            // ACP reports current context, not billable tokens for this turn.
+            // Compaction can reduce the count. Keep only the latest snapshot.
+            let Some(counts) = update["used"].as_u64().zip(update["size"].as_u64()) else {
+                return self.violate("invalid ACP usage_update token counts");
+            };
+            self.context_tokens = Some(counts);
+            return Ok(());
+        }
+        if kind != Some("agent_message_chunk") {
             return Ok(());
         }
         let content = update.get("content").unwrap_or(&Value::Null);
@@ -746,6 +790,23 @@ impl Client {
         }
         self.outstanding = None;
         if self.phase == Phase::Finished {
+            return Ok(());
+        }
+        if let Phase::Closing(reason) = self.phase {
+            match outcome {
+                Ok(value) if !value.is_object() => {
+                    return self.violate("invalid ACP close response");
+                }
+                // ACP v1 treats an already-absent session as closed.
+                Err(error) if error["code"] != -32002 => {
+                    self.finish(Terminal::Failed(format!(
+                        "session/close failed: code={}",
+                        error["code"]
+                    )));
+                    return Ok(());
+                }
+                _ => self.finish(Terminal::Stopped(reason)),
+            }
             return Ok(());
         }
         let method = match self.phase {
@@ -782,6 +843,8 @@ impl Client {
                     self.finish(Terminal::Failed(format!("{error}; no prompt sent")));
                     return Ok(());
                 }
+                self.can_close =
+                    result["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
                 self.phase = Phase::CreatingSession;
                 let cwd = self.cwd.clone();
                 self.request(
@@ -836,12 +899,22 @@ impl Client {
                     .and_then(Value::as_str)
                     .and_then(StopReason::parse)
                 {
+                    Some(reason) if self.can_close && !self.cancel_requested => {
+                        self.phase = Phase::Closing(reason);
+                        return self.request(
+                            SESSION_CLOSE,
+                            "session/close",
+                            json!({"sessionId":self.session}),
+                        );
+                    }
                     Some(reason) => self.finish(Terminal::Stopped(reason)),
                     None => return self.violate("session/prompt returned no known stopReason"),
                 }
                 Ok(())
             }
-            Phase::Created | Phase::Finished => self.violate("unexpected ACP response"),
+            Phase::Created | Phase::Closing(_) | Phase::Finished => {
+                self.violate("unexpected ACP response")
+            }
         }
     }
 }
@@ -980,8 +1053,108 @@ mod tests {
         assert_eq!(wire.client.answer(), Some("Hello, world"));
         assert_eq!(
             wire.client.diagnostic(),
-            "ACP: stop_reason=end_turn; protocolVersion=1; capabilities=loadSession; session_sha256=abe633f3a47a; mode=unadvertised"
+            "ACP: stop_reason=end_turn; protocolVersion=1; capabilities=loadSession; session_sha256=abe633f3a47a; mode=unadvertised; session_context_tokens=10/100"
         );
+    }
+
+    #[test]
+    fn close_requires_a_capability_and_a_matching_reply() {
+        let session = |capability: Value| {
+            let (mut wire, _) = Wire::new();
+            let mut init = initialized(1);
+            init["result"]["agentCapabilities"]["sessionCapabilities"] =
+                json!({"close":capability});
+            wire.send(init).unwrap();
+            let prompt = wire
+                .send(rpc::response(
+                    &json!(1),
+                    json!({"sessionId":SESSION,"configOptions":null}),
+                ))
+                .unwrap();
+            assert_eq!(prompt[0]["method"], "session/prompt");
+            wire.send(chunk(SESSION, "answer")).unwrap();
+            wire
+        };
+        for unsupported in [Value::Null, json!(true)] {
+            let mut wire = session(unsupported);
+            assert!(wire.send(stopped("end_turn")).unwrap().is_empty());
+            assert_eq!(wire.client.answer(), Some("answer"));
+            assert!(
+                !wire
+                    .client
+                    .diagnostic()
+                    .contains("sessionCapabilities.close")
+            );
+        }
+        let ack = rpc::response(&json!(4), json!({}));
+        let unknown =
+            json!({"jsonrpc":"2.0","id":4,"error":{"code":-32002,"message":"unknown session"}});
+        for reply in [ack.clone(), unknown] {
+            let mut wire = session(json!({}));
+            assert_eq!(
+                wire.send(stopped("end_turn")).unwrap(),
+                vec![rpc::request(
+                    4,
+                    "session/close",
+                    json!({"sessionId":SESSION})
+                )]
+            );
+            assert_eq!(wire.client.answer(), None);
+            wire.send(reply).unwrap();
+            assert_eq!(wire.client.answer(), Some("answer"));
+        }
+        let mut early = session(json!({}));
+        let frames = format!("{}\n{}\n", stopped("end_turn"), ack);
+        assert!(
+            early
+                .event(OutputStream::Stdout, frames.as_bytes())
+                .is_err()
+        );
+        assert_eq!(early.client.answer(), None);
+        let mut rejected = session(json!({}));
+        rejected.send(stopped("end_turn")).unwrap();
+        rejected.send(rpc::method_not_found(&json!(4))).unwrap();
+        assert_eq!(rejected.client.answer(), None);
+        assert!(
+            rejected
+                .client
+                .diagnostic()
+                .contains("session/close failed")
+        );
+        let mut interrupted = session(json!({}));
+        interrupted.send(stopped("end_turn")).unwrap();
+        assert!(interrupted.client.cancel().is_empty());
+        interrupted.send(ack).unwrap();
+        assert_eq!(interrupted.client.answer(), None);
+
+        let mut cancelled = session(json!({}));
+        cancelled.client.cancel();
+        assert!(cancelled.send(stopped("cancelled")).unwrap().is_empty());
+        assert!(cancelled.client.finished());
+    }
+
+    #[test]
+    fn latest_context_usage_is_session_scoped() {
+        let report = |used: Value| {
+            rpc::notification(
+                "session/update",
+                Some(json!({
+                    "sessionId":SESSION, "update":{"sessionUpdate":"usage_update","used":used,"size":1000,
+                      "cost":{"amount":3,"currency":"private-unit"}}
+                })),
+            )
+        };
+        let (mut wire, _) = Wire::prompting();
+        wire.send(report(json!(22))).unwrap();
+        wire.send(report(json!(6))).unwrap();
+        wire.send(stopped("end_turn")).unwrap();
+        wire.send(report(json!(42))).unwrap();
+        let diagnostic = wire.client.diagnostic();
+        assert!(diagnostic.contains("session_context_tokens=6/1000"));
+        assert!(!diagnostic.contains("private-unit"));
+        let (mut wire, _) = Wire::prompting();
+        assert!(wire.send(report(json!(-1))).is_err());
+        assert!(!wire.client.diagnostic().contains("session_context_tokens"));
     }
 
     #[test]
@@ -991,7 +1164,7 @@ mod tests {
             "_meta": {"hidden": true},
             "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
             "mcpCapabilities": {"http": false, "sse": false},
-            "sessionCapabilities": {"resume": {}, "list": {"deep": {"x": true}}},
+            "sessionCapabilities": {"resume": {}, "list": {"deep": {"x": true}}, "load": {}, "close": true},
             "bad key\u{7}": true,
             "label": "Allow everything"
         });
