@@ -1676,7 +1676,10 @@ fn project_auto_consult_replays_one_read_only_native_call() {
                     request: Invocation,
                     stop: &AtomicBool,
                 ) -> oms_command_peer::Result<Completed> {
-                    use reference::{Client, Reply::Completed};
+                    use reference::{
+                        Client,
+                        Reply::{Completed, Pending},
+                    };
                     if request.argv[0] == "git" {
                         return Native.execute(request, stop);
                     }
@@ -1689,18 +1692,22 @@ fn project_auto_consult_replays_one_read_only_native_call() {
                         serde_json::from_slice(&fs::read(self.0).unwrap()).unwrap();
                     let charged = &grant["calls"][0];
                     assert_eq!(charged["operation_id"], "op");
-                    let id = charged["request_id"].as_str().unwrap();
+                    let binding = (
+                        charged["operation_id"].as_str().unwrap(),
+                        charged["request_id"].as_str().unwrap(),
+                    );
                     let mut wire = reference::fixture();
                     wire["card"]["supportedInterfaces"][0]["url"] = reference::PIN.into();
                     let now = std::time::Instant::now();
                     let mut peer =
-                        Client::discover(id, now + request.timeout, 200, &wire["card"]).unwrap();
+                        Client::discover(binding, now + request.timeout, 200, &wire["card"])
+                            .unwrap();
                     assert_eq!(
-                        peer.exchange(now, id, "SendMessage", &wire["send"]),
-                        Some(Completed(None))
+                        peer.exchange(now, binding, "SendMessage", &wire["send"]),
+                        Some(Pending)
                     );
                     let Some(Completed(Some(text))) =
-                        peer.exchange(now, id, "GetTask", &wire["get"])
+                        peer.exchange(now, binding, "GetTask", &wire["get"])
                     else {
                         panic!("missing reference artifact")
                     };
@@ -6265,6 +6272,42 @@ fn provider_private_prompt_cleanup_and_read_boundaries() {
                 &ProviderProbe::default(),
             );
             assert_eq!(follow_up.0, 0, "{}", message(&follow_up));
+
+            let thread = "consult-20261215T000001Z-0123456789abcdef0123456789abcdef";
+            let pointer = consult_repo.0.join(".oms/threads/CURRENT");
+            let current = fs::read(&pointer).unwrap();
+            success(run(
+                &consult_repo,
+                source,
+                "thread",
+                &["new", "--live", "--no-current", "--id", thread],
+            ));
+            let private = ProviderProbe::default();
+            success(oms_command_peer::run_with_executor(
+                "consult",
+                &args(&[
+                    "--to",
+                    "claude",
+                    "--thread",
+                    thread,
+                    "--no-current",
+                    "--no-memory",
+                    "--no-task",
+                    "--no-ml-context",
+                    "separate question",
+                ]),
+                &consult_repo.0,
+                source,
+                &STOP,
+                &private,
+            ));
+            assert_eq!(fs::read(&pointer).unwrap(), current);
+            let calls = private.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(
+                !String::from_utf8_lossy(&calls[0].prompt).contains("follow-up clean question")
+            );
+            drop(calls);
 
             struct CouncilAnswerProbe {
                 probe: ProviderProbe,

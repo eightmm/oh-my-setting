@@ -35,10 +35,48 @@ impl<'a> Runtime<'a> {
         services: &'a dyn Services,
         interrupted: &'a AtomicBool,
     ) -> Result<Self> {
+        let mut rt = Self::prepare(repo, state_repo, install_root, services, interrupted)?;
+        rt.repository = services.repository_view(&rt.repo)?;
+        Ok(rt)
+    }
+    /// Capture evidence before selecting the Git view. Only explicit bindings
+    /// consume the worktree fingerprint. Task status checks its own receipt.
+    /// Never expose the reduced view to commands that can create a binding.
+    pub fn snapshot_envelope(
+        roots: &crate::services::RuntimeRoots,
+        cwd: &Path,
+        install_root: &Path,
+        services: &'a dyn Services,
+        interrupted: &'a AtomicBool,
+    ) -> Result<Value> {
+        let mut rt = Self::prepare(
+            &roots.execution_repo,
+            &roots.state_repo,
+            install_root,
+            services,
+            interrupted,
+        )?;
+        rt.cwd = cwd.to_path_buf();
+        rt.repository = if rt
+            .bytes(crate::evidence::BINDINGS, MAX_STREAM)?
+            .is_none_or(|raw| raw.is_empty())
+        {
+            services.repository_identity(&rt.repo)?
+        } else {
+            services.repository_view(&rt.repo)?
+        };
+        crate::projection::envelope(&rt)
+    }
+    fn prepare(
+        repo: &Path,
+        state_repo: &Path,
+        install_root: &Path,
+        services: &'a dyn Services,
+        interrupted: &'a AtomicBool,
+    ) -> Result<Self> {
         let groups = services.group_resolver();
         let sources = Store::open(repo)?.with_group_resolver(groups);
         let store = Store::open(state_repo)?.with_group_resolver(groups);
-        let repository = services.repository_view(sources.repo())?;
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(error)?;
@@ -54,7 +92,7 @@ impl<'a> Runtime<'a> {
             services,
             interrupted,
             now,
-            repository,
+            repository: Default::default(),
             store,
             sources,
             cache: RefCell::new(BTreeMap::new()),

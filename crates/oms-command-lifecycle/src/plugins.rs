@@ -49,9 +49,6 @@ fn inventory_failure(code: i32, stderr: &[u8], home: &std::path::Path) -> r::Err
     let mut message = "Codex plugin inventory unavailable; no configuration changed".to_owned();
     if !names.is_empty() {
         message.push_str(&format!("; failed marketplace(s): {}", names.join(", ")));
-        for name in &names {
-            message.push_str(&format!("\nhint: codex plugin marketplace remove {name}"));
-        }
     }
     if code == 124 {
         message.push_str("\nhint: codex exit 124 (timed out after 120s)");
@@ -115,7 +112,21 @@ fn inventory_failure(code: i32, stderr: &[u8], home: &std::path::Path) -> r::Err
 }
 
 fn inventory(paths: &Paths, flag: &AtomicBool) -> Result<Inventory> {
-    let out = codex(paths, &["plugin", "list", "--json"], flag)?;
+    // The hooks and optional panel share one local marketplace. A global
+    // listing can block on unrelated remote catalogs, even during rollback.
+    let mut out = codex(
+        paths,
+        &["plugin", "list", "--json", "--marketplace", MARKETPLACE],
+        flag,
+    )?;
+    if out.0 == 2
+        && String::from_utf8_lossy(&out.2)
+            .lines()
+            .any(|line| line == "error: unexpected argument '--marketplace' found")
+    {
+        // Older CLIs lack the filter. Never broaden a real inventory failure.
+        out = codex(paths, &["plugin", "list", "--json"], flag)?;
+    }
     if out.0 != 0 {
         return Err(inventory_failure(out.0, &out.2, &paths.home));
     }

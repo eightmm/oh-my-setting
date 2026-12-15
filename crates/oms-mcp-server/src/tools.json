@@ -323,7 +323,7 @@
       },
       "thread": {
         "type": "string",
-        "description": "Continue this conversation using a returned thread id. ask creates an operation-scoped thread when omitted; consult/advise use their current-thread defaults."
+        "description": "Continue this conversation using a returned thread id. An explicit shared thread stays shared. Without a thread, ask and consult bound to a host session by a Tasks-enabled server create their own operation thread. Other consult calls use the current thread by default."
       },
       "new_thread": {
         "type": "boolean",
@@ -400,11 +400,20 @@
   },
   {
     "name": "oms_peer_result",
-    "description": "Read a consultation started by oms_peer_start. While the peer is still working this returns status='running' with the tail of its log; when it finishes, status='done' with the answer, the exit code, the artifact paths, and the thread id to continue from. status='stalled' means the run's process is gone without an exit: no answer is coming. For an operation, wait_seconds (0-50) waits for completion without repeated model turns; default 0 is an immediate read. Use authorized independent work or a bounded wait, not repeated status-only calls. Reuse the returned cursor as after to omit unchanged answer/log bodies; omit after when you need the full bounded result again. Large answers retain start/end previews with answer_details (normalized answer byte sizes and SHA-256). Use a detail's read_arguments for byte-range retrieval of operation-owned answers; legacy artifacts require direct file access. A digest is not verification. Alternatively pass thread and optional after cursor (no operation) for new complete messages/acks. Retain cursor and page has_more; reading never acknowledges.",
+    "description": "Read a consultation started by oms_peer_start. While the peer is still working this returns status='running' with the tail of its log; when it finishes, status='done' with the answer, the exit code, the artifact paths, and the thread id to continue from. status='stalled' means the run's process is gone without an exit: no answer is coming. For an operation, wait_seconds (0-50) waits for completion without repeated model turns; default 0 is an immediate read. Use authorized independent work or a bounded wait, not repeated status-only calls. Reuse the returned cursor as after to omit unchanged answer/log bodies; omit after when you need the full bounded result again. Large answers retain start/end previews with answer_details (normalized answer byte sizes and SHA-256). Use a detail's read_arguments for byte-range retrieval of operation-owned answers; legacy artifacts require direct file access. A digest is not verification. Alternatively pass thread and optional after cursor (no operation) for new complete messages/acks. Retain cursor and page has_more; reading never acknowledges. Start jobs with oms_peer_start, keep working, then pass ids to oms_peer_result to wait for whichever finishes first.",
     "properties": {
       "repo": {
         "type": "string",
         "description": "Repository whose harness state to read (default: the server's working directory)."
+      },
+      "ids": {
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 16,
+        "items": {
+          "type": "string"
+        },
+        "description": "Operation ids from this checkout; mutually exclusive with operation, thread, after and answer paging. Returns id, result and pending_ids; default wait is 0 seconds."
       },
       "operation": {
         "type": "string",

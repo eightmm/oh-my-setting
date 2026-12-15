@@ -114,11 +114,6 @@ fn definitions(profile: ToolProfile) -> Value {
     }
     Value::Array(tools().iter().filter(|t| profile == ToolProfile::Full || CORE.contains(&t["name"].as_str().unwrap())).map(|t| {
         let mut d = json!({"name":t["name"], "description":t["description"], "inputSchema":{"type":"object","properties":t["properties"],"required":t.get("required").cloned().unwrap_or_else(|| json!([]))}});
-        if t["name"] == "oms_peer_result" {
-            let description = format!("{} Start jobs with oms_peer_start, keep working, then pass ids to oms_peer_result to wait for whichever finishes first.", t["description"].as_str().unwrap());
-            d["description"] = json!(description);
-            d["inputSchema"]["properties"]["ids"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"Operation ids from this checkout; mutually exclusive with operation, thread, after and answer paging. Returns id, result and pending_ids; default wait is 0 seconds."});
-        }
         for key in ["annotations", "title", "outputSchema"] {
             if let Some(v) = t.get(key) { d[key] = v.clone(); }
         }
@@ -233,9 +228,7 @@ pub(crate) fn answer_name(s: &str) -> bool {
             })
     })
 }
-pub(crate) fn operation(s: &str) -> bool {
-    matches("[a-z]+-[0-9TZ]+-[0-9a-f]+", s)
-}
+pub(crate) use oms_command_operations::peer_operations::is_mcp_operation_id as operation;
 pub(crate) fn thread_id(s: &str) -> bool {
     matches("[A-Za-z0-9._][A-Za-z0-9._-]{0,127}", s)
 }
@@ -587,9 +580,9 @@ impl<'a> Server<'a> {
                     }
                     if matches!(args["kind"].as_str(), Some("ask" | "consult" | "advise"))
                         && let Ok(payload) = value::parse(text.as_bytes(), usize::MAX)
-                        && let Ok(dir) = self.task_dir(&payload["operation"])
+                        && let Ok(record) = self.task_record(&payload["operation"], false)
                     {
-                        let Ok(task) = self.task_snapshot(&dir, false) else {
+                        let Ok(task) = self.task_snapshot(record, false) else {
                             return Some(error(id, -32602, FIELD_ERROR));
                         };
                         return Some(reply(id, task));

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 const META: &str = "io.modelcontextprotocol/protocolVersion";
 const CAPS: &str = "io.modelcontextprotocol/clientCapabilities";
 const EXT: &str = "io.modelcontextprotocol/tasks";
-const PANEL_URI: &str = "ui://oms/conversation-panel/v51.html";
+const PANEL_URI: &str = "ui://oms/conversation-panel/v52.html";
 const HOME_URI: &str = "ui://oms/home/v2.html";
 const GRAPH_URI: &str = "ui://oms/project-graph/v2.html";
 // A size budget, not a host limit: it began as 240 KiB when the server stripped indentation, and
@@ -126,7 +126,24 @@ impl Client {
         child: bool,
         depth: &std::ffi::OsStr,
     ) -> Self {
+        Self::with_session(source, repo, profile, tasks, child, depth, "test-owner")
+    }
+    fn with_session(
+        source: &Path,
+        repo: &Path,
+        profile: &str,
+        tasks: bool,
+        child: bool,
+        depth: &std::ffi::OsStr,
+        session: &str,
+    ) -> Self {
         let p = Command::new(std::env::current_exe().unwrap())
+            .env("OMS_SESSION_ID", session)
+            .env("OMS_RESUME_SESSION", "unrelated-host-session")
+            .env_remove("OMS_PANEL_MAIN_ATTEMPT")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("AGY_SESSION")
             .env_remove("PYTHONUTF8")
             .env_remove("PYTHONIOENCODING")
             .arg("--stdio")
@@ -5003,12 +5020,15 @@ fn desktop_assignment() {
         format!("## Output\n{straddling}\n## Exit\n0\n"),
     )
     .unwrap();
+    let mut bound_meta = modern();
+    bound_meta["threadId"] = json!(thread);
     let withheld_cut = call(
         &mut c,
         "oms_panel_chat",
         json!({"room":"r","participant":format!("ask-{req}")}),
-        json!({"threadId":thread}),
+        bound_meta,
     );
+    assert_eq!(withheld_cut["result"]["resultType"], "complete");
     bad(
         &withheld_cut,
         "OMS withheld this conversation during its outbound scan.",
@@ -5280,7 +5300,7 @@ fn conversation_panel() {
     assert!(html.contains("ui/request-display-mode"));
     assert!(html.contains("availableDisplayModes:['inline','fullscreen','pip']"));
     assert_eq!(current["mimeType"], "text/html;profile=mcp-app");
-    for v in 1..51 {
+    for v in 1..52 {
         let historical_uri = json!(format!("ui://oms/conversation-panel/v{v}.html"));
         let historical = read(&mut c, &historical_uri);
         assert_eq!(historical["uri"], historical_uri);
@@ -5292,7 +5312,7 @@ fn conversation_panel() {
         "v0",
         "v01",
         "v+2",
-        "v52",
+        "v53",
         "v65536",
         "v1.html?q",
         "v1/..",
@@ -7756,18 +7776,7 @@ fn discovery_protocols() {
     let repo = t.repo();
     let mut c = Client::new(&source, &repo, true, true, false);
     let listed = c.call("tools/list", json!({"_meta":modern()}));
-    let mut golden: Value = serde_json::from_str(include_str!("definitions.json")).unwrap();
-    let peer = golden
-        .as_array_mut()
-        .unwrap()
-        .iter_mut()
-        .find(|t| t["name"] == "oms_peer_result")
-        .unwrap();
-    peer["description"] = json!(format!(
-        "{} Start jobs with oms_peer_start, keep working, then pass ids to oms_peer_result to wait for whichever finishes first.",
-        peer["description"].as_str().unwrap()
-    ));
-    peer["inputSchema"]["properties"]["ids"] = json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"string"},"description":"Operation ids from this checkout; mutually exclusive with operation, thread, after and answer paging. Returns id, result and pending_ids; default wait is 0 seconds."});
+    let golden: Value = serde_json::from_str(include_str!("definitions.json")).unwrap();
     assert_eq!(listed["result"]["tools"], golden);
     assert_eq!(golden.as_array().unwrap().len(), 33);
     assert_eq!(listed["result"]["ttlMs"], 300000);
@@ -10479,6 +10488,29 @@ fn peer_start_threads() {
         assert_eq!(argv[0], if kind == "ask" { "peer-ask" } else { kind });
         assert!(argv.contains(&json!("--no-memory")));
         assert_eq!(argv.contains(&json!("--task")), kind != "consult");
+        assert_eq!(argv.contains(&json!("--no-current")), kind != "advise");
+        if kind != "advise" {
+            assert!(argv.windows(2).any(|w| w[0] == "--thread" && w[1] == op));
+            assert_eq!(payload(&r)["thread"], op);
+            bad(
+                &c.tool(
+                    "oms_peer_start",
+                    json!({"kind":"message","thread":op,"prompt":"reuse","new_thread":true}),
+                ),
+                "session-bound",
+            );
+            let next = c.tool(
+                "oms_peer_start",
+                json!({"kind":"consult","prompt":"continue","thread":op}),
+            );
+            good(&next);
+            let answer = c.tool(
+                "oms_peer_result",
+                payload(&next)["result_arguments"].clone(),
+            );
+            good(&answer);
+            assert_eq!(payload(&answer)["thread"], op);
+        }
     }
     good(&c.tool(
         "oms_peer_start",
@@ -10844,6 +10876,16 @@ fn peer_detached_cancel() {
     let source = t.source();
     let repo = t.repo();
     fixture_settings(&source, json!({"gate":true}));
+    let mut invalid =
+        Client::with_session(&source, &repo, "core", true, false, "0".as_ref(), "bad\nid");
+    bad(
+        &invalid.tool(
+            "oms_peer_start",
+            json!({"kind":"consult","prompt":"refuse"}),
+        ),
+        "invalid session id",
+    );
+    assert!(!repo.join(".oms/artifacts/mcp").exists());
     let mut c = Client::new(&source, &repo, false, true, false);
     let started=c.call("tools/call",json!({"name":"oms_peer_start","arguments":{"kind":"consult","prompt":"hold"},"_meta":modern()}));
     assert_eq!(started["result"]["resultType"], "task");
@@ -10854,6 +10896,51 @@ fn peer_detached_cancel() {
     let op = started["result"]["taskId"].as_str().unwrap().to_owned();
     let dir = repo.join(".oms/artifacts/mcp").join(&op);
     until(|| dir.join("fixture-ready").is_file());
+    assert_eq!(op.rsplit_once('-').unwrap().1.len(), 32);
+    for session in ["other", ""] {
+        let mut other =
+            Client::with_session(&source, &repo, "core", true, false, "0".as_ref(), session);
+        for method in ["tasks/get", "tasks/update", "tasks/cancel"] {
+            assert_eq!(
+                other.call(
+                    method,
+                    json!({"taskId":op,"inputResponses":{},"_meta":modern()})
+                )["error"]["code"],
+                -32602
+            );
+        }
+        for arguments in [
+            json!({"operation":op}),
+            json!({"ids":[op]}),
+            json!({"thread":op}),
+        ] {
+            bad(
+                &other.tool("oms_peer_result", arguments),
+                "unknown operation",
+            );
+        }
+        assert_eq!(
+            payload(&other.tool("oms_peer_operations", json!({})))["shown"],
+            0
+        );
+        assert!(!dir.join("cancel-request.json").exists());
+    }
+    let metadata = dir.join("meta.json");
+    let saved = std::fs::read(&metadata).unwrap();
+    let mut missing: Value = serde_json::from_slice(&saved).unwrap();
+    assert!(
+        missing
+            .as_object_mut()
+            .unwrap()
+            .remove("task_session")
+            .is_some()
+    );
+    std::fs::write(&metadata, missing.to_string()).unwrap();
+    assert_eq!(
+        c.call("tasks/get", json!({"taskId":op,"_meta":modern()}))["error"]["code"],
+        -32602
+    );
+    std::fs::write(&metadata, saved).unwrap();
     drop(c);
     let mut c = Client::new(&source, &repo, false, true, false);
     assert_eq!(
@@ -10890,6 +10977,19 @@ fn peer_detached_cancel() {
     for h in handles {
         h.join().unwrap();
     }
+    fixture_settings(&source, json!({}));
+    let mut anonymous = Client::with_session(&source, &repo, "core", true, false, "0".as_ref(), "");
+    let direct = anonymous.call("tools/call",json!({"name":"oms_peer_start","arguments":{"kind":"consult","prompt":"direct"},"_meta":modern()}));
+    assert_eq!(direct["result"]["resultType"], "complete");
+    let receipt = payload(&direct);
+    good(&anonymous.tool("oms_peer_result", receipt["result_arguments"].clone()));
+    assert_eq!(
+        anonymous.call(
+            "tasks/get",
+            json!({"taskId":receipt["operation"],"_meta":modern()})
+        )["error"]["code"],
+        -32602
+    );
     assert!(target.join("status").is_file());
 }
 
@@ -11547,7 +11647,12 @@ fn fake_oms() {
     }) {
         assert_eq!(
             args.iter().any(|a| a == "--no-current"),
-            cfg["leadRoom"] == true || cfg["projectLead"] == true
+            cfg["leadRoom"] == true
+                || cfg["projectLead"] == true
+                || args.windows(2).any(|a| a[0] == "--thread"
+                    && a[1].to_str().is_some_and(
+                        oms_command_operations::peer_operations::is_session_operation
+                    ))
         );
         if cfg["leadRoom"] == true || cfg["projectLead"] == true {
             let id = args.windows(2).find(|a| a[0] == "--thread").unwrap()[1]
@@ -11570,6 +11675,10 @@ fn fake_oms() {
             std::fs::write(source.join(format!("resumed-{provider}")), log).unwrap();
         }
         if cfg["gate"] == true {
+            assert_ne!(
+                std::env::var("OMS_RESUME_SESSION").as_deref(),
+                Ok("unrelated-host-session")
+            );
             std::fs::write(run.join("fixture-ready"), "ready").unwrap();
             until(|| source.join("release").exists() || run.join("cancel-request.json").exists());
             if run.join("cancel-request.json").exists() {

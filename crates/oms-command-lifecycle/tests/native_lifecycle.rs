@@ -3808,7 +3808,16 @@ case "$*" in
     [ ! -e "$OMS_LIFECYCLE_FIXTURE/market-sibling" ] || exit 2
     echo gone > "$state" ;;
   'plugin add oh-my-setting@oh-my-setting-local'|'plugin marketplace add '*) echo here > "$state" ;;
-  'plugin list --json')
+  'plugin list --json --marketplace oh-my-setting-local'|'plugin list --json')
+    if [ -e "$OMS_LIFECYCLE_FIXTURE/legacy-codex" ]; then
+      if [ "$#" -gt 3 ]; then
+        echo "error: unexpected argument '--marketplace' found" >&2
+        exit 2
+      fi
+    elif [ "$#" -eq 3 ]; then
+      echo 'unrelated remote marketplace queried' >&2
+      exit 124
+    fi
     if [ -e "$OMS_LIFECYCLE_FIXTURE/fail-inventory" ]; then
       printf 'failed to read %s/private %s%s\n' "$HOME" 'ghp_' 'abcdefghijklmnopqrstuvwxyz1234567890' >&2
       exit 1
@@ -4092,13 +4101,14 @@ esac
         error.contains("failed marketplace(s): oms-desktop\n"),
         "{error}"
     );
-    assert!(
-        error.contains("\nhint: codex plugin marketplace remove oms-desktop\n"),
-        "{error}"
-    );
+    assert!(!error.contains("marketplace remove"), "{error}");
     assert!(!error.contains("desktop-preview"), "{error}");
     assert!(!error.contains(root.to_str().unwrap()), "{error}");
     fs::remove_file(broken).unwrap();
+    let legacy = root.join("legacy-codex");
+    fs::write(&legacy, "").unwrap();
+    success(call("install-codex-plugin", &[], &source, &host));
+    fs::remove_file(legacy).unwrap();
     // Antigravity injects its routing hint through the current systemMessage envelope.
     let hint: Value = serde_json::from_slice(&success(call(
         "agy-hook",

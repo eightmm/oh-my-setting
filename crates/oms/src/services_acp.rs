@@ -117,9 +117,8 @@ impl OwnedDuplexConsumer for Channel {
         Self::send(reactor, job, frames)
     }
     fn event(&mut self, reactor: &mut Reactor, job: JobId, event: OutputEvent) -> Result<()> {
-        // Only setup responses issue another request. A terminal job has
-        // already left the reactor, so no further request can be answered.
-        let next_sequence = if self.client.prompting() || self.client.finished() {
+        // A terminal job has already left the reactor, so no further request can be answered.
+        let next_sequence = if !self.client.may_issue_request() {
             event.sequence.saturating_add(1)
         } else {
             reactor
@@ -129,6 +128,9 @@ impl OwnedDuplexConsumer for Channel {
                 .map_or(u64::MAX, |d| d.next_sequence)
         };
         let frames = self.client.receive(&event, next_sequence)?;
+        if self.client.closing() {
+            self.soft_deadline = self.soft_deadline.min(Instant::now() + EXIT_GRACE);
+        }
         Self::send(reactor, job, frames)?;
         self.close_when_finished(reactor, job);
         Ok(())
@@ -390,7 +392,9 @@ need "$line" '"readTextFile":false' 10
 need "$line" '"writeTextFile":false' 10
 version=1
 [ "$mode" = version ] && version=2
-printf '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":%s,"agentCapabilities":{"loadSession":true},"load_session":true,"agentInfo":{"name":"fixture-agent","version":"1"},"authMethods":[]}}\n' "$version"
+close=null
+[ "$mode" = positive ] && close='{}'
+printf '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":%s,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"close":%s}},"agentInfo":{"name":"fixture-agent","version":"1"},"authMethods":[]}}\n' "$version" "$close"
 if [ "$mode" = version ]; then
   if IFS= read -r line; then note "unexpected $line"; exit 11; fi
   note eof; exit 0
@@ -414,10 +418,10 @@ auto)
 drain)
   # The prompt write meets a closed pipe; no terminal response follows.
   exec 0<&-
-  printf '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-fixture","modes":{"currentModeId":"default"}}}\n'
+  printf '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-fixture","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"}]},"configOptions":null}}\n'
   sleep 1; note drained; exit 0 ;;
 *)
-  printf '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-fixture","modes":{"currentModeId":"default"}}}\n' ;;
+  printf '{"jsonrpc":"2.0","id":1,"result":{"sessionId":"sess-fixture","modes":{"currentModeId":"default","availableModes":[{"id":"default","name":"Default"}]},"configOptions":null}}\n' ;;
 esac
 IFS= read -r line; note "$line"
 need "$line" '"method":"session/prompt"' 13
@@ -450,7 +454,14 @@ need "$line" '"id":7' 15
 need "$line" '"outcome":"selected"' 15
 need "$line" '"optionId":"deny"' 15
 printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answered"}}}}\n'
+printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sess-fixture","update":{"sessionUpdate":"usage_update","used":35,"size":1000}}}\n'
 printf '{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn","usage":{"inputTokens":9,"outputTokens":2,"totalTokens":11}}}\n'
+if [ "$mode" = positive ]; then
+  IFS= read -r line; note "$line"
+  need "$line" '"method":"session/close"' 20
+  need "$line" '"sessionId":"sess-fixture"' 20
+  printf '{"jsonrpc":"2.0","id":4,"result":{}}\n'
+fi
 if IFS= read -r line; then note "unexpected $line"; exit 16; fi
 note eof
 [ "$mode" != exit ] || exit 3
@@ -640,7 +651,7 @@ while :; do sleep 1; done
         assert!(out.contains("child-stderr-withheld"), "{out}");
         assert!(
             out.contains(
-                "protocolVersion=1; capabilities=loadSession; session_sha256=33f783a17625; mode=default"
+                "protocolVersion=1; capabilities=loadSession,sessionCapabilities.close; session_sha256=33f783a17625; mode=default; session_context_tokens=35/1000"
             ),
             "{out}"
         );

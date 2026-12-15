@@ -4,6 +4,7 @@ use crate::{
     MAX_ANSWER, OUTPUT_LIMIT, PAGE_BYTES, RUN_ROOT, Server, ToolResult, delegated, integer,
     matches, operation, prefix_chars, pretty, text, thread_id,
 };
+use oms_command_operations::peer_operations::is_session_operation;
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -519,6 +520,59 @@ fn grant_args(kind: &str, args: &Value) -> Result<Vec<String>, String> {
     Ok(argv)
 }
 
+// A delivery address within a local operator's checkout. Never derive it
+// from RPC parameters or clientInfo. Grant tasks use native consult custody.
+fn task_session() -> Result<Option<String>, &'static str> {
+    let (key, id) = oms_command_operations::peer_operations::host_session()?;
+    Ok((!id.is_empty()).then(|| storage::hash(format!("{key}\0{id}"))))
+}
+
+// Default live threads are addressed by operation ID. Apply the same custody
+// before reading or continuing one, even through a non-Tasks client.
+fn check_thread(repo: &Path, thread: &str) -> Result<bool, crate::ToolError> {
+    if !is_session_operation(thread) {
+        return Ok(false);
+    }
+    let dir = Directory::run(repo, thread, false).map_err(|_| "error: unknown operation")?;
+    let meta = storage::meta(&dir.path);
+    if !operation_access(thread, &meta, false) {
+        return Err("error: unknown operation".into());
+    }
+    Ok(meta["task_session"].is_string())
+}
+
+// Old IDs had an eight-digit nonce and only checkout custody. A missing
+// binding on a new record must not downgrade it to a legacy task.
+fn operation_access(id: &str, meta: &Value, task: bool) -> bool {
+    let Some((_, nonce)) = id.rsplit_once('-') else {
+        return false;
+    };
+    if nonce.len() != 32 {
+        return !task || (nonce.len() == 8 && !delegated());
+    }
+    if meta["operation"] != id {
+        return false;
+    }
+    match meta.get("task_session") {
+        Some(Value::Null) => !task,
+        Some(hash) => {
+            !delegated() && matches!(task_session(), Ok(Some(address)) if hash == address.as_str())
+        }
+        None => false,
+    }
+}
+
+// A bound follow-up uses the admission receipt, never provider log text.
+fn result_thread(meta: &Value, logged: impl FnOnce() -> String) -> Option<crate::value::Text> {
+    if !meta["task_session"].is_string() {
+        let thread = logged();
+        if !thread.is_empty() {
+            return Some(thread.into());
+        }
+    }
+    meta["thread"].as_text().filter(|s| !s.is_empty()).cloned()
+}
+
 // A grant generation and request ID identify a durable call. Neither grants
 // authority. The native consult handler rechecks ambient custody on every read.
 fn grant_id(grant: &str, request: &str) -> Option<String> {
@@ -622,17 +676,21 @@ impl Server<'_> {
         Ok((resolved, repo))
     }
     pub(crate) fn thread_exchange(&self, args: &Value, action: &str) -> ToolResult {
-        let (_, repo) = self.peer_repo(args)?;
+        let (root, repo) = self.peer_repo(args)?;
         let thread = text(args, "thread", 128)?;
         if !thread_id(thread) {
             return Err("error: an explicit valid thread id is required".into());
         }
+        let private_thread = check_thread(&root, thread)?;
         let after = text(args, "after", 1024)?;
         let new = args
             .get("new_thread")
             .unwrap_or(&Value::Bool(false))
             .as_bool()
             .ok_or("error: new_thread is a boolean for message only")?;
+        if new && private_thread {
+            return Err("error: cannot replace a session-bound operation thread".into());
+        }
         if new && action != "message" {
             return Err("error: new_thread is a boolean for message only".into());
         }
@@ -916,6 +974,7 @@ impl Server<'_> {
         if new && !thread.is_empty() {
             return Err("error: thread and new_thread are exclusive: continue that thread or start a fresh one".into());
         }
+        let private_thread = check_thread(&repo, &thread)?;
         if !self.config.peer_owner.is_absolute() || !self.config.peer_owner.is_file() {
             return Err("error: native MCP peer owner is not configured; the embedding executable must bundle the private owner entry".into());
         }
@@ -927,7 +986,7 @@ impl Server<'_> {
         let op = if let Some((operation, _)) = assignment {
             operation.to_owned()
         } else {
-            let mut random = [0u8; 4];
+            let mut random = [0u8; 16];
             File::open("/dev/urandom")
                 .and_then(|mut f| f.read_exact(&mut random))
                 .map_err(|e| format!("error: {e}"))?;
@@ -941,12 +1000,25 @@ impl Server<'_> {
                     .collect::<String>()
             )
         };
-        if kind == "ask" && thread.is_empty() {
+        let session = if assignment.is_none()
+            && (private_thread || self.config.tasks_extension && repo == self.caller_cwd)
+        {
+            task_session()?
+        } else {
+            None
+        };
+        // Bound consults must neither consume nor change the checkout's CURRENT.
+        let isolated = private_thread
+            || session.is_some() && thread.is_empty() && matches!(kind, "ask" | "consult");
+        if (kind == "ask" || isolated) && thread.is_empty() {
             thread = op.clone();
         }
         let dir_path = repo.join(RUN_ROOT).join(&op);
         let started = storage::now();
         let mut meta = json!({"operation":op,"kind":kind,"targets":targets,"started_at":started,"answer_storage":"operation","cancellation_supported":true,"title":prefix_chars(&prompt.split(crate::whitespace).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" "),160)});
+        if assignment.is_none() {
+            meta["task_session"] = json!(session);
+        }
         if followup {
             meta["title"] = json!("Lead conversation");
             meta["lead_followup"] = json!(true);
@@ -962,7 +1034,7 @@ impl Server<'_> {
             meta["context_options"] = context.clone();
         }
         // Owner reconstruction uses only validated typed fields, not stored argv.
-        let mut launch = json!({"kind":kind,"targets":targets,"thread":thread,"new_thread":new,"debate_rounds":rounds,"context_options":context});
+        let mut launch = json!({"kind":kind,"targets":targets,"thread":thread,"new_thread":new && !isolated,"debate_rounds":rounds,"context_options":context});
         if let Some((model, effort)) = settings {
             if !followup {
                 return Err("error: selected route requires a bound Lead follow-up".into());
@@ -1008,9 +1080,11 @@ impl Server<'_> {
             } else if assignment.is_none() || kind != "ask" || thread != op {
                 return Err("error: invalid non-selecting assignment".into());
             }
+        }
+        if preserve_current || isolated {
             launch["preserve_current"] = json!(true);
         }
-        if kind == "ask" {
+        if kind == "ask" || isolated {
             let mut argv: Vec<OsString> = vec![
                 "thread".into(),
                 "--repo".into(),
@@ -1031,18 +1105,19 @@ impl Server<'_> {
                     ]
                     .map(OsString::from),
                 );
-            } else if repo
-                .join(".oms/threads")
-                .join(format!("{thread}.jsonl"))
-                .exists()
+            } else if private_thread
+                || repo
+                    .join(".oms/threads")
+                    .join(format!("{thread}.jsonl"))
+                    .exists()
             {
-                if assignment.is_some() {
+                if assignment.is_some() || isolated && thread == op {
                     return Err("error: assignment thread already exists".into());
                 }
                 argv.extend(["context", "--require-open"].map(OsString::from));
             } else {
                 argv.extend(["new", "--live", "--topic", "Council"].map(OsString::from));
-                if preserve_current {
+                if preserve_current || isolated {
                     argv.push("--no-current".into());
                 }
             }
@@ -1071,7 +1146,11 @@ impl Server<'_> {
         dir.atomic("meta.json", format!("{meta}\n").as_bytes())?;
         dir.atomic("launch.json", format!("{launch}\n").as_bytes())?;
         let log = dir.exclusive("run.log")?;
-        let mut owner = Command::new(&self.config.peer_owner)
+        let mut command = Command::new(&self.config.peer_owner);
+        if session.is_some() {
+            command.env_remove("OMS_RESUME_SESSION");
+        }
+        let mut owner = command
             .args([
                 self.source_root.as_os_str(),
                 repo.as_os_str(),
@@ -1122,8 +1201,16 @@ impl Server<'_> {
     pub(crate) fn peer_operations(&self, args: &Value) -> ToolResult {
         let repo = self.repo(args)?;
         let mut entries = Vec::<String>::new();
+        let mut incomplete = false;
         if Directory::open(&repo, RUN_ROOT, false, false).is_ok() {
-            for e in std::fs::read_dir(repo.join(RUN_ROOT)).map_err(|e| format!("error: {e}"))? {
+            for (i, e) in std::fs::read_dir(repo.join(RUN_ROOT))
+                .map_err(|e| format!("error: {e}"))?
+                .enumerate()
+            {
+                if i == MAX_SCAN_ENTRIES {
+                    incomplete = true;
+                    break;
+                }
                 let e = e.map_err(|e| format!("error: {e}"))?;
                 let name = e.file_name().to_string_lossy().into_owned();
                 if operation(&name) && Directory::run(&repo, &name, false).is_ok() {
@@ -1131,16 +1218,24 @@ impl Server<'_> {
                 }
             }
         }
-        entries.sort_by(|a, b| {
-            b.split('-')
-                .nth(1)
-                .cmp(&a.split('-').nth(1))
-                .then_with(|| b.cmp(a))
-        });
+        use oms_command_operations::peer_operations::{
+            MAX_OPERATIONS, MAX_SCAN_ENTRIES, sort_operation_names,
+        };
+        sort_operation_names(&mut entries);
         let mut rows = Vec::new();
-        for name in entries.iter().take(20) {
+        let mut total = 0;
+        for (index, name) in entries.iter().enumerate() {
             let dir = repo.join(RUN_ROOT).join(name);
             let meta = storage::meta(&dir);
+            if !operation_access(name, &meta, false) {
+                continue;
+            }
+            total += 1;
+            if rows.len() == MAX_OPERATIONS {
+                // Count one more visible entry without disclosing other sessions.
+                incomplete |= index + 1 < entries.len();
+                break;
+            }
             let (kind, started) = storage::started(name);
             let (status, code) = status(&dir);
             let mut row = json!({"operation":name,"kind":if truthy(&meta["kind"]) {meta["kind"].clone()} else {json!(kind)},"status":status,"started_at":if truthy(&meta["started_at"]) {meta["started_at"].clone()} else {json!(started)}});
@@ -1171,19 +1266,18 @@ impl Server<'_> {
             if let Some(title) = meta["title"].as_text().filter(|s| !s.is_empty()) {
                 row["title"] = json!(title.prefix(160));
             }
-            let (_, thread) = references(&dir, &self.caller_cwd, None);
-            let thread = if thread.is_empty() {
-                meta["thread"].as_text().cloned().unwrap_or_default()
-            } else {
-                thread.into()
-            };
-            if !thread.is_empty() {
+            if let Some(thread) =
+                result_thread(&meta, || references(&dir, &self.caller_cwd, None).1)
+            {
                 row["thread"] = json!(thread);
             }
             rows.push(row);
         }
-        let mut payload = json!({"shown":rows.len(),"operations":rows,"total":entries.len(),"next":"Read one with oms_peer_result operation=ID. status='stalled' means the run's process is gone with no exit recorded: that answer is never arriving, so start a new consultation instead of polling."});
-        if entries.len() > 20 {
+        let mut payload = json!({"shown":rows.len(),"operations":rows,"total":total,"next":"Read one with oms_peer_result operation=ID. status='stalled' means the run's process is gone with no exit recorded: inspect its evidence before deciding whether to retry."});
+        if incomplete {
+            payload["scanIncomplete"] = json!(true);
+        }
+        if incomplete || total > rows.len() {
             payload["truncated"] = json!(true);
         }
         Ok(pretty(&payload))
@@ -1230,6 +1324,9 @@ impl Server<'_> {
             let dir = Directory::run(&repo, op, false)
                 .map_err(|_| format!("error: unknown operation: {op}"))?
                 .path;
+            if !operation_access(op, &storage::meta(&dir), false) {
+                return Err(format!("error: unknown operation: {op}").into());
+            }
             runs.push((op, dir));
         }
         let deadline = Instant::now() + Duration::from_secs(wait as u64);
@@ -1351,6 +1448,9 @@ impl Server<'_> {
         let meta = captured
             .as_ref()
             .map_or_else(|| storage::meta(&dir), |c| c.meta.clone());
+        if !operation_access(op, &meta, false) {
+            return Err(format!("error: unknown operation: {op}").into());
+        }
         let owned = meta["answer_storage"] == "operation";
         if page {
             if state != "done" || !owned {
@@ -1494,7 +1594,7 @@ impl Server<'_> {
         payload["exit"] = json!(code);
         payload["artifacts"] = json!(artifacts);
         payload["answer"] = json!(answer);
-        if !thread.is_empty() {
+        if let Some(thread) = result_thread(&meta, || thread) {
             payload["thread"] = json!(thread);
         }
         if code != Some(0) || answer.is_empty() {
@@ -1550,17 +1650,32 @@ impl Server<'_> {
         })
     }
 
-    pub(crate) fn task_dir(&self, id: &Value) -> Result<PathBuf, String> {
+    pub(crate) fn task_record(
+        &self,
+        id: &Value,
+        cancel: bool,
+    ) -> Result<(Directory, Value), String> {
         let id = id
             .as_str()
-            .filter(|s| operation(s))
+            .filter(|s| {
+                is_session_operation(s)
+                    || matches("(ask|consult|advise)-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}", s)
+            })
             .ok_or("taskId must be an operation id returned by oms_peer_start")?;
-        Directory::run(&self.caller_cwd, id, false)
-            .map(|d| d.path)
-            .map_err(|_| format!("unknown or unsafe taskId: {id}"))
+        let unknown = || format!("unknown or unsafe taskId: {id}");
+        let dir = Directory::run(&self.caller_cwd, id, cancel).map_err(|_| unknown())?;
+        let meta = storage::meta(&dir.path);
+        if !operation_access(id, &meta, true) {
+            return Err(unknown());
+        }
+        Ok((dir, meta))
     }
-    pub(crate) fn task_snapshot(&self, dir: &Path, deliver: bool) -> Result<Value, String> {
-        let meta = storage::meta(dir);
+    pub(crate) fn task_snapshot(
+        &self,
+        (record, meta): (Directory, Value),
+        deliver: bool,
+    ) -> Result<Value, String> {
+        let dir = &record.path;
         let id = dir
             .file_name()
             .and_then(|s| s.to_str())
@@ -1665,22 +1780,23 @@ impl Server<'_> {
         {
             return self.grant_task(method, id);
         }
-        let dir = self.task_dir(&params["taskId"]).map_err(|e| (-32602, e))?;
+        let record = self
+            .task_record(&params["taskId"], method == "tasks/cancel")
+            .map_err(|e| (-32602, e))?;
         if method == "tasks/get" {
-            return self.task_snapshot(&dir, true).map_err(|e| (-32602, e));
+            return self.task_snapshot(record, true).map_err(|e| (-32602, e));
         }
+        let (target, meta) = record;
         let ack = json!({"resultType":"complete"});
         if method == "tasks/update" {
             return Ok(ack);
         }
         // Cancellation is cooperative: a terminal or unsupervised task is
         // acknowledged without a receipt that would promise unperformed cleanup.
-        if status(&dir).0 != "running" || storage::meta(&dir)["cancellation_supported"] != true {
+        if status(&target.path).0 != "running" || meta["cancellation_supported"] != true {
             return Ok(ack);
         }
         let id = params["taskId"].as_str().unwrap();
-        let target = Directory::run(&self.caller_cwd, id, true)
-            .map_err(|e| (-32603, format!("could not record cancellation: {e}")))?;
         let row = json!({"schema":1,"kind":"mcp-task-cancel-request","task_id":id,"requested_at":storage::now()});
         target
             .record_cancel_request(format!("{row}\n").as_bytes())
@@ -2189,7 +2305,11 @@ fn owner_run(
             .as_bool()
             .ok_or_else(|| fail("invalid stored preserve_current"))?;
         if preserve {
-            if kind != "ask" || (thread != op && followup.is_none()) {
+            if is_session_operation(op) {
+                if !check_thread(repo, thread).unwrap_or(false) {
+                    return Err(fail("invalid stored session thread"));
+                }
+            } else if kind != "ask" || (thread != op && followup.is_none()) {
                 return Err(fail("invalid stored non-selecting thread"));
             }
             argv.push("--no-current".into());

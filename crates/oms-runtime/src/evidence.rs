@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 const INDEX: &str = ".oms/artifacts/index.jsonl";
-const BINDINGS: &str = ".oms/evidence/bindings.jsonl";
+pub(crate) const BINDINGS: &str = ".oms/evidence/bindings.jsonl";
 const ADVISORY: &[&str] = &[
     "call",
     "ask",
@@ -496,16 +496,6 @@ pub fn coverage(rt: &Runtime<'_>, base: &Value) -> Result<Value> {
     let mut unbound = VecDeque::new();
     for original in &artifacts {
         let mut row = Cow::Borrowed(original);
-        if row.text("kind").eq_ignore_ascii_case("patch-admit") && outcome(&row) == Some("verified")
-        {
-            let digest = admission_digest(rt, &row)?;
-            if digest.is_empty()
-                || !row.text("task_id").is_empty()
-                    && Some(&digest.as_str()) != verifiers.get(row.text("task_id"))
-            {
-                row.to_mut().set("status", string("inconclusive"))?
-            }
-        }
         let mut matched = refs(&row)
             .into_iter()
             .filter(|id| by_id.get(id.as_str()).is_some_and(|c| lineage(c, &row)))
@@ -513,13 +503,17 @@ pub fn coverage(rt: &Runtime<'_>, base: &Value) -> Result<Value> {
         if row.text("kind").eq_ignore_ascii_case("patch-admit") && outcome(&row) == Some("verified")
         {
             let digest = admission_digest(rt, &row)?;
-            if matched
-                .iter()
-                .filter_map(|id| by_id.get(id.as_str()))
-                .any(|c| {
-                    c.text("source") == "plan-task"
-                        && verifiers.get(c.text("plan_task_id")).copied() != Some(digest.as_str())
-                })
+            if digest.is_empty()
+                || !row.text("task_id").is_empty()
+                    && verifiers.get(row.text("task_id")).copied() != Some(digest.as_str())
+                || matched
+                    .iter()
+                    .filter_map(|id| by_id.get(id.as_str()))
+                    .any(|c| {
+                        c.text("source") == "plan-task"
+                            && verifiers.get(c.text("plan_task_id")).copied()
+                                != Some(digest.as_str())
+                    })
             {
                 row.to_mut().set("status", string("inconclusive"))?;
             }

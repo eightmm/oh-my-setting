@@ -10,7 +10,7 @@ pub struct RuntimeRoots {
     pub execution_repo: PathBuf,
     pub state_repo: PathBuf,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RepositoryView {
     pub head: String,
     pub branch: String,
@@ -176,6 +176,10 @@ pub trait Services {
     /// One immutable native Git view per command, with the task verifier's exact fingerprint.
     fn repository_view(&self, _repo: &Path) -> Result<RepositoryView> {
         Err(unavailable("repository snapshot"))
+    }
+    /// Only for a read-only projection whose binding snapshot is empty.
+    fn repository_identity(&self, repo: &Path) -> Result<RepositoryView> {
+        self.repository_view(repo)
     }
     /// Exact canonical schema-1 task status for these captured packet bytes.
     fn task_status(&self, _repo: &Path, _state_repo: &Path, _packet: &[u8]) -> Result<Vec<u8>> {
