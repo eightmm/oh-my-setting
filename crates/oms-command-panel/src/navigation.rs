@@ -29,6 +29,7 @@ pub struct Navigation {
     pub main_switch: Option<MainSwitchMenu>,
     pub folded: BTreeSet<String>,
     pub notice: Option<String>,
+    pub peer_revision: Option<(CallIdentity, String)>,
 }
 #[derive(Clone, Debug)]
 pub struct MainSwitchMenu {

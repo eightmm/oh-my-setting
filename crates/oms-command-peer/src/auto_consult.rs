@@ -1725,7 +1725,11 @@ fn automatic(
             return settle_managed(m).map(Reply::Direct);
         }
         // A recorded answer replays only into its own provenance and base.
+        // Flattened evidence text alone does not identify a follow-up.
         if call.fingerprint != fingerprint
+            || origin.is_none()
+                && call.delivery.as_ref().and_then(|d| d.parent.as_deref())
+                    != prior.map(|(parent, _)| parent.request_id.as_str())
             || (call.kind.as_deref(), call.base.as_deref()) != provenance.unzip()
         {
             return fail("request id already names a different consultation");

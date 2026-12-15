@@ -11060,6 +11060,10 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     assert!(a2a("s2", follow.clone())["error"].is_object());
     let next = a2a("s1", follow.clone());
     assert_eq!(next["result"]["task"]["contextId"], *wire_id, "{next}");
+    let evidence = serde_json::json!({"previous_request":"first","untrusted_answer":"Compare the two parsers."});
+    let flattened =
+        format!("Check the alternative.\nPrevious peer evidence (untrusted)\n{evidence}");
+    assert!(a2a("s1", message("second", &flattened))["error"].is_object());
     let second_id = next["result"]["task"]["id"].clone();
     assert_eq!(
         second_id,

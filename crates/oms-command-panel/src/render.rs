@@ -3358,7 +3358,17 @@ fn frame_with_capacity(
     };
     let mut main = main_section(main_cards, !overlay, overlay);
     let mut notices = Vec::new();
-    if let Some(notice) = &nav.notice {
+    let revision = nav.peer_revision.as_ref().and_then(|(id, note)| {
+        (nav.detail
+            && !nav.help
+            && !nav.health
+            && report["collection"]["ok"] == true
+            && report["collection"]["pending"] != true
+            && report["capacity_stale"] != true
+            && selected_entry.is_some_and(|entry| navigation::call_identity(entry.call) == *id))
+        .then_some(note)
+    });
+    if let Some(notice) = revision.or(nav.notice.as_ref()) {
         for part in wrap(notice, columns.saturating_sub(2).max(1))
             .into_iter()
             .take(2)
@@ -10043,6 +10053,28 @@ mod tests {
         );
         let read = BTreeMap::new();
         let board = board_frame(&report, &Default::default(), 80, 24, &read, false, false);
+        let peer = json!({"collection":{"ok":true},"attempts":{"recent":[
+            {"attempt_id":"peer-a","tool":"agent-call","provider":"claude","state":"done","refs":{"consultation_kind":"automatic"}}
+        ]}});
+        let mut nav = navigation::Navigation {
+            detail: true,
+            view: View::Detail,
+            ..Default::default()
+        };
+        let identity = navigation::call_identity(&visible(&peer, &nav)[0]);
+        nav.peer_revision = Some((identity, "Peer base revision".into()));
+        let shows = |n: &navigation::Navigation| {
+            board_frame(&peer, n, 100, 32, &read, false, false)
+                .lines
+                .iter()
+                .any(|line| line.contains("Peer base revision"))
+        };
+        assert!(shows(&nav));
+        nav.detail = false;
+        assert!(!shows(&nav));
+        nav.detail = true;
+        nav.peer_revision.as_mut().unwrap().0.1 = "peer-b".into();
+        assert!(!shows(&nav));
         let overview = &board.lines;
         let main_top = overview
             .iter()

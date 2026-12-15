@@ -15326,6 +15326,25 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 .len(),
             3
         );
+        let root_detail = checked(oms_command_peer::run_with_executor(
+            "consult",
+            &args(&["--auto-status", "--request-id", "flow-a"]),
+            &repo.0,
+            source,
+            &STOP,
+            &fixture,
+        ));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&root_detail).unwrap()["revision"]["basis"],
+            first_sha
+        );
+        for attempt in &attempts {
+            assert!(
+                oms_command_peer::consultation_revision(&repo.0, attempt, &STOP)
+                    .unwrap()
+                    .contains(&first_sha[..12])
+            );
+        }
         let events = fs::read_to_string(repo.0.join(".oms/lifecycle/events.jsonl")).unwrap();
         let peer_created = events
             .lines()

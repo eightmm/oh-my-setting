@@ -122,7 +122,7 @@ pub(super) struct Delivery {
     #[serde(default)]
     created_at: u64,
     pub(super) session: String,
-    parent: Option<String>,
+    pub(super) parent: Option<String>,
     pub background: bool,
     queued: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -436,7 +436,15 @@ pub(super) fn detail(
     let call = grant
         .calls
         .iter()
-        .find(|c| c.request_id == id && c.root_attempt_id.is_none() && recipient(c, args).is_ok())
+        .find(|c| c.request_id == id)
+        .or_else(|| {
+            // Synchronous peer workflows name each physical stage separately.
+            let first = crate::worker_peer::stage_id(id, "start");
+            grant.calls.iter().find(|c| {
+                c.request_id == first && c.delivery.as_ref().is_some_and(|d| !d.background)
+            })
+        })
+        .filter(|c| c.root_attempt_id.is_none() && recipient(c, args).is_ok())
         .ok_or_else(|| Error::new(2, "no consultation for this session"))?;
     let mut receipt = receipt_value(&grant.id, call);
     receipt["revision"] = revision(grant, call, args, context, repo)?;
@@ -455,12 +463,24 @@ pub fn consultation_revision(
     }
     let grant = State::for_repo(repo).ok()?.read().ok()?;
     let call = grant.calls.iter().find(|c| {
-        c.root_attempt_id.is_none()
-            && [c.origin_result(), c.result.as_ref()]
-                .into_iter()
-                .flatten()
-                .any(|r| r.attempt_id == attempt)
+        [c.origin_result(), c.result.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|r| r.attempt_id == attempt)
     })?;
+    let args = Args::default();
+    let call = if let Some(root) = &call.root_attempt_id {
+        recipient(call, &args).ok()?;
+        grant.calls.iter().find(|c| {
+            c.root_attempt_id.is_none()
+                && c.plan_id == call.plan_id
+                && c.task_id == call.task_id
+                && c.task_sha256 == call.task_sha256
+                && c.origin_result().is_some_and(|r| r.attempt_id == *root)
+        })?
+    } else {
+        call
+    };
     let context = Context {
         cwd: repo,
         source: repo,
@@ -468,7 +488,7 @@ pub fn consultation_revision(
         executor: &crate::process::Native,
         heartbeat: None,
     };
-    let info = revision(&grant, call, &Args::default(), &context, repo).ok()?;
+    let info = revision(&grant, call, &args, &context, repo).ok()?;
     let basis = info["basis"].as_str().unwrap_or_default();
     Some(match info["comparison"].as_str()? {
         "same_commit" => format!("Peer base {} · same commit as HEAD", &basis[..12]),

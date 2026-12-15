@@ -687,6 +687,7 @@ fn run_with_source_writer(
                             continue;
                         }
                     }
+                    nav.peer_revision = None;
                     let direct_detail = !nav.editing && key == input::Key::Char('D');
                     let was_changed = changed;
                     if direct_detail {
@@ -1030,14 +1031,17 @@ fn run_with_source_writer(
                     }
                     card_replaces_main_dock(&nav, &mut chat);
                     let opened = direct_detail && !was_detail && nav.detail && row_authority;
-                    if opened
+                    if direct_detail
+                        && nav.detail
+                        && row_authority
+                        && action_scope_current
                         && let Some(call) = calls.get(nav.selected)
                         && call["refs"]["consultation_kind"] == "automatic"
                         && let Some(attempt) = call["attempt"].as_str()
                         && let Some(note) =
                             oms_command_peer::consultation_revision(repo, attempt, interrupted)
                     {
-                        nav.notice = Some(note);
+                        nav.peer_revision = Some((navigation::call_identity(call), note));
                     }
                     if opened
                         && let Some(req) = board.as_ref().and_then(|board| {
@@ -1054,6 +1058,7 @@ fn run_with_source_writer(
                     }
                 }
                 if scope.changed {
+                    nav.peer_revision = None;
                     pending_detail_usage = None;
                     retained_detail_usage = None;
                     last_known_usage.clear();
