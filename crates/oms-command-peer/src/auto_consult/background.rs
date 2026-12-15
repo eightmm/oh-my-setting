@@ -462,25 +462,23 @@ pub fn consultation_revision(
         return None;
     }
     let grant = State::for_repo(repo).ok()?.read().ok()?;
-    let call = grant.calls.iter().find(|c| {
-        [c.origin_result(), c.result.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|r| r.attempt_id == attempt)
-    })?;
+    // A background root also carries the final child's result. Match the
+    // physical turn, whose checked commit can differ in older workflows.
+    let call = grant
+        .calls
+        .iter()
+        .find(|c| c.origin_result().is_some_and(|r| r.attempt_id == attempt))?;
     let args = Args::default();
-    let call = if let Some(root) = &call.root_attempt_id {
-        recipient(call, &args).ok()?;
-        grant.calls.iter().find(|c| {
+    if let Some(root_id) = &call.root_attempt_id {
+        let root = grant.calls.iter().find(|c| {
             c.root_attempt_id.is_none()
                 && c.plan_id == call.plan_id
                 && c.task_id == call.task_id
                 && c.task_sha256 == call.task_sha256
-                && c.origin_result().is_some_and(|r| r.attempt_id == *root)
-        })?
-    } else {
-        call
-    };
+                && c.origin_result().is_some_and(|r| r.attempt_id == *root_id)
+        })?;
+        recipient(root, &args).ok()?;
+    }
     let context = Context {
         cwd: repo,
         source: repo,

@@ -15482,7 +15482,22 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         rewrite_grant(&|calls| {
             assert_eq!(calls.len(), 1);
             *calls = saved_calls.borrow_mut().take().unwrap();
+            // Earlier synchronous helpers could have reviewed a different HEAD.
+            assert_ne!(calls[0]["delivery"]["commit"], first_sha);
+            calls[1]["delivery"]["commit"] = first_sha.clone().into();
+            calls[2]["delivery"]["commit"] = serde_json::Value::Null;
         });
+        let notice = |index: usize| {
+            let grant: serde_json::Value =
+                serde_json::from_slice(&fs::read(&grant_path).unwrap()).unwrap();
+            let attempt = grant["calls"][index]["result"]["attempt_id"]
+                .as_str()
+                .unwrap();
+            oms_command_peer::consultation_revision(&repo.0, attempt, &STOP).unwrap()
+        };
+        assert!(notice(0).contains("same commit"));
+        assert!(notice(1).contains(&format!("Peer base {}", &first_sha[..12])));
+        assert!(notice(2).contains("comparison unavailable"));
         rewrite_grant(&age_all);
         assert_eq!(
             checked(call("flow-h", "Review the proposal later.", "codex")).trim(),
@@ -15678,6 +15693,14 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         assert_eq!(state["ready"], serde_json::json!(["async-flow"]));
         assert_eq!(state["calls"][4]["parent"], "async-flow");
         assert_eq!(state["calls"][5]["parent"], state["calls"][4]["request_id"]);
+        rewrite_grant(&|calls| {
+            assert_eq!(
+                calls[3]["result"]["attempt_id"],
+                calls[5]["result"]["attempt_id"]
+            );
+            calls[5]["delivery"]["commit"] = serde_json::Value::Null;
+        });
+        assert!(notice(5).contains("comparison unavailable"));
         assert_eq!(
             checked(run(&["--result", "--request-id", "async-flow"])).trim(),
             FINAL
