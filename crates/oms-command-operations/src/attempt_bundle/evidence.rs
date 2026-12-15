@@ -172,7 +172,7 @@ fn artifacts(root: &Root, attempt: &V) -> V {
         .iter()
         .filter(|r| {
             r.get("attempt_id") != attempt.get("attempt_id")
-                && ids.contains(&r.get("parent_event_id"))
+                && ids.iter().any(|id| id.same_id(r.get("parent_event_id")))
         })
         .collect();
     let mut shown = vec![];

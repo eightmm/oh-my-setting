@@ -82,7 +82,7 @@ pub fn run_streaming(
         && let Some((code, out, err)) = attempt_bundle::try_run(args, default_repo, interrupted)
     {
         if stdout.write_all(&out).is_err() || stderr.write_all(&err).is_err() {
-            return 2;
+            return 1;
         }
         return code;
     }

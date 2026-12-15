@@ -1,5 +1,21 @@
 use crate::value::V;
 impl V {
+    // Links compare the stored JSON types and number spellings. The ledger's
+    // scalar equality also accepts booleans and equivalent decimal values.
+    pub(super) fn same_id(&self, other: &V) -> bool {
+        match (self, other) {
+            (V::Num(a), V::Num(b)) => a == b,
+            (V::Arr(a), V::Arr(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_id(y))
+            }
+            (V::Obj(a), V::Obj(b)) => {
+                a.len() == b.len()
+                    && a.iter()
+                        .all(|(k, v)| b.get(k).is_some_and(|x| v.same_id(x)))
+            }
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other) && self == other,
+        }
+    }
     pub(super) fn parse_bundle(bytes: &[u8]) -> Result<Self, String> {
         if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
             return Err("invalid JSON".into());

@@ -133,7 +133,7 @@ pub(crate) fn text(b: &V) -> Result<Vec<u8>, String> {
             } else {
                 String::new()
             };
-            let mark = if first.truth() && step.get("step") == first.get("step") {
+            let mark = if first.truth() && step.get("step").same_id(first.get("step")) {
                 " FIRST ERROR"
             } else {
                 ""

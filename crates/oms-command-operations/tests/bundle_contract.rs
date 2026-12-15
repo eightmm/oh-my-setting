@@ -175,6 +175,21 @@ fn artifact_scalar_is_withheld_and_unreadable_optional_sections_survive() {
     let text = String::from_utf8(out).unwrap();
     assert!(text.contains("[withheld: secret-like]"));
     assert!(!text.contains(&synthetic));
+    // Numeric coercion must not associate another attempt's artifacts.
+    fs::write(
+        f.0.join(".oms/artifacts/index.jsonl"),
+        r#"{"attempt_id":"attempt1","event_id":1}
+{"event_id":"exact-parent","parent_event_id":1}
+{"event_id":"wrong-bool","parent_event_id":true}
+{"event_id":"wrong-float","parent_event_id":1.0}
+"#,
+    )
+    .unwrap();
+    let (code, out, err) = f.call(&["--json"]);
+    assert_eq!(code, 0, "{err:?}");
+    let text = String::from_utf8(out).unwrap();
+    assert!(text.contains("exact-parent"));
+    assert!(!text.contains("wrong-"));
     fs::write(f.0.join(".oms/artifacts/index.jsonl"), "not json").unwrap();
     let (code, out, _) = f.call(&["--json"]);
     assert_eq!(code, 0);
@@ -619,6 +634,18 @@ fn regression_blank_line_dialects() {
 
 #[test]
 fn regression_parser_value_and_help_order() {
+    let mut full = &mut [][..];
+    let mut errors = Vec::new();
+    let status = oms_command_operations::run_streaming(
+        App::Events,
+        &args(&["show", "--bundle", "--help"]),
+        Path::new("."),
+        &AtomicBool::new(false),
+        &mut full,
+        &mut errors,
+    );
+    assert_eq!(status, 1);
+    assert!(errors.is_empty());
     if !isolated("regression_parser_value_and_help_order") {
         return;
     }
