@@ -107,7 +107,7 @@ fn submissions(id: &str, raw: &[u8]) -> Result<Vec<Vec<u8>>> {
     for line in raw.split_inclusive(|b| *b == b'\n') {
         let mut columns = line.split(|b| *b == b'|');
         let element = columns.next().unwrap_or_default();
-        let Some(cluster) = columns.nth(3) else {
+        let Some(cluster_name) = columns.nth(3) else {
             groups.entry(("", "")).or_default().extend_from_slice(line);
             continue;
         };
@@ -125,17 +125,17 @@ fn submissions(id: &str, raw: &[u8]) -> Result<Vec<Vec<u8>>> {
         {
             return Err(Error::usage("unrelated job in scheduler response"));
         }
-        let cluster = field(cluster)?;
+        let cluster_name = field(cluster_name)?;
         let submit = field(columns.next().unwrap_or_default())?;
         let restarts = columns
             .nth(8)
             .and_then(|b| std::str::from_utf8(b).ok()?.trim().parse::<u32>().ok());
         elements
-            .entry((cluster, element))
+            .entry((cluster_name, element))
             .or_insert_with(Vec::new)
             .push((usage::stamp(submit), restarts, submit, line));
     }
-    for ((cluster, _), mut attempts) in elements {
+    for ((cluster_name, _), mut attempts) in elements {
         attempts.sort_by_key(|(stamp, restarts, _, _)| (*stamp, *restarts));
         attempts.dedup();
         let mut origin = attempts[0].2;
@@ -157,7 +157,7 @@ fn submissions(id: &str, raw: &[u8]) -> Result<Vec<Vec<u8>>> {
             if restarts == Some(0) {
                 origin = submit;
             }
-            let output = groups.entry((cluster, origin)).or_default();
+            let output = groups.entry((cluster_name, origin)).or_default();
             if !output.is_empty() && !output.ends_with(b"\n") {
                 output.push(b'\n');
             }

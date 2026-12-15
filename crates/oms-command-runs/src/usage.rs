@@ -163,7 +163,7 @@ pub fn consumed(records: &[Json]) -> Json {
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Submission {
     id: String,
-    cluster: String,
+    cluster_name: String,
     submit: String,
 }
 
@@ -178,14 +178,14 @@ impl Submission {
     pub(crate) fn recorded(row: &Json) -> Self {
         Self {
             id: field(row, "job_id"),
-            cluster: field(row, "cluster"),
+            cluster_name: field(row, "cluster"),
             submit: field(row, "submit"),
         }
     }
 
     pub(crate) fn digest(&self) -> Result<String> {
         Ok(digest(&Json::Array(vec![
-            string(&self.cluster),
+            string(&self.cluster_name),
             string(&self.id),
             string(&self.submit),
         ]))?)
@@ -193,7 +193,7 @@ impl Submission {
 
     fn matches(&self, candidate: &Self) -> bool {
         self.id == candidate.id
-            && (self.cluster.is_empty() || self.cluster == candidate.cluster)
+            && (self.cluster_name.is_empty() || self.cluster_name == candidate.cluster_name)
             && (self.submit.is_empty() || self.submit == candidate.submit)
     }
 }
@@ -222,7 +222,7 @@ pub(crate) fn experiment_jobs_in(
             };
             jobs.insert(Submission {
                 id,
-                cluster: hint("slurm_cluster", "cluster"),
+                cluster_name: hint("slurm_cluster", "cluster"),
                 submit: hint("slurm_submit", "submit"),
             });
         }

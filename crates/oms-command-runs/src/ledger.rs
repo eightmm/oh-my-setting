@@ -686,13 +686,13 @@ fn record(
         store::append(ctx, &ledger, &row)?;
         remove(&mut row, "status");
     }
-    let (code, duration, submitted, cluster) = if let Some(c) = &capsule {
+    let (code, duration, submitted, cluster_name) = if let Some(c) = &capsule {
         put(&mut row, "started_at", string(c.started_at));
         (
             c.execution.code,
             c.duration_s,
             c.execution.submitted.clone(),
-            c.execution.submitted_cluster.clone(),
+            c.execution.submitted_cluster_name.clone(),
         )
     } else if let Some(status) = &override_status {
         let code = status.parse::<i64>().map(|n| (n % 256) as i32).unwrap_or(2);
@@ -704,7 +704,7 @@ fn record(
             result.code,
             started.elapsed().as_secs(),
             result.submitted,
-            result.submitted_cluster,
+            result.submitted_cluster_name,
         )
     };
     put(
@@ -725,13 +725,13 @@ fn record(
             put(&mut row, "slurm_submitted_job_id", string(submitted));
         }
     }
-    let cluster = if submission {
-        cluster
+    let cluster_name = if submission {
+        cluster_name
     } else {
         ctx.setting("SLURM_CLUSTER_NAME")
     };
-    if !cluster.is_empty() {
-        put(&mut row, "slurm_cluster", string(cluster));
+    if !cluster_name.is_empty() {
+        put(&mut row, "slurm_cluster", string(cluster_name));
     }
     let snapshot = match &mut capsule {
         Some(c) => c.metrics.take(),

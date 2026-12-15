@@ -178,7 +178,7 @@ pub struct Output {
     pub stderr: Vec<u8>,
     pub hash: String,
     pub submitted: String,
-    pub submitted_cluster: String,
+    pub submitted_cluster_name: String,
 }
 struct Lifetime(Child);
 impl Drop for Lifetime {
@@ -310,7 +310,7 @@ fn execute_mode(
             stderr: vec![],
             hash: crate::value::hash(b""),
             submitted: String::new(),
-            submitted_cluster: String::new(),
+            submitted_cluster_name: String::new(),
         });
     }
     command
@@ -356,7 +356,7 @@ fn execute_mode(
                 stderr: e.to_string().into_bytes(),
                 hash: crate::value::hash(b""),
                 submitted: String::new(),
-                submitted_cluster: String::new(),
+                submitted_cluster_name: String::new(),
             });
         }
     };
@@ -505,7 +505,7 @@ fn execute_mode(
     if cancelled {
         acknowledge_cancel(cancel_dir.as_deref().unwrap())?;
     }
-    let (submitted, submitted_cluster) = if sbatch && code == 0 && response.len() < 1024 {
+    let (submitted, submitted_cluster_name) = if sbatch && code == 0 && response.len() < 1024 {
         parse_submission(&response, argv.iter().any(|a| a == "--parsable")).unwrap_or_default()
     } else {
         Default::default()
@@ -516,20 +516,20 @@ fn execute_mode(
         stderr: diagnostics,
         hash: format!("{:x}", sha.finalize()),
         submitted,
-        submitted_cluster,
+        submitted_cluster_name,
     })
 }
 fn parse_submission(response: &[u8], parsable: bool) -> Option<(String, String)> {
     let line = std::str::from_utf8(response).ok()?.trim();
-    let (id, cluster) = if parsable && let Some((id, cluster)) = line.split_once(';') {
-        if cluster.is_empty()
-            || !cluster
+    let (id, cluster_name) = if parsable && let Some((id, cluster_name)) = line.split_once(';') {
+        if cluster_name.is_empty()
+            || !cluster_name
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         {
             return None;
         }
-        (id, cluster)
+        (id, cluster_name)
     } else {
         (
             line.strip_prefix("Submitted batch job ").unwrap_or(line),
@@ -537,7 +537,7 @@ fn parse_submission(response: &[u8], parsable: bool) -> Option<(String, String)>
         )
     };
     (id.bytes().all(|b| b.is_ascii_digit()) && id.parse::<u64>().is_ok_and(|n| n > 0))
-        .then(|| (id.to_owned(), cluster.to_owned()))
+        .then(|| (id.to_owned(), cluster_name.to_owned()))
 }
 pub fn query(ctx: &Context<'_>, argv: &[OsString], limit: usize) -> Result<Output> {
     execute(

@@ -672,9 +672,9 @@ fn reused_submission_numbers_keep_immutable_evidence_and_scoped_usage() {
         br#"{"job_id":"123","state":"COMPLETED","digest":"123.md"}
 "#,
     );
-    let row = |cluster: &str, day: u8, gpus: u8| {
+    let row = |cluster_name: &str, day: u8, gpus: u8| {
         format!(
-            "123|COMPLETED|0:0|01:00:00|{cluster}|2026-01-0{day}T03:00:00|2026-01-0{day}T03:10:00|2026-01-0{day}T04:10:00|gres/gpu={gpus}|node|01:00:00|4|01:00:00|name|0\n"
+            "123|COMPLETED|0:0|01:00:00|{cluster_name}|2026-01-0{day}T03:00:00|2026-01-0{day}T03:10:00|2026-01-0{day}T04:10:00|gres/gpu={gpus}|node|01:00:00|4|01:00:00|name|0\n"
         )
     };
     f.write("accounting", row("X", 1, 2) + &row("Y", 1, 5));

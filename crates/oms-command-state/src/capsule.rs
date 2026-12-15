@@ -662,8 +662,8 @@ fn run_with_elapsed(
         if !execution.submitted.is_empty() {
             capsule.set("slurm_submitted_job_id", string(&execution.submitted))?;
         }
-        if !execution.submitted_cluster.is_empty() {
-            capsule.set("slurm_cluster", string(&execution.submitted_cluster))?;
+        if !execution.submitted_cluster_name.is_empty() {
+            capsule.set("slurm_cluster", string(&execution.submitted_cluster_name))?;
         }
         if !url.is_empty() {
             capsule.set("program_url", string(url))?;
