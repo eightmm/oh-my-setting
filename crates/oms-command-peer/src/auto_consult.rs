@@ -1717,27 +1717,8 @@ fn automatic(
         return fail("this consultation already has a request id");
     }
     background::preflight(grant.limits, &target)?;
-    let parent = origin.and_then(|o| background::root(&grant, o.root_attempt_id));
-    let commit = if let Some(parent) = parent.filter(|_| grant.limits.committed_only) {
-        Some(
-            parent
-                .commit
-                .clone()
-                .ok_or_else(|| Error::new(2, "missing checked revision"))?,
-        )
-    } else if grant.limits.committed_only && managed.is_none() {
-        let head = crate::process::git(context, repo, &["rev-parse", "HEAD"])?;
-        let head = String::from_utf8_lossy(&head);
-        let sha = head.trim();
-        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return fail("committed-only consultation requires a checked revision");
-        }
-        Some(sha.to_owned())
-    } else {
-        None
-    };
     // A recorded request replays above; a new helper or return call needs fresh origins.
-    if let Some(o) = origin {
+    let root = if let Some(o) = origin {
         let same_task = |call: &Call| {
             call.task_id == task_id && call.plan_id == plan_id && call.task_sha256 == task_sha
         };
@@ -1756,7 +1737,37 @@ fn automatic(
         if !same_workflow {
             return fail("no current originating worker and peer attempt in the active grant");
         }
-    }
+        root
+    } else {
+        None
+    };
+    // Only a live background root shares its slot. Both synchronous and
+    // background descendants must use the original checked revision.
+    let parent = origin.and_then(|o| background::root(&grant, o.root_attempt_id));
+    let commit = if grant.limits.committed_only && managed.is_none() {
+        let base = match root {
+            Some(call) => call
+                .delivery
+                .as_ref()
+                .and_then(|d| d.commit.as_deref())
+                .filter(|sha| oms_command_plan::json::hex(sha, 40))
+                .ok_or_else(|| Error::new(2, "missing checked revision"))?,
+            None => "HEAD",
+        };
+        let head = crate::process::git(
+            context,
+            repo,
+            &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
+        )?;
+        let head = String::from_utf8_lossy(&head);
+        let sha = head.trim();
+        if !oms_command_plan::json::hex(sha, 40) || root.is_some() && sha != base {
+            return fail("committed-only consultation requires a checked revision");
+        }
+        Some(sha.to_owned())
+    } else {
+        None
+    };
     let binding = crate::dispatch_context::DispatchContext::consultation_binding();
     // A managed call's physical operation id is minted here, recorded with the
     // reservation and passed to the launcher, so usage joins the owner rows.
