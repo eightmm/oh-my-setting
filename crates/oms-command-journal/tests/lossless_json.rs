@@ -436,6 +436,36 @@ fn cold_manifest_validation_keeps_null_and_numeric_bounds_explicit() {
 }
 
 #[test]
+fn capsule_adapter_keeps_source_identity_and_correlates_the_recorded_run() {
+    let scratch = Scratch::new();
+    let source = scratch.0.join("capsule.json");
+    let options = ObserveOverrides {
+        source_type: "run-capsule".into(),
+        source_file: Some(source.clone()),
+        ..Default::default()
+    };
+    let now = parse_rfc3339_utc("2026-07-31T03:00:00Z").unwrap();
+    for (record, expected) in [
+        (r#"{"id":"cap","run_id":"run:before"}"#, "run:before"),
+        (r#"{"id":"cap"}"#, "cap"),
+        (r#"{"id":"cap","run_id":null}"#, "cap"),
+        (r#"{"id":"cap","run_id":{"id":"other"}}"#, "cap"),
+        (r#"{"id":"cap","run_id":"bad\nid"}"#, "cap"),
+        (r#"{"id":"cap","run_id":"\ud800"}"#, "cap"),
+    ] {
+        fs::write(&source, record).unwrap();
+        let payload = build_source_payload(&scratch.0, &options, now).unwrap();
+        let normalized = normalize(&payload);
+        let row: serde_json::Value =
+            serde_json::from_slice(&canonical_json_bytes(&normalized).unwrap()).unwrap();
+        assert_eq!(row["source"]["id"], "cap");
+        assert_eq!(row["evidence"][0]["ref"], "capsule.json#cap");
+        assert_eq!(row["correlation"]["run_id"], expected);
+        assert_eq!(row["provenance"]["run_id"], expected);
+    }
+}
+
+#[test]
 fn adapter_numeric_zero_status_keeps_the_original_number_kind() {
     let scratch = Scratch::new();
     let source = scratch.0.join("record.json");

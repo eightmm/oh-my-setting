@@ -460,12 +460,25 @@ pub fn build_source_payload(
                     .map(str::to_owned)
                     .map(Ok)
                     .unwrap_or_else(|| text(row.at("id")))?;
+                // Keep the capsule as the evidence identity. Only use a stored
+                // run identifier that meets the operations contract.
+                let run = row
+                    .at("run_id")
+                    .as_str()
+                    .filter(|id| {
+                        id.len() <= 160
+                            && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+                    })
+                    .unwrap_or_else(|| sid.clone());
                 let result = &row.at("result");
                 let exit = &result.at("exit");
-                let mut payload = json!({"event_type":"experiment","occurred_at":occurred,"source":{"type":kind,"id":sid},"correlation":{"run_id":sid},
+                let mut payload = json!({"event_type":"experiment","occurred_at":occurred,"source":{"type":kind,"id":sid},"correlation":{"run_id":run},
                     "outcome":{"summary":nonempty(row.at("note")).map(|v| v.copy()).unwrap_or(json!("Experiment run completed")),"status":if zero_exit(exit){"success"}else{"failure"}},
                     "verification_status":if !exit.is_null()&&!zero_exit(exit){"failed"}else{"not_verified"},"evidence":[{"type":"capsule","ref":source_ref(repo,evidence,&sid)}],
-                    "provenance":{"run_id":sid,"job_id":row.at("slurm_job_id"),"seed":row.at("seeds").as_array().and_then(|a|a.first()),"code_commit":first(&[row.at("git").at("commit"),row.at("git").at("commit_short")]),
+                    "provenance":{"run_id":run,"job_id":row.at("slurm_job_id"),"seed":row.at("seeds").as_array().and_then(|a|a.first()),"code_commit":first(&[row.at("git").at("commit"),row.at("git").at("commit_short")]),
                     "command_summary":command_summary(row.at("command"))?,"exit_code":exit,"duration_seconds":result.at("duration_s"),"gpu":row.at("env").at("gpu"),"execution_environment":row.at("env").at("platform")}});
                 let refs: Vec<Value> = [("configs", "config"), ("outputs", "artifact")]
                     .into_iter()
