@@ -276,6 +276,12 @@ fn run_dir(repo: &Path, op: &str, meta: Value, status: Option<&str>) -> PathBuf 
     }
     p
 }
+// Match the owner's atomic publication. A parked reader treats an empty status as failure.
+fn publish_success(dir: &Path) {
+    let pending = dir.join(".pending-status");
+    std::fs::write(&pending, b"0\n").unwrap();
+    std::fs::rename(pending, dir.join("status")).unwrap();
+}
 fn record(source: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(source.join("last-call.json")).unwrap()).unwrap()
 }
@@ -3059,7 +3065,7 @@ fn desktop_lead_conversations() {
         "unavailable"
     );
     assert_eq!(runs(), 3);
-    std::fs::write(dir.join("status"), "0\n").unwrap();
+    publish_success(&dir);
     std::fs::write(
         dir.join("answers/fixture.md"),
         "## Output\nfixture answer\n## Exit\n0\n",
@@ -8330,7 +8336,7 @@ fn request_cancellation() {
         );
         send(&mut client, &read);
         assert_eq!(client.read()["error"]["code"], -32600);
-        std::fs::write(dir.join("status"), "0\n").unwrap();
+        publish_success(&dir);
         let response = client.read();
         assert_eq!(response["id"], "hold");
         let snapshot = payload(&response);
@@ -8423,7 +8429,7 @@ fn request_cancellation() {
         let full = client.read();
         assert_eq!(full["id"], 18);
         assert_eq!(full["error"]["code"], -32000);
-        std::fs::write(dir.join("status"), "0\n").unwrap();
+        publish_success(&dir);
         let mut ids = Vec::new();
         for _ in 0..9 {
             let reply = client.read();
@@ -9762,7 +9768,7 @@ fn peer_result_many() {
     assert!(timed_out["result"].is_null());
     let writer = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
-        std::fs::write(second_dir.join("status"), "0\n").unwrap();
+        publish_success(&second_dir);
     });
     let result = c.tool("oms_peer_result", json!({"ids":ids,"wait_seconds":5}));
     writer.join().unwrap();
@@ -9771,7 +9777,7 @@ fn peer_result_many() {
     assert_eq!(result["id"], second);
     assert_eq!(result["result"]["status"], "done");
     assert_eq!(result["pending_ids"], json!([first]));
-    std::fs::write(first_dir.join("status"), "0\n").unwrap();
+    publish_success(&first_dir);
     let start = Instant::now();
     let result = c.tool("oms_peer_result", json!({"ids":ids,"wait_seconds":5}));
     assert!(start.elapsed() < Duration::from_secs(3));
@@ -9802,7 +9808,7 @@ fn peer_result_many() {
         page,
         json!({"pending_ids":[running],"remaining_ids":[running],"result":null})
     );
-    std::fs::write(active.join("status"), "0\n").unwrap();
+    publish_success(&active);
     let page = payload(&c.tool("oms_peer_result", json!({"ids":page["remaining_ids"]})));
     assert_eq!(page["id"], running);
     assert_eq!(page["remaining_ids"], json!([]));
@@ -12611,7 +12617,7 @@ fn main() {
             .join(&args[3]);
         let owner_args: Vec<_> = args[1..].iter().map(|a| a.to_string_lossy()).collect();
         std::fs::write(dir.join("owner-args"), owner_args.join("\n")).unwrap();
-        std::fs::write(dir.join("status"), "0\n").unwrap();
+        publish_success(&dir);
         std::fs::write(dir.join("pid"), format!("{}\n", std::process::id())).unwrap();
         return;
     }
