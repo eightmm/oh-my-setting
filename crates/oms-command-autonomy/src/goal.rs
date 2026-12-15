@@ -830,23 +830,19 @@ fn reconcile(ctx: &Context<'_>, args: &Args, wall: ProviderWall) -> Result<()> {
     Ok(())
 }
 pub(crate) fn spent_attempts(ctx: &Context<'_>) -> Result<u64> {
-    let rows = ctx.rows(PROGRESS)?;
-    let tasks = rows
-        .iter()
-        .filter(|row| {
-            if ctx.owner_id.is_empty() {
-                row["kind"] == "goal-cycle" && row["run_id"] == ctx.run_id
-            } else {
-                row["kind"] == "autopilot-cycle" && row["contract_id"] == ctx.owner_id
-            }
-        })
-        .count() as u64;
-    Ok(tasks
-        + if ctx.owner_id.is_empty() {
-            0
-        } else {
-            crate::candidate::spent(&rows, &json!(ctx.owner_id))
-        })
+    // Parallel workers append their intent and return while selection is in progress.
+    let _lock = ctx.lock(PROGRESS)?;
+    Ok(spent_in(ctx, &ctx.rows(PROGRESS)?))
+}
+
+pub(crate) fn spent_in(ctx: &Context<'_>, rows: &[Value]) -> u64 {
+    if ctx.owner_id.is_empty() {
+        rows.iter()
+            .filter(|r| r["kind"] == "goal-cycle" && r["run_id"] == ctx.run_id)
+            .count() as u64
+    } else {
+        crate::adaptive::cycles_spent(rows, &json!(ctx.owner_id))
+    }
 }
 
 /// Landing arguments for one task. A mixed task lands under the provider
@@ -961,7 +957,7 @@ pub(crate) fn reserve_attempt(
 ) -> Result<Option<u64>> {
     check_frozen_task(ctx, task)?;
     let _lock = ctx.lock(PROGRESS)?;
-    let spent = spent_attempts(ctx)?;
+    let spent = spent_in(ctx, &ctx.rows(PROGRESS)?);
     if spent >= max {
         return Ok(None);
     }

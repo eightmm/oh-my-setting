@@ -443,13 +443,22 @@ pub(crate) fn validate_state(row: &Value) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn cycles_spent(rows: &[Value], owner: &Value) -> u64 {
+    rows.iter()
+        .map(|r| {
+            if r["kind"] == "autopilot-cycle" && r["contract_id"] == *owner {
+                1
+            } else if r["owner_id"] == *owner {
+                crate::candidate::reserved_units(r)
+            } else {
+                0
+            }
+        })
+        .sum()
+}
+
 pub(crate) fn budget(ctx: &Context<'_>, row: &Value) -> Result<Value> {
-    let rows = ctx.rows(PROGRESS)?;
-    let cycles = rows
-        .iter()
-        .filter(|r| r["kind"] == "autopilot-cycle" && r["contract_id"] == row["owner_id"])
-        .count() as u64
-        + crate::candidate::spent(&rows, &row["owner_id"]);
+    let cycles = cycles_spent(&ctx.rows(PROGRESS)?, &row["owner_id"]);
     let replans = ctx
         .rows(".oms/plan/autopilot-replans.jsonl")?
         .iter()
