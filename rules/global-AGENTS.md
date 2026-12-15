@@ -103,7 +103,9 @@ Default: concise, scoped, evidence-driven.
 - If a second opinion could change the next step, check
   `oms consult --auto-status`. Within an enabled grant, ask a bounded
   question using `oms consult --auto --async --request-id ID --prompt BRIEF`
-  and continue independent work. Only the operator enables or extends access.
+  and continue locally. Prefer a single reply. Add `--peer-if-needed auto`
+  for independent falsification or conflicting diagnoses when the grant covers
+  the question and return. Only the operator enables or extends access.
 - Use disjoint write scopes and isolated worktrees for parallel edits.
   Never transfer owner credentials, approval or publication authority.
   Existing leases and explicitly scoped assignments remain binding.
