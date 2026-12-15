@@ -100,12 +100,10 @@ Default: concise, scoped, evidence-driven.
 - Work directly or use native planning, tools and subagents as useful.
   Respect solo requests. Pass only the scope and permissions needed. Keep
   independent review separate from authorship.
-- If a second opinion could change the next step, check
-  `oms consult --auto-status`. Within an enabled grant, ask a bounded
-  question using `oms consult --auto --async --request-id ID --prompt BRIEF`
-  and continue locally. Prefer a single reply. Add `--peer-if-needed auto`
-  for independent falsification or conflicting diagnoses when the grant covers
-  the question and return. Only the operator enables or extends access.
+- If advice could change the next step, check `oms consult --auto-status`.
+  Within a grant, use `oms consult --auto --async --request-id ID --prompt BRIEF`
+  and continue locally. Add `--peer-if-needed auto` only for conflicting diagnoses
+  or independent checks with return budget. Only operators grant or extend access.
 - Use disjoint write scopes and isolated worktrees for parallel edits.
   Never transfer owner credentials, approval or publication authority.
   Existing leases and explicitly scoped assignments remain binding.

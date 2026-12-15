@@ -542,7 +542,7 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
     }
     let calls = grant.calls.iter().filter(|c| session.is_empty() || addressed(c)).map(|c| {
         let d = c.delivery.as_ref();
-        let mut task=None;
+        let mut task = None;
         if grant.enabled && c.result.is_some()
             && let Some(d) = d.filter(|d| d.background && !d.acknowledged) {
             if status(c) == "done" {
@@ -551,7 +551,7 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
             if !session.is_empty() && !d.dismissed {
                 ready.push(&c.request_id);
                 if !c.task_id.is_empty() {
-                    task=Some(storage::hash(format!("task:{}",c.task_id).as_bytes()));
+                    task = Some(storage::hash(format!("task:{}", c.task_id).as_bytes()));
                 }
             }
         }
@@ -584,33 +584,39 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
 fn route_health(
     grant: &Grant,
     raw: &str,
-    caller: std::result::Result<Option<&str>, ()>,
+    caller: &Result<Option<String>>,
     health: impl FnOnce(&str) -> (bool, Option<&'static str>),
 ) -> (bool, Option<&'static str>) {
     match caller {
-        Err(()) => (false, Some("requester_unavailable")),
-        Ok(Some(name)) if Some(name) == raw.split(':').next() => (false, Some("same_provider")),
+        Err(_) => (false, Some("requester_unavailable")),
+        Ok(Some(name)) if Some(name.as_str()) == raw.split(':').next() => {
+            (false, Some("same_provider"))
+        }
         _ => refusal(grant.limits, raw).map_or_else(|| health(raw), |reason| (false, Some(reason))),
     }
 }
 
 /// Local route validation only when a new suggestion would be delivered.
 /// Results and pending notices never depend on a remaining route.
-pub fn advisory_peer(repo: &Path, scope: &str) -> bool {
+pub fn advisory_peer(repo: &Path, previous: &Value, session: &str) -> bool {
     let Ok(g) = State::for_repo(repo).and_then(|s| s.read()) else {
         return false;
     };
-    if !g.enabled || g.limits.expired() || storage::hash(g.id.as_bytes()) != scope {
+    // A different request can spend the last slot while the hook waits for
+    // the session lock. Reuse the projection, including held return calls.
+    let view = project(&g, session);
+    if view["advisoryCapacity"] == 0
+        || ["noticeScope", "calls", "pending"]
+            .iter()
+            .any(|k| view[*k] != previous[*k])
+    {
         return false;
     }
     let caller = peer::detect_caller();
     g.targets.iter().any(|raw| {
-        route_health(
-            &g,
-            raw,
-            caller.as_ref().map(Option::as_deref).map_err(|_| ()),
-            |target| (crate::providers::consultation_available(repo, target), None),
-        )
+        route_health(&g, raw, &caller, |target| {
+            (crate::providers::consultation_available(repo, target), None)
+        })
         .0
     })
 }
@@ -688,12 +694,7 @@ pub(super) fn report(repo: &Path, grant: &Grant, args: Option<&Args>) -> Value {
         let mut eligible = 0;
         let mut routes = Vec::new();
         for raw in &grant.targets {
-            let (usable, reason) = route_health(
-                grant,
-                raw,
-                caller.as_ref().map(Option::as_deref).map_err(|_| ()),
-                &health,
-            );
+            let (usable, reason) = route_health(grant, raw, &caller, &health);
             eligible += usize::from(usable);
             routes.push(reason);
         }
@@ -1320,12 +1321,12 @@ mod tests {
         assert_eq!(view["advisoryCapacity"], 0);
         let raw = "claude:model=fixture:account=default";
         assert_eq!(
-            route_health(&grant, raw, Ok(Some("claude")), |_| unreachable!()),
+            route_health(&grant, raw, &Ok(Some("claude".into())), |_| unreachable!()),
             (false, Some("same_provider"))
         );
         for reading in [(false, Some("account_unavailable")), (true, None)] {
             assert_eq!(
-                route_health(&grant, raw, Ok(Some("codex")), |_| reading),
+                route_health(&grant, raw, &Ok(Some("codex".into())), |_| reading),
                 reading
             );
         }

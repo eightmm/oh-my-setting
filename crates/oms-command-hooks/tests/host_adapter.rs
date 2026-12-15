@@ -2657,10 +2657,14 @@ fn adaptive_hook_replays_only_real_events_and_addresses_the_originating_session(
         );
     }
     assert!(next().is_empty() && prompt(&tmp).is_empty());
+    let previous = oms_command_peer::collaboration(&repo, "codex");
+    assert!(oms_command_peer::advisory_peer(&repo, &previous, "codex"));
     grant["calls"] = json!([{"request_id":"req-42","fingerprint":"","target":"claude","task_id":"","plan_id":"","task_sha256":"",
         "delivery":{"session":format!("{:x}",Sha256::digest("codex")),"caller":"codex","background":true,"cancelled":false,"acknowledged":false},
         "result":{"attempt_id":"a","code":0,"settled_at":1,"text":"untrusted response"}}]);
     fs::write(&path, grant.to_string()).unwrap();
+    // The original projection still has budget, the current grant does not.
+    assert!(!oms_command_peer::advisory_peer(&repo, &previous, "codex"));
     let resume = |sid: &str| {
         harness(&tmp,"resume-hook",&json!({"hook_event_name":"SessionStart","source":"compact","cwd":repo,"session_id":sid})).1
     };

@@ -665,7 +665,7 @@ fn process(v: &Value, repo: &Path, ctx: &Context<'_>, deliver: bool) -> String {
         let now = ctx.snapshot.seconds() as u64;
         let result = if deliver {
             state.observe_if(v, &projection, now, || {
-                oms_command_peer::advisory_peer(repo, text(&projection, "noticeScope"))
+                oms_command_peer::advisory_peer(repo, &projection, sid)
             })
         } else {
             state.prepare(&projection, now);
