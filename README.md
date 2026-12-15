@@ -184,6 +184,11 @@ oms consult --observe-auto --request-id trial-1 --to claude --reason conflicting
 OMS tests Agent2Agent (A2A) 1.0.1 using a [recorded HelloWorld exchange](crates/oms-command-peer/tests/hello-world-v1.json)
 and simulated failures. **OMS cannot connect to external A2A agents yet.**
 
+Local clients can pass a single A2A JSON-RPC request to `oms consult --a2a`.
+It supports asynchronous text-only `SendMessage`, `GetTask` and `CancelTask`
+on the existing checkout grant. A successful result read acknowledges delivery.
+The usual CLI and MCP commands still work with the same requests.
+
 Run these tests from the OMS repository root with the [pinned Rust toolchain](rust-toolchain.toml).
 If dependencies are missing, run `cargo fetch --locked` once while online.
 The tests need no provider account, checkout grant or running server.
@@ -192,10 +197,13 @@ The tests need no provider account, checkout grant or running server.
 cargo test --locked --offline -p oms-command-peer --test a2a
 cargo test --locked --offline -p oms-command-peer --test peer_contract \
   project_auto_consult_replays_one_read_only_native_call -- --exact
+cargo test --locked --offline -p oms --test native_entry_contract \
+  detached_peer_replays_only_to_requesting_session_and_cancels -- --exact
 ```
 
 - **`a2a` (4 passed)** checks the Agent Card, `SendMessage` and `GetTask`. It also simulates a lost `CancelTask` reply and checks that recovery queries the original task without resubmitting it.
 - **`peer_contract` (1 passed)** checks that two submissions to OMS with the same request ID return the same greeting. The mock CLI runs once and uses one call from a temporary grant.
+- **`native_entry_contract`** submits through MCP, replays through local A2A and checks the CLI receipt, session isolation and cancellation with a fake provider.
 
 See [protocol tests and limitations](docs/NATIVE-PROTOCOLS.md) for the reference exchange and the scope of MCP Tasks, ACP and A2A.
 

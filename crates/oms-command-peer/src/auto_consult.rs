@@ -14,10 +14,29 @@ use std::{
     time::Duration,
 };
 
+mod a2a;
 pub(crate) mod background;
 use background::{Delivery, Limits};
 pub use background::{collaboration, consultation_revision};
+use oms_command_operations::peer_operations::is_background_request_id;
+
+/// Keep the grant receipt structured until a transport chooses its encoding.
+#[derive(Debug)]
+enum Reply {
+    Direct(Output),
+    Receipt(serde_json::Value),
+}
+impl Reply {
+    fn cli(self) -> Output {
+        match self {
+            Self::Direct(output) => output,
+            Self::Receipt(value) => out(format!("{value}\n")),
+        }
+    }
+}
+
 const ACTIONS: &[&str] = &[
+    "a2a",
     "auto",
     "auto-status",
     "allow-auto",
@@ -891,6 +910,7 @@ pub(crate) fn run(
         let allowed = key == "repo"
             || task && matches!(key, "request-id" | "mcp-task")
             || args.has("auto-status") && matches!(key, "request-id" | "session")
+            || args.has("a2a") && matches!(key, "session" | "to" | "grant-id")
             || (args.has("result") || args.has("cancel"))
                 && matches!(key, "request-id" | "session")
             || args.has("resume-request") && matches!(key, "request-id" | "grant-id")
@@ -934,9 +954,13 @@ pub(crate) fn run(
     }
     let repo = storage::checkout(context, &args.path("repo", context.cwd))?;
     let state = State::for_repo(&repo)?;
+    if args.has("a2a") {
+        return a2a::run(args, &state, &repo, context);
+    }
     let store = state.store();
     if task || args.has("result") || args.has("cancel") {
-        return background::receive(&state, &repo, &args, context);
+        let pin = task.then(|| args.required("mcp-task")).transpose()?;
+        return background::receive(&state, &repo, &args, context, pin).map(Reply::cli);
     }
     if args.has("resume-request") {
         return background::resume(&state, &repo, &args, context);
@@ -1000,7 +1024,7 @@ pub(crate) fn run(
     if args.has("expect-grant") || args.has("exclude-provider") {
         return managed(&args, &state, &repo, context, origin, required_peer);
     }
-    automatic(&args, &state, &repo, context, origin, required_peer, None)
+    automatic(&args, &state, &repo, context, origin, required_peer, None).map(Reply::cli)
 }
 
 /// Bound on the owner's capability nonce, which reaches the service only on
@@ -1122,7 +1146,7 @@ fn managed(
         if !current_at_entry {
             return fail("charged consultation's Plan or lease has changed");
         }
-        automatic(args, state, repo, context, None, None, Some(&pin))
+        automatic(args, state, repo, context, None, None, Some(&pin)).map(Reply::cli)
     });
     let typed = |status: &str, text: &str| {
         out(format!(
@@ -1485,7 +1509,7 @@ fn automatic(
     origin: Option<WorkerConsultOrigin<'_>>,
     required_peer: Option<&str>,
     managed: Option<&Managed>,
-) -> Result<Output> {
+) -> Result<Reply> {
     let id = args.required("request-id")?;
     let question = args.required("prompt")?;
     let helper = args
@@ -1506,7 +1530,7 @@ fn automatic(
             "supply a stable request id and a question of up to {limit} bytes"
         ));
     }
-    if args.has("async") && (id.len() > 96 || id.starts_with('-')) {
+    if args.has("async") && !is_background_request_id(id) {
         return fail(
             "use a background request id of up to 96 characters starting with a letter, number or underscore",
         );
@@ -1569,6 +1593,10 @@ fn automatic(
         return fail("originating consultation no longer matches this Plan revision");
     }
     if !grant.enabled
+        || args.has("a2a")
+            && (observed.id != grant.id
+                || args.has("grant-id") && args.get("grant-id") != grant.id
+                || oms_command_operations::peer_operations::grant_task_id(&grant.id, id).is_none())
         || origin.is_some_and(|o| o.grant_id != grant.id)
         || managed.is_some_and(|m| m.grant != grant.id)
     {
@@ -1694,7 +1722,7 @@ fn automatic(
     };
     if let Some(call) = existing {
         if let Some(m) = managed {
-            return settle_managed(m);
+            return settle_managed(m).map(Reply::Direct);
         }
         // A recorded answer replays only into its own provenance and base.
         if call.fingerprint != fingerprint
@@ -1717,12 +1745,12 @@ fn automatic(
                 // before handing off. The runner consumes the brief once.
                 context.executor.detach_consultation(repo, &grant.id, id)?;
             }
-            return Ok(background::receipt(&grant.id, call));
+            return Ok(background::receipt(&grant.id, call, None, None));
         }
         return call
             .result
             .as_ref()
-            .map(render)
+            .map(|r| Reply::Direct(render(r)))
             .ok_or_else(|| Error::new(2, "consultation already reserved; the outcome is unknown"));
     }
     background::preflight(grant.limits, &target)?;
@@ -1921,7 +1949,7 @@ fn automatic(
             .iter()
             .find(|c| snapshot.id == grant.id && c.request_id == id)
             .ok_or_else(|| Error::new(2, "reservation changed"))?;
-        return Ok(background::receipt(&snapshot.id, call));
+        return Ok(background::receipt(&snapshot.id, call, None, None));
     }
     if managed.is_some() {
         seam("after-charge");
@@ -1993,7 +2021,9 @@ fn automatic(
             });
             Ok(None)
         })?;
-        return failed.map_or_else(|| settle_managed(m), Ok);
+        return failed
+            .map_or_else(|| settle_managed(m), Ok)
+            .map(Reply::Direct);
     }
     let result = match invoked {
         Ok(settled) => settled,
@@ -2018,7 +2048,7 @@ fn automatic(
         call.result = Some(result);
         Ok(())
     })?;
-    Ok(output)
+    Ok(Reply::Direct(output))
 }
 
 /// The Plan writer locks on the Plan file this service compares, the legacy

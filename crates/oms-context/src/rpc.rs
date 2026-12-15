@@ -91,8 +91,12 @@ pub fn response(id: &Value, result: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"result":result})
 }
 
+pub fn error(id: &Value, code: i32, message: &str) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
 pub fn method_not_found(id: &Value) -> Value {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
+    error(id, -32601, "Method not found")
 }
 
 pub enum Frame<'a> {

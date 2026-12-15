@@ -10802,20 +10802,14 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     assert_eq!(status()["charged"], 0);
     // The submitting MCP host exits before the provider can finish. A CLI
     // replay must still find exactly the same request and the live runner.
-    let wire = |session: &str, method: &str, mut params: serde_json::Value| {
+    let exchange = |session: &str, argv: &[&str], input: serde_json::Value| {
         use std::io::Write;
         use std::process::Stdio;
         let mut command = f.f.private(&f.tools, "--oms-dispatch");
         f.env(&mut command);
-        if !session.is_empty() {
-            params["_meta"] = serde_json::json!({
-                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
-                "io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}
-            });
-        }
         let mut child = command
             .current_dir(&f.repo)
-            .arg("mcp-server")
+            .args(argv)
             .env("OMS_MCP_TOOL_PROFILE", "full")
             .env("OMS_MCP_TASKS_EXTENSION", "1")
             .env("OMS_SESSION_ID", session)
@@ -10823,11 +10817,65 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let input = serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         writeln!(child.stdin.take().unwrap(), "{input}").unwrap();
         let answer = child.wait_with_output().unwrap();
         serde_json::from_slice::<serde_json::Value>(&answer.stdout).unwrap()
     };
+
+    let wire = |session: &str, method: &str, mut params: serde_json::Value| {
+        if !session.is_empty() {
+            params["_meta"] = serde_json::json!({
+                "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities":{"extensions":{"io.modelcontextprotocol/tasks":{}}}
+            });
+        }
+        exchange(
+            session,
+            &["mcp-server"],
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}),
+        )
+    };
+    let sample: serde_json::Value = serde_json::from_str(include_str!(
+        "../../oms-command-peer/tests/hello-world-v1.json"
+    ))
+    .unwrap();
+    let a2a = |session: &str, frame: serde_json::Value| {
+        let id = frame["id"].clone();
+        let reply = exchange(session, &["consult", "--a2a"], frame);
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["jsonrpc"], "2.0");
+        reply
+    };
+    let message = |request: &str, prompt: &str| {
+        let mut frame = sample["send"]["request"].clone();
+        frame["params"]["message"]["messageId"] = request.into();
+        frame["params"]["message"]["parts"][0]["text"] = prompt.into();
+        frame
+    };
+    let task_request = |op: &str, id: &serde_json::Value| {
+        let mut frame = sample[op]["request"].clone();
+        frame["id"] = "rpc-id".into();
+        frame["params"]["id"] = id.clone();
+        frame
+    };
+    let refused = exchange(
+        "s1",
+        &[
+            "consult",
+            "--a2a",
+            "--grant-id",
+            "grant_00000000000000000000000000000000",
+        ],
+        message("wrong-generation", "Do not submit"),
+    );
+    assert!(refused["error"].is_object());
+    let mut unsupported = message("not-admitted", "Do not submit");
+    unsupported["params"]["configuration"]["returnImmediately"] = false.into();
+    assert_eq!(a2a("s1", unsupported)["error"]["code"], -32004);
+    let mut file = message("not-admitted", "Do not submit");
+    file["params"]["message"]["parts"][0]["url"] = "file:///untrusted".into();
+    assert_eq!(a2a("s1", file)["error"]["code"], -32005);
+    assert_eq!(status()["charged"], 0);
     let start =
         |args: serde_json::Value| serde_json::json!({"name":"oms_peer_start","arguments":args});
     let rpc = |args: serde_json::Value| {
@@ -10842,6 +10890,16 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     let created = wire("s1", "tools/call", start(first.clone()));
     assert_eq!(created["result"]["resultType"], "task", "{created}");
     let wire_id = &created["result"]["taskId"];
+    let replay = a2a("s1", message("first", "Which parser failed?"));
+    assert_eq!(replay["result"]["task"]["id"], *wire_id, "{replay}");
+    assert_eq!(replay["result"]["task"]["contextId"], *wire_id);
+    assert!(a2a("s1", message("first", "Changed question."))["error"].is_object());
+    for op in ["get", "cancel"] {
+        assert_eq!(
+            a2a("s2", task_request(op, wire_id))["error"]["code"],
+            -32001
+        );
+    }
     let submitted = rpc(first);
     let receipt: serde_json::Value = serde_json::from_str(&submitted).unwrap();
     assert!(matches!(
@@ -10924,6 +10982,10 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     assert_ne!(f.oms_env(&result("s1"), &[("CODEX_THREAD_ID", "s2")]).0, 0);
     assert_eq!(get("s2", wire_id)["error"]["code"], -32602);
     assert_eq!(
+        a2a("s1", task_request("cancel", wire_id))["error"]["code"],
+        -32002
+    );
+    assert_eq!(
         wire_cancel("s1", wire_id)["result"]["resultType"],
         "complete"
     );
@@ -10948,6 +11010,13 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     assert_eq!(observed["status"], "done");
     assert!(observed["created_at"].is_string() && observed["updated_at"].is_string());
     assert!(observed["text"].is_null());
+    let peer = a2a("s1", task_request("get", wire_id));
+    assert_eq!(peer["result"]["status"]["state"], "TASK_STATE_COMPLETED");
+    assert_eq!(
+        peer["result"]["artifacts"][0]["parts"][0]["text"],
+        "Compare the two parsers."
+    );
+    assert_eq!(status()["collaboration"]["unread"], 0);
     let got = get("s1", wire_id);
     assert_eq!(got["result"]["status"], "completed", "{got}");
     assert_eq!(
@@ -10975,21 +11044,37 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         &["--follow-up", "first"],
     ]
     .concat();
-    let second_id = serde_json::json!(format!(
-        "{}:second",
-        json(&second)["grant_id"].as_str().unwrap()
-    ));
+    let mut follow = message("second", "Check the alternative.");
+    follow["params"]["message"]["contextId"] = wire_id.clone();
+    assert!(a2a("s2", follow.clone())["error"].is_object());
+    let next = a2a("s1", follow.clone());
+    assert_eq!(next["result"]["task"]["contextId"], *wire_id, "{next}");
+    let second_id = next["result"]["task"]["id"].clone();
+    assert_eq!(
+        second_id,
+        format!("{}:second", json(&second)["grant_id"].as_str().unwrap())
+    );
     wait(&|| starts() == 2);
     let prompt = std::fs::read_to_string(provider.with_extension("prompt")).unwrap();
     assert!(
         prompt.contains("Compare the two parsers.") && prompt.contains("Check the alternative.")
     );
+    let stopping = a2a("s1", task_request("cancel", &second_id));
+    assert_eq!(stopping["result"]["contextId"], *wire_id);
+    assert!(matches!(
+        stopping["result"]["status"]["state"].as_str(),
+        Some("TASK_STATE_WORKING" | "TASK_STATE_CANCELED")
+    ));
     assert_eq!(
         wire_cancel("s1", &second_id)["result"],
         serde_json::json!({"resultType":"complete"})
     );
     wait(&|| status()["pending"] == 0);
     assert_eq!(get("s1", &second_id)["result"]["status"], "cancelled");
+    assert_eq!(
+        a2a("s1", task_request("get", &second_id))["result"]["status"]["state"],
+        "TASK_STATE_CANCELED"
+    );
     assert_eq!(
         json(&[
             "consult",
@@ -11100,6 +11185,12 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     assert_ne!(f.oms(&request).0, 0);
     operator(&grant);
     assert_ne!(f.oms_env(&task, &owner).0, 0);
+    assert_eq!(
+        a2a("s1", task_request("get", wire_id))["error"]["code"],
+        -32001
+    );
+    assert!(a2a("s1", follow)["error"].is_object());
+    assert_eq!(status()["charged"], 0);
     assert_eq!(status()["collaboration"]["limits"]["timeout_seconds"], 1);
     f.ok(&ask("timeout", "Check timeout recovery."));
     wait(&|| status()["pending"] == 0);
@@ -11115,16 +11206,20 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         .concat(),
     );
     let previous = starts();
-    f.ok(&ask("design", "Check the retry design."));
+    let design = json(&ask("design", "Check the retry design."));
+    let design_task = serde_json::json!(format!("{}:design", design["grant_id"].as_str().unwrap()));
     wait(&|| starts() == previous + 1);
     assert_eq!(scoped("s1", &[])["collaboration"]["advisoryCapacity"], 1);
     f.ok(&ask("independent", "Check a separate parser failure."));
     wait(&|| starts() == previous + 2);
     assert_eq!(scoped("s1", &[])["collaboration"]["advisoryCapacity"], 0);
     assert_ne!(f.oms(&ask("full", "Inspect the third component.")).0, 0);
+    assert!(a2a("s1", message("full", "Inspect the third component."))["error"].is_object());
     std::fs::write(&release, "").unwrap();
     wait(&|| status()["pending"] == 0);
     assert_eq!(status()["collaboration"]["unread"], 2);
+    assert_eq!(get("s1", &design_task)["result"]["status"], "completed");
+    assert_eq!(status()["collaboration"]["unread"], 1);
     for id in ["design", "independent"] {
         f.ok(&["consult", "--result", "--request-id", id, "--session", "s1"]);
     }

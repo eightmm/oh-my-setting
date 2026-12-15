@@ -185,6 +185,10 @@ oms consult --observe-auto --request-id trial-1 --to claude --reason conflicting
 OMS는 [HelloWorld 예제의 요청·응답 기록](crates/oms-command-peer/tests/hello-world-v1.json)을 재생하고
 오류 상황을 모의해 Agent2Agent(A2A) 1.0.1을 테스트합니다. **외부 A2A 에이전트에 직접 연결하는 기능은 아직 지원하지 않습니다.**
 
+로컬 클라이언트는 `oms consult --a2a`에 A2A JSON-RPC 요청을 한 건씩 보낼 수 있습니다.
+기존 체크아웃 승인 범위에서 비동기 텍스트 `SendMessage`, `GetTask`, `CancelTask`를 지원합니다.
+성공한 결과를 읽으면 수신으로 기록됩니다. 일반 CLI와 MCP에서도 같은 요청을 조회할 수 있습니다.
+
 OMS 저장소 루트에서 [지정된 Rust 버전](rust-toolchain.toml)으로 실행합니다.
 의존성이 캐시에 없으면 온라인에서 `cargo fetch --locked`를 먼저 한 번 실행합니다.
 공급자 계정, 체크아웃 승인, 실행 중인 서버는 필요 없습니다.
@@ -193,10 +197,13 @@ OMS 저장소 루트에서 [지정된 Rust 버전](rust-toolchain.toml)으로 �
 cargo test --locked --offline -p oms-command-peer --test a2a
 cargo test --locked --offline -p oms-command-peer --test peer_contract \
   project_auto_consult_replays_one_read_only_native_call -- --exact
+cargo test --locked --offline -p oms --test native_entry_contract \
+  detached_peer_replays_only_to_requesting_session_and_cancels -- --exact
 ```
 
 - **`a2a` (4 passed)** — Agent Card와 `SendMessage`, `GetTask`의 응답을 검증합니다. `CancelTask` 응답이 유실된 상황을 재현해 작업을 다시 제출하지 않고 원래 작업을 조회하는지도 확인합니다.
 - **`peer_contract` (1 passed)** — OMS에 같은 요청 ID를 두 번 보내면 같은 인사말을 돌려줍니다. 이때 모의 CLI가 한 번만 실행되고 임시 승인 한도에서 한 번만 차감되는지 확인합니다.
+- **`native_entry_contract`** — 가짜 제공자로 MCP에서 제출한 요청을 로컬 A2A에서 재조회하고 CLI 영수증, 세션 격리와 취소를 확인합니다.
 
 HelloWorld에서 확인한 동작과 MCP Tasks, ACP, A2A의 지원 범위는 [프로토콜 검증 문서](docs/NATIVE-PROTOCOLS.md)에 정리했습니다.
 

@@ -4,7 +4,7 @@ use crate::{
     MAX_ANSWER, OUTPUT_LIMIT, PAGE_BYTES, RUN_ROOT, Server, ToolResult, delegated, integer,
     matches, operation, prefix_chars, pretty, text, thread_id,
 };
-use oms_command_operations::peer_operations::is_session_operation;
+use oms_command_operations::peer_operations::{grant_task_id as grant_id, is_session_operation};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -571,13 +571,6 @@ fn result_thread(meta: &Value, logged: impl FnOnce() -> String) -> Option<crate:
         }
     }
     meta["thread"].as_text().filter(|s| !s.is_empty()).cloned()
-}
-
-// A grant generation and request ID identify a durable call. Neither grants
-// authority. The native consult handler rechecks ambient custody on every read.
-fn grant_id(grant: &str, request: &str) -> Option<String> {
-    (matches("grant_[0-9a-f]{32}", grant) && request.len() <= 96 && thread_id(request))
-        .then(|| format!("{grant}:{request}"))
 }
 
 pub(crate) fn grant_submission(args: &Value, raw: &[u8]) -> Option<Value> {

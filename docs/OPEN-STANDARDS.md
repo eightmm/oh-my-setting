@@ -56,7 +56,7 @@ OMS는 native-first, protocol-agnostic, 사용자 소유 runtime이다.
 | MCP Tasks | [확장 2026-07-28](https://modelcontextprotocol.io/extensions/tasks/overview) | Partially. Core·Full의 `oms_peer_start`에서 ask·consult·advise 및 세션에 묶인 비동기 auto. get·update·cancel | protocol-contract [peer.rs](../crates/oms-mcp-server/src/peer.rs), regression-test [native_entry_contract.rs](../crates/oms/tests/native_entry_contract.rs) | host별 세션 교체 미확인 | 양쪽 opt-in 유지 |
 | MCP Apps | [ext-apps](https://modelcontextprotocol.io/extensions/apps/overview) | Partially. `ui://oms/conversation-panel/v52.html`, home v2, project-graph v2. 이전 URI, vendor metadata와 bridge 유지. UI extension 협상 미제공 | regression-test [panel.rs](../crates/oms-mcp-server/src/panel.rs), [offline_graph.cjs](../crates/oms-command-graph/tests/offline_graph.cjs) | live host 미확인 | 과거 URI 읽기 유지 |
 | MCP Streamable HTTP·authorization | 2026-07-28 core, OAuth 2.1 draft-13 pin ([transport](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)) | Unsupported·Not applicable: stdio 전용, 원격은 `ssh -T` | code [`mcp_config.json`](../plugins/oms-app/mcp_config.json) | — | P3 listener·OAuth 경계 |
-| A2A | [v1.0.1](https://a2a-protocol.org/latest/specification/) | Unsupported. 실행기 없이 Agent Card, SendMessage, GetTask, CancelTask 계약 시험만 제공 | protocol-contract [공식 HelloWorld와 fixture](NATIVE-PROTOCOLS.md) | 미확인 | 외부 대상과 승인 전까지 보류 |
+| A2A | [v1.0.1](https://a2a-protocol.org/latest/specification/) | Partial. 로컬 JSON-RPC 텍스트 SendMessage, GetTask, CancelTask 지원. Agent Card는 시험 전용 | protocol-contract [공식 HelloWorld와 fixture](NATIVE-PROTOCOLS.md) | 미확인 | 외부 대상과 승인 전까지 보류 |
 | ACP | [초기화 v1](https://agentclientprotocol.com/protocol/v1/initialization) | Partially. `oms doctor --acp-probe` 초기화와 `OMS_PROVIDER_ACP=agy` 읽기 전용 실행 | regression-test [acp.rs](../crates/oms-command-peer/src/acp.rs), [실행 제약](NATIVE-PROTOCOLS.md) | agy 과거 관측, Gemini CLI는 문서 | 쓰기·재개·모델 지정 미지원 |
 | Open Responses | spec 2026-04-24 "Current", 성숙도 표기 없음, LF Projects ([site](https://www.openresponses.org/)) | Partially: 실험 loopback gateway가 `/v1/responses` 전달·`/v1/messages` 번역. Stateless, chunked 거절, upstream 오류를 자체 error로 교체 | code [`gateway.rs:254-273, 364-440`](../crates/oms-command-providers-skills/src/gateway.rs), [`messages.rs`](../crates/oms-command-providers-skills/src/messages.rs); 시험 없음 | Pi가 `openai-responses`로 gateway 소비; provider 지원은 로고뿐 | P1 fake Backend 시험 |
 | AG-UI | 1.0 stable·frozen, 2026-09-30 공지; MIT, CopilotKit ([docs](https://docs.ag-ui.com/)) | Unsupported(원천 데이터만, §4.4) | — | agy 1st-party adopter; Claude Agent SDK community; Cx·CC·Pi 미기재 | P2 canonical projection 뒤 |
@@ -180,7 +180,7 @@ schema 밖). 기본 mode에서 파일 읽기는 permission을 묻지 않았다. 
 
 [공식 예제 기반 시험](../crates/oms-command-peer/tests/a2a.rs)은 operation과 외부 task·context 조합을 확인한다.
 [모의 실행기](../crates/oms-command-peer/tests/peer_contract.rs)는 grant로 예약한 ID와 오프라인 표본을 묶어 한 번 실행한다.
-네트워크 실행은 없다. 외부 소비자가 생기면 기존 grant, 공유 범위와 예약 증거를 유지하며
+`oms consult --a2a`는 같은 비동기 예약과 수신 경로를 호출한다. 네트워크 실행은 없다. 외부 소비자가 생기면 기존 grant, 공유 범위와 예약 증거를 유지하며
 [주소·인증·artifact 제약](NATIVE-PROTOCOLS.md)을 별도로 검증해야 한다.
 
 ### 4.3 ACP와 `providers.rs` transport, supervisor duplex reactor

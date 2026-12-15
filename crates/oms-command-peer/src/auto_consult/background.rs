@@ -327,16 +327,15 @@ fn status(call: &Call) -> &'static str {
         None => "unsettled",
     }
 }
-// MCP Tasks can expose only ambient, session-bound background roots. An
-// explicit CLI label alone cannot confer custody on a stateless MCP host.
-fn task_eligible(call: &Call) -> bool {
+// MCP always supplies ambient custody. Only a local CLI can supply a label.
+fn task_eligible(call: &Call, args: &Args) -> bool {
     call.root_attempt_id.is_none()
         && call.kind.is_none()
         && call.delivery.as_ref().is_some_and(|d| {
             d.background
                 && d.created_at > 0
                 && d.session != storage::hash(b"")
-                && session(&Args::default()).is_ok_and(|s| s == d.session)
+                && session(args).is_ok_and(|s| s == d.session)
         })
 }
 
@@ -362,8 +361,20 @@ fn receipt_value(grant: &str, call: &Call) -> Value {
         .filter(|r| r.settled_at > 0)
         .and_then(|r| time(r.settled_at));
     json!({"request_id":call.request_id,"target":call.target,"status":status(call),"delivery":delivery(call),
-        "grant_id":grant, "created_at":created, "updated_at":updated, "task_eligible":task_eligible(call)})
+        "grant_id":grant, "created_at":created, "updated_at":updated, "task_eligible":task_eligible(call, &Args::default())})
 }
+
+pub(super) fn receipt(grant: &str, call: &Call, root: Option<&str>, text: Option<&str>) -> Reply {
+    let mut payload = receipt_value(grant, call);
+    if let Some(text) = text {
+        payload["text"] = json!(text);
+    }
+    if let Some(root) = root {
+        payload["context_request"] = json!(root);
+    }
+    Reply::Receipt(payload)
+}
+
 // Only explicit detail reads compare HEAD. Never put the revision in the
 // checkout graph, hook payload or a transport receipt.
 fn revision(
@@ -470,9 +481,6 @@ pub fn consultation_revision(
     })
 }
 
-pub(super) fn receipt(grant: &str, call: &Call) -> Output {
-    out(format!("{}\n", receipt_value(grant, call)))
-}
 pub(super) fn project(grant: &Grant, session: &str) -> Value {
     let awareness = !matches!(
         std::env::var("OMS_COLLABORATION_AWARENESS").as_deref(),
@@ -819,6 +827,12 @@ pub(super) fn prior<'a>(
         })
         .ok_or_else(|| Error::new(2, "missing follow-up origin for this task revision"))?;
     recipient(call, args)?;
+    if args.has("a2a")
+        && (!task_eligible(call, args)
+            || call.delivery.as_ref().is_some_and(|d| d.parent.is_some()))
+    {
+        return fail("the context must name the original background request");
+    }
     let answer = call
         .result
         .as_ref()
@@ -936,34 +950,58 @@ fn cancelled() -> Settlement {
         text: "consultation cancelled".into(),
     }
 }
+// Follow only earlier reservations with the same custody. Validate the entire
+// context before acknowledging a result, including CLI-created follow-ups.
+fn conversation<'a>(grant: &'a Grant, mut call: &'a Call, args: &Args) -> Result<&'a str> {
+    for prev in grant.calls.iter().rev() {
+        let Some(parent) = call.delivery.as_ref().and_then(|d| d.parent.as_ref()) else {
+            break;
+        };
+        if &prev.request_id == parent && task_eligible(prev, args) {
+            call = prev;
+        }
+    }
+    if !is_background_request_id(&call.request_id)
+        || call.delivery.as_ref().is_none_or(|d| d.parent.is_some())
+    {
+        return fail("unavailable conversation context");
+    }
+    Ok(&call.request_id)
+}
+
 pub(super) fn receive(
     state: &State,
     repo: &Path,
     args: &Args,
     context: &Context<'_>,
-) -> Result<Output> {
+    pin: Option<&str>,
+) -> Result<Reply> {
     let id = args.required("request-id")?;
-    let task = args.has("mcp-task");
+    let task = pin.is_some();
     let status_only = task && !args.has("cancel") && !args.has("result");
     let snapshot = if task && !args.has("cancel") {
         inspect(state)?
     } else {
         state.read()?
     };
-    if task {
-        let pin = args.required("mcp-task")?;
+    let mut root = None;
+    if let Some(pin) = pin {
         let call = snapshot
             .calls
             .iter()
-            .find(|c| snapshot.id == pin && c.request_id == id && task_eligible(c))
+            .find(|c| snapshot.id == pin && c.request_id == id && task_eligible(c, args))
             .ok_or_else(|| Error::new(2, "no matching consultation task for this session"))?;
+        if args.has("a2a") {
+            root = Some(conversation(&snapshot, call, args)?);
+        }
         if status_only
             || args.has("result")
                 && (call.result.is_none() || !snapshot.enabled && status(call) != "done")
         {
-            return Ok(receipt(pin, call));
+            return Ok(receipt(pin, call, root, None));
         }
     }
+    let respond = |call: &Call, text: Option<&str>| receipt(&snapshot.id, call, root, text);
     let bound = !args.has("cancel")
         && snapshot
             .calls
@@ -984,7 +1022,7 @@ pub(super) fn receive(
             .ok_or_else(|| Error::new(2, "no matching background request"))?;
         recipient(call, args)?;
         if interrupted(call) || task && args.has("cancel") && call.result.is_some() {
-            return Ok(receipt(&grant.id, call));
+            return Ok(respond(call, None));
         }
         let d = call.delivery.as_mut().unwrap();
         if args.has("cancel") {
@@ -995,13 +1033,13 @@ pub(super) fn receive(
                     call.result = Some(cancelled());
                 }
             }
-            return Ok(receipt(&grant.id, call));
+            return Ok(respond(call, None));
         }
         if !grant.enabled {
             return fail("consultation grant disabled");
         }
         let Some(result) = call.result.as_ref() else {
-            return Ok(receipt(&grant.id, call));
+            return Ok(respond(call, None));
         };
         if result.code == 0 {
             result.validate_answer()?;
@@ -1016,13 +1054,9 @@ pub(super) fn receive(
         }
         d.acknowledged = true;
         if task {
-            let mut payload = receipt_value(&grant.id, call);
-            if result.code == 0 {
-                payload["text"] = json!(result.text);
-            }
-            return Ok(out(format!("{payload}\n")));
+            return Ok(respond(call, (result.code == 0).then_some(result.text.as_str())));
         }
-        Ok(render(result))
+        Ok(Reply::Direct(render(result)))
     })
 }
 
@@ -1197,7 +1231,7 @@ pub(super) fn resume(
                 })
             },
         );
-        Ok(receipt(&grant.id, call))
+        Ok(receipt(&grant.id, call, None, None).cli())
     })
 }
 
@@ -1393,6 +1427,14 @@ mod tests {
         args.set_flag("async");
         call.delivery = Some(Delivery::new(&args, "claude", "brief", None, &grant).unwrap());
         grant.calls.push(call);
+        let mut child: Call =
+            serde_json::from_value(serde_json::to_value(&grant.calls[0]).unwrap()).unwrap();
+        child.request_id = "follow".into();
+        child.delivery.as_mut().unwrap().parent = Some(id.into());
+        assert_eq!(conversation(&grant, &child, &args).unwrap(), id);
+        grant.calls[0].delivery.as_mut().unwrap().background = false;
+        assert!(conversation(&grant, &child, &args).is_err());
+        grant.calls[0].delivery.as_mut().unwrap().background = true;
         grant.calls[0].delivery.as_mut().unwrap().session = address("a");
         assert_eq!(project(&grant, "a")["sessionPending"], 1);
         assert_eq!(project(&grant, "")["sessionPending"], 0);
