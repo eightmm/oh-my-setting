@@ -1284,22 +1284,20 @@ fn public_attempt_bundle_matches_canonical_json_and_text() {
     for (name, bytes) in [
         (
             ".oms/lifecycle/events.jsonl",
-            include_bytes!("../../oms-command-attempt-bundle/tests/fixtures/events.jsonl")
-                .as_slice(),
+            include_bytes!("../../oms-command-operations/tests/fixtures/events.jsonl").as_slice(),
         ),
         (
             ".oms/artifacts/index.jsonl",
-            include_bytes!("../../oms-command-attempt-bundle/tests/fixtures/artifacts.jsonl")
+            include_bytes!("../../oms-command-operations/tests/fixtures/artifacts.jsonl")
                 .as_slice(),
         ),
         (
             ".oms/failures.jsonl",
-            include_bytes!("../../oms-command-attempt-bundle/tests/fixtures/failures.jsonl")
-                .as_slice(),
+            include_bytes!("../../oms-command-operations/tests/fixtures/failures.jsonl").as_slice(),
         ),
         (
             "transcript.jsonl",
-            include_bytes!("../../oms-command-attempt-bundle/tests/fixtures/transcript.jsonl")
+            include_bytes!("../../oms-command-operations/tests/fixtures/transcript.jsonl")
                 .as_slice(),
         ),
     ] {
@@ -1311,12 +1309,11 @@ fn public_attempt_bundle_matches_canonical_json_and_text() {
     for (extra, expected) in [
         (
             &[][..],
-            include_bytes!("../../oms-command-attempt-bundle/tests/fixtures/bundle.txt").as_slice(),
+            include_bytes!("../../oms-command-operations/tests/fixtures/bundle.txt").as_slice(),
         ),
         (
             &["--json"][..],
-            include_bytes!("../../oms-command-attempt-bundle/tests/fixtures/bundle.json")
-                .as_slice(),
+            include_bytes!("../../oms-command-operations/tests/fixtures/bundle.json").as_slice(),
         ),
     ] {
         exact(
@@ -1346,7 +1343,7 @@ fn public_attempt_bundle_matches_canonical_json_and_text() {
             .output()
             .unwrap(),
         0,
-        include_bytes!("../../oms-command-attempt-bundle/src/help.txt"),
+        include_bytes!("../../oms-command-operations/tests/fixtures/help.txt"),
         b"",
     );
     exact(f.public(&bin).args(["agent-events", "show", "--bundle"]).output().unwrap(), 2, b"", b"usage: oms agent-events show [-h] --attempt ATTEMPT [--json] [--bundle]\n                            [--transcript PATH]\noms agent-events show: error: the following arguments are required: --attempt\nhint: run `oms agent-events --help` for usage\n");

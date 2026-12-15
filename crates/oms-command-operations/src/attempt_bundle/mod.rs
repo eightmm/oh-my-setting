@@ -1,17 +1,12 @@
-#![forbid(unsafe_code)]
-mod bundle;
-mod diagnostic;
-pub mod lifecycle;
-mod projection;
+mod evidence;
 mod render;
 mod source;
 mod value;
-
+use crate::{App, projection, value::V};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const USAGE: &str = "usage: oms agent-events show [-h] --attempt ATTEMPT [--json] [--bundle]\n                            [--transcript PATH]\n";
 #[derive(Default)]
 struct Args {
     owned: bool,
@@ -142,7 +137,7 @@ fn parse(args: &[OsString]) -> Args {
                     };
                     out.fail(format!(
                         "argument {label}: ignored explicit argument {}",
-                        value::V::from(value.to_string_lossy().as_ref()).repr()
+                        V::from(value.to_string_lossy().as_ref()).repr()
                     ));
                 } else if matches!(option, b"--help" | b"-h") {
                     if !show {
@@ -169,10 +164,6 @@ fn parse(args: &[OsString]) -> Args {
     }
     out
 }
-/// Classify full command-local argv without acquiring data or running the command.
-pub fn owns(args: &[OsString]) -> bool {
-    parse(args).owned
-}
 fn execute(args: Args, cwd: &Path, interrupted: &AtomicBool) -> Result<Vec<u8>, String> {
     if std::env::var_os("OMS_HARNESS_CHILD").as_deref() == Some(OsStr::new("1")) {
         return Err("a harness child may only use read-only runtime actions".into());
@@ -192,7 +183,7 @@ fn execute(args: Args, cwd: &Path, interrupted: &AtomicBool) -> Result<Vec<u8>, 
         .ok_or("attempt must match [A-Za-z0-9][A-Za-z0-9._:-]{0,159}")?;
     let attempt =
         projection::select(&attempts, id).ok_or_else(|| format!("unknown attempt: {id}"))?;
-    let mut bundle = bundle::build(
+    let mut bundle = evidence::build(
         &root,
         attempt,
         &rows,
@@ -214,39 +205,53 @@ fn execute(args: Args, cwd: &Path, interrupted: &AtomicBool) -> Result<Vec<u8>, 
         .iter()
         .map(|(k, v)| (k.as_slice(), v.as_slice()))
         .collect();
-    bundle::scanned(&mut bundle, &refs).map_err(|e| format!("post-mortem bundle failed: {e}"))?;
+    evidence::scanned(&mut bundle, &refs).map_err(|e| format!("post-mortem bundle failed: {e}"))?;
     if interrupted.load(Ordering::Relaxed) {
         return Err("acquisition cancelled".into());
     }
     let output = if args.json {
-        bundle.json(true)?
+        bundle.json(true).map_err(|_| "cannot encode bundle")?
     } else {
         render::text(&bundle)?
     };
-    bundle::checked_output(output, &refs).map_err(|e| format!("post-mortem bundle failed: {e}"))
+    evidence::checked_output(output, &refs).map_err(|e| format!("post-mortem bundle failed: {e}"))
 }
-/// Run the bundle slice once. Status 75 with empty streams delegates genuinely unowned actions.
-pub fn run(
+pub(super) fn try_run(
     args: &[OsString],
     default_repo: &Path,
     interrupted: &AtomicBool,
-) -> (i32, Vec<u8>, Vec<u8>) {
+) -> Option<crate::CommandResult> {
     let parsed = parse(args);
-    if !parsed.owned {
-        return (75, vec![], vec![]);
-    }
+    parsed.owned.then(|| run(parsed, default_repo, interrupted))
+}
+fn run(parsed: Args, default_repo: &Path, interrupted: &AtomicBool) -> crate::CommandResult {
+    let (help, usage) = crate::help::text(App::Events, "show");
     if parsed.help {
-        return (0, include_bytes!("help.txt").to_vec(), vec![]);
+        return (0, help.as_bytes().to_vec(), vec![]);
     }
     if let Some(error) = &parsed.error {
         return (
             2,
             vec![],
-            format!("{USAGE}oms agent-events show: error: {error}\n").into_bytes(),
+            format!("{usage}oms agent-events show: error: {error}\n").into_bytes(),
         );
     }
     match execute(parsed, default_repo, interrupted) {
         Ok(out) => (0, out, vec![]),
         Err(error) => (2, vec![], format!("error: {error}\n").into_bytes()),
     }
+}
+
+#[test]
+fn ownership_respects_option_values_and_action() {
+    let args = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+    let owns = |values: &[OsString]| parse(values).owned;
+    assert!(owns(&args(&["--repo", "show", "show", "--bundle"])));
+    assert!(owns(&args(&["show", "--attempt", "--bundle", "--bundle"])));
+    assert!(owns(&args(&["show", "--attempt", "--bundle"])));
+    assert!(!owns(&args(&["--repo", "show", "list", "--bundle"])));
+    assert!(!owns(&args(&["show", "--json"])));
+    assert!(!owns(&args(&["show", "--attempt=--bundle"])));
+    assert!(owns(&args(&["show", "--bund", "--attempt=a"])));
+    assert!(!owns(&args(&["show", "--", "--bundle"])));
 }

@@ -1,8 +1,7 @@
 # Native lifecycle and approval operations
 
 This crate implements [`oms agent-events`](src/events.rs) and
-[`oms approval-inbox`](src/approvals.rs). The native
-`oms-command-attempt-bundle` handles bundle selectors, abbreviations, and
+[`oms approval-inbox`](src/approvals.rs). The [bundle reader](src/attempt_bundle/mod.rs) handles bundle selectors, abbreviations, and
 transcript path handling.
 
 ## Parent integration contract

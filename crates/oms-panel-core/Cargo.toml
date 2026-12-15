@@ -16,7 +16,6 @@ oms-command-peer = { path = "../oms-command-peer" }
 oms-command-task = { path = "../oms-command-task" }
 oms-command-operations = { path = "../oms-command-operations" }
 oms-command-room = { path = "../oms-command-room" }
-oms-command-attempt-bundle = { path = "../oms-command-attempt-bundle" }
 oms-command-failure = { path = "../oms-command-failure" }
 oms-command-telemetry = { path = "../oms-command-telemetry" }
 oms-supervisor = { path = "../oms-supervisor" }

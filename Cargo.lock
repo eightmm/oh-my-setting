@@ -473,7 +473,6 @@ version = "0.1.0"
 dependencies = [
  "nix",
  "oms-bootstrap",
- "oms-command-attempt-bundle",
  "oms-command-autonomy",
  "oms-command-experiment",
  "oms-command-failure",
@@ -526,20 +525,6 @@ dependencies = [
  "oms-safe-fs",
  "rustix",
  "sha2",
-]
-
-[[package]]
-name = "oms-command-attempt-bundle"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-context",
- "oms-context-source",
- "oms-json",
- "oms-safe-fs",
- "oms-scrub",
- "regex",
- "unicode-general-category",
 ]
 
 [[package]]
@@ -777,10 +762,11 @@ name = "oms-command-operations"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "oms-command-attempt-bundle",
  "oms-context",
+ "oms-context-source",
  "oms-json",
  "oms-safe-fs",
+ "oms-scrub",
  "regex",
  "rustix",
  "sha2",
@@ -1188,7 +1174,6 @@ name = "oms-panel-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "oms-command-attempt-bundle",
  "oms-command-failure",
  "oms-command-operations",
  "oms-command-peer",

@@ -1526,9 +1526,7 @@ fn owns_service(tool: &str, local: &[OsString]) -> bool {
         "runtime" | "mcp-server" | "agent-supervisor" | "hud" => true,
         "artifact-index" => oms_command_telemetry::owns(local),
         "input" => oms_command_input::owns(local),
-        "agent-events" => {
-            oms_command_operations::owns_events(local) || oms_command_attempt_bundle::owns(local)
-        }
+        "agent-events" => oms_command_operations::owns_events(local),
         "approval-inbox" => oms_command_operations::owns_approvals(local),
         "agent-memory" => oms_command_memory::owns(local),
         "job-digest" => oms_command_job_digest::owns(local),
@@ -1715,32 +1713,11 @@ fn dispatch_owned(
     #[cfg(target_os = "linux")] dispatch_locator: Option<&std::ffi::OsStr>,
 ) -> ! {
     let cwd = caller_cwd(tool);
-    if tool == "agent-events" {
-        if oms_command_attempt_bundle::owns(local) {
-            dispatch_exit(
-                tool,
-                local,
-                &cwd,
-                oms_command_attempt_bundle::run(local, &cwd, interrupted),
-            );
-        }
+    if let Some(app) = oms_command_operations::App::from_namespace(tool) {
         let mut stdout = std::io::stdout().lock();
         let mut stderr = std::io::stderr().lock();
         let code = oms_command_operations::run_streaming(
-            oms_command_operations::App::Events,
-            local,
-            &cwd,
-            interrupted,
-            &mut stdout,
-            &mut stderr,
-        );
-        dispatch_streaming_exit(tool, local, &cwd, code, &mut stdout, &mut stderr);
-    }
-    if tool == "approval-inbox" {
-        let mut stdout = std::io::stdout().lock();
-        let mut stderr = std::io::stderr().lock();
-        let code = oms_command_operations::run_streaming(
-            oms_command_operations::App::Approvals,
+            app,
             local,
             &cwd,
             interrupted,

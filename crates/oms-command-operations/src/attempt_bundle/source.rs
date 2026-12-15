@@ -102,7 +102,7 @@ fn row(root: &Root, path: &Path, line: &str, number: usize) -> Result<V, String>
     } else {
         root.physical_root().join(path)
     };
-    let value = V::parse(line.as_bytes()).map_err(|_| {
+    let value = V::parse_bundle(line.as_bytes()).map_err(|_| {
         format!(
             "{}:{number} is not valid JSON: {}",
             display.display(),

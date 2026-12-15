@@ -43,7 +43,6 @@ pub use value::{decode, digest, now, outbound, redact, timestamp};
 
 /// Native producer types remain available to an in-process command adapter.
 pub mod native {
-    pub use oms_command_attempt_bundle as attempt_bundle;
     pub use oms_command_failure as failure;
     pub use oms_command_operations as operations;
     pub use oms_command_plan as plan;

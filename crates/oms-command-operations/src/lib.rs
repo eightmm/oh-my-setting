@@ -2,12 +2,14 @@
 //! See README.md for routing, streaming, child guards, and parent integration.
 #![forbid(unsafe_code)]
 mod approvals;
+mod attempt_bundle;
 pub mod cargo_slot;
 mod cli;
 mod diagnostic;
 mod events;
 mod help;
 mod incremental;
+mod lifecycle;
 pub mod lock;
 pub mod native_model;
 pub mod observation;
@@ -53,8 +55,7 @@ impl App {
 }
 
 /// Both complete command families are owned, including parser errors and help.
-/// Classification performs no filesystem access. Bundle selectors remain owned
-/// by oms-command-attempt-bundle and are offered there before this parser.
+/// Classification performs no filesystem access.
 pub fn owns_events(_args: &[std::ffi::OsString]) -> bool {
     true
 }
@@ -86,8 +87,9 @@ pub fn run_streaming(
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
 ) -> i32 {
-    if app == App::Events && oms_command_attempt_bundle::owns(args) {
-        let (code, out, err) = oms_command_attempt_bundle::run(args, default_repo, interrupted);
+    if app == App::Events
+        && let Some((code, out, err)) = attempt_bundle::try_run(args, default_repo, interrupted)
+    {
         if stdout.write_all(&out).is_err() || stderr.write_all(&err).is_err() {
             return 2;
         }

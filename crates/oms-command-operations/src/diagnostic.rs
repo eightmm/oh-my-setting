@@ -193,3 +193,28 @@ pub fn json(text: &str) -> String {
     let column = prefix.rsplit('\n').next().unwrap_or("").chars().count() + 1;
     format!("{message}: line {line} column {column} (char {position})")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn decoder_locations_match_python() {
+        for (text, expected) in [
+            ("bad", "Expecting value: line 1 column 1 (char 0)"),
+            ("{} x", "Extra data: line 1 column 4 (char 3)"),
+            ("{\"a\":}", "Expecting value: line 1 column 6 (char 5)"),
+            ("[1,]", "Expecting value: line 1 column 4 (char 3)"),
+            (
+                "{\"a\" 1}",
+                "Expecting ':' delimiter: line 1 column 6 (char 5)",
+            ),
+            (
+                "{\"a\":1,}",
+                "Expecting property name enclosed in double quotes: line 1 column 8 (char 7)",
+            ),
+            ("\"끝\" x", "Extra data: line 1 column 5 (char 4)"),
+        ] {
+            assert_eq!(json(text), expected);
+        }
+    }
+}

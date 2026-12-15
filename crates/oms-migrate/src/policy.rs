@@ -31,7 +31,7 @@ const LAYERS: &[(Layer, &[&str])] = &[
     ]),
     (Service, &["oms-bootstrap", "oms-reference", "oms-runtime", "oms-supervisor"]),
     (Command, &[
-        "oms-command-attempt-bundle", "oms-command-autonomy",
+        "oms-command-autonomy",
         "oms-command-experiment", "oms-command-failure", "oms-command-graph",
         "oms-command-hooks", "oms-command-input", "oms-command-intake", "oms-command-job-digest",
         "oms-command-journal", "oms-command-landing", "oms-command-lifecycle",

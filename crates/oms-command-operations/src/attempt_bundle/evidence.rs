@@ -1,6 +1,6 @@
+use super::source;
 use crate::{
     projection::{id, stamp},
-    source,
     value::{V, obj},
 };
 use oms_safe_fs::Root;
@@ -402,7 +402,7 @@ fn pointer(root: &Root, attempt: &V, explicit: Option<&Path>) -> (Option<PathBuf
     };
     let relative = format!(".oms/hooks/panel-activity/{p}.json");
     if let Ok(bytes) = source::read(root, Path::new(&relative), usize::MAX, false)
-        && let Ok(row) = V::parse(&bytes)
+        && let Ok(row) = V::parse_bundle(&bytes)
         && row.get("attempt") == attempt.get("attempt_id")
         && let Some(bytes) = row.get("transcript_path").bytes().filter(|b| !b.is_empty())
     {
@@ -432,7 +432,7 @@ pub(crate) fn build(
         };
         match oms_context_source::inspect_timeline(&path, 50, || cancel.load(Ordering::Relaxed)) {
             Ok(v) => {
-                timeline = V::parse(v.to_string().as_bytes())?;
+                timeline = V::parse_bundle(v.to_string().as_bytes())?;
                 timeline.set("source", origin);
                 timeline.set("available", true);
             }
