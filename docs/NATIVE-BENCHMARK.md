@@ -173,3 +173,17 @@ clean/incremental 시간은 30.07/1.56초 → 39.36/2.27초였다. 공유 호스
 
 실행 순서는 `./verify`와 `bash scripts/check.sh --affected --changed-from BASE --changed-to HEAD`를 따른다.
 위 비용은 로컬 측정 기록이며 CI 통과 기준으로 쓰지 않는다.
+
+## 같은 실패에서 출발하는 모의 비교
+
+`source=mock`에서만 선택적으로 `matched_fixture.controls.mock_checkpoint`에 미커밋 변경,
+실패 로그, 관측 가능한 대화 문맥, 남은 예산의 SHA-256을 각각 `edits_sha256`,
+`failure_sha256`, `context_sha256`, `remaining_budget_sha256`으로 고정한다.
+기존 시작 커밋과 트리, 검증기, 모델과 권한까지 같은 계약을 사용한다. 모델 내부 상태는 비교 대상에서 제외한다.
+
+`comparisons.C-B.checkpoint_outcomes`는 검증 성공과 회귀 여부를 확인한 쌍만
+`both`, `consultation_only`, `local_only`, `neither`로 구분한다.
+C는 자문을 선택할 수 있으며 호출이 없어도 유효하다.
+`verified_task_success.mean_treatment_minus_baseline`은 C만 성공한 수에서 B만 성공한 수를 빼고
+유효 쌍 수로 나눈 값이다. 보류·누락은 각 셀에서 확인하고 시간, 비용과 개입도 함께 비교한다.
+모의 결과로 기본 라우팅을 변경하지 않는다.

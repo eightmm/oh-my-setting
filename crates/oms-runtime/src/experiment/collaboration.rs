@@ -104,6 +104,22 @@ pub(super) fn validate_fixture(raw: &Value) -> Result<()> {
     ] {
         require(hex(c.text(name), 64), format!("invalid {name}"))?;
     }
+    if let Some(checkpoint) = c.opt("mock_checkpoint") {
+        require(
+            f.text("source") == "mock",
+            "mock checkpoint requires mock observations",
+        )?;
+        let fields = [
+            "edits_sha256",
+            "failure_sha256",
+            "context_sha256",
+            "remaining_budget_sha256",
+        ];
+        keys(checkpoint, &fields, &[])?;
+        for field in fields {
+            digest(checkpoint.get(field))?;
+        }
+    }
     if let Some(criteria) = c.opt("opportunity_criteria_sha256") {
         digest(criteria)?;
     }
@@ -849,6 +865,25 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
             report.set(
                 metric,
                 paired_summary([&measured[left], &measured[right]], seeds, metric)?,
+            )?;
+        }
+        // B and C differ only in availability of voluntary consultation.
+        // Count verified outcomes, including runs where C chose to work alone.
+        if (left, right) == (1, 2) && controls.opt("mock_checkpoint").is_some() {
+            let mut counts = [0usize; 4];
+            for pair in report.get("verified_task_success").get("pairs").array()? {
+                let index = 2 * usize::from(pair.get("baseline").is_int(1))
+                    + usize::from(pair.get("treatment").is_int(1));
+                counts[index] += 1;
+            }
+            report.set(
+                "checkpoint_outcomes",
+                object([
+                    ("neither", number(counts[0])),
+                    ("consultation_only", number(counts[1])),
+                    ("local_only", number(counts[2])),
+                    ("both", number(counts[3])),
+                ]),
             )?;
         }
         comparisons.set(&format!("{}-{}", ARMS[right], ARMS[left]), report)?;

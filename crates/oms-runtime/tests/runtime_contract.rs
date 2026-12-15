@@ -2766,6 +2766,52 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
             &from_serde(&json!({"observations":observations})).unwrap(),
         )
     };
+    // Replay only observable state. An enabled C arm may still make zero calls.
+    for (scenario, local, peer, bucket) in [
+        ("simple", true, true, "both"),
+        ("repeated failure", false, true, "consultation_only"),
+        ("counterexample", false, false, "neither"),
+        ("bad advice", true, false, "local_only"),
+        ("resume after compaction", true, true, "both"),
+    ] {
+        let mut trial = spec.clone();
+        let checkpoint = json!({"edits_sha256":sha("mock diff"),"failure_sha256":sha(scenario),
+            "context_sha256":sha(format!("observed {scenario}")),"remaining_budget_sha256":sha("2 calls, 60s")});
+        trial["matched_fixture"]["controls"]["mock_checkpoint"] = checkpoint.clone();
+        let trial = from_serde(&trial).unwrap();
+        let validated = oms_runtime::experiment::validate(&trial).unwrap();
+        let rows=[("B",local),("C",peer)].map(|(arm,success)|{
+            let mut row=mock(arm,0);
+            row["controls"]["mock_checkpoint"]=checkpoint.clone();
+            row["contract_digest"]=json!(validated.text("contract_digest"));
+            row["metrics"]["verification"]=json!(success);
+            if !success {row["outcome"]=json!("failed");}
+            if arm=="C" && scenario!="simple" {
+                let m=&mut row["metrics"];
+                m["providers"]["mock-peer"]=json!({"calls":1,"tokens":10,"cost_usd":0});
+                m["peer_calls"]=json!([{"provider":"mock-peer","quality":"unknown","resolved_blockers":0,"second":4000,"finished_second":4002}]);
+                m["opportunities"][0]["state"]=json!("called");
+            }
+            seal(&row)
+        });
+        let run = |rows: &[serde_json::Value]| {
+            oms_runtime::experiment::evaluate(
+                &trial,
+                &from_serde(&json!({"observations":rows})).unwrap(),
+            )
+        };
+        let result = run(&rows).unwrap();
+        let delta = result.get("comparisons").get("C-B");
+        assert!(
+            delta.get("checkpoint_outcomes").get(bucket).is_int(1),
+            "{scenario}: {delta:?}"
+        );
+        assert!(delta.get("verified_task_success").get("n").is_int(1));
+        let mut changed = rows[1]["record"].clone();
+        changed["controls"]["mock_checkpoint"]["edits_sha256"] = json!(sha("different"));
+        assert!(run(&[rows[0].clone(), seal(&changed)]).is_err());
+    }
+
     // Configuration drift belongs in the sealed observation, never the
     // contract. Only the reason is public, and the matched control survives.
     let mut drift = mock("D", 0);
