@@ -1676,7 +1676,10 @@ fn project_auto_consult_replays_one_read_only_native_call() {
                     request: Invocation,
                     stop: &AtomicBool,
                 ) -> oms_command_peer::Result<Completed> {
-                    use reference::{Client, Reply::Completed};
+                    use reference::{
+                        Client,
+                        Reply::{Completed, Pending},
+                    };
                     if request.argv[0] == "git" {
                         return Native.execute(request, stop);
                     }
@@ -1689,18 +1692,22 @@ fn project_auto_consult_replays_one_read_only_native_call() {
                         serde_json::from_slice(&fs::read(self.0).unwrap()).unwrap();
                     let charged = &grant["calls"][0];
                     assert_eq!(charged["operation_id"], "op");
-                    let id = charged["request_id"].as_str().unwrap();
+                    let binding = (
+                        charged["operation_id"].as_str().unwrap(),
+                        charged["request_id"].as_str().unwrap(),
+                    );
                     let mut wire = reference::fixture();
                     wire["card"]["supportedInterfaces"][0]["url"] = reference::PIN.into();
                     let now = std::time::Instant::now();
                     let mut peer =
-                        Client::discover(id, now + request.timeout, 200, &wire["card"]).unwrap();
+                        Client::discover(binding, now + request.timeout, 200, &wire["card"])
+                            .unwrap();
                     assert_eq!(
-                        peer.exchange(now, id, "SendMessage", &wire["send"]),
-                        Some(Completed(None))
+                        peer.exchange(now, binding, "SendMessage", &wire["send"]),
+                        Some(Pending)
                     );
                     let Some(Completed(Some(text))) =
-                        peer.exchange(now, id, "GetTask", &wire["get"])
+                        peer.exchange(now, binding, "GetTask", &wire["get"])
                     else {
                         panic!("missing reference artifact")
                     };

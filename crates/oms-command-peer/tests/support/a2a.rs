@@ -1,5 +1,5 @@
-//! In-process A2A 1.0 client for a frozen HelloWorld exchange. The only peer
-//! is a bounded fixture. No socket, resolver, file fetch or credential source.
+//! A2A 1.0.1 JSON-RPC contract for the in-process HelloWorld reference.
+//! No socket, resolver, file fetch or credential source.
 use oms_context::rpc::{self, Frame};
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -11,14 +11,19 @@ pub fn fixture() -> Value {
     rpc::object(include_bytes!("../hello-world-v1.json"), BOUND).unwrap()
 }
 
+fn present(value: &Value) -> bool {
+    value.as_str().is_some_and(|s| !s.trim().is_empty())
+}
+
 fn text(content: &Value) -> Option<&str> {
     let [part] = content["parts"].as_array()?.as_slice() else {
         return None;
     };
     let fields = part.as_object()?;
-    if fields
-        .keys()
-        .any(|k| !matches!(k.as_str(), "mediaType" | "text"))
+    if content.get("extensions").is_some()
+        || fields
+            .keys()
+            .any(|k| !matches!(k.as_str(), "mediaType" | "text"))
         || fields.get("mediaType").is_some_and(|v| v != "text/plain")
     {
         return None;
@@ -36,18 +41,20 @@ pub enum Reply<'a> {
     Failed,
     Cancelled,
     RpcError(i64),
+    Unknown,
 }
 
 pub struct Client<'a> {
-    operation: &'a str,
+    binding: (&'a str, &'a str),
     deadline: Instant,
     calls: u64,
-    task: Option<(&'a str, &'a str)>,
+    task: Option<(String, String)>,
+    terminal: Option<String>,
 }
 
 impl<'a> Client<'a> {
     pub fn discover(
-        operation: &'a str,
+        binding: (&'a str, &'a str),
         deadline: Instant,
         status: u16,
         card: &Value,
@@ -56,53 +63,93 @@ impl<'a> Client<'a> {
             return None;
         };
         let caps = card["capabilities"].as_object()?;
+        let tags = skill["tags"].as_array()?;
         if status != 200
-            || operation.is_empty()
+            || binding.0.is_empty()
+            || binding.1.is_empty()
             || card["supportedInterfaces"]
                 != json!([{"url":PIN,"protocolBinding":"JSONRPC","protocolVersion":"1.0"}])
             || caps.contains_key("extensions")
+            || ["streaming", "pushNotifications", "extendedAgentCard"]
+                .iter()
+                .any(|k| caps.get(*k).is_some_and(|v| !v.is_boolean()))
             || card.get("securityRequirements").is_some()
             || card.get("securitySchemes").is_some()
             || skill["id"] != "echo_bot"
             || skill.get("securityRequirements").is_some()
+            || ![
+                &card["version"],
+                &card["name"],
+                &card["description"],
+                &skill["name"],
+                &skill["description"],
+            ]
+            .into_iter()
+            .all(present)
+            || tags.is_empty()
+            || !tags.iter().all(present)
+            || ["defaultInputModes", "defaultOutputModes"]
+                .iter()
+                .any(|k| card[*k] != json!(["text/plain"]))
             || ["inputModes", "outputModes"]
                 .iter()
-                .any(|k| skill[*k] != json!(["text/plain"]))
+                .any(|k| skill.get(*k).is_some_and(|v| v != &json!(["text/plain"])))
         {
             return None;
         }
         Some(Self {
-            operation,
+            binding,
             deadline,
             calls: 0,
             task: None,
+            terminal: None,
         })
     }
 
-    // An absent, late, malformed or foreign reply never licenses another send.
-    pub fn exchange(
+    // None means no request was issued. A lost response consumes the send;
+    // only a previously bound task can subsequently be queried or cancelled.
+    pub fn exchange<'r>(
         &mut self,
         now: Instant,
-        operation: &str,
+        binding: (&str, &str),
         method: &str,
-        call: &'a Value,
-    ) -> Option<Reply<'a>> {
-        if now >= self.deadline || operation != self.operation {
+        call: &'r Value,
+    ) -> Option<Reply<'r>> {
+        if now >= self.deadline || binding != self.binding {
             return None;
         }
         let params = match method {
-            "SendMessage" if self.calls == 0 => json!({"message":{
-                "messageId":operation,"role":"ROLE_USER","parts":[{"text":"Hi there","mediaType":"text/plain"}]
-            }}),
-            "GetTask" => json!({"id":self.task?.0,"historyLength":0}),
-            "CancelTask" => json!({"id":self.task?.0}),
+            "SendMessage" if self.calls == 0 => json!({
+                "message": {"messageId":binding.1,"role":"ROLE_USER","parts":[{"text":"Hi there","mediaType":"text/plain"}]},
+                "configuration":{"returnImmediately":true,"acceptedOutputModes":["text/plain"],"historyLength":0}
+            }),
+            "GetTask" => json!({"id":self.task.as_ref()?.0,"historyLength":0}),
+            "CancelTask" => json!({"id":self.task.as_ref()?.0}),
             _ => return None,
         };
-        self.calls += 1;
-        if call["request"] != rpc::request(self.calls, method, params) {
+        let id = self.calls.checked_add(1)?;
+        let headers = call["headers"].as_object()?;
+        let contains = |name: &str, value: &str| {
+            headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case(name) && v == value)
+        };
+        if headers.len() != 2
+            || !contains("A2A-Version", "1.0")
+            || !contains("Content-Type", "application/json")
+            || call["request"] != rpc::request(id, method, params)
+        {
             return None;
         }
-        let Frame::Reply(id, result) = rpc::classify(&call["response"], false).ok()? else {
+        self.calls = id;
+        Some(
+            self.accept(method, &call["response"])
+                .unwrap_or(Reply::Unknown),
+        )
+    }
+
+    fn accept<'r>(&mut self, method: &str, response: &'r Value) -> Option<Reply<'r>> {
+        let Frame::Reply(id, result) = rpc::classify(response, false).ok()? else {
             return None;
         };
         if id != self.calls {
@@ -116,7 +163,10 @@ impl<'a> Client<'a> {
             match (result.get("task"), result.get("message")) {
                 (Some(task), None) => task,
                 (None, Some(message))
-                    if message["role"] == "ROLE_AGENT" && message["messageId"].is_string() =>
+                    if message["role"] == "ROLE_AGENT"
+                        && present(&message["messageId"])
+                        && present(&message["contextId"])
+                        && message.get("taskId").is_none() =>
                 {
                     return Some(Reply::Completed(Some(text(message)?)));
                 }
@@ -126,12 +176,25 @@ impl<'a> Client<'a> {
             result
         };
         let key = (task["id"].as_str()?, task["contextId"].as_str()?);
-        if key.0.is_empty() || key.1.is_empty() || self.task.is_some_and(|previous| previous != key)
+        let state = task["status"]["state"].as_str()?;
+        let message = &task["status"]["message"];
+        if key.0.is_empty()
+            || key.1.is_empty()
+            || message.get("taskId").is_some_and(|v| v != key.0)
+            || message.get("contextId").is_some_and(|v| v != key.1)
+            || (method != "CancelTask" && task.get("history").is_some_and(|v| v != &json!([])))
+            || self
+                .task
+                .as_ref()
+                .is_some_and(|(id, context)| (id.as_str(), context.as_str()) != key)
+            || self
+                .terminal
+                .as_deref()
+                .is_some_and(|previous| previous != state)
         {
             return None;
         }
-        self.task = Some(key);
-        Some(match task["status"]["state"].as_str()? {
+        let reply = match state {
             "TASK_STATE_SUBMITTED" | "TASK_STATE_WORKING" => Reply::Pending,
             "TASK_STATE_INPUT_REQUIRED" | "TASK_STATE_AUTH_REQUIRED" => Reply::Waiting,
             "TASK_STATE_CANCELED" => Reply::Cancelled,
@@ -140,11 +203,17 @@ impl<'a> Client<'a> {
                 None => None,
                 Some(artifacts) => match artifacts.as_array()?.as_slice() {
                     [] => None,
-                    [artifact] if artifact["artifactId"].is_string() => Some(text(artifact)?),
+                    [artifact] if present(&artifact["artifactId"]) => Some(text(artifact)?),
                     _ => return None,
                 },
             }),
             _ => return None,
-        })
+        };
+        self.task
+            .get_or_insert_with(|| (key.0.into(), key.1.into()));
+        if !matches!(reply, Reply::Waiting | Reply::Pending) {
+            self.terminal.get_or_insert_with(|| state.into());
+        }
+        Some(reply)
     }
 }

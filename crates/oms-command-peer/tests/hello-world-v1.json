@@ -10,14 +10,17 @@
     "skills": [{"id": "echo_bot", "name": "Echo Bot", "description": "Replies with a greeting.", "tags": ["a2a", "echo-example"], "inputModes": ["text/plain"], "outputModes": ["text/plain"]}]
   },
   "send": {
-    "request": {"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"message": {"messageId": "request-1", "role": "ROLE_USER", "parts": [{"text": "Hi there", "mediaType": "text/plain"}]}}},
-    "response": {"result": {"task": {"id": "task-1", "contextId": "context-1", "status": {"state": "TASK_STATE_COMPLETED"}}}, "id": 1, "jsonrpc": "2.0"}
+    "headers": {"A2A-Version": "1.0", "Content-Type": "application/json"},
+    "request": {"jsonrpc": "2.0", "id": 1, "method": "SendMessage", "params": {"configuration": {"returnImmediately": true, "acceptedOutputModes": ["text/plain"], "historyLength": 0}, "message": {"messageId": "request-1", "role": "ROLE_USER", "parts": [{"text": "Hi there", "mediaType": "text/plain"}]}}},
+    "response": {"result": {"task": {"id": "task-1", "contextId": "context-1", "status": {"state": "TASK_STATE_SUBMITTED"}}}, "id": 1, "jsonrpc": "2.0"}
   },
   "get": {
+    "headers": {"A2A-Version": "1.0", "Content-Type": "application/json"},
     "request": {"jsonrpc": "2.0", "id": 2, "method": "GetTask", "params": {"id": "task-1", "historyLength": 0}},
     "response": {"result": {"id": "task-1", "contextId": "context-1", "status": {"state": "TASK_STATE_COMPLETED", "message": {"messageId": "status-1", "role": "ROLE_AGENT", "parts": [{"text": "Request is completed!"}]}}, "artifacts": [{"artifactId": "answer-1", "parts": [{"text": "Hello, World! I have received your request (Hi there)", "mediaType": "text/plain"}]}]}, "id": 2, "jsonrpc": "2.0"}
   },
   "cancel": {
+    "headers": {"A2A-Version": "1.0", "Content-Type": "application/json"},
     "request": {"jsonrpc": "2.0", "id": 3, "method": "CancelTask", "params": {"id": "task-1"}},
     "response": {"error": {"code": -32002, "message": "Task cannot be canceled"}, "id": 3, "jsonrpc": "2.0"}
   }
