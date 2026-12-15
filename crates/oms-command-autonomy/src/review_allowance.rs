@@ -155,7 +155,8 @@ impl Usage {
     }
 
     /// Usage after recording an admitted claim as active.
-    pub fn with_claim(&self, claim: &Claim) -> Option<Self> {
+    #[cfg(test)]
+    fn with_claim(&self, claim: &Claim) -> Option<Self> {
         let mut next = self.clone();
         next.active_units = next.active_units.checked_add(claim.budget_units)?;
         next.writers.extend(claim.writers.iter().cloned());
@@ -369,7 +370,8 @@ impl Reservation {
 
     /// A successor contract must name the digest it supersedes, keep owner
     /// and goal, precede settlement and stay feasible for current usage.
-    pub fn replace_row(
+    #[cfg(test)]
+    fn replace_row(
         rows: &[Value],
         next: &Contract,
         supersedes: &str,

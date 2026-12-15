@@ -388,22 +388,6 @@ pub(crate) fn cleanup_for_accept(
     }
     Ok(())
 }
-pub fn validate_active_lineage(plan: &Plan<'_>) -> Result<Vec<Value>> {
-    let rows = validate_ledger(plan)?;
-    if let Some(raw) = plan.store.optional(ACTIVE, 1024 * 1024)? {
-        let state = payload(plan, &raw)?;
-        for row in &rows {
-            if row.text("kind") == "plan-retirement" {
-                require(
-                    row.text("plan_sha256") != json::sha(&raw)
-                        && row.get("plan_id") != state.get("plan_id"),
-                    "active plan lineage conflicts with retirement receipt",
-                )?;
-            }
-        }
-    }
-    Ok(rows)
-}
 pub(crate) fn archive_replacement(plan: &Plan<'_>, s: &Snapshot) -> Result<String> {
     plan.context.parent()?;
     plan.canonical_existing(s)?;

@@ -272,10 +272,14 @@ impl Mock {
         let req = Request::new(Action::Show).with("id", id);
         let context = Context::from_environment_at(&req, repo, repo, None).unwrap();
         let plan = Plan::open(context, self, &stop).unwrap();
-        let shown = plan.show_task_with_locked_snapshot(id).unwrap();
-        assert_eq!(shown.code, 0, "cannot read the mock delegate lease");
-        let task: Value = serde_json::from_slice(&shown.stdout).unwrap();
-        task["lease_id"].as_str().unwrap().to_owned()
+        let snapshot = plan.load_with_locked_snapshot().unwrap();
+        snapshot
+            .task(id)
+            .unwrap()
+            .get("lease_id")
+            .str()
+            .unwrap()
+            .to_owned()
     }
     fn wait_for(&self, predicate: impl Fn(&[String]) -> bool) {
         let deadline = Instant::now() + call_timeout();

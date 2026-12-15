@@ -775,24 +775,11 @@ impl<'a> Plan<'a> {
         self.plan_storage()
             .snapshot(&self.context.plan_file, MAX_JSON, true)
     }
-    /// Read the task against a stable Plan file while a sibling may publish
-    /// Review. Hold the writer's guard only for the bounded file snapshot.
-    pub fn show_task_with_locked_snapshot(&self, id: &str) -> Result<Response> {
-        let req = Request::new(Action::Show).with("id", id);
-        req.validate()?;
-        self.query(
-            &req,
-            &mut self.load_from_snapshot(self.read_locked_snapshot()?)?,
-        )
-    }
     /// Query ready tasks and their review backlog from one guarded file snapshot.
     pub fn ready_with_locked_snapshot(&self) -> Result<Response> {
         let req = Request::new(Action::Ready).flag("json");
         req.validate()?;
-        self.query(
-            &req,
-            &mut self.load_from_snapshot(self.read_locked_snapshot()?)?,
-        )
+        self.query(&req, &mut self.load_with_locked_snapshot()?)
     }
     /// Capture one guarded Plan file for consumers that join stored links with
     /// canonical readiness. Historical links are still observable if scheduling
