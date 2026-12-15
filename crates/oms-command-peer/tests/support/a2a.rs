@@ -217,3 +217,25 @@ impl<'a> Client<'a> {
         Some(reply)
     }
 }
+
+/// Optional raw ASGI exchange. Never execute a provider or resolve a card URL.
+pub fn capture() -> Value {
+    use std::io::Read;
+    let path = std::env::var_os("OMS_A2A_CAPTURE").expect("absolute capture path");
+    assert!(std::path::Path::new(&path).is_absolute());
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .unwrap()
+        .take(BOUND as u64 + 1)
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let mut wire = rpc::object(&bytes, BOUND).unwrap();
+    let sample = fixture();
+    assert_eq!(
+        wire["card"]["supportedInterfaces"],
+        sample["card"]["supportedInterfaces"]
+    );
+    assert_eq!(wire["send"]["request"], sample["send"]["request"]);
+    wire["card"]["supportedInterfaces"][0]["url"] = PIN.into();
+    wire
+}

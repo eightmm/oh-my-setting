@@ -17,6 +17,11 @@ checkout grant, [#959](https://github.com/eightmm/oh-my-setting/pull/959)의 Tas
 [ACP v1 초기화](https://agentclientprotocol.com/protocol/v1/initialization)는 doctor와 실행기가 같은 요청 본문과 버전·capability 검사를 쓴다.
 클라이언트의 파일·터미널 기능은 꺼져 있다. `oms doctor --acp-probe antigravity`와
 `oms doctor --acp-probe gemini`는 초기화만 한다.
+선택 옵션 `--session-check`는 [ACP 세션 규칙](https://agentclientprotocol.com/protocol/v1/session-setup)에 따라
+닫기를 광고한 서버에서만 임시 세션을 만들고 닫는다. 재개도 광고하면 방금 만든 ID만 재개하고 다시 닫는다.
+프롬프트를 보내지 않으며 모델 선택지의 존재로 모델 고정이나 쓰기 권한을 인정하지 않는다.
+2026-12-15 Antigravity 1.5.31은 초기화에서 close와 resume을 광고했으나 네트워크를 차단한 빈 사용자 환경에서는
+`session/new`가 `-32000`으로 거절돼 재개를 확인하지 못했다.
 [Gemini CLI](https://geminicli.com/docs/cli/acp-mode/)의 `--acp`는 문서로 확인했다.
 OMS의 ACP 실행 경로는 `OMS_PROVIDER_ACP=agy`로 선택한 읽기 전용 일회성 세션만 지원한다.
 
@@ -107,6 +112,17 @@ OMS의 ACP 실행 경로는 `OMS_PROVIDER_ACP=agy`로 선택한 읽기 전용 �
 DNS 조회, 연결, bind와 listen은 비활성화했다. 전체 시험 기한은 5초였다.
 모델과 실제 계정은 사용하지 않았다.
 
+공식 예제에서 수집한 교환을 다시 확인하려면 위 JSON과 같은 구조로 카드와 세 요청·응답을 담은
+16 KiB 이하의 파일을 준비한다. 예제의 원래 인터페이스와 입력을 유지한다. 시험은 카드 확인 후 주소를
+`https://reference.invalid/rpc`로 바꿔 메모리에서만 처리한다.
+`OMS_A2A_CAPTURE`에 절대 경로를 지정한 뒤 다음 두 시험을 실행한다.
+
+```sh
+cargo test --locked --offline -p oms-command-peer --test a2a -- --include-ignored
+cargo test --locked --offline -p oms-command-peer --test peer_contract project_auto_consult_replays_one_read_only_native_call -- --exact
+```
+
+
 [A2A 명세 §8–9](https://a2a-protocol.org/latest/specification/)에 따라
 `/.well-known/agent-card.json` 조회 후 `A2A-Version: 1.0`으로 `SendMessage`, `GetTask`, `CancelTask`를 호출했다.
 `returnImmediately: true`로 제출한 작업의 `SUBMITTED` 응답에서 ID를 얻고 같은 작업의 `COMPLETED`와 텍스트 artifact를 확인했다. 완료 뒤 취소는 `-32002`로 거절됐다.
@@ -133,6 +149,9 @@ DNS 조회, 연결, bind와 listen은 비활성화했다. 전체 시험 기한�
   승인과 재조회는 `cargo test --locked -p oms-command-peer --test peer_contract project_auto_consult_replays_one_read_only_native_call`로 확인한다.
 - [MCP 공식 도구](https://github.com/modelcontextprotocol/conformance) 0.1.16의 2025-11-25 서버 검사 중
   initialize, ping, tools-list, resources-list 4건을 임시 loopback 중계로 stdio 서버에 전달해 통과했다.
+  같은 도구의 `server --suite all` 32개 시나리오에서는 검사 6건 성공(위 4건과 임시 중계의 주소 검사 2건),
+  25건 실패(미제공 메서드 10건, 시험 전용 도구·리소스 등 15건), 경고 2건과 정보 3건을 기록했다.
+  중계의 동작은 OMS의 HTTP 지원을 입증하지 않는다. 전체 적합성 통과로 판정하지 않았다.
   `@modelcontextprotocol/core` 2.4.0으로 4개 프로필의 2026-07-28 탐색·목록·리소스 응답 22건을 검증했다.
   세션과 패널 변경을 반영한 통합 바이너리에서 다시 확인했다. 두 UI 프로필에서 v52를 조회했고 임시 중계는 종료했다.
 - [Tasks 2026-07-28 JSON Schema](https://github.com/modelcontextprotocol/ext-tasks/blob/main/schema/2026-07-28/schema.json)
@@ -143,5 +162,5 @@ DNS 조회, 연결, bind와 listen은 비활성화했다. 전체 시험 기한�
   설정·기존 모드·기한 경과 3개 교환의 메시지 38개를 검증했다.
 - [A2A 공식 TCK](https://github.com/a2aproject/a2a-tck/tree/5e6f37c2d38eb3d7684686243c34d365c83df49b)에서
   카드, 요청 세 건, 결과 두 건, 취소 오류 검사를 골라 공식 예제와 정규화한 표본 양쪽에서 통과했다.
-- **NOT_RUN** · 전체 MCP·Tasks 및 A2A 적합성 시험, 외부 전송, 실제 provider·host와 장시간 효과 측정.
+- **NOT_RUN** · 전체 Tasks 및 A2A 적합성 시험, 외부 전송, 실제 모델 실행과 장시간 효과 측정.
 - 제품과 회귀 시험에는 새 의존성이 없다. 공식 예제 확인에만 별도 임시 환경을 썼다. 각 adapter를 되돌려도 기존 실행 영수증, grant와 승인 기록은 보존한다.

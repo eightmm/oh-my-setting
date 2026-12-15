@@ -113,6 +113,7 @@ fn spec(tool: &str) -> (&'static [&'static str], &'static [&'static str]) {
                 "--no-model-doctor",
                 "--extensions",
                 "--mcp",
+                "--session-check",
                 "--pin",
                 "--providers",
                 "--check",
@@ -265,7 +266,8 @@ fn usage(tool: &str) -> String {
              --acp-probe antigravity|gemini sends one ACP v1 initialize from private\n\
              scratch (20 s deadline) and prints the negotiated protocolVersion plus the\n\
              fields the agent reported under \"reported\" (null when not reported; schema\n\
-             defaults are not filled in). It never opens a session, authenticates or\n\
+             defaults are not filled in). --session-check opens and closes a disposable\n\
+             session under an empty home and tests resume when advertised. Neither mode authenticates or\n\
              prompts. Agent stderr is discarded. gemini --acp is documented by Gemini\n\
              CLI but not yet verified by OMS.\n",
         );
@@ -461,6 +463,7 @@ pub(crate) fn parse(tool: &str, args: &[OsString]) -> Result<Options> {
         for (child, parent) in [
             ("--residue", "--security"),
             ("--probe", "--sandbox"),
+            ("--session-check", "--acp-probe"),
             ("--pin", "--mcp"),
             ("--probe-tools", "--mcp"),
             ("--conformance", "--providers"),
@@ -491,11 +494,14 @@ pub(crate) fn parse(tool: &str, args: &[OsString]) -> Result<Options> {
             crate::adapter_conformance::probe_bound(&out)?;
         }
         if out.has("--acp-probe")
-            && (out.flags.iter().any(|s| s != "--json")
+            && (out
+                .flags
+                .iter()
+                .any(|s| s != "--json" && s != "--session-check")
                 || out.values.len() > 1
                 || !out.paths.is_empty())
         {
-            return r::fail("--acp-probe accepts only --json");
+            return r::fail("--acp-probe accepts only --json and --session-check");
         }
     }
     Ok(out)

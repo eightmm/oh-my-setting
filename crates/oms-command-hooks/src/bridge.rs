@@ -305,7 +305,166 @@ fn known(event: &str, matcher: &str, hook: &Value, source: &Path) -> bool {
                             == format!("env OMS_TURN_GUARD_MAX_BLOCKS_PER_TURN=0 {prefix}{action}"))
         })
 }
+// Use the host's empty config write only for stale, already-approved OMS hooks.
+// A cwd query alone describes a new session and cannot prove live trust.
+fn refresh_loaded(
+    cwd: &Path,
+    thread: &str,
+    mut call: impl FnMut(&str, Value) -> Result<Value, String>,
+) -> Result<&'static str, String> {
+    let inventory = |response: Value, fresh: bool| {
+        let [entry] = response["data"].as_array()?.as_slice() else {
+            return None;
+        };
+        if Path::new(entry["cwd"].as_str()?).canonicalize().ok()? != cwd
+            || entry["errors"] != json!([])
+            || entry["warnings"] != json!([])
+        {
+            return None;
+        }
+        let mut hooks = BTreeMap::new();
+        let mut stale = false;
+        for hook in entry["hooks"].as_array()? {
+            if hook["pluginId"] != DEFAULT_ID {
+                continue;
+            }
+            let key = hook["key"].as_str()?;
+            // Cwd reports can append the bundle hash. Live threads on Codex
+            // 0.177 expose the declaration hash only. Both must be trusted by Codex.
+            let hash = hook["currentHash"].as_str()?;
+            if hash.split('/').count() > 2
+                || !hash.split('/').all(|v| {
+                    v.strip_prefix("sha256:")
+                        .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                })
+            {
+                return None;
+            }
+            if hook["enabled"] != true
+                || !key.starts_with(&format!("{DEFAULT_ID}:hooks.json:"))
+                || hooks.insert(key.to_owned(), hash.to_owned()).is_some()
+            {
+                return None;
+            }
+            match hook["trustStatus"].as_str()? {
+                "trusted" => (),
+                "modified" if !fresh => stale = true,
+                _ => return None,
+            }
+        }
+        (!hooks.is_empty()).then_some((hooks, stale))
+    };
+    let target = json!({"threadId":thread});
+    let review = "unverified hooks; review /hooks in this Codex session";
+    let disk = inventory(call("hooks/list", json!({"cwds":[cwd]}))?, true).ok_or(review)?;
+    let live = inventory(call("hooks/list", target.clone())?, false).ok_or(review)?;
+    let matches_disk = |hooks: &BTreeMap<String, String>| {
+        hooks.len() == disk.0.len()
+            && hooks.iter().all(|(key, hash)| {
+                disk.0.get(key).is_some_and(|full| {
+                    full == hash || full.split_once('/').is_some_and(|(decl, _)| decl == hash)
+                })
+            })
+    };
+    if !matches_disk(&live.0) {
+        return Err(review.into());
+    }
+    if !live.1 {
+        return Ok("trusted");
+    }
+    let result = call(
+        "config/batchWrite",
+        json!({"edits":[],"reloadUserConfig":true}),
+    )?;
+    if result["status"] != "ok"
+        || !inventory(call("hooks/list", target)?, true)
+            .is_some_and(|(hooks, _)| matches_disk(&hooks))
+    {
+        return Err(review.into());
+    }
+    Ok("reloaded; trusted")
+}
+
+#[test]
+fn reload_only_preapproved_stale_thread_hooks() {
+    let cwd = Path::new("/");
+    let row = |status: &str, c: &str| {
+        json!({"data":[{"cwd":"/","errors":[],"warnings":[],"hooks":[{
+            "pluginId":DEFAULT_ID,"key":format!("{DEFAULT_ID}:hooks.json:post_tool_use:0:0"),
+            "enabled":true,"currentHash":format!("sha256:{}",c.repeat(64)),"trustStatus":status
+        }]}]})
+    };
+    for (disk, live, after, success, writes) in [
+        ("trusted", "modified", "trusted", true, 1),
+        ("trusted", "trusted", "trusted", true, 0),
+        ("modified", "modified", "trusted", false, 0),
+        ("trusted", "untrusted", "trusted", false, 0),
+        ("trusted", "changed", "trusted", false, 0),
+        ("trusted", "bundle", "trusted", false, 0),
+        ("trusted", "modified", "modified", false, 1),
+    ] {
+        let mut count = 0;
+        let result = refresh_loaded(cwd, "thread", |method, params| {
+            if method == "config/batchWrite" {
+                assert_eq!(params, json!({"edits":[],"reloadUserConfig":true}));
+                count += 1;
+                return Ok(json!({"status":"ok"}));
+            }
+            assert_eq!(method, "hooks/list");
+            if params == json!({"cwds":["/"]}) {
+                let mut observed = row(disk, "a");
+                observed["data"][0]["hooks"][0]["currentHash"] = json!(format!(
+                    "sha256:{}/sha256:{}",
+                    "a".repeat(64),
+                    "b".repeat(64)
+                ));
+                return Ok(observed);
+            }
+            assert_eq!(params, json!({"threadId":"thread"}));
+            Ok(if count > 0 {
+                row(after, "a")
+            } else if live == "bundle" {
+                let mut observed = row("modified", "a");
+                observed["data"][0]["hooks"][0]["currentHash"] = json!(format!(
+                    "sha256:{}/sha256:{}",
+                    "a".repeat(64),
+                    "c".repeat(64)
+                ));
+                observed
+            } else if live == "changed" {
+                row("modified", "b")
+            } else {
+                row(live, "a")
+            })
+        });
+        assert_eq!((result.is_ok(), count), (success, writes));
+    }
+}
+
+/// Reconcile the invoking Codex thread using its existing, on-disk approvals.
+/// A missing control socket is normal for standalone embedded TUIs.
+pub fn refresh_codex_hooks(cwd: &Path) -> Result<&'static str, String> {
+    let thread = env("CODEX_THREAD_ID");
+    let unavailable = "loaded Codex session unavailable; review /hooks in the active window";
+    if thread.is_empty() {
+        return Err(unavailable.into());
+    }
+    let mut client = crate::notify::hook_client().map_err(|_| unavailable)?;
+    let cwd = cwd.canonicalize().map_err(|_| unavailable)?;
+    refresh_loaded(&cwd, &thread, |method, params| {
+        client
+            .call(method, params)
+            .map_err(|_| unavailable.to_string())
+    })
+}
+
 pub fn run(args: &[OsString], raw: &[u8], ctx: &Context<'_>) -> Output {
+    if matches!(args,[flag] if flag=="--refresh-loaded") {
+        return match refresh_codex_hooks(ctx.cwd) {
+            Ok(status) => out(format!("{status}\n")),
+            Err(error) => fail(error),
+        };
+    }
     let mut values = BTreeMap::<String, PathBuf>::new();
     let mut flags = BTreeSet::new();
     let mut id = DEFAULT_ID.to_owned();
@@ -331,7 +490,7 @@ pub fn run(args: &[OsString], raw: &[u8], ctx: &Context<'_>) -> Output {
             }
             "--help" | "-h" => {
                 return out(
-                    "Usage: codex-hook-bridge --hooks PATH --source-root PATH [--native-root PATH] [--plugin-id ID] [--codex PATH] [--trust-report] [--dry-run] [--probe]\n",
+                    "Usage: codex-hook-bridge --refresh-loaded | --hooks PATH --source-root PATH [--native-root PATH] [--plugin-id ID] [--codex PATH] [--trust-report] [--dry-run] [--probe]\n",
                 );
             }
             _ => return fail("unknown bridge argument"),

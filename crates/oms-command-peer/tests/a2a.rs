@@ -16,27 +16,10 @@ fn approved() -> Value {
 fn hello_world_v1_binds_an_operation_and_reads_only_text() {
     let now = Instant::now();
     let deadline = now + Duration::from_secs(5);
-    let wire = fixture();
+    let mut wire = fixture();
+    wire["card"] = approved();
+    assert_exchange(now, deadline, &wire);
     let start = || Client::discover(OP, deadline, 200, &approved()).unwrap();
-    let mut peer = start();
-    assert_eq!(
-        peer.exchange(now, OP, "SendMessage", &wire["send"]),
-        Some(Pending)
-    );
-    for other in [("foreign", OP.1), (OP.0, "foreign")] {
-        assert_eq!(peer.exchange(now, other, "GetTask", &wire["get"]), None);
-    }
-    assert_eq!(
-        peer.exchange(now, OP, "GetTask", &wire["get"]),
-        Some(Completed(Some(
-            "Hello, World! I have received your request (Hi there)"
-        )))
-    );
-    assert_eq!(
-        peer.exchange(now, OP, "CancelTask", &wire["cancel"]),
-        Some(RpcError(-32002))
-    );
-
     for field in [
         "id",
         "contextId",
@@ -201,4 +184,33 @@ fn lost_cancel_allows_only_correlated_status_recovery() {
     stale["response"]["id"] = json!(4);
     stale["response"]["result"] = wire["send"]["response"]["result"]["task"].clone();
     assert_eq!(peer.exchange(now, OP, "GetTask", &stale), Some(Unknown));
+}
+
+fn assert_exchange(now: Instant, deadline: Instant, wire: &Value) {
+    let mut peer = Client::discover(OP, deadline, 200, &wire["card"]).unwrap();
+    assert_eq!(
+        peer.exchange(now, OP, "SendMessage", &wire["send"]),
+        Some(Pending)
+    );
+    for other in [("foreign", OP.1), (OP.0, "foreign")] {
+        assert_eq!(peer.exchange(now, other, "GetTask", &wire["get"]), None);
+    }
+    assert_eq!(
+        peer.exchange(now, OP, "GetTask", &wire["get"]),
+        Some(Completed(Some(
+            "Hello, World! I have received your request (Hi there)"
+        )))
+    );
+    assert_eq!(
+        peer.exchange(now, OP, "CancelTask", &wire["cancel"]),
+        Some(RpcError(-32002))
+    );
+}
+
+#[test]
+#[ignore = "requires an upstream HelloWorld exchange in OMS_A2A_CAPTURE"]
+fn sdk_hello_world() {
+    let now = Instant::now();
+    let wire = reference::capture();
+    assert_exchange(Instant::now(), now + Duration::from_secs(10), &wire);
 }

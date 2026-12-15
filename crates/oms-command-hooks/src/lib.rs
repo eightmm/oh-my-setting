@@ -11,6 +11,7 @@ macro_rules! cached_regex {
 }
 
 mod bridge;
+pub use bridge::refresh_codex_hooks;
 mod common;
 mod config;
 mod guards;
@@ -125,6 +126,7 @@ pub fn run_with_source_and_services(
         "oms-hud",
     ]
     .contains(&name)
+        || name == "codex-hook-bridge" && args.first().is_some_and(|a| a == "--refresh-loaded")
         || name == "command-guard-hook" && args.first().is_some_and(|a| a == "--audit")
         || name == "pre-push-check" && args.first().is_some_and(|a| a == "--pre-merge")
     {
