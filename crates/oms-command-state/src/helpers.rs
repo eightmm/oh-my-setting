@@ -91,39 +91,31 @@ pub fn agent() -> String {
 
 pub fn trace(row: &mut Value, previous: Option<&Value>) -> Result<()> {
     use oms_context::trace;
-    // Inheritance treats a present non-text parent_span_id, including null, as invalid.
-    let persisted = previous.filter(|r| {
-        trace::persisted_valid(
-            Some(r.text("trace_id")),
-            Some(r.text("span_id")),
-            r.opt("parent_span_id").map(|v| v.str().unwrap_or_default()),
-            r.opt("trace_flags").map_or(Some("00"), |v| v.str().ok()),
-        )
-    });
-    let (id, parent, flags) = if let Some(old) = persisted {
-        (
-            old.text("trace_id").to_owned(),
-            old.text("span_id").to_owned(),
-            old.opt("trace_flags")
-                .and_then(|v| v.str().ok())
-                .unwrap_or("00")
-                .to_owned(),
-        )
+    let raw = std::env::var("OMS_TRACEPARENT").unwrap_or_default();
+    let parent = previous
+        .filter(|r| {
+            trace::persisted_valid(
+                Some(r.text("trace_id")),
+                Some(r.text("span_id")),
+                r.opt("parent_span_id").map(|v| v.str().unwrap_or_default()),
+                r.opt("trace_flags").map_or(Some("00"), |v| v.str().ok()),
+            )
+        })
+        .map(|r| trace::TraceParent {
+            trace_id: r.text("trace_id"),
+            parent_id: r.text("span_id"),
+            trace_flags: r.opt("trace_flags").map_or("00", |_| r.text("trace_flags")),
+        })
+        .or_else(|| trace::parse_traceparent(&raw));
+    if let Some(parent) = parent {
+        row.set("trace_id", string(parent.trace_id))?;
+        row.set("parent_span_id", string(parent.parent_id))?;
+        row.set("trace_flags", string(parent.trace_flags))?;
     } else {
-        let raw = std::env::var("OMS_TRACEPARENT").unwrap_or_default();
-        let Some(parent) = trace::parse_traceparent(&raw) else {
-            return Ok(());
-        };
-        (
-            parent.trace_id.into(),
-            parent.parent_id.into(),
-            parent.trace_flags.into(),
-        )
-    };
-    row.set("trace_id", string(id))?;
-    row.set("span_id", string(&random_id("")?[..16]))?;
-    row.set("parent_span_id", string(parent))?;
-    row.set("trace_flags", string(flags))
+        row.set("trace_id", string(random_id("")?))?;
+        row.set("trace_flags", string("00"))?;
+    }
+    row.set("span_id", string(&random_id("")?[..16]))
 }
 
 pub fn duration(raw: &str) -> Result<Duration> {
@@ -390,6 +382,15 @@ mod tests {
 
     #[test]
     fn trace_inherits_only_valid_stored_fields() {
+        let mut root = object([]);
+        trace(&mut root, None).unwrap();
+        let mut child = object([]);
+        trace(&mut child, Some(&root)).unwrap();
+        assert!(!root.text("trace_id").is_empty());
+        assert_eq!(child.text("trace_id"), root.text("trace_id"));
+        assert_eq!(child.text("parent_span_id"), root.text("span_id"));
+        assert_ne!(child.text("span_id"), root.text("span_id"));
+
         // Invalid rows may fall back to OMS_TRACEPARENT. Keep this fixture distinct.
         let mut id = "1".repeat(32);
         let span = "2".repeat(16);

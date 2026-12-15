@@ -2891,7 +2891,11 @@ ML/Slurm workflows use local-first experiment controls:
   variables `CUDA_VISIBLE_DEVICES`, `OMP_NUM_THREADS`, `SLURM_JOB_ID`,
   `SLURM_ARRAY_TASK_ID`, `SLURM_JOB_NODELIST` and `SLURM_JOB_PARTITION`.
   `verify` and `oms run diff` report conda and module differences as
-  information; only commit and uncommitted-diff drift fail `verify`.
+  information. Git revision, uncommitted diff and recorded `output.log`
+  digest drift fail `verify`. Legacy capsules without a log digest keep their
+  original Git checks. The capsule, run spine and companion ledger use the
+  run ID captured before the command, even when another session changes
+  `CURRENT` while it runs.
   `OMS_RUN_CAPSULE_CONDA_TIMEOUT` (1–600 seconds, default 30) bounds the export.
   A `--config` that is JSON (YAML when PyYAML is importable) is stored as
   flattened `key.path` → value pairs beside its digest, and `oms run diff`
@@ -2914,8 +2918,12 @@ ML/Slurm workflows use local-first experiment controls:
   `show ID --ro-crate` prints RO-Crate 1.3 JSON-LD (Process Run Crate 0.6)
   rooted at the bundle directory, writing nothing. Save it there as
   `ro-crate-metadata.json`. The recorded executable identifies the instrument.
-  Without the executable or exit code, the export omits the Process Run profile. The source revision
-  is separate from the program version. Only full digests become `sha256`; recorded
+  Supply `--program-url HTTPS_URL --program-version VERSION` together on
+  `run` to record a known public project URL and version. Neither is probed.
+  Without the executable or exit code, the export omits the Process Run
+  profile. A zero exit with incomplete declared outputs or a missing or
+  altered hashed log also omits that profile and the completed action status.
+  The source revision is separate from the program version. Only full digests become `sha256`; recorded
   prefixes are labelled `sha256-prefix`. The export excludes separate metadata
   for cwd, interpreter, host and agent label. Config and output paths, notes
   and command arguments may contain sensitive data. Review before sharing.

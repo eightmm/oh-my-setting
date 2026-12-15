@@ -269,11 +269,11 @@ impl oms_command_runs::Services for NativeServices<'_> {
         spine::link(
             &ctx,
             link.run_id,
-            "run-ledger",
-            "record",
+            ("run-ledger", "record"),
             &link.record_path.to_string_lossy(),
             &format!("exit {}", link.code),
             &helpers::agent(),
+            None,
         )
         .map_err(|e| oms_command_runs::Error::usage(e.to_string()))
     }

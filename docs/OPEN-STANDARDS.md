@@ -275,7 +275,9 @@ OMS가 관측한 호출 관계만 표시한다. AG-UI event stream과 JSON Patch
 - 실제 host에서의 MCP Apps 렌더링, 기존 프로세스를 유지한 채 호스트 세션만 바꾸는 경우의 귀속,
   ACP의 실계정 모델 고정·사용량·세션 재개는 미확인이다.
 - 감독되지 않는 기존 프로세스는 `tasks/cancel`을 접수해도 계속 실행될 수 있다. `tasks/get`에서 종료를 확인한다.
-- RO-Crate의 [과거 검증 기록](https://github.com/eightmm/oh-my-setting/blob/a050de9cf7afdd7ba202f8a545ff22fe0bd07ac7/docs/OPEN-STANDARDS.md)은
-  rocrate-validator 0.14.0의 `#source` 분류 문제를 포함한다. 이번 출력의 적합성 판정으로 쓸 수 없다.
+- Git 기준 커밋은 버전이 있는 `CreativeWork`로 표현한다. [실행 프로그램 정보](RUN-INPUT-IDENTITY.md)를
+  기록한 로컬 Bash 캡슐의 실제 출력으로 rocrate-validator 0.14.0의 오프라인 필수 검사
+  (RO-Crate 1.3 63개, Process Run Crate 0.6 67개)를 통과했다. URL과 버전이 없는 실행은
+  검증기의 소프트웨어 메타데이터 요건을 충족하지 못할 수 있다. 원격 파일 가용성은 검사하지 않았다.
 - 외부 릴리스 시점, native provider의 기능과 사용료는 바뀔 수 있다.
   실제 계정 인증, 장시간 자율 협업 효과와 지연은 이 표나 모의 시험으로 확정할 수 없다.
