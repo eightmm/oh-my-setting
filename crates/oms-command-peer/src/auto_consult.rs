@@ -1839,10 +1839,10 @@ fn automatic(
     // Lock order, everywhere this path takes more than one: the grant's
     // dispatch lock, then the Plan writer lock, then the grant state lock.
     // The Plan writer lock (the one every Plan mutation, `release` included,
-    // takes) spans the managed call's last binding comparison and its charge,
-    // and is dropped before the provider runs.
-    let plan_writer = managed
-        .map(|_| plan_writer_lock(repo, context.interrupted))
+    // takes) spans each Plan-bound call's last comparison and charge.
+    // Plan-free calls never need a writer lock.
+    let plan_writer = (!task_id.is_empty() || managed.is_some())
+        .then(|| plan_writer_lock(repo, context.interrupted))
         .transpose()?;
     let (charge, address) = state.update(context.interrupted, |current| {
         if current.id != grant.id || current.targets != grant.targets {
@@ -1873,6 +1873,14 @@ fn automatic(
         {
             m.drifted.set(true);
             return fail("the task's revision, lease or epoch changed before the call");
+        }
+        if managed.is_none()
+            && !task_id.is_empty()
+            && !plan_binding_with_epoch(repo, task_id).is_ok_and(|(plan, revision, epoch)| {
+                plan == plan_id && revision == task_sha && epoch == lease_epoch
+            })
+        {
+            return fail("the task's revision or epoch changed before the call");
         }
         seam("charge-locked");
         current.admit(origin)?;

@@ -15096,6 +15096,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             probe: ProviderProbe,
             answers: Mutex<VecDeque<(&'static str, &'static str, i32)>>,
             advance_plan_in_worktree_add: AtomicBool,
+            advance_plan_before_charge: AtomicBool,
         }
         impl Executor for WorkerFixture {
             fn detach_consultation(
@@ -15120,10 +15121,14 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                     if adding && let Some((sha, _, _)) = self.pin.lock().unwrap().as_ref() {
                         assert_eq!(req.argv.last().unwrap().to_str(), Some(sha.as_str()));
                     }
-                    if adding
+                    if (adding
                         && self
                             .advance_plan_in_worktree_add
-                            .swap(false, Ordering::SeqCst)
+                            .swap(false, Ordering::SeqCst))
+                        || (req.argv.last().is_some_and(|s| s == "HEAD^{commit}")
+                            && self
+                                .advance_plan_before_charge
+                                .swap(false, Ordering::SeqCst))
                     {
                         let plan = serde_json::json!({
                             "plan_id": format!("plan_{}", "a".repeat(32)),
@@ -15205,6 +15210,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
                 ("claude", "Direct answer replayed after an hour.", 0),
             ])),
             advance_plan_in_worktree_add: AtomicBool::new(false),
+            advance_plan_before_charge: AtomicBool::new(false),
         };
         let pin = |marker: &'static str, count| {
             let sha = mark(&repo.0, marker);
@@ -15522,6 +15528,25 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
             String::from_utf8_lossy(&expired.2)
         );
         assert_eq!(fixture.probe.calls.lock().unwrap().len(), 14);
+
+        // A move while resolving the commit must not even create a charge.
+        let task_file = repo.0.join(".oms/plan/tasks.json");
+        let plan = fs::read(&task_file).unwrap();
+        let charged = || {
+            let snapshot = oms_command_peer::collaboration(&repo.0, "fixture-session");
+            snapshot["charged"].as_u64().unwrap()
+        };
+        let previous = charged();
+        fixture
+            .advance_plan_before_charge
+            .store(true, Ordering::SeqCst);
+        assert_ne!(
+            call("flow-before", "Plan moves before reservation.", "codex").0,
+            0
+        );
+        assert!(!fixture.advance_plan_before_charge.load(Ordering::SeqCst));
+        assert_eq!(charged(), previous);
+        fs::write(&task_file, plan).unwrap();
 
         // A Plan update after admission refuses before any provider launch.
         fixture
