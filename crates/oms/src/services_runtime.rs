@@ -1276,6 +1276,30 @@ impl<'a> RuntimeServices<'a> {
         let out = self.git(repo, args, GIT_WALL)?;
         Ok((out.code == 0).then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned()))
     }
+    fn git_view(&self, repo: &Path, full: bool) -> oms_command_plan::Result<RepositoryView> {
+        let head = self
+            .git_text(repo, &["rev-parse", "--verify", "HEAD"])?
+            .unwrap_or_default();
+        let branch = self
+            .git_text(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
+            .unwrap_or_default();
+        // Only the verifier distinguishes an unborn repository from a failed Git read.
+        let worktree_state = if full || head.is_empty() {
+            oms_command_task::state_fingerprint(repo, self.cancel()).map_err(|e| {
+                oms_command_plan::Error {
+                    code: e.code,
+                    message: String::from_utf8_lossy(&e.message).into_owned(),
+                }
+            })?
+        } else {
+            String::new()
+        };
+        Ok(RepositoryView {
+            head,
+            branch,
+            worktree_state,
+        })
+    }
     fn group_store(
         &self,
         root: &Path,
@@ -1467,28 +1491,10 @@ impl oms_runtime::Services for RuntimeServices<'_> {
     /// An unborn or detached HEAD yields an empty head or branch, as the task
     /// verifier does; the worktree fingerprint is the task verifier's own.
     fn repository_view(&self, repo: &Path) -> oms_command_plan::Result<RepositoryView> {
-        let mut view = self.repository_identity(repo)?;
-        view.worktree_state =
-            oms_command_task::state_fingerprint(repo, self.cancel()).map_err(|e| {
-                oms_command_plan::Error {
-                    code: e.code,
-                    message: String::from_utf8_lossy(&e.message).into_owned(),
-                }
-            })?;
-        Ok(view)
+        self.git_view(repo, true)
     }
     fn repository_identity(&self, repo: &Path) -> oms_command_plan::Result<RepositoryView> {
-        let head = self
-            .git_text(repo, &["rev-parse", "HEAD"])?
-            .unwrap_or_default();
-        let branch = self
-            .git_text(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
-            .unwrap_or_default();
-        Ok(RepositoryView {
-            head,
-            branch,
-            worktree_state: String::new(),
-        })
+        self.git_view(repo, false)
     }
     fn resolve_revision(
         &self,
@@ -5180,6 +5186,22 @@ exit 92
         assert!(is_hex_oid(&view.head), "{}", view.head);
         assert_eq!(view.branch, "main");
         assert!(!view.worktree_state.is_empty());
+        assert!(
+            rt.repository_identity(repo.path())
+                .unwrap()
+                .worktree_state
+                .is_empty()
+        );
+        let empty = Dir::new();
+        empty.git(&["init", "-q", "--initial-branch=main"]);
+        assert!(
+            rt.repository_identity(empty.path())
+                .unwrap()
+                .head
+                .is_empty()
+        );
+        std::fs::write(empty.path().join(".git/HEAD"), b"broken\n").unwrap();
+        assert!(rt.repository_identity(empty.path()).is_err());
         assert_eq!(
             rt.resolve_revision(repo.path(), "HEAD").unwrap(),
             Some(view.head.clone())
