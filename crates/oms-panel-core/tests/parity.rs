@@ -999,9 +999,15 @@ fn restart_generations() {
     let ident = started["id"].as_str().unwrap();
     let store = private(&repo, "jobs");
     let wait = |ident: &str| {
+        let jobs = Store::open(&store.root).unwrap();
+        let lock = Path::new(ident).join("lock");
         let until = Instant::now() + Duration::from_secs(5);
         loop {
-            let record = store.record(ident).unwrap();
+            // The supervisor atomically replaces the record under this lock.
+            let record = {
+                let _guard = jobs.lock_at(&lock, Duration::from_secs(3)).unwrap();
+                store.record(ident).unwrap()
+            };
             if record["state"] == "exited" {
                 assert_eq!(record["completion"], "reaped-all-children");
                 return record;
