@@ -17,7 +17,7 @@ use std::{
 mod a2a;
 pub(crate) mod background;
 use background::{Delivery, Limits};
-pub use background::{collaboration, consultation_revision};
+pub use background::{advisory_peer, collaboration, consultation_revision};
 use oms_command_operations::peer_operations::is_background_request_id;
 
 /// Keep the grant receipt structured until a transport chooses its encoding.

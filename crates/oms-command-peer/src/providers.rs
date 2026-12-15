@@ -1256,6 +1256,10 @@ fn consultation_binding(
     Ok((target, bound))
 }
 
+pub(crate) fn consultation_available(repo: &Path, raw: &str) -> bool {
+    consultation_binding(repo, raw).is_ok()
+}
+
 /// Recent seat evidence is advisory. Do not scan native transcripts or
 /// contact an account to populate a dashboard.
 pub(crate) fn consultation_health(
@@ -6519,6 +6523,14 @@ mod bridge_route_tests {
             },
         );
         assert_eq!(pick(&accounts, true, false, &health, 1000).unwrap(), "a");
+        // Old health is unknown, not a permanent refusal.
+        let signal = SeatHealth {
+            diagnostic: Some("authentication_failure"),
+            last_error_ts: 100,
+            ..SeatHealth::default()
+        };
+        assert_eq!(signal.advisory(101), Some("authentication_failure"));
+        assert_eq!(signal.advisory(101 + ERROR_DECAY_SECS), None);
         // Cooldown outranks everything and expires at `now`.
         health.get_mut("codex:a").unwrap().cooldown_until = 2000;
         assert_eq!(pick(&accounts, true, false, &health, 1000).unwrap(), "b");

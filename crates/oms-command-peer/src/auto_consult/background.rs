@@ -448,6 +448,24 @@ pub(super) fn detail(
         .ok_or_else(|| Error::new(2, "no consultation for this session"))?;
     let mut receipt = receipt_value(&grant.id, call);
     receipt["revision"] = revision(grant, call, args, context, repo)?;
+    // A correlation key for an existing verification or handoff journal row.
+    // Reading it never records a decision, acknowledges or publishes a result.
+    if let Some(d) = call
+        .delivery
+        .as_ref()
+        .filter(|d| d.acknowledged && status(call) == "done")
+        && let Some(result) = call.result.as_ref()
+    {
+        let binding = serde_json::to_vec(&(
+            &grant.id,
+            &d.session,
+            &call.request_id,
+            &result.attempt_id,
+            &call.fingerprint,
+        ))
+        .expect("string tuple");
+        receipt["evidence_ref"] = json!(format!("peer-{}", storage::hash(&binding)));
+    }
     Ok(out(format!("{receipt}\n")))
 }
 
@@ -524,6 +542,7 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
     }
     let calls = grant.calls.iter().filter(|c| session.is_empty() || addressed(c)).map(|c| {
         let d = c.delivery.as_ref();
+        let mut task=None;
         if grant.enabled && c.result.is_some()
             && let Some(d) = d.filter(|d| d.background && !d.acknowledged) {
             if status(c) == "done" {
@@ -531,9 +550,12 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
             }
             if !session.is_empty() && !d.dismissed {
                 ready.push(&c.request_id);
+                if !c.task_id.is_empty() {
+                    task=Some(storage::hash(format!("task:{}",c.task_id).as_bytes()));
+                }
             }
         }
-        json!({"request_id":c.request_id,"caller":d.map(|d|&d.caller),"target":c.target,
+        json!({"taskDigest":task,"request_id":c.request_id,"caller":d.map(|d|&d.caller),"target":c.target,
           "parent":d.and_then(|d|d.parent.as_ref()),"status":status(c),"delivery":delivery(c),"background":d.is_some_and(|d|d.background),"acknowledged":d.is_some_and(|d|d.acknowledged),"dismissed":d.is_some_and(|d|d.dismissed)})
     }).collect::<Vec<_>>();
     let free = grant.limits.max_concurrent.saturating_sub(pending);
@@ -541,7 +563,7 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
     let soft = grant.limits.session_soft_limit.map(NonZeroUsize::get);
     // This ceiling only governs suggestions. Admission always rechecks the
     // checkout grant under lock, including reservations for nested returns.
-    let advisory = if awareness && !blocked {
+    let advisory = if awareness && !blocked && !grant.targets.is_empty() {
         soft.zip(session_charged)
             .map_or(remaining, |(n, charged)| {
                 n.saturating_sub(charged).min(remaining)
@@ -559,6 +581,40 @@ pub(super) fn project(grant: &Grant, session: &str) -> Value {
         "calls":calls,"ready":ready,
         "cooldownSeconds":grant.limits.cooldown_seconds,"limits":grant.limits})
 }
+fn route_health(
+    grant: &Grant,
+    raw: &str,
+    caller: std::result::Result<Option<&str>, ()>,
+    health: impl FnOnce(&str) -> (bool, Option<&'static str>),
+) -> (bool, Option<&'static str>) {
+    match caller {
+        Err(()) => (false, Some("requester_unavailable")),
+        Ok(Some(name)) if Some(name) == raw.split(':').next() => (false, Some("same_provider")),
+        _ => refusal(grant.limits, raw).map_or_else(|| health(raw), |reason| (false, Some(reason))),
+    }
+}
+
+/// Local route validation only when a new suggestion would be delivered.
+/// Results and pending notices never depend on a remaining route.
+pub fn advisory_peer(repo: &Path, scope: &str) -> bool {
+    let Ok(g) = State::for_repo(repo).and_then(|s| s.read()) else {
+        return false;
+    };
+    if !g.enabled || g.limits.expired() || storage::hash(g.id.as_bytes()) != scope {
+        return false;
+    }
+    let caller = peer::detect_caller();
+    g.targets.iter().any(|raw| {
+        route_health(
+            &g,
+            raw,
+            caller.as_ref().map(Option::as_deref).map_err(|_| ()),
+            |target| (crate::providers::consultation_available(repo, target), None),
+        )
+        .0
+    })
+}
+
 // Status has no authority. Local capability checks and hook memory reads
 // belong on explicit status / panel reads, never the hot tool callback path.
 pub(super) fn report(repo: &Path, grant: &Grant, args: Option<&Args>) -> Value {
@@ -632,23 +688,18 @@ pub(super) fn report(repo: &Path, grant: &Grant, args: Option<&Args>) -> Value {
         let mut eligible = 0;
         let mut routes = Vec::new();
         for raw in &grant.targets {
-            let (usable, reason) = if caller.is_err() {
-                (false, Some("requester_unavailable"))
-            } else if caller
-                .as_ref()
-                .is_ok_and(|name| name.as_deref() == raw.split(':').next())
-            {
-                (false, Some("same_provider"))
-            } else if let Some(code) = refusal(grant.limits, raw) {
-                (false, Some(code))
-            } else {
-                health(raw)
-            };
+            let (usable, reason) = route_health(
+                grant,
+                raw,
+                caller.as_ref().map(Option::as_deref).map_err(|_| ()),
+                &health,
+            );
             eligible += usize::from(usable);
             routes.push(reason);
         }
         if eligible == 0 {
             reasons.push("no_eligible_peer");
+            view["advisoryCapacity"] = json!(0);
         }
         for reason in routes.iter().flatten() {
             if !reasons.contains(reason) && (*reason != "same_provider" || eligible == 0) {
@@ -1256,6 +1307,29 @@ pub(super) fn resume(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_routes_never_offer_a_peer() {
+        let grant = Grant {
+            enabled: true,
+            max_calls: 2,
+            ..Grant::default()
+        };
+        let view = project(&grant, "session");
+        assert_eq!(view["available"], 2);
+        assert_eq!(view["advisoryCapacity"], 0);
+        let raw = "claude:model=fixture:account=default";
+        assert_eq!(
+            route_health(&grant, raw, Ok(Some("claude")), |_| unreachable!()),
+            (false, Some("same_provider"))
+        );
+        for reading in [(false, Some("account_unavailable")), (true, None)] {
+            assert_eq!(
+                route_health(&grant, raw, Ok(Some("codex")), |_| reading),
+                reading
+            );
+        }
+    }
 
     #[test]
     fn selection_cannot_widen_a_pin_or_change_the_account_on_return() {
