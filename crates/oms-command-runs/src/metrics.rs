@@ -667,6 +667,28 @@ pub fn attach_capture(row: &mut Json, capture: &Json) -> Result<()> {
     }
     Ok(())
 }
+/// One bounded post-command read. The capsule forbids parent traversal and
+/// symlink ancestors. The ledger also checks link count and stable identity.
+pub fn snapshot(path: &Path, max: usize) -> Result<Vec<u8>> {
+    if path
+        .components()
+        .any(|p| p == std::path::Component::ParentDir)
+    {
+        return Err(Error::usage("metrics path contains parent traversal"));
+    }
+    store::safe_read_in(path, max, false, Path::new("/"))
+}
+
+pub fn read_status(e: &Error) -> &'static str {
+    if e.message.contains("InputTooLarge") {
+        "too_large"
+    } else if e.message.contains("Missing") {
+        "missing"
+    } else {
+        "unreadable"
+    }
+}
+
 pub fn sanitize(raw: &[u8]) -> Result<Option<Json>> {
     let data = parse(raw)?;
     let Json::Object(items) = &data else {
