@@ -13,48 +13,32 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime};
 
 fn normalize(raw: &str, cwd: &Path) -> Option<String> {
-    let name = match raw {
-        "agy" => "antigravity",
-        "cursor-agent" => "cursor",
-        "grok-build" => "grok",
-        "gemini-cli" => "gemini",
-        "qwen-code" => "qwen",
-        "opencode2" => "opencode",
-        "dsh" | "deepseek-harness" => "deepseek",
-        "mistral-vibe" => "vibe",
-        "github-copilot" => "copilot",
-        "factory-droid" => "droid",
-        "kiro-cli" => "kiro",
-        "cn" => "continue",
-        "codex" | "claude" | "antigravity" | "cursor" | "grok" | "gemini" | "qwen" | "opencode"
-        | "deepseek" | "vibe" | "pi" | "copilot" | "droid" | "aider" | "muse" | "kimi" | "kiro"
-        | "continue" | "goose" | "cline" | "kilo" | "openhands" | "auggie" => raw,
-        other => {
-            if !matches("[a-z0-9][a-z0-9._-]{0,63}", other) || other.contains("..") {
-                return None;
-            }
-            let config = std::env::var_os("XDG_CONFIG_HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/nonexistent".into()))
-                        .join(".config")
-                });
-            let dir = std::env::var_os("OMS_PROVIDER_ADAPTER_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| config.join("oh-my-setting/provider-adapters"));
-            let binary = format!("oms-agent-adapter-{other}");
-            let search_path = std::env::var_os("PATH").unwrap_or_default();
-            let candidates = std::iter::once(cwd.join(dir).join(&binary))
-                .chain(std::env::split_paths(&search_path).map(|p| cwd.join(p).join(&binary)));
-            if !candidates
-                .into_iter()
-                .any(|p| p.is_file() && rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_ok())
-            {
-                return None;
-            }
-            other
+    use oms_context::provider::{builtin_binary, canonical_provider};
+    let name = canonical_provider(raw);
+    if builtin_binary(name).is_none() {
+        if !oms_context::provider::provider_id(name) {
+            return None;
         }
-    };
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/nonexistent".into()))
+                    .join(".config")
+            });
+        let dir = std::env::var_os("OMS_PROVIDER_ADAPTER_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| config.join("oh-my-setting/provider-adapters"));
+        let binary = format!("oms-agent-adapter-{name}");
+        let search_path = std::env::var_os("PATH").unwrap_or_default();
+        let candidates = std::iter::once(cwd.join(dir).join(&binary))
+            .chain(std::env::split_paths(&search_path).map(|p| cwd.join(p).join(&binary)));
+        if !candidates
+            .into_iter()
+            .any(|p| p.is_file() && rustix::fs::access(p, rustix::fs::Access::EXEC_OK).is_ok())
+        {
+            return None;
+        }
+    }
     Some(name.into())
 }
 fn targets(raw: &str, cwd: &Path) -> Result<Vec<String>, String> {

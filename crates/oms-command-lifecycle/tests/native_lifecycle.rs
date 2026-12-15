@@ -2186,8 +2186,26 @@ fn doctor_provider_capability_evidence(source: &Path, root: &Path, host: &Native
     };
     let (code, report) = check(&shipped.join("config/provider-capabilities.json"), shipped);
     assert_eq!(code, 0, "{report}");
-    assert_eq!(report["checked"], 23);
+    let builtins = oms_context::provider::BUILTINS;
+    assert_eq!(report["checked"], builtins.len());
     assert_eq!(report["ok"], true);
+    let output = call("doctor", &["--providers"], shipped, host);
+    assert_eq!(output.0, 0, "{}", String::from_utf8_lossy(&output.2));
+    let table: Value = serde_json::from_slice(&output.1).unwrap();
+    let rows = &table["providers"];
+    for &(provider, harness) in builtins {
+        assert_eq!(rows[provider]["harness"], harness);
+        assert_eq!(
+            rows[provider]["model_selection"]["status"] != "unsupported",
+            oms_command_operations::native_model::supports_exact_model_override(provider)
+        );
+        assert_eq!(rows[provider]["external_agent"]["status"], "unsupported");
+    }
+    assert_eq!(rows["antigravity"]["account"]["status"], "unsupported");
+    assert_eq!(rows["antigravity"]["acp_read"]["status"], "partial");
+    assert_eq!(rows["gemini"]["acp_read"]["status"], "unsupported");
+    assert_eq!(rows["claude"]["async_consult"]["status"], "partial");
+    assert_eq!(rows["muse"]["read_only"]["status"], "unsupported");
 
     fs::write(
         root.join("provider-evidence.rs"),

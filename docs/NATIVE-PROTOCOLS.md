@@ -21,10 +21,11 @@ checkout grant, [#959](https://github.com/eightmm/oh-my-setting/pull/959)의 Tas
 OMS의 ACP 실행 경로는 `OMS_PROVIDER_ACP=agy`로 선택한 읽기 전용 일회성 세션만 지원한다.
 
 [Antigravity 문서](https://antigravity.google/docs/ide/extensions/acp/)에는 모델, 사고 수준, 모드와 세션 재개가 있다.
-[configOptions](https://agentclientprotocol.com/protocol/v1/session-config-options)의 `mode`와 이전 `modes`가 충돌하거나
-configOptions에서만 보고한 모드가 `default` 이외라면 프롬프트를 보내지 않는다.
-기존 `session/set_mode`를 사용할 때도 확인 응답을 검사한다. 실행 중 허용 모드를 벗어나면
-[취소 절차](https://agentclientprotocol.com/protocol/v1/prompt-turn)를 시작한다.
+[configOptions](https://agentclientprotocol.com/protocol/v1/session-config-options)에 `mode`가 있으면
+평면 또는 그룹 선택지에 현재 값과 `default`가 각각 한 번 있는지 확인한다.
+전환이 필요하면 `session/set_config_option`을 보내고, 전체 설정 응답이 `default`를 확인한 뒤에만 프롬프트를 보낸다.
+이전 `modes`만 보고한 경우 `session/set_mode`를 사용한다. 두 보고가 충돌하면 프롬프트를 보류한다.
+실행 중 허용 모드를 벗어나거나 설정 갱신에서 기존 `mode`가 사라지면 [취소 절차](https://agentclientprotocol.com/protocol/v1/prompt-turn)를 시작한다.
 모드 보고가 전혀 없으면 `unadvertised`로 남는다. 읽기 작업에서도 일회용 worktree 격리가 필요하다.
 
 계정별 모델 선택, 실제 제공 모델, 호출별 사용량, 재개 신원은 이 실행기에서 검증하지 못했다.
@@ -77,6 +78,12 @@ DNS 조회, 연결, bind와 listen은 비활성화했다. 전체 시험 기한�
 [공식 SDK descriptor](https://github.com/a2aproject/a2a-python/blob/a8e12763ce8648797b93b217226457c49218fd97/src/a2a/types/a2a_pb2.py)의
 [메서드별 protobuf 타입](https://github.com/a2aproject/A2A/blob/36bf3f4f95186af959b7af350ae262d1b58ceb0c/specification/a2a.proto)으로 검증했다.
 
+[오프라인 클라이언트](../crates/oms-command-peer/tests/support/a2a.rs)는 이 표본의 텍스트 교환만 재생한다.
+[Peer 실행 시험](../crates/oms-command-peer/tests/peer_contract.rs)의 모의 CLI가 실제 checkout grant의
+예약된 요청 ID로 표본을 읽는다. 같은 요청의 결과를 다시 읽어도 예약과 실행은 한 번이다.
+메시지 직접 응답, 진행·대기·취소·실패, 잘못된 응답 ID, 기한 경과는 합성 사례다.
+공식 예제의 과거 실행과 이번 Rust 재생 시험을 구분한다. 기존 CLI grant로는 외부 서버에 연결할 수 없다.
+
 실제 transport를 연결하려면 기존 grant·공유 범위·예산과 실행 영수증에 대상 주소, 계정, operation, 외부 task와 context를 묶어야 한다.
 카드 설명은 권한이 없다. fixture는 고정 HTTPS 주소와 평문 한 부분만 허용하고 loopback, 다른 주소, redirect,
 다른 버전·tenant, 인증 요구, 파일·URL 부분을 거부한다. 실제 배포 전에는 DNS 재검증과 주소 고정, 인증정보 전달 차단,
@@ -86,7 +93,8 @@ DNS 조회, 연결, bind와 listen은 비활성화했다. 전체 시험 기한�
 
 - 모의 회귀 시험을 통과했다. ACP 상태 기계, doctor, fake agent의 권한·취소·기한,
   MCP protocol golden, discovery, handoff, raw path, 응답 위장, 취소와 detached peer의 CLI·MCP 재조회가 포함된다.
-- A2A 공식 예제의 프로세스 내 시험과 Rust fixture를 통과했다. 재실행은 `cargo test --locked -p oms-command-peer --test a2a`로 한다.
+- A2A 표본 재생은 `cargo test --locked -p oms-command-peer --test a2a`,
+  승인과 재조회는 `cargo test --locked -p oms-command-peer --test peer_contract project_auto_consult_replays_one_read_only_native_call`로 확인한다.
 - **NOT_RUN** · [MCP 공식 server conformance](https://github.com/modelcontextprotocol/conformance)는 HTTP URL이 필요한데 OMS는 stdio로 동작한다.
   A2A TCK, 외부 네트워크 실험, 실제 provider·host, 장시간 효과 측정은 이 검증에 포함되지 않았다.
 - 제품과 회귀 시험에는 새 의존성이 없다. 공식 예제 확인에만 별도 임시 환경을 썼다. 각 adapter를 되돌려도 기존 실행 영수증, grant와 승인 기록은 보존한다.

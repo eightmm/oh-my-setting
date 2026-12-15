@@ -954,7 +954,10 @@ fn providers(paths: &Paths, options: &Options) -> Result<crate::Output> {
         out.0 = i32::from(result["ok"] != true);
         return Ok(out);
     }
-    r::json(&table)
+    if options.has("--table") {
+        return r::json(&table);
+    }
+    r::json(&crate::provider_check::display(table)?)
 }
 const ACP_BOUND: Duration = Duration::from_secs(20);
 /// Only CLIs that ship their own ACP stdio server; third-party adapters are never launched.

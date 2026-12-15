@@ -1,53 +1,15 @@
 use crate::common::*;
 use crate::model_probe;
 use oms_command_operations::native_model::{fixed_effort_model, supports_exact_model_override};
+use oms_context::provider::{BUILTINS, builtin_binary, canonical_provider};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BUILTINS: &[(&str, &str)] = &[
-    ("codex", "codex"),
-    ("claude", "claude"),
-    ("antigravity", "agy"),
-    ("cursor", "cursor-agent"),
-    ("grok", "grok"),
-    ("gemini", "gemini"),
-    ("qwen", "qwen"),
-    ("opencode", "opencode"),
-    ("deepseek", "dsh"),
-    ("vibe", "vibe"),
-    ("pi", "pi"),
-    ("copilot", "copilot"),
-    ("droid", "droid"),
-    ("aider", "aider"),
-    ("muse", "muse"),
-    ("kimi", "kimi"),
-    ("kiro", "kiro-cli"),
-    ("continue", "cn"),
-    ("goose", "goose"),
-    ("cline", "cline"),
-    ("kilo", "kilo"),
-    ("openhands", "openhands"),
-    ("auggie", "auggie"),
-];
 pub(crate) fn normalize(raw: &str) -> Result<String> {
-    let name = match raw {
-        "agy" => "antigravity",
-        "cursor-agent" => "cursor",
-        "grok-build" => "grok",
-        "gemini-cli" => "gemini",
-        "qwen-code" => "qwen",
-        "opencode2" => "opencode",
-        "dsh" | "deepseek-harness" => "deepseek",
-        "mistral-vibe" => "vibe",
-        "github-copilot" => "copilot",
-        "factory-droid" => "droid",
-        "kiro-cli" => "kiro",
-        "cn" => "continue",
-        _ => raw,
-    };
-    if BUILTINS.iter().any(|(n, _)| *n == name) {
+    let name = canonical_provider(raw);
+    if builtin_binary(name).is_some() {
         return Ok(name.into());
     }
     if !name.is_empty()
@@ -67,8 +29,8 @@ fn binary(name: &str) -> Result<String> {
     if name == "opencode" && !installed("opencode") && installed("opencode2") {
         return Ok("opencode2".into());
     }
-    if let Some((_, bin)) = BUILTINS.iter().find(|(n, _)| *n == name) {
-        return Ok((*bin).into());
+    if let Some(bin) = builtin_binary(name) {
+        return Ok(bin.into());
     }
     let base = env_path(
         "OMS_PROVIDER_ADAPTER_DIR",

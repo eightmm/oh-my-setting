@@ -134,7 +134,7 @@ enum Phase {
     Created,
     Initializing,
     CreatingSession,
-    SettingMode,
+    SettingMode { config: bool },
     Prompting,
     Finished,
 }
@@ -161,6 +161,7 @@ pub struct Client {
     rejected: usize,
     protocol: Option<String>,
     capabilities: Option<String>,
+    mode_option: bool,
     modes: Option<(&'static str, &'static str)>,
     out: Vec<Vec<u8>>,
 }
@@ -223,7 +224,37 @@ fn config_mode(options: &Value) -> std::result::Result<Option<&str>, &'static st
     if modes.next().is_some() || mode["type"] != "select" {
         return Err(invalid);
     }
-    mode["currentValue"].as_str().map(Some).ok_or(invalid)
+    let current = mode["currentValue"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .ok_or(invalid)?;
+    // A select can contain flat choices or groups. Only the traced identifier
+    // can be sent, and only when unambiguously present in the same offer.
+    let choices = mode["options"].as_array().ok_or(invalid)?;
+    let grouped = choices.first().is_some_and(|v| v.get("group").is_some());
+    let (mut active, mut asking) = (0, 0);
+    for choice in choices {
+        let values = if grouped {
+            if !choice["group"].is_string() || choice.get("value").is_some() {
+                return Err(invalid);
+            }
+            choice["options"].as_array().ok_or(invalid)?.as_slice()
+        } else {
+            std::slice::from_ref(choice)
+        };
+        for value in values {
+            if value.get("group").is_some() || value.get("options").is_some() {
+                return Err(invalid);
+            }
+            let id = value["value"].as_str().ok_or(invalid)?;
+            active += usize::from(id == current);
+            asking += usize::from(id == ASKING_MODE);
+        }
+    }
+    if active != 1 || asking != 1 {
+        return Err(invalid);
+    }
+    Ok(Some(current))
 }
 
 fn mode_label(mode: &str) -> &'static str {
@@ -267,6 +298,7 @@ impl Client {
             rejected: 0,
             protocol: None,
             capabilities: None,
+            mode_option: false,
             modes: None,
             out: Vec::new(),
         })
@@ -378,7 +410,7 @@ impl Client {
     /// Code-owned description of the turn and its negotiated evidence
     /// (protocol version, capability names, session digest and mode).
     /// The usage receipt has no slot for the ACP session: its only
-    /// session field keys cumulative usage snapshots, which ACP v1 never reports.
+    /// session field keys cumulative usage snapshots, which this adapter has no per-call baseline for.
     pub fn diagnostic(&self) -> String {
         let mut parts = Vec::new();
         parts.push(match &self.terminal {
@@ -473,62 +505,69 @@ impl Client {
             json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}),
         )
     }
-    /// A config-only agent has no verified mode setter in this transport.
     fn enter_asking_mode(&mut self, result: &Value) -> Result<()> {
         let configured = match result.get("configOptions").map(config_mode).transpose() {
             Ok(mode) => mode.flatten(),
             Err(error) => return self.violate(error),
         };
-        let Some(modes) = result.get("modes").filter(|modes| !modes.is_null()) else {
-            if let Some(mode) = configured {
-                if mode != ASKING_MODE {
-                    return self.violate("unsafe ACP mode option; no prompt sent");
-                }
-                self.modes = Some((ASKING_MODE, ASKING_MODE));
+        self.mode_option = configured.is_some();
+        let current = if let Some(modes) = result.get("modes").filter(|v| !v.is_null()) {
+            let Some(current) = modes["currentModeId"]
+                .as_str()
+                .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+            else {
+                self.finish(Terminal::Failed(
+                    "session/new returned modes without a readable currentModeId; no prompt sent"
+                        .into(),
+                ));
+                return Ok(());
+            };
+            if configured.is_some_and(|other| other != current) {
+                return self.violate("conflicting ACP mode reports; no prompt sent");
             }
+            let offered = match modes.get("availableModes") {
+                None => current == ASKING_MODE,
+                Some(Value::Array(available)) => {
+                    available
+                        .iter()
+                        .filter(|mode| mode["id"] == ASKING_MODE)
+                        .count()
+                        == 1
+                }
+                _ => false,
+            };
+            if !offered {
+                self.finish(Terminal::Failed(format!(
+                    "agent did not offer an unambiguous '{ASKING_MODE}' asking mode; no prompt sent"
+                )));
+                return Ok(());
+            }
+            current
+        } else if let Some(mode) = configured {
+            mode
+        } else {
             return self.send_prompt();
         };
-        let Some(current) = modes
-            .get("currentModeId")
-            .and_then(Value::as_str)
-            .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
-        else {
-            self.finish(Terminal::Failed(
-                "session/new returned modes without a readable currentModeId; no prompt sent"
-                    .into(),
-            ));
-            return Ok(());
-        };
-        if configured.is_some_and(|other| other != current) {
-            return self.violate("conflicting ACP mode reports; no prompt sent");
-        }
         self.modes = Some((mode_label(current), mode_label(current)));
-        let offered = match modes.get("availableModes") {
-            None => current == ASKING_MODE,
-            Some(Value::Array(available)) => {
-                available
-                    .iter()
-                    .filter(|mode| mode.get("id").and_then(Value::as_str) == Some(ASKING_MODE))
-                    .count()
-                    == 1
-            }
-            _ => false,
-        };
-        if !offered {
-            self.finish(Terminal::Failed(format!(
-                "agent did not offer an unambiguous '{ASKING_MODE}' asking mode; no prompt sent"
-            )));
-            return Ok(());
-        }
         if current == ASKING_MODE {
             return self.send_prompt();
         }
-        self.phase = Phase::SettingMode;
-        self.request(
-            SESSION_SET_MODE,
-            "session/set_mode",
-            json!({"sessionId": self.session, "modeId": ASKING_MODE}),
-        )
+        self.phase = Phase::SettingMode {
+            config: self.mode_option,
+        };
+        if self.mode_option {
+            self.request(
+                SESSION_SET_MODE,
+                "session/set_config_option",
+                json!({"sessionId":self.session,"configId":"mode","value":ASKING_MODE}),
+            )
+        } else {
+            self.request(
+                SESSION_SET_MODE,
+                "session/set_mode",
+                json!({"sessionId": self.session, "modeId": ASKING_MODE}),
+            )
+        }
     }
     /// The agent may change its own mode at any time. Leaving the asking mode
     /// mid-turn refuses the turn; an unreadable mode counts as leaving it.
@@ -541,7 +580,8 @@ impl Client {
         if mode != Some(ASKING_MODE) {
             // A mode change may share a read with set_mode's response. Invalidate
             // the pending prompt before any frames from this event leave receive().
-            if self.phase == Phase::SettingMode || self.line_start < self.reply_from {
+            if matches!(self.phase, Phase::SettingMode { .. }) || self.line_start < self.reply_from
+            {
                 return self.violate("conflicting ACP mode during prompt setup");
             }
             self.refuse(Refusal::LeftAskingMode);
@@ -657,7 +697,7 @@ impl Client {
             return Ok(());
         }
         self.own_session(params)?;
-        if !matches!(self.phase, Phase::SettingMode | Phase::Prompting) {
+        if !matches!(self.phase, Phase::SettingMode { .. } | Phase::Prompting) {
             self.late_updates += 1;
             return Ok(());
         }
@@ -668,8 +708,11 @@ impl Client {
         }
         if kind == Some("config_option_update") {
             return match config_mode(&update["configOptions"]) {
-                Ok(None) => Ok(()),
-                Ok(mode) => self.mode_update(mode),
+                Ok(None) if !self.mode_option => Ok(()),
+                Ok(mode) => {
+                    self.mode_option = true;
+                    self.mode_update(mode)
+                }
                 Err(_) => self.mode_update(None),
             };
         }
@@ -708,7 +751,8 @@ impl Client {
         let method = match self.phase {
             Phase::Initializing => "initialize",
             Phase::CreatingSession => "session/new",
-            Phase::SettingMode => "session/set_mode",
+            Phase::SettingMode { config: true } => "session/set_config_option",
+            Phase::SettingMode { config: false } => "session/set_mode",
             _ => "session/prompt",
         };
         let result = match outcome {
@@ -761,16 +805,25 @@ impl Client {
                 self.session = Some(session.to_owned());
                 self.enter_asking_mode(result)
             }
-            Phase::SettingMode => {
+            Phase::SettingMode { config } => {
+                // Notifications can reveal a config option while a legacy
+                // set_mode is in flight. The original RPC still owns the ACK.
+                let confirmed = match result.get("configOptions").map(config_mode) {
+                    Some(Ok(Some(ASKING_MODE))) => {
+                        self.mode_option = true;
+                        true
+                    }
+                    Some(Ok(None)) => !config && !self.mode_option,
+                    None => !config,
+                    _ => false,
+                };
                 if !result.is_object()
-                    || result.get("configOptions").is_some_and(|options| {
-                        !matches!(config_mode(options), Ok(None | Some(ASKING_MODE)))
-                    })
+                    || !confirmed
                     || result
                         .get("currentModeId")
                         .is_some_and(|v| v != ASKING_MODE)
                 {
-                    return self.violate("invalid session/set_mode confirmation; no prompt sent");
+                    return self.violate("invalid ACP mode confirmation; no prompt sent");
                 }
                 if let Some((_, current)) = &mut self.modes {
                     *current = ASKING_MODE;
@@ -970,13 +1023,22 @@ mod tests {
         ]})
     }
 
+    fn mode_option(mode: &str) -> Value {
+        json!({"id":"mode","name":"Mode","type":"select","currentValue":mode,
+            "options":[{"name":"Auto","value":"auto"},{"name":"Default","value":"default"}]})
+    }
+
     #[test]
     fn config_options_cannot_silently_enable_auto_mode() {
-        let option = |mode: &str| json!({"id":"mode","type":"select","currentValue":mode});
+        let mut unsafe_only = mode_option("auto");
+        unsafe_only["options"] = json!([{"value":"auto","name":"Auto"}]);
         for (modes, options) in [
-            (Value::Null, json!([option("auto")])),
-            (agy_modes("default"), json!([option("accept-edits")])),
-            (Value::Null, json!([option("default"), option("auto")])),
+            (Value::Null, json!([unsafe_only])),
+            (agy_modes("default"), json!([mode_option("auto")])),
+            (
+                Value::Null,
+                json!([mode_option("default"), mode_option("auto")]),
+            ),
         ] {
             let (mut wire, _) = Wire::new();
             wire.send(initialized(1)).unwrap();
@@ -991,10 +1053,68 @@ mod tests {
         let (mut wire, _) = Wire::prompting();
         for mode in ["default", "auto"] {
             wire.send(json!({"jsonrpc":"2.0","method":"session/update","params":{
-                "sessionId":SESSION,"update":{"sessionUpdate":"config_option_update","configOptions":[option(mode)]}
+                "sessionId":SESSION,"update":{"sessionUpdate":"config_option_update","configOptions":[mode_option(mode)]}
             }})).unwrap();
             assert_eq!(wire.client.cancel_sent(), mode == "auto");
         }
+    }
+
+    #[test]
+    fn config_setter_requires_a_confirmed_default_before_prompt() {
+        let configured = || {
+            let (mut wire, _) = Wire::new();
+            wire.send(initialized(1)).unwrap();
+            let mut grouped = mode_option("auto");
+            grouped["options"] = json!([{"group":"all","name":"All","options":grouped["options"]}]);
+            let frames = wire
+                .send(json!({"jsonrpc":"2.0","id":1,"result":{
+                    "sessionId":SESSION,"configOptions":[grouped]
+                }}))
+                .unwrap();
+            assert_eq!(
+                frames,
+                vec![rpc::request(
+                    3,
+                    "session/set_config_option",
+                    json!({"sessionId":SESSION,"configId":"mode","value":"default"})
+                )]
+            );
+            wire
+        };
+        let ack =
+            |options: Value| json!({"jsonrpc":"2.0","id":3,"result":{"configOptions":options}});
+        for invalid in [Value::Null, json!([]), json!([mode_option("auto")])] {
+            assert!(configured().send(ack(invalid)).is_err());
+        }
+        let ok = ack(json!([mode_option("default")]));
+        let mut cancelled = configured();
+        assert!(cancelled.client.cancel().is_empty());
+        assert!(cancelled.send(ok.clone()).unwrap().is_empty());
+        let mut wire = configured();
+        assert_eq!(wire.send(ok).unwrap()[0]["method"], "session/prompt");
+        let lost = json!({"jsonrpc":"2.0","method":"session/update","params":{
+            "sessionId":SESSION,"update":{"sessionUpdate":"config_option_update","configOptions":[]}
+        }});
+        for notify_first in [true, false] {
+            let (mut legacy, _) = session_with_modes(agy_modes("auto"));
+            let options = json!([mode_option("default")]);
+            let ack = if notify_first {
+                let mut notification = lost.clone();
+                notification["params"]["update"]["configOptions"] = options;
+                assert!(legacy.send(notification).unwrap().is_empty());
+                json!({"jsonrpc":"2.0","id":3,"result":{}})
+            } else {
+                ack(options)
+            };
+            assert_eq!(legacy.send(ack).unwrap()[0]["method"], "session/prompt");
+            assert_eq!(
+                legacy.send(lost.clone()).unwrap()[0]["method"],
+                "session/cancel"
+            );
+        }
+        assert_eq!(wire.send(lost).unwrap()[0]["method"], "session/cancel");
+        wire.send(stopped("end_turn")).unwrap();
+        assert_eq!(wire.client.answer(), None);
     }
 
     #[test]

@@ -206,58 +206,11 @@ fn slug(s: &str) -> String {
     out
 }
 fn normalize_provider(name: &str) -> Result<String> {
-    let canonical = match name {
-        "agy" => "antigravity",
-        "cursor-agent" => "cursor",
-        "grok-build" => "grok",
-        "gemini-cli" => "gemini",
-        "qwen-code" => "qwen",
-        "opencode2" => "opencode",
-        "dsh" | "deepseek-harness" => "deepseek",
-        "mistral-vibe" => "vibe",
-        "github-copilot" => "copilot",
-        "factory-droid" => "droid",
-        "kiro-cli" => "kiro",
-        "cn" => "continue",
-        s => s,
-    };
-    if [
-        "codex",
-        "claude",
-        "antigravity",
-        "cursor",
-        "grok",
-        "gemini",
-        "qwen",
-        "opencode",
-        "deepseek",
-        "vibe",
-        "pi",
-        "copilot",
-        "droid",
-        "aider",
-        "muse",
-        "kimi",
-        "kiro",
-        "continue",
-        "goose",
-        "cline",
-        "kilo",
-        "openhands",
-        "auggie",
-    ]
-    .contains(&canonical)
-    {
+    let canonical = oms_context::provider::canonical_provider(name);
+    if oms_context::provider::builtin_binary(canonical).is_some() {
         return Ok(canonical.into());
     }
-    if !canonical.is_empty()
-        && canonical.len() <= 64
-        && !canonical.contains("..")
-        && canonical
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
-        && canonical.as_bytes()[0].is_ascii_alphanumeric()
-    {
+    if oms_context::provider::provider_id(canonical) {
         let config = std::env::var_os("OMS_PROVIDER_ADAPTER_DIR")
             .map(PathBuf::from)
             .or_else(|| {

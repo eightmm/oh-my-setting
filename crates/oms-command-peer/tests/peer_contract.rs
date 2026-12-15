@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+#[path = "support/a2a.rs"]
+mod reference;
 use std::{
     ffi::OsString,
     fs,
@@ -1551,7 +1553,7 @@ fn project_auto_consult_replays_one_read_only_native_call() {
                 .find(|path| path.extension().is_some_and(|ext| ext == "json"))
                 .unwrap();
             let grant: serde_json::Value =
-                serde_json::from_slice(&fs::read(grant_path).unwrap()).unwrap();
+                serde_json::from_slice(&fs::read(&grant_path).unwrap()).unwrap();
             assert_eq!(grant["calls"][0]["operation_id"], "op");
             assert_eq!(grant["calls"][0]["lease_id"], "lease");
             assert_eq!(grant["calls"][0]["lease_epoch"], 3);
@@ -1664,6 +1666,69 @@ fn project_auto_consult_replays_one_read_only_native_call() {
             assert_eq!(view["enabled"], false);
             assert_ne!(run(&request).0, 0);
             assert_eq!(probe.calls.lock().unwrap().len(), 2);
+
+            // The fake CLI can return only the recorded greeting, after the real
+            // checkout grant charged this operation. No grant enables a network route.
+            struct Reference<'a>(&'a Path, AtomicU64);
+            impl Executor for Reference<'_> {
+                fn execute(
+                    &self,
+                    request: Invocation,
+                    stop: &AtomicBool,
+                ) -> oms_command_peer::Result<Completed> {
+                    use reference::{Client, Reply::Completed};
+                    if request.argv[0] == "git" {
+                        return Native.execute(request, stop);
+                    }
+                    assert_eq!(self.1.fetch_add(1, Ordering::Relaxed), 0);
+                    assert_eq!(
+                        option_value(&request.argv, "--permission-mode").unwrap(),
+                        "plan"
+                    );
+                    let grant: serde_json::Value =
+                        serde_json::from_slice(&fs::read(self.0).unwrap()).unwrap();
+                    let charged = &grant["calls"][0];
+                    assert_eq!(charged["operation_id"], "op");
+                    let id = charged["request_id"].as_str().unwrap();
+                    let mut wire = reference::fixture();
+                    wire["card"]["supportedInterfaces"][0]["url"] = reference::PIN.into();
+                    let now = std::time::Instant::now();
+                    let mut peer =
+                        Client::discover(id, now + request.timeout, 200, &wire["card"]).unwrap();
+                    assert_eq!(
+                        peer.exchange(now, id, "SendMessage", &wire["send"]),
+                        Some(Completed(None))
+                    );
+                    let Some(Completed(Some(text))) =
+                        peer.exchange(now, id, "GetTask", &wire["get"])
+                    else {
+                        panic!("missing reference artifact")
+                    };
+                    ProviderProbe {
+                        answer: Some(native_provider_answer("claude".as_ref(), text.as_bytes())),
+                        ..Default::default()
+                    }
+                    .execute(request, stop)
+                }
+            }
+            provision();
+            let reference = Reference(&grant_path, AtomicU64::new(0));
+            let ask = |id: &str| {
+                oms_command_peer::run_with_executor(
+                    "consult",
+                    &args(&["--auto", "--request-id", id, "--prompt", "Hi there"]),
+                    &repo.0,
+                    source,
+                    &STOP,
+                    &reference,
+                )
+            };
+            let greeting = success(ask("request-1"));
+            assert!(String::from_utf8_lossy(&greeting).contains("Hello, World!"));
+            assert_eq!(success(ask("request-1")), greeting);
+            assert_ne!(ask("second").0, 0);
+            assert_eq!(status()["charged"], 1);
+            assert_eq!(reference.1.load(Ordering::Relaxed), 1);
         },
     );
 }
@@ -3234,7 +3299,11 @@ fn provider_native_transports_match_shell_contract() {
                         &repo,
                         provider,
                         model,
-                        "high",
+                        if pattern.contains("high") {
+                            "high"
+                        } else {
+                            "auto"
+                        },
                         "inspect λ\nnext line".as_bytes(),
                         &probe,
                     );
