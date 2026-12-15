@@ -563,9 +563,25 @@ fn run_with_elapsed(
             .map_err(|e| error(e.code, e))?;
         let status = execution.code;
         let duration = elapsed(clock);
-        let snapshot = metrics_path
-            .as_deref()
-            .map(|path| oms_command_runs::metrics::snapshot(path, metrics_max));
+        let snapshot = metrics_path.as_deref().map(|path| {
+            if opts.flag("no-ledger") {
+                storage::input(path, metrics_max).map_err(|e| {
+                    let status = if e.message.contains("byte limit") {
+                        "InputTooLarge"
+                    } else if path
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    {
+                        "Missing"
+                    } else {
+                        "unreadable"
+                    };
+                    oms_command_runs::Error::usage(status)
+                })
+            } else {
+                oms_command_runs::metrics::snapshot(path, metrics_max)
+            }
+        });
         console.file.sync_all().map_err(|e| error(1, e))?;
         let metrics_hash = snapshot
             .as_ref()
@@ -1970,6 +1986,45 @@ mod tests {
                 assert_eq!(capsule.get("result").get("metrics"), row.get("metrics"));
             }
         }
+        // Local-only capsules historically allow regular hard-linked inputs.
+        // A tracked companion still requires single-link evidence.
+        fs::write("local-source", br#"{"loss":5}"#).unwrap();
+        fs::hard_link("local-source", "local-link").unwrap();
+        let args = [
+            "run",
+            "--metrics",
+            "local-link",
+            "--no-ledger",
+            "--",
+            "true",
+        ]
+        .map(OsString::from);
+        let (code, id, _) = run(&args, &ctx, &mut Companion).unwrap();
+        assert_eq!(code, 0);
+        let (local, _) = load(&ctx, std::str::from_utf8(&id).unwrap().trim()).unwrap();
+        assert_eq!(local.get("result").get("metrics").get("loss"), &number(5));
+        assert_eq!(
+            fs::read_to_string("docs/EXPERIMENTS.jsonl")
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+        let args = [
+            "run",
+            "--metrics",
+            "local-link",
+            "--ledger",
+            "linked-log",
+            "--",
+            "true",
+        ]
+        .map(OsString::from);
+        let (code, _, _) = run(&args, &ctx, &mut Companion).unwrap();
+        assert_eq!(code, 0);
+        let tracked = json::parse(&fs::read("linked-log").unwrap()).unwrap();
+        assert_eq!(tracked.text("metrics_status"), "unreadable");
+        assert!(tracked.opt("metrics").is_none());
         std::os::unix::fs::symlink("scores", "unsafe").unwrap();
         let args = [
             "run",
