@@ -193,6 +193,37 @@ struct Dummy;
 impl oms_command_runs::Services for Dummy {}
 
 #[test]
+fn queue_list_reuses_the_availability_query() {
+    let repo = TempRepo::empty();
+    const CHILD: &str = "oms-state-queue-child";
+    if std::env::args_os().next().as_deref() != Some(CHILD.as_ref()) {
+        put(
+            repo.path(),
+            "tsp",
+            "#!/bin/sh\necho call >> calls\necho '7 running'\n",
+            0o700,
+        );
+        exact(
+            Command::new(std::env::current_exe().unwrap())
+                .arg0(CHILD)
+                .env("PATH", repo.path())
+                .env_remove("OMS_STATE_REPO")
+                .env("OMS_TSP_STATE_DIR", repo.path())
+                .env_remove("OMS_TSP_FORCE_FALLBACK"),
+        );
+        return;
+    }
+    let (code, out, err) = oms_command_state::run(
+        "tsp-queue",
+        &args(&["list"]),
+        repo.path(),
+        &AtomicBool::new(false),
+    );
+    assert_eq!((code, out, err), (0, b"7 running\n".to_vec(), vec![]));
+    assert_eq!(fs::read(repo.path().join("calls")).unwrap(), b"call\n");
+}
+
+#[test]
 fn unbounded_execution_does_not_resolve_rlimit_helper() {
     struct UnexpectedHelper;
     impl oms_command_runs::Services for UnexpectedHelper {

@@ -228,8 +228,26 @@ pub fn execute_with_policy(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<Output> {
-    execute_mode(
-        ctx, argv, policy, query, capture, timeout, out, err, false, None,
+    execute_with_hooks(ctx, argv, policy, query, capture, timeout, out, err, None)
+}
+pub fn merged(
+    ctx: &Context<'_>,
+    argv: &[OsString],
+    timeout: Option<Duration>,
+    out: &mut dyn Write,
+) -> Result<Output> {
+    execute_with_policy(
+        ctx,
+        argv,
+        &ProcessPolicy {
+            merged: true,
+            ..Default::default()
+        },
+        false,
+        0,
+        timeout,
+        out,
+        &mut std::io::sink(),
     )
 }
 /// Executes with child-local policy and invokes `on_spawn` with the OS PID
@@ -244,42 +262,6 @@ pub fn execute_with_hooks(
     timeout: Option<Duration>,
     out: &mut dyn Write,
     err: &mut dyn Write,
-    on_spawn: Option<&mut dyn FnMut(u32)>,
-) -> Result<Output> {
-    execute_mode(
-        ctx, argv, policy, query, capture, timeout, out, err, false, on_spawn,
-    )
-}
-pub fn merged(
-    ctx: &Context<'_>,
-    argv: &[OsString],
-    timeout: Option<Duration>,
-    out: &mut dyn Write,
-) -> Result<Output> {
-    execute_mode(
-        ctx,
-        argv,
-        &ProcessPolicy::default(),
-        false,
-        0,
-        timeout,
-        out,
-        &mut std::io::sink(),
-        true,
-        None,
-    )
-}
-#[allow(clippy::too_many_arguments)]
-fn execute_mode(
-    ctx: &Context<'_>,
-    argv: &[OsString],
-    policy: &ProcessPolicy,
-    query: bool,
-    capture: usize,
-    timeout: Option<Duration>,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-    merged: bool,
     on_spawn: Option<&mut dyn FnMut(u32)>,
 ) -> Result<Output> {
     if argv.is_empty() {
@@ -321,7 +303,6 @@ fn execute_mode(
         command.env_clear();
     }
     command.envs(&ctx.env).envs(&policy.env);
-    let merged = merged || policy.merged;
     // Keep stderr in the capsule log, but only stdout can prove a submission.
     let sbatch = !query && Path::new(&argv[0]).file_name() == Some(OsStr::new("sbatch"));
     let mut streams = if policy.inherit_stdio {
@@ -329,7 +310,7 @@ fn execute_mode(
         [None, None]
     } else {
         let (or, ow) = nix::unistd::pipe().map_err(|_| Error::io("pipe"))?;
-        let (er, ew) = if merged && !sbatch {
+        let (er, ew) = if policy.merged && !sbatch {
             (None, ow.try_clone().map_err(|_| Error::io("pipe clone"))?)
         } else {
             let (r, w) = nix::unistd::pipe().map_err(|_| Error::io("pipe"))?;
@@ -450,7 +431,7 @@ fn execute_mode(
                         diagnostics.extend_from_slice(&data[..take]);
                     }
                     if !query && !write_error {
-                        let write = if index == 0 || merged {
+                        let write = if index == 0 || policy.merged {
                             out.write_all(data)
                         } else {
                             err.write_all(data)
@@ -557,18 +538,7 @@ pub fn git(ctx: &Context<'_>, args: &[&str], limit: usize) -> Result<Output> {
     query(ctx, &argv, limit)
 }
 pub fn git_hash(ctx: &Context<'_>, args: &[&str]) -> Result<String> {
-    let argv = std::iter::once(OsString::from("git"))
-        .chain(args.iter().map(OsString::from))
-        .collect::<Vec<_>>();
-    let r = execute(
-        ctx,
-        &argv,
-        true,
-        0,
-        Some(ctx.query_timeout),
-        &mut std::io::sink(),
-        &mut std::io::sink(),
-    )?;
+    let r = git(ctx, args, 0)?;
     if r.code != 0 {
         return Err(Error::io("git diff query failed"));
     }

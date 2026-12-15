@@ -64,14 +64,10 @@ pub fn from_context(value: &oms_context::Json) -> Value {
 pub(crate) fn query(ctx: &Context<'_>, command: &[&str]) -> Result<Vec<u8>> {
     let native =
         oms_command_runs::Context::new(&ctx.cwd, ctx.interrupted).map_err(|e| error(e.code, e))?;
-    let output = oms_command_runs::process::execute(
+    let output = oms_command_runs::process::query(
         &native,
         &command.iter().map(OsString::from).collect::<Vec<_>>(),
-        true,
         storage::MAX_FILE,
-        Some(Duration::from_secs(30)),
-        &mut std::io::sink(),
-        &mut std::io::sink(),
     )
     .map_err(|e| error(e.code, e))?;
     require(
