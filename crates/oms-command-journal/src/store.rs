@@ -2132,7 +2132,7 @@ fn prune_stale_markdown(dir: &Path, keep_periods: &[String]) -> Result<(), Strin
 }
 
 fn distill_normalized_text(text: &str) -> String {
-    crate::unicode::casefold(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+    oms_context::casefold(&text.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn distill_memory_keys(text: &str) -> BTreeSet<&str> {

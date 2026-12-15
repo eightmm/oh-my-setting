@@ -19,8 +19,6 @@ pub mod index;
 pub(crate) mod panel;
 #[path = "project_sqlite.rs"]
 mod sqlite;
-#[path = "project_unicode.rs"]
-mod unicode;
 #[path = "project_visual.rs"]
 pub(crate) mod visual;
 

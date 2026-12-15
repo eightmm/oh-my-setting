@@ -202,7 +202,7 @@ fn match_position(text: &str, folded_needle: &str) -> Option<usize> {
             .windows(folded_needle.len())
             .position(|part| part.eq_ignore_ascii_case(folded_needle.as_bytes()))
     } else {
-        let folded = crate::unicode::casefold(text);
+        let folded = oms_context::casefold(text);
         folded
             .find(folded_needle)
             .map(|byte| folded[..byte].chars().count())
@@ -252,7 +252,7 @@ pub fn run_recorded_search(
     let mut unread = 0;
     let mut out_of_time = false;
     let mut overflow = false;
-    let needle = crate::unicode::casefold(query);
+    let needle = oms_context::casefold(query);
     for (index, file) in files.iter().enumerate() {
         if started.elapsed().as_secs_f64() > TIME_BUDGET_SECS {
             out_of_time = true;

@@ -30,8 +30,8 @@ pub fn write(state: &Path, graph: &Value) -> Result<()> {
                     s(node, "name"),
                     s(node, "language"),
                     s(&node["metadata"], "qualname"),
-                    super::unicode::casefold(s(node, "name")),
-                    super::unicode::casefold(s(&node["metadata"], "qualname")),
+                    oms_context::casefold(s(node, "name")),
+                    oms_context::casefold(s(&node["metadata"], "qualname")),
                     node.to_string()
                 ])?;
             }
@@ -151,7 +151,7 @@ impl ReadGraph for Connection {
             rows(
                 self,
                 "SELECT data FROM nodes WHERE (fold_name=?1 OR fold_qualname=?1) AND kind IN ('class','function','method','symbol') ORDER BY id",
-                &super::unicode::casefold(name),
+                &oms_context::casefold(name),
             )
         } else {
             rows(
