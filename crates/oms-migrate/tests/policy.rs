@@ -96,7 +96,7 @@ fn rust_suppressions_must_be_typed_outside_literals_and_fixture_directories() {
     assert_eq!(
         found,
         [
-            "crates/x/src/y.rs:1: #![allow(dead_code)] suppresses lints for the whole module; move dead_code gating to the item, or add the path to MODULE_ALLOW_PATHS with review",
+            "crates/x/src/y.rs:1: #![allow(dead_code)] suppresses lints for the whole module; move dead_code gating to the item",
             "crates/x/src/y.rs:2: #[allow(clippy::all)] silences the clippy::all lint group; name the specific lint in #[expect(lint, reason = \"...\")]",
             "crates/x/src/y.rs:3: #[cfg_attr(test,expect(unused_mut))] without a reason; add reason = \"...\"",
             "crates/x/src/y.rs:4: #[cfg_attr(test,allow(unused_variables))] allows unused_variables; add a reason-bearing #[expect(unused_variables, reason = \"...\")] or fix the code; extending the allowlist in policy.rs needs review",
@@ -143,16 +143,9 @@ fn rust_suppressions_must_be_typed_outside_literals_and_fixture_directories() {
 
     let listed = "crates/oms-command-panel/src/agy_child_chat.rs";
     let module = "#![cfg_attr(not(test), allow(dead_code))]\n";
-    assert!(source_violations(listed, module).is_empty());
-    let twice = source_violations(listed, &format!("{module}{module}"));
-    assert_eq!(twice.len(), 1);
-    assert!(twice[0].starts_with(&format!(
-        "{listed}:2: #![cfg_attr(not(test),allow(dead_code))] suppresses"
-    )));
-    let other = source_violations(listed, "#![allow(dead_code)]\n");
-    assert_eq!(other.len(), 2, "{other:#?}");
-    assert!(other[0].contains("suppresses lints for the whole module"));
-    assert!(other[1].starts_with(&format!("remove {listed} from MODULE_ALLOW_PATHS")));
+    let violations = source_violations(listed, module);
+    assert_eq!(violations.len(), 1);
+    assert!(violations[0].contains("suppresses lints for the whole module"));
 }
 
 #[test]
@@ -342,10 +335,6 @@ fn source_check_scans_untracked_sources_and_the_root_verify_script() {
     );
     let found = source_check(&root).unwrap();
     let _ = fs::remove_dir_all(&root);
-    let found = found
-        .into_iter()
-        .filter(|line| !line.contains("MODULE_ALLOW_PATHS"))
-        .collect::<Vec<_>>();
     assert!(
         found
             .iter()
