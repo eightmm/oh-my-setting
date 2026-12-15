@@ -118,6 +118,9 @@ impl<'a> Session<'a> {
         Ok(())
     }
     fn reply(&mut self, id: u64) -> Result<Value> {
+        self.read_reply(id, None)
+    }
+    fn read_reply(&mut self, id: u64, acp_method: Option<&str>) -> Result<Value> {
         loop {
             self.check()?;
             if let Some(n) = self.buffer.iter().position(|b| *b == b'\n') {
@@ -136,7 +139,19 @@ impl<'a> Session<'a> {
                         })?;
                     }
                     Ok(Frame::Reply(peer, result)) if peer.as_u64() == Some(id) => {
-                        let value = result.map_err(|_| {
+                        if acp_method == Some("session/close")
+                            && result.is_err_and(|e| e["code"] == -32002)
+                        {
+                            return Ok(json!({}));
+                        }
+                        let value = result.map_err(|e| {
+                            if let Some(method) = acp_method {
+                                let code = e["code"].as_i64().unwrap_or_default();
+                                return r::Error(
+                                    2,
+                                    format!("ACP {method} rejected (code {code}); no prompt sent"),
+                                );
+                            }
                             r::Error(
                                 2,
                                 format!("{} rejected request; response not printed", self.label),
@@ -332,13 +347,108 @@ pub(crate) fn codex_models(binary: &Path, cwd: &Path, flag: &AtomicBool) -> Resu
     r::fail("model catalog exceeds 20 pages")
 }
 
-/// Sends only the ACP v1 `initialize` request: never a session, `authenticate` or prompt.
+// Only resume the disposable session issued on this connection. Never take an
+// ID, model, cwd or permission from a user session or from the probe caller.
+fn check_session(
+    cwd: &Path,
+    caps: &Value,
+    mut request: impl FnMut(&str, Value) -> Result<Value>,
+) -> Result<Value> {
+    let capabilities = &caps["sessionCapabilities"];
+    if !capabilities["close"].is_object() {
+        return r::fail("ACP session check requires advertised close support");
+    }
+    let session = request("session/new", json!({"cwd":cwd,"mcpServers":[]}))?;
+    let id = session["sessionId"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+        .ok_or_else(|| r::Error(2, "invalid ACP probe session identity".into()))?;
+    request("session/close", json!({"sessionId":id}))?;
+    let mut resumed = Value::Null;
+    if capabilities["resume"].is_object() {
+        let reply = request(
+            "session/resume",
+            json!({"sessionId":id,"cwd":cwd,"mcpServers":[]}),
+        )?;
+        request("session/close", json!({"sessionId":id}))?;
+        if reply.get("sessionId").is_some_and(|v| v != id) {
+            return r::fail("ACP probe resume identity mismatch");
+        }
+        resumed = json!(true);
+    }
+    // Category names alone cannot prove account binding, served model or write permissions.
+    let offered = |category: &str| -> Option<bool> {
+        let mut candidates = session["configOptions"]
+            .as_array()?
+            .iter()
+            .filter(|o| o["category"] == category);
+        let option = candidates.next()?;
+        let current = option["currentValue"].as_str()?;
+        if option["type"] != "select" || current.is_empty() || candidates.next().is_some() {
+            return None;
+        }
+        let choices = option["options"].as_array()?;
+        let count = choices
+            .iter()
+            .flat_map(|c| {
+                c["options"]
+                    .as_array()
+                    .map_or(std::slice::from_ref(c), Vec::as_slice)
+            })
+            .filter(|c| c["value"] == current)
+            .count();
+        (count == 1).then_some(true)
+    };
+    Ok(
+        json!({"closed":true,"resumed":resumed,"model_select_advertised":offered("model"),
+        "model_pin_verified":false,"scoped_write_verified":false,"prompt_sent":false}),
+    )
+}
+
+#[test]
+fn disposable_acp_session_is_closed_and_never_prompted() {
+    let mut requests = Vec::new();
+    let caps = json!({"sessionCapabilities":{"close":{},"resume":{}}});
+    let result=check_session(Path::new("/scratch"),&caps,|method,params|{
+        requests.push(method.to_owned());
+        if method=="session/new" {
+            assert_eq!(params,json!({"cwd":"/scratch","mcpServers":[]}));
+            return Ok(json!({"sessionId":"private","configOptions":[{"type":"select","category":"model","currentValue":"private","options":[{"value":"private"}]}]}));
+        }
+        assert_eq!(params["sessionId"],"private");
+        Ok(json!({}))
+    }).unwrap();
+    assert_eq!(
+        requests,
+        [
+            "session/new",
+            "session/close",
+            "session/resume",
+            "session/close"
+        ]
+    );
+    assert_eq!(result["model_select_advertised"], true);
+    assert_eq!(result["resumed"], true);
+    assert!(!result.to_string().contains("private"));
+    assert!(check_session(Path::new("/"), &json!({}), |_, _| unreachable!()).is_err());
+    assert!(
+        check_session(Path::new("/"), &caps, |method, _| Ok(match method {
+            "session/new" => json!({"sessionId":"own"}),
+            "session/resume" => json!({"sessionId":"other"}),
+            _ => json!({}),
+        }))
+        .is_err()
+    );
+}
+
+/// Initialize only by default. No variant authenticates or prompts.
 pub(crate) fn acp_initialize(
     program: &Path,
     args: &[&str],
     cwd: &Path,
     bound: Duration,
     flag: &AtomicBool,
+    session_check: bool,
 ) -> Result<Value> {
     r::check(flag)?;
     let mut command = Command::new(program);
@@ -357,6 +467,18 @@ pub(crate) fn acp_initialize(
     ] {
         if let Some(v) = std::env::var_os(key) {
             command.env(key, v);
+        }
+    }
+    if session_check {
+        // Do not read or change the operator's session database.
+        command.env("HOME", cwd).env("TMPDIR", cwd);
+        for k in [
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+        ] {
+            command.env_remove(k);
         }
     }
     let mut io = Session::start(command, Peer::Acp, bound, flag)?;
@@ -404,10 +526,21 @@ pub(crate) fn acp_initialize(
     }
     let mut supported = result["agentCapabilities"].clone();
     capabilities(&mut supported);
-    Ok(json!({
+    let mut report = json!({
         "protocolVersion":version,
         "reported":{"agentCapabilities":supported,"authMethods":methods,"agentInfo":agent},
-    }))
+    });
+    if session_check {
+        let mut calls = vec!["initialize".to_string()];
+        report["session_check"] = check_session(cwd, &supported, |method, params| {
+            calls.push(method.to_string());
+            let id = calls.len() as u64;
+            io.send(rpc::request(id, method, params))?;
+            io.read_reply(id, Some(method))
+        })?;
+        report["requests"] = json!(calls);
+    }
+    Ok(report)
 }
 
 pub(crate) fn cached(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> {

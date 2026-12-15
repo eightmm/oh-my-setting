@@ -982,13 +982,25 @@ fn acp_probe(paths: &Paths, options: &Options, flag: &AtomicBool) -> Result<crat
     let program = r::find(binary, &paths.cwd)
         .ok_or_else(|| r::Error(2, format!("{binary} is not installed on PATH")))?;
     let scratch = r::Scratch::new()?;
-    let result = crate::mcp_probe::acp_initialize(&program, args, &scratch.0, ACP_BOUND, flag)?;
-    r::json(&json!({
+    let result = crate::mcp_probe::acp_initialize(
+        &program,
+        args,
+        &scratch.0,
+        ACP_BOUND,
+        flag,
+        options.has("--session-check"),
+    )?;
+    let mut report = json!({
         "schema":1,"kind":"oms-doctor-acp-probe","provider":provider,
         "command":std::iter::once(binary).chain(args.iter().copied()).collect::<Vec<_>>(),
         "requests":["initialize"],"bound_seconds":ACP_BOUND.as_secs(),
         "protocolVersion":result["protocolVersion"],"reported":result["reported"],
-    }))
+    });
+    if let Some(observed) = result.get("session_check") {
+        report["session_check"] = observed.clone();
+        report["requests"] = result["requests"].clone();
+    }
+    r::json(&report)
 }
 fn tool_lock(paths: &Paths) -> Result<Vec<Value>> {
     let explicit = std::env::var_os("OH_MY_SETTING_TOOL_LOCK").map(PathBuf::from);
@@ -3523,6 +3535,8 @@ mod tests {
             crate::cli::parse("doctor", &args.iter().map(Into::into).collect::<Vec<_>>()).is_ok()
         };
         assert!(ok(&["--acp-probe", "antigravity", "--json"]));
+        assert!(ok(&["--acp-probe", "agy", "--session-check", "--json"]));
+        assert!(!ok(&["--session-check"]));
         assert!(!ok(&["--acp-probe", "agy", "--mcp"]));
         assert!(!ok(&["--acp-probe", "agy", "--live-models"]));
         assert!(!ok(&["--acp-probe", "agy", "--repo", "."]));
@@ -3557,6 +3571,7 @@ mod tests {
                 &dir,
                 Duration::from_secs(if reply.is_empty() { 1 } else { 30 }),
                 &AtomicBool::new(false),
+                false,
             );
             let elapsed = started.elapsed();
             if !reply.is_empty() {
