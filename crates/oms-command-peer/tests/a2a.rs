@@ -119,6 +119,20 @@ fn discovery_cannot_expand_the_grant_or_redirect_credentials() {
     let card = approved();
     assert!(permitted(&card, 200));
     assert!(!permitted(&card, 302));
+    let mut changed = card.clone();
+    changed["skills"][0]["id"] = json!("other");
+    assert!(!permitted(&changed, 200));
+    let now = Instant::now();
+    let mut revoked = Client::discover(OP, now + Duration::from_secs(1), 200, &card).unwrap();
+    let wire = fixture();
+    assert_eq!(
+        revoked.exchange(now, ("", OP.1), "SendMessage", &wire["send"]),
+        None
+    );
+    assert_eq!(
+        revoked.exchange(now, OP, "SubscribeToTask", &wire["send"]),
+        None
+    );
     for (key, value) in [
         ("url", "https://other.invalid/rpc"),
         ("url", "https://reference.invalid@other.invalid/rpc"),

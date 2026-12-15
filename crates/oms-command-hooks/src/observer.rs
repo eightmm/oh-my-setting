@@ -12,6 +12,8 @@ struct Opportunity {
     at: u64,
     boundary: bool,
     busy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -164,6 +166,7 @@ impl State {
                 key,
                 at: now,
                 busy: None,
+                task: None,
                 boundary: std::mem::take(&mut self.deferred_boundary),
             });
         }
@@ -171,7 +174,12 @@ impl State {
             .retain(|o| now.saturating_sub(o.at) < 7200);
     }
 
+    #[cfg(test)]
     fn tool(&mut self, v: &Value) -> Option<(&'static str, String)> {
+        self.scoped_tool(v, "")
+    }
+
+    fn scoped_tool(&mut self, v: &Value, scope: &str) -> Option<(&'static str, String)> {
         let response = &v["tool_response"];
         let id = text(v, "tool_use_id");
         if id.is_empty()
@@ -216,11 +224,14 @@ impl State {
             && operation.len() == 64
             && operation.bytes().all(|b| b.is_ascii_hexdigit());
         if native_error || tool == "Bash" && !command.is_empty() {
-            let digest = if native_error {
+            let mut digest = if native_error {
                 format!("agy:{operation}")
             } else {
                 hash(command)
             };
+            if !scope.is_empty() {
+                digest = hash(format!("{scope}:{digest}"));
+            }
             if failed {
                 self.opportunities
                     .retain(|o| o.kind != "verification" || o.key != digest);
@@ -347,7 +358,7 @@ impl State {
     }
 
     fn record(&mut self, v: &Value, boundary: bool, view: &Value, now: u64) -> bool {
-        let Some((kind, key)) = self.tool(v) else {
+        let Some((kind, key)) = self.scoped_tool(v, text(view, "taskDigest")) else {
             return false;
         };
         let same_problem = |other: &str| {
@@ -369,19 +380,35 @@ impl State {
         }
         self.opportunities.push(Opportunity {
             kind: kind.into(),
-            key,
             at: now,
             boundary,
             busy: active_roots(view),
+            task: if kind.starts_with("task_") {
+                Some(key.clone())
+            } else {
+                view["taskDigest"].as_str().map(str::to_owned)
+            },
+            key,
         });
         true
     }
 
+    #[cfg(test)]
     fn observe(
         &mut self,
         v: &Value,
         projection: &Value,
         now: u64,
+    ) -> Option<(&'static str, String)> {
+        self.observe_if(v, projection, now, || true)
+    }
+
+    fn observe_if(
+        &mut self,
+        v: &Value,
+        projection: &Value,
+        now: u64,
+        eligible: impl FnOnce() -> bool,
     ) -> Option<(&'static str, String)> {
         self.prepare(projection, now);
         // Process evidence before choosing which single notice to deliver.
@@ -475,7 +502,6 @@ impl State {
                 .as_u64()
                 .zip(projection["limits"]["max_concurrent"].as_u64())
                 .is_some_and(|(total, limit)| total >= limit)
-            || !ready.is_empty()
             || !(tool
                 || restoring
                 || matches!(event(v), "UserPromptSubmit" | "PreInvocation" | "PiContext"))
@@ -491,11 +517,27 @@ impl State {
         }
         let busy = active_roots(projection);
         let index = self.opportunities.iter().position(|o| {
-            pending == 0
-                || (busy.is_some()
-                    && o.busy == busy
-                    && !matches!(o.kind.as_str(), "verification" | "scope_expanded"))
+            // An announced result stays unread. Unknown or delegated scopes
+            // still take precedence over any unrelated-looking command.
+            let distinct = ready.iter().all(|(verb, id, _)| {
+                *verb == "consult"
+                    && o.task.as_deref().is_some_and(|task| {
+                        projection["calls"]
+                            .as_array()
+                            .and_then(|calls| calls.iter().find(|call| call["request_id"] == *id))
+                            .and_then(|call| call["taskDigest"].as_str())
+                            .is_some_and(|prior| prior != task)
+                    })
+            });
+            distinct
+                && (pending == 0
+                    || (busy.is_some()
+                        && o.busy == busy
+                        && !matches!(o.kind.as_str(), "verification" | "scope_expanded")))
         })?;
+        if !eligible() {
+            return None;
+        }
         let opportunity = self.opportunities.remove(index);
         let (kind, reason) = match opportunity.kind.as_str() {
             "scope_expanded" => (
@@ -575,6 +617,10 @@ fn process(v: &Value, repo: &Path, ctx: &Context<'_>, deliver: bool) -> String {
     if projection["enabled"] != true && projection["delegated"].is_null() {
         return String::new();
     }
+    let task = env("OMS_TASK_ID");
+    if identifier(&task, 160) && !task.is_empty() {
+        projection["taskDigest"] = json!(hash(format!("task:{task}")));
+    }
     if projection["awareness"] == false {
         projection["enabled"] = json!(false);
     }
@@ -618,7 +664,9 @@ fn process(v: &Value, repo: &Path, ctx: &Context<'_>, deliver: bool) -> String {
         };
         let now = ctx.snapshot.seconds() as u64;
         let result = if deliver {
-            state.observe(v, &projection, now)
+            state.observe_if(v, &projection, now, || {
+                oms_command_peer::advisory_peer(repo, &projection, sid)
+            })
         } else {
             state.prepare(&projection, now);
             state.record(v, true, &projection, now);
@@ -692,6 +740,63 @@ mod tests {
                 .1
                 .contains("oms consult --result --request-id writer")
         );
+    }
+
+    #[test]
+    fn unavailable_route_does_not_consume_a_nudge_or_block_delivery() {
+        let mut state = State::default();
+        let mut view = policy();
+        for i in 1..=2 {
+            assert!(
+                state
+                    .observe_if(&failure(i), &view, 1, || unreachable!())
+                    .is_none()
+            );
+        }
+        assert!(state.observe_if(&failure(3), &view, 1, || false).is_none());
+        assert!(state.last_nudge.is_none());
+        let prompt = json!({"hook_event_name":"UserPromptSubmit"});
+        view["ready"] = json!(["answer"]);
+        assert_eq!(
+            state
+                .observe_if(&prompt, &view, 2, || unreachable!())
+                .unwrap()
+                .0,
+            "peer_result"
+        );
+        view["ready"] = json!([]);
+        assert_eq!(
+            state.observe_if(&prompt, &view, 3, || true).unwrap().0,
+            "repeated_failure"
+        );
+    }
+
+    #[test]
+    fn announced_unread_result_only_yields_to_a_distinct_task() {
+        for prior in [Some("old"), Some("new"), None] {
+            let mut state = State {
+                last_nudge: Some(0),
+                ..Default::default()
+            };
+            let mut view = policy();
+            view["ready"] = json!(["q1"]);
+            view["calls"] =
+                json!([{"request_id":"q1","taskDigest":prior.map(|t| hash(format!("task:{t}")))}]);
+            view["taskDigest"] = json!(hash("task:new"));
+            let prompt = json!({"hook_event_name":"UserPromptSubmit"});
+            assert_eq!(state.observe(&prompt, &view, 1).unwrap().0, "peer_result");
+            for i in 1..=3 {
+                assert!(state.observe(&failure(i), &view, 2 + i as u64).is_none());
+            }
+            let mut state: State =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            assert_eq!(
+                state.observe(&prompt, &view, 601).map(|p| p.0),
+                (prior == Some("old")).then_some("repeated_failure")
+            );
+            assert!(state.observe(&failure(4), &view, 1300).is_none());
+            assert_eq!(state.announced.len(), 1);
+        }
     }
 
     #[test]

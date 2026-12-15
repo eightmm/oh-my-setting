@@ -15870,6 +15870,7 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         };
         assert!(!status().to_string().contains(&a));
         let old = detail("q1");
+        assert!(old.get("evidence_ref").is_none());
         assert_eq!(old["revision"]["basis"], a);
         assert_eq!(old["revision"]["head"], b);
         assert_eq!(old["revision"]["comparison"], "changed");
@@ -15895,6 +15896,10 @@ fn native_worker_asks_one_peer_and_finishes_the_same_task() {
         assert_eq!(checked(read(q2)).trim(), "B answer");
         assert_eq!(checked(read(q2)).trim(), "B answer");
         assert_eq!(status()["collaboration"]["unread"], 0);
+        let reference = detail("q1")["evidence_ref"].as_str().unwrap().to_owned();
+        assert_eq!(reference.len(), 69);
+        assert_eq!(detail("q1")["evidence_ref"], reference);
+        assert_ne!(detail(q2)["evidence_ref"], reference);
         assert_ne!(submit_at("q4").0, 0);
         assert_eq!(count() - before, 2);
         assert_eq!(status()["charged"], 2);

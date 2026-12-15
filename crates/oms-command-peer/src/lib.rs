@@ -12,7 +12,7 @@ macro_rules! cached_regex {
 
 pub mod acp;
 mod auto_consult;
-pub use auto_consult::{collaboration, consultation_revision};
+pub use auto_consult::{advisory_peer, collaboration, consultation_revision};
 
 // Each transport must verify its own terminal evidence before mapping the exit.
 fn peer_exit(code: i64) -> &'static str {

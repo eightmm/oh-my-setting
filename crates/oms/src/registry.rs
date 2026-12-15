@@ -21,7 +21,7 @@ An interactive session uses its native tools and permissions. Collaboration
 and managed workflows are optional.
 "#;
 
-const FRONTDOOR: &str = "# Daily work\npanel\ninbox\nagent-plan\njournal\n# Collaboration and delivery\nconsult\npeer-delegate\npeer-review\nland\n# Setup and maintenance\ninit\nstatus\ndoctor\nupdate\nuninstall";
+const FRONTDOOR: &str = "# Daily work\npanel\ninbox\njournal\n# Collaboration and delivery\nconsult\npeer-delegate\npeer-review\nland\n# Setup and maintenance\ninit\nstatus\ndoctor\nupdate\nuninstall";
 
 const DESCRIPTIONS: &[(&str, &str)] = &[
     (
@@ -444,9 +444,10 @@ mod tests {
         let front = std::str::from_utf8(&front).unwrap();
         assert_eq!(
             front.lines().filter(|line| !line.ends_with(':')).count(),
-            13
+            12
         );
         for advanced in [
+            "agent-plan",
             "autopilot",
             "harness",
             "state",

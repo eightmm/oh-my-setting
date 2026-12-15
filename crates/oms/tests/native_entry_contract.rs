@@ -11009,6 +11009,7 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     };
     let detail = |id: &str| read_task(&["consult", "--auto-status", "--request-id", id]);
     let original = detail("first");
+    assert!(original.get("evidence_ref").is_none());
     assert_eq!(original["revision"]["basis"], base);
     assert_eq!(original["revision"]["head"], newer);
     assert_eq!(original["revision"]["comparison"], "changed");
@@ -11032,6 +11033,40 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
         "Compare the two parsers."
     );
     assert_eq!(status()["collaboration"]["calls"][0]["acknowledged"], true);
+    let retrieved = detail("first");
+    let reference = retrieved["evidence_ref"].as_str().unwrap();
+    let evidence = f.repo.join(".oms/parser-check.md");
+    std::fs::write(&evidence, "Both parsers agreed on the failing input.").unwrap();
+    let journal = f.repo.join(".oms/work-journal/events.jsonl");
+    for _ in 0..2 {
+        assert_eq!(detail("first")["evidence_ref"], reference);
+        f.ok(&[
+            "journal",
+            "observe",
+            "--repo",
+            ".",
+            "--source-type",
+            "handoff",
+            "--source-file",
+            evidence.to_str().unwrap(),
+            "--operation-id",
+            reference,
+            "--outcome",
+            "Parser check passed",
+            "--verification-status",
+            "passed",
+            "--decision",
+            "rejected",
+            "--occurred-at",
+            "2026-12-15T00:00:00Z",
+        ]);
+    }
+    let rows = std::fs::read_to_string(journal).unwrap();
+    let mut decisions = rows.lines().filter(|line| line.contains(reference));
+    let decision = decisions.next().expect("linked journal decision");
+    assert!(decision.contains("rejected") && decision.contains("passed"));
+    assert!(!decision.contains("Compare the two parsers."));
+    assert!(decisions.next().is_none());
     assert_eq!(
         status()["collaboration"]["calls"][0]["delivery"],
         "received"
