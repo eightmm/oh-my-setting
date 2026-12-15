@@ -2692,15 +2692,13 @@ impl oms_command_state::HostServices for ControlServices<'_> {
                 crate::services_runtime::RuntimeServices::new(self.interrupted, &self.source)
                     .map_err(|e| state_err(2, e))?;
             let roots = oms_runtime::Services::resolve_roots(&services, repo, repo.as_os_str())?;
-            let mut runtime = oms_runtime::storage::Runtime::open(
-                &roots.execution_repo,
-                &roots.state_repo,
+            oms_runtime::storage::Runtime::snapshot_envelope(
+                &roots,
+                repo,
                 &self.source,
                 &services,
                 interrupted,
-            )?;
-            runtime.cwd = repo.to_path_buf();
-            oms_runtime::projection::envelope(&runtime)
+            )
         })())
     }
     /// Scoped to the exact repository (`--repo`) and run with the full native

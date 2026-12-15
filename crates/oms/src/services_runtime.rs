@@ -1467,23 +1467,27 @@ impl oms_runtime::Services for RuntimeServices<'_> {
     /// An unborn or detached HEAD yields an empty head or branch, as the task
     /// verifier does; the worktree fingerprint is the task verifier's own.
     fn repository_view(&self, repo: &Path) -> oms_command_plan::Result<RepositoryView> {
-        let head = self
-            .git_text(repo, &["rev-parse", "HEAD"])?
-            .unwrap_or_default();
-        let branch = self
-            .git_text(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
-            .unwrap_or_default();
-        let worktree_state =
+        let mut view = self.repository_identity(repo)?;
+        view.worktree_state =
             oms_command_task::state_fingerprint(repo, self.cancel()).map_err(|e| {
                 oms_command_plan::Error {
                     code: e.code,
                     message: String::from_utf8_lossy(&e.message).into_owned(),
                 }
             })?;
+        Ok(view)
+    }
+    fn repository_identity(&self, repo: &Path) -> oms_command_plan::Result<RepositoryView> {
+        let head = self
+            .git_text(repo, &["rev-parse", "HEAD"])?
+            .unwrap_or_default();
+        let branch = self
+            .git_text(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])?
+            .unwrap_or_default();
         Ok(RepositoryView {
             head,
             branch,
-            worktree_state,
+            worktree_state: String::new(),
         })
     }
     fn resolve_revision(

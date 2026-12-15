@@ -93,6 +93,51 @@ impl Drop for Fixture {
 struct Native;
 
 #[test]
+fn envelope_pins_shared_bindings_before_selecting_a_git_view() {
+    use oms_runtime::storage::Runtime;
+    struct Probe(PathBuf);
+    impl Services for Probe {
+        fn repository_identity(&self, _: &Path) -> Result<RepositoryView> {
+            // An append during this read belongs to the next snapshot.
+            std::fs::write(&self.0, b"invalid\n").unwrap();
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o600)).unwrap();
+            Ok(RepositoryView {
+                branch: "identity".into(),
+                ..Default::default()
+            })
+        }
+        fn repository_view(&self, _: &Path) -> Result<RepositoryView> {
+            Ok(RepositoryView {
+                branch: "full".into(),
+                ..Default::default()
+            })
+        }
+    }
+    let source = Fixture::new();
+    let state = Fixture::new();
+    let roots = RuntimeRoots {
+        execution_repo: source.0.clone(),
+        state_repo: state.0.clone(),
+    };
+    let probe = Probe(state.0.join(".oms/evidence/bindings.jsonl"));
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(probe.0.parent().unwrap())
+        .unwrap();
+    let stop = AtomicBool::new(false);
+    let read = || Runtime::snapshot_envelope(&roots, &source.0, &source.0, &probe, &stop);
+    assert_eq!(read().unwrap().get("repo").text("branch"), "identity");
+    assert!(read().is_err());
+    std::fs::write(&probe.0, b"{}\n").unwrap();
+    assert_eq!(read().unwrap().get("repo").text("branch"), "full");
+    std::fs::remove_file(&probe.0).unwrap();
+    let rt = Runtime::open(&source.0, &state.0, &source.0, &probe, &stop).unwrap();
+    assert_eq!(rt.repository.branch, "full");
+}
+
+#[test]
 fn artifact_resolution_replay_keeps_source_and_ordinal_boundaries() {
     use serde_json::json;
     let target = json!({
