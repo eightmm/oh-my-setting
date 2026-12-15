@@ -2524,10 +2524,21 @@ fn adaptive_hook_replays_only_real_events_and_addresses_the_originating_session(
     use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
     let name = "adaptive_hook_replays_only_real_events_and_addresses_the_originating_session";
     let home = TempDir::new("observer-home");
+    let bin = home.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let provider = bin.join("claude");
+    fs::write(&provider, "#!/bin/sh\n: > \"$HOME/ran-provider\"\nexit 1\n").unwrap();
+    fs::set_permissions(&provider, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
     if !clean_env_child(
         name,
         &[
             ("HOME", home.path().join("private").to_str().unwrap()),
+            ("PATH", path.to_str().unwrap()),
+            ("OMS_AGENT", "codex"),
             ("OMS_PANEL_MAIN_ATTEMPT", "att-observer"),
             ("OMS_PANEL_SESSION", "oms-observer"),
             ("OMS_WORK_JOURNAL", "0"),
@@ -2565,9 +2576,19 @@ fn adaptive_hook_replays_only_real_events_and_addresses_the_originating_session(
     fs::create_dir_all(&store).unwrap();
     strip_group_world_write(&fixture_home);
     let path = store.join(format!("{fingerprint:x}.json"));
-    let mut grant = json!({"id":"fixture","enabled":true,"targets":["claude","codex"],"max_calls":1,"calls":[]});
+    let mut grant = json!({"id":"fixture","enabled":true,"targets":["claude:model=claude-fixture:account=default"],"max_calls":1,"calls":[]});
     fs::write(&path, grant.to_string()).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    // No eligible pinned account. The provider must never run to find out.
+    for i in 1..=3 {
+        assert_eq!(
+            harness(&tmp, "telemetry-hook", &signal("no-account", i)),
+            (0, String::new())
+        );
+    }
+    let account = fixture_home.join(".claude");
+    fs::create_dir(&account).unwrap();
+    fs::set_permissions(&account, fs::Permissions::from_mode(0o700)).unwrap();
     for (i, expect) in [(1, false), (2, false), (2, false), (3, true), (4, false)] {
         let (code, out) = harness(&tmp, "telemetry-hook", &signal("codex", i));
         assert_eq!(code, 0);
@@ -2669,6 +2690,7 @@ fn adaptive_hook_replays_only_real_events_and_addresses_the_originating_session(
     assert!(prompt(&tmp).contains("req-42"));
     assert!(prompt(&tmp).is_empty());
     let events = fs::read_to_string(repo.join(".oms/hooks/events.jsonl")).unwrap();
+    assert!(!fixture_home.join("ran-provider").exists());
     assert_eq!(events.matches("collaboration_opportunity").count(), 8);
     for item in ["req-42", "sensitive-name", "untrusted response"] {
         assert!(!events.contains(item));
