@@ -57,7 +57,7 @@ OMS는 native-first, protocol-agnostic, 사용자 소유 runtime이다.
 | MCP Apps | [ext-apps](https://modelcontextprotocol.io/extensions/apps/overview) | Partially. `ui://oms/conversation-panel/v52.html`, home v2, project-graph v2. 이전 URI, vendor metadata와 bridge 유지. UI extension 협상 미제공 | regression-test [panel.rs](../crates/oms-mcp-server/src/panel.rs), [offline_graph.cjs](../crates/oms-command-graph/tests/offline_graph.cjs) | live host 미확인 | 과거 URI 읽기 유지 |
 | MCP Streamable HTTP·authorization | 2026-07-28 core, OAuth 2.1 draft-13 pin ([transport](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http)) | Unsupported·Not applicable: stdio 전용, 원격은 `ssh -T` | code [`mcp_config.json`](../plugins/oms-app/mcp_config.json) | — | P3 listener·OAuth 경계 |
 | A2A | [v1.0.1](https://a2a-protocol.org/latest/specification/) | Partial. 로컬 JSON-RPC 텍스트 SendMessage, GetTask, CancelTask 지원. Agent Card는 시험 전용 | protocol-contract [공식 HelloWorld와 fixture](NATIVE-PROTOCOLS.md) | 미확인 | 외부 대상과 승인 전까지 보류 |
-| ACP | [초기화 v1](https://agentclientprotocol.com/protocol/v1/initialization) | Partially. `oms doctor --acp-probe` 초기화와 `OMS_PROVIDER_ACP=agy` 읽기 전용 실행 | regression-test [acp.rs](../crates/oms-command-peer/src/acp.rs), [실행 제약](NATIVE-PROTOCOLS.md) | agy 과거 관측, Gemini CLI는 문서 | 쓰기·재개·모델 지정 미지원 |
+| ACP | [초기화 v1](https://agentclientprotocol.com/protocol/v1/initialization) | Partially. `oms doctor --acp-probe` 초기화와 `OMS_PROVIDER_ACP=agy` 읽기 전용 실행 | regression-test [acp.rs](../crates/oms-command-peer/src/acp.rs), [실행 제약](NATIVE-PROTOCOLS.md) | agy 1.5.31 초기화 확인, Gemini CLI는 문서 | 쓰기·재개·모델 지정 미지원 |
 | Open Responses | spec 2026-04-24 "Current", 성숙도 표기 없음, LF Projects ([site](https://www.openresponses.org/)) | Partially: 실험 loopback gateway가 `/v1/responses` 전달·`/v1/messages` 번역. Stateless, chunked 거절, upstream 오류를 자체 error로 교체 | code [`gateway.rs:254-273, 364-440`](../crates/oms-command-providers-skills/src/gateway.rs), [`messages.rs`](../crates/oms-command-providers-skills/src/messages.rs); 시험 없음 | Pi가 `openai-responses`로 gateway 소비; provider 지원은 로고뿐 | P1 fake Backend 시험 |
 | AG-UI | 1.0 stable·frozen, 2026-09-30 공지; MIT, CopilotKit ([docs](https://docs.ag-ui.com/)) | Unsupported(원천 데이터만, §4.4) | — | agy 1st-party adopter; Claude Agent SDK community; Cx·CC·Pi 미기재 | P2 canonical projection 뒤 |
 | A2UI | v1.0 stable, 2026-11-11 ([site](https://a2ui.org/)) | Unsupported. A2UI renderer 없음 | — | MCP Apps 경유만 | P3 |
@@ -270,8 +270,8 @@ OMS가 관측한 호출 관계만 표시한다. AG-UI event stream과 JSON Patch
 
 ## 8. 미검증 항목과 남은 불확실성
 
-- 공식 MCP 서버 검사와 A2A TCK는 [일부 시나리오와 검증기](NATIVE-PROTOCOLS.md)를 사용했다.
-  Tasks 공식 JSON Schema도 부분 검증했다. 전체 적합성 시험과 Open Responses compliance는 **NOT_RUN**이다.
+- 공식 MCP 서버 전체 시나리오에서 미지원 기능 등 25건이 실패했다. [검사 결과와 A2A TCK 부분 검증](NATIVE-PROTOCOLS.md)을 참고한다.
+  Tasks 공식 JSON Schema도 부분 검증했다. 전체 Tasks·A2A 적합성 시험과 Open Responses compliance는 **NOT_RUN**이다.
 - 실제 host에서의 MCP Apps 렌더링, 기존 프로세스를 유지한 채 호스트 세션만 바꾸는 경우의 귀속,
   ACP의 실계정 모델 고정·사용량·세션 재개는 미확인이다.
 - 감독되지 않는 기존 프로세스는 `tasks/cancel`을 접수해도 계속 실행될 수 있다. `tasks/get`에서 종료를 확인한다.

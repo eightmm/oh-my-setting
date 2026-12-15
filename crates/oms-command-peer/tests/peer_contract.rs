@@ -1438,11 +1438,13 @@ fn project_auto_consult_replays_one_read_only_native_call() {
         ));
         return;
     }
+    let sample = std::env::var("OMS_A2A_CAPTURE").unwrap_or_default();
     provider_isolated_with_env(
         NAME,
         "private",
         &[
             ("OMS_OPERATION_ID", "op"),
+            ("OMS_A2A_CAPTURE", &sample),
             ("OMS_PLAN_LEASE_ID", "lease"),
             ("OMS_TASK_ID", "task"),
         ],
@@ -1667,7 +1669,7 @@ fn project_auto_consult_replays_one_read_only_native_call() {
             assert_ne!(run(&request).0, 0);
             assert_eq!(probe.calls.lock().unwrap().len(), 2);
 
-            // The fake CLI can return only the recorded greeting, after the real
+            // The fake CLI can return only the reference greeting, after the real
             // checkout grant charged this operation. No grant enables a network route.
             struct Reference<'a>(&'a Path, AtomicU64);
             impl Executor for Reference<'_> {
@@ -1696,18 +1698,28 @@ fn project_auto_consult_replays_one_read_only_native_call() {
                         charged["operation_id"].as_str().unwrap(),
                         charged["request_id"].as_str().unwrap(),
                     );
-                    let mut wire = reference::fixture();
-                    wire["card"]["supportedInterfaces"][0]["url"] = reference::PIN.into();
                     let now = std::time::Instant::now();
+                    let wire = if std::env::var("OMS_A2A_CAPTURE").unwrap().is_empty() {
+                        let mut wire = reference::fixture();
+                        wire["card"]["supportedInterfaces"][0]["url"] = reference::PIN.into();
+                        wire
+                    } else {
+                        reference::capture()
+                    };
                     let mut peer =
                         Client::discover(binding, now + request.timeout, 200, &wire["card"])
                             .unwrap();
                     assert_eq!(
-                        peer.exchange(now, binding, "SendMessage", &wire["send"]),
+                        peer.exchange(
+                            std::time::Instant::now(),
+                            binding,
+                            "SendMessage",
+                            &wire["send"]
+                        ),
                         Some(Pending)
                     );
                     let Some(Completed(Some(text))) =
-                        peer.exchange(now, binding, "GetTask", &wire["get"])
+                        peer.exchange(std::time::Instant::now(), binding, "GetTask", &wire["get"])
                     else {
                         panic!("missing reference artifact")
                     };
