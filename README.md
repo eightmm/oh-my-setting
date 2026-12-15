@@ -68,7 +68,7 @@ oms uninstall    # Remove managed links and restore backed-up config files
 
 The goal of oh-my-setting is one project panel that follows you between agents. The Rust runtime keeps the project state (goal, plan, attempts, reviews, usage) and reads Git and GitHub status live, and every host draws its view from OMS instead of keeping its own copy. In the terminal, `oms panel --layout split` opens the Board with Main selection and switching, provider overview, quota, and the results reader ([In the terminal](#in-the-terminal) · [guide](docs/TERMINAL-PANEL.md)). Agent apps receive the panel from `oms mcp-server` as an MCP App, and the Claude Code pane reads OMS on the same machine.
 
-`oms --version` prints the release shared by the runtime and bundled plugins, while the panel resource suffix (for example, `v38`) identifies cached UI content. Hooks and panel plugins are independent, so projects can use the panel without enabling hooks.
+`oms --version` prints the release shared by the runtime and bundled plugins, while the panel resource suffix identifies cached UI content. Hooks and panel plugins are independent, so projects can use the panel without enabling hooks.
 
 ### Plugins and integrations
 
@@ -171,6 +171,33 @@ Failed and cancelled calls count toward the limit. `oms consult --disable-auto`
 stops new automatic calls and requests cancellation of background calls.
 Explicit Plan, review and publication workflows retain their own checks.
 See [native collaboration](docs/NATIVE-COLLABORATION.md) for limits and recovery.
+
+To record a proposed consultation locally without calling a provider, use
+`--observe-auto`. Repeating the same proposal with the same ID returns the saved record.
+
+```bash
+oms consult --observe-auto --request-id trial-1 --to claude --reason conflicting-evidence
+```
+
+### Testing A2A offline
+
+OMS tests Agent2Agent (A2A) 1.0.1 using a [recorded HelloWorld exchange](crates/oms-command-peer/tests/hello-world-v1.json)
+and simulated failures. **OMS cannot connect to external A2A agents yet.**
+
+Run these tests from the OMS repository root with the [pinned Rust toolchain](rust-toolchain.toml).
+If dependencies are missing, run `cargo fetch --locked` once while online.
+The tests need no provider account, checkout grant or running server.
+
+```bash
+cargo test --locked --offline -p oms-command-peer --test a2a
+cargo test --locked --offline -p oms-command-peer --test peer_contract \
+  project_auto_consult_replays_one_read_only_native_call -- --exact
+```
+
+- **`a2a` (4 passed)** checks the Agent Card, `SendMessage` and `GetTask`. It also simulates a lost `CancelTask` reply and checks that recovery queries the original task without resubmitting it.
+- **`peer_contract` (1 passed)** checks that two submissions to OMS with the same request ID return the same greeting. The mock CLI runs once and uses one call from a temporary grant.
+
+See [protocol tests and limitations](docs/NATIVE-PROTOCOLS.md) for the reference exchange and the scope of MCP Tasks, ACP and A2A.
 
 ## Repository structure
 

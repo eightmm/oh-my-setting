@@ -68,7 +68,7 @@ oms uninstall    # 관리 링크 정리 및 백업된 기존 설정 복원
 
 oh-my-setting의 목표는 어느 에이전트에서 일하든 따라오는 하나의 프로젝트 패널입니다. Rust 런타임이 프로젝트 상태(목표, 계획, 시도, 리뷰, 사용량)를 관리하고 Git·GitHub 상태는 그때그때 읽으며, 모든 호스트는 따로 사본을 두지 않고 OMS에서 화면을 그립니다. 터미널에서는 `oms panel --layout split`으로 Main 선택·전환, provider 개요, 쿼터, 결과 리더를 갖춘 전체 Board를 엽니다([터미널에서](#터미널에서) · [안내](docs/TERMINAL-PANEL.md)). 에이전트 앱은 `oms mcp-server`에서 MCP App으로 패널을 받고, Claude Code pane은 같은 머신의 OMS를 직접 읽습니다.
 
-`oms --version`으로 런타임과 기본 제공 플러그인의 공통 릴리스 번호를 확인할 수 있으며, 패널 리소스 이름 끝의 `v38` 같은 표기는 화면 캐시를 구분합니다. 훅과 패널 플러그인은 별도로 동작하므로 훅을 켜지 않아도 패널을 사용할 수 있습니다.
+`oms --version`으로 런타임과 기본 제공 플러그인의 공통 릴리스 번호를 확인할 수 있으며, 패널 리소스 이름 끝의 버전 번호는 화면 캐시를 구분합니다. 훅과 패널 플러그인은 별도로 동작하므로 훅을 켜지 않아도 패널을 사용할 수 있습니다.
 
 ### 플러그인과 연동
 
@@ -179,6 +179,26 @@ Plan 작업, 검토, 게시 절차에는 각각의 검사를 그대로 적용합
 ```bash
 oms consult --observe-auto --request-id trial-1 --to claude --reason conflicting-evidence
 ```
+
+### A2A 오프라인 테스트
+
+OMS는 [HelloWorld 예제의 요청·응답 기록](crates/oms-command-peer/tests/hello-world-v1.json)을 재생하고
+오류 상황을 모의해 Agent2Agent(A2A) 1.0.1을 테스트합니다. **외부 A2A 에이전트에 직접 연결하는 기능은 아직 지원하지 않습니다.**
+
+OMS 저장소 루트에서 [지정된 Rust 버전](rust-toolchain.toml)으로 실행합니다.
+의존성이 캐시에 없으면 온라인에서 `cargo fetch --locked`를 먼저 한 번 실행합니다.
+공급자 계정, 체크아웃 승인, 실행 중인 서버는 필요 없습니다.
+
+```bash
+cargo test --locked --offline -p oms-command-peer --test a2a
+cargo test --locked --offline -p oms-command-peer --test peer_contract \
+  project_auto_consult_replays_one_read_only_native_call -- --exact
+```
+
+- **`a2a` (4 passed)** — Agent Card와 `SendMessage`, `GetTask`의 응답을 검증합니다. `CancelTask` 응답이 유실된 상황을 재현해 작업을 다시 제출하지 않고 원래 작업을 조회하는지도 확인합니다.
+- **`peer_contract` (1 passed)** — OMS에 같은 요청 ID를 두 번 보내면 같은 인사말을 돌려줍니다. 이때 모의 CLI가 한 번만 실행되고 임시 승인 한도에서 한 번만 차감되는지 확인합니다.
+
+HelloWorld에서 확인한 동작과 MCP Tasks, ACP, A2A의 지원 범위는 [프로토콜 검증 문서](docs/NATIVE-PROTOCOLS.md)에 정리했습니다.
 
 ## 저장소 구조
 
