@@ -1774,6 +1774,17 @@ fn failure_ledger_list_warns_when_invalid_rows_are_skipped() {
     let (code, out, err) = list(false);
     assert_eq!((code, err.as_str()), (0, ""));
     assert!(out.contains("okfp"), "{out}");
+    let other = fixture_with_ledger(None).unwrap();
+    let (code, bytes, _) = run_with_host(
+        "fail-ledger",
+        &args(&["--repo", other.path().to_str().unwrap(), "list"]),
+        repo.path(),
+        &AtomicBool::new(false),
+        &mut Dummy,
+        &CustomHost { plan: GroupPlan },
+    );
+    assert_eq!(code, 0);
+    assert!(!String::from_utf8_lossy(&bytes).contains("okfp"));
 
     seed_rows(bad);
     let (code, out, err) = list(false);
