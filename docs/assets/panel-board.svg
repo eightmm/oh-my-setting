@@ -1,112 +1,173 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1300" height="752" viewBox="0 0 1300 752" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;DejaVu Sans Mono&quot;, monospace">
-<rect width="100%" height="100%" rx="14" fill="#11151c"/>
-<path d="M14 0h1272a14 14 0 0 1 14 14v34H0V14A14 14 0 0 1 14 0z" fill="#252b36"/>
-<circle cx="22" cy="23" r="5" fill="#f07178"/><circle cx="40" cy="23" r="5" fill="#ffcb6b"/><circle cx="58" cy="23" r="5" fill="#c3e88d"/>
-<text xml:space="preserve" x="606" y="28" fill="#c6d0e0" font-family="sans-serif" font-size="13" style="white-space: pre">Panel Board</text>
-<text xml:space="preserve" x="20" y="62" font-size="15px" style="white-space: pre" fill="#ffaf5f" font-weight="700">OMS</text>
-<text xml:space="preserve" x="47" y="62" font-size="15px" style="white-space: pre" fill="#8a8a8a"> · </text>
-<text xml:space="preserve" x="74" y="62" font-size="15px" style="white-space: pre" fill="#c6d0e0" font-weight="700">webapp</text>
-<text xml:space="preserve" x="731" y="62" font-size="15px" style="white-space: pre" fill="#87d7ff">0/4 verified · 1 running · 1 review · 2 attention</text>
-<text xml:space="preserve" x="1190" y="62" font-size="15px" style="white-space: pre" fill="#8a8a8a">[Overview]</text>
-<text xml:space="preserve" x="20" y="80" font-size="15px" style="white-space: pre" fill="#c6d0e0">Weekly left · Codex — │ Claude — │ AGY —</text>
-<text xml:space="preserve" x="20" y="98" font-size="15px" style="white-space: pre" fill="#d0d0d0">Goal: Ship reliable request validation</text>
-<text xml:space="preserve" x="965" y="98" font-size="15px" style="white-space: pre" fill="#87d7ff">▕░░░░░░░░░░▏ 0/4 verified · 1 stale</text>
-<text xml:space="preserve" x="20" y="116" font-size="15px" style="white-space: pre" fill="#585858">╭─ </text>
-<rect x="47" y="102" width="108" height="18" fill="#ffd787"/>
-<text xml:space="preserve" x="47" y="116" font-size="15px" style="white-space: pre" fill="#000000" font-weight="700">Overall Main</text>
-<text xml:space="preserve" x="164" y="116" font-size="15px" style="white-space: pre" fill="#585858">───────────────────────────────────────────────────────────────────────────────────────────────</text>
-<text xml:space="preserve" x="1028" y="116" font-size="15px" style="white-space: pre" fill="#8a8a8a">working · </text>
-<text xml:space="preserve" x="1118" y="116" font-size="15px" style="white-space: pre" fill="#ffd787" font-weight="700">[s Switch Main]</text>
-<text xml:space="preserve" x="1253" y="116" font-size="15px" style="white-space: pre" fill="#585858"> ─╮</text>
-<text xml:space="preserve" x="20" y="134" font-size="15px" style="white-space: pre" fill="#c6d0e0">│</text>
-<rect x="38" y="120" width="153" height="18" fill="#303030"/>
-<text xml:space="preserve" x="38" y="134" font-size="15px" style="white-space: pre" fill="#ffaf5f" font-weight="700">▸ Codex · gpt-5.4</text>
-<rect x="191" y="120" width="27" height="18" fill="#303030"/>
-<text xml:space="preserve" x="191" y="134" font-size="15px" style="white-space: pre" fill="#8a8a8a"> · </text>
-<rect x="218" y="120" width="288" height="18" fill="#303030"/>
-<text xml:space="preserve" x="218" y="134" font-size="15px" style="white-space: pre" fill="#d0d0d0">Ship reliable request validation</text>
-<rect x="506" y="120" width="657" height="18" fill="#303030"/>
-<text xml:space="preserve" x="506" y="134" font-size="15px" style="white-space: pre" fill="#c6d0e0">                                                                         </text>
-<rect x="1163" y="120" width="99" height="18" fill="#303030"/>
-<text xml:space="preserve" x="1163" y="134" font-size="15px" style="white-space: pre" fill="#8a8a8a">      — tok</text>
-<text xml:space="preserve" x="1271" y="134" font-size="15px" style="white-space: pre" fill="#585858">│</text>
-<text xml:space="preserve" x="20" y="152" font-size="15px" style="white-space: pre" fill="#c6d0e0">│</text>
-<text xml:space="preserve" x="38" y="152" font-size="15px" style="white-space: pre" fill="#8a8a8a">Checkout unknown</text>
-<text xml:space="preserve" x="1271" y="152" font-size="15px" style="white-space: pre" fill="#585858">│</text>
-<text xml:space="preserve" x="20" y="170" font-size="15px" style="white-space: pre" fill="#c6d0e0">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</text>
-<text xml:space="preserve" x="20" y="188" font-size="15px" style="white-space: pre" fill="#c6d0e0">╭─ </text>
-<text xml:space="preserve" x="47" y="188" font-size="15px" style="white-space: pre" fill="#ffd787" font-weight="700">Attention 2 · 1 decide · 1 stale</text>
-<text xml:space="preserve" x="344" y="188" font-size="15px" style="white-space: pre" fill="#585858">───────────────────────────────────────────────────────────────────────────────────────────</text>
-<text xml:space="preserve" x="1172" y="188" font-size="15px" style="white-space: pre" fill="#8a8a8a">2 new / 2</text>
-<text xml:space="preserve" x="1253" y="188" font-size="15px" style="white-space: pre" fill="#585858"> ─╮</text>
-<text xml:space="preserve" x="20" y="206" font-size="15px" style="white-space: pre" fill="#c6d0e0">│</text>
-<text xml:space="preserve" x="38" y="206" font-size="15px" style="white-space: pre" fill="#ffd787" font-weight="700">* ⚑ decide</text>
-<text xml:space="preserve" x="128" y="206" font-size="15px" style="white-space: pre" fill="#8a8a8a"> · </text>
-<text xml:space="preserve" x="155" y="206" font-size="15px" style="white-space: pre" fill="#c6d0e0" font-weight="700">claude-sonnet-4-6 reviewer</text>
-<text xml:space="preserve" x="389" y="206" font-size="15px" style="white-space: pre" fill="#8a8a8a"> — </text>
-<text xml:space="preserve" x="416" y="206" font-size="15px" style="white-space: pre" fill="#d0d0d0">awaiting decision: Review boundary checks and error codes</text>
-<text xml:space="preserve" x="1244" y="206" font-size="15px" style="white-space: pre" fill="#8a8a8a">1s</text>
-<text xml:space="preserve" x="1271" y="206" font-size="15px" style="white-space: pre" fill="#585858">│</text>
-<text xml:space="preserve" x="20" y="224" font-size="15px" style="white-space: pre" fill="#c6d0e0">│</text>
-<text xml:space="preserve" x="38" y="224" font-size="15px" style="white-space: pre" fill="#ffd787" font-weight="700">* </text>
-<text xml:space="preserve" x="56" y="224" font-size="15px" style="white-space: pre" fill="#ffaf5f" font-weight="700">! stale</text>
-<text xml:space="preserve" x="119" y="224" font-size="15px" style="white-space: pre" fill="#8a8a8a"> · </text>
-<text xml:space="preserve" x="146" y="224" font-size="15px" style="white-space: pre" fill="#c6d0e0" font-weight="700">Task schema-check</text>
-<text xml:space="preserve" x="299" y="224" font-size="15px" style="white-space: pre" fill="#8a8a8a"> — </text>
-<text xml:space="preserve" x="326" y="224" font-size="15px" style="white-space: pre" fill="#d0d0d0">workers ended, still held · Plan lease status unavailable</text>
-<text xml:space="preserve" x="1244" y="224" font-size="15px" style="white-space: pre" fill="#8a8a8a">2s</text>
-<text xml:space="preserve" x="1271" y="224" font-size="15px" style="white-space: pre" fill="#585858">│</text>
-<text xml:space="preserve" x="20" y="242" font-size="15px" style="white-space: pre" fill="#c6d0e0">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</text>
-<text xml:space="preserve" x="20" y="260" font-size="15px" style="white-space: pre" fill="#c6d0e0">╭─ </text>
-<text xml:space="preserve" x="47" y="260" font-size="15px" style="white-space: pre" fill="#ffd7af" font-weight="700">Codex · Activity</text>
-<text xml:space="preserve" x="200" y="260" font-size="15px" style="white-space: pre" fill="#585858">──────────────────────────────────────────────────────────────────────────────────────────────────</text>
-<text xml:space="preserve" x="1091" y="260" font-size="15px" style="white-space: pre" fill="#8a8a8a">1 working · 1 past</text>
-<text xml:space="preserve" x="1253" y="260" font-size="15px" style="white-space: pre" fill="#585858"> ─╮</text>
-<text xml:space="preserve" x="20" y="278" font-size="15px" style="white-space: pre" fill="#c6d0e0">│</text>
-<text xml:space="preserve" x="56" y="278" font-size="15px" style="white-space: pre" fill="#87d787" font-weight="700">●</text>
-<text xml:space="preserve" x="74" y="278" font-size="15px" style="white-space: pre" fill="#87d787" font-weight="700">Builder</text>
-<text xml:space="preserve" x="173" y="278" font-size="15px" style="white-space: pre" fill="#c6d0e0" font-weight="700">B2</text>
-<text xml:space="preserve" x="191" y="278" font-size="15px" style="white-space: pre" fill="#8a8a8a"> · </text>
-<text xml:space="preserve" x="218" y="278" font-size="15px" style="white-space: pre" fill="#d0d0d0">Add request boundary validation</text>
-<text xml:space="preserve" x="767" y="278" font-size="15px" style="white-space: pre" fill="#ffd7af" font-weight="700">—              </text>
-<text xml:space="preserve" x="920" y="278" font-size="15px" style="white-space: pre" fill="#87d7ff">[⟳ run]       </text>
-<text xml:space="preserve" x="1064" y="278" font-size="15px" style="white-space: pre" fill="#8a8a8a">      — tok         1s</text>
-<text xml:space="preserve" x="1271" y="278" font-size="15px" style="white-space: pre" fill="#585858">│</text>
-<text xml:space="preserve" x="20" y="296" font-size="15px" style="white-space: pre" fill="#c6d0e0">├─ </text>
-<text xml:space="preserve" x="47" y="296" font-size="15px" style="white-space: pre" fill="#d78787" font-weight="700">Claude · Activity</text>
-<text xml:space="preserve" x="209" y="296" font-size="15px" style="white-space: pre" fill="#585858">──────────────────────────────────────────────────────────────────────────────────────────────</text>
-<text xml:space="preserve" x="1064" y="296" font-size="15px" style="white-space: pre" fill="#8a8a8a">1 recorded · 1 review</text>
-<text xml:space="preserve" x="1253" y="296" font-size="15px" style="white-space: pre" fill="#585858"> ─┤</text>
-<text xml:space="preserve" x="20" y="314" font-size="15px" style="white-space: pre" fill="#c6d0e0">│</text>
-<text xml:space="preserve" x="56" y="314" font-size="15px" style="white-space: pre" fill="#af87ff" font-weight="700">◆</text>
-<text xml:space="preserve" x="74" y="314" font-size="15px" style="white-space: pre" fill="#af87ff" font-weight="700">Reviewer</text>
-<text xml:space="preserve" x="173" y="314" font-size="15px" style="white-space: pre" fill="#c6d0e0" font-weight="700">R1</text>
-<text xml:space="preserve" x="191" y="314" font-size="15px" style="white-space: pre" fill="#8a8a8a"> · </text>
-<text xml:space="preserve" x="218" y="314" font-size="15px" style="white-space: pre" fill="#d0d0d0">Review boundary checks and error codes</text>
-<text xml:space="preserve" x="767" y="314" font-size="15px" style="white-space: pre" fill="#d78787" font-weight="700">—              </text>
-<text xml:space="preserve" x="920" y="314" font-size="15px" style="white-space: pre" fill="#ffd787" font-weight="700">[⚑ review]    </text>
-<text xml:space="preserve" x="1064" y="314" font-size="15px" style="white-space: pre" fill="#8a8a8a">      — tok         8s</text>
-<text xml:space="preserve" x="1271" y="314" font-size="15px" style="white-space: pre" fill="#585858">│</text>
-<text xml:space="preserve" x="20" y="332" font-size="15px" style="white-space: pre" fill="#c6d0e0">├─ </text>
-<text xml:space="preserve" x="47" y="332" font-size="15px" style="white-space: pre" fill="#87afff" font-weight="700">Antigravity · Activity</text>
-<text xml:space="preserve" x="254" y="332" font-size="15px" style="white-space: pre" fill="#585858">────────────────────────────────────────────────────────────────────────────────────────────────────</text>
-<text xml:space="preserve" x="1163" y="332" font-size="15px" style="white-space: pre" fill="#8a8a8a">1 recorded</text>
-<text xml:space="preserve" x="1253" y="332" font-size="15px" style="white-space: pre" fill="#585858"> ─┤</text>
-<text xml:space="preserve" x="20" y="350" font-size="15px" style="white-space: pre" fill="#c6d0e0">│</text>
-<text xml:space="preserve" x="56" y="350" font-size="15px" style="white-space: pre" fill="#af87ff" font-weight="700">◆</text>
-<text xml:space="preserve" x="74" y="350" font-size="15px" style="white-space: pre" fill="#af87ff" font-weight="700">Verifier</text>
-<text xml:space="preserve" x="173" y="350" font-size="15px" style="white-space: pre" fill="#c6d0e0" font-weight="700">V1</text>
-<text xml:space="preserve" x="191" y="350" font-size="15px" style="white-space: pre" fill="#8a8a8a"> · </text>
-<text xml:space="preserve" x="218" y="350" font-size="15px" style="white-space: pre" fill="#d0d0d0">Verify malformed identifier handling</text>
-<text xml:space="preserve" x="767" y="350" font-size="15px" style="white-space: pre" fill="#87afff" font-weight="700">—              </text>
-<text xml:space="preserve" x="920" y="350" font-size="15px" style="white-space: pre" fill="#ff5f5f" font-weight="700">[× failed]    </text>
-<text xml:space="preserve" x="1064" y="350" font-size="15px" style="white-space: pre" fill="#8a8a8a">      — tok         6s</text>
-<text xml:space="preserve" x="1271" y="350" font-size="15px" style="white-space: pre" fill="#585858">│</text>
-<text xml:space="preserve" x="20" y="368" font-size="15px" style="white-space: pre" fill="#c6d0e0">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯</text>
-<text xml:space="preserve" x="20" y="386" font-size="15px" style="white-space: pre" fill="#8a8a8a">1 past (Tab all)</text>
-<text xml:space="preserve" x="20" y="404" font-size="15px" style="white-space: pre" fill="#ffaf5f" font-weight="700">■ Main  </text>
-<text xml:space="preserve" x="92" y="404" font-size="15px" style="white-space: pre" fill="#af87ff" font-weight="700">◆ Gate  </text>
-<text xml:space="preserve" x="164" y="404" font-size="15px" style="white-space: pre" fill="#87afff" font-weight="700">◇ Counsel  </text>
-<text xml:space="preserve" x="263" y="404" font-size="15px" style="white-space: pre" fill="#87d787" font-weight="700">● Workers</text>
-<text xml:space="preserve" x="20" y="728" font-size="15px" style="white-space: pre" fill="#c6d0e0" opacity="0.62">↑↓ Move  Enter Open  Tab All  D Inspect  g/t Tree  / Filter  b Attention  u Refresh  ? Keys  q Quit</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1012" height="510" viewBox="0 0 1012 510" font-family="DejaVu Sans Mono, monospace" font-size="15" fill="#e6edf3">
+<title>OMS Board · Overview · Sample project</title>
+<rect width="1012" height="510" rx="12" fill="#10151c"/>
+<g>
+<text x="20" y="32" fill="#ffaf5f" font-weight="bold" xml:space="preserve">OMS</text>
+<text x="56" y="32" fill="#a4b0c1" xml:space="preserve">·</text>
+<text x="74" y="32" font-weight="bold" xml:space="preserve">webapp</text>
+<text x="191" y="32" fill="#87d7ff" xml:space="preserve">1/4 tasks done · 1 in review · 2 claimed · 1 running · 1 review · 4 attention</text>
+<text x="902" y="32" fill="#a4b0c1" xml:space="preserve">[Overview]</text>
+</g>
+<g>
+<text x="20" y="53" fill="#a4b0c1" xml:space="preserve">Weekly left · Codex 75% │ Claude 86% │ AGY —</text>
+</g>
+<g>
+<text x="20" y="74" fill="#d0d0d0" xml:space="preserve">Goal: Ship request validation for the public API</text>
+<text x="515" y="74" fill="#87d7ff" xml:space="preserve">▕███░░░░░░░▏ 1/4 tasks done · 1 in review · 2 claimed</text>
+</g>
+<g>
+<text x="20" y="95" xml:space="preserve">Task · running · Run smoke checks</text>
+</g>
+<g>
+<text x="20" y="116" fill="#657181" xml:space="preserve">╭─</text>
+<rect x="47" y="100" width="108" height="21" fill="#ffdf87"/>
+<text x="47" y="116" fill="#10151c" font-weight="bold" xml:space="preserve">Main session</text>
+<text x="164" y="116" fill="#657181" xml:space="preserve">───────────────────────────────────────────────────────────────</text>
+<text x="740" y="116" fill="#a4b0c1" xml:space="preserve">working</text>
+<text x="812" y="116" fill="#a4b0c1" xml:space="preserve">·</text>
+<text x="830" y="116" fill="#ffdf87" font-weight="bold" xml:space="preserve">[s Switch Main]</text>
+<text x="974" y="116" fill="#657181" xml:space="preserve">─</text>
+<text x="983" y="116" fill="#657181" xml:space="preserve">╮</text>
+</g>
+<g>
+<text x="20" y="137" fill="#657181" xml:space="preserve">│</text>
+<rect x="38" y="121" width="18" height="21" fill="#303640"/>
+<text x="38" y="137" fill="#ffaf5f" font-weight="bold" xml:space="preserve">▸</text>
+<rect x="56" y="121" width="135" height="21" fill="#303640"/>
+<text x="56" y="137" fill="#ffaf5f" font-weight="bold" xml:space="preserve">Codex · gpt-5.4</text>
+<rect x="191" y="121" width="27" height="21" fill="#303640"/>
+<text x="200" y="137" fill="#a4b0c1" xml:space="preserve">·</text>
+<rect x="218" y="121" width="252" height="21" fill="#303640"/>
+<text x="218" y="137" fill="#d0d0d0" xml:space="preserve">Implement request validation</text>
+<rect x="470" y="121" width="405" height="21" fill="#303640"/>
+<rect x="875" y="121" width="99" height="21" fill="#303640"/>
+<text x="929" y="137" fill="#a4b0c1" xml:space="preserve">— tok</text>
+<text x="983" y="137" fill="#657181" xml:space="preserve">│</text>
+</g>
+<g>
+<text x="20" y="158" fill="#657181" xml:space="preserve">│</text>
+<text x="38" y="158" fill="#a4b0c1" xml:space="preserve">Checkout unknown</text>
+<text x="983" y="158" fill="#657181" xml:space="preserve">│</text>
+</g>
+<g>
+<text x="20" y="179" fill="#657181" xml:space="preserve">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────╯</text>
+</g>
+<g>
+<text x="20" y="200" fill="#657181" xml:space="preserve">╭─</text>
+<text x="47" y="200" fill="#ffdf87" font-weight="bold" xml:space="preserve">Attention · 1 needs you · oldest 7m · 1 failed</text>
+<text x="470" y="200" fill="#a4b0c1" xml:space="preserve">· 1 decide · 1 mail</text>
+<text x="650" y="200" fill="#657181" xml:space="preserve">─────────────────────────</text>
+<text x="884" y="200" fill="#a4b0c1" xml:space="preserve">4 new / 4</text>
+<text x="974" y="200" fill="#657181" xml:space="preserve">─</text>
+<text x="983" y="200" fill="#657181" xml:space="preserve">╮</text>
+</g>
+<g>
+<text x="20" y="221" fill="#657181" xml:space="preserve">│</text>
+<text x="38" y="221" fill="#ffdf87" font-weight="bold" xml:space="preserve">*</text>
+<text x="56" y="221" fill="#ffdf87" font-weight="bold" xml:space="preserve">? needs</text>
+<text x="128" y="221" fill="#a4b0c1" xml:space="preserve">·</text>
+<text x="146" y="221" font-weight="bold" xml:space="preserve">main-1</text>
+<text x="209" y="221" fill="#a4b0c1" xml:space="preserve">—</text>
+<text x="227" y="221" fill="#d0d0d0" xml:space="preserve">Approve staging deploy?</text>
+<text x="956" y="221" fill="#a4b0c1" xml:space="preserve">7m</text>
+<text x="983" y="221" fill="#657181" xml:space="preserve">│</text>
+</g>
+<g>
+<text x="20" y="242" fill="#657181" xml:space="preserve">│</text>
+<text x="38" y="242" fill="#ffdf87" font-weight="bold" xml:space="preserve">*</text>
+<text x="56" y="242" fill="#ff5f5f" font-weight="bold" xml:space="preserve">× failed</text>
+<text x="137" y="242" fill="#a4b0c1" xml:space="preserve">·</text>
+<text x="155" y="242" font-weight="bold" xml:space="preserve">sonnet builder</text>
+<text x="290" y="242" fill="#a4b0c1" xml:space="preserve">—</text>
+<text x="308" y="242" fill="#d0d0d0" xml:space="preserve">failed: Reproduce malformed JSON crash</text>
+<text x="956" y="242" fill="#a4b0c1" xml:space="preserve">5m</text>
+<text x="983" y="242" fill="#657181" xml:space="preserve">│</text>
+</g>
+<g>
+<text x="20" y="263" fill="#657181" xml:space="preserve">│</text>
+<text x="38" y="263" fill="#ffdf87" font-weight="bold" xml:space="preserve">*</text>
+<text x="56" y="263" fill="#ffdf87" font-weight="bold" xml:space="preserve">⚑ decide</text>
+<text x="137" y="263" fill="#a4b0c1" xml:space="preserve">·</text>
+<text x="155" y="263" font-weight="bold" xml:space="preserve">gpt-5 reviewer</text>
+<text x="290" y="263" fill="#a4b0c1" xml:space="preserve">—</text>
+<text x="308" y="263" fill="#d0d0d0" xml:space="preserve">awaiting decision: Check error codes and edge cases</text>
+<text x="956" y="263" fill="#a4b0c1" xml:space="preserve">2m</text>
+<text x="983" y="263" fill="#657181" xml:space="preserve">│</text>
+</g>
+<g>
+<text x="20" y="284" fill="#657181" xml:space="preserve">╰─</text>
+<text x="47" y="284" fill="#a4b0c1" xml:space="preserve">+1 more · b shows all</text>
+<text x="245" y="284" fill="#657181" xml:space="preserve">──────────────────────────────────────────────────────────────────────────────────</text>
+<text x="983" y="284" fill="#657181" xml:space="preserve">╯</text>
+</g>
+<g>
+<text x="20" y="305" fill="#657181" xml:space="preserve">╭─</text>
+<text x="47" y="305" fill="#ffd7af" font-weight="bold" xml:space="preserve">Codex</text>
+<text x="101" y="305" fill="#657181" xml:space="preserve">──────────────────────────────────────────────────────────────────────────</text>
+<text x="776" y="305" fill="#a4b0c1" xml:space="preserve">1 recorded · 1 review</text>
+<text x="974" y="305" fill="#657181" xml:space="preserve">─</text>
+<text x="983" y="305" fill="#657181" xml:space="preserve">╮</text>
+</g>
+<g>
+<text x="20" y="326" fill="#657181" xml:space="preserve">│</text>
+<text x="56" y="326" fill="#af87ff" font-weight="bold" xml:space="preserve">◆</text>
+<text x="74" y="326" fill="#af87ff" font-weight="bold" xml:space="preserve">Reviewer</text>
+<text x="173" y="326" font-weight="bold" xml:space="preserve">w-rev</text>
+<text x="227" y="326" fill="#a4b0c1" xml:space="preserve">·</text>
+<text x="245" y="326" fill="#d0d0d0" xml:space="preserve">Check error codes and edge cases</text>
+<text x="785" y="326" fill="#ffd7af" font-weight="bold" xml:space="preserve">gpt-5</text>
+<text x="848" y="326" fill="#ffdf87" font-weight="bold" xml:space="preserve">[⚑ review]</text>
+<text x="983" y="326" fill="#657181" xml:space="preserve">│</text>
+</g>
+<g>
+<text x="20" y="347" fill="#657181" xml:space="preserve">├─</text>
+<text x="47" y="347" fill="#d78787" font-weight="bold" xml:space="preserve">Claude</text>
+<text x="110" y="347" fill="#657181" xml:space="preserve">────────────────────────────────────────────────────────────────────────────────────</text>
+<text x="875" y="347" fill="#a4b0c1" xml:space="preserve">1 recorded</text>
+<text x="974" y="347" fill="#657181" xml:space="preserve">─</text>
+<text x="983" y="347" fill="#657181" xml:space="preserve">┤</text>
+</g>
+<g>
+<text x="20" y="368" fill="#657181" xml:space="preserve">│</text>
+<text x="56" y="368" fill="#87d787" font-weight="bold" xml:space="preserve">●</text>
+<text x="74" y="368" fill="#87d787" font-weight="bold" xml:space="preserve">Builder</text>
+<text x="173" y="368" font-weight="bold" xml:space="preserve">w-fail</text>
+<text x="236" y="368" fill="#a4b0c1" xml:space="preserve">·</text>
+<text x="254" y="368" fill="#d0d0d0" xml:space="preserve">Reproduce malformed JSON crash</text>
+<text x="776" y="368" fill="#d78787" font-weight="bold" xml:space="preserve">sonnet</text>
+<text x="848" y="368" fill="#ff5f5f" font-weight="bold" xml:space="preserve">[× failed]</text>
+<text x="983" y="368" fill="#657181" xml:space="preserve">│</text>
+</g>
+<g>
+<text x="20" y="389" fill="#657181" xml:space="preserve">├─</text>
+<text x="47" y="389" fill="#87afff" font-weight="bold" xml:space="preserve">Antigravity</text>
+<text x="155" y="389" fill="#657181" xml:space="preserve">────────────────────────────────────────────────────────────────────────────────</text>
+<text x="884" y="389" fill="#a4b0c1" xml:space="preserve">1 working</text>
+<text x="974" y="389" fill="#657181" xml:space="preserve">─</text>
+<text x="983" y="389" fill="#657181" xml:space="preserve">┤</text>
+</g>
+<g>
+<text x="20" y="410" fill="#657181" xml:space="preserve">│</text>
+<text x="56" y="410" fill="#87d787" font-weight="bold" xml:space="preserve">●</text>
+<text x="74" y="410" fill="#87d787" font-weight="bold" xml:space="preserve">Worker</text>
+<text x="173" y="410" font-weight="bold" xml:space="preserve">w-ok</text>
+<text x="218" y="410" fill="#a4b0c1" xml:space="preserve">·</text>
+<text x="236" y="410" fill="#d0d0d0" xml:space="preserve">Run smoke checks</text>
+<text x="848" y="410" fill="#87d7ff" xml:space="preserve">[⟳ run]</text>
+<text x="983" y="410" fill="#657181" xml:space="preserve">│</text>
+</g>
+<g>
+<text x="20" y="431" fill="#657181" xml:space="preserve">╰──────────────────────────────────────────────────────────────────────────────────────────────────────────╯</text>
+</g>
+<g>
+<text x="20" y="452" fill="#ffaf5f" font-weight="bold" xml:space="preserve">■ Main</text>
+<text x="92" y="452" fill="#af87ff" font-weight="bold" xml:space="preserve">◆ Gate</text>
+<text x="164" y="452" fill="#87afff" font-weight="bold" xml:space="preserve">◇ Counsel</text>
+<text x="263" y="452" fill="#87d787" font-weight="bold" xml:space="preserve">● Tasks</text>
+</g>
+<g>
+</g>
+<g>
+<text x="20" y="494" fill="#a4b0c1" xml:space="preserve">↑↓ Move  Enter Open  Tab All  D Inspect  g/t Tree  / Filter  b Attention  u Refresh  ? Keys  q Quit</text>
+</g>
 </svg>

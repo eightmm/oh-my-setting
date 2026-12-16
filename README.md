@@ -32,7 +32,9 @@ In your project directory, run `oms` and pick a CLI. You can start coding withou
 
 ## Reading the Board
 
-<p align="center"><img src="docs/assets/panel-board.svg" alt="OMS Board with the current session, usage and pending decisions" width="100%"></p>
+<p align="center"><img src="docs/assets/panel-board.svg" alt="Example Board showing the current task, Main session, pending decisions and provider activity" width="100%"></p>
+
+*Example with an active Plan and Room. Starting OMS alone does not launch these extra sessions.*
 
 Overview prioritizes the Room’s assigned task, then work in progress. **Plan counts track recorded task states.** Merging a PR does not automatically mark those tasks done.
 
