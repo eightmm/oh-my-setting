@@ -2607,6 +2607,9 @@ fn experiment_matched_contract_refuses_legacy_entry_points() {
     assert!(!f.0.join(".oms/experiments/invariants.jsonl").exists());
 }
 
+#[path = "../examples/native_study/fixtures.rs"]
+mod native_study;
+
 fn matched_hash(value: &serde_json::Value) -> String {
     use oms_runtime::value::{canonical, from_serde, sha};
     sha(canonical(&from_serde(value).unwrap()).unwrap())
@@ -2682,7 +2685,7 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
     failed["metrics"]["first_compaction_second"] = json!(null);
     failed["metrics"]["recovery_attempts"] = json!(0);
     failed["metrics"]["recovered"] = json!(0);
-    records.push(failed);
+    records.push(failed.clone());
     // The earlier opportunity led to an external call at compaction. The late
     // call is on the same provider and must not count as external usage.
     let mut delayed = mock("C", 1);
@@ -2766,6 +2769,51 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
             &from_serde(&json!({"observations":observations})).unwrap(),
         )
     };
+    let transitions = &report["comparisons"]["C-B"]["verified_transitions"];
+    assert_eq!(transitions["both"], 1);
+    assert_eq!(transitions["treatment_only"], 1);
+    assert_eq!(transitions["bootstrap_ci95"], json!([0, 1]));
+    assert!(report["comparisons"]["D-A"]["verified_transitions"]["bootstrap_ci95"].is_null());
+    assert_eq!(b["elapsed_seconds"]["median"], 4500.0);
+    assert_eq!(b["elapsed_seconds"]["p95"], 7200);
+    assert!(b["time_to_progress_ms"]["median"].is_null());
+    let mut malformed = spec.clone();
+    malformed["matched_fixture"]["controls"]["task_digest"] = json!(sha("a different prompt"));
+    assert_ne!(
+        f.run(&["experiment", "validate", &malformed.to_string()], false)
+            .code,
+        0
+    );
+    assert_eq!(
+        f.run(&["experiment", "validate", "spec.json"], false).code,
+        0
+    );
+    // Two distinct observed versions stay separate even for the same requested model.
+    let mut routed = [mock("B", 0), failed];
+    for record in &mut routed {
+        record["metrics"]["primary_provider"] = json!("mock-primary");
+        record["route"] = json!({
+            "actual":{"provider":"mock-primary","served_model_sha256":sha("model"),"version_sha256":sha("v1"),"effort_sha256":sha("auto")},
+            "shadow":{"route_sha256":sha("alternative"),"evidence_sha256":sha("prior"),"samples":12,"reason":"quality"}
+        });
+    }
+    let history = |rows: &[serde_json::Value]| {
+        let result = evaluate(json!(rows.iter().map(seal).collect::<Vec<_>>())).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_slice(&oms_runtime::value::canonical(&result).unwrap()).unwrap();
+        report["arms"]["B"].clone()
+    };
+    let group = history(&routed);
+    assert_eq!(group["route_history"][0]["n"], 2);
+    assert_eq!(group["route_history"][0]["verified_success_rate"], 0.5);
+    assert_eq!(group["cells"][0]["shadow"]["changed"], true);
+    routed[1]["route"]["actual"]["version_sha256"] = json!(sha("v2"));
+    assert_eq!(
+        history(&routed)["route_history"].as_array().unwrap().len(),
+        2
+    );
+    routed[1]["route"]["actual"]["provider"] = json!("wrong");
+    assert!(evaluate(json!([seal(&routed[1])])).is_err());
     // Replay only observable state. An enabled C arm may still make zero calls.
     for (scenario, local, peer, bucket) in [
         ("simple", true, true, "both"),
@@ -2917,6 +2965,20 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
     );
     assert_eq!(m["result_utilization_rate"], 0.2);
     assert_eq!(m["peer_calls"], 5);
+    assert_eq!(m["peer_request_count"], 3);
+    assert_eq!(m["acknowledged_requests"], 3);
+    assert_eq!(m["adopted_requests"], 1);
+    assert_eq!(m["verified_adoptions"], 1);
+    assert!(m.get("successful_responses").is_none() && m.get("delivered_responses").is_none());
+    let mut observed = linked.clone();
+    for receipt in observed["metrics"]["peer_requests"].as_array_mut().unwrap() {
+        receipt["successful"] = json!(true);
+        receipt["delivered"] = json!(false);
+    }
+    observed["metrics"]["peer_requests"][0]["delivered"] = json!(true);
+    let observed = report_cell(&observed);
+    assert_eq!(observed["metrics"]["successful_responses"], 3);
+    assert_eq!(observed["metrics"]["delivered_responses"], 1);
     assert_eq!(m["opportunities"], 3);
     assert_eq!(first["observer_notices"], 7);
     assert!(report_cell(&mock("D", 0))["metrics"]["request_decisions"].is_null());
@@ -3011,70 +3073,64 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
     assert!(evaluate(json!([seal(&notice)])).is_err());
     // Each smoke task has its own bound prompt, controls and four matched
     // observations. The durations and outcomes here are synthetic.
-    for (prompt, elapsed, compacted) in [
-        ("Fix cache invalidation after a file is deleted.", 90, false),
-        (
-            "Diagnose a stale cache under concurrent renames and add regression tests.",
-            1900,
-            false,
-        ),
-        (
-            "Refactor the parser cache to separate lookup from invalidation.",
-            7500,
-            false,
-        ),
-        (
-            "Finish the interrupted cache migration and verify persisted entries.",
-            7500,
-            true,
-        ),
-    ] {
-        let mut smoke = spec.clone();
-        smoke["seeds"] = json!([0]);
-        smoke["controlled_variables"]["prompt"] = json!(prompt);
-        let controls = &mut smoke["matched_fixture"]["controls"];
-        controls["task_digest"] = json!(sha(prompt));
-        controls["phase"] = json!("smoke");
-        controls["opportunity_criteria_sha256"] = json!(sha("shared observed events"));
-        controls["budgets"]["physical_ms"] = json!(15_000_000);
+    let tasks = native_study::tasks();
+    let mut categories = std::collections::BTreeMap::new();
+    let mut checks = std::collections::BTreeSet::new();
+    for task in &tasks {
+        let elapsed = task["seconds"].as_u64().unwrap();
+        let compacted = task["compacted"].as_bool().unwrap_or(false);
+        let check = task["check"].as_str().unwrap();
+        assert!(checks.insert(check));
+        *categories
+            .entry(task["category"].as_str().unwrap())
+            .or_insert(0) += 1;
+        let mut smoke = native_study::contract(task);
         let raw = from_serde(&smoke).unwrap();
-        let validated = oms_runtime::experiment::validate(&raw).unwrap();
-        let cases = ["A", "B", "C", "D"].map(|arm| {
-            let mut record = mock(arm, 0);
-            record["contract_digest"] = json!(validated.text("contract_digest"));
-            record["controls"] = smoke["matched_fixture"]["controls"].clone();
-            let m = &mut record["metrics"];
-            m["elapsed_seconds"] = json!(elapsed);
-            m["first_compaction_second"] = json!(compacted.then_some(3600));
-            m["recovery_attempts"] = json!(u8::from(compacted));
-            m["recovered"] = m["recovery_attempts"].clone();
-            m["collaboration_reinstructions"] = json!(0);
-            m["duplicate_executions"] = json!(0);
-            m["runtime_overhead_ms"] = json!(u8::from(arm != "A") * 3);
-            m["providers"]["mock-primary"] = json!({
-                "calls": 4, "tokens": 1200, "cost_usd": 0, "physical_ms": elapsed * 1000,
-                "input_tokens": 1100, "output_tokens": 100, "reasoning_tokens": 8,
-                "cache_read_tokens": 90, "cache_write_tokens": 5, "quota_used_percent": 7.5
-            });
-            if arm == "D" && elapsed > 1800 {
-                m["opportunities"] = json!([{"second": elapsed - 20, "state": "applied"}]);
-                let call = &mut m["peer_calls"][0];
-                call["second"] = json!(elapsed - 10);
-                call["basis"] = json!("blocker");
-                call["evidence_sha256"] = json!(sha("mock test receipt"));
-                call["result_used"] = json!(true);
-                m["peer_submit_ms"] = json!(2);
-                m["peer_result_ms"] = json!(1);
-                m["providers"]["mock-peer"]["physical_ms"] = json!(2500);
-            } else {
-                m["peer_calls"] = json!([]);
-                m["opportunities"] = json!([]);
-                m["providers"].as_object_mut().unwrap().remove("mock-peer");
-            }
-            seal(&record)
-        });
+        let cases = native_study::replay(task, &smoke);
         let observations = from_serde(&json!({"observations":cases})).unwrap();
         let report = oms_runtime::experiment::evaluate(&raw, &observations).unwrap();
+        let preview = |input: serde_json::Value| {
+            oms_runtime::experiment::evaluate(&raw, &from_serde(&input).unwrap())
+        };
+        let pending = preview(json!({"preview":true,"observations":cases[..2]})).unwrap();
+        assert_eq!(pending.get("missing").array().unwrap().len(), 2);
+        assert_eq!(pending.get("missing").array().unwrap()[0].text("arm"), "C");
+        assert!(
+            pending
+                .get("per_cell_caps")
+                .get("physical_ms")
+                .is_int(15_000_000)
+        );
+        assert_eq!(report.get("task_category").str().unwrap(), task["category"]);
+        let captured =
+            preview(json!({"observations":cases[..3],"capture":cases[3]["record"]})).unwrap();
+        assert_eq!(captured.text("sha256"), cases[3]["sha256"]);
+        assert!(captured.opt("record").is_none());
+        assert!(preview(json!({"observations":cases,"capture":cases[3]["record"]})).is_err());
+        let mut unknown = cases[2]["record"].clone();
+        unknown["metrics"]["providers"]["mock-primary"]["tokens"] = json!(null);
+        let held = preview(json!({"observations":[],"capture":unknown})).unwrap();
+        assert_eq!(held.text("reason"), "unmeasurable");
+        let mut contaminated = cases[0]["record"].clone();
+        for (value, why) in [
+            (json!(true), "configuration_drift"),
+            (json!(null), "unmeasurable"),
+        ] {
+            contaminated["oms_surfaces"]["hooks"] = value;
+            let failed = preview(json!({"observations":[],"capture":contaminated})).unwrap();
+            assert_eq!(failed.text("outcome"), "held");
+            assert_eq!(failed.text("reason"), why);
+        }
+        contaminated.as_object_mut().unwrap().remove("oms_surfaces");
+        let missing = preview(json!({"observations":[seal(&contaminated),cases[1]]})).unwrap();
+        assert!(
+            missing
+                .get("comparisons")
+                .get("B-A")
+                .get("verified_task_success")
+                .get("n")
+                .is_int(0)
+        );
         let d = report.get("arms").get("D").get("metrics");
         assert_eq!(
             oms_runtime::value::finite(d.get("verified_task_success").get("mean")).unwrap(),
@@ -3125,6 +3181,8 @@ fn matched_native_collaboration_replays_long_mock_sessions_without_writes() {
         assert!(oms_runtime::experiment::validate(&held_out).is_ok());
         assert!(oms_runtime::experiment::evaluate(&held_out, &observations).is_err());
     }
+    assert_eq!(categories.len(), 6);
+    assert!(categories.values().all(|n| *n >= 2));
     assert!(!f.0.join(".oms").exists());
     let mut conflict = mock("D", 0);
     conflict["metrics"]["peer_calls"][0]["result_used"] = json!(false);

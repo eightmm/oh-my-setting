@@ -280,7 +280,7 @@ fn pinned_effort(value: &Value) -> bool {
     )
 }
 
-fn validate_matched(raw: &Value) -> Result<()> {
+pub(crate) fn validate_matched(raw: &Value) -> Result<()> {
     let fixture = raw.get("matched_fixture");
     let axis = arm_axis(fixture)?;
     if axis == collaboration::AXIS {

@@ -28,6 +28,95 @@
    같은 seed끼리의 차이, 누락된 쌍, 표본 수를 함께 보고한다. 1,800초와
    7,200초 이상 구간은 겹친다. 압축 전후는 첫 압축 시각을 기준으로 구분한다.
 
+## 오프라인 재생과 실행 준비
+
+[모의 과제 12개](examples/native-smoke.json)는 버그 수정, 원인 진단, 리팩터링, 성능,
+리뷰, 복구를 각 두 건씩 다룬다. [재생 예제](../crates/oms-runtime/examples/native_study/main.rs)와
+회귀 시험이 같은 입력과 평가기를 사용한다. 저장소 루트에서 다음 명령으로 각각 예산과
+미관찰 셀, 비교 결과, 재생용 계약과 관찰 행을 JSON Lines로 출력한다.
+
+```bash
+cargo run --offline --locked -q -p oms-runtime --example native_study -- --preview
+cargo run --offline --locked -q -p oms-runtime --example native_study
+cargo run --offline --locked -q -p oms-runtime --example native_study -- --export
+```
+
+별도의 쓰기 가능한 임시 디렉터리에서 내보낸 한 줄의 `contract`와 `results`를 각각
+`contract.json`, `observations.json`으로 분리하면 아래 명령으로 그대로 재평가할 수 있다.
+예제의 시간, 사용량과 검증 결과는 모두 합성값이다. 공개된 검증기 이름은 실제 비공개 시험을
+대체하지 않는다. 모의 48셀은 입력과 통계를 점검한다. 모델의 코딩 실력은 측정하지 않는다.
+
+```bash
+oms runtime experiment validate contract.json
+oms runtime experiment evaluate contract.json '{"preview":true,"observations":[]}'
+oms runtime experiment evaluate contract.json observations.json
+```
+
+### 외부 관찰자가 있는 승인된 실행
+
+- 과제별로 독립 계약을 사용한다. `controls.task_category`는 짧은 식별자다.
+  `budget_mode`는 `equal_wall`, `equal_total`, `natural` 중 하나로 사전 등록한다.
+  주 모델과 effort는 모두 고정한다. 시간, 호출 수, 토큰, 비용, 선택적인 물리 시간의 상한은
+  모든 제공자를 합한 셀 단위다. `equal_total`은 상한이 있는 합산 지표가 미측정이면
+  `unmeasurable`로 보류한다. 모드 이름만으로 자원 동등성을 증명할 수 없다.
+  실제 하드웨어, 도구, 초기 변경, seed 정책과 검증기 버전은 같은 controls에 digest로 고정한다.
+- `preview=true`는 기존 행의 해시를 확인한 후 seed와 등록 순서대로 관찰이 없는 셀만
+  `missing`에 둔다. `per_cell_caps`와 계약·controls 해시를 대조한다. 이 목록은 재실행 권한을
+  주지 않는다. 이미 시작한 실행은 원래 영수증과 대조하고 중단·불명확 상태는 보류로 기록한다.
+- 각 셀은 원래 리비전의 새 독립 저장소와 비어 있는 전용 프로필에서 시작한다.
+  이후 커밋, 원격 ref, 정답과 검증기를 대상에서 제외한다. 외부 관찰자가 셀을 소유하고
+  동일한 사용자 프롬프트만 전달한다. A는 직접 네이티브 실행하며 OMS가 개입하는 wrapper나
+  환경을 물려주지 않는다. `controls.require_clean_baseline=true`를 등록하고 A의 관찰 행에
+  `oms_surfaces` 객체를 넣는다. `rules`, `skills`, `mcp`, `hooks`, `injection`, `wrapper`는
+  각각 OMS 개입을 관측했는지 나타낸다. 모두 false여야 한다. 하나라도 true면
+  `configuration_drift`, 확인하지 못한 값이 있으면 `unmeasurable`로 보류한다.
+  과거 계약은 이 정책을 생략할 수 있다. 관측 자체의 신뢰성은 외부 증거로 검토한다.
+- 승인한 관찰자 프로그램과 계정·작업·비용 범위가 있을 때만 실행한다. 관찰자는 시작 전에
+  셀을 예약하고 호출과 자원 한도를 집행해야 한다. OMS 밖에서 A를 직접 실행한다.
+  B~D에 로컬 감시가 필요하면 다음 형태로 [기존 supervisor](OMS-RUNTIME.md#trusted-local)를
+  사용한다. 인자에는 비밀값을 넣지 않는다. 셀마다 새 receipt 경로와 실제 시간 상한을 지정한다.
+
+```bash
+oms runtime backend run trusted-local --worktree "$CELL" --timeout-seconds "$WALL" \
+  --receipt "$RECEIPT" -- "$APPROVED_OBSERVER"
+```
+
+- 이 backend는 프로세스와 시간을 관리한다. 파일 격리, 외부 비용 제한과 전송 승인은 별도로
+  보장해야 한다. 종료 후 로컬 프로세스 정리와 원격 실행 여부를 확인하고 기록을 보존한 뒤
+  독립 작업 공간을 폐기한다. 실계정 실행과 해당 관찰자 검증은 **NOT_RUN**이다.
+- 관찰자 입력 파일에 기존 `observations` 배열과 새 record 한 개를 `capture`로 넣고
+  `oms runtime experiment evaluate contract.json capture.json`을 실행한다.
+  기존 셀과 ID 충돌, 해시, 계약과 계측 형식을 검사해 새 행의 `sha256`, ID, 판정만 반환한다.
+  반환한 해시와 원본 record를 묶어 관찰자 쪽에서 한 번 저장한다. 보류 판정이 나와도
+  해시를 계산한 원본을 덮어쓰지 않는다. 평가기는 읽기 전용이며 승인과 예약을 소유하지 않는다.
+- 미공개 평가에는 범주당 최소 10개의 새 과제를 같은 형식으로 등록한다. `phase=held_out`과
+  `smoke_report_digest`가 필요하다. 사전 통과 여부와 자료 분리는 별도 점검한다.
+
+### 관측값과 경로 비교
+
+`metrics`는 선택적 불리언 `hidden_test_pass`, `functional_correctness`와 0 이상의
+`confirmed_findings`, `false_positive_findings`, `unresolved_blockers`, `tool_calls`,
+`lost_tasks`, `duplicate_work`, `time_to_progress_ms`, `time_to_useful_result_ms`,
+`nested_calls`를 수용한다. 시간은 중앙값과 최근접 순위 p95를 표시한다.
+각 비교의 `verified_transitions`는 양쪽 성공, 한쪽만 성공, 양쪽 실패를 센다.
+두 쌍 이상이면 같은 seed의 검증 성공 차이에 기존 bootstrap 함수로 95% 구간을 붙인다.
+작은 표본의 구간은 불안정하며 과제 간 일반화 근거로 쓰지 않는다.
+
+모든 물리 호출이 루트에 연결되면 `peer_request_count`, `acknowledged_requests`,
+`adopted_requests`와 `verified_adoptions`를 별도로 집계한다. 마지막 항목은 검증 결과에
+연결된 채택 중 최종 검증 성공과 회귀 없음이 확인된 건수다. 인과적 기여를 보장하지 않는다.
+각 영수증에 선택적으로 `successful`, `delivered`를 기록하면 모든 값이 확인된 항목만
+`successful_responses`, `delivered_responses`로 집계한다. 알림과 수신은 다를 수 있다.
+
+관찰 행에 선택적으로 `route.actual`을 넣을 수 있다. 실제 관측한 주 제공자 `provider`와
+`served_model_sha256`, `version_sha256`, `effort_sha256`이 모두 필요하다.
+`route_history`는 조건별로 실제 경로의 정규 해시가 같은 셀의 검증 성공률과 표본 수를
+집계한다. 미측정과 보류는 제외하고 중첩 자문 횟수는 표본을 늘리지 않는다.
+`route.shadow`에는 미리 계산한 대안의 `route_sha256`, `samples`, `evidence_sha256`,
+`reason`을 넣을 수 있다. 이유는 `quality`, `latency`, `cost`, `independence` 또는
+`insufficient_evidence`다. 마지막 경우 현재 경로를 유지한다.
+평가기는 선택 차이만 표시하고 모델을 호출하거나 경로를 변경하지 않는다.
+
 ## 추가 관찰 필드
 
 기존 계약과 관찰값은 유지한다. 선택적 수치가 없거나 `null`이면 해당 표본을
@@ -109,7 +198,7 @@ C와 D의 `metrics.opportunities`에는 같은 기준으로 독립 관찰한 사
 `adoption_rate`는 채택 수를 판정 수로 나눈 값이다. 분모가 0이면 `null`이다.
 연결되지 않은 과거 호출은 이 표에서 제외하고 기존 `result_utilization_rate` 계산은 유지한다.
 
-[회귀 테스트](../crates/oms-runtime/tests/runtime_contract.rs)는 네 가지 모의 과제를
+[회귀 테스트](../crates/oms-runtime/tests/runtime_contract.rs)는 12개 모의 과제를
 각각 A/B/C/D로 비교하고, 미측정 사용량, 잘못된 증거, 한도 초과, 서로 다른
 계약의 관찰값 혼합을 검사한다. 테스트에 입력한 시간과 결과는 실제 모델 성능을
 나타내지 않는다. 실계정 30분 및 2시간 비교는 별도 승인 전까지 **NOT_RUN**이다.

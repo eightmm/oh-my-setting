@@ -958,7 +958,7 @@ subject to its full primary and no-regression coverage requirements.
 
 ### Native collaboration benchmark
 
-See the [evaluation procedure](NATIVE-BENCHMARK.md) for the four smoke tasks,
+See the [evaluation procedure](NATIVE-BENCHMARK.md) for the twelve synthetic smoke tasks,
 held-out controls, resource counters and evidence behind peer utility.
 
 The [example contract](examples/native-collaboration.json) defines one ordinary

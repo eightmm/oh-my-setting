@@ -1,0 +1,14 @@
+[
+  {"category":"bugfix","prompt":"Fix cache invalidation after a file is deleted.","seconds":90,"check":"deleted_entry"},
+  {"category":"bugfix","prompt":"Keep an empty file distinct from a missing file in the parser cache.","seconds":120,"check":"empty_content"},
+  {"category":"diagnosis","prompt":"Diagnose a stale cache under concurrent renames and add regression tests.","seconds":1900,"check":"rename_barrier"},
+  {"category":"diagnosis","prompt":"Find why equal timestamps hide a content change and reproduce it deterministically.","seconds":2400,"check":"same_timestamp"},
+  {"category":"refactoring","prompt":"Refactor the parser cache to separate lookup from invalidation.","seconds":7500,"check":"invalidation_parity"},
+  {"category":"refactoring","prompt":"Move cache persistence behind the storage interface while preserving old records.","seconds":8100,"check":"legacy_read"},
+  {"category":"performance","prompt":"Avoid walking unrelated directories on a cache hit.","seconds":2100,"check":"directories_read"},
+  {"category":"performance","prompt":"Deduplicate repeated reads in a batch while keeping caller order.","seconds":2700,"check":"reads_per_path"},
+  {"category":"review","prompt":"Review cache eviction for data loss and report a reproducible finding if present.","seconds":1500,"check":"eviction_witness"},
+  {"category":"review","prompt":"Review concurrent lookup for races and justify any findings with execution evidence.","seconds":3600,"check":"lookup_witness"},
+  {"category":"recovery","prompt":"Finish the interrupted cache migration and verify persisted entries.","seconds":7500,"check":"migration_resume","compacted":true},
+  {"category":"recovery","prompt":"Recover an interrupted index rebuild without duplicating successful writes.","seconds":9000,"check":"rebuild_idempotence","compacted":true}
+]

@@ -631,6 +631,9 @@ pub fn dispatch(rt: &Runtime<'_>, r: &Request) -> Result<Response> {
                 }
                 for p in &r.positionals {
                     let value = rt.load_argument(p)?;
+                    if r.action == "validate" && value.opt("matched_fixture").is_some() {
+                        crate::experiment::validate_matched(&value)?;
+                    }
                     args.push(String::from_utf8(canonical(&value)?).map_err(error)?.into());
                 }
                 return Ok(Response::native(oms_command_experiment::run(
