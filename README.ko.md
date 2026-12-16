@@ -32,7 +32,9 @@ curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.
 
 ## 패널 읽는 법
 
-<p align="center"><img src="docs/assets/panel-board.svg" alt="현재 세션과 사용량, 확인이 필요한 항목을 보여 주는 OMS 패널" width="100%"></p>
+<p align="center"><img src="docs/assets/panel-board.svg" alt="현재 과제, 메인 세션, 판단 대기 항목과 제공자별 활동을 보여 주는 패널 예시" width="100%"></p>
+
+*Plan과 Room을 사용 중인 예시입니다. 기본 실행 시에는 선택한 CLI 하나만 시작합니다.*
 
 기본 화면(Overview)은 Room에 지정된 과제를 먼저 보여 주고, 지정된 과제가 없으면 진행 중인 작업을 우선합니다. **Plan 진행률은 기록된 과제 상태를 기준으로 계산합니다.** PR을 병합해도 관련 과제가 자동으로 완료되지는 않습니다.
 
