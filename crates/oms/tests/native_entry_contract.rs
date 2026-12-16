@@ -10883,7 +10883,7 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
             .unwrap()
             .to_owned()
     };
-    let first = serde_json::json!({"kind":"auto","session":"s1","request_id":"first","prompt":"Which parser failed?"});
+    let first = serde_json::json!({"kind":"auto","intent":"diagnosis","session":"s1","request_id":"first","prompt":"Which parser failed?"});
     let created = wire("s1", "tools/call", start(first.clone()));
     assert_eq!(created["result"]["resultType"], "task", "{created}");
     let wire_id = &created["result"]["taskId"];
@@ -11034,6 +11034,12 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     );
     assert_eq!(status()["collaboration"]["calls"][0]["acknowledged"], true);
     let retrieved = detail("first");
+    assert_eq!(retrieved["intent"], "diagnosis");
+    assert_ne!(
+        f.oms(&[request.as_slice(), &["--intent", "review"]].concat())
+            .0,
+        0
+    );
     let reference = retrieved["evidence_ref"].as_str().unwrap();
     let evidence = f.repo.join(".oms/parser-check.md");
     std::fs::write(&evidence, "Both parsers agreed on the failing input.").unwrap();
@@ -11067,6 +11073,41 @@ printf '%s\n' '{"type":"system","subtype":"init"}' '{"type":"assistant","message
     assert!(decision.contains("rejected") && decision.contains("passed"));
     assert!(!decision.contains("Compare the two parsers."));
     assert!(decisions.next().is_none());
+    let other = format!("peer-{}", "a".repeat(64));
+    let evidence = f.repo.join(".oms/independent-check.md");
+    std::fs::write(&evidence, "Independent check failed").unwrap();
+    f.ok(&[
+        "journal",
+        "observe",
+        "--repo",
+        ".",
+        "--source-type",
+        "handoff",
+        "--source-file",
+        evidence.to_str().unwrap(),
+        "--operation-id",
+        &other,
+        "--outcome",
+        "Independent check",
+        "--verification-status",
+        "failed",
+        "--decision",
+        "rejected",
+    ]);
+    let ledger = json(&["journal", "show", "--decisions", "--json"]);
+    let decisions = ledger["decisions"].as_array().unwrap();
+    for (id, verified) in [(reference, "passed"), (other.as_str(), "failed")] {
+        assert_eq!(
+            decisions
+                .iter()
+                .filter(|row| row["evidence_ref"] == id
+                    && row["text"] == "rejected"
+                    && row["verification_status"] == verified)
+                .count(),
+            1,
+            "{ledger}"
+        );
+    }
     assert_eq!(
         status()["collaboration"]["calls"][0]["delivery"],
         "received"

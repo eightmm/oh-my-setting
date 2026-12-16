@@ -586,7 +586,14 @@ fn execute_command(
                         Err(error) => return Err(error),
                     };
                     if json {
-                        let rows:Vec<_>=report.items.iter().map(|r|crate::json::json!({"text":r.decision,"event_id":r.event_id,"event_type":r.event_type,"occurred_at":r.occurred_at,"local_date":r.local_date,"task_id":r.task_id})).collect();
+                        let rows:Vec<_>=report.items.iter().map(|r| {
+                            let mut row=crate::json::json!({"text":r.decision,"event_id":r.event_id,"event_type":r.event_type,"occurred_at":r.occurred_at,"local_date":r.local_date,"task_id":r.task_id});
+                            if let Some(id)=&r.peer {
+                                *row.at_mut("evidence_ref")=crate::json::json!(id);
+                                *row.at_mut("verification_status")=crate::json::json!(r.verification);
+                            }
+                            row
+                        }).collect();
                         return Ok((
                             0,
                             json_output(

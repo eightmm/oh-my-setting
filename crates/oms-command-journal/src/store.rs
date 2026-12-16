@@ -1140,7 +1140,7 @@ impl JournalStore {
             .query_map(params![since], |row| row.get::<_, String>(0))
             .map_err(|e| format!("sqlite decisions map failed: {e}"))?;
 
-        let mut seen_text: HashSet<String> = HashSet::new();
+        let mut seen_text = HashSet::new();
         let mut items = Vec::new();
         let mut omitted = 0usize;
 
@@ -1163,7 +1163,17 @@ impl JournalStore {
             else {
                 continue;
             };
-            if !seen_text.insert(dec.to_string()) {
+            // Two peers can independently receive the same verdict. Historical
+            // free-text decisions retain their text-only grouping.
+            let peer = ev
+                .at("correlation")
+                .at("operation_id")
+                .as_str()
+                .filter(|id| {
+                    id.strip_prefix("peer-")
+                        .is_some_and(|x| x.len() == 64 && x.bytes().all(|c| c.is_ascii_hexdigit()))
+                });
+            if !seen_text.insert((peer.clone(), dec.to_string())) {
                 continue;
             }
             if items.len() >= limit {
@@ -1171,6 +1181,8 @@ impl JournalStore {
                 continue;
             }
             items.push(DecisionRow {
+                peer,
+                verification: ev.at("verification_status").as_str().unwrap_or_default(),
                 event_id: ev
                     .get("event_id")
                     .and_then(Value::as_str)
@@ -1796,6 +1808,8 @@ pub struct OpenAnnotations {
 
 #[derive(Clone, Debug)]
 pub struct DecisionRow {
+    pub peer: Option<String>,
+    pub verification: String,
     pub event_id: String,
     pub occurred_at: String,
     pub local_date: String,

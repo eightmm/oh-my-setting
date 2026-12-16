@@ -1277,34 +1277,58 @@ pub(crate) fn consultation_health(
     }
 }
 
+// Compare only explicit pins for the same seat and model. Never infer
+// equivalence across providers or synthesize a new effort.
+fn intent_match(current: &Target, alternative: &Target, intent: &str) -> bool {
+    let preferred = match (current.provider.as_str(), intent) {
+        ("codex" | "claude", "exploration" | "synthesis") => "low",
+        (
+            "codex" | "claude",
+            "challenge" | "diagnosis" | "verification" | "review" | "performance",
+        ) => "high",
+        _ => return false,
+    };
+    current.provider == alternative.provider
+        && current.account == alternative.account
+        && current.model == alternative.model
+        && alternative.effort == Some(preferred)
+}
+
 /// Rank exact, operator-pinned consultation targets. A single choice needs
 /// the same pre-charge validation, but no comparative quota scan.
 pub(crate) fn preferred_consultation<'a>(
     repo: &Path,
     targets: &[&'a String],
+    intent: &str,
 ) -> Option<&'a String> {
     if let [only] = targets {
         return consultation_binding(repo, only).ok().map(|_| *only);
     }
     let health = load_seat_health(repo);
     let now = crate::seconds();
-    targets
-        .iter()
-        .copied()
-        .filter_map(|raw| {
-            let (target, bound) = consultation_binding(repo, raw).ok()?;
-            let used = isolated(&target.provider)
-                .and_then(|s| s.quota)
-                .and_then(|read| bound.home.as_deref().and_then(read));
-            let seat = health.get(&seat_key(&target.provider, &target.account));
-            let key = (
-                seat.is_some_and(|s| s.advisory(now).is_some()) || used.is_some_and(|u| u >= 90.0),
-                penalty(seat, now),
-            );
-            Some((key, raw))
-        })
-        .min_by_key(|(key, _)| *key)
-        .map(|(_, raw)| raw)
+    let eligible = targets.iter().copied().filter_map(|raw| {
+        let (target, bound) = consultation_binding(repo, raw).ok()?;
+        let used = isolated(&target.provider)
+            .and_then(|s| s.quota)
+            .and_then(|read| bound.home.as_deref().and_then(read));
+        let seat = health.get(&seat_key(&target.provider, &target.account));
+        let key = (
+            seat.is_some_and(|s| s.advisory(now).is_some()) || used.is_some_and(|u| u >= 90.0),
+            penalty(seat, now),
+        );
+        Some((key, raw, target))
+    });
+    if intent.is_empty() {
+        return eligible.min_by_key(|(key, ..)| *key).map(|(_, raw, _)| raw);
+    }
+    let seats: Vec<_> = eligible.collect();
+    let (best, first, current) = seats.iter().min_by_key(|(key, ..)| *key)?;
+    Some(
+        seats
+            .iter()
+            .find(|(key, _, candidate)| key == best && intent_match(current, candidate, intent))
+            .map_or(*first, |(_, raw, _)| *raw),
+    )
 }
 
 /// Binds the account before an attempt is recorded so its `panel_account` ref
@@ -6593,6 +6617,20 @@ mod bridge_route_tests {
     }
     #[test]
     fn seat_keys_and_target_account_syntax() {
+        let first = Target::parse("codex:effort=low:model=gpt-x:account=work").unwrap();
+        let matches = |raw, intent| intent_match(&first, &Target::parse(raw).unwrap(), intent);
+        let high = "codex:effort=high:model=gpt-x:account=work";
+        assert!(matches(high, "diagnosis"));
+        assert!(!matches(high, ""));
+        assert!(!matches(high, "synthesis"));
+        for other in [
+            "codex:effort=high:model=gpt-x:account=other",
+            "codex:effort=high:model=gpt-y:account=work",
+            "claude:effort=high:model=gpt-x:account=work",
+            "codex:effort=max:model=gpt-x:account=work",
+        ] {
+            assert!(!matches(other, "diagnosis"));
+        }
         assert_eq!(seat_key("codex", ""), "codex");
         assert_eq!(seat_key("claude", "work"), "claude:work");
         let t = Target::parse("codex:account=work:model=gpt-x:optional").unwrap();

@@ -853,6 +853,7 @@ pub(crate) fn run(
             "exclude-provider",
             "session",
             "follow-up",
+            "intent",
             "peer-if-needed",
             "grant-id",
             "mcp-task",
@@ -872,6 +873,23 @@ pub(crate) fn run(
     args.exact_operands(0)?;
     if args.has("help") {
         return Ok(out(include_str!("help/consult.txt")));
+    }
+    if args.has("intent")
+        && !matches!(
+            args.get("intent"),
+            "exploration"
+                | "diagnosis"
+                | "challenge"
+                | "verification"
+                | "review"
+                | "alternative"
+                | "synthesis"
+                | "implementation"
+                | "research"
+                | "performance"
+        )
+    {
+        return fail("unsupported consultation intent");
     }
     let task = args.has("mcp-task");
     let actions = ACTIONS.iter().filter(|a| args.has(a)).count();
@@ -896,6 +914,7 @@ pub(crate) fn run(
         "exclude-provider",
         "session",
         "follow-up",
+        "intent",
         "peer-if-needed",
         "grant-id",
         "mcp-task",
@@ -926,7 +945,7 @@ pub(crate) fn run(
             || args.has("auto")
                 && !args.has("expect-grant")
                 && !args.has("exclude-provider")
-                && (matches!(key, "async" | "session" | "follow-up")
+                && (matches!(key, "async" | "session" | "follow-up" | "intent")
                     || key == "peer-if-needed" && args.has("async"))
             || args.has("auto")
                 && matches!(
@@ -1733,6 +1752,11 @@ fn automatic(
             || (call.kind.as_deref(), call.base.as_deref()) != provenance.unzip()
         {
             return fail("request id already names a different consultation");
+        }
+        if args.has("intent")
+            && call.delivery.as_ref().and_then(|d| d.intent.as_deref()) != Some(args.get("intent"))
+        {
+            return fail("request id already names a different intent");
         }
         if args.has("async") != call.delivery.as_ref().is_some_and(|d| d.background)
             || call.delivery.as_ref().and_then(|d| d.helper.as_deref()) != helper
