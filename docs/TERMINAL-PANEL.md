@@ -55,7 +55,7 @@ never read.
 
 1. From a Git checkout run `oms` for native work. For a tmux Board, use `oms panel --layout split` and choose an installed harness. Only that harness starts. In a verified live Room, Enter selects **Continue current Main**. Use `oms panel --reopen` in the existing window to restore its Board.
 2. A landscape tmux window puts the board and any docked peer pane on the left, with the Main session on the right. A portrait window stacks the board, optional peer pane and Main session in that order. See [Layout modes and resizing](#layout-modes-and-resizing).
-3. Weekly quota left sits directly below the Room title. Click the weekly line or press `w` for provider readings, sources and reset times. A dash means the Board has no verified reading. The header shows plan progress for work linked to the current Room.
+3. Weekly quota left sits directly below the Room title. Click the weekly line or press `w` for provider readings, sources and reset times. A dash means the Board has no verified reading. The header shows current Room plan progress when available.
 4. The control window's **Needs you** inbox lists failed or timed-out calls, calls or mains waiting for approval or input, unanswered broadcasts and patches awaiting admission. Select with arrows or a click; Enter opens the selected chat or result.
 5. The Board's **Direct work** section shows verified active calls assigned by the Main session. Click a call or select it and press Enter to open its available result or recent replies in the Board reader. `Tab` changes views, `g` or `t` opens Relationships, and `D` opens Call Detail. `Esc` closes the reader or backs out. See [Keys](#keys).
 6. At a main's exit prompt, `r` resumes or restarts in that pane and Enter closes the window. `F9` switches between chat and board; `F5` opens the control window, and from that window returns to the previous one; `F12` shows panel-wide keys.
@@ -2740,6 +2740,15 @@ scrolling. The tree pins the header, usage line and goal preview. Small
 boards retain selection for the main and at least one call.
 
 ### Goal and task states
+
+The default Overview hides the Plan goal and fraction when every non-cancelled
+task has a known update more than 24 hours before the snapshot, no active
+claim remains and the Room has no matching task binding. Unknown timestamps
+preserve visibility. A named nonterminal task takes priority, followed by running
+or landing work, then claims, recent blockers or reviews, then ready work.
+Switch to the Summary view to inspect the full bound Plan. Counts reflect
+recorded Plan transitions only. Hiding old rows never accepts results, closes
+tasks, dismisses attention or changes a lease.
 
 The usage line always covers both providers (`Claude week 66% · ctx 73% │ Codex --`); a
 provider without a reading reads `Codex --`, whichever main the window belongs to. The
