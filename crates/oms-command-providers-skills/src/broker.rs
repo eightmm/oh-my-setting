@@ -195,35 +195,9 @@ impl Broker {
         });
         Ok(())
     }
-    pub fn model_pages(&mut self) -> impl Iterator<Item = Result<Value>> + '_ {
-        let mut cursor = Some(Value::Null);
-        std::iter::from_fn(move || {
-            let current = cursor.take()?;
-            let page = self.call("model/list", json!({"cursor":current,"limit":100}));
-            if let Ok(page) = &page {
-                cursor = page
-                    .get("nextCursor")
-                    .filter(|v| !v.is_null() && *v != "")
-                    .cloned();
-            }
-            Some(page)
-        })
-        .take(20)
-    }
-    pub fn model(&mut self, name: &str) -> Result<Value> {
-        for page in self.model_pages() {
-            let page = page?;
-            if let Some(rows) = page["data"].as_array() {
-                for row in rows {
-                    if row["model"] == name || row["id"] == name {
-                        return Ok(row.clone());
-                    }
-                }
-            }
-        }
-        Err(error(format!(
-            "The exact model is absent from the installed Codex catalog: {name}"
-        )))
+    pub fn catalog(&mut self) -> Result<crate::model_probe::CodexCatalog> {
+        crate::model_probe::codex_catalog(|params| self.call("model/list", params).ok())
+            .ok_or_else(|| error("Codex model catalog unavailable or incomplete"))
     }
     fn headers(&mut self, refresh: bool) -> Result<Vec<(String, String)>> {
         self.login(refresh)?;

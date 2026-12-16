@@ -2,7 +2,7 @@ use crate::common::*;
 use crate::model_probe;
 use oms_command_operations::native_model::{fixed_effort_model, supports_exact_model_override};
 use oms_context::provider::{BUILTINS, builtin_binary, canonical_provider};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -234,12 +234,12 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
         let env_file = cache.join(format!("{provider}.env"));
         let models_file = cache.join(format!("{provider}.models"));
         let efforts_file = cache.join(format!("{provider}.efforts"));
-        let mut fields = BTreeMap::new();
-        for line in String::from_utf8_lossy(&optional(&env_file)?).lines() {
-            if let Some((name, value)) = line.split_once('=') {
-                fields.insert(name.to_owned(), value.to_owned());
-            }
-        }
+        let _guard = if (refresh || doctor) && present {
+            Some(lock(&env_file)?)
+        } else {
+            None
+        };
+        let mut fields = model_probe::read_fields(&optional(&env_file)?);
         let mut usable = None;
         let mut version = None;
         let mut reachable = false;
@@ -252,17 +252,14 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
                     ctx.command(&bin, model_probe::help_args(&provider), 10),
                 ),
             };
-            version = String::from_utf8_lossy(&output.out)
-                .lines()
-                .next()
-                .map(str::to_owned);
+            version = model_probe::version_line(&output.out).filter(|_| output.code == 0);
             let help = help?;
             let evidence =
                 model_probe::inspect(&provider, output.code, help.code, &help.out, &help.err);
             reachable = evidence.reachable;
             usable = Some(evidence.usable());
             if usable == Some(true) {
-                let _guard = lock(&env_file)?;
+                fields.insert("cli_version".into(), version.clone().unwrap_or_default());
                 fields.extend(
                     evidence.cache_fields(
                         SystemTime::now()
@@ -274,37 +271,10 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
                 if refresh {
                     let listed = if provider == "codex" {
                         (|| {
-                            let mut broker = crate::broker::Broker::start()?;
-                            let mut models = vec![];
-                            let mut scales = String::new();
-                            for page in broker.model_pages() {
-                                let page = page?;
-                                for row in page["data"].as_array().into_iter().flatten() {
-                                    if row["hidden"] == true {
-                                        continue;
-                                    }
-                                    if let Some(name) = row
-                                        .get("id")
-                                        .or_else(|| row.get("model"))
-                                        .and_then(Value::as_str)
-                                    {
-                                        models.push(name.to_owned());
-                                        let scale = row["supportedReasoningEfforts"]
-                                            .as_array()
-                                            .into_iter()
-                                            .flatten()
-                                            .filter_map(|v| v["reasoningEffort"].as_str())
-                                            .collect::<Vec<_>>();
-                                        if !scale.is_empty() {
-                                            scales.push_str(&format!(
-                                                "{name}\t{}\n",
-                                                scale.join(" ")
-                                            ));
-                                        }
-                                    }
-                                }
-                            }
-                            write_locked(&efforts_file, scales.as_bytes(), false, None)?;
+                            let catalog = crate::broker::Broker::start()?.catalog()?;
+                            let (models, efforts) =
+                                catalog.cache_rows(&mut fields, version.as_deref());
+                            write_locked(&efforts_file, efforts.as_bytes(), false, None)?;
                             Ok(models)
                         })()
                     } else if ["antigravity", "opencode"].contains(&provider.as_str()) {
@@ -337,22 +307,21 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
                         }
                     }
                 }
-                if provider == "codex" {
-                    let cached_scales = model_probe::parse_effort_scales(&String::from_utf8_lossy(
-                        &optional(&efforts_file)?,
-                    ));
-                    let union = model_probe::union_effort_scales(&cached_scales);
-                    if !union.is_empty() {
-                        fields.insert("effort_values".into(), union.join(" "));
-                    }
-                }
-                let bytes = model_probe::cache_text(&fields);
-                write_locked(&env_file, bytes.as_bytes(), false, None)?;
             }
         } else if refresh || doctor {
             usable = Some(false);
         }
-        let catalog_raw = String::from_utf8_lossy(&optional(&models_file)?).into_owned();
+        let mut catalog_raw = String::from_utf8_lossy(&optional(&models_file)?).into_owned();
+        let mut effort_raw = if provider == "antigravity" {
+            String::new()
+        } else {
+            String::from_utf8_lossy(&optional(&efforts_file)?).into_owned()
+        };
+        let catalog_status = (provider == "codex")
+            .then(|| model_probe::codex_cache_status(&fields, &mut catalog_raw, &mut effort_raw));
+        if catalog_status.is_some_and(|status| !matches!(status, "matched" | "legacy")) {
+            fields.remove("effort_values");
+        }
         let catalog = model_probe::catalog_selectors(&provider, &catalog_raw);
         let models = catalog.iter().take(20).cloned().collect::<Vec<_>>();
         let routable = model_probe::routable_models(&catalog, &provider);
@@ -365,9 +334,7 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
             model_probe::agy_effort_scales_and_selectors(&catalog_raw)
         } else {
             (
-                model_probe::parse_effort_scales(&String::from_utf8_lossy(&optional(
-                    &efforts_file,
-                )?)),
+                model_probe::parse_effort_scales(&effort_raw),
                 BTreeMap::new(),
             )
         };
@@ -379,6 +346,26 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
                 .map(|v| v.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
                 .unwrap_or_default()
         };
+        if usable == Some(true) {
+            fields.insert("effort_values".into(), efforts.join(" "));
+            write_locked(
+                &env_file,
+                model_probe::cache_text(&fields).as_bytes(),
+                false,
+                None,
+            )?;
+        }
+        let cli_flags = fields
+            .get("cli_flags")
+            .map(|raw| raw.split_ascii_whitespace().collect::<Vec<_>>());
+        let defaults = if catalog_status == Some("matched") {
+            fields
+                .get("catalog_defaults")
+                .and_then(|v| serde_json::from_str::<BTreeMap<String, String>>(v).ok())
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -386,7 +373,7 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
         let snapshot_age = fields
             .get("probed_at")
             .and_then(|s| s.parse::<u64>().ok())
-            .map(|n| now.saturating_sub(n));
+            .and_then(|n| now.checked_sub(n));
         let configured = if doctor && provider == "codex" {
             let path = env_path(
                 "OMS_CODEX_CONFIG",
@@ -435,9 +422,9 @@ pub(crate) fn run(raw: &[OsString], doctor: bool, ctx: &Context<'_>) -> Result<O
             if usable == Some(true) && reachable && family != "unknown" {
                 families.insert(family.to_owned());
             }
-            rows.push(json!({"provider":provider,"binary":bin,"installed":present,"usable":usable.unwrap_or(false),"version":version,"provider_default_reachable":reachable,"family":family,"effort_mechanism":fields.get("effort_mechanism"),"effort_values":efforts,"configured_default":configured,"configured_default_routable":configured_standing,"routable":routable}));
+            rows.push(json!({"provider":provider,"binary":bin,"installed":present,"usable":usable.unwrap_or(false),"version":version,"catalog_status":catalog_status,"cli_flags":cli_flags,"model_effort_defaults":defaults,"provider_default_reachable":reachable,"family":family,"effort_mechanism":fields.get("effort_mechanism"),"effort_values":efforts,"configured_default":configured,"configured_default_routable":configured_standing,"routable":routable}));
         } else {
-            rows.push(json!({"provider":provider,"binary":bin,"present":present,"usable":usable,"exact_model_override":supports_exact_model_override(&provider),"catalog_models":catalog,"models":models,"routable":routable,"not_routed":not_routed,"effort_mechanism":fields.get("effort_mechanism"),"effort_values":efforts,"model_effort_scales":scales,"selectors":selectors,"catalog_probe":if ["codex","antigravity","opencode"].contains(&provider.as_str()){fields.get("models_probe").map(String::as_str).unwrap_or("unknown")}else{"unsupported"},"snapshot_age_seconds":snapshot_age,"catalog_age_seconds":age(&models_file)}));
+            rows.push(json!({"provider":provider,"binary":bin,"present":present,"usable":usable,"version":fields.get("cli_version").filter(|s|!s.is_empty()),"model_effort_defaults":defaults,"catalog_status":catalog_status,"cli_flags":cli_flags,"exact_model_override":supports_exact_model_override(&provider),"catalog_models":catalog,"models":models,"routable":routable,"not_routed":not_routed,"effort_mechanism":fields.get("effort_mechanism"),"effort_values":efforts,"model_effort_scales":scales,"selectors":selectors,"catalog_probe":if ["codex","antigravity","opencode"].contains(&provider.as_str()){fields.get("models_probe").map(String::as_str).unwrap_or("unknown")}else{"unsupported"},"snapshot_age_seconds":snapshot_age,"catalog_age_seconds":age(&models_file)}));
         }
         text.push_str(&format!(
             "## {provider} ({})\n{}effort: {} {}\n",
