@@ -454,10 +454,21 @@ fn collect(
         stop,
         true,
     )?;
-    require(
-        key.current_repo() && key.matches(&snapshot),
-        "Board refresh scope changed",
-    )?;
+    require(key.current_repo(), "Board state repository changed")?;
+    if !key.matches(&snapshot) {
+        let room = &snapshot.report["room"];
+        // Never include identity or data from a rejected snapshot in the old view.
+        let reason = if key.room.as_ref().is_some_and(|id| room["id"] != *id) {
+            "Board room identity changed"
+        } else if room["closed"] == true {
+            "Board room closed"
+        } else if !room["successor"].is_null() {
+            "Board room superseded"
+        } else {
+            "Board session ownership unconfirmed"
+        };
+        return Err(Error::new(reason));
+    }
     // This view belongs to the interactive collector, not the public snapshot.
     snapshot.report["board_write_slots"] = write_slots.map_or(serde_json::Value::Null, |slots| {
         serde_json::json!({
@@ -1091,13 +1102,19 @@ mod tests {
         missing_provider["participants"][0]["provider"] = Value::Null;
         invalid_rooms.push(missing_provider);
         for invalid in invalid_rooms {
+            let expected = if invalid["id"] == "room-successor" {
+                "Board room identity changed"
+            } else if invalid["closed"] == true {
+                "Board room closed"
+            } else if invalid["successor"] == "room-later" {
+                "Board room superseded"
+            } else {
+                "Board session ownership unconfirmed"
+            };
             worker.request(current.clone()).unwrap();
             room(); // Warm Session skips Events list even after a scope error.
             answer.send(Ok(invalid)).unwrap();
-            assert_eq!(
-                reply(&mut worker, &current).unwrap_err().message,
-                "Board refresh scope changed"
-            );
+            assert_eq!(reply(&mut worker, &current).unwrap_err().message, expected);
             assert!(worker.idle_attempt_cache(&current).is_none());
         }
 

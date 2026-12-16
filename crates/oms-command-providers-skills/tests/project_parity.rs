@@ -315,6 +315,114 @@ fn isolated_child() {
 }
 
 #[test]
+fn codex_catalog_tracks_cli_and_home_and_refuses_partial_refresh() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new("codex-catalog");
+    let root = tmp.path();
+    let bin = root.join("bin");
+    let cli = bin.join("codex");
+    let cache = root.join("cache");
+    fs::create_dir_all(&bin).unwrap();
+    let install = |version: &str, data: &str, next: &str| {
+        let script = r#"#!/bin/sh
+case "$1" in
+--version) echo 'codex-cli RELEASE';;
+exec) echo '--model ID';;
+app-server)
+  read -r init
+  echo '{"id":1,"result":{}}'
+  read -r initialized
+  case "$initialized" in *'"initialized"'*) ;; *) exit 3;; esac
+  read -r request
+  echo '{"method":"thread/unknown","params":{}}'
+  echo '{"id":2,"result":{"data":ROWS,"nextCursor":CURSOR}}'
+  ;;
+*) exit 4;;
+esac
+"#
+        .replace("RELEASE", version)
+        .replace("ROWS", data)
+        .replace("CURSOR", next);
+        fs::write(&cli, script).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    let read = |tool: &str, refresh: bool, home: &str| {
+        let mut args = vec!["--providers", "codex", "--json"];
+        if refresh {
+            args.push("--refresh");
+        }
+        let (code, out, err) = isolated(
+            tool,
+            &args,
+            root,
+            &oms_source(),
+            &[
+                ("PATH", utf8(&bin)),
+                ("HOME", utf8(root)),
+                ("CODEX_HOME", utf8(&root.join(home))),
+                ("OMS_CAPABILITY_DIR", utf8(&cache)),
+                ("OMS_LOCK_DIR", utf8(&root.join("locks"))),
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["providers"][0].take()
+    };
+    let rows = r#"[{"id":"private","hidden":true},{"id":"new","defaultReasoningEffort":"balanced","supportedReasoningEfforts":[{"reasoningEffort":"balanced"}]}]"#;
+    install("1.2.3", rows, "null");
+    let live = read("models", true, "one");
+    assert_eq!(live["catalog_models"], serde_json::json!(["new"]));
+    assert_eq!(live["model_effort_defaults"]["new"], "balanced");
+    assert_eq!(live["version"], "codex-cli 1.2.3");
+    assert_eq!(live["cli_flags"], serde_json::json!(["--model"]));
+    assert_eq!(
+        read("models", false, "one")["model_effort_defaults"],
+        live["model_effort_defaults"]
+    );
+    let stamp = cache.join("codex.env");
+    let env = fs::read_to_string(&stamp).unwrap();
+    let aged = env
+        .lines()
+        .map(|line| {
+            if line.starts_with("catalog_observed_at=") {
+                "catalog_observed_at=1"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&stamp, aged).unwrap();
+    let stale = read("models", false, "one");
+    assert_eq!(stale["catalog_status"], "stale");
+    assert_eq!(stale["model_effort_scales"], serde_json::json!({}));
+    fs::write(&stamp, env).unwrap();
+    let other = read("models", false, "two");
+    assert_eq!(other["catalog_status"], "scope_changed");
+    assert_eq!(other["catalog_models"], serde_json::json!([]));
+    for (data, next) in [
+        (rows, "true"),
+        (r#"[{"id":"bad\ninjection"}]"#, "null"),
+        ("[]", "null"),
+    ] {
+        install("1.2.3", data, next);
+        assert_eq!(read("models", true, "one")["catalog_probe"], "failed");
+        assert_eq!(
+            fs::read_to_string(cache.join("codex.models")).unwrap(),
+            "new\n"
+        );
+    }
+    install("1.2.4", r#"[{"id":"other"}]"#, "null");
+    read("model-doctor", false, "one");
+    let changed = read("models", false, "one");
+    assert_eq!(changed["catalog_status"], "version_changed");
+    assert_eq!(changed["model_effort_scales"], serde_json::json!({}));
+    let fresh = read("models", true, "one");
+    assert_eq!(fresh["catalog_models"], serde_json::json!(["other"]));
+    assert_eq!(fresh["model_effort_defaults"], serde_json::json!({}));
+    assert_eq!(fresh["effort_values"], serde_json::json!([]));
+}
+
+#[test]
 fn models_preview_preserves_full_catalog_routability() {
     let tmp = TempDir::new("models-catalog");
     let home = tmp.path().join("home");
@@ -648,6 +756,20 @@ fn models_preview_preserves_full_catalog_routability() {
     // Direct model_probe coverage: stderr help, unparenthesised levels, wrapped continuations,
     // label-preserving catalog cleaning, and scale-ordered union.
     use oms_command_providers_skills::model_probe;
+    let unknown = model_probe::inspect(
+        "claude",
+        0,
+        0,
+        b"--effort <level>\n--other flag (one, two)",
+        b"",
+    );
+    assert!(unknown.effort_values.is_empty());
+    let claude=model_probe::inspect("claude",0,0,b"  --model <model>  accepts aliases\n  --effort <level>\n    (low, medium, high, xhigh, max)\n  -r, --resume [value]\n",b"");
+    assert_eq!(claude.flags, ["--effort", "--model", "--resume"]);
+    assert_eq!(
+        claude.effort_values,
+        ["low", "medium", "high", "xhigh", "max"]
+    );
     let agy_ev = model_probe::inspect(
         "antigravity",
         0,
@@ -1818,6 +1940,19 @@ fn harness_dry_run_is_pure_and_refused_in_workers() {
         );
         assert_eq!(code, 0, "{err}");
         assert!(!out.contains("--extension"), "{out}");
+    }
+    for host in ["codex", "pi", "claude"] {
+        let (code, out, _) = isolated(
+            "harness",
+            &[host, "--model", "gpt-5.5", "--effort", "ultra", "--dry-run"],
+            tmp.path(),
+            &oms_source(),
+            &env,
+        );
+        assert_eq!(code == 0, host == "codex");
+        if host == "codex" {
+            assert!(out.contains("ultra"));
+        }
     }
     let (code, out, err) = isolated("harness", &PI_ARGS, tmp.path(), &oms_source(), &env);
     assert_eq!(code, 0, "{err}");

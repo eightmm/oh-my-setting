@@ -127,6 +127,8 @@ pub(super) struct Delivery {
     queued: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helper: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
     // The typed question is an origin receipt, never the answer to deliver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial: Option<Settlement>,
@@ -210,6 +212,7 @@ impl Delivery {
             background: args.has("async"),
             commit: None,
             queued: args.has("async").then(|| question.to_owned()),
+            intent: args.has("intent").then(|| args.get("intent").to_owned()),
             helper: args
                 .has("peer-if-needed")
                 .then(|| args.get("peer-if-needed").to_owned()),
@@ -447,6 +450,11 @@ pub(super) fn detail(
         .filter(|c| c.root_attempt_id.is_none() && recipient(c, args).is_ok())
         .ok_or_else(|| Error::new(2, "no consultation for this session"))?;
     let mut receipt = receipt_value(&grant.id, call);
+    if let Some(intent) = call.delivery.as_ref().and_then(|d| d.intent.as_ref()) {
+        receipt["intent"] = json!(intent);
+        receipt["routing_policy"] =
+            json!("grant pins, seat health, operator preference, continuity, same-model effort");
+    }
     receipt["revision"] = revision(grant, call, args, context, repo)?;
     // A correlation key for an existing verification or handoff journal row.
     // Reading it never records a decision, acknowledges or publishes a result.
@@ -989,12 +997,16 @@ pub(super) fn select(
         let mut eligible: Vec<_> = candidates
             .filter(|raw| preflight(grant.limits, raw).is_ok())
             .collect();
+        let mut intent = "";
         if eligible.len() > 1 {
             // Break equal health/quota ties without loading transcripts or
             // inferring a task type from prose. Grant order is the final tie.
             let prefer = std::env::var("OMS_CONSULT_PROVIDER").ok();
             let session = session(args)?;
             let prior = recent_target(grant, &session, args.get("task-id"));
+            if prior.is_none() && requested.is_none() && pinned.is_none() {
+                intent = args.get("intent");
+            }
             eligible.sort_by_key(|t| {
                 (
                     prefer.as_deref() != t.split(':').next(),
@@ -1002,7 +1014,7 @@ pub(super) fn select(
                 )
             });
         }
-        crate::providers::preferred_consultation(repo, &eligible)
+        crate::providers::preferred_consultation(repo, &eligible, intent)
     } else {
         candidates.into_iter().next()
     };

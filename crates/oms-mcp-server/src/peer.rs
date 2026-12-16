@@ -492,7 +492,13 @@ fn grant_args(kind: &str, args: &Value) -> Result<Vec<String>, String> {
         }
     }
     if kind == "auto" {
-        fields.extend(["prompt", "providers", "follow_up", "peer_if_needed"]);
+        fields.extend([
+            "prompt",
+            "providers",
+            "follow_up",
+            "peer_if_needed",
+            "intent",
+        ]);
         let prompt = text(args, "prompt", 4096)?;
         if prompt.trim().is_empty() {
             return Err("error: prompt is required".into());
@@ -502,6 +508,7 @@ fn grant_args(kind: &str, args: &Value) -> Result<Vec<String>, String> {
             ("providers", "to"),
             ("follow_up", "follow-up"),
             ("peer_if_needed", "peer-if-needed"),
+            ("intent", "intent"),
         ] {
             if args.get(key).is_some() {
                 argv.push(format!(
@@ -848,9 +855,15 @@ impl Server<'_> {
             let argv = grant_args(kind, args)?;
             return self.run_argv(&json!({}), &argv, &repo);
         }
-        if ["request_id", "session", "follow_up", "peer_if_needed"]
-            .iter()
-            .any(|key| args.get(key).is_some())
+        if [
+            "request_id",
+            "session",
+            "follow_up",
+            "peer_if_needed",
+            "intent",
+        ]
+        .iter()
+        .any(|key| args.get(key).is_some())
         {
             return Err("error: grant options require an auto action".into());
         }

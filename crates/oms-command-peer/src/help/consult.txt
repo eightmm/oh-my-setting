@@ -2,7 +2,7 @@ Usage: oms consult (--prompt TEXT | --prompt-file PATH) [options]
        oms consult "question text" [options]
        oms consult --allow-auto --share-project --to PROVIDER:model=MODEL [--to ...] --max-calls N
        oms consult --auto [--to PROVIDER] --request-id ID [--task-id TASK] --prompt TEXT
-       oms consult --auto --async --request-id ID [--peer-if-needed P] [--session SESSION] [--follow-up ID] --prompt TEXT
+       oms consult --auto --async --request-id ID [--intent INTENT] [--peer-if-needed P] [--session SESSION] [--follow-up ID] --prompt TEXT
        oms consult (--result | --cancel) --request-id ID [--session SESSION]
        oms consult --auto-status [--session SESSION] [--request-id ID] | --disable-auto
        oms consult --a2a [--session SESSION] [--grant-id GRANT] [--to PROVIDER] < request.json
@@ -92,6 +92,7 @@ Options:
   --account ID         Run on a registered codex, claude or pi account (also
                        PROVIDER:account=ID); requires exactly one provider.
   --reasoning-effort E auto, low, medium, high, xhigh, max, or ultra.
+  --intent INTENT      Optional auto routing hint. See docs/NATIVE-COLLABORATION.md.
   --peer-if-needed P   With --auto (including --async), the responder can ask P
                        one question before finishing. P may be auto. Optionally
                        bind --task-id. Set --request-id and a --prompt (up to

@@ -327,11 +327,7 @@ pub(crate) fn subscription(
     }
     let requested = body["reasoning"]["effort"].as_str();
     let requested = if matches!(requested, Some("none" | "minimal")) {
-        [
-            "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-        ]
-        .into_iter()
-        .find(|level| supported.iter().any(|s| s == level))
+        crate::model_probe::least_codex_effort(supported)
     } else {
         requested
     };

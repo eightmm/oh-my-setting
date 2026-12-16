@@ -57,6 +57,10 @@ pub(crate) fn load_in(ledger: &Path, root: &Path) -> Result<Json> {
         if !["min", "max"].contains(&s(spec, "direction").as_str()) {
             return Err(Error::usage("metric direction must be min or max"));
         }
+        if let Some(v) = get(spec, "condition_sha256") {
+            fields.push((b"condition_sha256".to_vec(), copy(v)));
+            check_condition(v)?;
+        }
         let mut code = BTreeSet::new();
         if let Some(paths) = get(spec, "eval_code") {
             let Json::Array(paths) = paths else {
@@ -139,6 +143,15 @@ fn file_digest(root: &Path, relative: &str) -> String {
     };
     read().unwrap_or_else(|_| "missing".into())
 }
+fn check_condition(v: &Json) -> Result<()> {
+    if !text(v).is_some_and(|s| hex(s, &[64])) {
+        return Err(Error::usage(
+            "condition_sha256 must be a lowercase SHA-256 digest",
+        ));
+    }
+    Ok(())
+}
+
 pub fn record(spec: &Json, root: &Path) -> Result<Json> {
     let mut code = Json::Object(vec![]);
     if let Some(Json::Array(paths)) = get(spec, "eval_code") {
@@ -154,6 +167,12 @@ pub fn record(spec: &Json, root: &Path) -> Result<Json> {
     }
     put(&mut body, "eval_code", copy(&code));
     let mut result = Json::Object(vec![]);
+    // Omit absent scope completely to preserve the schema-1 digest.
+    if let Some(v) = get(spec, "condition_sha256") {
+        check_condition(v)?;
+        put(&mut body, "condition_sha256", copy(v));
+        put(&mut result, "condition_sha256", copy(v));
+    }
     for key in ["unit", "direction", "split", "aggregation"] {
         if get(spec, key).is_some_and(truth) {
             put(&mut result, key, copy(get(spec, key).unwrap()));
@@ -543,6 +562,7 @@ pub fn captured_contract(v: &Json) -> Result<()> {
                 "split",
                 "aggregation",
                 "eval_sha256",
+                "condition_sha256",
                 "digest",
             ]
             .iter()
@@ -554,6 +574,9 @@ pub fn captured_contract(v: &Json) -> Result<()> {
         }
         for (_, value) in fields {
             bounded(value, "captured metric field")?;
+        }
+        if let Some(v) = get(row, "condition_sha256") {
+            check_condition(v)?;
         }
         if let Some(v) = get(row, "eval_sha256")
             && !text(v).is_some_and(|x| hex(x, &[64]))
@@ -750,10 +773,17 @@ pub fn comparable(
             }
             let entry = get(&row, "metric_contract").and_then(|v| get(v, metric));
             let reason = if let Some(entry) = entry.filter(|v| matches!(v, Json::Object(_))) {
-                let fields = ["direction", "split", "unit", "aggregation", "eval_sha256"]
-                    .into_iter()
-                    .filter(|k| s(entry, k) != s(current, k))
-                    .collect::<Vec<_>>();
+                let fields = [
+                    "direction",
+                    "split",
+                    "unit",
+                    "aggregation",
+                    "eval_sha256",
+                    "condition_sha256",
+                ]
+                .into_iter()
+                .filter(|k| s(entry, k) != s(current, k))
+                .collect::<Vec<_>>();
                 if fields.is_empty() {
                     "eval_command".into()
                 } else {
@@ -767,14 +797,14 @@ pub fn comparable(
     } else {
         for (_, row) in &rows {
             *left
-                .entry(
-                    row_digest(row, metric)
-                        .map(|d| format!("contract {}", &d[..d.len().min(12)]))
-                        .unwrap_or_else(|| "no contract recorded".into()),
-                )
+                .entry(match row_digest(row, metric) {
+                    Some(d) if hex(&d, &[64]) => format!("contract {d}"),
+                    Some(_) => "invalid contract digest".into(),
+                    None => "no contract recorded".into(),
+                })
                 .or_default() += 1;
         }
-        if left.len() <= 1 {
+        if left.len() <= 1 && !left.contains_key("invalid contract digest") {
             return (rows, BTreeMap::new());
         }
     }

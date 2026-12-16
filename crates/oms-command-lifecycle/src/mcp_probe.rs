@@ -295,7 +295,11 @@ pub(crate) fn run(spec: &Value, cwd: &Path, flag: &AtomicBool) -> Result<Value> 
     r::fail("MCP tools/list exceeds 20 pages")
 }
 
-pub(crate) fn codex_models(binary: &Path, cwd: &Path, flag: &AtomicBool) -> Result<Value> {
+pub(crate) fn codex_models(
+    binary: &Path,
+    cwd: &Path,
+    flag: &AtomicBool,
+) -> Result<oms_command_providers_skills::model_probe::CodexCatalog> {
     let mut command = Command::new(binary);
     oms_scrub::provider_env::subscription_env(&mut command);
     command.arg("app-server").current_dir(cwd);
@@ -306,45 +310,14 @@ pub(crate) fn codex_models(binary: &Path, cwd: &Path, flag: &AtomicBool) -> Resu
         json!({"clientInfo":{"name":"oh-my-setting","title":"oh-my-setting","version":"1"}}),
     ))?;
     io.reply(1)?;
-    io.send(rpc::notification("notifications/initialized", None))?;
-    let mut rows = Vec::new();
-    let mut cursor = None;
-    for page in 0..20 {
-        let id = page + 2;
-        let params = cursor
-            .as_ref()
-            .map(|c| json!({"cursor":c}))
-            .unwrap_or(json!({}));
-        io.send(rpc::request(id, "model/list", params))?;
-        let result = io.reply(id)?;
-        for row in result["data"]
-            .as_array()
-            .ok_or_else(|| r::Error(2, "invalid model catalog".into()))?
-        {
-            if row["hidden"] == true {
-                continue;
-            }
-            let name = row["id"]
-                .as_str()
-                .or_else(|| row["model"].as_str())
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| r::Error(2, "model catalog has no identity".into()))?;
-            rows.push(
-                json!({"id":name,"supportedReasoningEfforts":row["supportedReasoningEfforts"]}),
-            );
-            if rows.len() > 500 {
-                return r::fail("model catalog exceeds 500 entries");
-            }
-        }
-        cursor = result["nextCursor"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        if cursor.is_none() {
-            return Ok(json!(rows));
-        }
-    }
-    r::fail("model catalog exceeds 20 pages")
+    io.send(json!({"method":"initialized","params":{}}))?;
+    let mut id = 1;
+    oms_command_providers_skills::model_probe::codex_catalog(|params| {
+        id += 1;
+        io.send(rpc::request(id, "model/list", params)).ok()?;
+        io.reply(id).ok()
+    })
+    .ok_or_else(|| r::Error(2, "Codex model catalog unavailable or incomplete".into()))
 }
 
 // Only resume the disposable session issued on this connection. Never take an

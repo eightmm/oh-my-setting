@@ -36,6 +36,7 @@ pub struct Evidence {
     pub reachable: bool,
     pub effort_mechanism: &'static str,
     pub effort_values: Vec<String>,
+    pub flags: Vec<String>,
 }
 
 impl Evidence {
@@ -45,6 +46,7 @@ impl Evidence {
             reachable: false,
             effort_mechanism: "absent",
             effort_values: vec![],
+            flags: vec![],
         }
     }
 
@@ -59,6 +61,7 @@ impl Evidence {
             ("effort_mechanism".into(), self.effort_mechanism.into()),
             ("effort_values".into(), self.effort_values.join(" ")),
             ("probed_at".into(), observed_at.to_string()),
+            ("cli_flags".into(), self.flags.join(" ")),
         ])
     }
 }
@@ -84,29 +87,66 @@ pub fn inspect(
         "kilo" => "--variant",
         _ => "",
     };
+    // Capture only the advertised option spelling. Descriptions may mention
+    // unrelated options, private paths or defaults from the local machine.
+    const FLAGS: &[&str] = &[
+        "--model",
+        "--provider",
+        "--effort",
+        "--thinking",
+        "--reasoning-effort",
+        "--variant",
+        "--json",
+        "--mode",
+        "--mcp-config",
+        "--output-format",
+        "--input-format",
+        "--session",
+        "--continue",
+        "--resume",
+        "--agents",
+        "--worktree",
+        "--permission-mode",
+        "--offline",
+        "--sandbox",
+        "--no-tools",
+        "--no-mcp",
+    ];
+    let option = |line: &str| {
+        let mut parts = line.split_ascii_whitespace();
+        let first = parts.next()?;
+        let flag = if first == "Usage:" {
+            // Some compact help puts the first option directly after the command.
+            parts.next()?;
+            parts.next()?
+        } else if first.starts_with('-') && first.ends_with(',') {
+            parts.next()?
+        } else {
+            first
+        };
+        FLAGS
+            .iter()
+            .copied()
+            .find(|v| *v == flag.trim_end_matches(','))
+    };
+    let flags = text
+        .lines()
+        .filter(|_| help_code == 0)
+        .filter_map(option)
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
     let mechanism = if provider == "codex" {
         "config"
-    } else if !control.is_empty() && text.contains(control) {
+    } else if !control.is_empty() && flags.iter().any(|s| s == control) {
         "flag"
     } else {
         "none"
     };
-    let mut values = if mechanism == "none" {
-        vec![]
-    } else {
-        match provider {
-            "codex" | "claude" | "antigravity" | "grok" | "aider" | "muse" | "kiro" => {
-                vec!["low", "medium", "high"]
-            }
-            "cline" => vec!["none", "low", "medium", "high", "xhigh"],
-            "pi" | "copilot" | "droid" => vec!["low", "medium", "high", "xhigh", "max"],
-            _ => vec![],
-        }
-    }
-    .into_iter()
-    .map(str::to_owned)
-    .collect();
-    if mechanism == "flag" {
+    // Flag availability does not prove which values the installed CLI accepts.
+    let mut values = Vec::new();
+    if mechanism == "flag" && help_code == 0 {
         static PAREN_PATTERN: OnceLock<Regex> = OnceLock::new();
         static COLON_PATTERN: OnceLock<Regex> = OnceLock::new();
         let paren_pattern = PAREN_PATTERN.get_or_init(|| {
@@ -119,7 +159,9 @@ pub fn inspect(
         });
         let lines = text.lines().collect::<Vec<_>>();
         for (i, line) in lines.iter().enumerate() {
-            if let Some(pos) = line.find(control) {
+            if option(line) == Some(control)
+                && let Some(pos) = line.find(control)
+            {
                 let mut window_lines = vec![*line];
                 for next in lines.iter().skip(i + 1).take(2) {
                     if next.trim_start().starts_with('-') {
@@ -139,6 +181,9 @@ pub fn inspect(
                         .map(str::trim)
                         .map(str::to_owned)
                         .collect();
+                    if values.len() > 16 || values.iter().any(|v| v.len() > 64) {
+                        values.clear();
+                    }
                     break;
                 }
             }
@@ -149,7 +194,219 @@ pub fn inspect(
         reachable: help_code == 0,
         effort_mechanism: mechanism,
         effort_values: values,
+        flags,
     }
+}
+
+/// Only picker-visible Codex rows are accepted. Both app-server transports
+/// feed this parser but keep their own deadlines, cancellation and framing.
+#[derive(Default)]
+pub struct CodexCatalog {
+    pub(crate) entries: Vec<CodexModel>,
+}
+pub(crate) struct CodexModel {
+    pub id: String,
+    pub model: Option<String>,
+    pub efforts: Vec<String>,
+    pub default: Option<String>,
+}
+
+fn effort_token(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().filter(|s| {
+        !s.is_empty()
+            && s.len() <= 64
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    })
+}
+
+pub fn codex_catalog(
+    mut fetch: impl FnMut(serde_json::Value) -> Option<serde_json::Value>,
+) -> Option<CodexCatalog> {
+    let mut catalog = CodexCatalog::default();
+    let mut cursor = None::<String>;
+    let mut cursors = BTreeSet::new();
+    let mut names = BTreeSet::new();
+    for _ in 0..20 {
+        let page = fetch(serde_json::json!({"limit":100,"cursor":cursor,"includeHidden":false}))?;
+        for row in page["data"].as_array()? {
+            match &row["hidden"] {
+                serde_json::Value::Bool(true) => continue,
+                serde_json::Value::Null | serde_json::Value::Bool(false) => (),
+                _ => return None,
+            }
+            let model = row["model"].as_str();
+            if model.is_some_and(|s| s.len() > 256 || s.chars().any(char::is_control)) {
+                return None;
+            }
+            let id = row["id"].as_str().or(model)?;
+            if id.trim() != id
+                || id.is_empty()
+                || id.len() > 256
+                || id.chars().any(char::is_control)
+                || !names.insert(id.to_owned())
+                || names.len() > 500
+            {
+                return None;
+            }
+            let mut efforts = vec![];
+            if !row["supportedReasoningEfforts"].is_null() {
+                for entry in row["supportedReasoningEfforts"].as_array()? {
+                    let effort = effort_token(&entry["reasoningEffort"])?;
+                    if efforts.len() >= 16 {
+                        return None;
+                    }
+                    efforts.push(effort.to_owned());
+                }
+            }
+            let default = if row["defaultReasoningEffort"].is_null() {
+                None
+            } else {
+                let level = effort_token(&row["defaultReasoningEffort"])?;
+                if !efforts.is_empty() && !efforts.iter().any(|v| v == level) {
+                    return None;
+                }
+                Some(level.to_owned())
+            };
+            catalog.entries.push(CodexModel {
+                id: id.to_owned(),
+                model: model.map(str::to_owned),
+                efforts,
+                default,
+            });
+        }
+        if page["nextCursor"].is_null() || page["nextCursor"] == "" {
+            return (!catalog.entries.is_empty()).then_some(catalog);
+        }
+        let next = page["nextCursor"].as_str()?;
+        if next.len() > 4096 || !cursors.insert(next.to_owned()) {
+            return None;
+        }
+        cursor = Some(next.to_owned());
+    }
+    None
+}
+
+/// A home identifies the CLI cache namespace, never the account behind it.
+fn codex_scope() -> Option<String> {
+    let home = crate::common::env_path("CODEX_HOME", crate::common::home().ok()?.join(".codex"));
+    home.is_absolute().then(|| {
+        crate::common::digest(
+            home.canonicalize()
+                .unwrap_or(home)
+                .as_os_str()
+                .as_encoded_bytes(),
+        )
+    })
+}
+
+impl CodexCatalog {
+    pub fn cache_rows(
+        self,
+        fields: &mut BTreeMap<String, String>,
+        version: Option<&str>,
+    ) -> (Vec<String>, String) {
+        let mut models = Vec::new();
+        let mut defaults = BTreeMap::new();
+        let mut efforts = String::new();
+        for row in self.entries {
+            if !row.efforts.is_empty() {
+                efforts.push_str(&format!("{}\t{}\n", row.id, row.efforts.join(" ")));
+            }
+            if let Some(level) = row.default {
+                defaults.insert(row.id.clone(), level);
+            }
+            models.push(row.id);
+        }
+        fields.insert("catalog_scope".into(), codex_scope().unwrap_or_default());
+        fields.insert(
+            "catalog_observed_at".into(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+                .to_string(),
+        );
+        fields.insert(
+            "catalog_version".into(),
+            version.unwrap_or_default().to_owned(),
+        );
+        fields.insert(
+            "catalog_defaults".into(),
+            serde_json::json!(defaults).to_string(),
+        );
+        fields.insert(
+            "catalog_digest".into(),
+            catalog_digest(&models.join("\n"), &efforts),
+        );
+        (models, efforts)
+    }
+}
+
+fn catalog_digest(models: &str, efforts: &str) -> String {
+    crate::common::digest(format!("{}\0{}", models.trim_end_matches('\n'), efforts).as_bytes())
+}
+
+/// Scoped caches retain the original CLI version across help-only probes.
+/// A torn read or a different CLI home cannot supply a model scale.
+pub fn codex_cache_status(
+    fields: &BTreeMap<String, String>,
+    models: &mut String,
+    efforts: &mut String,
+) -> &'static str {
+    let Some(scope) = fields.get("catalog_scope") else {
+        return "legacy";
+    };
+    let status = if codex_scope().as_ref() != Some(scope) {
+        "scope_changed"
+    } else if fields.get("catalog_version") != fields.get("cli_version") {
+        "version_changed"
+    } else if fields.get("catalog_digest") != Some(&catalog_digest(models, efforts)) {
+        "inconsistent"
+    } else if fields
+        .get("catalog_observed_at")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .and_then(|at| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs()
+                .checked_sub(at)
+        })
+        .is_none_or(|age| age > 86400)
+    {
+        "stale"
+    } else if fields.get("models_probe").map(String::as_str) != Some("ok") {
+        "failed"
+    } else {
+        return "matched";
+    };
+    if status != "failed" {
+        models.clear();
+    }
+    efforts.clear();
+    status
+}
+
+pub fn read_fields(raw: &[u8]) -> BTreeMap<String, String> {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+pub fn version_line(raw: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .next()
+        .filter(|v| {
+            !v.is_empty()
+                && v.len() <= 160
+                && !v.chars().any(char::is_control)
+                && oms_scrub::check_outbound(v.as_bytes()).is_ok()
+        })
+        .map(str::to_owned)
 }
 
 pub fn provider_family(provider: &str) -> &'static str {
@@ -190,18 +447,7 @@ pub fn clean_catalog_rows(provider: &str, raw: &str) -> Vec<String> {
             .take(500)
             .collect();
     }
-    raw.lines()
-        .filter_map(|line| {
-            let selector = line.split('\t').next().unwrap_or("").trim();
-            (!selector.is_empty()
-                && selector != "Fetching available models..."
-                && selector.len() <= 256
-                && !selector.chars().any(char::is_control)
-                && seen.insert(selector))
-            .then(|| selector.to_owned())
-        })
-        .take(500)
-        .collect()
+    selectors(raw).take(500).collect()
 }
 
 pub fn catalog_selectors(provider: &str, raw: &str) -> Vec<String> {
@@ -214,17 +460,20 @@ pub fn catalog_selectors(provider: &str, raw: &str) -> Vec<String> {
             .map(|row| row.selector.to_owned())
             .collect();
     }
-    raw.lines()
-        .filter_map(|line| {
-            let selector = line.split('\t').next().unwrap_or("").trim();
-            (!selector.is_empty()
-                && selector != "Fetching available models..."
-                && selector.len() <= 256
-                && !selector.chars().any(char::is_control)
-                && seen.insert(selector))
-            .then(|| selector.to_owned())
-        })
-        .collect()
+    selectors(raw).collect()
+}
+
+fn selectors(raw: &str) -> impl Iterator<Item = String> + '_ {
+    let mut seen = BTreeSet::new();
+    raw.lines().filter_map(move |line| {
+        let selector = line.split('\t').next().unwrap_or("").trim();
+        (!selector.is_empty()
+            && selector != "Fetching available models..."
+            && selector.len() <= 256
+            && !selector.chars().any(char::is_control)
+            && seen.insert(selector))
+        .then(|| selector.to_owned())
+    })
 }
 
 pub fn routable_models(models: &[String], provider: &str) -> Vec<String> {
@@ -348,6 +597,14 @@ pub fn parse_effort_scales(raw: &str) -> BTreeMap<String, Vec<String>> {
         }
     }
     scales
+}
+
+pub(crate) fn least_codex_effort(supported: &[String]) -> Option<&'static str> {
+    SCALE_ORDER
+        .iter()
+        .copied()
+        .filter(|value| *value != "off")
+        .find(|s| supported.iter().any(|v| v == s))
 }
 
 pub fn union_effort_scales(scales: &BTreeMap<String, Vec<String>>) -> Vec<String> {

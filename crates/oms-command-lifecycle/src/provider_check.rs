@@ -369,20 +369,14 @@ pub(crate) fn models(
         let family = model_probe::diagnostic_family(provider);
         let cache_file = cachedir.join(format!("{provider}.env"));
         let _cache_guard = r::lock(&cache_file, &paths.cwd)?;
-        let existing_models_probe = if r::exists(&cache_file) {
-            String::from_utf8_lossy(&r::read(&cache_file, r::LIMIT)?)
-                .lines()
-                .find_map(|line| {
-                    line.split_once('=')
-                        .filter(|(key, _)| *key == "models_probe")
-                        .map(|(_, value)| value.to_owned())
-                })
-                .filter(|value| !value.is_empty())
+        let mut fields = if r::exists(&cache_file) {
+            model_probe::read_fields(&r::read(&cache_file, r::LIMIT)?)
         } else {
-            None
+            BTreeMap::new()
         };
+        fields.retain(|k, _| k.starts_with("catalog_") || k == "models_probe");
         let mut probe_status: Option<&str> = None;
-        let mut model_efforts = Vec::<String>::new();
+        let mut codex_efforts = None;
         let mut usable = false;
         let mut reachable = false;
         let mut release = None;
@@ -393,16 +387,7 @@ pub(crate) fn models(
             r::check(flag)?;
             let version_code = out.0;
             if version_code == 0 {
-                release = Some(
-                    String::from_utf8_lossy(&out.1)
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(160)
-                        .collect::<String>(),
-                );
+                release = model_probe::version_line(&out.1);
             }
             let out = match probe.help {
                 Some(result) => result?,
@@ -420,36 +405,10 @@ pub(crate) fn models(
                     probe_status = Some("failed");
                     match crate::mcp_probe::codex_models(program, &paths.cwd, flag) {
                         Ok(result) => {
-                            for row in result.as_array().unwrap() {
-                                if row["hidden"] == true {
-                                    continue;
-                                }
-                                if let Some(name) = row["id"]
-                                    .as_str()
-                                    .or_else(|| row["model"].as_str())
-                                    .filter(|s| {
-                                        !s.is_empty()
-                                            && s.len() <= 256
-                                            && !s.chars().any(char::is_control)
-                                    })
-                                {
-                                    catalog_rows.push(name.into());
-                                    let scale = row["supportedReasoningEfforts"]
-                                        .as_array()
-                                        .into_iter()
-                                        .flatten()
-                                        .filter_map(|e| e["reasoningEffort"].as_str())
-                                        .filter(|s| {
-                                            s.chars().all(|c| {
-                                                c.is_ascii_lowercase() || c.is_ascii_digit()
-                                            }) && !s.is_empty()
-                                        })
-                                        .collect::<Vec<_>>();
-                                    if !scale.is_empty() {
-                                        model_efforts.push(format!("{name}\t{}", scale.join(" ")));
-                                    }
-                                }
-                            }
+                            let (models, efforts) =
+                                result.cache_rows(&mut fields, release.as_deref());
+                            catalog_rows = models;
+                            codex_efforts = Some(efforts);
                         }
                         Err(_) => {
                             r::check(flag)?;
@@ -520,7 +479,7 @@ pub(crate) fn models(
                 usable = false;
                 reachable = false;
                 catalog_rows.clear();
-                model_efforts.clear();
+                codex_efforts = None;
                 probe_status = Some("failed");
                 warnings.push(format!(
                     "{provider}: binary changed during capability probe"
@@ -532,48 +491,60 @@ pub(crate) fn models(
                     &cachedir.join(format!("{provider}.models")),
                     format!("{}\n", catalog_rows.join("\n")).as_bytes(),
                 )?;
-                if !model_efforts.is_empty() {
+                if let Some(efforts) = codex_efforts {
                     r::atomic(
                         &cachedir.join(format!("{provider}.efforts")),
-                        format!("{}\n", model_efforts.join("\n")).as_bytes(),
+                        efforts.as_bytes(),
                     )?;
                 }
             }
         }
-        let effort_values = if provider == "codex" && usable {
-            let efforts_file = cachedir.join(format!("{provider}.efforts"));
-            let scales = if r::exists(&efforts_file) {
-                model_probe::parse_effort_scales(&String::from_utf8_lossy(&r::read(
-                    &efforts_file,
-                    r::LIMIT,
-                )?))
-            } else {
-                BTreeMap::new()
-            };
-            let union = model_probe::union_effort_scales(&scales);
-            if union.is_empty() {
-                evidence.effort_values.clone()
-            } else {
-                union
-            }
+        fields.insert("cli_version".into(), release.clone().unwrap_or_default());
+        if let Some(status) = probe_status {
+            fields.insert("models_probe".into(), status.into());
+        }
+        fields
+            .entry("models_probe".into())
+            .or_insert_with(|| "skipped".into());
+        let mut catalog_raw = if !catalog_rows.is_empty() {
+            catalog_rows.join("\n")
         } else {
-            evidence.effort_values.clone()
+            let file = cachedir.join(format!("{provider}.models"));
+            if r::exists(&file) {
+                String::from_utf8_lossy(&r::read(&file, r::LIMIT)?).into_owned()
+            } else {
+                String::new()
+            }
         };
-        let mut fields = evidence.cache_fields(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|_| r::Error(2, "clock unavailable".into()))?
-                .as_secs(),
+        let mut effort_values = evidence.effort_values.clone();
+        let mut catalog_status = None;
+        if provider == "codex" {
+            let file = cachedir.join("codex.efforts");
+            let mut efforts = if r::exists(&file) {
+                String::from_utf8_lossy(&r::read(&file, r::LIMIT)?).into_owned()
+            } else {
+                String::new()
+            };
+            catalog_status = Some(model_probe::codex_cache_status(
+                &fields,
+                &mut catalog_raw,
+                &mut efforts,
+            ));
+            if usable {
+                effort_values =
+                    model_probe::union_effort_scales(&model_probe::parse_effort_scales(&efforts));
+            }
+        }
+        fields.extend(
+            evidence.cache_fields(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| r::Error(2, "clock unavailable".into()))?
+                    .as_secs(),
+            ),
         );
         fields.insert("effort_values".into(), effort_values.join(" "));
         fields.insert("binary_key".into(), original);
-        fields.insert(
-            "models_probe".into(),
-            probe_status
-                .map(str::to_owned)
-                .or(existing_models_probe)
-                .unwrap_or_else(|| "skipped".into()),
-        );
         let snapshot = model_probe::cache_text(&fields);
         r::atomic(&cache_file, snapshot.as_bytes())?;
         if found.is_none() {
@@ -584,16 +555,6 @@ pub(crate) fn models(
         if usable && reachable && family != "unknown" {
             families.insert(family);
         }
-        let catalog_raw = if !catalog_rows.is_empty() {
-            catalog_rows.join("\n")
-        } else {
-            let file = cachedir.join(format!("{provider}.models"));
-            if r::exists(&file) {
-                String::from_utf8_lossy(&r::read(&file, r::LIMIT)?).into_owned()
-            } else {
-                String::new()
-            }
-        };
         let catalog = model_probe::catalog_selectors(provider, &catalog_raw);
         let routable = model_probe::routable_models(&catalog, provider);
         let configured = if provider == "codex" {
@@ -627,7 +588,7 @@ pub(crate) fn models(
         if standing == Some(false) {
             warnings.push(format!("{provider}: configured default is not routable (previous generation or foreign family)"));
         }
-        rows.push(json!({"provider":provider,"binary":binary,"installed":found.is_some(),"usable":usable,"version":release,"provider_default_reachable":reachable,"family":family,"effort_mechanism":evidence.effort_mechanism,"effort_values":effort_values,"configured_default":configured,"configured_default_routable":standing,"routable":routable}));
+        rows.push(json!({"provider":provider,"binary":binary,"installed":found.is_some(),"usable":usable,"version":release,"cli_flags":evidence.flags,"catalog_status":catalog_status,"provider_default_reachable":reachable,"family":family,"effort_mechanism":evidence.effort_mechanism,"effort_values":effort_values,"configured_default":configured,"configured_default_routable":standing,"routable":routable}));
     }
     if strict && families.len() < 2 {
         errors.push("model-family diversity needs at least two usable families".into());
@@ -774,6 +735,8 @@ mod tests {
                                 "installed": false,
                                 "usable": false,
                                 "version": null,
+                                "cli_flags": [],
+                                "catalog_status": "legacy",
                                 "provider_default_reachable": false,
                                 "family": "openai",
                                 "effort_mechanism": "absent",
@@ -788,6 +751,8 @@ mod tests {
                                 "installed": true,
                                 "usable": true,
                                 "version": "claude 1.2.3",
+                                "cli_flags": ["--effort"],
+                                "catalog_status": null,
                                 "provider_default_reachable": true,
                                 "family": "anthropic",
                                 "effort_mechanism": "flag",
@@ -802,6 +767,8 @@ mod tests {
                                 "installed": true,
                                 "usable": true,
                                 "version": "agy 2.0.0",
+                                "cli_flags": ["--effort"],
+                                "catalog_status": null,
                                 "provider_default_reachable": true,
                                 "family": "unknown",
                                 "effort_mechanism": "flag",
@@ -816,6 +783,8 @@ mod tests {
                                 "installed": true,
                                 "usable": true,
                                 "version": "opencode2 0.1.0",
+                                "cli_flags": [],
+                                "catalog_status": null,
                                 "provider_default_reachable": true,
                                 "family": "unknown",
                                 "effort_mechanism": "none",

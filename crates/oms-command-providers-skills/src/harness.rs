@@ -184,6 +184,40 @@ fn command(
     argv.extend_from_slice(tail);
     argv
 }
+fn resolve_effort(
+    catalog: crate::model_probe::CodexCatalog,
+    model: &str,
+    requested: Option<&str>,
+) -> Result<(Option<String>, Vec<String>)> {
+    let mut matches = catalog
+        .entries
+        .into_iter()
+        .filter(|row| row.id == model || row.model.as_deref() == Some(model));
+    let details = matches.next().ok_or_else(|| {
+        error(format!(
+            "The exact model is absent from the installed Codex catalog: {model}"
+        ))
+    })?;
+    if matches.next().is_some() {
+        return Err(error("Ambiguous model identity in Codex catalog"));
+    }
+    let supported = details.efforts;
+    let effort = requested
+        .or(details.default.as_deref())
+        .or_else(|| crate::model_probe::least_codex_effort(&supported))
+        .map(str::to_owned);
+    if requested.is_some() && supported.is_empty() && details.default.is_none() {
+        return Err(error("The selected model did not report effort support"));
+    }
+    if requested
+        .is_some_and(|v| !supported.iter().any(|s| v == s) && details.default.as_deref() != Some(v))
+    {
+        return Err(error(
+            "The selected model does not support this reasoning effort",
+        ));
+    }
+    Ok((effort, supported))
+}
 pub(crate) fn run(raw: &[OsString], ctx: &Context<'_>) -> Result<Output> {
     if std::env::var("OMS_HARNESS_DELEGATE_DEPTH").is_ok_and(|s| s != "0") {
         return Err(error("A harness worker cannot launch another harness"));
@@ -216,7 +250,10 @@ pub(crate) fn run(raw: &[OsString], ctx: &Context<'_>) -> Result<Output> {
         return Err(error("An exact model ID is required"));
     }
     let requested = args.get("--effort");
-    if requested.is_some_and(|s| !["low", "medium", "high", "xhigh", "max"].contains(&s)) {
+    if requested.is_some_and(|s| {
+        !oms_command_operations::native_model::EFFORTS.contains(&s)
+            || (host != "codex" && s == "ultra")
+    }) {
         return Err(error("unsupported reasoning effort"));
     }
     let window = number(
@@ -285,34 +322,19 @@ pub(crate) fn run(raw: &[OsString], ctx: &Context<'_>) -> Result<Output> {
     }
     let mut broker = Broker::start()?;
     broker.login(false)?;
-    let details = broker.model(model)?;
-    let supported: Vec<String> = details["supportedReasoningEfforts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v["reasoningEffort"].as_str().map(str::to_owned))
-        .collect();
-    let effort = requested
-        .or_else(|| details["defaultReasoningEffort"].as_str())
-        .or_else(|| {
-            [
-                "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
-            ]
-            .into_iter()
-            .find(|s| supported.iter().any(|v| v == s))
+    let (effort, supported) = resolve_effort(broker.catalog()?, model, requested)?;
+    if host == "pi"
+        && effort.as_ref().is_some_and(|v| {
+            !["off", "minimal", "low", "medium", "high", "xhigh", "max"].contains(&v.as_str())
         })
-        .map(str::to_owned);
-    if effort
-        .as_ref()
-        .is_some_and(|s| !supported.is_empty() && !supported.contains(s))
     {
         return Err(error(
-            "The selected model does not support this reasoning effort",
+            "The selected Codex effort cannot be forwarded as Pi thinking",
         ));
     }
     if args.has("--check") {
         return Ok(Output::json(
-            json!({"harness":host,"model_provider":"codex","auth":"chatgpt-subscription","model":model,"catalog_verified":true,"inference_verified":false}),
+            json!({"harness":host,"model_provider":"codex","auth":"chatgpt-subscription","model":model,"catalog_verified":true,"inference_verified":false,"requested_effort":requested,"resolved_effort":effort,"served_model":null,"observed_effort":null,"capability_source":"codex.model/list"}),
         ));
     }
     let gateway = if host != "codex" {
@@ -431,6 +453,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn exact_catalog_effort_keeps_default_and_refuses_an_ambiguous_pin() {
+        let catalog = || {
+            crate::model_probe::codex_catalog(|_|Some(json!({"data":[
+            {"id":"picker","model":"next","defaultReasoningEffort":"medium","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"}]},
+            {"id":"empty"},
+            {"id":"shadow","model":"picker"},
+            {"id":"hidden","hidden":true}
+        ]}))).unwrap()
+        };
+        assert_eq!(
+            resolve_effort(catalog(), "next", None)
+                .unwrap()
+                .0
+                .as_deref(),
+            Some("medium")
+        );
+        assert_eq!(
+            resolve_effort(catalog(), "next", Some("low"))
+                .unwrap()
+                .0
+                .as_deref(),
+            Some("low")
+        );
+        for (model, effort) in [
+            ("next", Some("high")),
+            ("empty", Some("low")),
+            ("hidden", None),
+            ("picker", None),
+        ] {
+            assert!(resolve_effort(catalog(), model, effort).is_err());
+        }
     }
 
     #[test]

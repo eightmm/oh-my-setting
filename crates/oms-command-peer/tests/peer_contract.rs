@@ -14679,11 +14679,18 @@ fn native_lead_observation_is_private_and_bound_to_published_answer() {
         if std::env::var("TEST_LEAD_PROVIDER").is_ok_and(|selected| selected != provider) {
             continue;
         }
-        native_lead_answer_fixture(provider);
+        for format in ["json", "stream-json"] {
+            if format == "stream-json" && provider != "antigravity"
+                || std::env::var("TEST_LEAD_FORMAT").is_ok_and(|f| f != format)
+            {
+                continue;
+            }
+            native_lead_answer_fixture(provider, format);
+        }
     }
 }
 
-fn native_lead_answer_fixture(provider: &str) {
+fn native_lead_answer_fixture(provider: &str, format: &str) {
     let fixture = provider_repo();
     fs::set_permissions(&fixture.0, fs::Permissions::from_mode(0o700)).unwrap();
     let binding = "a".repeat(64);
@@ -14699,6 +14706,8 @@ fn native_lead_answer_fixture(provider: &str) {
         &[
             ("OMS_PEER_LEAD_OBSERVATION", &op),
             ("TEST_LEAD_PROVIDER", provider),
+            ("TEST_LEAD_FORMAT", format),
+            ("OMS_AGY_OUTPUT_FORMAT", format),
             ("OMS_PEER_CANCEL_DIR", path.to_str().unwrap()),
             // Only a run whose own receipts name this session counts as resumed.
             ("OMS_RESUME_SESSION", "12345678-1234-4234-8234-123456789abc"),
@@ -14753,6 +14762,13 @@ fn native_lead_answer_fixture(provider: &str) {
                     serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":"actual fixture answer"}}),
                     serde_json::json!({"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}})
                 ].map(|row|row.to_string()).join("\n"))
+            } else if format == "stream-json" {
+                ("agy", [
+                    serde_json::json!({"event":"init","conversation_id":id,"init":{"model":"requested"}}),
+                    serde_json::json!({"event":"future"}),
+                    serde_json::json!({"event":"step_update","step_update":{"conversation_id":id,"state":"DONE","step_type":"tool","tool_info":{"output":"hidden detail"}}}),
+                    serde_json::json!({"event":"result","result":{"status":"SUCCESS","conversation_id":id,"response":"actual fixture answer"}})
+                ].map(|row|row.to_string()).join("\n"))
             } else {
                 ("agy",serde_json::json!({"status":"SUCCESS","conversation_id":id,"response":"actual fixture answer"}).to_string())
             };
@@ -14800,6 +14816,13 @@ fn native_lead_answer_fixture(provider: &str) {
                 let activity = fs::read_to_string(dir.join("lead-stream.jsonl")).unwrap();
                 assert!(activity.contains("\"kind\":\"tool\""), "{activity}");
                 assert!(activity.contains("Run cargo test"), "{activity}");
+            }
+            if format == "stream-json" {
+                let activity = fs::read_to_string(dir.join("lead-stream.jsonl")).unwrap();
+                assert!(activity.contains("Tool step"));
+                assert!(!activity.contains("hidden detail"));
+                assert!(!String::from_utf8_lossy(&artifact).contains("hidden detail"));
+                assert!(!generic.join("lead-stream.jsonl").exists());
             }
             let prompt_of = |artifact: &Path| {
                 let text = fs::read_to_string(artifact).unwrap();

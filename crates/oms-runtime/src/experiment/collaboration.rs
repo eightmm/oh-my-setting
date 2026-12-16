@@ -17,7 +17,16 @@ const COUNTERS: [&str; 6] = [
     "cache_write_tokens",
     "reasoning_tokens",
 ];
-const OBSERVED: [&str; 5] = [
+const OBSERVED: &[&str] = &[
+    "confirmed_findings",
+    "false_positive_findings",
+    "unresolved_blockers",
+    "tool_calls",
+    "lost_tasks",
+    "duplicate_work",
+    "time_to_progress_ms",
+    "time_to_useful_result_ms",
+    "nested_calls",
     "collaboration_reinstructions",
     "duplicate_executions",
     "runtime_overhead_ms",
@@ -26,6 +35,8 @@ const OBSERVED: [&str; 5] = [
 ];
 const METRICS: &[&str] = &[
     "verified_task_success",
+    "hidden_test_pass",
+    "functional_correctness",
     "result_utilization_rate",
     "useful_evidence_rate",
     "task_success",
@@ -38,6 +49,12 @@ const METRICS: &[&str] = &[
     "tokens",
     "cost_usd",
     "peer_calls",
+    "peer_request_count",
+    "successful_responses",
+    "delivered_responses",
+    "acknowledged_requests",
+    "adopted_requests",
+    "verified_adoptions",
     "useful_rate",
     "unnecessary_rate",
     "resolved_blockers",
@@ -83,6 +100,21 @@ pub(super) fn validate_fixture(raw: &Value) -> Result<()> {
         "invalid native collaboration fixture",
     )?;
     let c = f.get("controls");
+    if let Some(mode) = c.opt("budget_mode") {
+        require(
+            matches!(mode.str()?, "equal_wall" | "equal_total" | "natural"),
+            "invalid budget mode",
+        )?;
+    }
+    if let Some(category) = c.opt("task_category") {
+        id(category.str()?)?;
+    }
+    if let Some(isolation) = c.opt("require_clean_baseline") {
+        require(
+            matches!(isolation, Value::Bool(_)),
+            "invalid baseline policy",
+        )?;
+    }
     if let Some(phase) = c.opt("phase") {
         require(
             matches!(phase.str()?, "smoke" | "held_out"),
@@ -173,6 +205,7 @@ struct Request<'a> {
     opportunity: Option<&'a str>,
     latest_start: Option<u64>,
     adopted: Option<bool>,
+    verified_adoption: bool,
 }
 
 fn requests(row: &Value) -> Result<BTreeMap<String, Request<'_>>> {
@@ -185,7 +218,7 @@ fn requests(row: &Value) -> Result<BTreeMap<String, Request<'_>>> {
         keys(
             record,
             &["origin", "completed", "retrieved"],
-            &["opportunity_sha256"],
+            &["opportunity_sha256", "successful", "delivered"],
         )?;
         let origin = record.get("origin");
         let ids = ["session_sha256", "grant_sha256", "root_sha256"];
@@ -204,6 +237,7 @@ fn requests(row: &Value) -> Result<BTreeMap<String, Request<'_>>> {
             opportunity: record.opt("opportunity_sha256").map(digest).transpose()?,
             latest_start: None,
             adopted: None,
+            verified_adoption: false,
         };
         let key = hash(&a([cell.clone(), origin.clone()]))?;
         require(
@@ -249,6 +283,11 @@ impl Request<'_> {
             "unmatched or duplicate peer decision",
         )?;
         self.adopted = Some(adopted);
+        self.verified_adoption = adopted
+            && decision.text("basis") == "verification"
+            && decision.get("verification") == &b(true)
+            && row.text("outcome") == "verified"
+            && row.get("metrics").get("regression") == &b(false);
         Ok(())
     }
 }
@@ -532,8 +571,36 @@ fn peer_metrics(
             window.applied += usize::from(state == "applied");
         }
     }
-    if m.opt("peer_requests").is_some() {
-        out.set("request_decisions", request_decisions(&requests)?)?;
+    if let Some(records) = m.opt("peer_requests") {
+        let decisions = request_decisions(&requests)?;
+        for (field, metric) in [
+            ("successful", "successful_responses"),
+            ("delivered", "delivered_responses"),
+        ] {
+            let mut total = 0;
+            let mut known = attempts.len() == calls.len();
+            for receipt in records.array()? {
+                match receipt.get(field) {
+                    Value::Bool(true) if receipt.get("completed") == &b(true) => total += 1,
+                    Value::Bool(false) => (),
+                    Value::Null => known = false,
+                    _ => return Err(error("invalid peer response observation")),
+                }
+            }
+            if known {
+                out.set(metric, number(total))?;
+            }
+        }
+        if attempts.len() == calls.len() {
+            out.set("peer_request_count", number(requests.len()))?;
+            out.set("acknowledged_requests", decisions.get("retrieved").clone())?;
+            out.set("adopted_requests", decisions.get("adopted").clone())?;
+            out.set(
+                "verified_adoptions",
+                number(requests.values().filter(|r| r.verified_adoption).count()),
+            )?;
+        }
+        out.set("request_decisions", decisions)?;
     }
     // Check feasibility without inferring attribution. Latest opportunities have
     // the fewest candidates. Preserve usable results for applied opportunities
@@ -596,7 +663,12 @@ fn measurements(row: &Value, enabled: bool, caps: &Value) -> Result<Option<Value
         "task_success",
         number(u8::from(row.text("outcome") == "verified")),
     )]);
-    for name in ["verification", "regression"] {
+    for name in [
+        "verification",
+        "regression",
+        "hidden_test_pass",
+        "functional_correctness",
+    ] {
         match m.get(name) {
             Value::Bool(v) => out.set(name, number(u8::from(*v)))?,
             Value::Null => (),
@@ -619,10 +691,7 @@ fn measurements(row: &Value, enabled: bool, caps: &Value) -> Result<Option<Value
     if let Some(ms) = m.opt("first_response_ms").filter(|v| **v != Value::Null) {
         out.set("first_response_ms", number(amount(ms)?))?;
     }
-    if !matches!(
-        (m.opt("recovery_attempts"), m.opt("recovered")),
-        (Some(Value::Null), Some(Value::Null))
-    ) {
+    if m.get("recovery_attempts") != &Value::Null || m.get("recovered") != &Value::Null {
         let attempts = count(m.get("recovery_attempts"))?;
         let recovered = count(m.get("recovered"))?;
         require(recovered <= attempts, "invalid recovery counts")?;
@@ -680,13 +749,22 @@ fn measurements(row: &Value, enabled: bool, caps: &Value) -> Result<Option<Value
             out.set(key, number(total))?;
         }
     }
-    for key in OBSERVED {
+    for &key in OBSERVED {
         if m.get(key) != &Value::Null {
             let value = count(m.get(key))?;
             require(
                 match key {
                     "collaboration_reinstructions" => value <= count(m.get("human_interventions"))?,
                     "duplicate_executions" => value <= calls,
+                    "nested_calls" => value <= m.get("peer_calls").array()?.len() as u64,
+                    "time_to_progress_ms" | "time_to_useful_result_ms" => {
+                        value
+                            <= count(m.get("elapsed_seconds"))?
+                                .saturating_add(1)
+                                .saturating_mul(1000)
+                            && (key != "time_to_useful_result_ms"
+                                || enabled && !m.get("peer_calls").array()?.is_empty())
+                    }
                     _ => true,
                 },
                 "inconsistent observed counts",
@@ -744,6 +822,119 @@ fn hold_reason(row: &Value, hold: &Value) -> Result<Value> {
     Ok(hold.get("reason").clone())
 }
 
+fn arm_index(name: &str) -> Result<usize> {
+    ARMS.iter()
+        .position(|a| *a == name)
+        .ok_or_else(|| error("unknown arm"))
+}
+
+fn features(arm: usize) -> Value {
+    object([
+        ("session", b(arm >= 1)),
+        ("peer", b(arm >= 2)),
+        ("observer", b(arm == 3)),
+    ])
+}
+
+// Profile observations come from the operator's isolated launch harness.
+// A missing observation cannot establish that the baseline was uncontaminated.
+fn baseline_hold(row: &Value) -> Result<Option<&'static str>> {
+    let Some(profile) = row.opt("oms_surfaces") else {
+        return Ok(
+            (row.get("controls").get("require_clean_baseline") == &b(true))
+                .then_some("unmeasurable"),
+        );
+    };
+    let keys_to_check = ["rules", "skills", "mcp", "hooks", "injection", "wrapper"];
+    keys(profile, &[], &keys_to_check)?;
+    let mut absent = false;
+    let mut contaminated = false;
+    for key in keys_to_check {
+        match profile.get(key) {
+            Value::Bool(true) => contaminated = true,
+            Value::Bool(false) => (),
+            Value::Null => absent = true,
+            _ => return Err(error("invalid baseline observation")),
+        }
+    }
+    Ok(if contaminated {
+        Some("configuration_drift")
+    } else {
+        absent.then_some("unmeasurable")
+    })
+}
+
+// A single arm/seed is one sample, regardless of physical peer attempts.
+// Identity is observed independently of the model configuration requested.
+fn route_history(cells: &[Value]) -> Result<Value> {
+    let mut history = BTreeMap::<String, (usize, usize)>::new();
+    for cell in cells {
+        if let Some(identity) = cell.opt("route_sha256") {
+            let stats = history.entry(digest(identity)?.into()).or_default();
+            if let Some(v) = cell.get("metrics").opt("verified_task_success") {
+                stats.0 += 1;
+                stats.1 += usize::from(v.is_int(1));
+            }
+        }
+    }
+    Ok(a(history.into_iter().map(|(identity, (n, successes))| {
+        object([
+            ("route_sha256", string(identity)),
+            ("n", number(n)),
+            ("verified_success_rate", rate(successes, n)),
+        ])
+    })))
+}
+
+fn route_observation(row: &Value, cell: &mut Value) -> Result<()> {
+    let Some(route) = row.opt("route") else {
+        return Ok(());
+    };
+    keys(route, &["actual"], &["shadow"])?;
+    let actual = route.get("actual");
+    let fields = [
+        "provider",
+        "served_model_sha256",
+        "version_sha256",
+        "effort_sha256",
+    ];
+    keys(actual, &fields, &[])?;
+    require(
+        actual.get("provider").str()? == row.get("metrics").get("primary_provider").str()?,
+        "route does not match primary usage",
+    )?;
+    for key in &fields[1..] {
+        digest(actual.get(key))?;
+    }
+    let identity = hash(actual)?;
+    if let Some(shadow) = route.opt("shadow") {
+        keys(
+            shadow,
+            &["route_sha256", "samples", "evidence_sha256", "reason"],
+            &[],
+        )?;
+        digest(shadow.get("evidence_sha256"))?;
+        let samples = count(shadow.get("samples"))?;
+        require(
+            matches!(
+                shadow.text("reason"),
+                "insufficient_evidence" | "quality" | "latency" | "cost" | "independence"
+            ),
+            "invalid shadow reason",
+        )?;
+        let changed = digest(shadow.get("route_sha256"))? != identity;
+        require(
+            !changed
+                || (shadow.text("reason") != "insufficient_evidence"
+                    && (samples > 0 || shadow.text("reason") == "independence")),
+            "unsupported shadow change",
+        )?;
+        cell.set("shadow", merge(shadow, &object([("changed", b(changed))]))?)?;
+    }
+    cell.set("route_sha256", string(identity))?;
+    cell.set("actual_route", actual.clone())
+}
+
 pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Value> {
     let f = contract.get("matched_fixture");
     let controls = f.get("controls");
@@ -756,17 +947,25 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
         .collect::<Result<BTreeSet<_>>>()?;
     let mut seen = BTreeSet::new();
     let mut cells: [BTreeMap<String, Value>; 4] = Default::default();
-    for item in results.get("observations").array()? {
-        let row = item.get("record");
+    // Hash one new, separately supplied record only after verifying every
+    // previous seal. Never repair or replay an existing observation.
+    let capture = results.opt("capture");
+    if capture.is_some() {
+        keys(results, &["observations", "capture"], &[])?;
+    }
+    let sealed = results.get("observations").array()?;
+    for (row, seal) in sealed
+        .iter()
+        .map(|item| (item.get("record"), Some(item.text("sha256"))))
+        .chain(capture.map(|row| (row, None)))
+    {
+        let record_digest = hash(row)?;
         let name = row.text("arm");
-        let arm = ARMS
-            .iter()
-            .position(|a| *a == name)
-            .ok_or_else(|| error("unknown arm"))?;
+        let arm = arm_index(name)?;
         let key = matched_seed(row.get("seed"))?;
         id(row.text("run_id"))?;
         require(
-            item.text("sha256") == hash(row)?
+            seal.is_none_or(|expected| expected == record_digest)
                 && row.text("contract_digest") == contract.text("contract_digest")
                 && row.text("source") == f.text("source")
                 && canonical(row.get("controls"))? == controls_bytes
@@ -777,11 +976,11 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
             seen.insert(row.text("run_id")) && !cells[arm].contains_key(&key),
             "duplicate run or matched cell",
         )?;
-        let expected = object([
-            ("session", b(arm >= 1)),
-            ("peer", b(arm >= 2)),
-            ("observer", b(arm == 3)),
-        ]);
+        let expected = features(arm);
+        require(
+            arm == 0 || row.opt("oms_surfaces").is_none(),
+            "baseline evidence requires A",
+        )?;
         require(
             canonical(row.get("features"))? == canonical(&expected)?,
             "incorrect observed features",
@@ -794,6 +993,12 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
         let mut cell = pick(row, &["seed", "outcome", "run_id"]);
         if let Some(hold) = row.opt("hold") {
             cell.set("reason", hold_reason(row, hold)?)?;
+        } else if outcome != "held"
+            && arm == 0
+            && let Some(reason) = baseline_hold(row)?
+        {
+            cell.set("outcome", string("held"))?;
+            cell.set("reason", string(reason))?;
         } else if outcome != "held" {
             if let Some(values) = measurements(row, arm >= 2, caps)? {
                 if let Some(notices) = row.get("metrics").opt("observer_notices") {
@@ -801,20 +1006,76 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
                     require(arm == 3 || notices == 0, "unexpected observer notices")?;
                     cell.set("observer_notices", number(notices))?;
                 }
-                cell.set("metrics", values)?;
-                cell.set("providers", row.get("metrics").get("providers").clone())?;
+                if controls.text("budget_mode") == "equal_total"
+                    && ["tokens", "physical_ms", "cost_usd"]
+                        .iter()
+                        .any(|key| caps.opt(key).is_some() && values.opt(key).is_none())
+                {
+                    cell.set("outcome", string("held"))?;
+                    cell.set("reason", string("unmeasurable"))?;
+                } else {
+                    route_observation(row, &mut cell)?;
+                    cell.set("metrics", values)?;
+                    cell.set("providers", row.get("metrics").get("providers").clone())?;
+                }
             } else {
                 cell.set("outcome", string("held"))?;
                 cell.set("reason", string("budget_exceeded"))?;
             }
         }
+        if seal.is_none() {
+            return merge(
+                &pick(&cell, &["seed", "run_id", "outcome", "reason"]),
+                &object([("arm", string(name)), ("sha256", string(record_digest))]),
+            );
+        }
         cells[arm].insert(key, cell);
+    }
+    if let Some(preview) = results.opt("preview") {
+        require(matches!(preview, Value::Bool(_)), "invalid preview")?;
+    }
+    if results.get("preview") == &b(true) {
+        let mut missing = Vec::new();
+        let order = f.get("arm_order").strings()?;
+        for seed in seeds {
+            let key = matched_seed(seed)?;
+            for &name in &order {
+                let arm = arm_index(name)?;
+                if !cells[arm].contains_key(&key) {
+                    missing.push(object([
+                        ("arm", string(name)),
+                        ("seed", seed.clone()),
+                        ("features", features(arm)),
+                    ]));
+                }
+            }
+        }
+        return Ok(object([
+            ("schema", number(1)),
+            ("source", f.get("source").clone()),
+            ("contract_digest", contract.get("contract_digest").clone()),
+            ("controls_digest", string(hash(controls)?)),
+            (
+                "starting_revision",
+                controls.get("starting_revision").clone(),
+            ),
+            ("starting_tree", controls.get("starting_tree").clone()),
+            ("budget_mode", controls.get("budget_mode").clone()),
+            (
+                "per_cell_caps",
+                pick(
+                    caps,
+                    &["wall_seconds", "calls", "tokens", "physical_ms", "cost_usd"],
+                ),
+            ),
+            ("missing", a(missing)),
+        ]));
     }
     let mut metrics: Vec<_> = METRICS
         .iter()
         .copied()
         .chain(COUNTERS)
-        .chain(OBSERVED)
+        .chain(OBSERVED.iter().copied())
         .map(String::from)
         .collect();
     for name in WINDOWS {
@@ -844,19 +1105,39 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
         }
         let mut summary = empty();
         for metric in &metrics {
-            let values = measured[i]
+            let mut values = measured[i]
                 .values()
                 .filter_map(|r| finite(r.get("metrics").get(metric)))
                 .collect::<Vec<_>>();
-            summary.set(
-                metric,
-                object([
-                    ("n", number(values.len())),
-                    ("mean", numeric(mean(&values))),
-                ]),
-            )?;
+            let mut stats = object([
+                ("n", number(values.len())),
+                ("mean", numeric(mean(&values))),
+            ]);
+            if metric == "elapsed_seconds" || metric.ends_with("_ms") {
+                values.sort_unstable_by(f64::total_cmp);
+                let n = values.len();
+                let (median, p95) = if n == 0 {
+                    (None, None)
+                } else {
+                    (
+                        mean(&values[(n - 1) / 2..=n / 2]),
+                        Some(values[(95 * n).div_ceil(100) - 1]),
+                    )
+                };
+                stats.set("median", numeric(median))?;
+                stats.set("p95", numeric(p95))?;
+            }
+            summary.set(metric, stats)?;
         }
-        arms.set(name, object([("cells", a(reports)), ("metrics", summary)]))?;
+        let history = route_history(&reports)?;
+        arms.set(
+            name,
+            object([
+                ("cells", a(reports)),
+                ("metrics", summary),
+                ("route_history", history),
+            ]),
+        )?;
     }
     let mut comparisons = empty();
     for (left, right) in [(0, 1), (0, 2), (0, 3), (1, 2), (2, 3)] {
@@ -867,15 +1148,34 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
                 paired_summary([&measured[left], &measured[right]], seeds, metric)?,
             )?;
         }
-        // B and C differ only in availability of voluntary consultation.
-        // Count verified outcomes, including runs where C chose to work alone.
+        // Compare only measured pairs. Held or missing cells never become failures.
+        let mut counts = [0usize; 4];
+        let mut deltas = Vec::new();
+        for pair in report.get("verified_task_success").get("pairs").array()? {
+            let index = 2 * usize::from(pair.get("baseline").is_int(1))
+                + usize::from(pair.get("treatment").is_int(1));
+            counts[index] += 1;
+            deltas.push(pair.get("treatment_minus_baseline").int()? as f64);
+        }
+        let interval = if deltas.len() >= 2 {
+            oms_command_runs::metrics::bootstrap(&deltas, contract.text("contract_digest"))
+        } else {
+            None
+        };
+        report.set(
+            "verified_transitions",
+            object([
+                ("neither", number(counts[0])),
+                ("treatment_only", number(counts[1])),
+                ("baseline_only", number(counts[2])),
+                ("both", number(counts[3])),
+                (
+                    "bootstrap_ci95",
+                    interval.map(|v| a(v.map(number))).unwrap_or(Value::Null),
+                ),
+            ]),
+        )?;
         if (left, right) == (1, 2) && controls.opt("mock_checkpoint").is_some() {
-            let mut counts = [0usize; 4];
-            for pair in report.get("verified_task_success").get("pairs").array()? {
-                let index = 2 * usize::from(pair.get("baseline").is_int(1))
-                    + usize::from(pair.get("treatment").is_int(1));
-                counts[index] += 1;
-            }
             report.set(
                 "checkpoint_outcomes",
                 object([
@@ -892,6 +1192,8 @@ pub(super) fn evaluate_fixture(contract: &Value, results: &Value) -> Result<Valu
         ("schema", number(1)),
         ("arm_axis", string(AXIS)),
         ("source", f.get("source").clone()),
+        ("task_category", controls.get("task_category").clone()),
+        ("budget_mode", controls.get("budget_mode").clone()),
         ("contract_digest", contract.get("contract_digest").clone()),
         ("arms", arms),
         ("comparisons", comparisons),

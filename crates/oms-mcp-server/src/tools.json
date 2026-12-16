@@ -309,6 +309,11 @@
         "type": "string",
         "description": "Earlier request to continue in this session."
       },
+      "intent": {
+        "type": "string",
+        "description": "Optional auto hint within existing grants. Does not authorize writes.",
+        "enum": ["exploration", "diagnosis", "challenge", "verification", "review", "alternative", "synthesis", "implementation", "research", "performance"]
+      },
       "peer_if_needed": {
         "type": "string",
         "description": "For auto only. Choose auto or one granted provider for an optional question. A return costs one call. With auto and depth 3, a third distinct provider can participate. Total cost is one, three or five calls."

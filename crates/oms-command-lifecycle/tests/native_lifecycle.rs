@@ -2449,6 +2449,24 @@ fn doctor_and_model_doctor_share_bounded_probe_evidence() {
             for failure in failures {
                 assert_eq!(failure["level"], "error");
             }
+            if distinct {
+                fs::write(cache.join("codex.efforts"), "old\tmedium high\n").unwrap();
+                let live = run_with_services(
+                    "doctor",
+                    &["--json".into(), "--live-models".into()],
+                    &root,
+                    source,
+                    &stop,
+                    &NativeServices::default(),
+                );
+                assert!(live.2.is_empty(), "{:?}", live.2);
+                assert_eq!(
+                    fs::read_to_string(cache.join("codex.models")).unwrap(),
+                    "new\n"
+                );
+                assert_eq!(fs::read_to_string(cache.join("codex.efforts")).unwrap(), "");
+                assert_eq!(fields(&cache.join("codex.env"))["models_probe"], "ok");
+            }
         }
         return;
     }
@@ -2474,7 +2492,24 @@ fn doctor_and_model_doctor_share_bounded_probe_evidence() {
     let codex_bin = root.join("codex-bin");
     fs::create_dir(&codex_bin).unwrap();
     let codex_exec = codex_bin.join("codex");
-    fs::write(&codex_exec, "#!/bin/sh\ncase \"$1\" in\n--version) echo fixture; exit \"$OMS_TEST_VERSION_EXIT\";;\nexec) [ \"$2\" = --help ] || exit 2; echo fixture; exit \"$OMS_TEST_HELP_EXIT\";;\n*) exit 2;;\nesac\n").unwrap();
+    fs::write(&codex_exec,r#"#!/bin/sh
+case "$1" in
+--version) echo fixture; exit "$OMS_TEST_VERSION_EXIT";;
+exec) [ "$2" = --help ] || exit 2; echo fixture; exit "$OMS_TEST_HELP_EXIT";;
+app-server)
+  read -r request
+  echo '{"id":1,"result":{}}'
+  read -r initialized
+  case "$initialized" in *'"initialized"'*) ;; *) exit 3;; esac
+  read -r request
+  echo '{"id":2,"result":{"data":[{"id":"hidden","hidden":true}],"nextCursor":"more"}}'
+  read -r request
+  case "$request" in *'"more"'*) ;; *) exit 4;; esac
+  echo '{"method":"thread/tokenUsage/updated","params":{}}'
+  echo '{"id":3,"result":{"data":[{"id":"new","supportedReasoningEfforts":[]}],"nextCursor":null}}';;
+*) exit 2;;
+esac
+"#).unwrap();
     fs::set_permissions(&codex_exec, fs::Permissions::from_mode(0o700)).unwrap();
     for (version, help, mode, distinct) in [
         (0, 0, "auto", false),
@@ -2506,6 +2541,7 @@ fn doctor_and_model_doctor_share_bounded_probe_evidence() {
             .env("HOME", &case)
             .env("TMPDIR", &case)
             .env("OMS_PROBE_PARITY_ROOT", &case)
+            .env("OMS_CAPABILITY_SETTLE_WAIT", "0")
             .env("OMS_CAPABILITY_DIR", &cache)
             .env("OMS_LOCK_DIR", case.join("locks"))
             .env("OH_MY_SETTING_MODEL_DOCTOR", mode)

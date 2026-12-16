@@ -1,5 +1,40 @@
 # 모델 업그레이드에 따른 OMS 수정과 후속 작업
 
+## 2026-12-16 · 설치된 CLI와 모델 목록
+
+`oms models --json`의 `version`과 `cli_flags`는 최근 성공한 버전·도움말
+조회에서 수집한 값이다. 새 CLI를 설치했다면 `oms models doctor`로 다시
+확인한다. 도움말에 effort 단계가 없으면 추정 목록을 만들지 않는다.
+명시적인 `oms models --refresh`나 `oms models doctor --live-models`는
+제공자에 따라 계정 접근과 네트워크를 사용할 수 있다.
+
+- [Codex App Server](https://developers.openai.com/codex/app-server/)의
+  `model/list`를 설치 진단, 모델 조회, 구독 harness가 같은 방식으로 읽는다.
+  숨겨진 항목은 건너뛰며 최대 20쪽과 500개 항목으로 제한한다. 순환하는
+  cursor나 잘못된 응답은 거절한다. `model_effort_defaults`와
+  `model_effort_scales`는 각각 기본값과 선택지를 나타낸다. 구독 harness의
+  `--check`는 명시한 모델과 effort를 검사하며 실제 응답 모델과 관측 effort는
+  미확인으로 둔다.
+- Codex 조회의 `catalog_status=matched`는 최근 24시간 안에 관측한 목록의
+  CLI 홈 경로 해시, 수집 버전과 파일 쌍이 일치했다는 뜻이다. 같은 홈에서
+  로그인만 바꾼 경우에는 명시적으로 갱신한다. 이 정보는 실행 권한을 주지
+  않는다. 기존 기록은 `legacy`로 구분한다. 갱신 실패 시 같은 범위의 과거
+  이름은 남을 수 있으며 새 형식의 기본값과 effort 척도는 숨긴다.
+- [Claude Code](https://code.claude.com/docs/en/model-config)의 별칭과
+  effort 적용 범위는 버전과 모델에 따라 달라진다. 도움말은 요청 문법만
+  보여준다. [Pi RPC](https://docs.pi.dev/latest/rpc-commands)의
+  `get_available_models`와 `get_available_thinking_levels`는 별도 런타임
+  조회가 필요하다. Codex 구독을 사용하는 Pi harness는 Codex 목록으로
+  확인하며 일반 Pi 계정의 모델을 자동으로 조회하지 않는다.
+
+외부 연결을 막고 Codex 0.177.4, Claude Code 2.1.347, Pi 1.5.2의 버전과
+도움말을 확인했다. 로컬 Codex 생성 스키마에서 `initialized`, `thread/resume`,
+`turn/interrupt`, 압축·토큰 사용량·진행 이벤트를 확인했다. 모델 목록의
+페이지 분할과 캐시 갱신은 가짜 CLI로 시험했다. 실계정에서의 모델 가용성,
+실제 effort, 이벤트 순서와 추론 결과는 미검증이다.
+
+## 이전 검토 기록
+
 확인일: 2026-11-19. 기준 main:
 [`7d9b291592a926ce389693141d11ef8269eccfcd`](https://github.com/eightmm/oh-my-setting/commit/7d9b291592a926ce389693141d11ef8269eccfcd).
 이 문서는 GPT/Codex, Claude Code, Antigravity의 공식 사용 지침을 현재 Rust caller와

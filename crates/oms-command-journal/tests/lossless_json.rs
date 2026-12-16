@@ -207,7 +207,7 @@ fn adapter_store_dedupe_sqlite_and_cold_replay_keep_exact_decimal_numbers() {
     let decimal = format!("1{}", "0".repeat(100));
     fs::write(
         &source,
-        format!(r#"{{"id":"large-run","exit":0,"metrics":{{"score":{decimal}}}}}"#),
+        format!(r#"{{"id":"large-run","exit":0,"seed":7,"input_identity":{{"config_sha256":"{}","data_sha256":"invalid"}},"metrics":{{"score":{decimal}}}}}"#, "b".repeat(64)),
     )
     .unwrap();
     let now = parse_rfc3339_utc("2026-07-31T03:00:00Z").unwrap();
@@ -233,6 +233,27 @@ fn adapter_store_dedupe_sqlite_and_cold_replay_keep_exact_decimal_numbers() {
     assert!(!created);
     let replay = store.recent_events(10).unwrap();
     assert_eq!(replay.len(), 1);
+    let provenance = replay[0].get("provenance").unwrap();
+    assert_eq!(
+        provenance
+            .get("config_hash")
+            .unwrap()
+            .as_string()
+            .unwrap()
+            .to_str_checked()
+            .unwrap(),
+        "b".repeat(64)
+    );
+    assert!(provenance.get("dataset").is_none());
+    assert_eq!(
+        provenance
+            .get("seed")
+            .unwrap()
+            .as_integer()
+            .unwrap()
+            .as_decimal(),
+        "7"
+    );
     assert_eq!(
         replay[0].get("metrics").unwrap().as_array().unwrap()[0]
             .get("value")

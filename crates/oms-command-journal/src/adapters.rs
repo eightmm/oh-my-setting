@@ -476,6 +476,22 @@ pub fn build_source_payload(
                     "outcome":{"summary":summary,"status":if zero_exit(exit){"success"}else{"failure"}},"verification_status":if !exit.is_null()&&!zero_exit(exit){"failed"}else{"not_verified"},
                     "evidence":[{"type":"run-ledger","ref":source_ref(repo,evidence,&sid)}],"provenance":{"code_commit":row.at("git_sha"),"job_id":row.at("slurm_job_id"),"command_summary":command_summary(row.at("cmd"))?,"exit_code":exit,"duration_seconds":row.at("duration_s"),
                     "hypothesis":research.at("hypothesis"),"prediction":research.at("prediction"),"baseline":research.at("baseline"),"primary_metric":research.at("metric"),"success_criterion":research.at("success"),"independent_change":research.at("change")}});
+                if let Some(seed) = row.get("seed").filter(|v| v.as_integer().is_some()) {
+                    *payload.at_mut("provenance").at_mut("seed") = seed.copy();
+                }
+                // Share captured identities, never the dataset or config contents.
+                for (source, field) in
+                    [("config_sha256", "config_hash"), ("data_sha256", "dataset")]
+                {
+                    if let Some(digest) = row
+                        .at("input_identity")
+                        .at(source)
+                        .as_str()
+                        .filter(|v| v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit()))
+                    {
+                        *payload.at_mut("provenance").at_mut(field) = json!(digest);
+                    }
+                }
                 if json_truthy(research.at("question")) {
                     *payload.at_mut("goal") = research.at("question").copy();
                 }

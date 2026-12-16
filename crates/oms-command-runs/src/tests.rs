@@ -220,6 +220,16 @@ fn seeds_contracts_and_group_reruns() {
     );
     assert!(v.is_empty());
     assert_eq!(left["no contract recorded"], 1);
+    let rows = ['a', 'b'].map(|c| {
+        let contract = object(vec![("digest", string(format!("{}{}", "0".repeat(63), c)))]);
+        (
+            1.0,
+            object(vec![("metric_contract", object(vec![("x", contract)]))]),
+        )
+    });
+    let (kept, reasons) = metrics::comparable(rows.into(), "x", None);
+    assert!(kept.is_empty());
+    assert_eq!(reasons.len(), 2);
 }
 #[test]
 fn contract_limits_hashes_and_input_capture() {
@@ -237,6 +247,22 @@ fn contract_limits_hashes_and_input_capture() {
         s(get(&a, "m").unwrap(), "digest"),
         s(get(&b, "m").unwrap(), "digest")
     );
+    let scope = |ch: char| {
+        let mut spec = object(vec![("direction", string("min"))]);
+        put(
+            &mut spec,
+            "condition_sha256",
+            string(ch.to_string().repeat(64)),
+        );
+        metrics::record(&spec, &f.0)
+    };
+    let x = scope('a').unwrap();
+    let y = scope('b').unwrap();
+    assert!(scope('z').is_err());
+    let row = object(vec![("metric_contract", object(vec![("m", x)]))]);
+    let (kept, reasons) = metrics::comparable(vec![(2., row)], "m", Some(&y));
+    assert!(kept.is_empty());
+    assert_eq!(reasons["condition_sha256"], 1);
     for raw in [
         br#"{"schema":1,"metrics":{"m":{"direction":"wat"}}}"#.as_slice(),
         br#"{"schema":1,"metrics":{"m":{"direction":"min","eval_code":["../x"]}}}"#,

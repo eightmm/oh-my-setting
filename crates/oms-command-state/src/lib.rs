@@ -324,6 +324,7 @@ impl<'a> Context<'a> {
         let repo =
             oms_command_operations::storage::repo_root(&cwd, &cwd).map_err(|e| error(2, e))?;
         let state_repo = match std::env::var_os("OMS_STATE_REPO").filter(|v| !v.is_empty()) {
+            Some(path) if path == cwd.as_os_str() => repo.clone(),
             Some(path) => oms_command_operations::storage::repo_root(Path::new(&path), &cwd)
                 .map_err(|e| error(2, e))?,
             None => repo.clone(),
@@ -464,7 +465,9 @@ impl Options {
             .map_err(|_| error(2, format!("--{name} must be a non-negative integer")))
     }
     fn repo(&self, ctx: &Context<'_>) -> Result<PathBuf> {
-        if self.get("repo").is_empty() {
+        // Hook dispatch passes the physical cwd explicitly. Reuse only this
+        // invocation’s resolution, never an alias or a parent checkout.
+        if self.get("repo").is_empty() || ctx.cwd.as_os_str() == self.get("repo") {
             return Ok(ctx.repo.clone());
         }
         oms_command_operations::storage::repo_root(Path::new(self.get("repo")), &ctx.cwd)
