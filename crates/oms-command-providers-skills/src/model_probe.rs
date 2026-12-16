@@ -115,7 +115,11 @@ pub fn inspect(
     let option = |line: &str| {
         let mut parts = line.split_ascii_whitespace();
         let first = parts.next()?;
-        let flag = if first.starts_with('-') && first.ends_with(',') {
+        let flag = if first == "Usage:" {
+            // Some compact help puts the first option directly after the command.
+            parts.next()?;
+            parts.next()?
+        } else if first.starts_with('-') && first.ends_with(',') {
             parts.next()?
         } else {
             first
