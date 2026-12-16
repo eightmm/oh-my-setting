@@ -1,6 +1,6 @@
 //! Optional provider-reported identity for one successfully published, protected
 //! panel Lead answer. None of this data selects an account or resumes a session.
-use crate::{Context, V, obj, storage};
+use crate::{Context, V, obj, providers::agy, storage};
 use oms_json::Value;
 use oms_safe_fs::{ByteReadOptions, MutationOptions, Root};
 use std::path::{Path, PathBuf};
@@ -347,7 +347,7 @@ fn allows_write_receipts(operation: &str, thread: &str, meta: &[u8], launch: &[u
     })
 }
 
-/// Display-only partial reply of one protected Claude Lead call: an append-only
+/// Display-only progress of one protected Lead call: an append-only
 /// JSONL log the panel reads by byte cursor. Each text line passed the shared
 /// outbound scan together with everything published before it; after a
 /// withheld, oversized or failed write nothing more is published.
@@ -358,6 +358,7 @@ const STREAM_MAX: usize = 128 * 1024;
 
 struct Tail {
     provider: String,
+    agy: agy::Frames,
     run: Root,
     cwd: PathBuf,
     seen: usize,
@@ -379,7 +380,9 @@ impl Stream {
         cwd: &Path,
         context: &Context<'_>,
     ) -> Option<Self> {
-        if !matches!(provider, "claude" | "codex") {
+        if !(matches!(provider, "claude" | "codex")
+            || provider == "antigravity" && agy::format() == Some("stream-json"))
+        {
             return None;
         }
         let scope = Scope::from_owner(repo, answers, thread, provider, context)?;
@@ -387,6 +390,7 @@ impl Stream {
             provider: provider.to_owned(),
             run: scope.run,
             cwd: cwd.to_owned(),
+            agy: Default::default(),
             seen: 0,
             pending: String::new(),
             text: String::new(),
@@ -428,14 +432,28 @@ impl Tail {
                 .rposition(|b| *b == b'\n')
                 .map_or(self.seen, |end| self.seen + end + 1)
         };
+        if self.provider == "antigravity" && raw.len() - end > agy::MAX_FRAME {
+            self.closed = true;
+            return;
+        }
         let fresh = &raw[self.seen..end];
         self.seen = end;
         for line in fresh.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-            if let Ok(row) = oms_json::parse_strict(line) {
-                self.event(&row);
-                if self.closed {
-                    return;
+            if self.provider == "antigravity" {
+                // Never publish arguments, child metadata, model text or tool results.
+                match self.agy.read(line) {
+                    Ok(agy::Event::Tool) => self.append("tool", "Tool step"),
+                    Ok(_) => (),
+                    Err(_) => {
+                        self.closed = true;
+                        return;
+                    }
                 }
+            } else if let Ok(row) = oms_json::parse_strict(line) {
+                self.event(&row);
+            }
+            if self.closed {
+                return;
             }
         }
         if let Some(cut) = self.pending.rfind('\n') {
@@ -678,6 +696,7 @@ mod tests {
                 provider: "claude".into(),
                 run: Root::open(&dir).unwrap(),
                 cwd: cwd.into(),
+                agy: Default::default(),
                 seen: 0,
                 pending: String::new(),
                 text: String::new(),
@@ -882,6 +901,7 @@ mod tests {
             provider: "codex".into(),
             run: Root::open(&dir).unwrap(),
             cwd: cwd.into(),
+            agy: Default::default(),
             seen: 0,
             pending: String::new(),
             text: String::new(),
@@ -944,6 +964,7 @@ mod tests {
             provider: "codex".into(),
             run: Root::open(&dir).unwrap(),
             cwd: PathBuf::from("/work"),
+            agy: Default::default(),
             seen: 0,
             pending: String::new(),
             text: String::new(),
@@ -976,6 +997,22 @@ mod tests {
         assert_eq!(std::fs::read(dir.join(STREAM_LOG)).unwrap(), expected);
         incremental.feed_phase(raw.as_bytes(), true);
         assert_eq!(std::fs::read(dir.join(STREAM_LOG)).unwrap(), expected);
+        let mut agy = make_tail();
+        agy.provider = "antigravity".into();
+        let rows = concat!(
+            r#"{"event":"init","conversation_id":"c","init":{}}"#,
+            "\n",
+            r#"{"event":"step_update","step_update":{"conversation_id":"c","state":"DONE","step_type":"tool","tool_info":{"output":"내부"}}}"#,
+            "\n"
+        );
+        for end in 1..rows.len() {
+            agy.feed(&rows.as_bytes()[..end]);
+            assert!(agy.log.is_empty());
+        }
+        agy.feed(rows.as_bytes());
+        agy.feed(rows.as_bytes());
+        assert_eq!(std::str::from_utf8(&agy.log).unwrap().lines().count(), 1);
+        assert!(!String::from_utf8_lossy(&agy.log).contains("내부"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

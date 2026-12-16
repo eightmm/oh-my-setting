@@ -3,6 +3,7 @@
 //! Custom transports use only marked adapters and require explicit write opt-in.
 //! Aider, Antigravity and custom read calls require disposable repository state;
 //! private prompt and environment files are removed when execution returns.
+pub(crate) mod agy;
 use crate::{
     Context, Error, Result, V, fail, number,
     process::{Completed, Invocation},
@@ -212,7 +213,7 @@ pub fn discovered(provider: &str) -> bool {
 fn requires_read_isolation(provider: &str) -> bool {
     matches!(provider, "antigravity" | "aider") || builtin_binary(provider).is_none()
 }
-/// True when `transport` invokes `provider` in a streaming event output mode
+/// Providers using a stall timer by default. AGY retains its bounded print wall.
 /// (`codex` `--json`, `claude` `--output-format stream-json`, `pi` `--mode json`).
 pub(crate) fn streams_output(provider: &str) -> bool {
     matches!(provider, "codex" | "claude" | "pi")
@@ -2270,7 +2271,10 @@ fn transport(
             cmd.effort(route, "--effort");
             cmd.args(&["--sandbox"]);
             cmd.option("--print-timeout", format!("{timeout}s"));
-            cmd.args(&["--output-format", "json"]);
+            let Some(format) = agy::format() else {
+                return fail("OMS_AGY_OUTPUT_FORMAT expects json or stream-json");
+            };
+            cmd.args(&["--output-format", format]);
             if prompt.len() > 120000 {
                 if std::env::var("OMS_PEER_INTERACTIVE").as_deref() == Ok("1") {
                     return fail("provider argv prompt exceeds 120000-byte transport limit");
@@ -2923,6 +2927,12 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
     } else {
         transport(route, prompt.bytes(), cwd, write, timeouts.wall)?
     };
+    let agy_stream = route.provider == "antigravity"
+        && !acp
+        && transport
+            .argv
+            .windows(2)
+            .any(|p| p[0] == "--output-format" && p[1] == "stream-json");
     let mut write_partials = false;
     let stream = if route.provider == "claude" {
         match output_mode {
@@ -2954,11 +2964,20 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                 None
             }
         }
-    } else if route.provider == "codex" {
+    } else if route.provider == "codex" || agy_stream {
         match output_mode {
             OutputMode::Observed(_, Some(tap)) => Some(tap.clone()),
             _ => None,
         }
+    } else {
+        None
+    };
+    let agy_resume = if route.provider == "antigravity" && !acp {
+        transport
+            .argv
+            .windows(2)
+            .find(|p| p[0] == "--conversation")
+            .map(|p| p[1].as_os_str())
     } else {
         None
     };
@@ -3221,7 +3240,7 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
         );
         pending_usage.fence(context.interrupted)?;
         if account_home.as_ref().is_some_and(|home| !home.current()) {
-            let _ = crate::usage::finish(&usage_repo, usage_receipt, &[], false, None);
+            let _ = crate::usage::finish(&usage_repo, usage_receipt, &[], false, None, None);
             return Err(Error::new(
                 75,
                 "provider account home changed before launch; reconcile before retrying",
@@ -3303,7 +3322,7 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
         let mut result = match result {
             Ok(result) => result,
             Err(error) => {
-                let _ = crate::usage::finish(&usage_repo, usage_receipt, &[], false, None);
+                let _ = crate::usage::finish(&usage_repo, usage_receipt, &[], false, None, None);
                 if let Ok(mut request_context) = request_context {
                     let _ = request_context.returned(&usage_repo, false, context.interrupted);
                 }
@@ -3320,20 +3339,35 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                 .set(mixed_served_family(mixed, route, &result));
             call.call_id.replace(usage_receipt.identity.call_id.clone());
         }
+        // Capture provider stderr before appending any local diagnostics.
+        let diagnostic = provider_diagnostic(&result);
+        // Keep the original capture digest even though all existing print
+        // consumers take just the one validated terminal envelope.
+        let wire = agy_stream.then(|| std::mem::take(&mut result.stdout));
+        if let Some(bytes) = &wire {
+            match agy::envelope(bytes, agy_resume) {
+                Ok(row) if result.complete && result.code == 0 => result.stdout = row,
+                Ok(_) => result.complete = false,
+                Err(reason) => {
+                    result.complete = false;
+                    result
+                        .stderr
+                        .extend_from_slice(format!("\n{reason}\n").as_bytes());
+                }
+            }
+        }
         let mut family_confirmed = true;
         if let OutputMode::Candidate(call) = output_mode {
             let evidence = candidate_family_evidence(route, &result.stdout, call.model_pinned);
             call.family_evidence.set(evidence);
             family_confirmed = evidence.is_some();
         }
-        // Capture provider stderr before appending decoded model text.
-        let diagnostic = provider_diagnostic(&result);
         let (decoded, terminal) = if team_protocol.is_some() || acp {
             (
                 String::from_utf8_lossy(&result.stdout).into_owned(),
                 result.complete,
             )
-        } else if output_mode.native() {
+        } else if output_mode.native() || agy_stream {
             let answer = if pi_consult {
                 crate::pi_served::consultation(&result.stdout, &route.model)
             } else {
@@ -3380,11 +3414,12 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
         // ACP v1 reports a stop reason, context window usage and an optional
         // cumulative session cost. These cannot establish per-call token usage.
         // Never parse agent text as a print-mode usage envelope.
-        let accounting = if home_changed || acp {
+        // A resumed AGY conversation can report totals across multiple runs.
+        let accounting = if home_changed || acp || agy_resume.is_some() {
             crate::usage::finish_unobserved(
                 &usage_repo,
                 usage_receipt,
-                Some(&result.stdout),
+                Some(wire.as_deref().unwrap_or(&result.stdout)),
                 result.cleanup_complete,
             )
         } else {
@@ -3397,6 +3432,7 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
                     && account_observed
                     && (route.provider != "antigravity" || result.code == 0),
                 result.cleanup_complete,
+                wire.as_deref(),
             )
         }
         .map_err(|error| {
@@ -3459,6 +3495,8 @@ fn launch_with_output<P: crate::request_context::Input + ?Sized>(
         if !plan_bound
             && !matches!(output_mode, OutputMode::Candidate(_))
             && overflow == 0
+            // Partial progress may already represent a completed provider turn.
+            && !agy_stream
             && cap_hit
             && !route.account_pinned
             && let Some(account) = account
@@ -3567,7 +3605,11 @@ pub(crate) fn execute_with_fallback_output<P: crate::request_context::Input + ?S
         output_mode,
         context,
     )?;
-    if !plan_bound && distinct && capacity(&result) && is_clean_retry(&write_snapshot, context, cwd)
+    if !plan_bound
+        && distinct
+        && capacity(&result)
+        && !(route.provider == "antigravity" && agy::format() == Some("stream-json"))
+        && is_clean_retry(&write_snapshot, context, cwd)
     {
         model_name(fallback)?;
         route.model = fallback.into();
@@ -4032,11 +4074,21 @@ mod bridge_route_tests {
             ])
             .env("TRANSPORT_CASE", name)
             .env("TRANSPORT_MODE", mode)
+            .env(
+                "OMS_AGY_OUTPUT_FORMAT",
+                if mode.starts_with("agy-stream") {
+                    "stream-json"
+                } else {
+                    "json"
+                },
+            )
             .env("HOME", &fixture.0)
             .env("PATH", fixture.0.join("bin"))
             .env(
                 "OMS_RESUME_SESSION",
-                if matches!(mode, "resume" | "acp-resume") {
+                if mode == "agy-stream-resume" {
+                    "fixture-one"
+                } else if matches!(mode, "resume" | "acp-resume") {
                     "fixture-session"
                 } else {
                     ""
@@ -5121,95 +5173,161 @@ mod bridge_route_tests {
 
     #[test]
     fn antigravity_receipt_requires_successful_process_exit() {
-        isolated_transport(
-            "antigravity_receipt_requires_successful_process_exit",
-            "normal",
-            |repo, cwd| {
-                use oms_command_telemetry::store::usage::{self, Phase, Usage};
+        for mode in ["normal", "agy-stream", "agy-stream-resume"] {
+            isolated_transport(
+                "antigravity_receipt_requires_successful_process_exit",
+                mode,
+                |repo, cwd| {
+                    use oms_command_telemetry::store::usage::{self, Phase, Usage};
 
-                struct Report(Completed);
-                impl Executor for Report {
-                    fn execute(&self, request: Invocation, stop: &AtomicBool) -> Result<Completed> {
-                        if request.argv[0] == "git" {
-                            return Capture::default().execute(request, stop);
+                    struct Report(Completed);
+                    impl Executor for Report {
+                        fn execute(
+                            &self,
+                            request: Invocation,
+                            stop: &AtomicBool,
+                        ) -> Result<Completed> {
+                            if request.argv[0] == "git" {
+                                return Capture::default().execute(request, stop);
+                            }
+                            assert_eq!(request.argv[0], "agy");
+                            let format = std::env::var_os("OMS_AGY_OUTPUT_FORMAT").unwrap();
+                            assert!(
+                                request
+                                    .argv
+                                    .windows(2)
+                                    .any(|p| p[0] == "--output-format" && p[1] == format)
+                            );
+                            assert!(!request.merge);
+                            Ok(self.0.clone())
                         }
-                        assert_eq!(request.argv[0], "agy");
-                        Ok(self.0.clone())
                     }
-                }
 
-                let success = concat!(
-                    r#"{"conversation_id":"fixture-one","status":"SUCCESS","response":" fixture answer\n","#,
-                    r#""duration_seconds":0.1,"num_turns":1,"usage":{"input_tokens":10,"output_tokens":2,"#,
-                    r#""thinking_tokens":1,"cache_read_tokens":9,"total_tokens":12}}"#,
-                    "\n"
-                );
-                let answer = " fixture answer\n";
-                let failed = success.replace("SUCCESS", "ERROR");
-                let truncated = success.strip_suffix("}\n").unwrap();
-                let stopped = success.replacen('{', r#"{"stop_reason":"length","#, 1);
-                let cases = [
-                    (1, (true, true), success, answer, None),
-                    (0, (true, true), success, answer, Some(12)),
-                    (0, (false, false), success, answer, None),
-                    (0, (true, true), failed.as_str(), answer, None),
-                    (0, (true, true), truncated, truncated, None),
-                    (0, (true, false), stopped.as_str(), answer, None),
-                ];
-                let mut route = Route {
-                    provider: "antigravity".into(),
-                    model: "provider-default".into(),
-                    effort: String::new(),
-                    explicit: false,
-                    account: String::new(),
-                    account_pinned: false,
-                    public_research: false,
-                };
-                let stop = AtomicBool::new(false);
-                for (i, (code, (complete, decoded_complete), raw, stdout, tokens)) in
-                    cases.into_iter().enumerate()
-                {
-                    let report = Report(Completed {
-                        code,
-                        stdout: raw.as_bytes().to_vec(),
-                        stderr: vec![],
-                        complete,
-                        stalled: None,
-                        cleanup_complete: Some(true),
-                        owned_cleanup: None,
-                        elapsed: Duration::ZERO,
-                    });
-                    let context = Context {
-                        cwd,
-                        source: repo,
-                        interrupted: &stop,
-                        executor: &report,
-                        heartbeat: None,
-                    };
-                    let result =
-                        execute_env(&mut route, b"fixture", cwd, false, 12, repo, &[], &context)
-                            .unwrap();
-                    assert_eq!(result.code, code);
-                    assert_eq!(result.complete, decoded_complete);
-                    assert_eq!(result.stdout, stdout.as_bytes());
-                    assert_eq!(result.cleanup_complete, Some(true));
-
-                    let calls = usage::load(repo).unwrap().calls;
-                    assert_eq!(calls.len(), i + 1);
-                    let call = &calls[i];
-                    assert_eq!(
-                        call.receipt.phase,
-                        tokens.map_or(Phase::Unknown, |_| Phase::Final),
-                        "case {i}"
+                    let success = concat!(
+                        r#"{"conversation_id":"fixture-one","status":"SUCCESS","response":" fixture answer\n","#,
+                        r#""duration_seconds":0.1,"num_turns":1,"usage":{"input_tokens":10,"output_tokens":2,"#,
+                        r#""thinking_tokens":1,"cache_read_tokens":9,"total_tokens":12}}"#,
+                        "\n"
                     );
-                    assert_eq!(call.tokens, tokens);
-                    assert_eq!(call.receipt.cleanup_complete, Some(true));
-                    if tokens.is_none() {
-                        assert_eq!(call.receipt.usage, Usage::default());
+                    let answer = " fixture answer\n";
+                    let failed = success.replace("SUCCESS", "ERROR");
+                    let truncated = success.strip_suffix("}\n").unwrap();
+                    let stopped = success.replacen('{', r#"{"stop_reason":"length","#, 1);
+                    let missing = success.replace("usage", "unavailable");
+                    let continued = success.replace("\"num_turns\":1", "\"num_turns\":2");
+                    let cases = [
+                        (1, (true, true), success, answer, None),
+                        (
+                            0,
+                            (true, true),
+                            success,
+                            answer,
+                            (mode != "agy-stream-resume").then_some(12),
+                        ),
+                        (0, (false, false), success, answer, None),
+                        (0, (true, true), failed.as_str(), answer, None),
+                        (0, (true, true), truncated, truncated, None),
+                        (0, (true, false), stopped.as_str(), answer, None),
+                        (0, (true, true), missing.as_str(), answer, None),
+                        (0, (true, true), continued.as_str(), answer, None),
+                        (124, (false, false), success, answer, None),
+                        (130, (false, false), success, answer, None),
+                    ];
+                    let mut route = Route {
+                        provider: "antigravity".into(),
+                        model: "provider-default".into(),
+                        effort: String::new(),
+                        explicit: false,
+                        account: String::new(),
+                        account_pinned: false,
+                        public_research: false,
+                    };
+                    let stop = AtomicBool::new(false);
+                    for (i, (code, (complete, decoded_complete), raw, stdout, tokens)) in
+                        cases.into_iter().enumerate()
+                    {
+                        let wire;
+                        let (raw, stdout, decoded_complete) = if mode.starts_with("agy-stream") {
+                            wire = format!(
+                                concat!(
+                                    r#"{{"event":"init","conversation_id":"fixture-one","init":{{}}}}"#,
+                                    "\n",
+                                    r#"{{"event":"step_update","step_update":{{"conversation_id":"fixture-one","step_type":"checkpoint","usage":{{"total_tokens":50}}}}}}"#,
+                                    "\n",
+                                    r#"{{"event":"result","result":{}}}"#,
+                                    "\n"
+                                ),
+                                raw.trim_end()
+                            );
+                            let ok = code == 0
+                                && complete
+                                && decoded_complete
+                                && raw != failed
+                                && raw != truncated;
+                            (wire.as_str(), if ok { stdout } else { "" }, ok)
+                        } else {
+                            (raw, stdout, decoded_complete)
+                        };
+                        let ambiguous = mode.starts_with("agy-stream") && !decoded_complete;
+                        let report = Report(Completed {
+                            code,
+                            stdout: raw.as_bytes().to_vec(),
+                            stderr: if ambiguous {
+                                b"quota exceeded".to_vec()
+                            } else {
+                                vec![]
+                            },
+                            complete,
+                            stalled: None,
+                            cleanup_complete: Some(true),
+                            owned_cleanup: None,
+                            elapsed: Duration::ZERO,
+                        });
+                        let context = Context {
+                            cwd,
+                            source: repo,
+                            interrupted: &stop,
+                            executor: &report,
+                            heartbeat: None,
+                        };
+                        let result = execute_with_fallback_env(
+                            &mut route,
+                            if ambiguous { "other-model" } else { "" },
+                            b"fixture",
+                            cwd,
+                            false,
+                            12,
+                            repo,
+                            &[],
+                            &context,
+                        )
+                        .unwrap();
+                        assert_eq!(result.code, code);
+                        assert_eq!(result.complete, decoded_complete);
+                        assert_eq!(result.stdout, stdout.as_bytes());
+                        assert_eq!(result.cleanup_complete, Some(true));
+
+                        let calls = usage::load(repo).unwrap().calls;
+                        assert_eq!(calls.len(), i + 1);
+                        let call = &calls[i];
+                        assert_eq!(
+                            call.receipt.phase,
+                            tokens.map_or(Phase::Unknown, |_| Phase::Final),
+                            "case {i}"
+                        );
+                        assert_eq!(call.tokens, tokens);
+                        assert_eq!(
+                            call.receipt.source_sha256,
+                            Some(format!("{:x}", Sha256::digest(raw.as_bytes())))
+                        );
+                        assert_eq!(call.receipt.cleanup_complete, Some(true));
+                        if tokens.is_none() {
+                            assert_eq!(call.receipt.usage, Usage::default());
+                        }
                     }
-                }
-            },
-        );
+                },
+            );
+        }
     }
 
     #[test]

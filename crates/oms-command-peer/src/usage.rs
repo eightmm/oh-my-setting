@@ -727,6 +727,7 @@ pub(crate) fn finish(
     raw: &[u8],
     complete: bool,
     cleanup_complete: Option<bool>,
+    wire: Option<&[u8]>,
 ) -> Result<()> {
     let (usage, cost, session, reported) = if receipt.identity.provider == "antigravity"
         && (!complete || receipt.cumulative.is_some())
@@ -743,7 +744,7 @@ pub(crate) fn finish(
     };
     receipt.usage = usage;
     receipt.cost = cost;
-    receipt.source_sha256 = Some(format!("{:x}", Sha256::digest(raw)));
+    receipt.source_sha256 = Some(format!("{:x}", Sha256::digest(wire.unwrap_or(raw))));
     receipt.cleanup_complete = cleanup_complete;
     if receipt.identity.provider == "codex" {
         if let Some(session_id) = session {
@@ -1085,7 +1086,7 @@ mod tests {
                 &stop,
             )
             .unwrap();
-            finish(&repo.0, pending, raw.as_bytes(), complete, Some(true)).unwrap();
+            finish(&repo.0, pending, raw.as_bytes(), complete, Some(true), None).unwrap();
         }
         let calls = usage::load(&repo.0).unwrap().calls;
         assert_eq!(calls.len(), cases.len());
@@ -1158,12 +1159,28 @@ mod tests {
         // the same settlement writes it exactly once.
         let pending = begin("call_one", "antigravity", Some("att_one"));
         std::fs::create_dir_all(&supplement).unwrap();
-        finish(&repo.0, pending.clone(), AGY_SUCCESS.as_bytes(), true, None).unwrap();
+        finish(
+            &repo.0,
+            pending.clone(),
+            AGY_SUCCESS.as_bytes(),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
         let core = std::fs::read(repo.0.join(usage::RECEIPTS)).unwrap();
         assert_eq!(reasoning("call_one"), None);
         std::fs::remove_dir(&supplement).unwrap();
-        finish(&repo.0, pending.clone(), AGY_SUCCESS.as_bytes(), true, None).unwrap();
-        finish(&repo.0, pending, AGY_SUCCESS.as_bytes(), true, None).unwrap();
+        finish(
+            &repo.0,
+            pending.clone(),
+            AGY_SUCCESS.as_bytes(),
+            true,
+            None,
+            None,
+        )
+        .unwrap();
+        finish(&repo.0, pending, AGY_SUCCESS.as_bytes(), true, None, None).unwrap();
         assert_eq!(std::fs::read(repo.0.join(usage::RECEIPTS)).unwrap(), core);
         assert_eq!(reasoning("call_one"), Some(616));
         assert_eq!(
@@ -1200,12 +1217,13 @@ mod tests {
             AGY_SUCCESS.as_bytes(),
             true,
             None,
+            None,
         )
         .unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         assert_eq!(reasoning("call_held"), None);
         drop(held);
-        finish(&repo.0, held_call, AGY_SUCCESS.as_bytes(), true, None).unwrap();
+        finish(&repo.0, held_call, AGY_SUCCESS.as_bytes(), true, None, None).unwrap();
         assert_eq!(reasoning("call_held"), Some(616));
 
         // Observed zero is kept; unproven, unbound, incomplete and other-provider
@@ -1215,6 +1233,7 @@ mod tests {
             begin("call_zero", "antigravity", Some("att_zero")),
             AGY_ZERO.as_bytes(),
             true,
+            None,
             None,
         )
         .unwrap();
@@ -1243,6 +1262,7 @@ mod tests {
                 begin(call, provider, attempt),
                 raw.as_bytes(),
                 complete,
+                None,
                 None,
             )
             .unwrap();
