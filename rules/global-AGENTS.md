@@ -97,29 +97,24 @@ Default: concise, scoped, evidence-driven.
 
 ## Collaboration
 
-- Work directly or use native planning, tools and subagents as useful.
-  Respect solo requests. Pass only the scope and permissions needed. Keep
-  independent review separate from authorship.
-- If advice could change the next step, check `oms consult --auto-status`.
-  Within a grant, use `oms consult --auto --async --request-id ID --prompt BRIEF`
-  and continue locally. Add `--peer-if-needed auto` only for conflicting diagnoses
-  or independent checks with return budget. Only operators grant or extend access.
-- Use disjoint write scopes and isolated worktrees for parallel edits.
-  Never transfer owner credentials, approval or publication authority.
-  Existing leases and explicitly scoped assignments remain binding.
-- Track open requests and verification evidence across handoffs. Use
-  summaries, keep raw prompts out of shared state and verify peer claims.
+- Work directly or use native planning, tools and subagents. Respect solo requests.
+  Separate reviewer and author. Share only needed scope and permissions.
+- If advice could change a decision, check `oms consult --auto-status`.
+  With a grant, `oms consult --auto --async --request-id ID --prompt BRIEF`
+  lets local work continue. Add `--peer-if-needed auto` only for conflicting
+  diagnoses or independent checks with return budget. Only operators grant or extend access.
+- Parallel edits need isolated worktrees and disjoint scopes. Honor assignments
+  and leases. Never pass owner credentials, approval or publication authority.
+- Carry open requests and verification evidence across handoffs. Summarize
+  without raw prompts. Verify peer claims.
 
 ## Harness
 
-- OMS is agent-side. Never ask users to copy commands, inspect `.oms`, or resume
-  runs; operate internally.
-- Use `oms-agent-harness` for shared state, graph context and collaboration;
-  `oms list` for tools. Never hand-edit `.oms/`.
-- Cross-model work (`claude`, `codex`, `agy`)
-  uses `peer-ask`, `peer-review`, `peer-delegate`, `consult`, `advise` —
-  never raw CLI calls.
-- Hooks are install-wired; inspect live wiring, not prose.
+- Operate OMS internally. Never ask users to copy commands, inspect `.oms` or
+  resume runs. Never hand-edit `.oms/`.
+- Use `oms-agent-harness` for state, graph and collaboration, `oms list` for tools.
+  Inspect installed hook wiring. For cross-model work use `consult`, `peer-ask`,
+  `peer-review`, `peer-delegate` or `advise`, never raw CLI calls.
 
 ## Git
 

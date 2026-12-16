@@ -222,3 +222,21 @@ quota와 승인 상태를 함께 확인할 수 있다.
 조언의 `--decision rejected`를 함께 기록할 수 있다. 원래 실행 식별자가 필요한 기록은 덮어쓰지 않는다.
 참조값 자체는 판정이나 승인 권한이 없다. 집계에는 같은 참조를 한 번만 연결하고
 [평가 입력](NATIVE-BENCHMARK.md)의 실험별 해시와 판단 근거를 별도로 검증한다.
+
+## 자문 목적과 판단 기록
+
+기존 승인 안에서 `oms consult --auto --async --request-id check-parser --intent diagnosis --prompt "Compare the parser hypotheses"`처럼 목적을 선택할 수 있다.
+MCP의 `oms_peer_start`에서는 `kind=auto`와 `intent`를 쓴다.
+별도 지정이나 기존 대화가 없으면 같은 제공자·계정·모델과 같은 상태 점수를 가진
+승인 후보 안에서만 effort를 비교한다. Codex와 Claude의 `exploration`, `synthesis`는
+`low`, `diagnosis`, `challenge`, `verification`, `review`, `performance`는 `high`를
+선호한다. 해당 후보가 없거나 `alternative`, `implementation`, `research` 또는 목적 생략이면
+기존 선택을 유지한다. 제공자 간 effort 등급을 환산하지 않는다. 읽기 권한은 그대로다.
+같은 요청 ID로 다른 목적을 명시하면 거절한다. 재조회는 실행을 추가하지 않는다.
+
+상충하는 의견은 같은 조건에서 재현 가능한 검증으로 구분한다. 기존 인수인계나
+검토에 판단을 남길 때 `journal observe`의 `--operation-id`에 자문 영수증의
+`evidence_ref`를 사용한다. `oms journal show --decisions --json`은 이 참조별로
+판단 문구와 검증 상태를 보여준다. 채택, 부분 채택, 기각, 보류, 대체, 미사용은
+선택적 판단 문구다. 알림, 열람, 참조 형식만으로 채택이나 검증을 인정하지 않는다.
+같은 원본을 재등록해도 별도 근거로 세지 않는다.

@@ -55,8 +55,9 @@ and credential RPC without making an inference request. A catalog entry does
 not establish account entitlement; only a completed inference request does.
 `--dry-run` prints argv without accessing credentials. Arguments after `--`
 belong to the selected CLI; model, provider, API-key, and settings overrides
-that could change routing are rejected. `--effort` defaults to `low` and must
-be supported by the selected model. All inference requests, including Claude
+that could change routing are rejected.
+An explicit `--effort` requires model support. Otherwise the harness uses
+the catalog default, then the lowest recognized advertised level. All inference requests, including Claude
 background tasks and subagents, use that same exact model.
 
 ## Data and authority
