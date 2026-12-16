@@ -171,6 +171,7 @@ Failed and cancelled calls count toward the limit. `oms consult --disable-auto`
 stops new automatic calls and requests cancellation of background calls.
 Explicit Plan, review and publication workflows retain their own checks.
 See [native collaboration](docs/NATIVE-COLLABORATION.md) for limits and recovery.
+For an optional task hint, add `--intent diagnosis` to an automatic consultation. It can select among approved efforts for the same model and account. See the [offline evaluation](docs/NATIVE-BENCHMARK.md) for measurement limits.
 
 To record a proposed consultation locally without calling a provider, use
 `--observe-auto`. Repeating the same proposal with the same ID returns the saved record.
