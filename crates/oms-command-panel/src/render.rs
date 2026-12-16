@@ -3316,7 +3316,8 @@ fn frame_with_capacity(
     let main_selected = pinned.is_some() && nav.selected == 0;
     let selected_entry = selected_worker.and_then(|index| calls.get(index));
     let view = nav.view.resolved(columns, height);
-    let plan = room_plan(report, &all, attention);
+    let plan = room_plan(report, &all, attention)
+        .filter(|progress| !default_overview(nav) || !progress.idle);
 
     let mut lines = Vec::new();
     lines.push(header_line(
@@ -4529,6 +4530,7 @@ fn plan_task_terminal(task: &Value) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PlanProgress {
+    idle: bool,
     goal: String,
     /// `None` means the task denominator is unknown (missing, invalid, or empty).
     total: Option<usize>,
@@ -4682,8 +4684,12 @@ fn consult_label(call: &Value) -> String {
     )
 }
 
-// Keep the Room's named task first. For a Plan-wide Room prefer active work,
-// then ready work; do not resurrect terminal tasks as current assignments.
+// Display only. Unknown timestamps in legacy Plans cannot prove inactivity.
+fn old_plan_row(task: &Value, now: Option<f64>) -> bool {
+    now.zip(oms_panel_core::metrics::stamp(&task["updated"]))
+        .is_some_and(|(now, updated)| updated > 0. && now - updated > 86_400.)
+}
+
 fn overview_task(report: &Value) -> Vec<String> {
     let plan = &report["plan"];
     let room_plan = text(&report["room"], "plan_id");
@@ -4694,16 +4700,23 @@ fn overview_task(report: &Value) -> Vec<String> {
         return vec![];
     };
     let named = text(&report["room"], "task_id");
+    let now = oms_panel_core::metrics::stamp(&report["generated_at"]);
     let focus = tasks
         .iter()
         .filter_map(|(id, task)| {
+            if plan_task_terminal(task) {
+                return None;
+            }
             let priority = if !named.is_empty() && named == id {
                 0
             } else {
+                let expired = attention::claim_expired(report, id, task) == Some(true);
                 match plan_task_state(task) {
-                    "blocked" | "review" => 1,
-                    "running" | "claimed" | "landing" => 2,
-                    "ready" => 3,
+                    "running" | "landing" if !expired => 1,
+                    "claimed" | "held" if !expired => 2,
+                    _ if old_plan_row(task, now) => return None,
+                    "blocked" | "review" => 3,
+                    "ready" => 4,
                     _ => return None,
                 }
             };
@@ -4817,6 +4830,8 @@ fn room_plan(
         .filter(|item| item.row_id.0 == "task" && item.cls == "stale")
         .map(|item| item.row_id.1.as_str())
         .collect();
+    let now = oms_panel_core::metrics::stamp(&report["generated_at"]);
+    let mut idle = !room_task_match && !tasks.is_empty() && now.is_some();
     let mut total_count = 0usize;
     let mut verified = 0usize;
     let mut in_review = 0usize;
@@ -4830,6 +4845,7 @@ fn room_plan(
             continue;
         }
         total_count += 1;
+        idle = idle && old_plan_row(task, now);
         let st = plan_task_state(task);
         let task_id = attention::plan_task_id(id, task);
         match st {
@@ -4857,6 +4873,7 @@ fn room_plan(
     }
     let total = (tasks_present && total_count > 0).then_some(total_count);
     Some(PlanProgress {
+        idle: idle && total_count > 0 && claimed == 0,
         goal: goal.to_owned(),
         total,
         verified,
@@ -9471,6 +9488,47 @@ mod tests {
         report["attempts"]["recent"][0]["refs"]["panel_room_id"] = json!("room-a");
         report["plan"]["tasks"]["task-a"]["title"] = json!("Updated parser task");
         assert!(!draw(&report).contains("Peer consult ·"));
+
+        // An idle backlog is still inspectable, but should not displace native work.
+        report["generated_at"] = json!("2026-12-16T04:00:00Z");
+        report["room"]["task_id"] = Value::Null;
+        report["plan"]["tasks"] = json!({
+            "a":{"state":"blocked","title":"Old blocker","updated":"2026-12-12T00:00:00Z"},
+            "b":{"state":"review","title":"Old review","updated":"2026-12-13T00:00:00Z"},
+            "c":{"state":"ready","title":"Old queue","updated":"2026-12-13T00:00:00Z"},
+            "d":{"state":"done","updated":"2026-12-15T02:00:00Z"}
+        });
+        let idle = draw(&report);
+        assert!(
+            !idle.contains("Ship parser")
+                && !idle.contains("1/4 tasks")
+                && !idle.contains("Old blocker"),
+            "{idle}"
+        );
+        let summary = navigation::Navigation {
+            view: View::Summary,
+            ..Default::default()
+        };
+        assert!(
+            frame(&report, &summary, 120, 35, &Default::default())
+                .join("\n")
+                .contains("1/4 tasks")
+        );
+        report["room"]["task_id"] = json!("a");
+        assert!(draw(&report).contains("Task · blocked · Old blocker"));
+        report["room"]["task_id"] = Value::Null;
+        report["plan"]["tasks"]["z"] =
+            json!({"state":"running","title":"Active work","updated":"2026-12-12T00:00:00Z"});
+        assert!(draw(&report).contains("Task · running · Active work"));
+        report["plan"]["tasks"]["a"]["updated"] = report["generated_at"].clone();
+        assert!(draw(&report).contains("Task · running · Active work"));
+        report["plan"]["tasks"]["a"]["updated"] = json!("2026-12-12T00:00:00Z");
+        report["plan"]["tasks"]["z"]["claim_expired"] = json!(true);
+        assert!(!draw(&report).contains("Ship parser"));
+        report["plan"]["tasks"]["c"]["updated"] = report["generated_at"].clone();
+        assert!(draw(&report).contains("Task · ready · Old queue"));
+        report["plan"]["tasks"]["c"]["updated"] = Value::Null;
+        assert!(draw(&report).contains("Ship parser"));
     }
 
     #[test]
