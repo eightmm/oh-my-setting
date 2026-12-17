@@ -32,11 +32,17 @@ export function facts(run: Run): string {
 	const out = [`[${run.id} · ${run.action} · ${who(run)} · ${run.status} · ${seconds(run)}s${code}]`];
 	// Provider messages are not ours either; one short line each cannot pose as more.
 	const brief = (e: { kind: string; message: string }) => `${e.kind}: ${e.message.replace(/\s+/g, " ").slice(0, 400)}`;
-	for (const attempt of run.attempts) out.push(`Tried ${attempt.provider} first: ${brief(attempt.error)}`);
+	for (const [index, attempt] of run.attempts.entries()) {
+		const model = attempt.model ? ` ${attempt.model}` : "";
+		out.push(`Attempt ${index + 1}: ${attempt.provider}${model} · ${brief(attempt.error)}`);
+	}
 	if (run.error && !code) out.push(`Error: ${brief(run.error)}`);
-	const asked = run.model?.split("/").pop();
-	if (asked && asked !== "auto" && run.served_model && !run.served_model.includes(asked)) {
-		out.push(`Answered by ${run.served_model}, not by the model above.`);
+	// A selected model is not evidence of what the provider actually ran.
+	// Show both IDs as reported; prefixes and date aliases are not equivalence.
+	if (run.action !== "job") {
+		if (run.model) out.push(`Selected model: ${run.model}`);
+		if (run.served_model) out.push(`Provider-reported model: ${run.served_model}`);
+		else if (!isLive(run) && run.model) out.push("Provider-reported model: not reported");
 	}
 	if (run.patch) {
 		out.push(
