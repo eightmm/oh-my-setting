@@ -124,7 +124,11 @@ export class Core {
 		if (Buffer.byteLength(line) > MAX_LINE) return Promise.reject(new CoreError("too long for the OMS core", "invalid_request"));
 		return new Promise((resolve, reject) => {
 			connection.pending.set(id, { resolve, reject });
-			connection.child.stdin.write(line);
+			connection.child.stdin.write(line, (error) => {
+				if (error && connection.pending.delete(id)) {
+					reject(new CoreError("could not write to the OMS core: " + error.message, "core_lost"));
+				}
+			});
 		});
 	}
 
