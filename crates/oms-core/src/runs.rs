@@ -162,8 +162,16 @@ impl Manager {
             probe(Kind::Kiro),
             probe(Kind::Pi)
         );
-        for status in [a, b, c, d, e].into_iter().flatten() {
+        for mut status in [a, b, c, d, e].into_iter().flatten() {
             let kind = Kind::parse(&status.id).expect("probes keep their id");
+            let said = [
+                &mut status.version,
+                &mut status.plan,
+                &mut status.auth_method,
+            ];
+            for text in said.into_iter().flatten().chain(&mut status.notes) {
+                *text = scrub::redact(text).into_owned();
+            }
             cache.insert(kind.id(), status);
         }
         let codex_quota = cache.get("codex").and_then(|s| s.quota.clone());
@@ -215,6 +223,7 @@ impl Manager {
             model: req.model.as_deref(),
             effort: req.effort.as_deref(),
             main_provider: req.main_provider.as_deref(),
+            resume: req.continue_run.is_some(),
         };
         let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
@@ -451,6 +460,7 @@ impl Manager {
                 run.route = choice.reasons.clone();
                 run.served_model = None;
                 run.provider_session = None;
+                run.activity = None;
             });
             let began = began.expect("run is live until drive returns");
             let _ = self.store.save(&began);
@@ -745,10 +755,12 @@ impl Collector<'_> {
                 manager.update(id, |run| run.provider_session = Some(session));
             }
             Event::Served(model) if !model.is_empty() => {
+                let model = scrub::redact(&model).into_owned();
                 manager.update(id, |run| run.served_model = Some(model));
             }
             Event::Session(_) | Event::Served(_) => {}
             Event::Text(text) => {
+                let text = scrub::redact(&text).into_owned();
                 if !text.trim().is_empty() {
                     // A later answer means an earlier error was retried.
                     self.error = None;
@@ -794,9 +806,9 @@ impl Collector<'_> {
             }
             Event::Done(text) => {
                 self.done = true;
+                self.flush();
                 if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
                     self.text = text;
-                    self.delta.clear();
                 }
             }
             Event::Error(failure) => {
@@ -825,12 +837,17 @@ impl Collector<'_> {
         }
     }
 
-    fn finish(&mut self) -> String {
-        if !self.delta.is_empty() {
-            let rest = std::mem::take(&mut self.delta);
+    /// The last streamed line may come without its line break.
+    fn flush(&mut self) {
+        let rest = std::mem::take(&mut self.delta);
+        if !rest.is_empty() {
             self.log.line(&rest);
             self.text.push_str(&rest);
         }
+    }
+
+    fn finish(&mut self) -> String {
+        self.flush();
         scrub::redact(self.text.trim()).into_owned()
     }
 

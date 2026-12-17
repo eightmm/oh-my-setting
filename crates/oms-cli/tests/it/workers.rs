@@ -1,7 +1,7 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
 use crate::rig::{Rig, alive, eventually};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, time::Duration};
+use std::{collections::BTreeSet, fs, process::Command, time::Duration};
 
 fn kind(run: &Value) -> &str {
     run["error"]["kind"].as_str().unwrap_or("none")
@@ -412,6 +412,37 @@ fn secrets_are_redacted_from_every_record() {
 }
 
 #[test]
+fn worker_text_is_safe_to_show_and_store_however_it_arrives() {
+    let rig = Rig::new();
+    let (begin, end) = ("-----BEGIN RSA ", "-----END RSA ");
+    let key = "PRIVATE KEY-----";
+    rig.put(
+        "secret",
+        &format!(
+            r"\u001b]52;c;aGk=\u0007\u001b[2J{begin}{key}\nMIIsecretbody12\n{end}{key}\nafter"
+        ),
+    );
+    for provider in ["codex", "agy", "kiro"] {
+        let out = rig.cli(&["run", "FAKE=secret", "--provider", provider]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("after") && !text.contains('\u{1b}'),
+            "{text:?}"
+        );
+        let run = &rig.json(&["agents"])[0];
+        let log = format!(
+            ".local/state/oms-v2/runs/{}/transcript.txt",
+            run["id"].as_str().unwrap()
+        );
+        let log = rig.read(&log);
+        assert!(
+            log.contains("after") && !log.contains("MIIsecret"),
+            "{provider}: {log}"
+        );
+    }
+}
+
+#[test]
 fn a_follow_up_continues_the_provider_session() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -425,6 +456,49 @@ fn a_follow_up_continues_the_provider_session() {
         json!({"continue_run": first["id"], "provider": "codex"}),
     );
     assert_eq!(moved.unwrap_err()["data"]["kind"], "invalid_request");
+}
+
+#[test]
+fn a_follow_up_is_refused_where_no_session_is_kept() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let first = c.finish(
+        "look",
+        json!({"provider": "pi", "model": "openai-codex/gpt-9-luna"}),
+    );
+    assert_eq!(first["status"], "succeeded", "{first}");
+    let error = c.try_run("and why?", json!({"continue_run": first["id"]}));
+    assert!(
+        error.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("no session")
+    );
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn many_waiting_requests_do_not_block_cancel_or_a_stop() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let first = c.run("FAKE=hang", json!({"provider": "codex"}));
+    let second = c.run("other FAKE=hang", json!({"provider": "claude"}));
+    let waits: Vec<_> = (0..64)
+        .map(|_| c.send("agent.wait", json!({"id": first})))
+        .collect();
+    let error = c.call("agent.list", json!({})).unwrap_err();
+    assert_eq!(error["data"]["kind"], "limit_reached");
+    c.call("agent.cancel", json!({"id": first})).unwrap();
+    for id in waits {
+        assert_eq!(c.reply(json!(id))["result"]["run"]["status"], "cancelled");
+    }
+    for _ in 0..64 {
+        c.send("agent.wait", json!({"id": second}));
+    }
+    let pid = c.child.id().to_string();
+    assert!(Command::new("kill").arg(&pid).status().unwrap().success());
+    eventually("the core stops", || !alive(&pid));
+    assert!(!alive(&rig.read("detached")));
 }
 
 #[test]

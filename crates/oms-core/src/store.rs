@@ -160,7 +160,11 @@ impl Store {
             .create(true)
             .mode(0o600)
             .open(self.dir(id).join("transcript.txt"))?;
-        Ok(Transcript { file, size: 0 })
+        Ok(Transcript {
+            file,
+            size: 0,
+            in_key: false,
+        })
     }
 
     /// Text from `offset`, or the last part when none is given, and the next
@@ -199,6 +203,8 @@ impl Store {
 pub struct Transcript {
     file: fs::File,
     size: u64,
+    /// Streamed text arrives line by line, so a private key spans calls.
+    in_key: bool,
 }
 
 impl Transcript {
@@ -207,6 +213,17 @@ impl Transcript {
         if self.size > MAX_TRANSCRIPT {
             return;
         }
+        if self.in_key {
+            let end = text.contains("-----END ");
+            let body = |b: u8| b.is_ascii_alphanumeric() || b"+/=:,- ".contains(&b);
+            self.in_key = !end && text.trim().bytes().all(body);
+            if end || self.in_key {
+                return;
+            }
+        }
+        self.in_key = text.contains("-----BEGIN ")
+            && text.contains("PRIVATE KEY-----")
+            && !text.contains("-----END ");
         let mut text = crate::scrub::redact(text).into_owned();
         text.push('\n');
         self.size += text.len() as u64;

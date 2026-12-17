@@ -17,6 +17,8 @@ pub struct Want<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub main_provider: Option<&'a str>,
+    /// The run continues an earlier session.
+    pub resume: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -179,6 +181,12 @@ fn candidate(
         return refuse(
             FailureKind::PermissionDenied,
             format!("{id} runs read-only here"),
+        );
+    }
+    if want.resume && !status.supports.resume {
+        return refuse(
+            FailureKind::InvalidRequest,
+            format!("{id} keeps no session to continue; start a new run"),
         );
     }
     let (model, mut reasons) = pick_model(want, status, &settings)?;
@@ -345,6 +353,7 @@ mod tests {
             model: None,
             effort: None,
             main_provider: None,
+            resume: false,
         }
     }
     fn go(w: &Want<'_>, s: &[Status]) -> Result<Plan> {

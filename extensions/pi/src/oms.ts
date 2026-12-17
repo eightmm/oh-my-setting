@@ -84,7 +84,9 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 
 	function lost(reason: string): void {
-		context?.ui.notify(`${reason}. Running agents were stopped; the next call starts a new core.`, "warning");
+		context?.ui.notify(`${reason}. Its running agents are stopped; the next call starts a new core.`, "warning");
+		// Workers outlive a killed core until the next one finds and stops them.
+		if (live.size) core.call("agent.list", { limit: 1 }).catch(() => {});
 		for (const run of live.values()) {
 			const error = { kind: "interrupted", message: "the OMS core stopped" };
 			deliver({ ...run, status: "interrupted", error, finished_at: Date.now() / 1000 });

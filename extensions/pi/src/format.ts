@@ -46,7 +46,7 @@ export function provider(p: Provider, notes = false): string {
 		? `used ${p.quota.windows.map((w) => `${w.id} ${Math.floor(w.used_percent)}%${reset(w.resets_at)}`).join(", ")}`
 		: "quota unknown";
 	const text = `${p.id}: ${login}, ${p.billing}${plan}, ${quota}`;
-	return notes ? [text, `  ${p.program} ${p.version ?? ""}`, ...p.notes.map((n) => `  ${n}`)].join("\n") : text;
+	return clean(notes ? [text, `  ${p.program} ${p.version ?? ""}`, ...p.notes.map((n) => `  ${n}`)].join("\n") : text);
 }
 
 function reset(at: number | null): string {

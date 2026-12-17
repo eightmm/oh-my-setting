@@ -378,11 +378,12 @@ pub fn classify(text: &str, code: i32) -> Failure {
             if code == 0 { Unknown } else { ProviderCrashed },
             |(k, _)| *k,
         );
-    let text = crate::scrub::redact(crate::scrub::tail(text.trim(), 1200)).into_owned();
+    // Cut last: half a key is no longer recognised as one.
+    let text = crate::scrub::redact(text.trim());
     let message = if text.is_empty() {
         format!("exit code {code} without a message")
     } else {
-        text
+        crate::scrub::tail(&text, 1200).into()
     };
     Failure::new(kind, message)
 }

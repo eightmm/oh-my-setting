@@ -41,6 +41,7 @@ export class Hub implements Component {
 	private follow = true;
 	private timer: NodeJS.Timeout | undefined;
 	private busy = false;
+	private again = false;
 	private closed = false;
 
 	constructor(host: HubHost, tab: Tab = "agents") {
@@ -51,6 +52,7 @@ export class Hub implements Component {
 
 	/** Runs started elsewhere send no notification here, so an open list is polled. */
 	async load(): Promise<void> {
+		if (this.busy) this.again = true;
 		if (this.busy || this.closed) return;
 		this.busy = true;
 		try {
@@ -70,6 +72,10 @@ export class Hub implements Component {
 		}
 		// It may have been closed while the core answered.
 		if (this.closed) return;
+		if (this.again) {
+			this.again = false;
+			return this.load();
+		}
 		clearTimeout(this.timer);
 		if (this.tab === "agents") this.timer = setTimeout(() => void this.load(), 1000).unref();
 		this.host.redraw();
@@ -96,7 +102,7 @@ export class Hub implements Component {
 		else {
 			const { run: full, text } = await this.host.core.call("agent.result", { id: run.id });
 			const head = format.report({ ...full, summary: "" });
-			this.reader.text = `${head}\n${full.route.join("; ")}\n\n${format.clean(text || full.summary)}`;
+			this.reader.text = `${head}\n${format.clean(full.route.join("; "))}\n\n${format.clean(text || full.summary)}`;
 		}
 		await this.load();
 	}

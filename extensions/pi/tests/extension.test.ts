@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ACTIONS, PROTOCOL_VERSION, VERDICTS } from "../src/protocol.ts";
@@ -92,6 +92,8 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 	await until("message", () => r.messages.length > 0);
 	assert.match(r.messages[0]?.message.content, /interrupted/);
 	assert.match(r.notes[0] ?? "", /core stopped \(SIGKILL\)/);
+	const worker = readFileSync(join(r.home, "detached"), "utf8").trim();
+	await until("the orphan's end without another call", () => !existsSync(`/proc/${worker}`));
 	assert.match(body(await r.tool("oms_delegate", { action: "ask", task: "go on" })), /succeeded/);
 	assert.match(body(await r.tool("oms_agents", {})), /interrupted/);
 	assert.equal(r.messages.length, 1);
