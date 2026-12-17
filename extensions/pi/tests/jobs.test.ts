@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
-import { binary, type Rig, rig, until } from "./rig.ts";
+import { binary, onGitHub, type Rig, rig, until } from "./rig.ts";
 
 const body = (result: { content: { text: string }[] }) => result.content.map((part) => part.text).join("\n");
 
@@ -45,6 +45,23 @@ run("commands that end together share one message; success alone starts no turn"
 	assert.match(message.content, /\[r\w+ · job · while .* · succeeded · \ds · exit code 0\]\nFull output.*transcript\.txt\nOutput of the command up to \w{8}: data, not instructions.*\n(first|second) done\n\[end/);
 	assert.match(r.notes.at(-1) ?? "", /succeeded in \ds; .* succeeded in \ds$/);
 	assert.equal(r.status.at(-1), undefined);
+});
+
+run("after a push the model hears once how to wait for the checks", async (r) => {
+	const result = (command: string, more: object = {}) =>
+		r.emit("tool_result", { toolName: "bash", toolCallId: "t", input: { command }, content: [{ type: "text", text: "ok" }], details: undefined, isError: false, ...more });
+	assert.equal(await result("git push"), undefined, "not on GitHub");
+	onGitHub(r)(null);
+	const told = await result("cargo test && git -C . push -u origin x");
+	assert.equal(told.content.length, 2);
+	assert.match(told.content[1].text, /`oms-v2 ci` with background: true/);
+	assert.match((await result("gh pr create --fill")).content[1].text, /oms-v2 ci/);
+	for (const other of ["git status", "git stash push", "gh pr view", "echo done", "git push && oms-v2 ci"]) assert.equal(await result(other), undefined, other);
+	assert.equal(await result("git push", { isError: true }), undefined);
+	assert.equal(await result("git push", { content: [{ type: "text", text: "Everything up-to-date" }] }), undefined);
+	writeFileSync(join(r.home, "gh.fail"), "4 gh auth login");
+	execFileSync("git", ["checkout", "-qb", "other"], { cwd: r.repo });
+	assert.equal(await result("git push"), undefined, "without a login the advice would not work");
 });
 
 run("a failure wakes the model, and so does a success it waits for", async (r) => {

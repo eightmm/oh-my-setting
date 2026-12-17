@@ -91,6 +91,9 @@ enum Command {
         reviews: bool,
         #[arg(long, value_name = "MINUTES", default_value_t = 180)]
         timeout: u64,
+        /// Seconds between two looks.
+        #[arg(long, value_name = "SECONDS", default_value_t = 30, hide = true)]
+        every: u64,
     },
     /// Open a provider's own CLI as one of your accounts, for example to log in.
     Cli {
@@ -213,9 +216,22 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         pane::show(socket).await?;
         return Ok(ExitCode::SUCCESS);
     }
-    if let Command::Ci { reviews, timeout } = command {
+    if let Command::Ci {
+        reviews,
+        timeout,
+        every,
+    } = command
+    {
         let timeout = Duration::from_secs(timeout.saturating_mul(60));
-        return ci::follow(&std::env::current_dir()?, ci::Asked { reviews, timeout }).await;
+        return ci::follow(
+            &std::env::current_dir()?,
+            ci::Asked {
+                every: Duration::from_secs(every.max(1)),
+                reviews,
+                timeout,
+            },
+        )
+        .await;
     }
     let manager = Manager::open(None)?;
     let (_, settled) = manager.recover()?;

@@ -9,7 +9,7 @@ use oms_core::{
     process::RUN_ENV,
     scrub,
     store::Store,
-    types::{Failure, FailureKind, Result},
+    types::{Action, Failure, FailureKind, Result},
 };
 use serde_json::Value;
 use std::{
@@ -18,19 +18,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const STEP: Duration = Duration::from_secs(30);
-/// Reviews come from people.
-const SLOW: Duration = Duration::from_secs(120);
-/// For a push, and for the first check, to show up.
-const ARRIVES: Duration = Duration::from_secs(150);
-/// After the first failure the others get this long to fail as well.
-const TOGETHER: Duration = Duration::from_secs(120);
 const MOST_FAILURES: usize = 10;
 const LOGS: usize = 3;
 const LOG: usize = 5000;
 const COMMENT: usize = 600;
 
 pub struct Asked {
+    pub every: Duration,
     pub reviews: bool,
     pub timeout: Duration,
 }
@@ -46,12 +40,14 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
     let here = github::here(cwd)
         .await?
         .ok_or_else(|| Failure::invalid("no commit here, or no remote on GitHub"))?;
+    // In a worker the mark names the worker, which nobody may end for this.
     let me = std::env::var(RUN_ENV).ok();
+    let me = me.filter(|me| store.load(me).is_ok_and(|run| run.action == Action::Job));
     if let Some(me) = &me {
         replace(&store, &here, me)?;
     }
     let verdict = tokio::select! {
-        verdict = wait(&store, cwd, &here, asked.reviews) => verdict?,
+        verdict = wait(&store, cwd, &here, &asked) => verdict?,
         () = tokio::time::sleep(asked.timeout) => {
             Verdict::Bad(format!("gave up after {} minutes", asked.timeout.as_secs() / 60))
         }
@@ -85,10 +81,16 @@ async fn replaced(store: &Store, me: Option<&str>) {
     }
 }
 
-async fn wait(store: &Store, cwd: &Path, here: &Here, reviews: bool) -> Result<Verdict> {
+async fn wait(store: &Store, cwd: &Path, here: &Here, asked: &Asked) -> Result<Verdict> {
+    let (step, reviews) = (asked.every, asked.reviews);
+    // For a push, and for the first check, to show up.
+    let arrives = step * 5;
+    // After the first failure the others get this long to fail as well.
+    let together = step * 4;
     let began = Instant::now();
     let mut failed: Option<Instant> = None;
-    let mut errors = 0;
+    let (mut errors, mut tried) = (0, 0);
+    let mut passed = false;
     let mut before: Option<Pull> = None;
     let short = scrub::head(&here.commit, 8);
     loop {
@@ -101,14 +103,22 @@ async fn wait(store: &Store, cwd: &Path, here: &Here, reviews: bool) -> Result<V
                 "{short} is no longer checked out here; its checks are not followed any more"
             )));
         }
-        let reading = github::status(store, cwd, false).await?;
-        let Some(Reading { value, error, .. }) = reading else {
+        let reading = github::status(store, cwd, errors == 0).await?;
+        let Some(Reading {
+            value,
+            error,
+            tried_at,
+            ..
+        }) = reading
+        else {
             return Err(Failure::invalid(
                 "this repository has no remote on GitHub any more",
             ));
         };
         if let Some(error) = error {
-            errors += 1;
+            // The cache pauses after a failure and gives the same one again.
+            errors += u32::from(tried_at != tried);
+            tried = tried_at;
             let fatal = matches!(
                 error.kind,
                 FailureKind::AuthRequired | FailureKind::NotInstalled
@@ -116,22 +126,22 @@ async fn wait(store: &Store, cwd: &Path, here: &Here, reviews: bool) -> Result<V
             if fatal || errors >= 10 {
                 return Err(error);
             }
-            tokio::time::sleep(STEP).await;
+            tokio::time::sleep(step).await;
             continue;
         }
         errors = 0;
         let Some(seen) = value else { continue };
-        let late = began.elapsed() > ARRIVES;
+        let late = began.elapsed() > arrives;
         let over = seen.pull.as_ref().filter(|p| github::over(p));
         let open = seen.pull.as_ref().filter(|p| !github::over(p));
-        if let Some(pull) = open.filter(|p| !p.here && seen.pushed) {
+        if let Some(pull) = open.filter(|p| !p.here && seen.pushed && late) {
             return Ok(Verdict::Good(format!(
                 "PR #{} is at {} now, not at {short}; {short} is not followed any more",
                 pull.number,
                 scrub::head(&pull.commit, 8)
             )));
         }
-        let mut pause = STEP;
+        let mut pause = step;
         match seen.checks.state {
             _ if !seen.pushed && late => {
                 return Ok(Verdict::Bad(format!(
@@ -140,7 +150,7 @@ async fn wait(store: &Store, cwd: &Path, here: &Here, reviews: bool) -> Result<V
             }
             CheckState::Failed | CheckState::Cancelled => {
                 let since = *failed.get_or_insert_with(Instant::now);
-                if seen.checks.pending == 0 || since.elapsed() > TOGETHER {
+                if seen.checks.pending == 0 || since.elapsed() > together {
                     return Ok(Verdict::Bad(failures(cwd, &seen).await));
                 }
             }
@@ -154,9 +164,17 @@ async fn wait(store: &Store, cwd: &Path, here: &Here, reviews: bool) -> Result<V
                 return Ok(Verdict::Bad(line(&seen)));
             }
             CheckState::Passed | CheckState::Skipped if !reviews => {
-                return Ok(Verdict::Good(line(&seen)));
+                // Right after a push another workflow may not have shown up yet.
+                let young = oms_core::now() - seen.committed_at < 600 || began.elapsed() > step;
+                if passed || !young {
+                    return Ok(Verdict::Good(line(&seen)));
+                }
+                passed = true;
             }
-            CheckState::Passed | CheckState::Skipped | CheckState::NoChecks => pause = SLOW,
+            CheckState::Passed | CheckState::Skipped | CheckState::NoChecks => {
+                // Reviews come from people.
+                pause = step * 4;
+            }
             _ => {}
         }
         if let Some(pull) = over {
@@ -165,9 +183,13 @@ async fn wait(store: &Store, cwd: &Path, here: &Here, reviews: bool) -> Result<V
         if reviews && let Some(pull) = open {
             match &before {
                 None => before = Some(pull.clone()),
-                Some(old) if old.review != pull.review || old.unresolved < pull.unresolved => {
+                Some(old)
+                    if old.review != pull.review
+                        || old.unresolved < pull.unresolved
+                        || old.reviews < pull.reviews =>
+                {
                     // Remarks of one review arrive one by one.
-                    tokio::time::sleep(STEP).await;
+                    tokio::time::sleep(step).await;
                     return Ok(Verdict::Bad(remarks(cwd, pull).await?));
                 }
                 Some(_) => before = Some(pull.clone()),

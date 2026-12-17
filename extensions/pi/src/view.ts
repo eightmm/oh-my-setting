@@ -3,7 +3,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { clean, left, seconds, until, who } from "./format.ts";
-import { type GitState, isLive, type Provider, type Run } from "./protocol.ts";
+import { type GitState, type Hosted, isLive, type Provider, type Run } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
 type Window = NonNullable<Provider["quota"]>["windows"][number];
@@ -12,6 +12,7 @@ export interface View {
 	cwd: string;
 	/** null when Git gave no answer. */
 	git?: GitState | null;
+	hosted?: Hosted | null;
 	model?: string;
 	effort?: string;
 	/** Who pays for Pi's own model. */
@@ -117,6 +118,33 @@ export function work(git: GitState | null | undefined, theme: Paint): string[] {
 	return out;
 }
 
+/** The checks of the commit here and its pull request; nothing while there is neither. */
+export function hosted(on: Hosted | null | undefined, theme: Paint): string[] {
+	const out: string[] = [];
+	if (!on) return out;
+	const { pull } = on;
+	if (pull) {
+		// Its state is told when it is not simply open, its green light only for this very commit.
+		const state = pull.state === "open" ? (pull.here ? "" : ` at ${flat(pull.commit).slice(0, 8)}, not here`) : ` ${pull.state}`;
+		out.push(theme.fg(pull.state === "merged" ? "success" : "muted", `PR #${pull.number}${state}`));
+	}
+	const { state, passed, failed, pending, cancelled, skipped } = on.checks;
+	const all = passed + failed + pending + cancelled + skipped;
+	const late = pending ? theme.fg("muted", `, ${pending} pending`) : "";
+	if (state === "failed") out.push(theme.fg("error", `✗ CI ${failed} failed`) + late);
+	else if (state === "pending") out.push(theme.fg("accent", `● CI ${all - pending}/${all}`));
+	else if (state === "cancelled") out.push(theme.fg("warning", `■ CI ${cancelled} cancelled`));
+	else if (state === "passed") out.push(theme.fg("success", `✓ CI ${all}/${all}`));
+	else if (state === "skipped") out.push(theme.fg("muted", "CI skipped"));
+	else if (pull && on.pushed) out.push(theme.fg("muted", state === "no_checks" ? "no checks" : "CI unknown"));
+	if (!pull || pull.state === "merged" || pull.state === "closed") return out;
+	if (pull.review === "changes_requested") out.push(theme.fg("error", "changes requested"));
+	if (pull.review === "approved") out.push(theme.fg("success", "approved"));
+	if (pull.unresolved) out.push(theme.fg("warning", `${pull.unresolved} open ${pull.unresolved === 1 ? "remark" : "remarks"}`));
+	if (pull.merge === "dirty") out.push(theme.fg("error", `conflicts with ${middle(flat(pull.base), 20)}`));
+	return out;
+}
+
 const branch = (git: GitState) => flat(git.branch ?? `detached ${git.commit ?? ""}`);
 
 function context(view: View): string {
@@ -176,7 +204,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	let limits = sorted.map(name);
 	if (!view.providers) limits = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];
 	else if (limits.length) limits[0] = `${theme.fg("muted", "left")} ${limits[0]}`;
-	const changes = work(view.git, theme).join(" ");
+	const changes = [work(view.git, theme).join(" "), hosted(view.hosted, theme).join(" ")].filter(Boolean).join(GAP);
 	let lines: string[];
 	if (minimal || narrow) {
 		const live = view.runs.filter(isLive).length;
@@ -192,7 +220,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 
 /** The parts of the pane, by name; one with nothing to say is empty. */
 function sections(view: View, theme: Paint, inner: number, now: number) {
-	const all = { where: [] as string[], needs: [] as string[], main: [] as string[], plans: [] as string[], now: [] as string[], agents: [] as string[] };
+	const all = { where: [] as string[], needs: [] as string[], remote: [] as string[], main: [] as string[], plans: [] as string[], now: [] as string[], agents: [] as string[] };
 	let out = all.where;
 	const title = (text: string, extra = "") => out.push(`${theme.fg("accent", theme.bold(text))}${theme.fg("muted", extra)}`);
 	const wrap = (text: string, max: number) => {
@@ -215,6 +243,8 @@ function sections(view: View, theme: Paint, inner: number, now: number) {
 		title("needs you");
 		for (const text of view.attention.slice(0, 3)) wrap(theme.fg("error", `! ${flat(text)}`), 3);
 	}
+
+	all.remote.push(...flow(hosted(view.hosted, theme), inner));
 
 	out = all.main;
 	title("main", ` ${span(now - view.since)}`);
@@ -277,8 +307,8 @@ export function band(view: View, theme: Paint, width: number, height: number, no
 	const count = Math.min(4, Math.floor(width / NARROWEST));
 	if (count < 2) return column(view, theme, width, height, now);
 	const inner = Math.floor(width / count) - 2;
-	const { where, needs, main, plans, now: doing, agents } = sections(view, theme, inner, now);
-	const first = [where, needs, main];
+	const { where, needs, remote, main, plans, now: doing, agents } = sections(view, theme, inner, now);
+	const first = [where, needs, remote, main];
 	const groups = count === 2 ? [[...first, doing], [agents, plans]] : count === 3 ? [first, [plans], [doing, agents]] : [first, [plans], [doing], [agents]];
 	const columns = groups.map((parts) => stack(parts, theme, height));
 	return Array.from({ length: Math.max(...columns.map((lines) => lines.length)) }, (_, row) =>

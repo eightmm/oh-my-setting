@@ -124,11 +124,35 @@ size of the whole window whether it stands beside Pi or above it; a new window s
 the running pane, a size the user gave it stays until then. Closing it changes nothing for Pi.
 Automatic panes open only in the tmux server `oms-v2` made, never in yours.
 
+## GitHub
+
+`github.rs` asks one question through your own `gh`, which keeps login and host to
+itself: what do the checks of **the commit checked out here** say, and which pull
+request belongs to it. So a green light is never that of an older commit. A commit
+GitHub does not know is `pushed: false`; a pull request at another commit says so; a
+check that ran again counts once, with its newest run; a running workflow whose next
+job has no check yet is still pending; more checks than one answer holds are
+`unknown`, not passed. The merged commit has checks of its own and is only named.
+
+All sessions share one answer per commit (`cache.rs`): while one asks, the others
+wait for it. It is asked again after a commit, a push, a change of branch or a `gh`
+command, and by itself only while checks run, every 30 s. Nothing is asked for a
+repository without a GitHub remote. After a failure the last good answer stays, with
+the reason, and the pause before the next try doubles up to 15 minutes.
+
+`oms-v2 ci` is the one that waits, as a background command like any other. It ends
+with the failed checks and the end of their logs, so one failure is one message, and a
+new watch of the same branch ends the one before silently. With `--reviews` it goes on
+until others wrote something new or the pull request is closed. It never pushes,
+answers, reruns or merges. After a push the result of `bash` names this command; before
+that no prompt mentions it.
+
 ## State
 
 `~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `result.md`,
-`transcript.txt` and `change.patch`. The 200 runs that ended last stay. There is no
-database and no other copy of this data; V1 files are never read.
+`transcript.txt` and `change.patch`. The 200 runs that ended last stay. `cache/` holds
+the last answers of GitHub. There is no database and no other copy of this data; V1
+files are never read.
 
 `history/` lists the last 50 changes per repository: what each turn, undo or
 applied patch did to the files, as two unreferenced Git trees. Taking one back

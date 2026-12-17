@@ -9,8 +9,9 @@ use std::{hash::Hasher, path::PathBuf, time::Duration};
 
 /// How long to wait for another process that reads the same.
 const PATIENCE: Duration = Duration::from_secs(20);
-const FIRST_RETRY: i64 = 60;
-const LAST_RETRY: i64 = 3600;
+/// Milliseconds.
+const FIRST_RETRY: i64 = 60_000;
+const LAST_RETRY: i64 = 900_000;
 const MOST_FILES: usize = 200;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -22,7 +23,8 @@ pub struct Reading<T> {
     /// Why the newest attempt gave nothing.
     pub error: Option<Failure>,
     failures: u32,
-    tried_at: i64,
+    /// When the newest attempt began, in milliseconds; tells one failure from the next.
+    pub tried_at: i64,
 }
 
 impl<T> Reading<T> {
@@ -31,6 +33,11 @@ impl<T> Reading<T> {
         let wait = FIRST_RETRY << self.failures.saturating_sub(1).min(6);
         self.failures > 0 && now - self.tried_at < wait.min(LAST_RETRY)
     }
+}
+
+fn millis() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as i64)
 }
 
 /// A file name for what identifies a reading.
@@ -55,13 +62,13 @@ pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
     let file = store.cache().join(format!("{name}.json"));
     let load =
         || -> Option<Reading<T>> { serde_json::from_slice(&std::fs::read(&file).ok()?).ok() };
-    let asked = crate::now();
+    let asked = millis();
     let good = |kept: &Reading<T>| {
         let age = crate::now() - kept.observed_at;
-        // Made while we waited for our turn: nothing can be newer.
+        // One that began after the question answers it.
         let ours = now_please && kept.tried_at < asked;
         let usable = kept.value.as_ref().is_some_and(|v| fresh(v, age));
-        !ours && (kept.waits(crate::now()) || kept.error.is_none() && usable)
+        !ours && (kept.waits(millis()) || kept.error.is_none() && usable)
     };
     let until = tokio::time::Instant::now() + PATIENCE;
     let _turn = loop {
@@ -84,20 +91,21 @@ pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
     if let Some(kept) = kept.as_ref().filter(|k| good(k)) {
         return Ok(kept.clone());
     }
+    let tried_at = millis();
     let reading = match read().await {
         Ok(value) => Reading {
             observed_at: crate::now(),
             value: Some(value),
             error: None,
             failures: 0,
-            tried_at: crate::now(),
+            tried_at,
         },
         Err(error) => Reading {
             observed_at: kept.as_ref().map_or(0, |k| k.observed_at),
             failures: kept.as_ref().map_or(0, |k| k.failures).saturating_add(1),
             value: kept.and_then(|k| k.value),
             error: Some(error),
-            tried_at: crate::now(),
+            tried_at,
         },
     };
     let text = serde_json::to_vec(&reading).map_err(|e| Failure::invalid(e.to_string()))?;

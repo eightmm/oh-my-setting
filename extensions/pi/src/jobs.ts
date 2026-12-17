@@ -37,6 +37,11 @@ export type Told = "result" | "quiet" | "advice";
 /** One command that only reads files. The model asked for their text, not for a report on it. */
 const READS = /^\s*(cat|head|tail|sed\s+-n)\s[^|&;<>$`\n]*$/;
 
+/** Commands after which GitHub has something new. */
+export const PUBLISHES = /\bgit(\s+-[cC]\s+\S+|\s+-\S+)*\s+push\b|\bgh\s+(pr|run|workflow)\s/;
+/** Those that start checks. */
+const CHECKED = /\bgit(\s+-[cC]\s+\S+|\s+-\S+)*\s+push\b|\bgh\s+pr\s+(create|ready|update-branch)\b/;
+
 const OUTPUTS = Symbol.for("oms-v2.outputs");
 const shelf = globalThis as { [OUTPUTS]?: { dir: string; next: number } };
 
@@ -131,7 +136,7 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 		return (event.input as { background?: boolean }).background ? { block: true, reason } : undefined;
 	});
 
-	pi.on("tool_result", async (event) => {
+	pi.on("tool_result", async (event, ctx) => {
 		// A script that calls bash decides itself what the model sees.
 		if (!builtin || event.parentToolCallId) return undefined;
 		let timer: NodeJS.Timeout | undefined;
@@ -139,14 +144,26 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 			timer = setTimeout(resolve, PATIENCE, undefined);
 		});
 		try {
-			return await Promise.race([shorten(event, core), patience]);
+			return await Promise.race([shorten(event, core).then((short) => checks(event, ctx, core, ours, short)), patience]);
 		} catch {
 			return undefined; // Without the core the output stays as it is.
 		} finally {
 			clearTimeout(timer);
 		}
 	});
+}
 
+/** After a push the model learns how to hear of the checks; nobody pays for that line before. */
+async function checks(event: ToolResultEvent, ctx: ExtensionContext, core: Core, ours: boolean, short: ToolResultEventResult | undefined) {
+	if (!isBashToolResult(event) || event.isError || event.input.background || !ours) return short;
+	const command = String(event.input.command);
+	if (!CHECKED.test(command) || command.includes("oms-v2 ci")) return short;
+	const content = short?.content ?? event.content;
+	if (content.some((part) => part.type === "text" && part.text.includes("Everything up-to-date"))) return short;
+	const { reading } = await core.call("github.status", { cwd: ctx.cwd });
+	if (!reading?.value) return short;
+	const text = "[GitHub's checks: run `oms-v2 ci` with background: true to be told if they fail, with --reviews also of new review remarks. Do not poll gh.]";
+	return { ...short, content: [...content, { type: "text" as const, text }] };
 }
 
 async function shorten(event: ToolResultEvent, core: Core): Promise<ToolResultEventResult | undefined> {

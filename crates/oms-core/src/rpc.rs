@@ -420,6 +420,9 @@ impl Server {
                 let again = found
                     .as_ref()
                     .and_then(|r| r.value.as_ref()?.again(crate::now()));
+                let found = found.map(
+                    |r| json!({"observed_at": r.observed_at, "value": r.value, "error": r.error}),
+                );
                 json!({"reading": found, "again_secs": again})
             }
             "history.list" => {

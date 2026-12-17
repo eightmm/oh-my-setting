@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { describe, inspect } from "./main.ts";
-import { type GitState, isLive, type Provider, type Run } from "./protocol.ts";
+import { type GitState, type Hosted, isLive, type Reading, type Provider, type Run } from "./protocol.ts";
 
 /** A reading older than this says how old it is, in seconds. */
 const OLD = 1800;
@@ -35,6 +35,32 @@ export function repository(g: GitState): string {
 		g.untracked && `${g.untracked} untracked`,
 	].filter(Boolean);
 	return format.clean(`${place}, ${upstream}; ${files.join(", ") || "clean"}`);
+}
+
+/** GitHub on the commit here; nothing where it has no part. */
+export function hosted(reading: Reading<Hosted> | null): string[] {
+	if (!reading) return [];
+	const { value: on, error } = reading;
+	const problem = error ? [`GitHub: ${oneLine(error.message, 160)}${on ? "; what follows is older" : ""}`] : [];
+	if (!on) return problem;
+	const { checks: c, pull } = on;
+	const counts = (["passed", "failed", "pending", "cancelled", "skipped"] as const).filter((key) => c[key]).map((key) => `${c[key]} ${key}`);
+	if (c.unseen) counts.push(`${c.unseen} not looked at`);
+	const here = `checks of ${on.commit.slice(0, 8)}: ${on.pushed ? counts.join(", ") || "none" : "not pushed yet"}`;
+	const bad = c.bad.map((b) => `  ${b.state}: ${oneLine(b.name, 80)} ${oneLine(b.url ?? "", 200)}`);
+	const lines = [...problem, `GitHub ${oneLine(on.repo, 100)}, ${here}`, ...bad];
+	if (pull) {
+		const parts = [
+			pull.state,
+			pull.here ? "" : `at ${pull.commit.slice(0, 8)}, another commit than here (its checks: ${pull.checks})`,
+			pull.review?.replace("_", " "),
+			pull.unresolved ? `${pull.unresolved} unresolved threads` : "",
+			pull.merge && pull.state === "open" ? `merge state ${pull.merge}` : "",
+			pull.merged_as ? `became ${pull.merged_as.slice(0, 8)}, whose checks are its own` : "",
+		];
+		lines.push(`  PR #${pull.number} into ${oneLine(pull.base, 60)}: ${parts.filter(Boolean).join(", ")}; ${oneLine(pull.title, 100)} ${oneLine(pull.url, 200)}`);
+	}
+	return lines;
 }
 
 /** What is left of a plan, never rounded up. */
@@ -79,10 +105,12 @@ async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise
 	const here = ctx.sessionManager.getSessionId();
 	// This session's runs come by the session filter, so other sessions cannot push them out of the
 	// newest 200; the wide list is for runs handed over to this session and for the other sessions.
-	const [{ runs: ofHere }, { runs: wide }, repo, plans] = await Promise.all([
+	const [{ runs: ofHere }, { runs: wide }, repo, remote, plans] = await Promise.all([
 		core.call("agent.list", { session: here, limit: 200 }),
 		core.call("agent.list", { limit: 200 }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
+		// A core of an older version does not know this.
+		core.call("github.status", { cwd: ctx.cwd, refresh: true }).then(({ reading }) => hosted(reading), () => []),
 		core.call("providers.list", {}).then(
 			({ providers }) => providers.filter((p) => p.program).map((p) => `  ${plan(p)}`).join("\n") || "  no provider is installed",
 			(error: Error) => `  ${orUnknown(error)}`,
@@ -95,6 +123,7 @@ async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise
 	const main = inspect(ctx);
 	return [
 		`Repository: ${repo}`,
+		...remote,
 		`Main model: ${main ? describe(main) : "none"}; ${used(ctx)}`,
 		...(mine.length ? [] : ["Nothing was started in this session."]),
 		...list("Running:", mine.filter(isLive), 10),
@@ -167,7 +196,7 @@ export function status(pi: ExtensionAPI, host: StatusHost): void {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"See how things stand. work (default): repository, running and ended agents and jobs, failures, what is left of each plan, context use. " +
+			"See how things stand. work (default): repository, its checks and pull request, running and ended agents and jobs, failures, what is left of each plan, context use. " +
 			"models: providers with their models and efforts. context: what fills the context window.",
 		promptSnippet: "State of the project, running work, plan limits and context",
 		promptGuidelines: ["Call oms_status yourself when the user asks about progress, limits or the state of the project; never send them to a command."],

@@ -33,7 +33,9 @@ turns this off; inside your own tmux Pi opens directly.
 Ask in plain words; the agent finds and uses the right tool itself:
 
 - "Have another model review this", "check this claim with Codex in the background".
-- "How is everything going?": repository, agents, limits and context use.
+- "How is everything going?": repository, checks and pull request, agents, limits and context use.
+- "Push this and fix it if CI fails", "handle the review remarks when they come": it waits in
+  the background and goes on when there is something to do. Needs [`gh`](https://cli.github.com), logged in.
 - "Undo what you just did", "take out only Claude's patch": that change goes, and
   everything done since stays.
 - "Continue in a new session", "continue with another model": it writes a short
@@ -49,7 +51,7 @@ leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
 The model decides when help is worth it; nothing is planned, reviewed or
 delegated automatically.
 
-What you need to know stays in view: uncommitted work, what is **left** of each
+What you need to know stays in view: uncommitted work, the checks of your commit, what is **left** of each
 plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
 it in a pane that follows the shape of the window: beside Pi in a wide one (from 140
 columns), above it in a tall one (from 80 by 50). A smaller window gets one to four
@@ -74,6 +76,7 @@ oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
 oms-v2 run --dry-run --action review x              # who would run, and why
 oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms-v2 agents | watch | result ID [--patch] | cancel ID
+oms-v2 ci                                           # waits for GitHub's checks of this commit
 ```
 
 A write run works in a disposable copy and returns a patch. Nothing is applied

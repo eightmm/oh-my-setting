@@ -21,12 +21,13 @@ const NEW: i64 = 600;
 const MOST_NAMED: usize = 10;
 
 const QUERY: &str = "query($owner:String!,$name:String!,$branch:String!,$oid:GitObjectID!){
-repository(owner:$owner,name:$name){nameWithOwner
+viewer{login} repository(owner:$owner,name:$name){nameWithOwner
 pullRequests(headRefName:$branch,first:20,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
 number title url state isDraft baseRefName headRefOid isCrossRepository reviewDecision mergeable mergeStateStatus
-mergeCommit{oid} reviewThreads(first:100){nodes{isResolved}}
+mergeCommit{oid} reviewThreads(first:100){nodes{isResolved}} reviews(last:50){nodes{author{login}}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}
-object(oid:$oid){...on Commit{statusCheckRollup{contexts(first:100){totalCount nodes{__typename
+object(oid:$oid){...on Commit{
+checkSuites(first:50){nodes{status workflowRun{event workflow{name}}}} statusCheckRollup{contexts(first:100){totalCount nodes{__typename
 ...on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{event workflow{name}}}}
 ...on StatusContext{context state targetUrl}}}}}}}}";
 
@@ -84,6 +85,8 @@ pub struct Pull {
     pub review: Option<String>,
     /// Review threads nobody has resolved, of the first hundred.
     pub unresolved: usize,
+    /// Reviews by others than the user, of the last fifty.
+    pub reviews: usize,
     /// GitHub's word for it, such as `clean`, `blocked`, `behind` or `dirty`.
     pub merge: Option<String>,
     /// The commit it became in its base. Its checks are its own.
@@ -99,8 +102,7 @@ pub struct Hosted {
     pub pushed: bool,
     pub checks: Checks,
     pub pull: Option<Pull>,
-    /// When the commit was made.
-    made_at: i64,
+    pub committed_at: i64,
 }
 
 impl Hosted {
@@ -108,15 +110,13 @@ impl Hosted {
     pub fn again(&self, now: i64) -> Option<i64> {
         let open = self.pull.as_ref().is_none_or(|p| !over(p));
         let new = self.pushed && self.checks.state == CheckState::NoChecks;
-        let due = self.checks.state == CheckState::Pending || new && now - self.made_at < NEW;
+        let due = self.checks.state == CheckState::Pending || new && now - self.committed_at < NEW;
         (open && due).then_some(BUSY + 5)
     }
     fn fresh(&self, age: i64) -> bool {
-        age < if self.again(crate::now()).is_some() {
-            BUSY
-        } else {
-            QUIET
-        }
+        // A push may come at any moment.
+        let soon = !self.pushed || self.again(crate::now()).is_some();
+        age < if soon { BUSY } else { QUIET }
     }
 }
 
@@ -131,7 +131,7 @@ pub struct Here {
     pub commit: String,
     /// The branch under its name on the remote.
     pub branch: Option<String>,
-    made_at: i64,
+    committed_at: i64,
 }
 
 /// None without a commit, or without a remote on GitHub.
@@ -164,7 +164,7 @@ pub async fn here(cwd: &Path) -> Result<Option<Here>> {
         root: root.display().to_string(),
         commit: commit.into(),
         branch,
-        made_at: made.parse().unwrap_or(0),
+        committed_at: made.parse().unwrap_or(0),
     }))
 }
 
@@ -270,6 +270,7 @@ fn parse(reply: &Value, here: &Here) -> Option<Hosted> {
     let pulls = repo
         .pointer("/pullRequests/nodes")
         .and_then(Value::as_array);
+    let me = words(reply, "/data/viewer/login");
     let mut pulls: Vec<_> = pulls
         .unwrap_or(&none)
         .iter()
@@ -290,12 +291,12 @@ fn parse(reply: &Value, here: &Here) -> Option<Hosted> {
             Some(object) => checks(object),
             None => Checks::default(),
         },
-        pull: pulls.first().and_then(|p| pull(p, here)),
-        made_at: here.made_at,
+        pull: pulls.first().and_then(|p| pull(p, here, me)),
+        committed_at: here.committed_at,
     })
 }
 
-fn pull(row: &Value, here: &Here) -> Option<Pull> {
+fn pull(row: &Value, here: &Here, me: Option<&str>) -> Option<Pull> {
     let lower = |path: &str| words(row, path).map(str::to_lowercase);
     let commit = words(row, "/headRefOid")?;
     let last = row.pointer("/commits/nodes/0/commit");
@@ -304,6 +305,8 @@ fn pull(row: &Value, here: &Here) -> Option<Pull> {
     let threads = row
         .pointer("/reviewThreads/nodes")
         .and_then(Value::as_array);
+    let reviews = row.pointer("/reviews/nodes").and_then(Value::as_array);
+    let others = |r: &&Value| words(r, "/author/login") != me;
     let open = |t: &&Value| t.get("isResolved") == Some(&Value::Bool(false));
     Some(Pull {
         number: row.get("number")?.as_u64()?,
@@ -325,18 +328,17 @@ fn pull(row: &Value, here: &Here) -> Option<Pull> {
         },
         review: lower("/reviewDecision"),
         unresolved: threads.map_or(0, |t| t.iter().filter(open).count()),
+        reviews: reviews.map_or(0, |r| r.iter().filter(others).count()),
         merge: lower("/mergeStateStatus").filter(|m| m != "unknown"),
         merged_as: words(row, "/mergeCommit/oid").map(Into::into),
     })
 }
 
 fn checks(object: &Value) -> Checks {
-    let Some(all) = object.pointer("/statusCheckRollup/contexts") else {
-        return Checks {
-            state: CheckState::NoChecks,
-            ..Checks::default()
-        };
-    };
+    let none = Value::Null;
+    let all = object
+        .pointer("/statusCheckRollup/contexts")
+        .unwrap_or(&none);
     // A workflow that ran again has several runs of one name; the newest counts.
     let mut newest = BTreeMap::new();
     let rows = all.get("nodes").and_then(Value::as_array);
@@ -388,6 +390,18 @@ fn checks(object: &Value) -> Checks {
                 url: url.map(Into::into),
             });
         }
+    }
+    // A job that waits for another has no check yet, but its workflow still runs.
+    // Suites of other apps may stay queued for ever and do not count.
+    let suites = object
+        .pointer("/checkSuites/nodes")
+        .and_then(Value::as_array);
+    let more = suites.into_iter().flatten().any(|s| {
+        s.get("workflowRun").is_some_and(Value::is_object)
+            && words(s, "/status") != Some("COMPLETED")
+    });
+    if more && out.pending == 0 {
+        out.pending = 1;
     }
     out.bad.sort_by_key(|c| c.state != CheckState::Failed);
     out.bad.truncate(MOST_NAMED);

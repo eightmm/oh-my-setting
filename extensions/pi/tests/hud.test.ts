@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import type { GitState, Provider, Run } from "../src/protocol.ts";
-import { band, column, compact, middle, NARROW, type Paint, quota, span, type View, work } from "../src/view.ts";
+import type { GitState, Hosted, Provider, Run } from "../src/protocol.ts";
+import { band, column, compact, hosted, middle, NARROW, type Paint, quota, span, type View, work } from "../src/view.ts";
 
 const now = 1_800_000_000;
 const theme: Paint = { fg: (_c, t) => t, bold: (t) => t };
@@ -24,6 +24,12 @@ const git = (extra: Partial<GitState> = {}): GitState => ({
 	name: "oh-my-setting", linked: false, branch: "main", commit: "abc1234", ahead: 0, behind: 0, changed: 0, staged: 0, untracked: 0, conflicts: 0, added: 0, deleted: 0, ...extra,
 });
 
+const github = (checks: Partial<Hosted["checks"]> = {}, pull?: Partial<NonNullable<Hosted["pull"]>>): Hosted => ({
+	repo: "someone/thing", commit: "abc1234def", committed_at: now, pushed: true,
+	checks: { state: "passed", passed: 12, failed: 0, pending: 0, cancelled: 0, skipped: 0, unseen: 0, bad: [], ...checks },
+	pull: pull ? { number: 142, title: "t", url: "u", state: "open", base: "main", commit: "abc1234def", here: true, checks: "passed", review: null, unresolved: 0, reviews: 0, merge: "clean", merged_as: null, ...pull } : null,
+});
+
 const run = (n: number, extra: Partial<Run> = {}): Run =>
 	({
 		id: `r${n}`, action: "delegate", status: "running", provider: `agent${n}`, model: "모델/긴이름", effort: "high", created_at: now - 100, started_at: now - 90, finished_at: null,
@@ -34,6 +40,7 @@ const run = (n: number, extra: Partial<Run> = {}): Run =>
 const heavy = (): View => ({
 	cwd: "/home/u/프로젝트",
 	git: git({ name: "아주긴저장소이름-🚀-repository", branch: "feature/한글-브랜치-🚀-아주아주아주긴이름", changed: 3, untracked: 2, added: 40, deleted: 7, staged: 1, ahead: 2, behind: 3, conflicts: 1 }),
+	hosted: github({ state: "failed", failed: 3, pending: 4 }, { review: "changes_requested", unresolved: 12, merge: "dirty", base: "release/한글-브랜치-🚀-아주아주긴이름" }),
 	model: "gpt-9-초거대모델-🚀-preview-2026",
 	effort: "high",
 	billing: { text: "subscription", ok: true },
@@ -85,7 +92,7 @@ test("compact keeps to its line budget and minimal to one line", () => {
 		// What must not be missed comes first.
 		assert.match(compact(view, theme, width, now, true)[0] ?? "", /^!/);
 	}
-	assert.deepEqual(compact({ ...heavy(), attention: [], runs: [], providers: [], git: undefined }, theme, 80, now, true), []);
+	assert.deepEqual(compact({ ...heavy(), attention: [], runs: [], providers: [], git: undefined, hosted: undefined }, theme, 80, now, true), []);
 });
 
 test("a plan shows what is left, rounded down and never made up", () => {
@@ -159,6 +166,26 @@ test("a repository is shown as it is", () => {
 	assert.deepEqual(work(git({ changed: 1 }), theme), ["±1 file"]);
 	assert.equal(work(git({ changed: 2, untracked: 1, staged: 2, ahead: 1, behind: 4, added: 5, deleted: 6 }), theme).join(" "), "±2 files +5 −6 1 untracked 2 staged ↑1 ↓4");
 	assert.match(compact({ ...heavy(), attention: [] }, theme, 120, now).join("\n"), /✗ 1 in conflict/);
+});
+
+test("a green light is shown for the commit here only, and nothing without checks", () => {
+	const line = (on?: Hosted | null) => hosted(on, theme).join(" ");
+	for (const [on, said] of [
+		[undefined, ""],
+		[null, ""],
+		[github({ state: "no_checks", passed: 0 }), ""],
+		[{ ...github({ state: "unknown", passed: 0 }), pushed: false }, ""],
+		[github(), "✓ CI 12/12"],
+		[github({ state: "pending", passed: 3, pending: 9 }, {}), "PR #142 ● CI 3/12"],
+		[github({ state: "failed", failed: 1, pending: 2 }), "✗ CI 1 failed, 2 pending"],
+		[github({ state: "cancelled", cancelled: 1 }), "■ CI 1 cancelled"],
+		[github({ state: "no_checks", passed: 0 }, {}), "PR #142 no checks"],
+		[{ ...github({ state: "unknown", passed: 0 }, { here: false, commit: "999888777666" }), pushed: false }, "PR #142 at 99988877, not here"],
+		[github({}, { review: "approved", unresolved: 1 }), "PR #142 ✓ CI 12/12 approved 1 open remark"],
+		[github({}, { state: "merged", unresolved: 3, merge: "dirty" }), "PR #142 merged ✓ CI 12/12"],
+		[github({}, { state: "draft", review: "changes_requested", merge: "dirty" }), "PR #142 draft ✓ CI 12/12 changes requested conflicts with main"],
+	] as [Hosted | null | undefined, string][]) assert.equal(line(on), said);
+	assert.match(column({ ...heavy(), hosted: github({}, {}) }, theme, 38, 60, now).join("\n"), /PR #142 {3}✓ CI 12\/12/);
 });
 
 test("an unknown share of the context is not a number", () => {

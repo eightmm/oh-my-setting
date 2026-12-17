@@ -158,6 +158,48 @@ export interface GitState {
 	deleted: number;
 }
 
+export interface Check {
+	name: string;
+	workflow: string | null;
+	state: CheckState;
+	url: string | null;
+}
+export type CheckState = "passed" | "failed" | "pending" | "cancelled" | "skipped" | "no_checks" | "unknown";
+
+/** What GitHub says about the commit checked out here. */
+export interface Hosted {
+	repo: string;
+	commit: string;
+	committed_at: number;
+	/** False while GitHub does not know this commit. */
+	pushed: boolean;
+	checks: { state: CheckState; passed: number; failed: number; pending: number; cancelled: number; skipped: number; unseen: number; bad: Check[] };
+	pull: {
+		number: number;
+		title: string;
+		url: string;
+		state: "open" | "draft" | "closed" | "merged";
+		base: string;
+		/** The commit it is about; `here` when that is the one checked out. */
+		commit: string;
+		here: boolean;
+		/** Of that commit. */
+		checks: CheckState;
+		review: "approved" | "changes_requested" | "review_required" | null;
+		unresolved: number;
+		reviews: number;
+		merge: string | null;
+		merged_as: string | null;
+	} | null;
+}
+
+/** `value` is the last good one when `error` says why there is no newer one. */
+export interface Reading<T> {
+	observed_at: number;
+	value: T | null;
+	error: { kind: string; message: string } | null;
+}
+
 export const HUDS = ["auto", "compact", "minimal", "sidebar", "off"] as const;
 
 /** What the main model may use; workers are checked by the core itself. */
@@ -185,6 +227,8 @@ export interface Methods {
 	"output.digest": [{ text: string }, { text: string; dropped: number }];
 	"workspace.changes": [{ cwd: string; since?: string }, Changes];
 	"workspace.status": [{ cwd: string }, GitState];
+	/** `reading` is null where GitHub has no part; `again_secs` tells when something is due. */
+	"github.status": [{ cwd: string; refresh?: boolean }, { reading: Reading<Hosted> | null; again_secs: number | null }];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
 	"history.record": [
 		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },
