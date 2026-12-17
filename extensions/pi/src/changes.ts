@@ -12,7 +12,6 @@ import type { Change, Changes, Methods, Run } from "./protocol.ts";
 
 /** Longer than this a look may not hold up the agent. */
 const PATIENCE = 1500;
-const SLOW = "looking at the files takes too long here";
 /** Files named per change in a list, and in an answer about one. */
 const FEW = 6;
 const MANY = 40;
@@ -28,21 +27,31 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 	let settling: Promise<void> | undefined;
 	let label = "";
 	let off = false;
+	/** The request of a later turn than any in the list, when looking failed. */
+	let missed: string | undefined;
+	let told = false;
 	const edited = new Set<string>();
 
 	const applies = (ctx: ExtensionContext) => !off && (ctx.mode === "tui" || ctx.mode === "rpc");
 	const ask = (ctx: ExtensionContext, since?: string): Promise<Changes> =>
 		core.call("workspace.changes", { cwd: ctx.cwd, ...(since ? { since } : {}) });
 
-	function stop(ctx: ExtensionContext, why: string): void {
+	/** One failed look costs one turn; the next one tries again. */
+	function skip(ctx: ExtensionContext, why: string): void {
+		missed = label;
+		if (!told) ctx.ui.notify(`This turn is not recorded for undo: ${why}.`, "warning");
+		told = true;
+	}
+
+	function stop(ctx: ExtensionContext): void {
 		if (off) return;
 		off = true;
 		before = undefined;
-		ctx.ui.notify(`Changes are not recorded for undo in this session: ${why}.`, "warning");
+		ctx.ui.notify("Changes are not recorded for undo in this session: looking at the files takes too long here.", "warning");
 	}
 
 	/** Gives up after a moment; `late` then says so. Never throws: that would block the tool. */
-	async function patiently<T>(ctx: ExtensionContext, work: Promise<T>, late = () => stop(ctx, SLOW)): Promise<T | undefined> {
+	async function patiently<T>(ctx: ExtensionContext, work: Promise<T>, late = () => stop(ctx)): Promise<T | undefined> {
 		let timer: NodeJS.Timeout | undefined;
 		const given = new Promise<undefined>((done) => {
 			timer = setTimeout(() => {
@@ -53,7 +62,7 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 		try {
 			return await Promise.race([work, given]);
 		} catch (error) {
-			stop(ctx, (error as Error).message);
+			skip(ctx, (error as Error).message);
 			return undefined;
 		} finally {
 			clearTimeout(timer);
@@ -63,7 +72,7 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 	/** The state before the first change of a turn; null if there is none to compare with. */
 	async function start(ctx: ExtensionContext): Promise<string | null> {
 		// A core that has yet to start says nothing about this repository.
-		const late = () => ctx.ui.notify("This turn is not recorded for undo: the OMS core is still starting.", "warning");
+		const late = () => skip(ctx, "the OMS core is still starting");
 		if (!(await patiently(ctx, core.policy(), late))) return null;
 		return (await patiently(ctx, ask(ctx)))?.tree ?? null;
 	}
@@ -76,6 +85,7 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 		const turn = { cwd: ctx.cwd, since, label, session: ctx.sessionManager.getSessionId(), by_tool: [...edited] };
 		edited.clear();
 		const seen = await patiently(ctx, core.call("history.record", turn));
+		if (seen?.entry) missed = undefined;
 		return seen && { since, seen };
 	}
 
@@ -154,6 +164,7 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 		const here = ctx.sessionManager.getSessionId();
 		const lines = entries.map((entry) => line(entry, here));
 		if (off) lines.unshift("Changes of this session are not recorded.");
+		else if (missed !== undefined) lines.unshift(clean(`Not recorded, and later than these: "${missed.slice(0, 80)}"`));
 		if (patches.length) lines.push("Patches of agents:", ...patches.map(patch));
 		return lines.join("\n") || "No changes are recorded yet.";
 	}
@@ -166,7 +177,7 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 			const seen = await ask(ctx, since);
 			if (!since && applies(ctx)) {
 				before = seen.tree;
-				if (Date.now() - started > PATIENCE) stop(ctx, SLOW);
+				if (Date.now() - started > PATIENCE) stop(ctx);
 			}
 			return seen;
 		},
@@ -228,7 +239,7 @@ function outcome(done: Methods["history.undo"][1], id: string, forward: boolean)
 	}
 	if (done.already) return `Nothing was changed. ${verdict(done, forward)}`;
 	return (
-		`Nothing was changed: later edits are in the way in ${clean(done.conflicts.join(", "))}. ` +
+		`Nothing was changed: later edits, or content Git filters out, are in the way in ${clean(done.conflicts.join(", "))}. ` +
 		`The other files can go alone with \`files\`; merge these by hand from the diff of ${id}, without losing the later edits.`
 	);
 }

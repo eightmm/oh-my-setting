@@ -397,9 +397,10 @@ pub(crate) async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<S
     git(root, &["add", "--update", "."], &env).await?;
     let (take, skipped) = untracked(root, &env).await?;
     if !take.is_empty() {
-        let args = ["add", "--pathspec-from-file=-"];
-        let literal = ("GIT_LITERAL_PATHSPECS", Path::new("1"));
-        git_with(root, &args, &[env[0], literal], take).await?;
+        // Unlike `add` it takes files outside a sparse checkout, and one that
+        // is gone again is no error.
+        let args = ["update-index", "--add", "--remove", "--replace", "--stdin"];
+        git_with(root, &args, &env, take).await?;
     }
     let tree = git(root, &["write-tree"], &env).await?;
     Ok((tree.trim().to_string(), skipped))

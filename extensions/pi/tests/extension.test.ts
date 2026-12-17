@@ -727,7 +727,7 @@ run("one turn is undone by itself, found by its request, and brought back", asyn
 	assert.match(readFileSync(path, "utf8"), /\nfive\n/);
 	assert.match(body(await r.tool("oms_changes", { id: redo, undo: true })), /Nothing was changed\. The files do not have this change/);
 	edit("five", "six")();
-	assert.match(body(await r.tool("oms_changes", { id: first, undo: true })), /Nothing was changed: later edits are in the way in a\.txt\./);
+	assert.match(body(await r.tool("oms_changes", { id: first, undo: true })), /Nothing was changed: later edits, or content Git filters out, are in the way in a\.txt\./);
 	assert.equal(existsSync(join(r.repo, "lock")), true);
 	assert.deepEqual(r.notes, []);
 });
@@ -752,13 +752,29 @@ run("the history and the advisor see the same turn", async (r) => {
 	assert.match(body(await r.tool("oms_changes", {})), /"write it": x\.py \+1 -0$/);
 });
 
-run("a look that fails ends the history with one word and stops no tool", async (r) => {
+run("a missing core is said once and stops no tool", async (r) => {
 	r.ctx.mode = "rpc";
 	await turn(r, "a", [["bash", {}, () => {}], ["bash", {}, () => {}]]);
 	await turn(r, "b", [["bash", {}, () => {}]]);
 	assert.equal(r.notes.length, 1);
-	assert.match(r.notes[0] ?? "", /^Changes are not recorded for undo in this session: OMS core not found/);
+	assert.match(r.notes[0] ?? "", /^This turn is not recorded for undo: OMS core not found/);
 }, { bin: "/no/such/oms-v2" });
+
+run("a look that fails costs one turn, not the session", async (r) => {
+	r.ctx.mode = "rpc";
+	const write = (name: string) => ["write", { path: name }, () => writeFileSync(join(r.repo, name), "x\n")] as [string, object, () => void];
+	await turn(r, "first", [write("a1")]);
+	const index = join(r.repo, ".git/index");
+	const good = readFileSync(index);
+	writeFileSync(index, "damaged");
+	await turn(r, "second", [write("a2")]);
+	await turn(r, "third", [write("a3")]);
+	assert.equal(r.notes.length, 1, r.notes.join("\n"));
+	writeFileSync(index, good);
+	assert.match(body(await r.tool("oms_changes", {})), /^Not recorded, and later than these: "third"\nc\w+ 0m ago "first"/);
+	await turn(r, "fourth", [write("a4")]);
+	assert.match(body(await r.tool("oms_changes", {})), /^c\w+ 0m ago "fourth": a4 \+1 -0\n/);
+});
 
 run("a look that takes long does not hold up the agent", async (r) => {
 	const stuck = join(r.home, "stuck");

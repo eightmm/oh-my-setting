@@ -267,6 +267,175 @@ fn is_root() -> bool {
 }
 
 #[test]
+fn a_look_alike_elsewhere_is_never_patched() {
+    let block = |n: u32| format!("[srv]\na\nb\nc\ntimeout {n}\nd\ne\nf\n\n");
+    let mut r = Repo::new("true");
+    let write = |r: &Repo, one, two| fs::write(r.rig.repo.join("conf"), block(one) + &block(two));
+    write(&r, 10, 20).unwrap();
+    let turn = r.turn("x", &[], "sed -i '5s/10/20/' conf");
+    write(&r, 30, 20).unwrap();
+    for dry_run in [true, false] {
+        let tried = r.undo(&turn["id"], json!({"dry_run": dry_run}));
+        assert_eq!(names(&tried["conflicts"]), ["conf"]);
+    }
+    assert_eq!(r.read("conf"), block(30) + &block(20));
+    write(&r, 20, 20).unwrap();
+    r.undo(&turn["id"], json!({}));
+    assert_eq!(r.undo(&turn["id"], json!({}))["already"], true);
+    assert_eq!(r.read("conf"), block(10) + &block(20));
+}
+
+#[test]
+fn a_directory_that_moved_behind_a_link_comes_back() {
+    let mut r =
+        Repo::new("mkdir config d; echo 1 > config/x; echo 2 > d/f; git add .; git commit -qm c");
+    let moved = r.turn(
+        "move",
+        &[],
+        "mkdir shared; git mv config shared/config; ln -s shared/config config; mv d ../out; ln -s ../out d",
+    );
+    assert_eq!(moved["left_out"], json!([]));
+    let listed = ["config", "config/x", "d", "d/f", "shared/config/x"];
+    assert_eq!(names(&moved["files"]), listed);
+    let done = r.undo(&moved["id"], json!({}));
+    assert_eq!(done["conflicts"], json!([]));
+    assert_eq!(
+        r.sh("cat config/x d/f ../out/f; ls; find . -type l"),
+        "1\n2\n2\na.txt\nconfig\nd\n"
+    );
+    r.undo(&done["entry"]["id"], json!({}));
+    assert_eq!(
+        r.sh("cat config/x; readlink config d; find . -name '.oms-*'"),
+        "1\nshared/config\n../out\n"
+    );
+}
+
+#[test]
+fn content_a_filter_hides_from_git_is_not_lost() {
+    let mut r = Repo::new("git config filter.strip.clean 'grep -v OUTPUT'");
+    // As Git LFS, without the content of the older version.
+    r.rig
+        .put("clean", "echo version https://git-lfs.example; wc -c");
+    r.rig.put(
+        "smudge",
+        "t=$(cat); case $t in *7) echo longer ;; *) echo \"$t\" ;; esac",
+    );
+    r.sh(
+        "git config filter.big.clean 'sh ../clean'; git config filter.big.smudge 'sh ../smudge'
+        printf '*.nb filter=strip\\n*.big filter=big\\n' > .gitattributes
+        printf 'a\\nb\\nOUTPUT mine\\nc\\n' > x.nb; echo one > m.big; git add .; git commit -qm c",
+    );
+    let turn = r.turn(
+        "x",
+        &[],
+        "sed -i s/^a/A/ x.nb; echo longer > m.big; echo t > plain",
+    );
+    let before = r.sh("cat x.nb m.big");
+    let tried = r.undo(&turn["id"], json!({}));
+    assert_eq!(names(&tried["conflicts"]), ["m.big", "x.nb"]);
+    assert_eq!(r.sh("cat x.nb m.big plain"), before + "t\n");
+}
+
+#[test]
+fn the_right_to_run_goes_back_next_to_later_edits() {
+    let mut r = Repo::new("seq 1 9 > f; chmod 600 f; git add .; git commit -qm c");
+    let turn = r.turn("x", &[], "sed -i s/2/two/ f; chmod 700 f");
+    r.sh("sed -i s/8/eight/ f");
+    let undo = r.undo(&turn["id"], json!({}));
+    let look = "stat -c %a f; grep -c 'two\\|eight' f";
+    assert_eq!(r.sh(look), "600\n1\n");
+    r.undo(&undo["entry"]["id"], json!({}));
+    assert_eq!(r.sh(look), "700\n2\n");
+}
+
+#[test]
+fn a_file_saved_during_an_undo_is_kept() {
+    let mut r = Repo::new("echo 1 > a; echo 1 > b; echo 1 > gone; git add .; git commit -qm c");
+    let turn = r.turn("x", &[], "echo 2 > a; echo 2 > b; rm gone");
+    // The last command of Git before the files are written.
+    r.rig.put(
+        "bin/git",
+        "#!/bin/sh\n/usr/bin/git \"$@\" || exit\ncase \"$*\" in *write-tree) [ ! -e \"$HOME/race\" ] || . \"$HOME/race\" ;; esac\n",
+    );
+    r.sh("chmod +x ../bin/git");
+    for (race, kept, hit) in [
+        ("echo user > b", "2\nuser\n", "b"),
+        ("echo user > gone", "2\n2\nuser\n", "gone"),
+    ] {
+        r.sh("echo 2 > b");
+        r.rig.put("race", race);
+        let tried = r.undo(&turn["id"], json!({}));
+        assert_eq!(
+            (names(&tried["conflicts"]), &tried["entry"]),
+            (vec![hit], &Value::Null)
+        );
+        assert_eq!(r.sh("cat a b gone 2>/dev/null || :"), kept);
+        assert_eq!(r.entries().len(), 1);
+    }
+}
+
+#[test]
+fn files_outside_a_sparse_checkout_and_vanishing_ones_are_no_trouble() {
+    let mut r = Repo::new(
+        "mkdir in out; echo 1 > in/f; echo 1 > out/f; git add .; git commit -qm c
+        git sparse-checkout set --cone in",
+    );
+    let turn = r.turn("x", &[], "mkdir -p out; echo 2 > out/new; echo 2 > in/f");
+    assert_eq!(names(&turn["files"]), ["in/f", "out/new"]);
+    r.undo(&turn["id"], json!({}));
+    assert_eq!(r.sh("cat in/f; ls"), "1\na.txt\nin\n");
+    // Listed as untracked, and gone before Git reads it.
+    r.rig.put(
+        "bin/git",
+        "#!/bin/sh\n/usr/bin/git \"$@\" || exit\ncase \"$*\" in *--others*) rm -f *.swp ;; esac\n",
+    );
+    r.sh("chmod +x ../bin/git; echo s > tmp.swp");
+    assert!(r.call("workspace.changes", json!({})).unwrap()["tree"].is_string());
+    assert!(!r.rig.repo.join("tmp.swp").exists());
+}
+
+#[test]
+fn lost_hidden_and_marked_files_are_named() {
+    let mut r = Repo::new(
+        "printf 'data/\\n.env\\n' > .gitignore; mkdir data; echo d > data/d; echo s > .env
+        echo 1 > skip; echo 1 > same; git add .; git commit -qm c
+        git update-index --skip-worktree skip; git update-index --assume-unchanged same",
+    );
+    let big = fs::File::create(r.rig.repo.join("big")).unwrap();
+    big.set_len((20 << 20) + 1).unwrap();
+    let turn = r.turn("clean up", &[], "rm -r data big");
+    assert_eq!(
+        (turn["total"].as_u64(), names(&turn["left_out"])),
+        (Some(0), vec!["big", "data/"])
+    );
+    let turn = r.turn(
+        "edit",
+        &["skip", "same"],
+        "echo 2 > skip; echo 2 > same; echo 2 > a.txt",
+    );
+    let mut left = names(&turn["left_out"]);
+    left.sort_unstable();
+    assert_eq!(
+        (names(&turn["files"]), left),
+        (vec!["a.txt"], vec!["same", "skip"])
+    );
+
+    // A core that did not see the start cannot tell hidden files from new ones.
+    let since = r.call("workspace.changes", json!({})).unwrap();
+    r.core = r.rig.serve();
+    r.sh("echo data/ > .gitignore");
+    let turn = json!({"since": since["tree"]});
+    let error = r.call("history.record", turn).unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("restarted during this turn")
+    );
+    assert_eq!(r.entries().len(), 2);
+}
+
+#[test]
 fn what_the_history_cannot_give_back_is_named_and_left_alone() {
     let mut r = Repo::new(
         "printf '*.log\\n/cache/\\n' > .gitignore; mkdir cache; echo data > run.log; echo c > cache/c; echo n > notes
