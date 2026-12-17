@@ -155,12 +155,12 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 	writeFileSync(join(r.repo, "a.txt"), "edited\n");
 
 	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/one");
-	let turn = 0;
-	const say = async (message: string) => {
-		const before = requests.length;
-		session.send({ id: `p${++turn}`, type: "prompt", message });
-		await until(`an answer to ${message}`, () => requests.length >= before + 2);
-		await session.until(new RegExp(`(?:"type":"agent_settled"[^]*){${turn}}`));
+	const settled = () => session.seen.out.split('"type":"agent_settled"').length - 1;
+	/** A handoff settles twice: the old session, then the new one after the brief. */
+	const say = async (message: string, sessions = 1) => {
+		const [before, ends] = [requests.length, settled() + sessions];
+		session.send({ type: "prompt", message });
+		await until(`the end of ${message}`, () => settled() >= ends);
 		return requests.slice(before);
 	};
 	const users = (sent: { messages: { role: string; content: unknown }[] }) => sent.messages.filter((m) => m.role === "user").map(words);
@@ -175,7 +175,7 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 			assert.match(words(after.messages.at(-1)), refusal);
 		}
 
-		const [asked, first, ...rest] = await say("to the second");
+		const [asked, first, ...rest] = await say("to the second", 2);
 		assert.deepEqual([asked.model, first.model, rest.length], ["one", "two", 0], "no request in between");
 		const [brief, ...others] = users(first);
 		assert.equal(others.length, 0);
@@ -186,13 +186,14 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		assert.match(readFileSync(old, "utf8"), /OLD-TALK/);
 
 		// Nobody asks for it: the agent of the first session reports here.
+		const ends = settled() + 1;
 		writeFileSync(join(r.home, "open"), "");
-		await until("the result", () => JSON.stringify(requests.at(-1).messages).includes("Text of another agent"));
+		await until("the turn the result starts", () => settled() >= ends);
+		assert.match(JSON.stringify(requests.at(-1).messages), /Text of another agent/);
 		assert.equal(requests.at(-1).model, "two");
-		turn += 1;
 
 		// The model in use goes along, not the one Pi was started with.
-		const [, second] = await say("once more");
+		const [, second] = await say("once more", 2);
 		assert.equal(second.model, "two");
 		assert.match(users(second).join(), /GOAL-2/);
 		const [, filled] = await say("what fills it");

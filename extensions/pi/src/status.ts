@@ -59,9 +59,7 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 function list(title: string, runs: Run[], most: number): string[] {
 	if (!runs.length) return [];
 	const row = (run: Run) => `  ${format.line(run)}${run.patch && !run.verdict ? " [patch waits for a decision]" : ""}`;
-	const rest = runs.slice(most);
-	const failed = rest.filter((r) => r.error).length;
-	const more = rest.length ? [`  and ${rest.length} more${failed ? `, ${failed} of them failed` : ""}`] : [];
+	const more = runs.length > most ? [`  and ${runs.length - most} more`] : [];
 	return [title, ...runs.slice(0, most).map(row), ...more];
 }
 
@@ -95,7 +93,8 @@ async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise
 		`Main model: ${main ? describe(main) : "none"}; ${used(ctx)}`,
 		...(mine.length ? [] : ["Nothing was started in this session."]),
 		...list("Running:", mine.filter(isLive), 10),
-		...list("Ended, newest first:", mine.filter((r) => !isLive(r)), 5),
+		...list("Failed, newest first:", mine.filter((r) => r.error), 5),
+		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 5),
 		...list("Running for other sessions in this directory:", others, 5),
 		"Left of each plan:",
 		plans,
