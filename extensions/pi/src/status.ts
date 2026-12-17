@@ -5,7 +5,8 @@ import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { describe, inspect } from "./main.ts";
-import { type GitState, type Hosted, isLive, type Reading, type Provider, type Run } from "./protocol.ts";
+import { type GitState, type Hosted, isLive, type Reading, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
+import { lives, silent, span } from "./view.ts";
 
 /** A reading older than this says how old it is, in seconds. */
 const OLD = 1800;
@@ -63,6 +64,36 @@ export function hosted(reading: Reading<Hosted> | null): string[] {
 	return lines;
 }
 
+/** The user's other computers and what this project has there; nothing while none is registered. */
+export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 1000): string[] {
+	if (!machines.length) return [];
+	const machine = (m: Machine) => {
+		const { submit: s } = m;
+		const jobs = s
+			? `jobs up to ${s.max_gpus} GPUs and ${s.max_hours} h each, ${s.max_jobs} at once${s.partitions.length ? `, in ${s.partitions.join(", ")}` : ""}`
+			: m.scheduler && "no jobs may be submitted";
+		const seen = m.last && m.state !== "registered" ? ` (seen ${span(now - m.last.at)} ago)` : "";
+		const parts = [m.role, `${m.state.replace("_", " ")}${seen}`, jobs, m.until && `until ${m.until}`];
+		if (m.uses.length) parts.push(`this project's ${m.uses.join(", ")}`);
+		return `  ${oneLine(`${m.name}: ${parts.filter(Boolean).join("; ")}${m.notes ? `. ${m.notes}` : ""}`, 400)}`;
+	};
+	const job = (w: Work) => {
+		const { slurm, progress } = w;
+		const state = slurm ? `job ${slurm.job}, ${slurm.held ? "on hold, not checked" : slurm.state}` : progress.state;
+		const reason = lives(w) && slurm?.rows.find((r) => r.reason)?.reason;
+		const code = progress.state === "ended" ? `, exit ${progress.code}` : "";
+		const quiet = silent(w, machines);
+		const seen = lives(w) ? `; seen ${span(now - w.seen_at)} ago${quiet && `, the machine is ${quiet} now, which says nothing about the work`}` : "";
+		const rev = w.head ? `; commit ${w.head.slice(0, 8)}${w.changed ? ` and ${w.changed} uncommitted files` : ""}` : "";
+		return `  ${oneLine(`${w.id} on ${w.machine}: ${state}${reason ? ` (${reason})` : ""}${code}${seen}${rev}: ${w.command}`, 400)}`;
+	};
+	return [
+		"Other computers (`oms-v2 on NAME -- COMMAND` runs on this project's code as it is now; `oms-v2 on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; `oms-v2 machines NAME` tells what is free; `oms-v2 attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `deny_machines = [\"NAME\"]`, or \"*\", in .oms-v2.toml keeps a project off them):",
+		...machines.slice(0, 12).map(machine),
+		...(work.length ? ["Started there, newest first:", ...work.slice(0, 10).map(job)] : []),
+	];
+}
+
 /** What is left of a plan, never rounded up. */
 function plan(p: Provider, now = Date.now() / 1000): string {
 	if (p.auth === "required") return `${p.id}: login required`;
@@ -105,12 +136,13 @@ async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise
 	const here = ctx.sessionManager.getSessionId();
 	// This session's runs come by the session filter, so other sessions cannot push them out of the
 	// newest 200; the wide list is for runs handed over to this session and for the other sessions.
-	const [{ runs: ofHere }, { runs: wide }, repo, remote, plans] = await Promise.all([
+	const [{ runs: ofHere }, { runs: wide }, repo, remote, afar, plans] = await Promise.all([
 		core.call("agent.list", { session: here, limit: 200 }),
 		core.call("agent.list", { limit: 200 }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		// A core of an older version does not know this.
 		core.call("github.status", { cwd: ctx.cwd, refresh: true }).then(({ reading }) => hosted(reading), () => []),
+		core.call("machines.status", { cwd: ctx.cwd, refresh: true }).then(({ machines, work }) => elsewhere(machines, work)).catch(() => []),
 		core.call("providers.list", {}).then(
 			({ providers }) => providers.filter((p) => p.program).map((p) => `  ${plan(p)}`).join("\n") || "  no provider is installed",
 			(error: Error) => `  ${orUnknown(error)}`,
@@ -130,6 +162,7 @@ async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise
 		...list("Failed, newest first:", mine.filter((r) => r.error), 5),
 		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 5),
 		...list("Running for other sessions in this directory:", others, 5),
+		...afar,
 		"Left of each plan:",
 		plans,
 	].join("\n");
@@ -196,7 +229,7 @@ export function status(pi: ExtensionAPI, host: StatusHost): void {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"See how things stand. work (default): repository, its checks and pull request, running and ended agents and jobs, failures, what is left of each plan, context use. " +
+			"See how things stand. work (default): repository, its checks and pull request, running and ended agents and jobs, failures, the user's other computers and clusters with what runs there and how to use them, what is left of each plan, context use. " +
 			"models: providers with their models and efforts. context: what fills the context window.",
 		promptSnippet: "State of the project, running work, plan limits and context",
 		promptGuidelines: ["Call oms_status yourself when the user asks about progress, limits or the state of the project; never send them to a command."],

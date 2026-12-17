@@ -3,7 +3,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { clean, left, seconds, until, who } from "./format.ts";
-import { type GitState, type Hosted, isLive, type Provider, type Run } from "./protocol.ts";
+import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
 type Window = NonNullable<Provider["quota"]>["windows"][number];
@@ -27,6 +27,8 @@ export interface View {
 	/** Accounts the user switched to. */
 	using: string[];
 	runs: Run[];
+	/** What runs, or has just ended, on other computers, and those computers. */
+	elsewhere?: { work: Work[]; machines: Machine[] };
 	/** Things only the user can settle. */
 	attention: string[];
 	problem?: string;
@@ -160,6 +162,31 @@ function agent(run: Run, theme: Paint, now: number): string {
 	return `${theme.fg(color, icon)} ${run.action} ${what} ${theme.fg("muted", span(seconds(run, now)))}${code}`;
 }
 
+export const lives = ({ progress }: Work): boolean => progress.state === "running" || progress.state === "unknown";
+
+/** A machine that does not answer says nothing about what runs there. */
+export function silent(work: Work, machines: Machine[]): string {
+	const state = machines.find((m) => m.name === work.machine)?.state;
+	return state && !["available", "registered"].includes(state) && lives(work) ? state.replace("_", " ") : "";
+}
+
+/** One command or job on another computer; its state is the last one that was seen. */
+function away(work: Work, machines: Machine[], theme: Paint, now: number): string {
+	const { progress, slurm } = work;
+	const quiet = silent(work, machines);
+	const waits = slurm && (slurm.held || /^\d* ?(PENDING|REQUEUED|on hold)/.test(slurm.state));
+	const failed = !lives(work) && !(progress.state === "ended" && progress.code === 0);
+	const status = quiet ? "interrupted" : failed ? "failed" : !lives(work) ? "succeeded" : waits ? "queued" : "running";
+	const [icon, color] = ICONS[status];
+	const what = slurm ? `job ${flat(slurm.job ?? "?")}` : truncateToWidth(flat(work.command), 24, "…");
+	const reason = slurm?.rows.find((row) => row.reason)?.reason;
+	const said = slurm ? flat(`${slurm.held ? "on hold" : slurm.state.toLowerCase()}${waits && reason ? ` (${reason})` : ""}`) : failed ? (progress.state === "ended" ? `exit ${progress.code}` : progress.state) : "";
+	const gpus = slurm?.rows.length === 1 && slurm.rows[0]?.gpus ? `${slurm.rows[0].gpus} GPU` : "";
+	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span((lives(work) ? now : work.seen_at) - work.started_at);
+	const tail = [said && theme.fg(failed ? "error" : "muted", truncateToWidth(said, 40, "…")), gpus, theme.fg(quiet ? "warning" : "muted", age)];
+	return [theme.fg(color, icon), middle(flat(work.machine), 16), what, ...tail].filter(Boolean).join(" ");
+}
+
 const note = (run: Run): string => clean((isLive(run) ? run.activity : run.exit_code ? "" : run.error?.kind) ?? "").split("\n", 1)[0] ?? "";
 
 /** Puts parts side by side as long as they fit, and counts those that found no line. */
@@ -197,6 +224,8 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 		const about = !narrow && view.runs.length < 3 && note(run);
 		return agent(run, theme, now) + (about ? theme.fg("dim", ` ${truncateToWidth(about, 40, "…")}`) : "");
 	});
+	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
+	running.push(...afar.map((work) => away(work, machines, theme, now)));
 	// Without limits or a problem there is nothing to say here.
 	const telling = (view.providers ?? []).filter((p) => p.program && (p.provider !== "pi" || p.quota || p.auth === "required"));
 	const name = (p: Provider) => quota(p, theme, now, !narrow, view.using.includes(p.id), narrow).join(" ");
@@ -207,7 +236,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	const changes = [work(view.git, theme).join(" "), hosted(view.hosted, theme).join(" ")].filter(Boolean).join(GAP);
 	let lines: string[];
 	if (minimal || narrow) {
-		const live = view.runs.filter(isLive).length;
+		const live = view.runs.filter(isLive).length + afar.filter(lives).length;
 		const busy = live > 2 || (minimal && live) ? [theme.fg("accent", `● ${live} running`)] : minimal ? [] : running;
 		const first = [...alerts, ...busy, changes];
 		lines = minimal ? flow([...first, ...limits], width, 1) : [...flow(first, width, 1), ...flow(limits, width, 1)];
@@ -284,6 +313,11 @@ function sections(view: View, theme: Paint, inner: number, now: number) {
 			const about = [run.model && who(run).split(" ").slice(1).join(" "), note(run)].filter(Boolean).join(" · ");
 			if (about) out.push(theme.fg("dim", `  ${flat(about)}`));
 		}
+	}
+	if (view.elsewhere?.work.length) {
+		if (out.length) out.push("");
+		title("on other computers");
+		for (const work of view.elsewhere.work.slice(0, 8)) out.push(away(work, view.elsewhere.machines, theme, now));
 	}
 	return all;
 }

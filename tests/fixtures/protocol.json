@@ -52,7 +52,7 @@
     "base", "checks", "commit", "here", "merge", "merged_as", "number", "remarked_at", "repo", "review", "state", "title",
     "unresolved", "url"
   ],
-  "machine": ["last", "name", "network", "notes", "role", "scheduler", "state", "until", "uses"],
+  "machine": ["last", "name", "network", "notes", "role", "scheduler", "state", "submit", "until", "uses"],
   "work": [
     "changed", "changed_there", "command", "commit", "computer", "directory", "head", "id", "machine", "place", "progress", "project",
     "seen_at", "slurm", "started_at"

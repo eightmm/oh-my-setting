@@ -2,7 +2,7 @@
 //! them: Tailscale's word, and how the last connection went. Nothing here connects.
 use crate::{
     cache,
-    config::{Config, Machine, Role, Scheduler},
+    config::{Config, Machine, Role, Scheduler, Submit},
     process::{self, Spec},
     store::{Store, write_atomic},
     types::{Failure, FailureKind, Result},
@@ -67,6 +67,8 @@ pub struct View {
     pub network: Net,
     pub role: Role,
     pub scheduler: Option<Scheduler>,
+    /// What OMS may submit there; none without it.
+    pub submit: Option<Submit>,
     pub last: Option<Last>,
     pub until: Option<String>,
     pub notes: Option<String>,
@@ -247,6 +249,7 @@ pub async fn list(
                 network,
                 role: machine.role,
                 scheduler: machine.scheduler,
+                submit: machine.submit.clone(),
                 last,
                 until: machine.until.clone(),
                 notes: machine.notes.clone(),
@@ -264,6 +267,7 @@ pub async fn list(
                 network: Net::NotConfigured,
                 role: Role::default(),
                 scheduler: None,
+                submit: None,
                 last: last(store, name),
                 until: None,
                 notes: None,

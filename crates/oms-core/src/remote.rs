@@ -165,6 +165,10 @@ fn place(name: &str, objects: &Path) -> String {
 
 /// One word for a shell.
 pub fn sh(text: &str) -> String {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_=+:,./@%".contains(&b);
+    if !text.is_empty() && text.bytes().all(plain) {
+        return text.into();
+    }
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
@@ -642,7 +646,15 @@ async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -> Result<()
     if let Some(slurm) = &mut record.slurm {
         slurm.held = false;
         slurm.state = "PENDING".into();
+        // As it was looked at, except that nobody holds it any more.
+        let rows = seen.jobs.into_iter().filter(|j| j.id == job);
+        let free = rows.map(|row| Job {
+            reason: None,
+            ..row
+        });
+        slurm.rows = free.take(MOST_ROWS).collect();
     }
+    record.seen_at = crate::now();
     save(link.store, record)
 }
 

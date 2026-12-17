@@ -55,7 +55,8 @@ prepare() {
 	rev=$COMMIT changed=0
 }
 
-start() {
+# Into the directory where it runs, with all that is known about it written down.
+enter() {
 	prepare
 	claim || no "this run was given up before it started"
 	printf '%s\n' "$me" >"$run/host"
@@ -66,6 +67,10 @@ start() {
 	export OMS_RUN=$ID
 	[ -z "$DATA" ] || export OMS_DATA=$(place "$DATA")
 	[ -z "$SCRATCH" ] || export OMS_SCRATCH=$(place "$SCRATCH")
+}
+
+start() {
+	enter
 	# Its own session, so it outlives this connection.
 	setsid bash -c 'echo $$ >"$0/pid"
 		bash -l "$0/job" >"$0/out" 2>&1
@@ -173,14 +178,7 @@ found() {
 
 case $DO in
 submit)
-	prepare
-	claim || no "this run was given up before it started"
-	printf '%s\n' "$me" >"$run/host"
-	printf '%s' "$tree" >"$run/tree"
-	printf '%s' "$rev $changed" >"$run/code"
-	printf '%s\n' "$JOB" >"$run/job"
-	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || no "cannot enter $tree/$SUB"
-	export OMS_RUN=$ID
+	enter
 	finish
 	report
 	echo $$ >"$run/trying"
