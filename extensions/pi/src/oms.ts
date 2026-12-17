@@ -479,7 +479,7 @@ export default function oms(pi: ExtensionAPI): void {
 				} else if (verb === "use" && value) {
 					await use(ctx, value);
 				} else if (verb === "hud" && HUDS.includes(value as HudMode)) {
-					const note = hud.set(ctx, (chosen.hud = value as HudMode));
+					const note = await hud.set(ctx, (chosen.hud = value as HudMode));
 					if (note) ctx.ui.notify(note, "info");
 				} else if (verb === "handoff") {
 					await passing.go(ctx);

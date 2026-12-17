@@ -793,7 +793,7 @@ impl Checkout {
             let output = format!("--output={}", patch.display());
             let args = ["--cached", "--binary", &output, &self.base];
             git(&self.path, &[&["diff"], &PATCH[..], &args].concat(), &env).await?;
-            self.check(patch).await?;
+            self.check(patch, &tmp.join("check")).await?;
         }
         Ok(Change {
             files: files
@@ -850,12 +850,8 @@ impl Checkout {
     }
 
     /// Git reports success for a patch that a full disk cut short.
-    async fn check(&self, patch: &Path) -> Result<()> {
-        let index = patch.with_extension("index");
-        let env = [("GIT_INDEX_FILE", &*index)];
-        let whole = patched(&self.path, &self.base, patch, &env).await;
-        let _ = std::fs::remove_file(index);
-        whole
+    async fn check(&self, patch: &Path, index: &Path) -> Result<()> {
+        patched(&self.path, &self.base, patch, &[("GIT_INDEX_FILE", index)]).await
     }
 
     /// The copy starts without ignored files and with empty submodules, so what
@@ -988,7 +984,10 @@ mod tests {
         let whole = std::fs::read(&patch).unwrap();
         for size in [0, whole.len() / 2, whole.len() - 1] {
             std::fs::write(&patch, &whole[..size]).unwrap();
-            assert!(copy.check(&patch).await.is_err(), "cut at {size}");
+            assert!(
+                copy.check(&patch, &tmp.join("check")).await.is_err(),
+                "cut at {size}"
+            );
         }
         std::fs::write(&patch, &whole).unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("a")).unwrap(), "two\n");

@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Pane, place } from "../src/pane.ts";
+import { area, Pane, place } from "../src/pane.ts";
 import { binary, until } from "./rig.ts";
 
 const BESIDE = { at: "beside", size: 38 } as const;
@@ -66,18 +66,28 @@ test("the pane moves with the shape of the window without a new program", { skip
 	await inside(async (tmux, main, dir) => {
 		const pane = new Pane((width, height) => [`${width}x${height}`], () => {});
 		await pane.open(BESIDE);
-		await until("the first size", () => pane.size[1] > 0);
+		assert.deepEqual(await area(pane.id), { at: "beside", width: 200, height: 50 });
 		const [side, before] = [panes(tmux).find((id) => id !== main) as string, programs(dir)];
 		const at = () => tmux("display", "-p", "-t", side, "#{pane_width}x#{pane_height} #{pane_left},#{pane_top} #{pane_input_off}");
-		await pane.move({ at: "below", size: 12 });
+		await pane.move("beside", { at: "below", size: 12 });
+		assert.deepEqual(await area(pane.id), { at: "below", width: 200, height: 50 });
 		await until("its place below", () => tmux("capture-pane", "-p", "-t", side).startsWith("200x12"));
 		assert.equal(at(), "200x12 0,38 1");
-		await pane.move({ at: "below", size: 9 });
+		await pane.move("below", { at: "below", size: 9 });
 		await until("a lower one", () => tmux("capture-pane", "-p", "-t", side).startsWith("200x9"));
-		await pane.move({ at: "beside", size: 50 });
+		await pane.move("below", { at: "beside", size: 50 });
 		await until("its place beside", () => tmux("capture-pane", "-p", "-t", side).startsWith("50x50"));
 		assert.equal(at(), "50x50 150,0 1");
 		assert.deepEqual(programs(dir), before);
+		// A zoomed pane, and one the user keeps elsewhere, are left alone.
+		tmux("resize-pane", "-Z", "-t", main);
+		assert.equal(await area(pane.id), undefined);
+		tmux("resize-pane", "-Z", "-t", main);
+		const other = tmux("split-window", "-d", "-v", "-P", "-F", "#{pane_id}", "-t", main, "sleep 600");
+		assert.equal((await area(pane.id))?.width, 200, "other panes do not count");
+		tmux("move-pane", "-d", "-h", "-s", side, "-t", other);
+		assert.equal(await area(pane.id), undefined);
+		assert.equal((await area())?.width, 200);
 		assert.equal(tmux("display", "-p", "-t", "s", "#{pane_id}"), main, "Pi keeps the keyboard");
 		pane.close();
 	});
