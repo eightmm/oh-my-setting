@@ -199,7 +199,7 @@ export class Hub implements Component {
 			this.top = this.reader.diff.jump(this.top, key("n") ? 1 : -1);
 		} else if (this.tab === "agents" && this.current) {
 			// Keys for the work of one run; `a` is free for applying its patch.
-			const run = this.current;
+			const run = this.runs.find((r) => r.id === this.reader?.run) ?? this.current;
 			if (key("d")) this.act(this.review());
 			else if (key("m")) this.marked = this.marked === run.id ? undefined : run.id;
 			else if (key("v") && isLive(run)) this.problem = "There is no result to judge yet.";
@@ -256,7 +256,8 @@ export class Hub implements Component {
 		});
 		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
 		const marked = this.runs.find((r) => r.id === this.marked);
-		const note = isLive(current) ? (current.activity ?? current.status) : detail(current, patch, marked);
+		const known = current.route.filter((r) => r.startsWith("overlap: "));
+		const note = isLive(current) ? [current.activity ?? current.status, ...known].join("\n") : detail(current, patch, marked);
 		const below = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}

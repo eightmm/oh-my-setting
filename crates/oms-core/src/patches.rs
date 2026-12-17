@@ -10,12 +10,13 @@ use std::{collections::BTreeSet, io::Read, path::Path};
 
 /// Enough to read; the file itself is not cut.
 const MAX_TEXT: u64 = 512 * 1024;
+const MAX_FILES: usize = 2000;
 /// Work that nobody judged for longer is not open any more.
 const OPEN_SECS: i64 = 24 * 3600;
 
 #[derive(Debug, Serialize)]
 pub struct Patch {
-    /// Counted over the whole patch, in its order.
+    /// Counted over the whole patch, in its order; the first ones of very many.
     pub files: Vec<Changed>,
     /// Not redacted: it has to show what would be applied.
     pub text: String,
@@ -36,8 +37,10 @@ async fn read(patch: &Path) -> Result<Patch> {
         bytes.truncate(end);
     }
     let cut = size - bytes.len() as u64;
+    let mut files = workspace::counts(patch).await?;
+    files.truncate(MAX_FILES);
     Ok(Patch {
-        files: workspace::counts(patch).await?,
+        files,
         text: String::from_utf8_lossy(&bytes).into_owned(),
         cut,
     })

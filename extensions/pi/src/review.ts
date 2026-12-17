@@ -116,7 +116,7 @@ const paths = (run: Run): string[] => run.changed_files.flatMap((row) => row.spl
 /** The lines below the list for a run that ended; `other` is the marked one. */
 export function detail(run: Run, patch?: Patch, other?: Run): string {
 	// The Hub has keys in place of the advice on patches for the main model.
-	const out = [format.facts({ ...run, patch: null, mode: "read_only" })];
+	const out = [format.facts(run.patch ? { ...run, patch: null, mode: "read_only" } : run)];
 	const { usage } = run;
 	const spent = usage && (usage.credits === undefined ? `${usage.input_tokens} tokens in, ${usage.output_tokens} out` : `${usage.credits} credits`);
 	const verdict = run.verdict?.replace("_", " ") ?? (run.patch ? "not judged yet" : undefined);

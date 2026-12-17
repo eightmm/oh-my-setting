@@ -32,6 +32,8 @@ const MAX_TASK: usize = 256 * 1024;
 const MAX_SUMMARY: usize = 6000;
 /// Instructions a worker has not read yet.
 const UNREAD: usize = 8;
+/// Instructions for one run; more than that is another task.
+const MAX_ADDED: usize = 32;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -1066,6 +1068,9 @@ impl Manager {
             let Some(live) = all.get_mut(id) else {
                 return refuse("works in another OMS process");
             };
+            if live.added.len() >= MAX_ADDED {
+                return refuse(&format!("has had {MAX_ADDED} instructions already"));
+            }
             let Some(input) = &live.input else {
                 return refuse("is just starting or ending");
             };

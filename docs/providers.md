@@ -35,7 +35,7 @@ CLI; Pi's Anthropic login is not used as a worker.
 running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has
 `steer`, but OMS starts `codex exec` and `pi --mode json`, which read one task.
 agy's stream input runs a turn per message, no more than a follow-up; its ACP
-server can steer. Kiro documents nothing. There OMS queues the text as a
+server can steer. For Kiro it is unknown. For these OMS queues the text as a
 follow-up, or refuses it for a write run, whose copy does not outlive it.
 Claude's side was checked with the real CLI against a stand-in for its API on
 this machine, not with a live model.

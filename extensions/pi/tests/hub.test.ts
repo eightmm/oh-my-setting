@@ -214,8 +214,9 @@ test("a diff fits every size, drops no character and has only our colours", asyn
 
 test("a verdict takes a second key, and two patches show what they share", async () => {
 	const other: Run = { ...written, id: "w2", changed_files: ["M\told.ts", "A\tb.ts"] };
-	const live: Run = { ...base, id: "l1", status: "running", finished_at: null };
-	const h = open([written, other, live], { "agent.patch": patch, "agent.verdict": { run: written } });
+	const live: Run = { ...base, id: "l1", status: "running", finished_at: null, route: ["overlap: w1 (not judged yet) has changed a.ts"] };
+	const idle: Run = { ...written, id: "w3", changed_files: [], patch: null, left_out: [], kept: null };
+	const h = open([written, other, live, idle], { "agent.patch": patch, "agent.verdict": { run: written } });
 	await h.settle();
 	await h.press("v");
 	assert.match(h.text(), /Verdict on w1: y accepted · n rejected/);
@@ -226,6 +227,8 @@ test("a verdict takes a second key, and two patches show what they share", async
 	await h.press(ESC as string);
 	assert.match(h.text(), /Also changed by w1: old\.ts/);
 	await h.press(DOWN as string, "v");
-	assert.match(h.text(), /no result to judge yet/);
+	assert.match(h.text(), /overlap: w1[^]*no result to judge yet/);
+	await h.press(DOWN as string);
+	assert.match(h.text(), /No file was changed, whatever the report says/);
 	h.hub.dispose();
 });

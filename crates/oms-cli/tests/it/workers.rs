@@ -602,6 +602,40 @@ fn a_claude_worker_takes_instructions_while_it_works() {
 }
 
 #[test]
+fn a_run_takes_only_so_many_instructions() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=gate", json!({"provider": "claude"}));
+    eventually("it takes input", || rig.model_calls().len() == 1);
+    let mut tell = |n: usize| {
+        let params = json!({"id": id, "text": format!("more {n}")});
+        c.call("agent.steer", params)
+    };
+    for n in 0..32 {
+        // A burst can outrun the pipe; then it is said to be unread.
+        eventually_ok(|| tell(n));
+    }
+    let error = tell(32).unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("32 instructions already")
+    );
+}
+
+fn eventually_ok(mut try_it: impl FnMut() -> Result<Value, Value>) {
+    for _ in 0..200 {
+        match try_it() {
+            Ok(_) => return,
+            Err(e) => assert!(e["message"].as_str().unwrap().contains("not read"), "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("never accepted");
+}
+
+#[test]
 fn an_instruction_is_refused_where_it_could_not_arrive_and_kept_for_a_fallback() {
     let rig = Rig::new();
     rig.config("order = [\"claude\", \"codex\"]\n");
@@ -664,6 +698,24 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
             "overlap: {slow} (still at work) also changed a.txt"
         )]
     );
+
+    // Known from the start, while there is still time to stop one of them.
+    let third = c.run("later FAKE=editgate", write("codex"));
+    eventually("the third one is up", || {
+        rig.read("edited").lines().count() == 2
+    });
+    let mut live = c.call("agent.get", json!({"id": third})).unwrap();
+    let known = notes(&live["run"].take());
+    assert!(
+        known.contains(&format!(
+            "overlap: {slow} (still at work) has changed a.txt"
+        )),
+        "{known:?}"
+    );
+    c.call("agent.cancel", json!({"id": third})).unwrap();
+    c.wait(&third);
+    c.call("agent.verdict", json!({"id": third, "verdict": "rejected"}))
+        .unwrap();
 
     let reply = c.call("agent.patch", json!({"id": quick_id})).unwrap();
     assert_eq!(keys(&reply), names(&contract()["methods"]["agent.patch"]));
