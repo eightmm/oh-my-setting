@@ -124,6 +124,11 @@ follow() {
 # signals as usual.
 finish() { trap : PIPE HUP; }
 
+refuse() {
+	printf '%s' "$*" >"$run/refused"
+	say refused "$*"
+}
+
 # One answer of Slurm: rows of fields that end with the byte 0x1f, and the words of
 # a program that failed. Settings of the login that filter or reformat stay out.
 quiet() {
@@ -139,7 +144,7 @@ fields() {
 queue() {
 	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID State \
 		Partition NumNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
-		TimeLimit SubmitTime exit_code Reason WorkDir StdOut Name)")
+		TimeLimit SubmitTime exit_code Account Reason WorkDir StdOut Name)")
 	code=$?
 	say queue
 	printf '%s\n' "$rows"
@@ -181,16 +186,34 @@ submit)
 	echo $$ >"$run/trying"
 	answer=$(timeout 60 bash -l "$run/job" 2>"$run/out")
 	code=$?
-	id=$(printf '%s\n' "$answer" | sed -n 's/^\([0-9][0-9]*\)\(;.*\)\{0,1\}$/\1/p' | tail -n 1)
-	[ -n "$id" ] && printf '%s' "$id" >"$run/slurm"
-	[ -n "$id" ] || no "$(printf '%s\n' "$answer" | cat - "$run/out" | tail -n 5 | tr '\n' ' ')(exit code $code)"
-	say job "$id"
+	id=$(printf '%s\n' "$answer" | sed -n '/^[0-9][0-9]*\(;.*\)\{0,1\}$/p' | tail -n 1)
+	words=$(printf '%s\n' "$answer" | cat - "$run/out" | tail -n 5 | tr '\n' ' ')
+	case $id in
+	*\;*)
+		# Its number means nothing to the cluster that is asked about it from now on.
+		scancel -M "${id#*;}" "${id%%;*}" >"$run/out" 2>&1 && words= || words="; scancel failed: $(cat "$run/out")"
+		refuse "job ${id%%;*} went to another cluster, ${id#*;}, and was cancelled there$words"
+		;;
+	'')
+		# The controller may have taken a job although its answer came too late.
+		case "$code $words" in
+		124\ * | *"timed out"*) say lost ;;
+		*) refuse "$words(exit code $code)" ;;
+		esac
+		;;
+	*)
+		printf '%s' "$id" >"$run/slurm"
+		say job "$id"
+		;;
+	esac
 	;;
 submitted)
 	found
 	report
 	if [ -s "$run/slurm" ]; then
 		say job "$(cat "$run/slurm")"
+	elif [ -s "$run/refused" ]; then
+		say refused "$(cat "$run/refused")"
 	elif elsewhere || [ ! -s "$run/trying" ] || kill -0 "$(cat "$run/trying")" 2>/dev/null; then
 		no "it is only just being submitted"
 	else

@@ -21,6 +21,7 @@
       "added", "ahead", "behind", "branch", "changed", "commit", "conflicts", "deleted", "linked", "name", "staged", "untracked"
     ],
     "github.status": ["again_secs", "reading"],
+    "machines.status": ["again_secs", "machines", "work"],
     "history.list": ["entries", "root"],
     "history.record": ["entry", "files", "tree"],
     "history.show": ["files", "left_out", "text", "total"],
@@ -50,6 +51,15 @@
   "pull": [
     "base", "checks", "commit", "here", "merge", "merged_as", "number", "remarked_at", "repo", "review", "state", "title",
     "unresolved", "url"
+  ],
+  "machine": ["last", "name", "network", "notes", "role", "scheduler", "state", "until", "uses"],
+  "work": [
+    "changed", "changed_there", "command", "commit", "computer", "directory", "head", "id", "machine", "place", "progress", "project",
+    "seen_at", "slurm", "started_at"
+  ],
+  "job": [
+    "account", "cpus", "directory", "elapsed", "exit", "gpus", "id", "limit", "memory", "name", "nodes", "output", "partition",
+    "reason", "state", "submitted_at", "task"
   ],
   "error": ["code", "data", "message"],
   "run_status": ["queued", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"],

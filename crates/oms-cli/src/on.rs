@@ -41,7 +41,8 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             command,
         } => {
             let line = match &command[..] {
-                [line] => line.clone(),
+                // `sbatch` gets words, never a line that could hold another command.
+                [line] if !submit => line.clone(),
                 words => words
                     .iter()
                     .map(|w| remote::sh(w))

@@ -1,6 +1,9 @@
 //! Commands on another machine, which is a directory behind a stand-in for `ssh`.
-use crate::rig::{Rig, alive, eventually};
-use serde_json::Value;
+use crate::{
+    rig::{Rig, alive, eventually},
+    workers::{contract, keys, names},
+};
+use serde_json::{Value, json};
 use std::{fs, os::unix::fs::symlink, path::Path, process::Output};
 
 fn rig() -> Rig {
@@ -319,7 +322,21 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
     );
     assert!(!rig.read("far/slurm/calls").contains("release 102"));
     let wrong = submit(&["--", "--broken", "job.sh"]);
-    assert!(err(&wrong).contains("no such partition"), "{wrong:?}");
+    let text = err(&wrong);
+    assert!(
+        text.contains("no such partition") && !text.contains("looking again"),
+        "{text}"
+    );
+    let slow = submit(&["--", "--slow", "job.sh"]);
+    assert!(
+        err(&slow).contains("see with squeue whether it is there"),
+        "{slow:?}"
+    );
+    let far = submit(&["--", "--clusters=other", "--time=1:00:00", "far.sh"]);
+    assert!(
+        err(&far).contains("went to another cluster, other, and was cancelled there\n"),
+        "{far:?}"
+    );
 
     // The answer is lost on the way: the job is looked up, not submitted again.
     let before = rig.read("far/slurm/calls").matches("sbatch").count();
@@ -333,6 +350,60 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
         rig.read("far/slurm/calls").matches("sbatch").count(),
         before + 1
     );
+    // Nobody can check it: it stays on hold, and is not sent a second time.
+    rig.put(
+        "far/slurm/fail.squeue",
+        "slurm_load_jobs error: Unable to contact slurm controller\n",
+    );
+    let held = submit(&["--", "--time=3:00:00", "other.sh"]);
+    assert!(
+        err(&held).contains("is on hold, as nobody could check it"),
+        "{held:?}"
+    );
+    let twin = submit(&["--", "--time=3:00:00", "other.sh"]);
+    assert!(
+        err(&twin).contains("the same job was submitted as m"),
+        "{twin:?}"
+    );
+    fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    let calls = rig.read("far/slurm/calls");
+    assert_eq!(calls.matches("other.sh").count(), 1);
+    // `attach` makes up for the check.
+    let records = rig.json(&["machines"])["running"].clone();
+    let mut records = records.as_array().unwrap().iter();
+    let record = records.find(|r| r["slurm"]["held"] == true).unwrap();
+    let job = record["slurm"]["job"].as_str().unwrap();
+    assert!(!calls.contains(&format!("release {job}")));
+    let mut wait = rig.command();
+    let mut wait = wait
+        .args(["attach", record["id"].as_str().unwrap()])
+        .spawn()
+        .unwrap();
+    eventually("it is released", || {
+        rig.read("far/slurm/calls")
+            .contains(&format!("release {job}"))
+    });
+    wait.kill().unwrap();
+    wait.wait().unwrap();
+
+    // Another way to Slurm, another account, and a machine whose time is over.
+    let words = ["on", "lab", "--", "cd x && sbatch job.sh"];
+    assert!(err(&rig.cli(&words)).contains("jobs go there with --submit"));
+    let limits = "scheduler = \"slurm\"\n[machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n";
+    rig.config(&format!("[machines.lab]\n{limits}account = \"mine\""));
+    let other = submit(&["--", "--time=1:00:00", "third.sh"]);
+    assert!(
+        err(&other).contains("not charged to account mine"),
+        "{other:?}"
+    );
+    let before = connections(&rig);
+    rig.config(&format!("[machines.lab]\nuntil = \"2020-01-01\"\n{limits}"));
+    let late = submit(&["--", "--time=1:00:00", "fourth.sh"]);
+    assert!(
+        err(&late).contains("its use ended on 2020-01-01"),
+        "{late:?}"
+    );
+    assert_eq!(connections(&rig), before);
 }
 
 #[test]
@@ -369,9 +440,22 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     set(&rig, "101", 1, "RUNNING");
     eventually("it runs", || job()["state"] == "RUNNING");
     assert_eq!(job()["rows"][0]["gpus"], 1);
+    let mut server = rig.serve();
+    let shown = json!({"cwd": rig.repo, "refresh": true});
+    let shown = server.call("machines.status", shown).unwrap();
+    let work = &shown["work"][0];
+    let parts = [("machine", &shown["machines"][0]), ("work", work)];
+    for (name, part) in parts
+        .into_iter()
+        .chain([("job", &work["slurm"]["rows"][0])])
+    {
+        assert_eq!(keys(part), names(&contract()[name]), "{name}");
+    }
+    assert_eq!(shown["again_secs"], 120);
+    drop(server);
     // The cluster does not answer, and later has forgotten the job.
     rig.put(
-        "far/slurm/fail",
+        "far/slurm/fail.squeue",
         "slurm_load_jobs error: Unable to contact slurm controller\n",
     );
     let looks = || rig.read("far/slurm/calls").matches("squeue").count();
@@ -384,7 +468,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     set(&rig, "101", 1, "FAILED");
     set(&rig, "101", 5, "3:0");
     rig.put("far/slurm/101.gone", "");
-    fs::remove_file(rig.home.join("far/slurm/fail")).unwrap();
+    fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
     first.kill().unwrap();
     first.wait().unwrap();
     let done = wait().wait_with_output().unwrap();

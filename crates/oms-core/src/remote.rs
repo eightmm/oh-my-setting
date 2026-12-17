@@ -53,7 +53,7 @@ const LONGEST: Duration = Duration::from_secs(14 * 24 * 3600);
 const PUSH: Duration = Duration::from_secs(1800);
 /// How long a broken connection is tried again while nothing answers.
 /// The words that end a connection as it should.
-const LAST: [&str; 6] = ["end", "need", "no", "never", "lost", "job"];
+const LAST: [&str; 7] = ["end", "need", "no", "never", "lost", "job", "refused"];
 const PATIENCE: Duration = Duration::from_secs(600);
 const MOST_BYTES: u64 = 200 << 20;
 const MOST_RECORDS: usize = 200;
@@ -61,6 +61,8 @@ const MOST_ROWS: usize = 20;
 const MOST_TEXT: usize = 4 << 20;
 /// Seconds between two looks at what lives on a machine.
 const PACE: i64 = 120;
+/// How long a display waits for an answer.
+const SOON: Duration = Duration::from_secs(8);
 /// Looks that have to agree before something uncertain counts.
 const SURE: u32 = 3;
 
@@ -487,8 +489,11 @@ pub async fn start(
                 asked.machine
             )));
         }
-        let turn = store.lock("remote/submit.lock")?;
-        _turn = Some(turn.ok_or_else(|| Failure::invalid("another submission is under way"))?);
+        _turn = Some(turn(store)?);
+    } else if machine.scheduler.is_some() && submits(asked.command) {
+        return Err(Failure::invalid(
+            "jobs go there with --submit: what follows -- is then what sbatch gets",
+        ));
     }
     let id = format!("m{:x}{:04x}", crate::now(), fresh() as u16);
     let code = match asked.within {
@@ -585,6 +590,17 @@ pub async fn start(
         vet(&link, &mut record, limits).await?;
     }
     Ok(record)
+}
+
+fn turn(store: &Store) -> Result<std::fs::File> {
+    let turn = store.lock("remote/submit.lock")?;
+    turn.ok_or_else(|| Failure::invalid("another submission is under way"))
+}
+
+/// Catches the mistake, not somebody who hides it: a command can do all the user can.
+fn submits(command: &str) -> bool {
+    let mut words = command.split(|c: char| !c.is_alphanumeric() && !"_-.".contains(c));
+    words.any(|w| ["sbatch", "srun", "salloc"].contains(&w))
 }
 
 /// Lets a job go that keeps to the user's limits, and cancels one that does not. It
@@ -775,7 +791,8 @@ fn learn(record: &mut Record, found: &Found) -> bool {
 
 /// What OMS started for a project elsewhere: all that lives, and what ended in the
 /// last day. Machines are asked only about what lives on them, seldom, and once for
-/// all sessions. Also says in how many seconds it is worth asking again.
+/// all sessions; one that takes long is heard the next time. Also says in how many
+/// seconds it is worth asking again.
 pub async fn work(
     store: &Store,
     cfg: &Config,
@@ -783,18 +800,24 @@ pub async fn work(
     now: bool,
 ) -> (Vec<Record>, Option<i64>) {
     let of = |r: &Record| r.project == project;
-    let names: std::collections::BTreeSet<_> = records(store)
-        .into_iter()
-        .filter(|r| r.live() && of(r))
-        .map(|r| r.machine)
-        .collect();
-    let mut again = None;
+    let age = if now { PACE / 6 } else { PACE };
+    let live = records(store).into_iter().filter(|r| r.live() && of(r));
+    let names: std::collections::BTreeSet<_> = live.map(|r| r.machine).collect();
+    let mut looks = Vec::new();
     for (name, machine) in names.iter().filter_map(|n| cfg.machines.get_key_value(n)) {
-        if !machine.enabled {
-            continue;
+        if machine.enabled {
+            let (store, name, machine) = (store.clone(), name.clone(), machine.clone());
+            looks.push(tokio::spawn(async move {
+                let reading = look(&Link::new(&store, &name, &machine), false, age).await;
+                reading.ok().and_then(|r| r.retry_secs()).unwrap_or(PACE)
+            }));
         }
-        let reading = look(&Link::new(store, name, machine), now, PACE).await;
-        let pause = reading.ok().and_then(|r| r.retry_secs()).unwrap_or(PACE);
+    }
+    let until = Instant::now() + SOON;
+    let mut again = None;
+    for look in looks {
+        let pause = tokio::time::timeout_at(until, look).await;
+        let pause = pause.map_or(SOON.as_secs() as i64, |p| p.unwrap_or(PACE));
         again = Some(again.map_or(pause, |a: i64| a.min(pause)));
     }
     let recent = crate::now() - 86_400;
@@ -882,6 +905,7 @@ pub async fn attach(
     if record.slurm.as_ref().is_some_and(|s| s.held) {
         let limits = machine.submit.as_ref();
         let limits = limits.ok_or_else(|| Failure::invalid("submitting is not allowed there"))?;
+        let _turn = turn(store)?;
         vet(&link, &mut record, limits).await?;
     }
     if record.slurm.is_some() {
@@ -999,6 +1023,8 @@ enum Word {
     Lost,
     Never,
     No(String),
+    /// Slurm did not take the job.
+    Not(String),
     /// The number Slurm gave.
     Job(String),
     /// How a command ended that nobody follows.
@@ -1020,6 +1046,7 @@ fn word(line: &str) -> Word {
         "lost" => Word::Lost,
         "never" => Word::Never,
         "no" => Word::No(rest.into()),
+        "refused" => Word::Not(rest.into()),
         "job" => Word::Job(rest.trim().into()),
         "run" => {
             let (id, code) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -1140,17 +1167,18 @@ async fn follow(
             (Contact::Said, Some(Word::Lost)) => {
                 record.progress = Progress::Lost;
                 if record.slurm.is_some() {
-                    return no(
-                        "sbatch left no job number; see with squeue whether the job is \
-                               there before you submit it again"
-                            .into(),
-                    );
+                    let hint = "see with squeue whether it is there before you submit it again";
+                    return no(format!("sbatch gave no job number; {hint}"));
                 }
                 return Ok(());
             }
             (Contact::Said, Some(Word::Never)) => {
                 record.progress = Progress::Never;
                 return no("it never started there".into());
+            }
+            (Contact::Said, Some(Word::Not(why))) => {
+                record.progress = Progress::Never;
+                return no(why);
             }
             (Contact::Said, Some(Word::No(why))) if start => {
                 record.progress = Progress::Never;

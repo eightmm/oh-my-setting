@@ -202,6 +202,7 @@ pub struct Submit {
     /// Any when empty.
     #[serde(default)]
     pub partitions: Vec<String>,
+    /// What every job is charged to.
     pub account: Option<String>,
 }
 
@@ -223,7 +224,7 @@ pub struct Machine {
     /// Named to commands as `$OMS_DATA` and `$OMS_SCRATCH`.
     pub data: Option<String>,
     pub scratch: Option<String>,
-    /// Lets OMS submit jobs there, within these limits. Without it, it only looks.
+    /// Lets OMS submit jobs there, within these limits. Without it, it submits none.
     pub submit: Option<Submit>,
     /// Shell lines that prepare the environment of every command.
     pub setup: Option<String>,

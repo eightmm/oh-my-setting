@@ -28,6 +28,7 @@ pub struct Job {
     pub limit: Option<u64>,
     pub submitted_at: Option<i64>,
     pub exit: Option<(i32, i32)>,
+    pub account: Option<String>,
     pub directory: String,
     pub output: Option<String>,
 }
@@ -169,6 +170,7 @@ pub fn queue(text: &str) -> Result<(Vec<Job>, usize), String> {
             limit,
             submitted,
             code,
+            account,
             reason,
             directory,
             out,
@@ -198,6 +200,7 @@ pub fn queue(text: &str) -> Result<(Vec<Job>, usize), String> {
             elapsed: plain(elapsed),
             limit: seconds(limit),
             submitted_at: submitted.parse().ok(),
+            account: known(account),
             directory: plain(directory),
             ..Job::default()
         };
@@ -277,6 +280,13 @@ pub fn beyond(limits: &Submit, id: &str, jobs: &[&Job]) -> Option<String> {
                 limits.max_hours
             ));
         }
+        if let Some(account) = limits
+            .account
+            .as_ref()
+            .filter(|a| job.account.as_ref() != Some(a))
+        {
+            return Some(format!("it is not charged to account {account}"));
+        }
         let fits = |p: &str| limits.partitions.iter().any(|l| l == p);
         if !limits.partitions.is_empty() && !job.partition.split(',').all(fits) {
             let all = limits.partitions.join(", ");
@@ -354,12 +364,12 @@ mod tests {
     #[test]
     fn rows_of_the_queue_are_read_for_what_they_say() {
         let (jobs, odd) = read(&[
-            "18~N/A~18~PENDING~gpu~1~2~cpu=2,mem=300M,node=1,billing=2,gres/gpu=2,gres/gpu:a100=2~gres/gpu:a100:2~N/A~N/A~0:00~1-02:00:00~1797000000~0:0~Resources~/work~/work/logs/%x-%j.out~name with|pipe~",
-            "24~1-3,7%2~24~PENDING~main~1~1~cpu=1,mem=10M,node=1~N/A~N/A~N/A~0:00~10:00~1797000000~0:0~JobArrayTaskLimit~/work~/work/%x-%A_%a.out~arr~",
+            "18~N/A~18~PENDING~gpu~1~2~cpu=2,mem=300M,node=1,billing=2,gres/gpu=2,gres/gpu:a100=2~gres/gpu:a100:2~N/A~N/A~0:00~1-02:00:00~1797000000~0:0~acct~Resources~/work~/work/logs/%x-%j.out~name with|pipe~",
+            "24~1-3,7%2~24~PENDING~main~1~1~cpu=1,mem=10M,node=1~N/A~N/A~N/A~0:00~10:00~1797000000~0:0~acct~JobArrayTaskLimit~/work~/work/%x-%A_%a.out~arr~",
             // A task of an array without -o: 23.11 names slurm-26.out, which does not exist.
-            "24~0~26~FAILED~main~1~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~768~NonZeroExitCode~/work~/work/slurm-26.out~arr~",
-            "9~N/A~9~RUNNING~gpu~1~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~0:0~None~/work~/work/%N.out~x~",
-            "4~N/A~4~RUNNING~gpu~1~1~cpu=1~N/A~N/A~N/A~0:28~10:00~1797000000~0:0~None~/work~/w~two",
+            "24~0~26~FAILED~main~1~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~arr~",
+            "9~N/A~9~RUNNING~gpu~1~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~0:0~acct~None~/work~/work/%N.out~x~",
+            "4~N/A~4~RUNNING~gpu~1~1~cpu=1~N/A~N/A~N/A~0:28~10:00~1797000000~0:0~acct~None~/work~/w~two",
             "lines~of one name~",
         ]);
         assert_eq!(odd, 2);

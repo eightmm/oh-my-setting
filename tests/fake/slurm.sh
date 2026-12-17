@@ -1,28 +1,28 @@
 #!/bin/sh
 # A stand-in for Slurm's programs, by the name it is called with. ~/slurm/N holds one
 # job: state, reason, GPUs, time limit, exit code, one a line. A job with a file
-# N.gone is known to the accounting only.
+# N.gone is known to the accounting only. fail.squeue makes squeue say what is in it.
 cd "$HOME/slurm" || exit 1
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
-[ ! -f fail ] || { cat fail; exit 1; }
+[ ! -f "fail.${0##*/}" ] || { cat "fail.${0##*/}"; exit 1; }
 row() {
 	{ read -r state; read -r reason; read -r gpus; read -r limit; read -r code; read -r dir; } <"$1"
 	tres=cpu=2,mem=1G,node=1,billing=2,gres/gpu=$gpus,gres/gpu:a100=$gpus
 }
 case ${0##*/} in
 sbatch)
-	gpus=0 limit=UNLIMITED
-	for a; do case $a in --gpus=*) gpus=${a#*=} ;; --time=*) limit=${a#*=} ;; --broken) echo "sbatch: error: no such partition" >&2; exit 1 ;; esac done
+	gpus=0 limit=UNLIMITED where=
+	for a; do case $a in --gpus=*) gpus=${a#*=} ;; --time=*) limit=${a#*=} ;; --clusters=*) where=";${a#*=}" ;; --slow) echo "sbatch: error: Batch job submission failed: Socket timed out on send/recv operation" >&2; exit 1 ;; --broken) echo "sbatch: error: no such partition" >&2; exit 1 ;; esac done
 	id=$(($(ls | grep -c '^[0-9]*$') + 101))
 	printf '%s\n' PENDING JobHeldUser "$gpus" "$limit" 0:0 "$OLDPWD" >$id
 	echo "a line of the login"
-	echo "$id;testcl"
+	echo "$id$where"
 	;;
 squeue)
 	for id in $(ls | grep '^[0-9]*$'); do
 		[ ! -e "$id.gone" ] || continue
 		row "$id"
-		printf '%s\037' "$id" N/A "$id" "$state" gpu 1 2 "$tres" N/A N/A N/A 0:05 "$limit" 1797000000 "$code" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
+		printf '%s\037' "$id" N/A "$id" "$state" gpu 1 2 "$tres" N/A N/A N/A 0:05 "$limit" 1797000000 "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
 		echo
 	done
 	printf 'broken\nname\n'
@@ -33,7 +33,7 @@ sacct)
 		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\0371797000000\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$code" "$dir"
 	done
 	;;
-scancel) sed -i 1s/.*/CANCELLED/ "$1" ;;
+scancel) [ "$1" != -M ] || shift 2; sed -i 1s/.*/CANCELLED/ "$1" ;;
 scontrol) sed -i 2s/.*/Priority/ "$2" ;;
 sinfo) printf 'gpu\037mixed\037gpu:a100:4\037gpu:a100:1(IDX:0)\0371-00:00:00\037\ngpu\037down*\037gpu:a100:4\037gpu:a100:0(IDX:N/A)\0371-00:00:00\037\n' ;;
 esac
