@@ -34,7 +34,16 @@ export function report(run: Run): string {
 			`Changed in an isolated copy: ${run.changed_files.join(", ").replaceAll("\t", " ")}`,
 			`Nothing is applied yet. Patch: ${run.patch}`,
 		);
-	} else if (run.mode === "write" && run.status === "succeeded") {
+		if (run.root) {
+			out.push(
+				`To adopt it: git -C '${run.root}' apply '${run.patch}'`,
+				"If that fails, nothing was changed; merge by hand from the patch.",
+			);
+		}
+	}
+	if (run.kept) {
+		out.push(`Not in a patch (Git ignores these or they are repositories): ${run.left_out.join(", ")}. Kept in ${run.kept}`);
+	} else if (!run.patch && run.action === "delegate" && run.mode === "write" && run.status === "succeeded") {
 		// Small models sometimes report an edit they never made.
 		out.push("No file was changed, whatever the report says.");
 	}

@@ -40,6 +40,9 @@ export interface Run {
 	evidence: string[];
 	changed_files: string[];
 	patch: string | null;
+	root: string | null;
+	left_out: string[];
+	kept: string | null;
 	error: Failure | null;
 	usage: { input_tokens: number; output_tokens: number; cached_tokens: number; credits?: number } | null;
 	route: string[];

@@ -8,7 +8,7 @@ const base: Run = {
 	id: "r1", action: "review", mode: "read_only", task: "check \u001b[31mthis", cwd: "/w", session: "s",
 	provider: "codex", model: "gpt-9-sol", served_model: null, effort: "high", status: "succeeded",
 	created_at: 100, started_at: 100, finished_at: 112, activity: null, summary: "All fine.",
-	findings: [], evidence: [], changed_files: [], patch: null, error: null, usage: null,
+	findings: [], evidence: [], changed_files: [], patch: null, root: null, left_out: [], kept: null, error: null, usage: null,
 	route: ["deep profile matches `sol`"], attempts: [], provider_session: null, verdict: null,
 };
 
