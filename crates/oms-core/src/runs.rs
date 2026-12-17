@@ -1022,7 +1022,9 @@ impl Manager {
     pub async fn record_turn(&self, turn: &history::Turn) -> Result<history::Recorded> {
         let looks = lock(&self.looks).clone();
         let unseen = looks.into_iter().find(|(tree, _)| *tree == turn.since);
-        let unseen = unseen.map(|(_, names)| names).unwrap_or_default();
+        // Without it a file that was only ignored would pass for a new one.
+        let (_, unseen) = unseen
+            .ok_or_else(|| Failure::invalid("the OMS core was restarted during this turn"))?;
         self.history(&turn.cwd).await?.record(turn, &unseen).await
     }
 
@@ -1045,7 +1047,7 @@ impl Manager {
     pub async fn show_change(&self, ask: &history::Request) -> Result<history::Shown> {
         let history = self.history(&ask.cwd).await?;
         let step = self.step(&history, &ask.id).await?;
-        history.show(step, Path::new(&ask.cwd), &ask.files).await
+        history.show(step, &ask.files).await
     }
 
     pub async fn revert(&self, ask: &history::Request) -> Result<history::Outcome> {

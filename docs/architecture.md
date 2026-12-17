@@ -81,13 +81,16 @@ database and no other copy of this data; V1 files are never read.
 
 `history/` lists the last 50 changes per repository: what each turn, undo or
 applied patch did to the files, as two unreferenced Git trees. Taking one back
-applies the reverse patch to the working files, all of it or nothing, so later
-edits elsewhere stay; the index, commits and refs are never written. Git drops
-such trees after about two weeks. Ignored files, untracked files over 20 MB and
-submodules are not covered; an entry names those a turn touched. Where Git
-converts line endings, a restored file gets those Git would check out. Pi takes the
-first snapshot before the first tool call that could change a file, and stops
-recording for the session if that takes over 1.5 seconds.
+merges it out of the working files, three ways, so later edits elsewhere stay.
+Every file is worked out before any is written; one conflict means no change,
+and a failure midway puts back what was written. The index, commits and refs are
+never written. Git drops such trees after about two weeks. Ignored files,
+untracked files over 20 MB, files marked skip-worktree or assume-unchanged and
+submodules are not covered; an entry names those a turn touched. A file whose
+content a Git filter drops or replaces counts as a conflict once it was edited.
+Pi takes the first snapshot before the first tool call that could change a file.
+One that fails costs that turn; one that takes over 1.5 seconds ends recording
+for the session.
 
 ## Protocol
 
