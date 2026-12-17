@@ -975,7 +975,13 @@ mod tests {
         std::fs::write(copy.path.join("skip"), "only copy\n").unwrap();
         std::fs::create_dir(copy.path.join("target")).unwrap();
         std::fs::write(copy.path.join("target/skip"), "built\n").unwrap();
+        // What a Git that was killed here leaves behind.
+        std::fs::create_dir(tmp.join("p.tmp")).unwrap();
+        for lock in ["p.index.lock", "p.tmp/index.lock", "p.tmp/check.lock"] {
+            std::fs::write(tmp.join(lock), "").unwrap();
+        }
         let change = copy.change(&patch).await.unwrap();
+        assert!(!tmp.join("p.tmp").exists());
         assert_eq!(
             change.files,
             ["M\ta", "M\tcrlf", "M\tlatin1", "A\tlong", "A\tmade"]
