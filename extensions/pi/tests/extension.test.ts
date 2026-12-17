@@ -671,7 +671,7 @@ run("the HUD follows the checks of the commit here, and hears of a push", async 
 	await until("the checks", () => /PR #5 ● CI 0\/1/.test(text()));
 	const asked = () => readFileSync(join(r.home, "gh-calls"), "utf8").split("\n").length - 1;
 	assert.equal(asked(), 1);
-	// What has nothing to do with GitHub asks nothing.
+	// What has nothing to do with GitHub asks nothing, and the core still has its answer.
 	await r.emit("tool_execution_start", { toolCallId: "a", toolName: "bash", args: { command: "echo push" } });
 	await r.emit("tool_execution_end", { toolCallId: "a", toolName: "bash" });
 	await r.emit("agent_settled", {});
@@ -684,12 +684,28 @@ run("the HUD follows the checks of the commit here, and hears of a push", async 
 	assert.equal(asked(), 2);
 	const said = body(await r.tool("oms_status", {}));
 	assert.match(said, /\nGitHub someone\/thing, checks of \w{8}: 1 failed\n {2}failed: test https:\S+\n {2}PR #5 into main: open, changes requested; A change https:\S+\n/);
-	// Another commit: its checks are not those of the old one.
+	// Another commit: its checks are not those of the old one, also while nobody knows its own.
+	const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: r.repo }).toString().trim();
+	const commit = async () => {
+		git("commit", "-qm", "n", "--allow-empty");
+		const held = join(r.home, `gh.hold-${git("rev-parse", "HEAD")}`);
+		writeFileSync(held, "");
+		const before = asked();
+		await r.emit("tool_execution_end", { toolCallId: "c", toolName: "bash" });
+		await until("the question", () => asked() > before);
+		return held;
+	};
 	answer("SUCCESS");
-	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "n", "--allow-empty"], { cwd: r.repo });
-	await r.emit("tool_execution_end", { toolCallId: "c", toolName: "bash" });
-	await until("the new commit", () => /✓ CI 1\/1/.test(text()));
-	assert.doesNotMatch(text(), /PR #5/);
+	const slow = await commit();
+	assert.doesNotMatch(text(), /CI|PR #5/);
+	answer(null);
+	const last = await commit();
+	rmSync(last);
+	await until("the newest commit", () => /● CI 0\/1/.test(text()));
+	// The answer about the one before comes now, and green.
+	rmSync(slow);
+	await new Promise((resolve) => setTimeout(resolve, 500));
+	assert.match(text(), /● CI 0\/1/);
 });
 
 for (const mode of ["print", "json"]) {

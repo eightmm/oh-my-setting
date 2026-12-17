@@ -69,7 +69,8 @@ async fn git_full(
     env: &[(&str, &Path)],
     stdin: Vec<u8>,
 ) -> Result<(String, String)> {
-    let mut vars: Vec<(String, String)> = std::env::vars()
+    let mut vars: Vec<(String, String)> = process::own_env()
+        .into_iter()
         .filter(|(k, _)| matches!(k.as_str(), "PATH" | "HOME" | "XDG_CONFIG_HOME" | "LANG"))
         .collect();
     vars.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));

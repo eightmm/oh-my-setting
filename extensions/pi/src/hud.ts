@@ -45,7 +45,8 @@ export class Hud {
 	private tick: NodeJS.Timeout | undefined;
 	private git: { timer?: NodeJS.Timeout; busy: boolean; again: boolean; next: number } = { busy: false, again: false, next: 0 };
 	/** The commit, branch and distance to the upstream that GitHub was last asked about. */
-	private hosted: { at?: string; timer?: NodeJS.Timeout } = {};
+	/** What GitHub was asked about last, and how often. */
+	private hosted: { at?: string; ahead?: number | null; turn: number; timer?: NodeJS.Timeout } = { turn: 0 };
 	/** Failures from before this time were there when the user last spoke. */
 	private asked = 0;
 	private resizing: NodeJS.Timeout | undefined;
@@ -99,7 +100,7 @@ export class Hud {
 		clearTimeout(this.git.timer);
 		clearTimeout(this.resizing);
 		clearTimeout(this.hosted.timer);
-		this.hosted = {};
+		this.hosted = { turn: 0 };
 		this.tick = this.git.timer = undefined;
 		process.stdout.off("resize", this.resized);
 		this.ctx?.ui.setWidget("oms-hud", undefined);
@@ -263,13 +264,17 @@ export class Hud {
 			this.view.git = null;
 		}
 		this.git.busy = false;
-		// A commit, another branch, or a push from wherever.
 		const { commit, branch, ahead } = this.view.git ?? {};
-		const at = commit && JSON.stringify([commit, branch, ahead]);
-		if (at && at !== this.hosted.at) {
-			this.hosted.at = at;
-			void this.remote(true);
+		const at = commit && JSON.stringify([commit, branch]);
+		if (at !== this.hosted.at) {
+			// The light of one commit says nothing about another.
+			clearTimeout(this.hosted.timer);
+			this.hosted = { turn: 0, ...(at ? { at } : {}) };
+			this.view.hosted = undefined;
 		}
+		// New here, or a push from wherever.
+		if (at && (!this.hosted.turn || ahead !== this.hosted.ahead)) void this.remote(true);
+		this.hosted.ahead = ahead;
 		// Where this is slow it takes a tenth of the time at most.
 		this.git.next = Date.now() + 10 * (Date.now() - began);
 		if (this.git.again) this.touched();
@@ -280,10 +285,10 @@ export class Hud {
 	private async remote(refresh: boolean): Promise<void> {
 		const { ctx, hosted } = this;
 		if (!ctx) return;
-		clearTimeout(hosted.timer);
+		const turn = ++hosted.turn;
 		const reply = await this.host.core.call("github.status", { cwd: ctx.cwd, refresh }).catch(() => undefined);
-		// Another session or a newer question took over.
-		if (this.hosted !== hosted || !reply) return;
+		// It answers for a commit that is not here any more, or a newer question is under way.
+		if (this.hosted !== hosted || hosted.turn !== turn || !reply) return;
 		this.view.hosted = reply.reading?.value;
 		clearTimeout(hosted.timer);
 		if (reply.again_secs) hosted.timer = setTimeout(() => void this.remote(false), reply.again_secs * 1000).unref();
@@ -323,7 +328,7 @@ export class Hud {
 			void this.limits();
 			this.touched();
 			// The core answers from what it has, unless that is old.
-			if (this.view.hosted) void this.remote(false);
+			if (this.hosted.at) void this.remote(false);
 		});
 		pi.on("user_bash", () => {
 			setTimeout(() => this.touched(), 2000).unref();

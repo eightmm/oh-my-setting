@@ -415,15 +415,16 @@ impl Server {
             }
             "github.status" => {
                 let p: Hosted = parse(params)?;
-                let cwd = Path::new(&p.cwd);
-                let found = github::status(&manager.store, cwd, p.refresh).await?;
-                let again = found
-                    .as_ref()
-                    .and_then(|r| r.value.as_ref()?.again(crate::now()));
-                let found = found.map(
-                    |r| json!({"observed_at": r.observed_at, "value": r.value, "error": r.error}),
-                );
-                json!({"reading": found, "again_secs": again})
+                let Some(here) = github::here(Path::new(&p.cwd)).await? else {
+                    return Ok(json!({"reading": null, "again_secs": null}));
+                };
+                let r = github::status(&manager.store, &here, p.refresh).await?;
+                let again = r.retry_secs();
+                let again = again.or_else(|| r.value.as_ref()?.again(crate::now()));
+                json!({
+                    "reading": {"observed_at": r.observed_at, "value": r.value, "error": r.error},
+                    "again_secs": again
+                })
             }
             "history.list" => {
                 let p: Place = parse(params)?;

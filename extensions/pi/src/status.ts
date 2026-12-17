@@ -46,7 +46,7 @@ export function hosted(reading: Reading<Hosted> | null): string[] {
 	const { checks: c, pull } = on;
 	const counts = (["passed", "failed", "pending", "cancelled", "skipped"] as const).filter((key) => c[key]).map((key) => `${c[key]} ${key}`);
 	if (c.unseen) counts.push(`${c.unseen} not looked at`);
-	const here = `checks of ${on.commit.slice(0, 8)}: ${on.pushed ? counts.join(", ") || "none" : "not pushed yet"}`;
+	const here = `checks of ${on.commit.slice(0, 8)}: ${on.pushed_at ? counts.join(", ") || "none" : "not pushed yet"}`;
 	const bad = c.bad.map((b) => `  ${b.state}: ${oneLine(b.name, 80)} ${oneLine(b.url ?? "", 200)}`);
 	const lines = [...problem, `GitHub ${oneLine(on.repo, 100)}, ${here}`, ...bad];
 	if (pull) {

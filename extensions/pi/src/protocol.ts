@@ -170,11 +170,12 @@ export type CheckState = "passed" | "failed" | "pending" | "cancelled" | "skippe
 export interface Hosted {
 	repo: string;
 	commit: string;
-	committed_at: number;
-	/** False while GitHub does not know this commit. */
-	pushed: boolean;
+	/** When it was first seen on GitHub; null while it is not there. */
+	pushed_at: number | null;
 	checks: { state: CheckState; passed: number; failed: number; pending: number; cancelled: number; skipped: number; unseen: number; bad: Check[] };
 	pull: {
+		/** Work in a fork has its pull request elsewhere. */
+		repo: string;
 		number: number;
 		title: string;
 		url: string;
@@ -187,7 +188,8 @@ export interface Hosted {
 		checks: CheckState;
 		review: "approved" | "changes_requested" | "review_required" | null;
 		unresolved: number;
-		reviews: number;
+		/** When somebody else last reviewed, or a person commented. */
+		remarked_at: string | null;
 		merge: string | null;
 		merged_as: string | null;
 	} | null;

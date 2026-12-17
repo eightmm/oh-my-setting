@@ -50,18 +50,32 @@ run("commands that end together share one message; success alone starts no turn"
 run("after a push the model hears once how to wait for the checks", async (r) => {
 	const result = (command: string, more: object = {}) =>
 		r.emit("tool_result", { toolName: "bash", toolCallId: "t", input: { command }, content: [{ type: "text", text: "ok" }], details: undefined, isError: false, ...more });
-	assert.equal(await result("git push"), undefined, "not on GitHub");
+	const said = (text: string) => ({ content: [{ type: "text", text }] });
+	const pushed = said("ok\nTo https://github.com/someone/thing.git\n   1a2b3c4..5d6e7f8  x -> x");
+	assert.equal(await result("git push", pushed), undefined, "not on GitHub");
 	onGitHub(r)(null);
-	const told = await result("cargo test && git -C . push -u origin x");
+	const told = await result("cargo test && git -C . push -u origin x", pushed);
 	assert.equal(told.content.length, 2);
 	assert.match(told.content[1].text, /`oms-v2 ci` with background: true/);
-	assert.match((await result("gh pr create --fill")).content[1].text, /oms-v2 ci/);
-	for (const other of ["git status", "git stash push", "gh pr view", "echo done", "git push && oms-v2 ci"]) assert.equal(await result(other), undefined, other);
-	assert.equal(await result("git push", { isError: true }), undefined);
-	assert.equal(await result("git push", { content: [{ type: "text", text: "Everything up-to-date" }] }), undefined);
+	assert.match((await result("gh pr create --fill", said("https://github.com/someone/thing/pull/5"))).content[1].text, /oms-v2 ci/);
+	for (const other of ["git status", "git stash push", "git push && oms-v2 ci", "git push --dry-run"]) assert.equal(await result(other, pushed), undefined, other);
+	assert.equal(await result("git push", { ...pushed, isError: true }), undefined);
+	for (const text of ["Everything up-to-date", "To https://github.com/someone/thing.git\n - [deleted]         old", "To https://github.com/someone/else.git\n   1a2b3c4..5d6e7f8  x -> x"]) {
+		assert.equal(await result("git push", said(text)), undefined, text);
+	}
+	// Long output is shortened although GitHub does not answer.
+	execFileSync("git", ["checkout", "-qb", "slow"], { cwd: r.repo });
+	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "n", "--allow-empty"], { cwd: r.repo });
+	const held = join(r.home, `gh.hold-${execFileSync("git", ["rev-parse", "HEAD"], { cwd: r.repo }).toString().trim()}`);
+	writeFileSync(held, "");
+	const long = Array.from({ length: 900 }, (_, n) => `test tests::case_${n} ... ok`).join("\n");
+	const short = await result("cargo test && git push", said(`${long}\n${pushed.content[0]?.text}`));
+	rmSync(held);
+	assert.equal(short.content.length, 1);
+	assert.match(short.content[0].text, /routine lines are left out/);
 	writeFileSync(join(r.home, "gh.fail"), "4 gh auth login");
 	execFileSync("git", ["checkout", "-qb", "other"], { cwd: r.repo });
-	assert.equal(await result("git push"), undefined, "without a login the advice would not work");
+	assert.equal(await result("git push", pushed), undefined, "without a login the advice would not work");
 });
 
 run("a failure wakes the model, and so does a success it waits for", async (r) => {

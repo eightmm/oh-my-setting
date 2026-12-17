@@ -172,10 +172,18 @@ impl Store {
 
     /// Makes `me` the run that does this work from now on, and names the one before.
     pub fn take_over(&self, work: &[&str], me: &str) -> Result<Option<String>> {
-        let file = self.cache().join(crate::cache::name("work", work));
-        let old = fs::read_to_string(&file).ok().filter(|old| old != me);
-        write_atomic(&file, me.as_bytes())?;
+        let old = self.recall("work", work).filter(|old| old != me);
+        self.remember("work", work, me)?;
         Ok(old.filter(|old| self.checked(old).is_ok()))
+    }
+
+    /// One word about something, for every process of this user.
+    pub fn remember(&self, kind: &str, about: &[&str], word: &str) -> Result<()> {
+        let file = self.cache().join(crate::cache::name(kind, about));
+        write_atomic(&file, word.as_bytes())
+    }
+    pub fn recall(&self, kind: &str, about: &[&str]) -> Option<String> {
+        fs::read_to_string(self.cache().join(crate::cache::name(kind, about))).ok()
     }
 
     /// Readings that all cores of this user share.

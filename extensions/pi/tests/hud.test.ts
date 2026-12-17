@@ -25,9 +25,9 @@ const git = (extra: Partial<GitState> = {}): GitState => ({
 });
 
 const github = (checks: Partial<Hosted["checks"]> = {}, pull?: Partial<NonNullable<Hosted["pull"]>>): Hosted => ({
-	repo: "someone/thing", commit: "abc1234def", committed_at: now, pushed: true,
+	repo: "someone/thing", commit: "abc1234def", pushed_at: now,
 	checks: { state: "passed", passed: 12, failed: 0, pending: 0, cancelled: 0, skipped: 0, unseen: 0, bad: [], ...checks },
-	pull: pull ? { number: 142, title: "t", url: "u", state: "open", base: "main", commit: "abc1234def", here: true, checks: "passed", review: null, unresolved: 0, reviews: 0, merge: "clean", merged_as: null, ...pull } : null,
+	pull: pull ? { repo: "someone/thing", number: 142, title: "t", url: "u", state: "open", base: "main", commit: "abc1234def", here: true, checks: "passed", review: null, unresolved: 0, remarked_at: null, merge: "clean", merged_as: null, ...pull } : null,
 });
 
 const run = (n: number, extra: Partial<Run> = {}): Run =>
@@ -174,13 +174,13 @@ test("a green light is shown for the commit here only, and nothing without check
 		[undefined, ""],
 		[null, ""],
 		[github({ state: "no_checks", passed: 0 }), ""],
-		[{ ...github({ state: "unknown", passed: 0 }), pushed: false }, ""],
+		[{ ...github({ state: "unknown", passed: 0 }), pushed_at: null }, ""],
 		[github(), "✓ CI 12/12"],
 		[github({ state: "pending", passed: 3, pending: 9 }, {}), "PR #142 ● CI 3/12"],
 		[github({ state: "failed", failed: 1, pending: 2 }), "✗ CI 1 failed, 2 pending"],
 		[github({ state: "cancelled", cancelled: 1 }), "■ CI 1 cancelled"],
 		[github({ state: "no_checks", passed: 0 }, {}), "PR #142 no checks"],
-		[{ ...github({ state: "unknown", passed: 0 }, { here: false, commit: "999888777666" }), pushed: false }, "PR #142 at 99988877, not here"],
+		[{ ...github({ state: "unknown", passed: 0 }, { here: false, commit: "999888777666" }), pushed_at: null }, "PR #142 at 99988877, not here"],
 		[github({}, { review: "approved", unresolved: 1 }), "PR #142 ✓ CI 12/12 approved 1 open remark"],
 		[github({}, { state: "merged", unresolved: 3, merge: "dirty" }), "PR #142 merged ✓ CI 12/12"],
 		[github({}, { state: "draft", review: "changes_requested", merge: "dirty" }), "PR #142 draft ✓ CI 12/12 changes requested conflicts with main"],

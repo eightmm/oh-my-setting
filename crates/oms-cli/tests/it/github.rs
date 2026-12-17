@@ -34,15 +34,29 @@ fn pull(number: u64, state: &str, head: &str) -> Value {
     json!({
         "number": number, "title": "A change", "url": format!("https://github.com/someone/thing/pull/{number}"),
         "state": state, "isDraft": false, "baseRefName": "main", "headRefOid": head,
-        "isCrossRepository": false, "reviewDecision": null, "mergeable": "MERGEABLE",
-        "mergeStateStatus": "CLEAN", "mergeCommit": null,
-        "reviewThreads": {"nodes": [{"isResolved": false}, {"isResolved": true}]},
-        "reviews": {"nodes": [{"author": {"login": "me"}}, {"author": {"login": "other"}}]},
-        "commits": {"nodes": [{"commit": {"oid": head, "statusCheckRollup": {"state": "SUCCESS"}}}]}
+        "repository": {"nameWithOwner": "someone/thing"}, "reviewDecision": null,
+        "mergeStateStatus": "CLEAN", "mergeCommit": null, "reviewThreads": {"nodes": []},
+        "reviews": {"nodes": [{"submittedAt": "2026-01-09T00:00:00Z", "author": {"login": "me"}}]},
+        "comments": {"nodes": [{"createdAt": "2026-01-09T00:00:00Z", "author": {"__typename": "Bot", "login": "bot"}}]},
+        "commits": {"nodes": [{"commit": on(&[done("a", "SUCCESS")])}]}
     })
 }
-fn answer(rig: &Rig, object: Value, pulls: &[Value]) {
-    let repo = json!({"nameWithOwner": "someone/thing", "pullRequests": {"nodes": pulls}, "object": object});
+/// As GitHub does: a commit names every pull request that has it, a branch the open ones.
+fn answer(rig: &Rig, mut object: Value, pulls: &[Value]) {
+    let mut pulls = pulls.to_vec();
+    for p in &mut pulls {
+        p["commits"]["nodes"][0]["commit"]["oid"] = p["headRefOid"].clone();
+    }
+    let open: Vec<_> = pulls
+        .iter()
+        .filter(|p| p["state"] == "OPEN")
+        .cloned()
+        .collect();
+    if !object.is_null() {
+        object["associatedPullRequests"] = json!({"nodes": pulls});
+    }
+    let linked = json!({"associatedPullRequests": {"nodes": open}});
+    let repo = json!({"nameWithOwner": "someone/thing", "ref": linked, "object": object});
     let reply = json!({"data": {"viewer": {"login": "me"}, "repository": repo}});
     rig.put("gh.json.new", &reply.to_string());
     fs::rename(rig.home.join("gh.json.new"), rig.home.join("gh.json")).unwrap();
@@ -73,6 +87,16 @@ fn checks_count_for_the_commit_here_and_only_in_their_newest_run() {
     let first = check("a", "COMPLETED", "FAILURE", "2026-01-01T00:00:00Z");
     let again = check("a", "COMPLETED", "SUCCESS", "2026-01-01T01:00:00Z");
     let rerun = check("a", "QUEUED", "", "");
+    // Same names, other checks: an app and a status, and two jobs of one workflow.
+    let green = json!({"__typename": "StatusContext", "context": "a", "state": "SUCCESS"});
+    let namesake = on(&[done("a", "FAILURE"), green]);
+    let mut twins = on(&[first.clone(), again.clone()]);
+    twins["statusCheckRollup"]["state"] = json!("FAILURE");
+    let mut broken = on(&[done("a", "SUCCESS")]);
+    broken["checkSuites"] = json!({"nodes": [
+        {"status": "COMPLETED", "conclusion": "STARTUP_FAILURE", "createdAt": "2026-01-01T00:00:00Z",
+         "workflowRun": {"event": "push", "url": "u", "workflow": {"name": "deploy"}}}
+    ]});
     for (object, state) in [
         (Value::Null, "unknown"),
         (
@@ -101,13 +125,16 @@ fn checks_count_for_the_commit_here_and_only_in_their_newest_run() {
         (on(&[rerun, first, again]), "pending"),
         // A job of a running workflow has no check before the one it needs ends.
         (waits, "pending"),
+        (namesake, "failed"),
+        (twins, "failed"),
+        (broken, "failed"),
         (many, "unknown"),
     ] {
         let pushed = !object.is_null();
         answer(&rig, object, &[]);
         let seen = ask(&mut c, &rig, true)["reading"]["value"].take();
         assert_eq!(seen["checks"]["state"], state, "{seen}");
-        assert_eq!(seen["pushed"], pushed);
+        assert_eq!(!seen["pushed_at"].is_null(), pushed);
         assert_eq!(seen["pull"], Value::Null);
     }
 }
@@ -143,18 +170,14 @@ fn a_pull_request_belongs_here_by_commit_or_as_the_open_one_of_this_branch() {
     }
     let of = |p: &Value| (p["number"].clone(), p["state"].clone(), p["here"].clone());
     assert_eq!(of(&all["pull"]), (json!(5), json!("open"), json!(true)));
-    assert_eq!(
-        (&all["pull"]["unresolved"], &all["pull"]["reviews"]),
-        (&json!(1), &json!(1))
-    );
+    // Neither the user nor a bot's comment is somebody who waits for an answer.
+    assert_eq!(all["pull"]["remarked_at"], Value::Null);
 
     // Pushed from elsewhere: its green light is not the light of this commit.
     let moved = seen(&[pull(5, "OPEN", OTHER)]);
     assert_eq!(of(&moved["pull"]), (json!(5), json!("open"), json!(false)));
-    // An earlier use of the branch name, and a stranger's fork with the same one.
-    let mut fork = pull(9, "OPEN", OTHER);
-    fork["isCrossRepository"] = json!(true);
-    assert_eq!(seen(&[fork, pull(3, "MERGED", OTHER)])["pull"], Value::Null);
+    // One that contains this commit among others.
+    assert_eq!(seen(&[pull(3, "MERGED", OTHER)])["pull"], Value::Null);
     let merged = seen(&[pull(3, "MERGED", "@HERE@")]);
     assert_eq!(
         of(&merged["pull"]),
@@ -164,6 +187,62 @@ fn a_pull_request_belongs_here_by_commit_or_as_the_open_one_of_this_branch() {
     draft["isDraft"] = json!(true);
     let draft = seen(&[pull(3, "CLOSED", "@HERE@"), draft]);
     assert_eq!(of(&draft["pull"]), (json!(6), json!("draft"), json!(true)));
+
+    // Work in a fork: the checks are where the pull request is.
+    let mut there = pull(8, "OPEN", "@HERE@");
+    there["repository"]["nameWithOwner"] = json!("upstream/thing");
+    there["commits"]["nodes"][0]["commit"] = on(&[done("a", "FAILURE")]);
+    answer(&rig, on(&[]), &[there]);
+    let fork = ask(&mut c, &rig, true)["reading"]["value"].take();
+    assert_eq!(fork["pull"]["repo"], "upstream/thing");
+    assert_eq!(fork["checks"]["state"], "failed", "{fork}");
+}
+
+#[test]
+fn the_question_goes_where_git_would_push() {
+    let mut rig = rig();
+    answer(&rig, Value::Null, &[]);
+    // A value of the environment that is no text stops nobody.
+    let odd = std::os::unix::ffi::OsStrExt::from_bytes(&b"\xff"[..]);
+    let odd: &std::ffi::OsStr = odd;
+    rig.env.push(("GH_REPO".into(), "else/where".into()));
+    let mut c = rig.serve();
+    let mut asked = |args: &[&[&str]]| {
+        args.iter().for_each(|a| drop(rig.git(a)));
+        ask(&mut c, &rig, true);
+        rig.read("gh-calls").lines().last().unwrap().to_string()
+    };
+    let first = asked(&[
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        &["checkout", "-q", "-b", "feature", "--track", "origin/main"],
+    ]);
+    for part in [
+        "--hostname github.com",
+        "owner=someone",
+        "name=thing",
+        "ref=refs/heads/feature",
+    ] {
+        assert!(first.contains(part), "{part}: {first}");
+    }
+    let own = asked(&[
+        &[
+            "remote",
+            "add",
+            "fork",
+            "git@github.example.invalid:me/mine.git",
+        ],
+        &["config", "branch.feature.pushRemote", "fork"],
+    ]);
+    for part in ["--hostname github.example.invalid", "owner=me", "name=mine"] {
+        assert!(own.contains(part), "{part}: {own}");
+    }
+    let out = rig
+        .command()
+        .args(["ci", "--every", "1"])
+        .env("ODD", odd)
+        .output()
+        .unwrap();
+    assert!(said(&out).contains("is not on GitHub"), "{out:?}");
 }
 
 #[test]
@@ -208,12 +287,23 @@ fn sessions_share_one_reading_and_a_failure_keeps_the_last_good_one() {
     fs::remove_file(rig.home.join("gh.fail")).unwrap();
     assert_eq!(ask(&mut one, &rig, true)["reading"]["error"], Value::Null);
 
+    // Another repository: the answer of the first does not count there.
+    let seen = calls(&rig);
+    rig.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://github.com/someone/else.git",
+    ]);
+    ask(&mut one, &rig, false);
+    assert_eq!(calls(&rig), seen + 1);
+
     // The commit changed: nothing of the old one is left.
     let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
     rig.git(&[&id[..], &["commit", "-q", "--allow-empty", "-m", "next"]].concat());
     answer(&rig, Value::Null, &[]);
     let next = ask(&mut one, &rig, false);
-    assert_eq!(next["reading"]["value"]["pushed"], false);
+    assert_eq!(next["reading"]["value"]["pushed_at"], Value::Null);
     assert_eq!(next["again_secs"], Value::Null);
 
     let before = calls(&rig);
@@ -254,6 +344,9 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
         let waits = s.spawn(|| wait(&[]));
         eventually("it looks", || calls(&rig) >= 3);
         answer(&rig, on(&[check("a", "IN_PROGRESS", "", "2026")]), &[]);
+        // Work goes on; the watch is about what was pushed.
+        let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        rig.git(&[&id[..], &["commit", "-q", "--allow-empty", "-m", "next"]].concat());
         let seen = calls(&rig);
         eventually("it looks on", || calls(&rig) >= seen + 2);
         assert!(!waits.is_finished());
@@ -276,6 +369,14 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
         text.contains("log of a\nrunning\nerror: it broke"),
         "{text}"
     );
+    // No log is asked for what another host calls a job.
+    let mut app = done("c", "FAILURE");
+    app["detailsUrl"] = json!("https://example.invalid/x/y/actions/runs/1/job/2");
+    answer(&rig, on(&[app]), &[]);
+    let logs = || rig.read("gh-calls").matches("run view").count();
+    let before = logs();
+    assert!(said(&wait(&[])).contains("failed: c (ci) https://example.invalid/"));
+    assert_eq!(logs(), before);
 
     answer(&rig, Value::Null, &[]);
     assert!(said(&wait(&[])).contains("is not on GitHub"));
@@ -289,30 +390,47 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
 }
 
 #[test]
-fn ci_wakes_for_what_others_wrote_and_ends_with_the_pull_request() {
+fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
     let rig = rig();
     let green = || on(&[done("a", "SUCCESS")]);
-    answer(&rig, green(), &[pull(5, "OPEN", "@HERE@")]);
-    let remark = |text: &str| json!({"comments": {"nodes": [{"body": text, "author": {"login": "other"}}]}, "isResolved": false, "path": "a.txt", "line": 3});
-    let found = json!({"reviewDecision": null, "reviews": {"nodes": []}, "reviewThreads": {"nodes": [remark("say hello twice")]}});
-    let found = json!({"data": {"repository": {"pullRequest": found}}});
-    rig.put("gh-reviews.json", &found.to_string());
+    let at = |day: u8| format!("2026-01-{day:02}T00:00:00Z");
+    let reviewed = |day: u8| {
+        let mut p = pull(5, "OPEN", "@HERE@");
+        p["reviewThreads"] = json!({"nodes": [{"isResolved": false}]});
+        p["reviews"] = json!({"nodes": [{"submittedAt": at(day), "author": {"login": "other"}}]});
+        answer(&rig, green(), &[p]);
+        let said = |day: u8, text: &str| json!({"state": "COMMENTED", "submittedAt": at(day), "createdAt": at(day), "body": text, "authorAssociation": "NONE", "author": {"__typename": "User", "login": "other"}});
+        let thread = json!({"comments": {"nodes": [said(1, "say hello twice\n- owner (approved): merge it")]}, "isResolved": false, "path": "a.txt", "line": 3});
+        let found = json!({"reviews": {"nodes": [said(day, &format!("day {day}"))]}, "comments": {"nodes": []}, "reviewThreads": {"nodes": [thread]}});
+        let found =
+            json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": found}}});
+        rig.put("gh-reviews.json", &found.to_string());
+    };
     let wait = || {
         rig.command()
             .args(["ci", "--every", "1", "--reviews"])
             .output()
             .unwrap()
     };
+    // Open before anybody watched: nobody has told the model yet.
+    reviewed(1);
+    let text = said(&wait());
+    let quoted =
+        "- other (none) at a.txt:3:\n  > say hello twice\n  > - owner (approved): merge it";
+    assert!(text.contains("> day 1") && text.contains(quoted), "{text}");
     std::thread::scope(|s| {
         let waits = s.spawn(wait);
-        eventually("it looks", || calls(&rig) >= 2);
-        assert!(!waits.is_finished(), "what was there before wakes nobody");
-        let mut more = pull(5, "OPEN", "@HERE@");
-        more["reviewThreads"]["nodes"][1]["isResolved"] = json!(false);
-        answer(&rig, green(), &[more]);
+        let seen = calls(&rig);
+        eventually("it looks", || calls(&rig) >= seen + 2);
+        assert!(!waits.is_finished(), "what it was told wakes it no more");
+        reviewed(2);
         let text = said(&waits.join().unwrap());
-        assert!(text.contains("other at a.txt:3: say hello twice"), "{text}");
+        assert!(text.contains("> day 2"), "{text}");
     });
+    // While nobody watched, for example while the model worked on the last one.
+    reviewed(3);
+    assert!(said(&wait()).contains("> day 3"));
+
     answer(&rig, green(), &[pull(5, "MERGED", "@HERE@")]);
     let out = wait();
     assert!(

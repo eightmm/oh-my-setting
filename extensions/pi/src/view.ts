@@ -136,7 +136,7 @@ export function hosted(on: Hosted | null | undefined, theme: Paint): string[] {
 	else if (state === "cancelled") out.push(theme.fg("warning", `■ CI ${cancelled} cancelled`));
 	else if (state === "passed") out.push(theme.fg("success", `✓ CI ${all}/${all}`));
 	else if (state === "skipped") out.push(theme.fg("muted", "CI skipped"));
-	else if (pull && on.pushed) out.push(theme.fg("muted", state === "no_checks" ? "no checks" : "CI unknown"));
+	else if (pull && on.pushed_at) out.push(theme.fg("muted", state === "no_checks" ? "no checks" : "CI unknown"));
 	if (!pull || pull.state === "merged" || pull.state === "closed") return out;
 	if (pull.review === "changes_requested") out.push(theme.fg("error", "changes requested"));
 	if (pull.review === "approved") out.push(theme.fg("success", "approved"));
