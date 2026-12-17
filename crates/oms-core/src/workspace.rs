@@ -31,11 +31,22 @@ const BUILD_DIRS: &[&str] = &[
     "venv",
 ];
 
-async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
+/// Options that keep a user's settings from making a patch `git apply` refuses.
+pub(crate) const PATCH: [&str; 7] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--submodule=short",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "-U3",
+];
+
+pub(crate) async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
     git_with(cwd, args, env, Vec::new()).await
 }
 
-async fn git_with(
+pub(crate) async fn git_with(
     cwd: &Path,
     args: &[&str],
     env: &[(&str, &Path)],
@@ -45,6 +56,8 @@ async fn git_with(
         .filter(|(k, _)| matches!(k.as_str(), "PATH" | "HOME" | "XDG_CONFIG_HOME" | "LANG"))
         .collect();
     vars.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+    // Some answers are read as text.
+    vars.push(("LC_ALL".into(), "C".into()));
     vars.extend(
         env.iter()
             .map(|(k, v)| (k.to_string(), v.display().to_string())),
@@ -164,7 +177,7 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
-async fn tree(root: &Path, name: &str) -> Result<String> {
+pub(crate) async fn tree(root: &Path, name: &str) -> Result<String> {
     let wanted = format!("{name}^{{tree}}");
     let args = ["rev-parse", "--verify", "-q", "--end-of-options", &wanted];
     let found = git(root, &args, &[]).await;
@@ -179,6 +192,9 @@ pub struct Changes {
     pub tree: Option<String>,
     /// What differs from `since`, apart from white space.
     pub files: Vec<Changed>,
+    /// Without `since`: what is there but not in `tree`, ignored files included.
+    #[serde(skip)]
+    pub left_out: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -192,7 +208,7 @@ pub struct Changed {
 /// What a status line shows. It reads only: not even Git's index is refreshed.
 #[derive(Debug, Default, Serialize)]
 pub struct Overview {
-    /// The repository's own name, also in a linked worktree; None outside one.
+    /// The repository's own name, also in a linked worktree; None without files of one.
     pub name: Option<String>,
     pub linked: bool,
     /// None while no branch is checked out.
@@ -204,6 +220,7 @@ pub struct Overview {
     /// Files; one can be both staged and changed again.
     pub changed: u64,
     pub staged: u64,
+    /// A new directory counts once: looking into it could take long.
     pub untracked: u64,
     pub conflicts: u64,
     /// Lines since the last commit, without untracked files.
@@ -213,21 +230,37 @@ pub struct Overview {
 
 pub async fn overview(cwd: &Path) -> Result<Overview> {
     let mut seen = Overview::default();
-    let args = ["rev-parse", "--path-format=absolute"];
-    let args = [&args[..], &["--git-dir", "--git-common-dir"]].concat();
-    let Ok(dirs) = git(cwd, &args, &[]).await else {
-        return Ok(seen);
+    let args = ["rev-parse", "--git-dir", "--git-common-dir"];
+    let dirs = match git(cwd, &args, &[]).await {
+        Ok(dirs) => dirs,
+        Err(e) if e.message.contains("not a git repository") => return Ok(seen),
+        Err(e) => return Err(e),
     };
-    let (own, common) = dirs.trim_end().split_once('\n').unwrap_or_default();
+    let args = ["rev-parse", "--is-inside-work-tree"];
+    if git(cwd, &args, &[]).await?.trim() != "true" {
+        return Ok(seen);
+    }
+    // Relative to `cwd`, and `--path-format` is missing before Git 2.31.
+    let mut dirs = dirs.lines().map(|dir| cwd.join(dir).canonicalize());
+    let (Some(Ok(own)), Some(Ok(common))) = (dirs.next(), dirs.next()) else {
+        return Err(Failure::new(
+            FailureKind::Unknown,
+            "Git names no directory of its own",
+        ));
+    };
     seen.linked = own != common;
-    let common = Path::new(common);
-    // A bare repository has no directory around it, but a name.
+    // A bare repository with worktrees has no directory around it, but a name.
     let name = match common.file_name() {
         Some(dir) if dir == ".git" => common.parent().and_then(Path::file_name),
         dir => dir,
     };
     seen.name = name.map(|n| n.to_string_lossy().into_owned());
-    let args = ["status", "--porcelain=v2", "--branch"];
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--untracked-files=normal",
+    ];
     for line in git(cwd, &args, &[]).await?.lines() {
         let mut words = line.split(' ');
         match words.next() {
@@ -280,50 +313,82 @@ pub async fn changes(cwd: &Path, since: Option<&str>, index: &Path) -> Result<Ch
     let Some(root) = root(cwd).await else {
         return Ok(Changes::default());
     };
-    let now = snapshot(&root, index).await;
-    let _ = std::fs::remove_file(index);
-    let (now, _) = now?;
-    let mut files = Vec::new();
-    if let Some(since) = since {
-        let since = tree(&root, since).await?;
-        let args = [
-            "diff",
-            "--numstat",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-w",
-            "--ignore-blank-lines",
-            &since,
-            &now,
-        ];
-        for line in git(&root, &args, &[]).await?.lines() {
-            let mut parts = line.splitn(3, '\t');
-            let mut count = || parts.next().and_then(|n| n.parse().ok());
-            let (added, deleted) = (count(), count());
-            if (added, deleted) != (Some(0), Some(0)) {
-                let path = unquote(parts.next().unwrap_or_default());
-                files.push(Changed {
-                    path: path.to_string_lossy().into_owned(),
-                    added,
-                    deleted,
-                });
-            }
+    let env = [("GIT_INDEX_FILE", index)];
+    let look = async {
+        let (now, mut left_out) = snapshot(&root, index).await?;
+        if since.is_none() {
+            let args = ["status", "--porcelain", "--ignored=matching", "-uall"];
+            let all = git(&root, &args, &env).await?;
+            left_out.extend(
+                all.lines()
+                    .filter_map(|l| Some(l.strip_prefix("!! ")?.into())),
+            );
         }
+        Ok::<_, Failure>((now, left_out))
     }
+    .await;
+    let _ = std::fs::remove_file(index);
+    let (now, left_out) = look?;
+    let files = match since {
+        Some(since) => differ(&root, &tree(&root, since).await?, &now).await?,
+        None => Vec::new(),
+    };
     Ok(Changes {
         tree: Some(now),
         files,
+        left_out,
     })
+}
+
+/// Lines a patch adds to and removes from each file.
+pub async fn counts(patch: &Path) -> Result<Vec<Changed>> {
+    let dir = patch.parent().unwrap_or(Path::new("/"));
+    // Inside a repository Git would skip the paths outside of it.
+    let env = [("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))];
+    let args = ["apply", "--numstat", &patch.display().to_string()];
+    Ok(numstat(&git(dir, &args, &env).await?).collect())
+}
+
+fn numstat(text: &str) -> impl Iterator<Item = Changed> {
+    text.lines().map(|line| {
+        let mut parts = line.splitn(3, '\t');
+        let mut count = || parts.next().and_then(|n| n.parse().ok());
+        let (added, deleted) = (count(), count());
+        let path = unquote(parts.next().unwrap_or_default());
+        Changed {
+            path: path.to_string_lossy().into_owned(),
+            added,
+            deleted,
+        }
+    })
+}
+
+/// The files in which two states differ by more than white space.
+pub(crate) async fn differ(root: &Path, since: &str, now: &str) -> Result<Vec<Changed>> {
+    let args = [
+        "diff",
+        "--numstat",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-w",
+        "--ignore-blank-lines",
+        since,
+        now,
+    ];
+    let moved = |f: &Changed| (f.added, f.deleted) != (Some(0), Some(0));
+    Ok(numstat(&git(root, &args, &[]).await?)
+        .filter(moved)
+        .collect())
 }
 
 /// Writes the files as they are now into the object store and returns the tree,
 /// with the paths that were left out.
-async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
+pub(crate) async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
     let env = [("GIT_INDEX_FILE", index)];
     // A copy of the real index knows which files did not change.
     let own = git(root, &["rev-parse", "--git-path", "index"], &[]).await?;
-    if std::fs::copy(root.join(own.trim_end()), index).is_err()
+    if copy_index(&root.join(own.trim_end()), index).is_err()
         && git(root, &["rev-parse", "--verify", "-q", "HEAD"], &[])
             .await
             .is_ok()
@@ -341,8 +406,19 @@ async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
     Ok((tree.trim().to_string(), skipped))
 }
 
+/// Git looks closer at files as new as the index. A copy with a later time would
+/// hide an edit of the same size made in the second of the last commit.
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    let time = std::fs::metadata(from)?.modified()?;
+    std::fs::File::options()
+        .write(true)
+        .open(to)?
+        .set_modified(time)
+}
+
 /// A path as Git prints it: plain, or quoted with C escapes.
-fn unquote(name: &str) -> PathBuf {
+pub(crate) fn unquote(name: &str) -> PathBuf {
     let Some(body) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
         return name.into();
     };
@@ -398,7 +474,7 @@ async fn untracked(repo: &Path, env: &[(&str, &Path)]) -> Result<(Vec<u8>, Vec<S
     }
     if total > MAX_UNTRACKED {
         return Err(Failure::invalid(format!(
-            "the untracked files add up to {} MB, too much to copy for a worker; \
+            "the untracked files add up to {} MB, too much to copy; \
              ignore or commit the large ones",
             total >> 20
         )));
@@ -499,23 +575,8 @@ impl Checkout {
         let files = git(&self.path, &names, &[]).await?;
         if !files.is_empty() {
             let output = format!("--output={}", patch.display());
-            // Every option here overrides a user setting that would make a
-            // patch `git apply` refuses.
-            let args = [
-                "diff",
-                "--cached",
-                "--binary",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--submodule=short",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-U3",
-                &output,
-                &self.base,
-            ];
-            git(&self.path, &args, &[]).await?;
+            let args = ["--cached", "--binary", &output, &self.base];
+            git(&self.path, &[&["diff"], &PATCH[..], &args].concat(), &[]).await?;
             self.check(patch).await?;
         }
         Ok(Change {
@@ -746,6 +807,8 @@ mod tests {
             "printf 'a\\nb\\n' > old; echo s > sub/s; git add .; git commit -qm i
             git switch -qc topic --track main; echo x > x; git add x; git commit -qm x
             echo c >> old; git add old; echo d >> old; git rm -q sub/s; echo n > '새 파일'
+            mkdir new; touch new/a new/b; git config status.showUntrackedFiles no
+            git clone -q --bare . ../bare
             git worktree add -q --detach ../copy",
         );
         let index = std::fs::read(repo.join(".git/index")).unwrap();
@@ -754,12 +817,13 @@ mod tests {
         assert_eq!(seen.name.as_deref(), Some("app"));
         assert_eq!(seen.branch.as_deref(), Some("topic"));
         assert_eq!((seen.ahead, seen.behind), (Some(1), Some(0)));
-        assert_eq!((seen.changed, seen.staged, seen.untracked), (2, 2, 1));
+        assert_eq!((seen.changed, seen.staged, seen.untracked), (2, 2, 2));
         assert_eq!((seen.added, seen.deleted, seen.linked), (2, 1, false));
         assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
         let copy = overview(&tmp.join("copy")).await.unwrap();
         assert_eq!((copy.name.as_deref(), copy.linked), (Some("app"), true));
         assert_eq!((copy.branch, copy.ahead), (None, None));
+        assert_eq!(overview(&tmp.join("bare")).await.unwrap().name, None);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

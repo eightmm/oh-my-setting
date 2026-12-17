@@ -53,6 +53,7 @@ impl Manager {
                 base: None,
                 accounts: Vec::new(),
                 main_provider: None,
+                paid: None,
                 session: job.session.clone(),
             })?;
             let name = job.name.as_deref().and_then(|n| n.trim().lines().next());
@@ -67,6 +68,8 @@ impl Manager {
                     key: run.id.clone(),
                     cancel,
                     done,
+                    input: None,
+                    added: Vec::new(),
                 },
             );
             run
@@ -147,6 +150,7 @@ impl Manager {
         };
         let exit = process::stream(
             spec,
+            None,
             cancelled,
             |child| {
                 if let Some(run) = self.update(id, |run| run.child = Some(child.clone())) {

@@ -48,7 +48,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 	git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "i");
 
 	const env = { ...process.env };
-	for (const key of Object.keys(env)) if (key.startsWith("XDG_") || key.startsWith("OMS_V2")) delete process.env[key];
+	for (const key of Object.keys(env)) if (key.startsWith("XDG_") || key.startsWith("OMS_V2") || key.startsWith("TMUX")) delete process.env[key];
 	process.env.HOME = home;
 	process.env.PATH = `${join(home, "bin")}:/usr/bin:/bin`;
 	process.env.OMS_V2_BIN = options.bin ?? binary;
@@ -73,8 +73,12 @@ export function rig(options: { bin?: string } = {}): Rig {
 				getRegisteredProviderConfig: () => undefined,
 				getRegisteredNativeProvider: () => undefined,
 				getProviderAuthStatus: () => ({ configured: true, source: "stored" }),
+				getAvailable: () => [],
+				find: () => undefined,
 			},
-			sessionManager: { getSessionId: () => "session-1", getSessionFile: () => undefined },
+			sessionManager: { getSessionId: () => "session-1", getSessionFile: () => undefined, buildSessionProjection: () => ({ messages: [] }) },
+			getContextUsage: () => ({ tokens: 45_000, contextWindow: 400_000, percent: 11.25 }),
+			getSystemPrompt: () => "p".repeat(400),
 			ui: {
 				setStatus: (_key: string, value?: string) => self.status.push(value),
 				notify: (note: string) => self.notes.push(note),
@@ -122,10 +126,11 @@ export function rig(options: { bin?: string } = {}): Rig {
 		on: (event: string, handler: Any) => {
 			(handlers[event] ??= []).push(handler);
 		},
-		getAllTools: () => [{ name: "bash", sourceInfo: { source: self.bash } }],
-		getActiveTools: () => ["read", "bash", "edit", "write"],
+		getActiveTools: () => Object.keys({ bash: 1, ...self.tools }),
+		getAllTools: () => Object.values({ bash: { name: "bash" }, ...self.tools }).map((t) => ({ ...t, sourceInfo: { source: self.bash } })),
 		getSettings: () => self.settings,
 		sendMessage: (message: Any, options: Any) => self.messages.push({ message, options }),
+		sendUserMessage: (text: string) => self.notes.push(`sent ${text}`),
 	} as unknown as ExtensionAPI;
 	oms(api);
 	void self.emit("session_start");

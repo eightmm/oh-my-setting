@@ -63,6 +63,15 @@ export function allowed(main: Main, policy: MainPolicy): boolean {
 
 export const describe = (main: Main): string => `${main.model}: ${main.billing.replace("_", " ")}, ${main.why}`;
 
+/** The logins that would pass, so that nobody has to try them one by one. */
+function covered(ctx: ExtensionContext): string {
+	const { modelRegistry } = ctx;
+	const fits = (model: NonNullable<ExtensionContext["model"]>) =>
+		/^(verified_subscription|local)$/.test(inspect({ model, modelRegistry })?.billing ?? "");
+	const names = [...new Set(modelRegistry.getAvailable().filter(fits).map((m) => clean(m.provider)))];
+	return names.length ? `a model of ${names.slice(0, 5).join(", ")}` : "another model";
+}
+
 /** Stops every request Pi announces to an extension. `policy` starts the core. */
 export function guard(pi: ExtensionAPI, policy: () => Promise<MainPolicy>): void {
 	const stopped = async (ctx: ExtensionContext): Promise<Main | undefined> => {
@@ -72,7 +81,7 @@ export function guard(pi: ExtensionAPI, policy: () => Promise<MainPolicy>): void
 	};
 	const explain = (ctx: ExtensionContext, main: Main) =>
 		ctx.ui.notify(
-			`OMS did not send this: ${describe(main)}. OMS is set to subscriptions only. Pick another model with /model, ` +
+			`OMS did not send this: ${describe(main)}. OMS is set to subscriptions only. Pick ${covered(ctx)} with /model, ` +
 				`or add "${main.provider}" to allow_main_providers under [billing] in ~/.config/oms-v2/config.toml.`,
 			"error",
 		);

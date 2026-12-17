@@ -25,12 +25,18 @@ pub const METHODS: &[&str] = &[
     "agent.get",
     "agent.result",
     "agent.output",
+    "agent.patch",
+    "agent.steer",
     "agent.cancel",
     "agent.verdict",
     "job.start",
     "output.digest",
     "workspace.changes",
     "workspace.status",
+    "history.list",
+    "history.record",
+    "history.show",
+    "history.undo",
     "shutdown",
 ];
 
@@ -91,6 +97,13 @@ struct Output {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Long {
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Steer {
+    id: String,
     text: String,
 }
 
@@ -339,6 +352,14 @@ impl Server {
                 let (text, next) = manager.store.transcript(&p.id, p.offset)?;
                 json!({"text": text, "next": next})
             }
+            "agent.patch" => {
+                let p: Id = parse(params)?;
+                json!(manager.patch(&p.id).await?)
+            }
+            "agent.steer" => {
+                let p: Steer = parse(params)?;
+                json!({"run": view(&manager.steer(&p.id, &p.text)?)})
+            }
             "agent.cancel" => {
                 let p: Id = parse(params)?;
                 json!({"run": view(&manager.cancel(&p.id)?)})
@@ -366,6 +387,13 @@ impl Server {
                 let p: Place = parse(params)?;
                 json!(workspace::overview(Path::new(&p.cwd)).await?)
             }
+            "history.list" => {
+                let p: Place = parse(params)?;
+                json!(manager.history_list(&p.cwd).await?)
+            }
+            "history.record" => json!(manager.record_turn(&parse(params)?).await?),
+            "history.show" => json!(manager.show_change(&parse(params)?).await?),
+            "history.undo" => json!(manager.revert(&parse(params)?).await?),
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
     }
@@ -375,7 +403,13 @@ impl Fault {
     fn body(self) -> Value {
         match self {
             Self::Params(message) => error(-32602, &message, None),
-            Self::Failed(f) => error(-32000, &f.message, Some(json!({"kind": f.kind}))),
+            Self::Failed(f) => {
+                let mut data = json!({"kind": f.kind});
+                if let Some(paid) = &f.paid {
+                    data["paid"] = json!(paid);
+                }
+                error(-32000, &f.message, Some(data))
+            }
         }
     }
 }

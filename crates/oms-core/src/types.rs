@@ -45,6 +45,20 @@ impl FailureKind {
 pub struct Failure {
     pub kind: FailureKind,
     pub message: String,
+    /// Set when the user's consent is all that is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid: Option<Box<Paid>>,
+}
+
+/// What the user would pay for. Callers ask with it, as a request need not name
+/// the account: a follow-up names a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Paid {
+    pub account: String,
+    pub provider: String,
+    pub model: String,
+    /// `paid per use`, or how sure that is.
+    pub cost: String,
 }
 
 impl Failure {
@@ -52,6 +66,7 @@ impl Failure {
         Self {
             kind,
             message: message.into(),
+            paid: None,
         }
     }
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -182,6 +197,10 @@ pub struct RunRequest {
     /// login, also where the request names the provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<String>,
+    /// The account the user agreed to pay for in this run. Callers set it from
+    /// the user's answer only, never from what a model asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid: Option<String>,
     /// Provider id of the calling model, so a second opinion can differ from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_provider: Option<String>,

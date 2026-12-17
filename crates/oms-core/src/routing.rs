@@ -19,6 +19,15 @@ pub struct Want<'a> {
     pub main_provider: Option<&'a str>,
     /// The run continues an earlier session.
     pub resume: bool,
+    /// The account the user agreed to pay for.
+    pub paid: Option<&'a str>,
+}
+
+impl Want<'_> {
+    /// Consent belongs to a login that was named; OMS never picks a paid one.
+    fn agreed(&self) -> Option<&str> {
+        self.paid.filter(|_| self.provider.is_some())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -137,7 +146,8 @@ pub fn plan(
     for (_, choice) in ranked {
         let status = statuses.iter().find(|s| s.id == choice.provider);
         let fallback = !choices.is_empty();
-        match billing::admit(cfg, status.expect("ranked above"), &choice.model, fallback) {
+        let status = status.expect("ranked above");
+        match billing::admit(cfg, status, &choice.model, fallback, want.agreed()) {
             Ok(()) => choices.push(choice),
             Err(reason) => excluded.push(Excluded {
                 provider: choice.provider,
@@ -156,7 +166,11 @@ pub fn plan(
                     only.reason.message
                 ),
             ),
-            [only] => only.reason.clone(),
+            [only] => Failure {
+                // Nobody asked for this login, so nobody is asked to pay for it.
+                paid: only.reason.paid.clone().filter(|_| want.provider.is_some()),
+                ..only.reason.clone()
+            },
             [] => Failure::invalid("no provider is configured in `order`"),
             many => Failure::new(
                 many[0].reason.kind,
@@ -239,8 +253,9 @@ fn candidate(
     if project.denies(&status.provider, &model.id) {
         return denied(&format!(" for {}", model.id));
     }
-    billing::admit(cfg, status, &model, fallback)?;
     let effort = pick_effort(want, &model, &mut reasons)?;
+    billing::admit(cfg, status, &model, fallback, want.agreed())?;
+    reasons.extend(billing::cost(status).map(Into::into));
     reasons.extend(billing::caveat(cfg, status, &model).map(Into::into));
     Ok(Choice {
         provider: id.into(),
@@ -401,6 +416,7 @@ mod tests {
             effort: None,
             main_provider: None,
             resume: false,
+            paid: None,
         }
     }
     /// Like the manager: the named provider, or all in `order`.
@@ -441,6 +457,39 @@ mod tests {
     }
 
     #[test]
+    fn the_vendor_is_that_of_the_model_not_of_the_tool_around_it() {
+        for (model, harness, expected) in [
+            ("opus", "anthropic", Some("anthropic")),
+            ("claude-opus-9-high", "google", Some("anthropic")),
+            ("gpt-oss-9", "google", Some("openai")),
+            ("gemini-9-neon", "google", Some("google")),
+            ("openai-codex/gpt-9-sol", "multiple", Some("openai")),
+            ("google-ai-ultra/gemini-9", "multiple", Some("google")),
+            ("github-copilot/claude-9", "multiple", Some("anthropic")),
+            ("openrouter/anthropic/opus", "multiple", Some("anthropic")),
+            ("xai/grok-9", "multiple", None),
+        ] {
+            assert_eq!(vendor(model).or(vendor(harness)), expected, "{model}");
+        }
+        // Claude inside agy is no independent view for a Claude main model.
+        let mut s = all();
+        s[2].models = vec![ModelInfo::named("claude-neon")];
+        let w = Want {
+            main_provider: Some("anthropic/claude-9"),
+            effort: None,
+            ..want(Action::Review)
+        };
+        let p = go(&w, &s).unwrap();
+        assert_eq!(ids(&p), ["codex", "claude", "agy"]);
+        // Named, it is used all the same.
+        let w = Want {
+            provider: Some("claude"),
+            ..w
+        };
+        assert_eq!(ids(&go(&w, &s).unwrap()), ["claude"]);
+    }
+
+    #[test]
     fn exhausted_and_missing_providers_are_left_out_with_a_reason() {
         let mut s = all();
         s[0] = used(s[0].clone(), 100.0);
@@ -474,6 +523,28 @@ mod tests {
         cfg.billing.subscription_only = false;
         cfg.billing.allow_metered_api = true;
         let mut s = all();
+        // With the confirmation on it is no choice of OMS's own at all.
+        for billing in [Billing::Metered, Billing::Unknown] {
+            s[0].billing = billing;
+            for paid in [None, Some("codex")] {
+                let w = Want {
+                    paid,
+                    ..want(Action::Ask)
+                };
+                let go = |cfg: &Config| plan(&w, &s, cfg, &Project::default(), &|_| false);
+                assert_eq!(ids(&go(&cfg).unwrap()), ["claude", "agy"]);
+                let only = Config {
+                    order: vec!["codex".into()],
+                    ..cfg.clone()
+                };
+                let error = go(&only).unwrap_err();
+                assert_eq!(
+                    (error.kind, error.paid),
+                    (FailureKind::BillingBlocked, None)
+                );
+            }
+        }
+        cfg.billing.require_paid_confirmation = false;
         for billing in [Billing::Metered, Billing::Unknown] {
             s[0].billing = billing;
             let go = |shaky: bool| {

@@ -14,10 +14,11 @@ export function seconds(run: Run, now = Date.now() / 1000): number {
 }
 
 /** The agent, or for a job what it runs. */
-export const who = (run: Run): string =>
-	run.action === "job"
-		? (clean(run.name ?? run.task).trim().split("\n", 1)[0] ?? "").slice(0, 80)
-		: [run.provider ?? "unassigned", run.model, run.effort].filter(Boolean).join(" ");
+export const who = (run: Run): string => {
+	if (run.action === "job") return (clean(run.name ?? run.task).trim().split("\n", 1)[0] ?? "").slice(0, 80);
+	const paid = run.route.find((r) => r.endsWith("paid per use"));
+	return [run.provider ?? "unassigned", run.model, run.effort, paid].filter(Boolean).join(" ");
+};
 
 export function line(run: Run): string {
 	const note = run.error ? `${run.error.kind}: ${run.error.message}` : isLive(run) ? run.activity : run.summary;
@@ -44,8 +45,8 @@ export function facts(run: Run): string {
 		);
 		if (run.root) {
 			out.push(
-				`To adopt it: git -C '${run.root}' apply '${run.patch}'`,
-				"If that fails, nothing was changed; merge by hand from the patch.",
+				`To adopt it: oms_changes with id ${run.id} and apply, from ${run.root}.`,
+				"If it does not fit, nothing is changed; merge by hand from the patch.",
 			);
 		}
 	}
@@ -59,7 +60,7 @@ export function facts(run: Run): string {
 		if (!run.summary && !isLive(run)) out.push("It printed nothing.");
 		if (run.log) out.push(`Full output, with the same line numbers: ${run.log}`);
 	} else if (run.status === "succeeded" && !run.tools) out.push("It used no tool: it read no file and ran nothing.");
-	for (const note of run.route.filter((r) => r.startsWith("no diff"))) out.push(note);
+	for (const note of run.route.filter((r) => /^(no diff|overlap: )/.test(r))) out.push(note);
 	return clean(out.join("\n"));
 }
 
@@ -82,7 +83,7 @@ export function provider(p: Provider, notes = false): string {
 	const login = { ok: "logged in", required: "login required", unknown: "login unknown" }[p.auth];
 	const plan = p.plan ? ` (${p.plan})` : "";
 	const quota = p.quota
-		? `used ${p.quota.windows.map((w) => `${w.id} ${Math.floor(w.used_percent)}%${reset(w.resets_at)}`).join(", ")}`
+		? `left ${p.quota.windows.map((w) => `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`).join(", ")}`
 		: "quota unknown";
 	const credits = p.quota ? { disabled: ", credits off", enabled: ", account has credits", unknown: ", credits unknown" }[p.quota.overage] : "";
 	const state = { exhausted: ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
@@ -93,6 +94,12 @@ export function provider(p: Provider, notes = false): string {
 function reset(at: number | null): string {
 	const left = until(at, Date.now() / 1000);
 	return left && ` (resets in${left})`;
+}
+
+/** What is left of a window, never rounded up: the core's `billing::left`. */
+export function left(used: number): string {
+	const rest = Math.min(100, Math.max(0, 100 - used));
+	return rest > 0 && rest < 1 ? "<1%" : `${Math.floor(rest)}%`;
 }
 
 /** The time left until `at` with a leading space, or nothing when unknown. */

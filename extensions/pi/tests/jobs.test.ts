@@ -31,7 +31,7 @@ run("commands that end together share one message; success alone starts no turn"
 	const began = Date.now();
 	const ids = [await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo first done"), await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo second done")];
 	assert.ok(Date.now() - began < 2000);
-	assert.match(body(await r.tool("oms_agents", {})), /(r\w+ running job while .*\n?){2}/);
+	assert.match(body(await r.tool("oms_status", {})), /Running:\n( {2}r\w+ running job while .*\n){2}Left/);
 	await until("the footer", () => r.status.at(-1) === "oms 2 jobs");
 	writeFileSync(join(r.home, "open"), "");
 	await until("the message", () => r.messages.length > 0);
@@ -99,7 +99,7 @@ run("any part of a log can be read by its offset", async (r) => {
 run("commands go on over /new, and an end in between reaches the session that asked", async (r) => {
 	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; exit 4");
 	await r.replace("new", "session-2");
-	assert.match(body(await r.tool("oms_agents", {})), /No agent runs/);
+	assert.match(body(await r.tool("oms_status", {})), /Nothing was started in this session\.\nRunning for other sessions in this directory:\n {2}r\w+ running job while /);
 	await r.replace("resume", "session-1");
 	writeFileSync(join(r.home, "open"), "");
 	await until("the end", () => r.status.at(-1) === undefined);
@@ -110,6 +110,56 @@ run("commands go on over /new, and an end in between reaches the session that as
 	assert.equal(r.messages.length, 1);
 	assert.equal(r.messages[0]?.message.details.run.id, id);
 	assert.equal(r.messages[0]?.message.details.run.exit_code, 4);
+});
+
+run("a handoff takes along what runs and what has just ended, and tells each once", async (r) => {
+	r.ctx.sessionManager.getSessionFile = () => "/x/old.jsonl";
+	const working = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo built");
+	const early = await start(r, "echo early; exit 5");
+	// It has ended, and its message waits for company when the handoff begins.
+	await until("its end", () => /^oms while/.test(r.status.at(-1) ?? "") && r.status.some((s) => s === "oms 2 jobs"));
+	assert.equal(r.messages.length, 0);
+	await r.tool("oms_handoff", { goal: "GOAL", next: "NEXT" });
+	assert.match(body(await r.tool("oms_result", { id: early })), /exit code 5/);
+	writeFileSync(join(r.home, "open"), "");
+	await quiet();
+	assert.equal(r.messages.length, 0, "nothing goes to the session that is left");
+	let brief = "";
+	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+		await r.replace("new", "session-2");
+		const sendUserMessage = async (text: string) => {
+			brief = text;
+			await r.emit("agent_start");
+		};
+		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });
+		return { cancelled: false };
+	};
+	await r.command("handoff");
+	await until("the message", () => r.messages.length > 0);
+	await quiet();
+	assert.equal(r.messages.length, 1);
+	assert.deepEqual(new Set(r.messages[0]?.message.details.runs.map((run: { id: string }) => run.id)), new Set([working, early]));
+	assert.match(brief, new RegExp(`results will arrive here as messages:\\n- ${working} job while .*; echo built\\n- ${early} job echo early; exit 5\\n`));
+	const refused = r.tool("oms_delegate", { action: "ask", task: "why?", continue_run: working });
+	await assert.rejects(refused, /is a command, no agent/);
+});
+
+run("what a command writes later is no edit of the agent in that turn", async (r) => {
+	const turn = async (prompt: string, toolName: string, input: object, work: () => Promise<unknown>) => {
+		await r.emit("before_agent_start", { prompt, messageType: "user" });
+		await r.emit("tool_call", { toolName, input });
+		await work();
+		await r.emit("agent_settled");
+	};
+	const command = "while [ ! -e ../open ]; do sleep 0.05; done; echo x > built";
+	await turn("build it", "bash", { command, background: true }, () => start(r, command));
+	await turn("rename it", "edit", { path: "a.txt" }, async () => {
+		writeFileSync(join(r.repo, "a.txt"), "renamed\n");
+		writeFileSync(join(r.home, "open"), "");
+		await until("its file", () => existsSync(join(r.repo, "built")));
+	});
+	const list = body(await r.tool("oms_changes", {}));
+	assert.match(list, /^c\w+ 0m ago "rename it": a\.txt \+1 -1, built \+1 -0 \[changed by a command, or by the user meanwhile: built \+1 -0\]$/);
 });
 
 run("the foreground stays Pi's own, and print mode has nothing else", async (r) => {
@@ -173,12 +223,14 @@ run("long routine output is shortened before the model sees it, and the whole is
 	assert.match(body(shorter), /^test suite::early \.\.\. FAILED\n\[lines 2-4001 left out.*\]\ndone\n\nCommand exited with code 1\n\n\[4000 routine/);
 	assert.deepEqual(shorter.details, { fullOutputPath: saved });
 
+	assert.ok(await r.emit("tool_result", result(log, { input: { command: "cat list | xargs npm test" } })));
 	for (const [text, more] of [
 		["some text of a file\n".repeat(3) + "x = 1\n".repeat(2000), {}],
 		[passing.slice(0, 3000), {}],
 		[log, { parentToolCallId: "script" }],
 		[cut, {}],
 		[log, { toolName: "read" }],
+		...["cat build.log", "head -n 900 'a b.log'", "sed -n 1,900p build.log"].map((command) => [log, { input: { command } }] as const),
 	] as const) {
 		assert.equal(await r.emit("tool_result", result(text, more)), undefined);
 	}

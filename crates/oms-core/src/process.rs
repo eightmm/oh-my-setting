@@ -7,7 +7,7 @@ use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     process::Command,
     signal::unix::{SignalKind, signal},
-    sync::watch,
+    sync::{mpsc, watch},
     time::{Instant, sleep, timeout},
 };
 
@@ -55,11 +55,23 @@ pub async fn run(
     spec: Spec,
     cancel: watch::Receiver<bool>,
     started: impl FnOnce(ProcessId),
+    line: impl FnMut(&str) -> bool,
+) -> Result<Exit> {
+    run_fed(spec, None, cancel, started, line).await
+}
+
+/// As [`run`], with more input on the way: stdin stays open until the sender
+/// of `more` is dropped.
+pub async fn run_fed(
+    spec: Spec,
+    more: Option<mpsc::Receiver<Vec<u8>>>,
+    cancel: watch::Receiver<bool>,
+    started: impl FnOnce(ProcessId),
     mut line: impl FnMut(&str) -> bool,
 ) -> Result<Exit> {
     let mut lines = Lines::default();
     let push = |bytes: &[u8]| lines.push(bytes, &mut line);
-    let mut exit = stream(spec, cancel, started, push).await?;
+    let mut exit = stream(spec, more, cancel, started, push).await?;
     lines.finish(&mut line);
     exit.dropped_lines = lines.dropped;
     Ok(exit)
@@ -69,6 +81,7 @@ pub async fn run(
 /// come.
 pub async fn stream(
     spec: Spec,
+    more: Option<mpsc::Receiver<Vec<u8>>>,
     mut cancel: watch::Receiver<bool>,
     started: impl FnOnce(ProcessId),
     mut sink: impl FnMut(&[u8]) -> bool,
@@ -114,6 +127,12 @@ pub async fn stream(
         // A worker may exit without reading; its exit status tells the story.
         let _ = stdin.write_all(&input).await;
         let _ = stdin.flush().await;
+        if let Some(mut more) = more {
+            while let Some(input) = more.recv().await {
+                let _ = stdin.write_all(&input).await;
+                let _ = stdin.flush().await;
+            }
+        }
         if hold {
             std::future::pending::<()>().await;
         }

@@ -19,6 +19,14 @@ export interface Failure {
 	message: string;
 }
 
+/** What a refused run would cost money on; only the user's yes is missing. */
+export interface Paid {
+	account: string;
+	provider: string;
+	model: string;
+	cost: string;
+}
+
 export interface Run {
 	id: string;
 	/** `job` is a shell command in the background; no agent does it. */
@@ -79,7 +87,7 @@ export interface Provider {
 		observed_at: number;
 		source: string;
 	} | null;
-	supports: { streaming: boolean; resume: boolean; read_only: boolean; write: boolean };
+	supports: { streaming: boolean; resume: boolean; read_only: boolean; write: boolean; steer?: boolean };
 	notes: string[];
 	checked_at: number;
 }
@@ -98,6 +106,8 @@ export interface RunRequest {
 	base?: string;
 	/** Accounts that take the place of their provider's own login. */
 	accounts?: string[];
+	/** The account the user agreed to pay for, from a dialog and never from a model. */
+	paid?: string;
 	main_provider?: string;
 	session?: string;
 }
@@ -106,6 +116,30 @@ export interface RunRequest {
 export interface Changes {
 	tree: string | null;
 	files: { path: string; added: number | null; deleted: number | null }[];
+}
+
+/** The patch of a write run to look at; `cut` bytes at its end are not in `text`. */
+export interface Patch {
+	files: Changes["files"];
+	text: string;
+	cut: number;
+}
+
+/** What a turn, an undo or an applied patch did to the files. */
+export interface Change {
+	id: string;
+	at: number;
+	session: string | null;
+	label: string;
+	kind: "turn" | "undo" | "apply";
+	of: string | null;
+	before: string;
+	after: string;
+	files: { path: string; added: number | null; deleted: number | null; by_tool: boolean }[];
+	/** All files; `files` holds the first ones. */
+	total: number;
+	left_out: string[];
+	gone: boolean;
 }
 
 /** What a status line shows of a repository; `name` is null outside one. */
@@ -140,6 +174,8 @@ export interface Methods {
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
 	"agent.result": [{ id: string }, { run: Run; text: string }];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
+	"agent.patch": [{ id: string }, Patch];
+	"agent.steer": [{ id: string; text: string }, { run: Run }];
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"job.start": [
 		{ command: string; cwd: string; name?: string; timeout_secs?: number; session?: string; shell?: string },
@@ -149,6 +185,16 @@ export interface Methods {
 	"output.digest": [{ text: string }, { text: string; dropped: number }];
 	"workspace.changes": [{ cwd: string; since?: string }, Changes];
 	"workspace.status": [{ cwd: string }, GitState];
+	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
+	"history.record": [
+		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },
+		Changes & { entry: Change | null },
+	];
+	"history.show": [{ cwd: string; id: string; files?: string[] }, Pick<Change, "files" | "total" | "left_out"> & { text: string }];
+	"history.undo": [
+		{ cwd: string; id: string; files?: string[]; forward?: boolean; dry_run?: boolean; session?: string },
+		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean },
+	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 }
 

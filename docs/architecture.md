@@ -15,12 +15,12 @@ you ── oms-v2 run / agents / … ──────────────�
 |---|---|
 | `crates/oms-core` | providers, billing guard, routing, processes, worktrees, run records |
 | `crates/oms-cli` | the `oms-v2` command, including the `serve` endpoint |
-| `extensions/pi` | four tools, `/oms`, the Agent Hub. No policy |
+| `extensions/pi` | five tools, `/oms`, the Agent Hub. No policy |
 
 Pi keeps the conversation, the model loop, its own logins, themes and sessions.
 Pi starts one core per Pi process, on first use. It outlives `/new`, `/resume`,
 `/fork` and `/reload` while agents work; a result reaches only the session that
-asked for it. Quitting Pi stops them. Without a core Pi works as usual
+asked for it, or the one a handoff passed it to. Quitting Pi stops them. Without a core Pi works as usual
 and the tools return an error that says what is missing.
 
 ## A run
@@ -38,6 +38,16 @@ and the tools return an error that says what is missing.
 5. **Fallback.** Only for an unnamed provider, only on login, limit, model or
    transport trouble, and only if no file changed. Billing is checked again
    before each one.
+
+A follow-up to a run that still works is queued and starts when that run
+succeeds; if it ends otherwise, so does the follow-up. A Claude worker can take
+an instruction at once, because its stdin stays open until its final event. One
+that arrives after the last answer gets a turn of its own, and the report keeps
+both answers.
+
+When a write run starts and ends, its route names files that another write run of
+the last day, not judged yet, or the user changed as well (`overlap: …`). That is
+a hint; nothing is locked.
 
 Cancel and timeout send TERM to the group, then KILL after three seconds. The
 leader is reaped last, so its group id cannot have been reused. Agent CLIs start
@@ -69,11 +79,35 @@ patterns, keeps everything else word for word and leaves diffs alone. Long
 foreground output goes through it before it first enters the context, so no
 prompt cache is lost, and the result names the file with the whole.
 
+## The HUD
+
+`hud.ts` collects, `view.ts` turns the same state into the lines above the input
+or the side pane. It costs no model call and no extra provider call: limits come from the
+core's cache, Git is read after a tool, a turn or a run may have changed files
+and once a minute, and only running work redraws each second. Nothing of it
+enters the conversation.
+
+Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
+header scrolls away with it. So the pane is tmux's own. `oms-v2 pane` copies
+frames from a private socket to its terminal and reports its size; it reads no
+state and no credential, and it ends with Pi. Closing it changes nothing for Pi.
+Automatic panes open only in the tmux server `oms-v2` made, never in yours.
+
 ## State
 
 `~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `result.md`,
 `transcript.txt` and `change.patch`. The newest 200 runs stay. There is no
 database and no other copy of this data; V1 files are never read.
+
+`history/` lists the last 50 changes per repository: what each turn, undo or
+applied patch did to the files, as two unreferenced Git trees. Taking one back
+applies the reverse patch to the working files, all of it or nothing, so later
+edits elsewhere stay; the index, commits and refs are never written. Git drops
+such trees after about two weeks. Ignored files, untracked files over 20 MB and
+submodules are not covered; an entry names those a turn touched. Where Git
+converts line endings, a restored file gets those Git would check out. Pi takes the
+first snapshot before the first tool call that could change a file, and stops
+recording for the session if that takes over 1.5 seconds.
 
 ## Protocol
 
@@ -90,11 +124,22 @@ field changes meaning.
 | `agent.list` | `session`, `limit` | `runs`, newest first |
 | `agent.result` | `id` | `run`, full `text` |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
+| `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
+| `agent.steer` | `id`, `text` | `run`; refused where the CLI takes no instruction now |
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `job.start` | `command`, `cwd`, `name`, `timeout_secs`, `session`, `shell` | `run`; returns at once |
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since` | `tree` of the files now, `files` that differ from `since` |
+| `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
+| `history.list` | `cwd` | `root`, `entries`, newest first |
+| `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
+| `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
+| `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry`, or `conflicts` and no change |
 | `shutdown` | | cancels what runs, then exits |
+
+An error carries `kind`. If only the user's consent to pay is missing it also has
+`paid` with `account`, `provider`, `model` and `cost`; the client asks the user and
+sends the request again with `paid` set to that account.
 
 Notifications: `agent.started` (one per attempt), `agent.progress` and
 `agent.finished` (exactly one per run the core settles; a run settled by a later

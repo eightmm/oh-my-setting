@@ -4,25 +4,23 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
-import { Core, type CoreOptions } from "./core.ts";
+import { changes } from "./changes.ts";
+import { Consent } from "./consent.ts";
+import { Core, type CoreError, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
-import { jobs } from "./jobs.ts";
-import { ACTIONS, isLive, type Notice, PROFILES, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
-import { Usage } from "./usage.ts";
+import { jobs, type Told } from "./jobs.ts";
+import { ACTIONS, HUDS, isLive, type Notice, PROFILES, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
+import { Hud, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
+import { handoff } from "./handoff.ts";
+import { status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
 
-/** How often the usage panel asks for new limits; the core caches them too. */
-const USAGE_MS = 5 * 60_000;
-
 /** Runs that end within this time share a message, and so a model call. */
 const TOGETHER_MS = 400;
-
-/** How an end is told: `quiet` starts a turn only when the run did not succeed. */
-type Told = "result" | "quiet" | "advice";
 
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
@@ -35,13 +33,15 @@ interface Kept {
 	core: Core;
 	live: Map<string, Run>;
 	background: Map<string, Told>;
+	/** The sessions that took over runs of another one. */
+	owners: Map<string, string>;
 	/** What happened between the two, for the next listener. */
 	missed: ((listener: CoreOptions) => void)[];
 }
 const KEPT = Symbol.for("oms-v2.kept");
 /** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
 const CHOSEN = Symbol.for("oms-v2.chosen");
-const shelf = globalThis as { [KEPT]?: Kept; [CHOSEN]?: { advisor: Mode; usage: boolean; accounts?: Record<string, string> } };
+const shelf = globalThis as { [KEPT]?: Kept; [CHOSEN]?: { advisor: Mode; hud?: HudMode; accounts?: Record<string, string>; paid?: Set<string> } };
 
 const ADVISOR: Record<Mode, string> = {
 	off: "no reviews.",
@@ -64,17 +64,22 @@ export default function oms(pi: ExtensionAPI): void {
 	/** Ended runs that wait for others to share their message. */
 	const ready = new Map<string, { run: Run; kind: Told }>();
 	let soon: NodeJS.Timeout | undefined;
+	const owners = kept?.owners ?? new Map<string, string>();
+	const owner = (run: Run) => owners.get(run.id) ?? run.session;
+	/** News that came while no session could take it. */
+	const missed = kept?.missed ?? [];
 	/** The latest ended runs: a quick one can end before its start is handled. */
 	const ended = new Map<string, Run>();
 	const progress = new Map<string, (activity: string) => void>();
 	let context: ExtensionContext | undefined;
 	let hub: Hub | undefined;
-	let usage: Usage | undefined;
-	let usageTimer: NodeJS.Timeout | undefined;
-	let redraw = () => {};
-	const chosen = (shelf[CHOSEN] ??= { advisor: "off", usage: true });
+	const chosen = (shelf[CHOSEN] ??= { advisor: "off" });
 	/** The account to use instead of a provider's own login. */
 	const accounts = (chosen.accounts ??= {});
+	const consent = new Consent((chosen.paid ??= new Set()));
+	pi.on("input", (event) => {
+		if (event.source !== "extension") consent.heard();
+	});
 	const advisor = new Advisor();
 	advisor.set(chosen.advisor);
 
@@ -86,9 +91,43 @@ export default function oms(pi: ExtensionAPI): void {
 	};
 	const core = kept?.core ?? new Core(listener);
 
-	guard(pi, () => core.policy());
+	function hold(): void {
+		// What has ended but was not told yet is news for the next one too.
+		clearTimeout(soon);
+		soon = undefined;
+		for (const { run, kind } of ready.values()) {
+			ended.delete(run.id);
+			live.set(run.id, run);
+			background.set(run.id, kind);
+			missed.push((next) => next.onNotice({ method: "agent.finished", params: { run } }));
+		}
+		ready.clear();
+		core.attach({
+			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
+			onLost: (reason) => missed.push((next) => next.onLost(reason)),
+			onRecovered: () => {},
+		});
+	}
+	function release(): void {
+		// A session that has ended leaves the news to the next one.
+		if (!context) return;
+		core.attach(listener);
+		for (const tell of missed.splice(0)) tell(listener);
+	}
 
-	/** The line about Pi's own model for the Hub and the usage panel. */
+	guard(pi, () => core.policy());
+	const hud = new Hud(
+		{ core, runs: () => [...ended.values(), ...live.values()].filter(ours), accounts: () => Object.values(accounts) },
+		chosen.hud ?? "auto",
+	);
+	hud.listen(pi);
+
+	/** Runs of this session; others can be live after /new. */
+	function ours(run: Run): boolean {
+		return isLive(run) || run.session === context?.sessionManager.getSessionId();
+	}
+
+	/** The line about Pi's own model for the Hub. */
 	async function mainLine(ctx: ExtensionContext): Promise<{ text: string; ok: boolean } | undefined> {
 		const main = inspect(ctx);
 		if (!main) return undefined;
@@ -97,40 +136,10 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	function refresh(): void {
-		context?.ui.setStatus("oms", format.footer([...live.values()]));
+		// One place is enough.
+		if (!hud.shown) context?.ui.setStatus("oms", format.footer([...live.values()]));
+		hud.paint();
 		void hub?.load();
-	}
-
-	function showUsage(ctx: ExtensionContext, on: boolean): void {
-		clearInterval(usageTimer);
-		usage = usageTimer = undefined;
-		ctx.ui.setWidget(
-			"oms-usage",
-			on
-				? (tui, theme) => {
-						usage ??= new Usage(theme);
-						redraw = () => tui.requestRender();
-						return usage;
-					}
-				: undefined,
-		);
-		if (!on) return;
-		usageTimer = setInterval(() => void loadUsage(), USAGE_MS);
-		usageTimer.unref();
-		void loadUsage();
-	}
-
-	async function loadUsage(): Promise<void> {
-		if (!usageTimer) return;
-		try {
-			if (usage && context) usage.main = await mainLine(context);
-			redraw();
-			const { providers } = await core.call("providers.list", {});
-			if (usage) [usage.providers, usage.using] = [providers, Object.values(accounts)];
-		} catch (error) {
-			if (usage) usage.problem = `usage: ${(error as Error).message}`;
-		}
-		redraw();
 	}
 
 	function receive(notice: Notice): void {
@@ -140,7 +149,8 @@ export default function oms(pi: ExtensionAPI): void {
 			if (run) run.activity = activity;
 			progress.get(id)?.(format.clean(activity));
 			// The hub has its own clock while something runs.
-			context?.ui.setStatus("oms", format.footer([...live.values()]));
+			if (hud.shown) hud.paint();
+			else context?.ui.setStatus("oms", format.footer([...live.values()]));
 			return;
 		}
 		const { run } = notice.params;
@@ -151,7 +161,8 @@ export default function oms(pi: ExtensionAPI): void {
 			const [oldest] = ended.keys();
 			if (ended.size > 50 && oldest) ended.delete(oldest);
 			deliver(run);
-			if (usage) void loadUsage();
+			void hud.limits();
+			hud.touched();
 		}
 		refresh();
 	}
@@ -172,6 +183,17 @@ export default function oms(pi: ExtensionAPI): void {
 		announce(run.id, wake ? "result" : "quiet");
 	});
 
+	/** Hands a follow-up to its run if that still works and takes instructions; it starts as a run of its own otherwise. */
+	async function tell({ continue_run: id, task, provider, model, effort, profile, base }: Partial<RunRequest>): Promise<Run | undefined> {
+		if (!id || !task || !live.has(id) || provider || model || effort || profile || base) return undefined;
+		try {
+			return (await core.call("agent.steer", { id, text: task })).run;
+		} catch (error) {
+			if ((error as CoreError).kind === "invalid_request") return undefined;
+			throw error;
+		}
+	}
+
 	function announce(id: string, kind: Told): void {
 		background.set(id, kind);
 		const run = ended.get(id);
@@ -182,7 +204,7 @@ export default function oms(pi: ExtensionAPI): void {
 		const kind = background.get(run.id);
 		if (!kind || !background.delete(run.id)) return;
 		// Asked for in a session that is not open any more.
-		if (run.session !== context?.sessionManager.getSessionId()) {
+		if (owner(run) !== context?.sessionManager.getSessionId()) {
 			context?.ui.notify(`${run.action === "job" ? "Job" : "Agent"} ${run.id} of another session ended: ${run.status}. /oms agents shows its report.`, "info");
 			return;
 		}
@@ -262,31 +284,44 @@ export default function oms(pi: ExtensionAPI): void {
 			action: choice(ACTIONS),
 			task: Type.String({ description: "Goal, relevant paths, constraints and what to report" }),
 			provider: Type.Optional(
-				Type.String({ description: "Or an account from oms_agents, a metered one only if the user asks for it. Omit to let OMS choose" }),
+				Type.String({ description: "Or an account from oms_status; a metered one only if the user wants it, who is then asked to confirm. Omit to let OMS choose" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy and return a patch" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now; the result arrives as a message" })),
-			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on" })),
+			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on. If it still works, it gets the task now where its CLI can take it, else when it ends" })),
 			base: Type.Optional(Type.String({ description: "review: commit or branch to compare with, or A..B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 		}),
 		executionMode: "parallel",
 		async execute(_id, params, signal, onUpdate, ctx) {
-			const { write, background: detached, timeout_minutes, ...request } = params;
+			// Field by field: Pi lets arguments pass that the schema does not offer.
+			const { action, task, provider, model, effort, profile, continue_run, base: since } = params;
+			const { write, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
-			const { run, duplicate } = await start({
+			const request = {
 				...base(ctx),
-				...request,
+				action,
+				task,
+				provider,
+				model,
+				effort,
+				profile,
+				continue_run,
+				base: since,
 				...(write ? { mode: "write" as const } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
-			});
+			};
+			const told = !write && (await tell(request));
+			if (told) return text(`${told.id} is still working and takes this along; its result will cover it.`, told);
+			const { run, duplicate } = await consent.start(ctx, request, start, signal);
 			if (detached) {
 				if (!duplicate) announce(run.id, "result");
 				const note = duplicate ? "An identical run is already working" : "Started";
-				return text(`${note}: ${run.id}. Go on with other work; its result will arrive as a message.`, run);
+				const wait = run.activity ? `, ${run.activity}` : "";
+				return text(`${note}: ${run.id}${wait}. Go on with other work; its result will arrive as a message.`, run);
 			}
 			const cancel = () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
 			signal?.addEventListener("abort", cancel, { once: true });
@@ -313,20 +348,7 @@ export default function oms(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.registerTool({
-		name: "oms_agents",
-		label: "OMS agents",
-		description: "List this session's agent runs, or the available providers with models and remaining quota.",
-		parameters: Type.Object({ providers: Type.Optional(Type.Boolean()) }),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			if (params.providers) {
-				const { providers } = await core.call("providers.list", {});
-				return text(providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n"));
-			}
-			const { runs } = await core.call("agent.list", { session: base(ctx).session, limit: 30 });
-			return text(runs.map(format.line).join("\n") || "No agent runs in this session.");
-		},
-	});
+	status(pi, { core, owner });
 
 	pi.registerTool({
 		name: "oms_result",
@@ -341,7 +363,8 @@ export default function oms(pi: ExtensionAPI): void {
 		async execute(_id, { id, transcript, offset, verdict }) {
 			if (verdict) await core.call("agent.verdict", { id, verdict });
 			const { run, text: full } = await core.call("agent.result", { id });
-			if (!isLive(run)) known(id);
+			// The session that takes over has not read it.
+			if (!isLive(run) && !passing.waiting) known(id);
 			if (transcript) return text(`${format.line(run)}\n${await output(run, offset)}`, run);
 			if (isLive(run)) {
 				const how = background.has(id) ? "Its result will arrive as a message; do not ask again." : "Ask again later.";
@@ -377,19 +400,21 @@ export default function oms(pi: ExtensionAPI): void {
 		},
 	});
 
+	const passing = handoff(pi, { core, live, background, owner, give: (run, to) => owners.set(run, to), hold, release });
+
 	/** Uses an account for its provider until Pi quits; the provider's name goes back. */
 	async function use(ctx: ExtensionContext, id: string): Promise<void> {
 		const { providers } = await core.call("providers.list", {});
 		const account = providers.find((p) => p.id === id);
 		if (!account) return ctx.ui.notify(`Unknown account ${id}. There are: ${providers.map((p) => p.id).join(", ")}`, "warning");
 		if (account.billing === "metered") {
-			return ctx.ui.notify(`${id} is paid per use, so it runs only when a request names it.`, "warning");
+			return ctx.ui.notify(`${id} is paid per use, so it runs only when a request names it and you agree.`, "warning");
 		}
 		if (id === account.provider) delete accounts[account.provider];
 		else accounts[account.provider] = id;
 		const login = account.auth === "required" ? ` It needs a login first: ${account.notes.at(-1) ?? ""}` : "";
 		ctx.ui.notify(`Agents on ${account.provider} now use ${id === account.provider ? "its own login" : id}.${login}`, "info");
-		void loadUsage();
+		void hud.limits();
 	}
 
 	async function open(ctx: ExtensionContext, tab: Tab): Promise<void> {
@@ -428,9 +453,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, usage on|off, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, hud auto|compact|minimal|sidebar|off, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "use", "usage on", "usage off", "advisor now", ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "quota", "models", "doctor", "cancel", "use", "advisor now", ...HUDS.map((m) => `hud ${m}`), ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -440,9 +465,11 @@ export default function oms(pi: ExtensionAPI): void {
 					await core.call("agent.cancel", { id: value });
 				} else if (verb === "use" && value) {
 					await use(ctx, value);
-				} else if (verb === "usage" && (value === "on" || value === "off")) {
-					chosen.usage = value === "on";
-					if (ctx.mode === "tui") showUsage(ctx, chosen.usage);
+				} else if (verb === "hud" && HUDS.includes(value as HudMode)) {
+					const note = hud.set(ctx, (chosen.hud = value as HudMode));
+					if (note) ctx.ui.notify(note, "info");
+				} else if (verb === "handoff") {
+					await passing.go(ctx);
 				} else if (verb === "advisor" && value === "now") {
 					context = ctx;
 					await advise(ctx, advisor.last);
@@ -452,7 +479,7 @@ export default function oms(pi: ExtensionAPI): void {
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
 					if (TABS.includes(tab as Tab)) await open(ctx, tab as Tab);
-					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, usage on|off, advisor ${MODES.join("|")}|now`, "warning");
+					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -465,19 +492,21 @@ export default function oms(pi: ExtensionAPI): void {
 		handler: (ctx) => open(ctx, "agents").catch((error: Error) => ctx.ui.notify(error.message, "error")),
 	});
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", async (_event, ctx) => {
 		context = ctx;
-		if (ctx.mode === "tui") showUsage(ctx, chosen.usage);
+		if (ctx.mode === "tui") void core.hud().then((mode) => {
+			if (context !== ctx) return;
+			hud.mode = chosen.hud ??= mode;
+			hud.start(ctx);
+		});
+		const handed = await passing.arrive(ctx);
 		if (!kept) return;
-		core.attach(listener);
-		for (const tell of kept.missed) tell(listener);
+		// After a handoff the brief comes first, then the results.
+		if (!handed) release();
 		refresh();
 	});
-	pi.on("model_select", () => {
-		if (usage) void loadUsage();
-	});
-	const look = (ctx: ExtensionContext) => (since?: string) =>
-		core.call("workspace.changes", { cwd: ctx.cwd, ...(since ? { since } : {}) });
+	// Its hooks come before the advisor's below, which then shares its looks.
+	const { look } = changes(pi, core);
 
 	/** Asks for a review whose result waits for the next prompt. It starts no turn, so it cannot repeat itself. */
 	async function advise(ctx: ExtensionContext, range?: string): Promise<void> {
@@ -492,35 +521,27 @@ export default function oms(pi: ExtensionAPI): void {
 		advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx)),
 	);
 	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError));
-	pi.on("agent_settled", async (_event, ctx) => {
-		if (usage) void loadUsage();
+	pi.on("agent_settled", async ({ aborted }, ctx) => {
 		try {
 			const found = await advisor.settle(look(ctx));
 			// Starting can take seconds of probing; Pi need not wait for it.
-			if (found?.run) void advise(ctx, found.base).catch(troubled(ctx));
-			else if (found) ctx.ui.notify(`Worth a review: ${found.why}. /oms advisor now asks another model.`, "info");
+			if (found?.run) {
+				const asked = advise(ctx, found.base).catch(troubled(ctx));
+				// Only a review that has started can follow into the next session.
+				if (passing.waiting) await asked;
+			} else if (found) ctx.ui.notify(`Worth a review: ${found.why}. /oms advisor now asks another model.`, "info");
 		} catch (error) {
 			troubled(ctx)(error as Error);
 		}
+		passing.settled(aborted, ctx);
 	});
 	pi.on("session_shutdown", async (event) => {
 		context = undefined;
-		clearInterval(usageTimer);
-		usage = usageTimer = undefined;
+		hud.stop(event.reason !== "quit");
 		if (event.reason === "quit") delete shelf[CHOSEN];
 		// Without live agents a new core is as good, and it may be a newer one.
-		clearTimeout(soon);
-		if (event.reason === "quit" || !(live.size + ready.size)) return core.close();
-		// What has ended but was not told yet is told by the next session.
-		const missed: Kept["missed"] = [...ready.values()].map(({ run, kind }) => {
-			background.set(run.id, kind);
-			return (next) => next.onNotice({ method: "agent.finished", params: { run } });
-		});
-		shelf[KEPT] = { core, live, background, missed };
-		core.attach({
-			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
-			onLost: (reason) => missed.push((next) => next.onLost(reason)),
-			onRecovered: () => {},
-		});
+		hold();
+		if (event.reason === "quit" || !live.size) return core.close();
+		shelf[KEPT] = { core, live, background, owners, missed };
 	});
 }

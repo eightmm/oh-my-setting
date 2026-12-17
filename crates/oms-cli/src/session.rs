@@ -5,7 +5,7 @@ use oms_core::{
     billing,
     config::{Config, Paths},
     provider::Kind,
-    types::{Failure, Result},
+    types::{Failure, FailureKind, Result},
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -17,6 +17,11 @@ use std::{
 
 fn on_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// Whether a question reaches a person, as far as that can be seen.
+pub fn can_ask() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
 /// Becomes Pi, so it returns only when that fails.
@@ -68,6 +73,12 @@ pub fn account(id: &str, args: &[OsString]) -> Failure {
             && std::env::var_os(key).is_none_or(|v| v.is_empty())
         {
             return Err(Failure::invalid(format!("{id}: {key} is not set")));
+        }
+        if login.account.key_env.is_some() && cfg.billing.require_paid_confirmation && !can_ask() {
+            return Err(Failure::new(
+                FailureKind::BillingBlocked,
+                format!("{id} is paid per use, so its CLI opens only on the user's own terminal"),
+            ));
         }
         cli.envs(billing::login_env(&login, |name| std::env::var(name).ok()));
         cli.args(args);

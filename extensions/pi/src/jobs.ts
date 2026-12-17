@@ -26,6 +26,12 @@ const PATIENCE = 5_000;
 /** Files with the original output; the oldest ones go first. */
 const MAX_FILES = 50;
 
+/** How an end is told: `quiet` starts a turn only when the run did not succeed. */
+export type Told = "result" | "quiet" | "advice";
+
+/** One command that only reads files. The model asked for their text, not for a report on it. */
+const READS = /^\s*(cat|head|tail|sed\s+-n)\s[^|&;<>$`\n]*$/;
+
 const OUTPUTS = Symbol.for("oms-v2.outputs");
 const shelf = globalThis as { [OUTPUTS]?: { dir: string; next: number } };
 
@@ -118,7 +124,7 @@ export function jobs(pi: ExtensionAPI, core: Core, started: (run: Run, wake: boo
 }
 
 async function shorten(event: ToolResultEvent, core: Core): Promise<ToolResultEventResult | undefined> {
-	if (!isBashToolResult(event) || event.input.background) return undefined;
+	if (!isBashToolResult(event) || event.input.background || READS.test(String(event.input.command))) return undefined;
 	const [part] = event.content;
 	if (event.content.length !== 1 || part?.type !== "text" || Buffer.byteLength(part.text) < LONG) return undefined;
 	// Where Pi cut the output it saved the whole, and an early error may be only there.

@@ -5,16 +5,19 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { type MainPolicy, type Methods, type Notice, PROTOCOL_VERSION } from "./protocol.ts";
+import type { HudMode } from "./hud.ts";
+import { type MainPolicy, type Methods, type Notice, type Paid, PROTOCOL_VERSION } from "./protocol.ts";
 
 const MAX_BUFFER = 32 * 1024 * 1024;
 const HELLO_TIMEOUT = 15_000;
 
 export class CoreError extends Error {
 	readonly kind: string;
-	constructor(message: string, kind: string) {
+	readonly paid: Paid | undefined;
+	constructor(message: string, kind: string, paid?: Paid) {
 		super(message);
 		this.kind = kind;
+		this.paid = paid;
 	}
 }
 
@@ -28,6 +31,7 @@ interface Connection {
 	pending: Map<number, Pending>;
 	ended: Promise<void>;
 	policy: MainPolicy;
+	hud: HudMode;
 }
 
 /** What applies while no core has answered. */
@@ -83,6 +87,16 @@ export class Core {
 		}
 	}
 
+	/** How the user wants the HUD, from the settings. */
+	async hud(): Promise<HudMode> {
+		try {
+			this.connecting ??= this.connect();
+			return (await this.connecting).hud;
+		} catch {
+			return "auto";
+		}
+	}
+
 	/** Ends the child, which cancels its workers. It finishes that on its own. */
 	async close(): Promise<void> {
 		this.closed = true;
@@ -133,7 +147,7 @@ export class Core {
 		);
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
-		const connection: Connection = { child, pending, ended, policy: STRICT };
+		const connection: Connection = { child, pending, ended, policy: STRICT, hud: "auto" };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
 			client: "oms-v2-pi",
@@ -146,8 +160,9 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered } = reply as { main_policy?: MainPolicy; recovered?: number };
+			const { main_policy, recovered, hud } = reply as { main_policy?: MainPolicy; recovered?: number; hud?: HudMode };
 			connection.policy = main_policy ?? STRICT;
+			connection.hud = hud ?? "auto";
 			if (recovered) this.options.onRecovered(recovered);
 		} catch (error) {
 			end("the OMS core was not usable");
@@ -161,7 +176,7 @@ export class Core {
 	}
 
 	private receive(line: string, pending: Map<number, Pending>): void {
-		let row: { id?: number; method?: string; result?: unknown; error?: { message: string; data?: { kind?: string } } };
+		let row: { id?: number; method?: string; result?: unknown; error?: { message: string; data?: { kind?: string; paid?: Paid } } };
 		try {
 			row = JSON.parse(line);
 		} catch {
@@ -174,7 +189,7 @@ export class Core {
 		const waiter = pending.get(row.id ?? -1);
 		if (!waiter) return;
 		pending.delete(row.id as number);
-		if (row.error) waiter.reject(new CoreError(row.error.message, row.error.data?.kind ?? "protocol"));
+		if (row.error) waiter.reject(new CoreError(row.error.message, row.error.data?.kind ?? "protocol", row.error.data?.paid));
 		else waiter.resolve(row.result);
 	}
 }

@@ -1,0 +1,260 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import type { GitState, Provider, Run } from "../src/protocol.ts";
+import { column, compact, middle, NARROW, type Paint, quota, span, type View, work } from "../src/view.ts";
+
+const now = 1_800_000_000;
+const theme: Paint = { fg: (_c, t) => t, bold: (t) => t };
+const WIDTHS = [40, 60, 80, 100, 120, 140, 160, 200];
+
+type Row = [id: string, group: string | null, used: number, resets: number | null];
+
+const provider = (id: string, rows?: Row[], extra: Partial<Provider> = {}, at = now): Provider => ({
+	id, provider: id, vendor: id, transport: "cli", program: `/bin/${id}`, version: "1", auth: "ok", auth_method: null, plan: null, account: null, state: "available",
+	billing: "subscription", models: [], models_source: "", notes: [], checked_at: now,
+	quota: rows
+		? { windows: rows.map(([w, group, used_percent, resets_at]) => ({ id: w, group, used_percent, resets_at })), overage: "disabled", observed_at: at, source: "test" }
+		: null,
+	supports: { streaming: true, resume: true, read_only: true, write: true },
+	...extra,
+});
+
+const git = (extra: Partial<GitState> = {}): GitState => ({
+	name: "oh-my-setting", linked: false, branch: "main", commit: "abc1234", ahead: 0, behind: 0, changed: 0, staged: 0, untracked: 0, conflicts: 0, added: 0, deleted: 0, ...extra,
+});
+
+const run = (n: number, extra: Partial<Run> = {}): Run =>
+	({
+		id: `r${n}`, action: "delegate", status: "running", provider: `agent${n}`, model: "모델/긴이름", effort: "high", created_at: now - 100, started_at: now - 90, finished_at: null,
+		activity: "파일을 읽는 중 🚀 src/한글경로/아주긴이름의파일.ts", error: null, summary: "", route: [], ...extra,
+	}) as Run;
+
+// Korean and emoji are two columns wide; long names must still fit.
+const heavy = (): View => ({
+	cwd: "/home/u/프로젝트",
+	git: git({ name: "아주긴저장소이름-🚀-repository", branch: "feature/한글-브랜치-🚀-아주아주아주긴이름", changed: 3, untracked: 2, added: 40, deleted: 7, staged: 1, ahead: 2, behind: 3, conflicts: 1 }),
+	model: "gpt-9-초거대모델-🚀-preview-2026",
+	effort: "high",
+	billing: { text: "subscription", ok: true },
+	context: { percent: 41.7, window: 200_000 },
+	since: now - 7300,
+	objective: "한글로 된 아주 긴 목표를 여러 줄에 걸쳐 설명하는 문장입니다 🚀 ".repeat(6),
+	doing: { text: "bash 한글 명령어 --아주긴옵션 🚀 ".repeat(8), at: now - 12 },
+	providers: ["a", "b", "c", "d", "e"].map((id, i) =>
+		provider(`계정-${id}`, [["5h", null, 10 * i, now + 3600 * (i + 1)], ["weekly", null, 90 - i, now + 86400 * 3], ["g-5h", "g", 5, null], ["g-weekly", "g", 99, now + 7200]]),
+	),
+	using: ["계정-b"],
+	runs: Array.from({ length: 8 }, (_, i) => run(i, i % 2 ? { status: "failed", finished_at: now - 5, error: { kind: "실패-종류", message: "m" } } : {})),
+	attention: ["첫째 질문이 기다립니다 🚀 ".repeat(5), "둘째", "셋째"],
+	problem: undefined,
+});
+
+test("a job shows its command, and its exit code when it failed", () => {
+	const job = (n: number, extra: Partial<Run>) => run(n, { action: "job", provider: null, model: null, effort: null, started_at: now - 12, activity: "", name: "npm test", ...extra });
+	const failed = { status: "failed", finished_at: now, exit_code: 2, error: { kind: "command_failed", message: "exit code 2" } } as const;
+	const view: View = { cwd: "/w", since: now, using: [], attention: [], providers: [], runs: [job(1, {}), job(2, failed), job(3, { name: "한글 명령어 ".repeat(20) })] };
+	assert.match(compact(view, theme, 120, now).join("\n"), /● job npm test 12s {3}✗ job npm test 12s exit 2 {3}● job 한글 .*….* 12s$/);
+	const side = column(view, theme, 40, 50, now);
+	assert.match(side.join("\n"), /agents and jobs 2 running\n ● job npm test 12s\n ✗ job npm test 12s exit 2\n/);
+	assert.ok(side.every((line) => visibleWidth(line) <= 40));
+});
+
+test("no line is wider than the width, whatever the text and the mode", () => {
+	for (const width of WIDTHS) {
+		for (const minimal of [false, true]) {
+			for (const line of compact(heavy(), theme, width, now, minimal)) {
+				assert.ok(visibleWidth(line) <= width, `compact${minimal ? " minimal" : ""} ${width}: ${visibleWidth(line)} in ${JSON.stringify(line)}`);
+			}
+		}
+	}
+	for (const width of [12, 20, 38, 60]) {
+		for (const line of column(heavy(), theme, width, 60, now)) assert.ok(visibleWidth(line) <= width, `column ${width}: ${JSON.stringify(line)}`);
+	}
+});
+
+test("compact keeps to its line budget and minimal to one line", () => {
+	for (const width of WIDTHS) {
+		const view = heavy();
+		const lines = compact(view, theme, width, now);
+		assert.ok(lines.length >= 1);
+		assert.ok(lines.length <= (width < NARROW ? 2 : 4), `${width}: ${lines.length} lines`);
+		assert.ok(lines.filter((l) => l.startsWith("! ")).length <= 1, "at most one alert line");
+		assert.match(lines.join("\n"), /\+\d+/, "what found no room is counted");
+		assert.equal(compact(view, theme, width, now, true).length, 1, `minimal ${width}`);
+		// What must not be missed comes first.
+		assert.match(compact(view, theme, width, now, true)[0] ?? "", /^!/);
+	}
+	assert.deepEqual(compact({ ...heavy(), attention: [], runs: [], providers: [], git: undefined }, theme, 80, now, true), []);
+});
+
+test("a plan shows what is left, rounded down and never made up", () => {
+	const text = (p: Provider, at = now) => quota(p, theme, at).join(" ");
+	const one = (used: number) => text(provider("codex", [["weekly", null, used, now + 3 * 86400]]));
+	for (const [used, said] of [
+		[0, / 100% weekly 3d/],
+		[0.4, / 99% weekly/],
+		[86.9, / 13% weekly/],
+		[89, / 11% weekly/],
+		[90, /!10% weekly/],
+		[99.5, /!<1% weekly/],
+		[99.99, /!<1% weekly/],
+		[100, /!0% weekly/],
+		[130, /!0% weekly/],
+		[-20, / 100% weekly/],
+	] as [number, RegExp][]) assert.match(one(used), said, `used ${used}`);
+	// The bar never claims empty for a little left, nor full for a little used.
+	assert.match(one(99.5), /█░░░░ !<1%/);
+	assert.match(one(100), /░░░░░ !0%/);
+	assert.match(one(0), /█████ 100%/);
+
+	// After its reset a window says nothing until the next reading.
+	const past = text(provider("claude", [["5h", null, 40, now - 1]]));
+	assert.match(past, /5h was reset/);
+	assert.doesNotMatch(past, /%/);
+	// Old readings say how old they are; fresh ones do not.
+	assert.match(text(provider("claude", [["5h", null, 40, now + 60]], {}, now - 2400)), /read 40m ago/);
+	assert.match(text(provider("claude", [["5h", null, 40, now + 60]], {}, now - 7200)), /read 2h ago/);
+	assert.doesNotMatch(text(provider("claude", [["5h", null, 40, now + 60]], {}, now - 60)), /read/);
+	// One window per model group: the one with least left.
+	assert.equal(quota(provider("agy", [["g-5h", "g", 0, null], ["g-weekly", "g", 99, null], ["3p", "3p", 10, null]]), theme, now, false).length, 3);
+	assert.match(quota(provider("agy", [["g-5h", "g", 0, null], ["g-weekly", "g", 99, null]]), theme, now).join(" "), /g-weekly/);
+});
+
+test("what is not known is said and no number stands in for it", () => {
+	for (const [p, said] of [
+		[provider("claude"), /limits unknown/],
+		[provider("pi-work", undefined, { provider: "pi" }), /reports no limits/],
+		[provider("kiro", undefined, { auth: "required" }), /login required/],
+		[provider("kiro", [["m", null, 5, null]], { auth: "required" }), /login required/],
+		[provider("claude-api", undefined, { billing: "metered" }), /paid API/],
+		[provider("claude-api", [["m", null, 5, null]], { billing: "metered" }), /paid API/],
+	] as [Provider, RegExp][]) {
+		const out = quota(p, theme, now).join(" ");
+		assert.match(out, said);
+		assert.doesNotMatch(out, /\d|%/, out);
+	}
+	assert.match(quota(provider("codex-work"), theme, now, true, true).join(" "), /^codex-work in use /);
+	const loading = compact({ ...heavy(), providers: undefined, attention: [] }, theme, 80, now).join("\n");
+	assert.match(loading, /limits: loading/);
+	assert.match(compact({ ...heavy(), providers: undefined, problem: "limits: core stopped", attention: [] }, theme, 80, now).join("\n"), /core stopped/);
+	assert.doesNotMatch(compact({ ...heavy(), providers: [provider("agy", [["w", null, 5, null]], { program: null })], attention: [] }, theme, 200, now).join("\n"), /agy/);
+});
+
+test("a repository is shown as it is", () => {
+	const side = (g: GitState | undefined, width = 38) => column({ ...heavy(), git: g, attention: [] }, theme, width, 60, now).join("\n");
+	assert.match(side(git({ branch: null, commit: "abc1234" })), /detached abc1234/);
+	assert.doesNotMatch(side(git({ branch: null, commit: null })), /undefined|null/);
+	assert.match(side(git({ linked: true })), /linked worktree/);
+	assert.doesNotMatch(side(git()), /linked worktree/);
+	assert.match(side(git({ name: null, branch: null, commit: null })), /not a Git repository/);
+	assert.match(side(undefined), /…/);
+	assert.match(side(git({ conflicts: 2 })), /✗ 2 in conflict/);
+	assert.match(side(git({ ahead: 2, behind: 3 })), /↑2[^]*↓3/);
+	assert.match(side(git({ ahead: null, behind: null })), /main/);
+	// A repository that is even with its upstream and clean says nothing of work.
+	assert.deepEqual(work(git(), theme), []);
+	assert.deepEqual(work(undefined, theme), []);
+	assert.deepEqual(work(git({ name: null }), theme), []);
+	assert.deepEqual(work(git({ changed: 1 }), theme), ["±1 file"]);
+	assert.equal(work(git({ changed: 2, untracked: 1, staged: 2, ahead: 1, behind: 4, added: 5, deleted: 6 }), theme).join(" "), "±2 files +5 −6 1 untracked 2 staged ↑1 ↓4");
+	assert.match(compact({ ...heavy(), attention: [] }, theme, 120, now).join("\n"), /✗ 1 in conflict/);
+});
+
+test("an unknown share of the context is not a number", () => {
+	const view = { ...heavy(), attention: [], context: { percent: null, window: 200_000 } };
+	const out = column(view, theme, 38, 60, now).join("\n");
+	assert.match(out, /ctx \? used of 200k/);
+	assert.doesNotMatch(out, /NaN|null/);
+	assert.doesNotMatch(column({ ...view, context: undefined }, theme, 38, 60, now).join("\n"), /ctx/);
+});
+
+test("text of workers and the model cannot reach the terminal as a sequence", () => {
+	const dirty = "\x1b[31mred\x1b]0;title\x07\x1b[2J line\x07\r\u009b1m end";
+	const view: View = {
+		...heavy(),
+		objective: dirty,
+		doing: { text: dirty, at: now },
+		attention: [dirty],
+		problem: dirty,
+		providers: undefined,
+		runs: [run(1, { activity: dirty, provider: dirty }), run(2, { status: "failed", finished_at: now - 1, error: { kind: dirty, message: dirty } })],
+	};
+	const out = [...compact(view, theme, 200, now), ...compact(view, theme, 80, now, true), ...column(view, theme, 60, 60, now)].join("\n");
+	// Only the reset that follows a cut is ours.
+	assert.doesNotMatch(out.replaceAll("\x1b[0m", ""), /[\u001b\u0007\r\u0080-\u009f]/);
+	assert.match(out, /red/);
+});
+
+test("a line holds no line break, however many lines the text has", () => {
+	const many = "first\nsecond\r\nthird";
+	const fields: [string, Partial<View>][] = [
+		["attention", { attention: [many] }],
+		["problem", { providers: undefined, problem: many }],
+		["activity", { runs: [run(1, { activity: many })] }],
+		["error", { runs: [run(1, { status: "failed", finished_at: now - 1, error: { kind: many, message: many } })] }],
+		["provider", { runs: [run(1, { provider: many })] }],
+		["objective", { objective: many }],
+		["doing", { doing: { text: many, at: now } }],
+	];
+	for (const [name, change] of fields) {
+		const view = { ...heavy(), ...change };
+		for (const line of [...compact(view, theme, 200, now), ...compact(view, theme, 60, now, true), ...column(view, theme, 38, 60, now)]) {
+			assert.doesNotMatch(line, /[\r\n]/, `${name}: ${JSON.stringify(line)}`);
+		}
+	}
+});
+
+test("no name carries an escape sequence to the terminal", () => {
+	const evil = "app\x1b]52;c;aGk=\x07\x1b[2J";
+	const view = { ...heavy(), git: git({ name: evil, branch: evil }), model: evil, providers: [provider(evil, [[evil, null, 5, null]])], cwd: `/x/${evil}` };
+	for (const seen of [view, { ...view, git: undefined }]) {
+		for (const line of [...compact(seen, theme, 200, now), ...column(seen, theme, 60, 60, now)]) {
+			// Pi's own cut ends with a colour reset.
+			assert.doesNotMatch(line.replaceAll("\x1b[0m", ""), /[\x1b\x07]/);
+		}
+	}
+});
+
+test("the column never exceeds its height or width and keeps the urgent part", () => {
+	const view = heavy();
+	for (const height of [1, 2, 3, 6, 10, 24, 60, 200]) {
+		for (const width of [10, 38, 50]) {
+			const lines = column(view, theme, width, height, now);
+			assert.ok(lines.length <= height, `${width}x${height}: ${lines.length}`);
+			assert.ok(lines.length >= 1);
+			for (const line of lines) assert.ok(visibleWidth(line) <= width, `${width}x${height}: ${JSON.stringify(line)}`);
+		}
+	}
+	const low = column(view, theme, 38, 8, now);
+	assert.equal(low.length, 8);
+	assert.match(low.at(-1) ?? "", /\/oms shows the rest/);
+	assert.match(low.join("\n"), /needs you/, "what needs the user comes before the plans");
+	const tall = column(view, theme, 38, 200, now).join("\n");
+	assert.doesNotMatch(tall, /shows the rest/);
+	assert.match(tall, /left of each plan[^]*now[^]*agents 4 running/);
+	// Not more than eight agents, and without a repository or runs the column is short.
+	assert.equal(column({ ...view, runs: Array.from({ length: 12 }, (_, i) => run(i)) }, theme, 38, 200, now).join("\n").match(/● /g)?.length, 8);
+	assert.doesNotMatch(column({ ...view, runs: [], objective: undefined, doing: undefined }, theme, 38, 200, now).join("\n"), /agents|now/);
+});
+
+test("middle cuts the middle and keeps both ends within the width", () => {
+	assert.equal(middle("abc", 3), "abc");
+	assert.equal(middle("abcdef", 5), "ab…ef");
+	assert.equal(middle("abcdef", 6), "abcdef");
+	assert.equal(middle("abcdefg", 2), "a…");
+	assert.equal(middle("feature/very-long-name-ending", 11), "featu…nding");
+	for (const text of ["", "a", "한글한글한글한글", "🚀🚀🚀🚀🚀🚀", "abc🚀한글def", "\x1b[31mcolored text that is long\x1b[0m"]) {
+		for (const max of [1, 2, 3, 4, 5, 8, 20]) {
+			const out = middle(text, max);
+			assert.ok(visibleWidth(out) <= max, `${JSON.stringify(text)} in ${max}: ${JSON.stringify(out)} is ${visibleWidth(out)}`);
+			if (visibleWidth(text) <= max) assert.equal(out, text);
+		}
+	}
+});
+
+test("span says seconds, minutes, then hours", () => {
+	for (const [total, said] of [
+		[0, "0s"], [0.4, "0s"], [59, "59s"], [59.6, "1m"], [60, "1m"], [3599, "59m"], [3600, "1h 0m"], [3661, "1h 1m"], [100 * 3600 + 59 * 60, "100h 59m"], [-5, "0s"],
+	] as [number, string][]) assert.equal(span(total), said, String(total));
+});

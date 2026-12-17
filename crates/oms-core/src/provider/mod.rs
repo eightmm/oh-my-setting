@@ -93,6 +93,9 @@ pub struct Supports {
     pub resume: bool,
     pub read_only: bool,
     pub write: bool,
+    /// A worker takes another instruction while it works.
+    #[serde(default)]
+    pub steer: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -227,6 +230,16 @@ impl Kind {
         }
     }
 
+    /// Another instruction for a working process, in the form it reads from
+    /// stdin. None for a CLI that reads one task, or a message only after it has
+    /// ended the turn before; that is no more than a follow-up.
+    pub fn message(self, text: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Claude => Some(claude::message(text)),
+            _ => None,
+        }
+    }
+
     /// Events of one stdout line. Unknown shapes yield nothing, so a newer CLI
     /// that adds event types keeps working.
     pub fn events(self, row: &Value) -> Vec<Event> {
@@ -327,7 +340,13 @@ impl Kind {
             Self::Kiro => kiro::probe(&probe, &mut status).await,
             Self::Pi => pi::probe(&probe, &mut status).await,
         }
-        if login.account.key_env.is_some() && status.auth == Auth::Ok {
+        // `pass_env` can hand a CLI's own login a key as well. Codex answers for
+        // the login then, but runs on the key.
+        let key = kind.key_env().is_some_and(|key| {
+            let env = probe.spec(&[]).env;
+            env.iter().any(|(name, v)| name == key && !v.is_empty())
+        });
+        if (key || login.account.key_env.is_some()) && status.auth == Auth::Ok {
             // Whatever the CLI says: only a login can count as a subscription.
             status.billing = Billing::Metered;
         }
