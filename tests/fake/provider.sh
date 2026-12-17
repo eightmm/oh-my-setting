@@ -1,0 +1,131 @@
+#!/bin/sh
+# Stands in for codex, claude, agy, kiro-cli and pi: link it under each name on PATH.
+# A word `FAKE=mode` or `FAKE=mode@provider` in the task picks a behaviour.
+# Files in $HOME override probe answers; every call is logged there too.
+me=${0##*/}
+echo "$me $*" >>"$HOME/calls"
+
+answer() { # file default
+    if [ -f "$HOME/$1" ]; then printf '%s\n' "$(cat "$HOME/$1")"; else printf '%s\n' "$2"; fi
+}
+
+case "$me $*" in
+*" --version") echo "$me 9.9.9"; exit ;;
+"codex debug models")
+    answer codex.models '{"models":[
+        {"slug":"gpt-9-astra","visibility":"list","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]},
+        {"slug":"gpt-9-sol","visibility":"list","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]},
+        {"slug":"gpt-9-luna","visibility":"list","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low"}]},
+        {"slug":"gpt-9-hidden","visibility":"hide","supported_reasoning_levels":[]}]}'
+    exit ;;
+"codex app-server")
+    read -r _
+    echo '{"id":1,"result":{}}'
+    answer codex.account '{"id":2,"result":{"account":{"type":"chatgpt","planType":"pro"}}}'
+    answer codex.limits '{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":10,"windowDurationMins":10080,"resetsAt":4102444800},"credits":{"hasCredits":false}}}}'
+    cat >/dev/null
+    exit ;;
+"claude auth status")
+    answer claude.auth '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
+    exit ;;
+"agy models")
+    printf 'gemini-9-neon-low\tNeon\ngemini-9-neon-medium\tNeon\ngemini-9-argon-medium\tArgon\n'
+    exit ;;
+"agy usage --json")
+    answer agy.usage '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}'
+    exit ;;
+"kiro-cli whoami"*) answer kiro.login '{"accountType":"BuilderId"}'; exit ;;
+"kiro-cli chat --list-models"*) echo '{"models":[{"model_id":"auto"},{"model_id":"claude-sonnet-9"}]}'; exit ;;
+"kiro-cli chat"*" /usage")
+    printf '%s\n' '{"type":"runFinished","data":{"status":"success","finalText":"Estimated Usage | resets on 2099-01-01 | KIRO PRO\nCredits (10.00 of 1000 covered in plan), 1.0%"}}'
+    exit ;;
+"pi auth check --provider openai-codex"*) echo '{"status":"ready","authType":"oauth"}'; exit ;;
+"pi auth check"*) echo '{"status":"not_ready"}'; exit 1 ;;
+"pi --list-models") printf 'provider model\nopenai-codex gpt-9-luna\nopenai gpt-9-paid\n'; exit ;;
+esac
+
+env >"$HOME/env.$me"
+task=$(cat)
+printf '%s\n' "$task" >"$HOME/task.$me"
+
+begin() {
+    case $me in
+    codex) echo '{"type":"thread.started","thread_id":"s-codex"}' ;;
+    claude) echo '{"type":"system","subtype":"init","session_id":"s-claude"}' ;;
+    agy) echo '{"event":"init","conversation_id":"s-agy","init":{"model":"served"}}' ;;
+    kiro-cli) ;;
+    pi) echo '{"type":"session","id":"s-pi"}' ;;
+    esac
+}
+say() {
+    case $me in
+    codex) printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$1" ;;
+    claude) printf '{"type":"assistant","message":{"model":"served","content":[{"type":"text","text":"%s"}]}}\n' "$1" ;;
+    agy) printf '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"%s"}}\n' "$1" ;;
+    kiro-cli) printf '{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"%s\\n"}}}}\n' "$1" ;;
+    pi) printf '{"type":"message_end","message":{"role":"assistant","model":"served","content":[{"type":"text","text":"%s"}],"stopReason":"stop"}}\n' "$1" ;;
+    esac
+}
+end() {
+    case $me in
+    codex) echo '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":5}}' ;;
+    claude) printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","usage":{"input_tokens":6,"cache_read_input_tokens":4,"output_tokens":5}}\n' "$1" ;;
+    agy) printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","usage":{"input_tokens":6,"cache_read_tokens":4,"output_tokens":5}}}\n' "$1" ;;
+    kiro-cli)
+        echo '{"type":"metadata","data":{"meteringUsage":[{"value":0.5,"unit":"credit"}]}}'
+        printf '{"type":"runFinished","data":{"sessionId":"s-kiro","status":"success","finalText":"%s"}}\n' "$1" ;;
+    pi) echo '{"type":"agent_settled","aborted":false}' ;;
+    esac
+}
+fail() {
+    case $me in
+    codex) printf '{"type":"turn.failed","error":{"message":"%s"}}\n' "$1" ;;
+    claude) printf '{"type":"result","subtype":"success","is_error":true,"result":"%s"}\n' "$1" ;;
+    agy) printf '{"event":"result","result":{"status":"ERROR","error":"%s"}}\n' "$1" ;;
+    kiro-cli) printf '{"type":"runError","data":{"message":"%s"}}\n' "$1" ;;
+    pi) printf '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"%s"}}\n' "$1" ;;
+    esac
+    exit 1
+}
+
+mode=ok
+for word in $(printf '%s\n' "$task" | grep -o 'FAKE=[a-z@]*'); do
+    word=${word#FAKE=}
+    case $word in
+    *@"$me") mode=${word%@*} ;;
+    *@*) ;;
+    *) mode=$word ;;
+    esac
+done
+
+case $mode in
+crash) begin; say "half done"; echo "segfault in worker" >&2; kill -SEGV $$ ;;
+garbage) echo "this is not json"; echo "{broken"; exit 0 ;;
+empty) exit 0 ;;
+quota) begin; fail "You have hit your usage limit." ;;
+auth) echo "Not logged in. Please run login." >&2; exit 1 ;;
+hang)
+    begin
+    say "partial finding"
+    sleep 300 &
+    echo $! >"$HOME/grandchild"
+    wait ;;
+slow) begin; sleep 1; say "slow answer"; end "slow answer" ;;
+huge)
+    begin
+    awk 'BEGIN { for (i = 0; i < 100000; i++) printf "{\"type\":\"noise\",\"n\":%d,\"pad\":\"0123456789012345678901234567890123456789\"}\n", i }'
+    long=$(awk 'BEGIN { for (i = 0; i < 4000; i++) printf "line %d of a long report\\n", i }')
+    say "$long"; end "$long" ;;
+secret) begin; say "found $(cat "$HOME/secret")"; end "found $(cat "$HOME/secret")" ;;
+edit) begin; echo "by $me" >"made-by-$me"; echo changed >a.txt; say "edited"; end "edited" ;;
+editquota) begin; echo changed >a.txt; fail "You have hit your usage limit." ;;
+overage)
+    begin
+    echo '{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","isUsingOverage":true}}'
+    sleep 20; say "paid answer"; end "paid answer" ;;
+nested) begin; out=$("$(cat "$HOME/oms")" run "start another" 2>&1 | tr -d '"\n'); say "nested: $out"; end "nested: $out" ;;
+*)
+    begin
+    text='The change is fine.\n- [high] a.txt:1 wrong greeting\n- [low] gone.txt:9 unused'
+    say "$text"; end "$text" ;;
+esac
