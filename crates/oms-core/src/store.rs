@@ -56,7 +56,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 impl Store {
     pub fn open(state: &Path) -> Result<Self> {
-        for dir in ["runs", "worktrees", "slots", "history"] {
+        for dir in ["runs", "worktrees", "slots", "history", "cache"] {
             private_dir(&state.join(dir))?;
         }
         Ok(Self { root: state.into() })
@@ -168,6 +168,19 @@ impl Store {
     /// Where `history` keeps what it knows about repositories.
     pub fn history(&self) -> PathBuf {
         self.root.join("history")
+    }
+
+    /// Makes `me` the run that does this work from now on, and names the one before.
+    pub fn take_over(&self, work: &[&str], me: &str) -> Result<Option<String>> {
+        let file = self.cache().join(crate::cache::name("work", work));
+        let old = fs::read_to_string(&file).ok().filter(|old| old != me);
+        write_atomic(&file, me.as_bytes())?;
+        Ok(old.filter(|old| self.checked(old).is_ok()))
+    }
+
+    /// Readings that all cores of this user share.
+    pub(crate) fn cache(&self) -> PathBuf {
+        self.root.join("cache")
     }
 
     pub(crate) fn lock(&self, name: &str) -> Result<Option<fs::File>> {

@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, digest,
+    PROTOCOL_VERSION, VERSION, digest, github,
     process::Lines,
     runs::{Manager, Notice},
     store::{PAGE, PART},
@@ -34,6 +34,7 @@ pub const METHODS: &[&str] = &[
     "output.digest",
     "workspace.changes",
     "workspace.status",
+    "github.status",
     "history.list",
     "history.record",
     "history.show",
@@ -75,6 +76,15 @@ struct Since {
 #[serde(deny_unknown_fields)]
 struct Place {
     cwd: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hosted {
+    cwd: String,
+    /// For a question of the user: not older than now.
+    #[serde(default)]
+    refresh: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -402,6 +412,15 @@ impl Server {
             "workspace.status" => {
                 let p: Place = parse(params)?;
                 json!(workspace::overview(Path::new(&p.cwd)).await?)
+            }
+            "github.status" => {
+                let p: Hosted = parse(params)?;
+                let cwd = Path::new(&p.cwd);
+                let found = github::status(&manager.store, cwd, p.refresh).await?;
+                let again = found
+                    .as_ref()
+                    .and_then(|r| r.value.as_ref()?.again(crate::now()));
+                json!({"reading": found, "again_secs": again})
             }
             "history.list" => {
                 let p: Place = parse(params)?;
