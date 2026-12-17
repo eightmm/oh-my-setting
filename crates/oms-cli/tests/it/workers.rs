@@ -68,6 +68,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ("agent.cancel", id.clone()),
         ("agent.verdict", judged),
         ("workspace.status", json!({"cwd": cwd})),
+        ("output.digest", json!({"text": "x"})),
         ("history.list", json!({"cwd": cwd})),
         ("history.show", change.clone()),
         ("history.undo", change),
@@ -93,6 +94,10 @@ fn every_method_and_notification_keeps_its_contract() {
         let notice = c.until(|n| n["method"] == **method);
         assert_eq!(keys(&notice["params"]), names(fields), "{method}");
     }
+    let job = json!({"command": "true", "cwd": cwd});
+    let job = c.call("job.start", job).unwrap();
+    assert_eq!(keys(&job), names(&contract["methods"]["job.start"]));
+    assert_eq!(keys(&job["run"]), names(&contract["run"]));
     let error = c.call("agent.get", json!({"id": "nope"})).unwrap_err();
     assert_eq!(keys(&error), names(&contract["error"]));
     c.call("shutdown", json!({})).unwrap();

@@ -270,8 +270,10 @@ export class Hub implements Component {
 			const [icon, color] = ICONS[run.status];
 			const mark = run === current ? theme.fg("accent", "›") : run.id === this.marked ? theme.fg("accent", "*") : " ";
 			const place = run.cwd === this.host.cwd ? "" : `${theme.fg("dim", `[${format.clean(basename(run.cwd))}]`)} `;
-			const task = theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
-			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s  ${place}${task}`;
+			// who() already shows the command of a job.
+			const task = run.action === "job" ? "" : theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
+			const code = run.exit_code ? theme.fg("error", ` exit ${run.exit_code}`) : "";
+			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s${code}  ${place}${task}`;
 		});
 		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
 		const marked = this.runs.find((r) => r.id === this.marked);

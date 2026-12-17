@@ -9,6 +9,7 @@ import { Consent } from "./consent.ts";
 import { Core, type CoreError, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
+import { jobs, type Told } from "./jobs.ts";
 import { ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
 import { Hud, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
@@ -17,6 +18,9 @@ import { status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
+
+/** Runs that end within this time share a message, and so a model call. */
+const TOGETHER_MS = 400;
 
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
@@ -30,7 +34,7 @@ interface Kept {
 	/** What the core spoke when it started; a core of an older extension never says. */
 	protocol: number | undefined;
 	live: Map<string, Run>;
-	background: Map<string, "result" | "advice">;
+	background: Map<string, Told>;
 	/** The sessions that took over runs of another one. */
 	owners: Map<string, string>;
 	/** What happened between the two, for the next listener. */
@@ -58,7 +62,10 @@ export default function oms(pi: ExtensionAPI): void {
 	delete shelf[KEPT];
 	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */
-	const background = kept?.background ?? new Map<string, "result" | "advice">();
+	const background = kept?.background ?? new Map<string, Told>();
+	/** Ended runs that wait for others to share their message. */
+	const ready = new Map<string, { run: Run; kind: Told }>();
+	let soon: NodeJS.Timeout | undefined;
 	const owners = kept?.owners ?? new Map<string, string>();
 	const owner = (run: Run) => owners.get(run.id) ?? run.session;
 	/** News that came while no session could take it. */
@@ -86,10 +93,20 @@ export default function oms(pi: ExtensionAPI): void {
 	};
 	const core = kept?.core ?? new Core(listener);
 	let told = false;
-	// An older core does not know that a paid run needs consent: it only finishes what it has.
+	// An older core does not know that a paid run needs consent, nor jobs: it only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
 
 	function hold(): void {
+		// What has ended but was not told yet is news for the next one too.
+		clearTimeout(soon);
+		soon = undefined;
+		for (const { run, kind } of ready.values()) {
+			ended.delete(run.id);
+			live.set(run.id, run);
+			background.set(run.id, kind);
+			missed.push((next) => next.onNotice({ method: "agent.finished", params: { run } }));
+		}
+		ready.clear();
 		core.attach({
 			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
 			onLost: (reason) => missed.push((next) => next.onLost(reason)),
@@ -155,18 +172,30 @@ export default function oms(pi: ExtensionAPI): void {
 		refresh();
 	}
 
+	function fresh(): void {
+		if (!stale) return;
+		const why = "OMS was updated. What still works finishes on the old version; start new agents and background commands once it has ended and /reload.";
+		if (!told) context?.ui.notify(why, "warning");
+		told = true;
+		throw new Error(why);
+	}
+
 	async function start(request: RunRequest): Promise<{ run: Run; duplicate: boolean }> {
-		if (stale) {
-			const why = "OMS was updated. The agents still working finish on the old version; start new ones once they have ended and /reload.";
-			if (!told) context?.ui.notify(why, "warning");
-			told = true;
-			throw new Error(why);
-		}
+		fresh();
 		const reply = await core.call("agent.run", request);
-		// Its first notice can be late, or far off while it waits for a slot.
-		if (!live.has(reply.run.id) && !ended.has(reply.run.id)) live.set(reply.run.id, reply.run);
+		track(reply.run);
 		return reply;
 	}
+
+	/** The first notice of a run can be late, or far off while it waits for a slot. */
+	function track(run: Run): void {
+		if (!live.has(run.id) && !ended.has(run.id)) live.set(run.id, run);
+	}
+
+	jobs(pi, core, fresh, (run, wake) => {
+		track(run);
+		announce(run.id, wake ? "result" : "quiet");
+	});
 
 	/** Hands a follow-up to its run if that still works and takes instructions; it starts as a run of its own otherwise. */
 	async function tell({ continue_run: id, task, provider, model, effort, profile, base }: Partial<RunRequest>): Promise<Run | undefined> {
@@ -179,7 +208,7 @@ export default function oms(pi: ExtensionAPI): void {
 		}
 	}
 
-	function announce(id: string, kind: "result" | "advice"): void {
+	function announce(id: string, kind: Told): void {
 		background.set(id, kind);
 		const run = ended.get(id);
 		if (run) deliver(run);
@@ -190,7 +219,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!kind || !background.delete(run.id)) return;
 		// Asked for in a session that is not open any more.
 		if (owner(run) !== context?.sessionManager.getSessionId()) {
-			context?.ui.notify(`Agent ${run.id} of another session ended: ${run.status}. /oms agents shows its report.`, "info");
+			context?.ui.notify(`${run.action === "job" ? "Job" : "Agent"} ${run.id} of another session ended: ${run.status}. /oms agents shows its report.`, "info");
 			return;
 		}
 		if (kind === "advice") {
@@ -201,22 +230,43 @@ export default function oms(pi: ExtensionAPI): void {
 			const matters = run.findings.some((f) => f.severity !== "low");
 			// A report in another form may still hold something.
 			if (!matters && (run.findings.length || /\bno findings\b/i.test(run.summary))) return;
-			pi.sendMessage(message(run), { deliverAs: "nextTurn" });
+			pi.sendMessage(message([run]), { deliverAs: "nextTurn" });
 			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
 		} else if (run.status !== "cancelled") {
-			pi.sendMessage(message(run), { deliverAs: "steer", triggerTurn: true });
+			ready.set(run.id, { run, kind });
+			soon ??= setTimeout(flush, TOGETHER_MS, false).unref();
 		}
 	}
 
-	const message = (run: Run) => ({
+	/** A session that is being left gets them without a turn. */
+	function flush(leaving = false): void {
+		clearTimeout(soon);
+		soon = undefined;
+		const all = [...ready.values()];
+		ready.clear();
+		if (!all.length) return;
+		const wakes = !leaving && all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
+		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
+		if (wakes) return;
+		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
+		context?.ui.notify(what.join("; "), "info");
+	}
+
+	/** The model has read how this run ended, so no message needs to tell it. */
+	function known(id: string): void {
+		background.delete(id);
+		ready.delete(id);
+	}
+
+	const message = (runs: Run[]) => ({
 		customType: "oms-result",
-		content: format.report(run),
+		content: runs.map(format.report).join("\n\n"),
 		display: true,
-		details: { run },
+		details: { run: runs[0], runs },
 	});
 
 	function lost(reason: string): void {
-		context?.ui.notify(`${reason}. Its running agents are stopped; the next call starts a new core.`, "warning");
+		context?.ui.notify(`${reason}. Its running agents and commands are stopped; the next call starts a new core.`, "warning");
 		// Workers outlive a killed core until the next one finds and stops them.
 		if (live.size) core.call("agent.list", { limit: 1 }).catch(() => {});
 		for (const run of live.values()) {
@@ -319,32 +369,46 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "oms_result",
 		label: "OMS result",
-		description: "Read a run's full report, transcript or patch path, and optionally record what you decided about it.",
+		description: "Read the full report, transcript or patch path of an agent or background command, and optionally record what you decided about it.",
 		parameters: Type.Object({
 			id: Type.String(),
-			transcript: Type.Optional(Type.Boolean()),
-			offset: Type.Optional(Type.Number({ minimum: 0, description: "Characters of the report to skip" })),
+			transcript: Type.Optional(Type.Boolean({ description: "What it printed, also while it runs: the end, or a part from offset" })),
+			offset: Type.Optional(Type.Number({ minimum: 0, description: "Where to go on; 0 is the beginning" })),
 			verdict: Type.Optional(choice(VERDICTS)),
 		}),
-		async execute(_id, { id, transcript, offset = 0, verdict }) {
+		async execute(_id, { id, transcript, offset, verdict }) {
 			if (verdict) await core.call("agent.verdict", { id, verdict });
-			if (transcript) return text(format.quote(format.clean((await core.call("agent.output", { id })).text).slice(-PAGE)));
 			const { run, text: full } = await core.call("agent.result", { id });
+			// The session that takes over has not read it.
+			if (!isLive(run) && !passing.waiting) known(id);
+			if (transcript) return text(`${format.line(run)}\n${await output(run, offset)}`, run);
 			if (isLive(run)) {
 				const how = background.has(id) ? "Its result will arrive as a message; do not ask again." : "Ask again later.";
 				return text(`${format.line(run)}\nStill working. ${how}`, run);
 			}
+			const from = offset ?? 0;
 			const body = format.clean(full || run.summary);
-			const rest = body.length - offset - PAGE;
-			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${offset + PAGE}]` : "";
-			return text(`${format.facts(run)}\n${format.quote(body.slice(offset, offset + PAGE))}${more}`, run);
+			const rest = body.length - from - PAGE;
+			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${from + PAGE}]` : "";
+			return text(`${format.facts(run)}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run);
 		},
 	});
+
+	/** A part of a transcript; offsets are bytes, as the core counts them. */
+	async function output(run: Run, offset?: number): Promise<string> {
+		const { text: page, next } = await core.call("agent.output", { id: run.id, ...(offset === undefined ? {} : { offset }) });
+		if (offset === undefined) return `${format.quote(page.slice(-PAGE), run)}\n[the end so far; offset 0 is the beginning]`;
+		if (!page) return "[nothing after this offset]";
+		const cut = page.length > PAGE ? page.lastIndexOf("\n", PAGE) + 1 || PAGE : page.length;
+		const shown = page.slice(0, cut);
+		const then = cut < page.length ? offset + Buffer.byteLength(shown) : next;
+		return `${format.quote(shown, run)}\n[continue with offset ${then}]`;
+	}
 
 	pi.registerTool({
 		name: "oms_cancel",
 		label: "OMS cancel",
-		description: "Stop a running agent.",
+		description: "Stop a running agent or background command.",
 		parameters: Type.Object({ id: Type.String() }),
 		async execute(_id, { id }) {
 			const { run } = await core.call("agent.cancel", { id });
@@ -492,8 +556,10 @@ export default function oms(pi: ExtensionAPI): void {
 		hud.stop(event.reason !== "quit");
 		if (event.reason === "quit") delete shelf[CHOSEN];
 		// Without live agents a new core is as good, and it may be a newer one.
+		// After a reload the same session goes on and can be woken as usual.
+		if (event.reason !== "reload") flush(true);
+		hold();
 		if (event.reason === "quit" || !live.size) return core.close();
 		shelf[KEPT] = { core, protocol: core.protocol, live, background, owners, missed };
-		hold();
 	});
 }

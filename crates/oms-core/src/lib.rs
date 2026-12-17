@@ -3,6 +3,7 @@
 
 pub mod billing;
 pub mod config;
+pub mod digest;
 pub mod history;
 pub mod patches;
 pub mod process;

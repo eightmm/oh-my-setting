@@ -59,6 +59,26 @@ core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their
 worktree, and the record says where.
 
+## A background command
+
+The extension gives Pi's own `bash` two more parameters, `background` and
+`wake`, instead of adding a tool, so a permission extension that watches `bash`
+sees these commands too. It leaves a `bash` of another extension alone. A
+command is a run with the action `job`: same records, cancel and recovery, but
+no routing, no duplicate check and, unless one is given, no time limit below a
+week. It gets the environment of Pi. What it leaves running when its shell exits
+is stopped.
+
+Ends that fall within 400 ms share one message. A failure starts a model turn; a
+success does so only with `wake`. Of the output the first 3 MiB and at least the
+last 512 KiB are kept.
+
+`output.digest` leaves out lines that say a step went well: passed tests,
+compile and download progress, training steps, long repeats. It decides by fixed
+patterns, keeps everything else word for word and leaves diffs alone. Long
+foreground output goes through it before it first enters the context, so no
+prompt cache is lost, and the result names the file with the whole.
+
 ## The HUD
 
 `hud.ts` collects, `view.ts` turns the same state into the lines above the input
@@ -110,6 +130,8 @@ field changes meaning.
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text` | `run`; refused where the CLI takes no instruction now |
 | `agent.verdict` | `id`, `verdict` | `run` |
+| `job.start` | `command`, `cwd`, `name`, `timeout_secs`, `session`, `shell` | `run`; returns at once |
+| `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since` | `tree` of the files now, `files` that differ from `since` |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `history.list` | `cwd` | `root`, `entries`, newest first |

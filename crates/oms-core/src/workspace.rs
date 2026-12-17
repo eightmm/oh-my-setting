@@ -76,6 +76,7 @@ pub(crate) async fn git_with(
         program: "git".into(),
         args: full,
         env: vars,
+        inherit: false,
         cwd: cwd.into(),
         stdin,
         hold_stdin: false,

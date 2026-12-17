@@ -50,6 +50,16 @@ const heavy = (): View => ({
 	problem: undefined,
 });
 
+test("a job shows its command, and its exit code when it failed", () => {
+	const job = (n: number, extra: Partial<Run>) => run(n, { action: "job", provider: null, model: null, effort: null, started_at: now - 12, activity: "", name: "npm test", ...extra });
+	const failed = { status: "failed", finished_at: now, exit_code: 2, error: { kind: "command_failed", message: "exit code 2" } } as const;
+	const view: View = { cwd: "/w", since: now, using: [], attention: [], providers: [], runs: [job(1, {}), job(2, failed), job(3, { name: "한글 명령어 ".repeat(20) })] };
+	assert.match(compact(view, theme, 120, now).join("\n"), /● job npm test 12s {3}✗ job npm test 12s exit 2 {3}● job 한글 .*….* 12s$/);
+	const side = column(view, theme, 40, 50, now);
+	assert.match(side.join("\n"), /agents and jobs 2 running\n ● job npm test 12s\n ✗ job npm test 12s exit 2\n/);
+	assert.ok(side.every((line) => visibleWidth(line) <= 40));
+});
+
 test("no line is wider than the width, whatever the text and the mode", () => {
 	for (const width of WIDTHS) {
 		for (const minimal of [false, true]) {

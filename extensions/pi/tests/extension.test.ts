@@ -356,17 +356,17 @@ run("agents go on over /new; their result waits for the session that asked", asy
 	assert.match(body(await r.tool("oms_status", {})), /Nothing was started in this session/);
 	await r.replace("resume", "session-1");
 	writeFileSync(join(r.home, "open"), "");
-	await until("both results", () => r.messages.length === 2);
-	const told = r.messages.map((m) => m.message.details.run);
-	assert.deepEqual(new Set(told.map((t) => t.id)), new Set([first, second]));
-	assert.deepEqual(told.map((t) => t.status), ["succeeded", "succeeded"]);
+	const told = () => r.messages.flatMap((m) => m.message.details.runs);
+	await until("both results", () => told().length === 2);
+	assert.deepEqual(new Set(told().map((t) => t.id)), new Set([first, second]));
+	assert.deepEqual(told().map((t) => t.status), ["succeeded", "succeeded"]);
 
 	rmSync(join(r.home, "open"));
 	const third = (await hold("three")).details.run.id;
 	await r.replace("new", "session-3");
 	writeFileSync(join(r.home, "open"), "");
 	await until("a notice", () => r.notes.some((n) => n.includes(third)));
-	assert.equal(r.messages.length, 2, "not told to a session that did not ask");
+	assert.equal(told().length, 2, "not told to a session that did not ask");
 });
 
 run("the status names what waits, other sessions and what fills the context", async (r) => {
@@ -394,7 +394,7 @@ run("the status names what waits, other sessions and what fills the context", as
 	});
 	r.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 400_000, percent: null });
 	const parts = body(await r.tool("oms_status", { about: "context" }));
-	assert.match(parts, /context use unknown of 400k tokens[^]*Estimate[^]*system prompt: 100\n {2}schemas of 6 tools: [\d.]+k?\n {2}user: 10\n/);
+	assert.match(parts, /context use unknown of 400k tokens[^]*Estimate[^]*system prompt: 100\n {2}schemas of 7 tools: [\d.]+k?\n {2}user: 10\n/);
 	assert.match(parts, /tool results: 2k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
 });
 
@@ -438,7 +438,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await hand();
 	assert.equal(r.messages.length, 0);
 	await r.emit("agent_settled", { aborted: true });
-	assert.equal(r.messages.length, 1, "the user stopped it, so this session hears of it");
+	await until("the result: the user stopped it, so this session hears of it", () => r.messages.length === 1);
 	await hand();
 	r.ctx.sessionManager.getSessionFile = () => "/x/old.jsonl";
 	r.ctx.newSession = async () => ({ cancelled: true });
@@ -448,7 +448,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	assert.equal(r.messages.length, 1);
 	await r.emit("agent_settled", { aborted: false });
 	await r.command("handoff");
-	assert.equal(r.messages.length, 2);
+	await until("the result after a refusal", () => r.messages.length === 2);
 
 	const sent: string[] = [];
 	const told: number[] = [];
@@ -466,10 +466,12 @@ run("news of the agents waits while a handoff is under way and comes after the b
 		return { cancelled: false };
 	};
 	await r.command("handoff");
-	assert.deepEqual(told, [2, 3], "the brief is first, then the result");
+	assert.deepEqual(told, [2, 2], "the brief is first, then the result");
+	await until("the result in the new session", () => r.messages.length === 3);
 	assert.equal(r.messages[2]?.message.details.run.id, id);
 	assert.match(sent.join(), /Goal: GOAL\n\nNext: NEXT\n\nKnown to OMS[^]*Earlier session, only if something is missing: \/x\/old\.jsonl$/);
 	await r.emit("agent_start");
+	await new Promise((next) => setTimeout(next, 600));
 	assert.equal(r.messages.length, 3, "told once");
 
 	// The new session has another model than the one that was chosen: nothing is sent.
@@ -541,7 +543,7 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	assert.match(body(queued), new RegExp(`^Started: r\\w+, waiting for ${codex}\\.`));
 	assert.match(body(await r.tool("oms_status", {})), new RegExp(`queued ask .*waiting for ${codex}`));
 	writeFileSync(join(r.home, "open"), "");
-	await until("both results", () => r.messages.length === 3);
+	await until("both results", () => r.messages.flatMap((m) => m.message.details.runs).length === 3);
 	assert.equal(r.calls().length, 3);
 });
 

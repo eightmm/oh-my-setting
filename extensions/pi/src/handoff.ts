@@ -6,6 +6,7 @@ import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@e
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
+import type { Told } from "./jobs.ts";
 import { allowed, describe, inspect } from "./main.ts";
 import type { MainPolicy, Run } from "./protocol.ts";
 import { repository } from "./status.ts";
@@ -19,7 +20,7 @@ const PARTS = ["goal", "constraints", "done", "verified", "remaining", "decision
 export interface HandoffHost {
 	core: Pick<Core, "call" | "policy">;
 	live: Map<string, Run>;
-	background: Map<string, "result" | "advice">;
+	background: Map<string, Told>;
 	owner(run: Run): string | null;
 	/** Makes the results of a run arrive in another session. */
 	give(run: string, session: string): void;
@@ -41,7 +42,7 @@ const shelf = globalThis as { [HANDED]?: Handed };
 const name = (m: Pick<Model, "provider" | "id">): string => `${m.provider}/${m.id}`;
 
 /** The one model that is meant and allowed. Nothing has changed when this throws. */
-function pick({ modelRegistry }: ExtensionContext, wanted: string, policy: MainPolicy): Model {
+function pick({ model: current, modelRegistry }: ExtensionContext, wanted: string, policy: MainPolicy): Model {
 	const models = modelRegistry.getAvailable();
 	const want = wanted.trim().toLowerCase();
 	const meant = [
@@ -49,7 +50,12 @@ function pick({ modelRegistry }: ExtensionContext, wanted: string, policy: MainP
 		(m: Model) => m.id.toLowerCase() === want,
 		(m: Model) => name(m).toLowerCase().includes(want),
 	];
-	const found = meant.map((test) => models.filter(test)).find((some) => some.length) ?? [];
+	let found = meant.map((test) => models.filter(test)).find((some) => some.length) ?? [];
+	// One model behind several logins: stay with the login in use.
+	if (new Set(found.map((m) => m.id)).size === 1) {
+		const here = found.filter((m) => m.provider === current?.provider);
+		if (here.length) found = here;
+	}
 	const payer = (model: Model) => {
 		const main = inspect({ model, modelRegistry });
 		return { ok: main !== undefined && allowed(main, policy), text: main ? describe(main) : name(model) };
@@ -193,9 +199,9 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			const here = ctx.sessionManager.getSessionId();
 			const file = ctx.sessionManager.getSessionFile();
 			const runs = [...live.values()].filter((r) => background.has(r.id) && host.owner(r) === here);
-			const working = runs.filter((r) => background.get(r.id) === "result");
+			const working = runs.filter((r) => background.get(r.id) !== "advice");
 			// Only words of OMS and of the main model: a worker's text must not pass for the user's.
-			const rows = working.map((r) => `- ${r.id} ${r.action} ${format.who(r)}: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`);
+			const rows = working.map((r) => `- ${r.id} ${r.action} ${format.who(r)}${r.action === "job" ? "" : `: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`}`);
 			const message = [
 				brief,
 				...(rows.length ? ["Still working; their results will arrive here as messages:", ...rows.map(format.clean)] : []),
