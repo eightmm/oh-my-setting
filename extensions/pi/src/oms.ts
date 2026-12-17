@@ -3,10 +3,10 @@
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { Core } from "./core.ts";
+import { Core, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
-import { ACTIONS, isLive, type Notice, PROFILES, type Run, VERDICTS } from "./protocol.ts";
+import { ACTIONS, isLive, type Notice, PROFILES, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
 import { Usage } from "./usage.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 
@@ -19,15 +19,31 @@ const USAGE_MS = 5 * 60_000;
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
 
+/**
+ * What a session leaves to the next one in this Pi process while agents still
+ * work. Pi replaces the extension on /new, /resume, /fork and /reload.
+ */
+interface Kept {
+	core: Core;
+	live: Map<string, Run>;
+	background: Map<string, "result" | "advice">;
+	/** What happened between the two, for the next listener. */
+	missed: ((listener: CoreOptions) => void)[];
+}
+const KEPT = Symbol.for("oms-v2.kept");
+const shelf = globalThis as { [KEPT]?: Kept };
+
 const text = (body: string, run?: Run): AgentToolResult<{ run?: Run }> => ({
 	content: [{ type: "text", text: body }],
 	details: run ? { run } : {},
 });
 
 export default function oms(pi: ExtensionAPI): void {
-	const live = new Map<string, Run>();
+	const kept = shelf[KEPT];
+	delete shelf[KEPT];
+	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */
-	const background = new Map<string, "result" | "advice">();
+	const background = kept?.background ?? new Map<string, "result" | "advice">();
 	/** The latest ended runs: a quick one can end before its start is handled. */
 	const ended = new Map<string, Run>();
 	const progress = new Map<string, (activity: string) => void>();
@@ -38,7 +54,13 @@ export default function oms(pi: ExtensionAPI): void {
 	let redraw = () => {};
 	let advisor = { on: false, edited: false, prompt: "" };
 
-	const core = new Core({ onNotice: receive, onLost: lost });
+	const listener: CoreOptions = {
+		onNotice: receive,
+		onLost: lost,
+		onRecovered: (count) =>
+			context?.ui.notify(`${count} agent run(s) of an earlier session were interrupted; /oms agents lists them.`, "warning"),
+	};
+	const core = kept?.core ?? new Core(listener);
 
 	guard(pi, () => core.policy());
 
@@ -110,6 +132,13 @@ export default function oms(pi: ExtensionAPI): void {
 		refresh();
 	}
 
+	async function start(request: RunRequest): Promise<{ run: Run; duplicate: boolean }> {
+		const reply = await core.call("agent.run", request);
+		// Its first notice can be late, or far off while it waits for a slot.
+		if (!live.has(reply.run.id) && !ended.has(reply.run.id)) live.set(reply.run.id, reply.run);
+		return reply;
+	}
+
 	function announce(id: string, kind: "result" | "advice"): void {
 		background.set(id, kind);
 		const run = ended.get(id);
@@ -119,8 +148,19 @@ export default function oms(pi: ExtensionAPI): void {
 	function deliver(run: Run): void {
 		const kind = background.get(run.id);
 		if (!kind || !background.delete(run.id)) return;
+		// Asked for in a session that is not open any more.
+		if (run.session !== context?.sessionManager.getSessionId()) {
+			context?.ui.notify(`Agent ${run.id} of another session ended: ${run.status}. /oms agents shows its report.`, "info");
+			return;
+		}
 		if (kind === "advice") {
-			if (!run.findings.some((f) => f.severity !== "low")) return;
+			if (run.status !== "succeeded") {
+				context?.ui.notify(`Advisor: no review, ${run.error?.kind ?? run.status}.`, "warning");
+				return;
+			}
+			const matters = run.findings.some((f) => f.severity !== "low");
+			// A report in another form may still hold something.
+			if (!matters && (run.findings.length || /\bno findings\b/i.test(run.summary))) return;
 			pi.sendMessage(message(run), { deliverAs: "nextTurn" });
 		} else if (run.status !== "cancelled") {
 			pi.sendMessage(message(run), { deliverAs: "steer", triggerTurn: true });
@@ -157,7 +197,7 @@ export default function oms(pi: ExtensionAPI): void {
 		label: "OMS agent",
 		description:
 			"Run another coding agent (codex, claude, agy, kiro, pi) on one bounded task and get its report. " +
-			"ask: second opinion. delegate: subtask. review: check the uncommitted diff. verify: test a claim. " +
+			"ask: second opinion. delegate: subtask. review: check the uncommitted diff, or all changes since base. verify: test a claim. " +
 			"It sees only the task text and the working directory. Call it several times for parallel work.",
 		promptSnippet: "Get another model's review, opinion or parallel work",
 		promptGuidelines: [
@@ -174,13 +214,14 @@ export default function oms(pi: ExtensionAPI): void {
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy and return a patch" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now; the result arrives as a message" })),
 			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on" })),
+			base: Type.Optional(Type.String({ description: "review: commit or branch to compare with" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 		}),
 		executionMode: "parallel",
 		async execute(_id, params, signal, onUpdate, ctx) {
 			const { write, background: detached, timeout_minutes, ...request } = params;
 			signal?.throwIfAborted();
-			const { run, duplicate } = await core.call("agent.run", {
+			const { run, duplicate } = await start({
 				...base(ctx),
 				...request,
 				...(write ? { mode: "write" as const } : {}),
@@ -243,12 +284,12 @@ export default function oms(pi: ExtensionAPI): void {
 		}),
 		async execute(_id, { id, transcript, offset = 0, verdict }) {
 			if (verdict) await core.call("agent.verdict", { id, verdict });
-			if (transcript) return text(format.clean((await core.call("agent.output", { id })).text).slice(-PAGE));
+			if (transcript) return text(format.quote(format.clean((await core.call("agent.output", { id })).text).slice(-PAGE)));
 			const { run, text: full } = await core.call("agent.result", { id });
 			const body = format.clean(full || run.summary);
 			const rest = body.length - offset - PAGE;
 			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${offset + PAGE}]` : "";
-			return text(`${format.report({ ...run, summary: "" })}\n${body.slice(offset, offset + PAGE)}${more}`, run);
+			return text(`${format.facts(run)}\n${format.quote(body.slice(offset, offset + PAGE))}${more}`, run);
 		},
 	});
 
@@ -338,6 +379,10 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		context = ctx;
 		if (ctx.mode === "tui") showUsage(ctx, true);
+		if (!kept) return;
+		core.attach(listener);
+		for (const tell of kept.missed) tell(listener);
+		refresh();
 	});
 	pi.on("model_select", () => {
 		if (usage) void loadUsage();
@@ -353,17 +398,25 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!advisor.on || !advisor.edited) return;
 		advisor.edited = false;
 		try {
-			const task = `Review the uncommitted changes made for this request. Report only defects that matter.\n\n${advisor.prompt}`;
-			const { run, duplicate } = await core.call("agent.run", { ...base(ctx), action: "review", task });
+			const task = `Review the uncommitted changes made for this request. Report only defects that matter; if there are none, answer NO FINDINGS.\n\n${advisor.prompt}`;
+			const { run, duplicate } = await start({ ...base(ctx), action: "review", task });
 			if (!duplicate) announce(run.id, "advice");
 		} catch (error) {
 			ctx.ui.notify(`Advisor: ${(error as Error).message}`, "warning");
 		}
 	});
-	pi.on("session_shutdown", async () => {
+	pi.on("session_shutdown", async (event) => {
 		context = undefined;
 		clearInterval(usageTimer);
 		usage = usageTimer = undefined;
-		await core.close();
+		// Without live agents a new core is as good, and it may be a newer one.
+		if (event.reason === "quit" || !live.size) return core.close();
+		const missed: Kept["missed"] = [];
+		shelf[KEPT] = { core, live, background, missed };
+		core.attach({
+			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
+			onLost: (reason) => missed.push((next) => next.onLost(reason)),
+			onRecovered: () => {},
+		});
 	});
 }

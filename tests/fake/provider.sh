@@ -124,6 +124,7 @@ huge)
     awk 'BEGIN { for (i = 0; i < 100000; i++) printf "{\"type\":\"noise\",\"n\":%d,\"pad\":\"0123456789012345678901234567890123456789\"}\n", i }'
     long=$(awk 'BEGIN { for (i = 0; i < 4000; i++) printf "line %d of a long report\\n", i }')
     say "$long"; end "$long" ;;
+clean) begin; sleep 1; say "NO FINDINGS"; end "NO FINDINGS" ;;
 secret) begin; say "found $(cat "$HOME/secret")"; end "found $(cat "$HOME/secret")" ;;
 edit) begin; echo "by $me" >"made-by-$me"; echo changed >a.txt; say "edited"; end "edited" ;;
 ignored) begin; mkdir -p config; echo made >config/settings; say "made it"; end "made it" ;;

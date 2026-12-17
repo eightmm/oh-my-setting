@@ -298,6 +298,12 @@ impl Manager {
             ));
         }
         // Refuse an impossible request now instead of through a failed run.
+        if req.base.is_some() {
+            if req.action != Action::Review {
+                return Err(Failure::invalid("`base` belongs to a review"));
+            }
+            workspace::diff(&cwd, req.base.as_deref()).await?;
+        }
         self.route(&req).await?;
 
         let key = serde_json::json!([
@@ -308,7 +314,8 @@ impl Manager {
             req.provider,
             req.model,
             req.effort,
-            req.continue_run
+            req.continue_run,
+            req.base
         ])
         .to_string();
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
@@ -426,6 +433,7 @@ impl Manager {
             summary: String::new(),
             findings: vec![],
             evidence: vec![],
+            tools: 0,
             changed_files: vec![],
             patch: None,
             root: None,
@@ -483,9 +491,15 @@ impl Manager {
             Ok(found) => found,
             Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
         };
-        let diff = match req.action {
-            Action::Review => workspace::diff(Path::new(&req.cwd)).await,
-            _ => None,
+        let review = req.action == Action::Review;
+        let diff = if review {
+            workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
+        } else {
+            Ok(None)
+        };
+        let diff = match diff {
+            Ok(found) => found,
+            Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
         };
         let prompt = prompt(&req, diff.as_deref(), resume.is_some());
         let total = plan.choices.len();
@@ -514,6 +528,11 @@ impl Manager {
                 run.model = Some(choice.model.id.clone());
                 run.effort = choice.effort.clone();
                 run.route = choice.reasons.clone();
+                if review && diff.is_none() {
+                    run.route
+                        .push("no diff attached: nothing has changed".into());
+                }
+                run.tools = 0;
                 run.served_model = None;
                 run.provider_session = None;
                 run.activity = None;
@@ -921,6 +940,7 @@ impl Collector<'_> {
                 detail,
                 failed,
             } => {
+                manager.update(self.call.id, |run| run.tools += 1);
                 let mark = if failed { "✗" } else { "→" };
                 let line = scrub::redact(&format!("{mark} {name} {detail}")).into_owned();
                 self.log.line(&line);
@@ -1059,15 +1079,34 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
         );
     }
     out.push_str(&scrub::redact(req.task.trim()));
-    if let Some(diff) = diff {
-        out.push_str("\n\nUncommitted changes under review:\n\n");
-        out.push_str(&scrub::redact(diff));
+    let against = req.base.as_deref();
+    match diff {
+        Some(diff) => {
+            let what = against.map_or("Uncommitted changes".into(), |base| {
+                format!("Changes since `{base}`, committed or not,")
+            });
+            out.push_str(&format!("\n\n{what} under review:\n\n"));
+            out.push_str(&scrub::redact(diff));
+        }
+        None if req.action == Action::Review => {
+            let than = against.map_or("there are no uncommitted changes".into(), |base| {
+                format!("nothing differs from `{base}`")
+            });
+            out.push_str(&format!(
+                "\n\nNo diff is attached: {than}. If the task is about a change, say that you \
+                 could not see it."
+            ));
+        }
+        None => {}
     }
     out
 }
 
 static FINDING: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?mi)^\s*[-*]\s+\**\[?(critical|high|medium|low)\]?\**[:\s]+(.+)$")
+    // Brackets or a list marker; plain prose may start with "High" too.
+    Regex::new(
+        r"(?mi)^\s*(?:(?:[-*]|\d+[.)])\s+[*`]*\[?|[*`]*\[)(critical|high|medium|low)\]?[*`]*[:\s]+(.+)$",
+    )
         .expect("static pattern")
 });
 static PLACE: LazyLock<Regex> =

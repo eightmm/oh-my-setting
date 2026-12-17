@@ -8,7 +8,7 @@ const base: Run = {
 	id: "r1", action: "review", mode: "read_only", task: "check \u001b[31mthis", cwd: "/w", session: "s",
 	provider: "codex", model: "gpt-9-sol", served_model: null, effort: "high", status: "succeeded",
 	created_at: 100, started_at: 100, finished_at: 112, activity: null, summary: "All fine.",
-	findings: [], evidence: [], changed_files: [], patch: null, root: null, left_out: [], kept: null, error: null, usage: null,
+	findings: [], evidence: [], tools: 1, changed_files: [], patch: null, root: null, left_out: [], kept: null, error: null, usage: null,
 	route: ["deep profile matches `sol`"], attempts: [], provider_session: null, verdict: null,
 };
 
@@ -20,7 +20,9 @@ function open(runs: Run[], replies: Record<string, unknown> = {}) {
 		core: {
 			call: (async (method: string, params: unknown) => {
 				calls.push([method, params]);
-				return replies[method] ?? { runs };
+				const reply = replies[method] ?? { runs };
+				if (reply instanceof Error) throw reply;
+				return reply;
 			}) as HubHost["core"]["call"],
 		},
 		cwd: "/w",
@@ -104,6 +106,22 @@ test("a transcript follows its run and cancel names the selected one", async () 
 	assert.match(h.text(), /line 499/);
 	await h.press("x");
 	assert.deepEqual(h.calls.find(([m]) => m === "agent.cancel")?.[1], { id: "r1" });
+	h.hub.dispose();
+});
+
+test("x stops the run on screen, not a newer one, and a refusal is shown", async () => {
+	const run = (id: string): Run => ({ ...base, id, status: "running", finished_at: null });
+	const replies: Record<string, unknown> = { "agent.list": { runs: [run("a")] }, "agent.output": { text: "of a", next: 1 } };
+	const h = open([], replies);
+	await h.settle();
+	await h.press("t");
+	replies["agent.list"] = { runs: [run("b"), run("a")] };
+	await h.hub.load();
+	await h.press("x");
+	replies["agent.cancel"] = new Error("agent.cancel failed");
+	await h.press(ESC as string, "x");
+	assert.deepEqual(h.calls.filter(([m]) => m === "agent.cancel").map(([, p]) => p), [{ id: "a" }, { id: "a" }]);
+	assert.match(h.text(), /agent\.cancel failed/);
 	h.hub.dispose();
 });
 

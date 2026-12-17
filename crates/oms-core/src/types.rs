@@ -169,6 +169,10 @@ pub struct RunRequest {
     /// Continue the provider session of an earlier run with a follow-up task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_run: Option<String>,
+    /// For a review: the commit or branch to compare with, instead of only the
+    /// uncommitted changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     /// Provider id of the calling model, so a second opinion can differ from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_provider: Option<String>,
@@ -258,6 +262,9 @@ pub struct RunRecord {
     pub summary: String,
     pub findings: Vec<Finding>,
     pub evidence: Vec<String>,
+    /// Tool calls seen. A report made without any rests on the prompt alone.
+    #[serde(default)]
+    pub tools: usize,
     pub changed_files: Vec<String>,
     /// Path of the patch a write run produced; nothing is applied for the caller.
     pub patch: Option<String>,

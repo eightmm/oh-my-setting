@@ -156,11 +156,14 @@ fn candidate(
     let id = status.id.as_str();
     let settings = cfg.provider(id);
     let refuse = |kind, text: String| Err(Failure::new(kind, text));
-    if project.deny_providers.iter().any(|p| p == id) {
-        return refuse(
+    let denied = |model: &str| {
+        Err(Failure::new(
             FailureKind::PermissionDenied,
-            format!("this project denies {id}"),
-        );
+            format!("this project denies {id}{model}"),
+        ))
+    };
+    if project.denies(id, "") {
+        return denied("");
     }
     if settings.enabled == Some(false) {
         return refuse(
@@ -190,6 +193,9 @@ fn candidate(
         );
     }
     let (model, mut reasons) = pick_model(want, status, &settings)?;
+    if project.denies(id, &model.id) {
+        return denied(&format!(" for {}", model.id));
+    }
     billing::admit(cfg, status, &model, fallback)?;
     let effort = pick_effort(want, &model, &mut reasons)?;
     reasons.extend(billing::caveat(cfg, status, &model).map(Into::into));

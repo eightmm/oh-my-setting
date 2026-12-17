@@ -18,7 +18,9 @@ you ── oms-v2 run / agents / … ──────────────�
 | `extensions/pi` | four tools, `/oms`, the Agent Hub. No policy |
 
 Pi keeps the conversation, the model loop, its own logins, themes and sessions.
-Pi starts one core per session, on first use. Without a core Pi works as usual
+Pi starts one core per Pi process, on first use. It outlives `/new`, `/resume`,
+`/fork` and `/reload` while agents work; a result reaches only the session that
+asked for it. Quitting Pi stops them. Without a core Pi works as usual
 and the tools return an error that says what is missing.
 
 ## A run
