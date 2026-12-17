@@ -81,11 +81,8 @@ pub fn events(row: &Value) -> Vec<Event> {
         }
         "rate_limit_event" => {
             let info = row.get("rate_limit_info").cloned().unwrap_or_default();
-            let mut out: Vec<_> = quota::claude(&info).map(Event::Quota).into_iter().collect();
-            if info.get("isUsingOverage") == Some(&Value::Bool(true)) {
-                out.push(Event::Overage);
-            }
-            out
+            let paid = info.get("isUsingOverage") == Some(&Value::Bool(true));
+            paid.then_some(Event::Overage).into_iter().collect()
         }
         "result" => {
             let usage = row.get("usage").cloned().unwrap_or_default();
@@ -224,6 +221,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     }
     s.auth = Auth::Ok;
     s.auth_method = Some(text(&row, "authMethod").into());
+    s.account = fingerprint(text(&row, "orgId"));
     s.plan = row
         .get("subscriptionType")
         .and_then(Value::as_str)
@@ -232,6 +230,10 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         ("claude.ai", "firstParty") if s.plan.is_some() => Billing::Subscription,
         ("api_key", _) => Billing::Metered,
         (_, provider) if provider != "firstParty" => Billing::Metered,
-        _ => Billing::Unknown,
+        (method, _) => {
+            let text = format!("a `{method}` login does not show which plan pays for it");
+            s.notes.push(text);
+            Billing::Unknown
+        }
     };
 }

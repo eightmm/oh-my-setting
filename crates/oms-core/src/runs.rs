@@ -5,6 +5,7 @@ use crate::{
     config::{Config, OnExhausted, Paths, Project},
     process::{self, End, Spec},
     provider::{Billing, Event, Job, Kind, Status, classify},
+    quota::Overage,
     routing::{self, Choice, Plan, Want},
     scrub,
     store::{Store, Transcript},
@@ -119,7 +120,10 @@ impl Manager {
                             .await
                     }
                     // The copy was never finished, so no worker ran in it.
-                    None => std::fs::remove_dir_all(&copy).map_err(Into::into),
+                    None => {
+                        Checkout::discard(Path::new(&run.cwd), &copy).await;
+                        Ok(())
+                    }
                 };
                 if let Err(e) = kept {
                     run.route.push(e.to_string());
@@ -152,10 +156,7 @@ impl Manager {
                 let unsure = s.installed() && s.billing == Billing::Unknown;
                 now - s.checked_at <= if unsure { 15 } else { STATUS_TTL }
             });
-            // Pi shares the plan limits that only the Codex CLI reports.
-            let needed =
-                wanted.contains(&kind) || (kind == Kind::Codex && wanted.contains(&Kind::Pi));
-            needed && (refresh || !fresh)
+            wanted.contains(&kind) && (refresh || !fresh)
         };
         let probe = |kind: Kind| {
             let due = stale(kind);
@@ -186,35 +187,50 @@ impl Manager {
             }
             cache.insert(kind.id(), status);
         }
-        let codex_quota = cache.get("codex").and_then(|s| s.quota.clone());
+        let state = |s: &Status| Status {
+            state: billing::state(&self.cfg, s),
+            ..s.clone()
+        };
         wanted
             .iter()
-            .filter_map(|kind| cache.get(kind.id()).cloned())
-            .map(|mut s| {
-                // A run since the last probe knows the limits better.
-                if s.id == "claude"
-                    && s.installed()
-                    && let Some(seen) = self.store.quota("claude")
-                    && s.quota
-                        .as_ref()
-                        .is_none_or(|q| q.observed_at <= seen.observed_at)
-                {
-                    s.quota = Some(seen);
-                }
-                // Pi's Codex login draws on the same plan limits. The account
-                // is assumed, not verified, to be the one of the Codex CLI.
-                if s.id == "pi"
-                    && let Some(mut quota) = codex_quota.clone()
-                {
-                    for window in &mut quota.windows {
-                        window.group = Some("openai-codex".into());
-                    }
-                    quota.source = "codex app-server, same account assumed".into();
-                    s.quota = Some(quota);
-                }
-                s
-            })
+            .filter_map(|kind| cache.get(kind.id()).map(state))
             .collect()
+    }
+
+    /// Answers when the plan has run out during a run, for providers that do not
+    /// say so themselves. A reading that fails is tried again, not taken as full.
+    async fn out_of_plan(&self, call: &Call<'_>) -> Failure {
+        let every = self.cfg.billing.recheck_secs.max(1);
+        let id = call.kind.id();
+        loop {
+            tokio::time::sleep(Duration::from_secs(every)).await;
+            let Some(mut status) = self.statuses.lock().await.get(id).cloned() else {
+                continue;
+            };
+            let Some(last) = &status.quota else { continue };
+            if last.overage == Overage::Disabled || self.cfg.billing.allow_credit_overage {
+                continue;
+            }
+            // Runs side by side share a reading.
+            if crate::now() - last.observed_at >= every as i64 {
+                let limits = call.kind.limits(&self.cfg, &self.paths, call.program);
+                let Some(quota) = limits.await else { continue };
+                status.quota = Some(quota);
+                if let Some(kept) = self.statuses.lock().await.get_mut(id) {
+                    kept.quota.clone_from(&status.quota);
+                }
+            }
+            if let Err(e) = billing::admit(&self.cfg, &status, &call.choice.model, false)
+                && e.kind == FailureKind::QuotaExhausted
+            {
+                let text = format!(
+                    "stopped: {}. Limits are read every {every} s, so what was used before this \
+                     is spent and may include credits",
+                    e.message
+                );
+                return Failure::new(FailureKind::QuotaExhausted, text);
+            }
+        }
     }
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
@@ -579,13 +595,15 @@ impl Manager {
             Mode::Write => {
                 let at = self.store.worktree(call.id);
                 let mut stop = cancelled.clone();
-                let copy = tokio::select! {
-                    copy = Checkout::create(Path::new(&call.req.cwd), &at) => copy?,
-                    _ = stop.wait_for(|stop| *stop) => {
-                        let _ = std::fs::remove_dir_all(&at);
-                        let _ = std::fs::remove_file(at.with_extension("index"));
-                        return Err(Failure::new(FailureKind::Cancelled, "cancelled on request"));
-                    }
+                let from = Path::new(&call.req.cwd);
+                let made = tokio::select! {
+                    copy = Checkout::create(from, &at) => Some(copy?),
+                    _ = stop.wait_for(|stop| *stop) => None,
+                };
+                let Some(copy) = made else {
+                    Checkout::discard(from, &at).await;
+                    let text = "cancelled on request";
+                    return Err(Failure::new(FailureKind::Cancelled, text));
                 };
                 self.store.put(call.id, "base", &copy.base)?;
                 let skipped = copy.skipped.join(", ");
@@ -611,11 +629,17 @@ impl Manager {
             ..
         }) = &checkout
         {
-            prompt.push_str(&format!(
+            prompt.push_str(
                 "\n\nFiles that Git ignores, such as installed dependencies and build output, are \
-                 not in your copy. The original is {}; read it there, never change it.",
-                repo.display()
-            ));
+                 not in your copy.",
+            );
+            // A CLI's sandbox may leave the temporary directory writable.
+            if !repo.starts_with(std::env::temp_dir()) && !repo.starts_with("/tmp") {
+                let at = repo.display();
+                prompt.push_str(&format!(
+                    " The original is {at}; read it there, never change it."
+                ));
+            }
             if !skipped.is_empty() {
                 let names = skipped.join(", ");
                 prompt.push_str(&format!(" Also left out: {names}."));
@@ -630,7 +654,7 @@ impl Manager {
             resume: call.resume,
             cfg: &self.cfg,
         });
-        let mut env = billing::worker_env(&self.cfg, std::env::vars());
+        let mut env = billing::worker_env(&self.cfg, call.kind, std::env::vars());
         env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
         env.push((process::RUN_ENV.into(), call.id.into()));
         let limit = call
@@ -661,9 +685,11 @@ impl Manager {
         };
         seen.log
             .line(&format!("# {} {}", call.kind.id(), call.choice.model.id));
-        let exit = process::run(
+        let (halt, halted) = watch::channel(false);
+        let mut spent = None;
+        let run = process::run(
             spec,
-            cancelled,
+            halted,
             |child| {
                 if let Some(run) = self.update(call.id, |run| run.child = Some(child.clone())) {
                     let _ = self.store.save(&run);
@@ -675,10 +701,33 @@ impl Manager {
                 }
             },
             |line| seen.line(line),
-        )
-        .await;
+        );
+        let exit = {
+            let (mut cancelled, mut halting) = (cancelled, false);
+            let plan = self.out_of_plan(&call);
+            tokio::pin!(run, plan);
+            loop {
+                tokio::select! {
+                    exit = &mut run => break exit,
+                    // A dropped sender means the owner is gone.
+                    _ = cancelled.wait_for(|c| *c), if !halting => {
+                        halting = true;
+                        halt.send_replace(true);
+                    }
+                    why = &mut plan, if !halting => {
+                        halting = true;
+                        spent = Some(why);
+                        halt.send_replace(true);
+                    }
+                }
+            }
+        };
         let text = seen.finish();
-        let outcome = exit.and_then(|exit| seen.outcome(&exit, &text, limit));
+        let outcome = match (spent, exit) {
+            // It may have finished just before it was stopped.
+            (Some(why), Ok(exit)) if exit.end == End::Cancelled => Err(why),
+            (_, exit) => exit.and_then(|exit| seen.outcome(&exit, &text, limit)),
+        };
         let usage = seen.usage.clone();
         let mut run = self.update(call.id, |_| {}).expect("run is live");
         if let Some(usage) = usage {
@@ -879,9 +928,6 @@ impl Collector<'_> {
             }
             Event::Usage(usage) => {
                 self.usage.get_or_insert_default().add(&usage);
-            }
-            Event::Quota(quota) => {
-                let _ = manager.store.save_quota(self.call.kind.id(), &quota);
             }
             Event::Overage => {
                 self.overage = true;

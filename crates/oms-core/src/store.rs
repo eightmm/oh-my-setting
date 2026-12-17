@@ -2,7 +2,6 @@
 //! and `change.patch`. Files are private to the user.
 use crate::{
     process,
-    quota::Quota,
     types::{Failure, FailureKind, Result, RunRecord},
 };
 use std::{
@@ -48,7 +47,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 impl Store {
     pub fn open(state: &Path) -> Result<Self> {
-        for dir in ["runs", "worktrees", "quota"] {
+        for dir in ["runs", "worktrees"] {
             private_dir(&state.join(dir))?;
         }
         Ok(Self { root: state.into() })
@@ -203,18 +202,6 @@ impl Store {
         }
         let next = start + bytes.len() as u64;
         Ok((String::from_utf8_lossy(&bytes).into_owned(), next))
-    }
-
-    pub fn save_quota(&self, provider: &str, quota: &Quota) -> Result<()> {
-        let text = serde_json::to_vec(quota).unwrap_or_default();
-        write_atomic(
-            &self.root.join("quota").join(format!("{provider}.json")),
-            &text,
-        )
-    }
-    pub fn quota(&self, provider: &str) -> Option<Quota> {
-        let path = self.root.join("quota").join(format!("{provider}.json"));
-        serde_json::from_slice(&fs::read(path).ok()?).ok()
     }
 }
 

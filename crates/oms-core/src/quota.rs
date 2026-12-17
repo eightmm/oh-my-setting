@@ -10,11 +10,19 @@ pub struct Window {
     pub resets_at: Option<i64>,
 }
 
+/// Whether the account pays for use beyond its plan, as far as its provider says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Overage {
+    Disabled,
+    Enabled,
+    Unknown,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Quota {
     pub windows: Vec<Window>,
-    /// The account could pay beyond the plan once a window is full.
-    pub credits_possible: bool,
+    pub overage: Overage,
     pub observed_at: i64,
     pub source: String,
 }
@@ -35,26 +43,40 @@ impl Quota {
 /// `account/rateLimits/read` of the Codex app server.
 pub fn codex(result: &Value) -> Option<Quota> {
     let limits = result.get("rateLimits")?;
-    let window = |key: &str| -> Option<Window> {
-        let row = limits.get(key)?;
-        let minutes = row.get("windowDurationMins").and_then(Value::as_i64);
-        Some(Window {
-            id: match minutes {
+    let rows = |limits: &Value, group: Option<&str>| -> Vec<Window> {
+        let window = |key: &str| {
+            let row = limits.get(key)?;
+            let minutes = row.get("windowDurationMins").and_then(Value::as_i64);
+            let span = match minutes {
                 Some(10080) => "weekly".into(),
                 Some(m) if m % 60 == 0 => format!("{}h", m / 60),
                 _ => key.into(),
-            },
-            group: None,
-            used_percent: row.get("usedPercent")?.as_f64()?,
-            resets_at: row.get("resetsAt").and_then(Value::as_i64),
-        })
+            };
+            Some(Window {
+                id: group.map_or(span.clone(), |g| format!("{g}-{span}")),
+                group: group.map(Into::into),
+                used_percent: row.get("usedPercent")?.as_f64()?,
+                resets_at: row.get("resetsAt").and_then(Value::as_i64),
+            })
+        };
+        ["primary", "secondary"]
+            .into_iter()
+            .filter_map(window)
+            .collect()
     };
-    let mut windows: Vec<_> = ["primary", "secondary"]
-        .into_iter()
-        .filter_map(window)
-        .collect();
+    let mut windows = rows(limits, None);
+    // Limits of single models come beside the plan's own.
+    let others = result.get("rateLimitsByLimitId").and_then(Value::as_object);
+    for (id, row) in others.into_iter().flatten() {
+        if limits.get("limitId").and_then(Value::as_str) != Some(id) {
+            let model = row.get("normalModelSlug").and_then(Value::as_str);
+            windows.extend(rows(row, Some(model.unwrap_or(id))));
+        }
+    }
     // The server can refuse plan usage before a percentage reaches 100.
-    if result.get("ordinaryUsageAllowed") == Some(&Value::Bool(false)) {
+    if result.get("ordinaryUsageAllowed") == Some(&Value::Bool(false))
+        || limits.get("spendControlReached") == Some(&Value::Bool(true))
+    {
         windows.push(Window {
             id: "plan".into(),
             group: None,
@@ -62,18 +84,20 @@ pub fn codex(result: &Value) -> Option<Quota> {
             resets_at: windows.iter().filter_map(|w| w.resets_at).max(),
         });
     }
-    let credits = limits.get("credits");
-    let flag = |key: &str| credits.and_then(|c| c.get(key)) == Some(&Value::Bool(true));
+    let credit = |key: &str| limits.get("credits")?.get(key)?.as_bool();
     (!windows.is_empty()).then(|| Quota {
         windows,
-        credits_possible: flag("hasCredits") || flag("unlimited"),
+        overage: match (credit("hasCredits"), credit("unlimited")) {
+            (Some(true), _) | (_, Some(true)) => Overage::Enabled,
+            (Some(false), _) => Overage::Disabled,
+            _ => Overage::Unknown,
+        },
         observed_at: crate::now(),
         source: "codex app-server".into(),
     })
 }
 
-/// `agy usage --json`. It does not include the credit balance; reading that
-/// takes another slow call, so credits are assumed to exist.
+/// `agy usage --json`, which says nothing about credits.
 pub fn agy(usage: &Value) -> Option<Quota> {
     let groups = usage.pointer("/command/data/groups")?.as_array()?;
     let windows: Vec<_> = groups
@@ -95,7 +119,7 @@ pub fn agy(usage: &Value) -> Option<Quota> {
         .collect();
     (!windows.is_empty()).then(|| Quota {
         windows,
-        credits_possible: true,
+        overage: Overage::Unknown,
         observed_at: crate::now(),
         source: "agy usage".into(),
     })
@@ -130,52 +154,17 @@ pub fn claude_usage(reply: &Value) -> Option<Quota> {
     let extra = |key: &str| limits.pointer(&format!("/extra_usage/{key}"));
     (!windows.is_empty()).then(|| Quota {
         windows,
-        credits_possible: extra("is_enabled") != Some(&Value::Bool(false))
-            || extra("credits_can_pay").and_then(Value::as_str) != Some("no"),
+        overage: match (
+            extra("is_enabled").and_then(Value::as_bool),
+            extra("credits_can_pay").and_then(Value::as_str),
+        ) {
+            (Some(false), Some("no")) => Overage::Disabled,
+            (Some(true), _) => Overage::Enabled,
+            _ => Overage::Unknown,
+        },
         observed_at: crate::now(),
         source: "claude get_usage".into(),
     })
-}
-
-/// `rate_limit_info` of a Claude Code stream event.
-pub fn claude(info: &Value) -> Option<Quota> {
-    let mut windows: Vec<_> = info
-        .get("unifiedWindows")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(id, row)| {
-            Some(Window {
-                id: claude_window(id).into(),
-                group: None,
-                used_percent: 100.0 * row.get("utilization")?.as_f64()?,
-                resets_at: row.get("resetsAt").and_then(Value::as_i64),
-            })
-        })
-        .collect();
-    let text = |key: &str| info.get(key).and_then(Value::as_str);
-    if text("status") == Some("rejected") {
-        windows.push(Window {
-            id: text("rateLimitType").map_or("plan", claude_window).into(),
-            group: None,
-            used_percent: 100.0,
-            resets_at: info.get("resetsAt").and_then(Value::as_i64),
-        });
-    }
-    (!windows.is_empty()).then(|| Quota {
-        windows,
-        credits_possible: text("overageStatus").is_some_and(|s| s != "rejected"),
-        observed_at: crate::now(),
-        source: "claude stream".into(),
-    })
-}
-
-fn claude_window(id: &str) -> &str {
-    match id {
-        "five_hour" => "5h",
-        "seven_day" => "weekly",
-        other => other,
-    }
 }
 
 /// Plan and credits from the text of Kiro's `/usage`:
@@ -195,7 +184,7 @@ pub fn kiro(report: &str) -> Option<(String, Quota)> {
     let quota = Quota {
         windows: vec![window],
         // Paid plans may hold add-on credits; the report does not say.
-        credits_possible: true,
+        overage: Overage::Unknown,
         observed_at: crate::now(),
         source: "kiro-cli /usage".into(),
     };
@@ -215,16 +204,35 @@ mod tests {
 
     #[test]
     fn codex_reports_credits_and_a_refused_plan_as_full() {
-        let row = json!({"ordinaryUsageAllowed": false, "rateLimits": {
+        let mut row = json!({"ordinaryUsageAllowed": false, "rateLimits": {
             "primary": {"usedPercent": 85, "windowDurationMins": 10080, "resetsAt": 4102444800i64},
             "secondary": null, "credits": {"hasCredits": true, "unlimited": false}}});
         let quota = codex(&row).unwrap();
-        assert!(quota.credits_possible);
+        assert_eq!(quota.overage, Overage::Enabled);
         assert_eq!(quota.windows[0].id, "weekly");
         assert_eq!(
             quota.fullest(None, crate::now()).unwrap().used_percent,
             100.0
         );
+        row["rateLimits"]["credits"]["hasCredits"] = json!(false);
+        assert_eq!(codex(&row).unwrap().overage, Overage::Disabled);
+        row["rateLimits"]["credits"] = Value::Null;
+        assert_eq!(codex(&row).unwrap().overage, Overage::Unknown);
+    }
+
+    #[test]
+    fn a_codex_limit_of_one_model_does_not_count_for_others() {
+        let limit = |id: &str, model: Value, used: u32| {
+            json!({"limitId": id, "normalModelSlug": model,
+                "primary": {"usedPercent": used, "windowDurationMins": 300, "resetsAt": 4102444800i64}})
+        };
+        let plan = limit("codex", Value::Null, 20);
+        let row = json!({"ordinaryUsageAllowed": null, "rateLimits": plan,
+            "rateLimitsByLimitId": {"codex": plan, "x": limit("x", json!("gpt-9-astra"), 100)}});
+        let quota = codex(&row).unwrap();
+        let used = |g| quota.fullest(Some(g), crate::now()).unwrap().used_percent;
+        assert_eq!((used("gpt-9-astra"), used("gpt-9-sol")), (100.0, 20.0));
+        assert_eq!(quota.windows.len(), 2);
     }
 
     #[test]
@@ -245,7 +253,7 @@ mod tests {
                 .round()
         };
         assert_eq!((used("gemini"), used("3p")), (100.0, 10.0));
-        assert!(quota.credits_possible);
+        assert_eq!(quota.overage, Overage::Unknown);
     }
 
     #[test]
@@ -262,13 +270,11 @@ mod tests {
         let used = |g| off.fullest(Some(g), crate::now()).unwrap().used_percent;
         assert_eq!((used("plan"), used("fable")), (60.2, 100.0));
         assert_eq!(off.windows[1].id, "fable-weekly");
-        assert!(!off.credits_possible);
-        assert!(
-            claude_usage(&row(json!({"is_enabled": true})))
-                .unwrap()
-                .credits_possible
-        );
-        assert!(claude_usage(&row(Value::Null)).unwrap().credits_possible);
+        assert_eq!(off.overage, Overage::Disabled);
+        let overage = |extra| claude_usage(&row(extra)).unwrap().overage;
+        assert_eq!(overage(json!({"is_enabled": true})), Overage::Enabled);
+        assert_eq!(overage(json!({"is_enabled": false})), Overage::Unknown);
+        assert_eq!(overage(Value::Null), Overage::Unknown);
         assert!(claude_usage(&json!({"rate_limits": null})).is_none());
     }
 
@@ -284,14 +290,11 @@ mod tests {
     }
 
     #[test]
-    fn claude_rejection_fills_its_window_and_a_past_reset_is_ignored() {
-        let row = json!({"status": "rejected", "rateLimitType": "five_hour", "resetsAt": 100,
-            "overageStatus": "rejected"});
-        let quota = claude(&row).unwrap();
-        assert!(!quota.credits_possible);
+    fn a_window_past_its_reset_says_nothing() {
+        let row = json!({"rateLimits": {"primary": {"usedPercent": 100, "resetsAt": 100}}});
+        let mut quota = codex(&row).unwrap();
         assert_eq!(quota.fullest(None, 99).unwrap().used_percent, 100.0);
         assert!(quota.fullest(None, 101).is_none());
-        let mut quota = quota;
         quota.windows[0].resets_at = None;
         let seen = quota.observed_at;
         assert!(quota.fullest(None, seen + 60).is_some());

@@ -1,8 +1,10 @@
 //! `oms-v2`: the core without Pi. `serve` is what a harness adapter starts.
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use oms_core::{
+    billing,
     config::Paths,
-    provider::{Auth, Billing, Kind, Status},
+    provider::{Auth, Billing, Kind, State, Status},
+    quota::Overage,
     rpc,
     runs::Manager,
     types::{Action, Failure, Mode, Profile, Result, RunRecord, RunRequest, RunStatus, Verdict},
@@ -210,6 +212,11 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                             p.version.as_deref().unwrap_or("?")
                         );
                     }
+                    let home = manager.cfg.provider(&p.id).home;
+                    let home = home.map(|h| format!(" from {}", h.display()));
+                    if let Some(account) = &p.account {
+                        println!("         account #{account}{}", home.unwrap_or_default());
+                    }
                     p.notes.iter().for_each(|n| println!("         note: {n}"));
                 }
             }
@@ -229,11 +236,17 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 );
                 let b = &manager.cfg.billing;
                 println!(
-                    "billing metered_api={} credit_overage={} paid_fallback={}",
+                    "billing metered_api={} credit_overage={} paid_fallback={} strict_no_overage={}",
                     manager.cfg.metered_allowed(),
                     b.allow_credit_overage,
-                    b.allow_paid_fallback
+                    b.allow_paid_fallback,
+                    b.strict_no_overage
                 );
+                let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
+                let keys = billing::ignored_metered_env(names);
+                if !keys.is_empty() && !manager.cfg.metered_allowed() {
+                    println!("kept from workers: {}", keys.join(", "));
+                }
             }
         }
         Command::Models { provider } => {
@@ -429,6 +442,11 @@ fn provider_line(p: &Status) -> String {
         Billing::Metered => "METERED API",
         Billing::Unknown => "billing unknown",
     };
+    let state = match p.state {
+        State::Exhausted => ", PLAN USED UP",
+        State::QuotaStale => ", reading is old",
+        _ => "",
+    };
     let quota = match &p.quota {
         None => "quota unknown".into(),
         Some(q) => {
@@ -437,10 +455,10 @@ fn provider_line(p: &Status) -> String {
                 .iter()
                 .map(|w| format!("{} {}%", w.id, w.used_percent.floor()))
                 .collect();
-            let credits = if q.credits_possible {
-                ", credits guarded"
-            } else {
-                ""
+            let credits = match q.overage {
+                Overage::Disabled => ", credits off",
+                Overage::Enabled => ", account has credits",
+                Overage::Unknown => ", credits unknown",
             };
             format!("used: {}{credits}", windows.join(" "))
         }
@@ -450,7 +468,7 @@ fn provider_line(p: &Status) -> String {
         .as_deref()
         .map(|p| format!(" ({p})"))
         .unwrap_or_default();
-    format!("{:<8} {auth}, {billing}{plan}, {quota}", p.id)
+    format!("{:<8} {auth}, {billing}{plan}, {quota}{state}", p.id)
 }
 
 fn run_line(r: &RunRecord) -> String {

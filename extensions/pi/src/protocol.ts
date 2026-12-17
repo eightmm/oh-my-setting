@@ -60,12 +60,14 @@ export interface Provider {
 	auth: "ok" | "required" | "unknown";
 	auth_method: string | null;
 	plan: string | null;
+	account: string | null;
+	state: "available" | "quota_stale" | "quota_unknown" | "exhausted" | "metered" | "unknown";
 	billing: "subscription" | "metered" | "unknown";
 	models: { id: string; efforts: string[]; default_effort: string | null; quota_group: string | null }[];
 	models_source: string;
 	quota: {
 		windows: { id: string; group: string | null; used_percent: number; resets_at: number | null }[];
-		credits_possible: boolean;
+		overage: "disabled" | "enabled" | "unknown";
 		observed_at: number;
 		source: string;
 	} | null;

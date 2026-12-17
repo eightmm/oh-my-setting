@@ -127,6 +127,7 @@ huge)
 secret) begin; say "found $(cat "$HOME/secret")"; end "found $(cat "$HOME/secret")" ;;
 edit) begin; echo "by $me" >"made-by-$me"; echo changed >a.txt; say "edited"; end "edited" ;;
 ignored) begin; mkdir -p config; echo made >config/settings; say "made it"; end "made it" ;;
+editgate) begin; echo changed >a.txt; echo "$me" >>"$HOME/edited"; sleep 60; end "too late" ;;
 editquota) begin; echo changed >a.txt; fail "You have hit your usage limit." ;;
 overage)
     begin

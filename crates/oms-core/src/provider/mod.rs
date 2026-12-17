@@ -38,6 +38,23 @@ pub enum Billing {
     Unknown,
 }
 
+/// Where a provider stands before a run. Whether more than the plan can be spent
+/// is a separate question; see [`crate::quota::Overage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// A plan login with a current reading below its limit.
+    Available,
+    /// A plan login; the last reading is too old to say what is left.
+    QuotaStale,
+    /// A plan login that shows no limits.
+    QuotaUnknown,
+    Exhausted,
+    Metered,
+    /// No login, or one that cannot be tied to a plan.
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Auth {
@@ -85,7 +102,11 @@ pub struct Status {
     pub auth: Auth,
     pub auth_method: Option<String>,
     pub plan: Option<String>,
+    /// Tells two accounts apart without naming either.
+    pub account: Option<String>,
     pub billing: Billing,
+    /// What the login and the limits allow now, for the model with most left.
+    pub state: State,
     pub models: Vec<ModelInfo>,
     pub models_source: String,
     pub quota: Option<Quota>,
@@ -105,6 +126,8 @@ impl Status {
             auth: Auth::Unknown,
             auth_method: None,
             plan: None,
+            account: None,
+            state: State::Unknown,
             billing: Billing::Unknown,
             models: Vec::new(),
             models_source: "unknown".into(),
@@ -149,7 +172,6 @@ pub enum Event {
         failed: bool,
     },
     Usage(Usage),
-    Quota(Quota),
     /// The account is now paying beyond its plan.
     Overage,
     /// The provider's own end marker, with the final text when it carries one.
@@ -210,6 +232,31 @@ impl Kind {
         }
     }
 
+    /// Where this CLI keeps its login, for a second account of the same vendor.
+    pub fn home_env(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some("CODEX_HOME"),
+            Self::Claude => Some("CLAUDE_CONFIG_DIR"),
+            Self::Pi => Some("PI_CODING_AGENT_DIR"),
+            Self::Agy | Self::Kiro => None,
+        }
+    }
+
+    /// Only the limits, for a look during a run. None when they cannot be read
+    /// or this provider tells a run about them itself.
+    pub async fn limits(self, cfg: &Config, paths: &Paths, program: &Path) -> Option<Quota> {
+        let probe = Probe {
+            kind: self,
+            cfg,
+            paths,
+            program: program.into(),
+        };
+        match self {
+            Self::Codex => codex::limits(&probe).await,
+            _ => None,
+        }
+    }
+
     /// Reads installation, login, catalog and quota. Never calls a model.
     pub async fn probe(self, cfg: &Config, paths: &Paths) -> Status {
         let mut status = Status::new(self.id(), self.vendor());
@@ -219,6 +266,7 @@ impl Kind {
         };
         status.program = Some(program.clone());
         let probe = Probe {
+            kind: self,
             cfg,
             paths,
             program,
@@ -256,6 +304,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 pub struct Probe<'a> {
+    pub kind: Kind,
     pub cfg: &'a Config,
     pub paths: &'a Paths,
     pub program: PathBuf,
@@ -266,7 +315,7 @@ impl Probe<'_> {
         Spec {
             program: self.program.clone(),
             args: args.iter().map(OsString::from).collect(),
-            env: billing::worker_env(self.cfg, std::env::vars()),
+            env: billing::worker_env(self.cfg, self.kind, std::env::vars()),
             // A neutral directory, so no project settings apply.
             cwd: self.paths.state.clone(),
             stdin: Vec::new(),
@@ -320,6 +369,14 @@ impl Probe<'_> {
         }
         Ok(replies.map(Option::unwrap_or_default))
     }
+}
+
+/// A short stand-in for an account id, which itself is never kept.
+pub fn fingerprint(id: &str) -> Option<String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    (!id.is_empty()).then(|| format!("{:08x}", hasher.finish() as u32))
 }
 
 /// Sorts a provider's diagnostic text. The text itself is always kept, so a

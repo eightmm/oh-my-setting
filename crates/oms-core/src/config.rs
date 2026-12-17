@@ -1,4 +1,7 @@
-use crate::types::{Failure, Profile, Result};
+use crate::{
+    provider::Kind,
+    types::{Failure, Profile, Result},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -51,11 +54,15 @@ pub struct Billing {
     pub allow_metered_api: bool,
     pub allow_paid_fallback: bool,
     pub allow_credit_overage: bool,
+    /// Run only where the provider shows that nothing beyond the plan can be spent.
+    pub strict_no_overage: bool,
     /// Pi providers the main model may use although no plan covers them.
     pub allow_main_providers: Vec<String>,
     pub on_quota_exhausted: OnExhausted,
     /// Stop this many percent early when a provider would spend credits next.
     pub overage_margin_percent: f64,
+    /// How often a run looks at limits its provider does not announce.
+    pub recheck_secs: u64,
 }
 
 impl Default for Billing {
@@ -65,9 +72,11 @@ impl Default for Billing {
             allow_metered_api: false,
             allow_paid_fallback: false,
             allow_credit_overage: false,
+            strict_no_overage: false,
             allow_main_providers: Vec::new(),
             on_quota_exhausted: OnExhausted::SwitchOrStop,
             overage_margin_percent: 2.0,
+            recheck_secs: 60,
         }
     }
 }
@@ -99,6 +108,8 @@ impl Default for Limits {
 pub struct Provider {
     pub enabled: Option<bool>,
     pub program: Option<PathBuf>,
+    /// The CLI's own configuration directory, to use another login of yours.
+    pub home: Option<PathBuf>,
     /// Model name fragments, best first, matched against the live catalog.
     pub fast: Option<Vec<String>>,
     pub balanced: Option<Vec<String>>,
@@ -147,11 +158,38 @@ impl Config {
     pub fn load(paths: &Paths) -> Result<Self> {
         let file = paths.config_file();
         match std::fs::read_to_string(&file) {
-            Ok(text) => toml::from_str(&text)
+            Ok(text) => toml::from_str::<Self>(&text)
+                .map_err(|e| e.to_string())
+                .and_then(Self::checked)
                 .map_err(|e| Failure::invalid(format!("{}: {e}", file.display()))),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(Failure::invalid(format!("{}: {e}", file.display()))),
         }
+    }
+
+    fn checked(mut self) -> std::result::Result<Self, String> {
+        if self.billing.strict_no_overage && self.billing.allow_credit_overage {
+            return Err("strict_no_overage and allow_credit_overage exclude each other".into());
+        }
+        for (id, provider) in &mut self.providers {
+            let Some(home) = &mut provider.home else {
+                continue;
+            };
+            if Kind::parse(id).and_then(Kind::home_env).is_none() {
+                return Err(format!(
+                    "providers.{id}: this CLI has no setting for `home`"
+                ));
+            }
+            if let (Ok(rest), Some(user)) = (home.strip_prefix("~"), std::env::var_os("HOME")) {
+                *home = Path::new(&user).join(rest);
+            }
+            // A missing one would be created and look like a fresh, empty login.
+            if !home.is_absolute() || !home.is_dir() {
+                let at = home.display();
+                return Err(format!("providers.{id}.home: no directory at {at}"));
+            }
+        }
+        Ok(self)
     }
 
     /// User settings over the built-in preference table.
@@ -182,6 +220,7 @@ impl Config {
         Provider {
             enabled: user.enabled.or(Some(true)),
             program: user.program,
+            home: user.home,
             fast: user.fast.or(fast),
             balanced: user.balanced.or(balanced),
             deep: user.deep.or(deep),

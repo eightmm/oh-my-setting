@@ -36,9 +36,7 @@ function meter(w: Window, theme: Paint, now: number): string {
 export function cell(p: Provider, theme: Paint, now = Date.now() / 1000): string {
 	const name = theme.bold(p.id);
 	if (p.auth === "required") return `${name} ${theme.fg("warning", "login required")}`;
-	if (!p.quota) return `${name} ${theme.fg("muted", "usage unknown")}`;
-	// Pi reports no limits of its own; a copied figure may be another account's.
-	if (p.quota.source.includes("assumed")) return `${name} ${theme.fg("muted", "usage unknown (Codex login)")}`;
+	if (!p.quota) return `${name} ${theme.fg("muted", p.id === "pi" ? "reports no usage" : "usage unknown")}`;
 	const age = now - p.quota.observed_at;
 	const old = age > OLD ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.round(age / 60)}m` : `${Math.round(age / 3600)}h`} ago`) : "";
 	return `${name} ${shown(p.quota.windows).map((w) => meter(w, theme, now)).join("  ")}${old}`;

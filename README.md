@@ -52,8 +52,9 @@ for you.
 ## Costs
 
 Only subscription logins are used. API keys in your environment never reach a
-worker, a metered or unknown billing source is refused, and a run stops when the
-account starts to pay beyond its plan. [Providers](docs/providers.md) has the
-details and the settings.
+worker, and a metered or unknown billing source is refused. A run stops near the
+end of the plan if the account could pay beyond it. That is a safety margin, not
+a guarantee: [Providers](docs/providers.md) says what each CLI allows, and how to
+be stricter.
 
 More: [architecture](docs/architecture.md) · [development](docs/development.md)
