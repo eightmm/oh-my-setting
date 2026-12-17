@@ -58,8 +58,9 @@ export function findCore(): string {
 export class Core {
 	private options: CoreOptions;
 	private connecting: Promise<Connection> | undefined;
-	/** A child that has not answered yet. */
-	private opening: ChildProcessWithoutNullStreams | undefined;
+	private child: ChildProcessWithoutNullStreams | undefined;
+	private ended: Promise<void> | undefined;
+	private answered = false;
 	private next = 1;
 	private closed = false;
 	/** The protocol the core answered with; unknown before it has. */
@@ -105,18 +106,13 @@ export class Core {
 	/** Ends the child, which cancels its workers. It finishes that on its own. */
 	async close(): Promise<void> {
 		this.closed = true;
-		if (!this.connecting) return;
-		// One that has not answered yet has no work to finish.
-		this.opening?.kill();
-		const ended = this.connecting.then(
-			({ child, ended }) => {
-				child.stdin.end();
-				child.unref();
-				return ended;
-			},
-			() => {},
-		);
-		await Promise.race([ended, new Promise<void>((resolve) => setTimeout(resolve, 1500).unref())]);
+		if (!this.connecting || !this.child) return;
+		this.child.stdin.end();
+		// One that hangs at its start may not read that.
+		if (!this.answered) this.child.kill();
+		await Promise.race([this.ended, new Promise<void>((resolve) => setTimeout(resolve, 1500).unref())]);
+		// Not earlier: with nothing else to wait for Node would end right here.
+		this.child.unref();
 	}
 
 	private send(connection: Connection, method: string, params: unknown): Promise<unknown> {
@@ -136,7 +132,7 @@ export class Core {
 		// In a session of its own, as Pi starts commands: without a terminal what
 		// asks for a password fails at once, with one it would stop and wait.
 		const child = spawn(command, ["serve"], { stdio: ["pipe", "pipe", "pipe"], detached: true });
-		this.opening = child;
+		[this.child, this.answered] = [child, false];
 		const pending = new Map<number, Pending>();
 		let stderr = "";
 		let ready = false;
@@ -198,9 +194,8 @@ export class Core {
 			throw error;
 		} finally {
 			clearTimeout(timer);
-			this.opening = undefined;
 		}
-		ready = true;
+		ready = this.answered = true;
 		return connection;
 	}
 

@@ -83,6 +83,8 @@ pub struct Manager {
     /// What the latest snapshots did not hold, by tree.
     looks: Mutex<VecDeque<(String, history::Start)>>,
     writing: tokio::sync::Mutex<()>,
+    /// Held while the work of a dead core is collected.
+    recovering: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,6 +149,7 @@ impl Manager {
             closing: AtomicBool::new(false),
             looks: Mutex::default(),
             writing: Default::default(),
+            recovering: Default::default(),
         }))
     }
 
@@ -159,9 +162,14 @@ impl Manager {
             return Ok((0, tokio::spawn(async { Ok(()) })));
         };
         let (orphans, manager) = (self.store.orphans()?, self.clone());
+        // All of them before the first is collected, which can take long.
+        for run in &orphans {
+            process::stop_orphan(run.child.as_ref(), &run.id);
+        }
         let count = orphans.len();
+        let busy = self.recovering.clone().try_lock_owned();
         let work = async move {
-            let _claim = claim;
+            let (_claim, _busy) = (claim, busy);
             manager.settle_orphans(&orphans).await
         };
         Ok((count, tokio::spawn(work)))
@@ -176,15 +184,15 @@ impl Manager {
             if !run.status.is_live() {
                 continue;
             }
-            process::stop_orphan(run.child.as_ref(), &run.id);
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
-                let kept = match self.store.base(&run.id) {
+                let base = self.store.base(&run.id);
+                let kept = match base.filter(|_| !self.store.is_collected(&run.id)) {
                     Some(base) => {
                         self.keep_change(&mut run, Checkout::reopen(&copy, base))
                             .await
                     }
-                    // The copy was never finished, so no worker ran in it.
+                    // No worker ran in it yet, or its change is already kept.
                     None => {
                         Checkout::discard(Path::new(&run.cwd), &copy).await;
                         Ok(())
@@ -1042,6 +1050,8 @@ impl Manager {
         }
         // What a verifier writes is a by-product, but work must not vanish.
         if run.action == Action::Verify || change.left_out.is_empty() {
+            // A core that dies while it removes the copy leaves half of it.
+            self.store.collected(run)?;
             copy.remove().await;
         } else {
             run.left_out = change.left_out;
@@ -1248,6 +1258,7 @@ impl Manager {
                 let _ = done.wait_for(|d| *d).await;
             }
             let _ = self.writing.lock().await;
+            let _ = self.recovering.lock().await;
         };
         // Time for the grace period and for collecting a large change. Beyond
         // it the next core settles the run.

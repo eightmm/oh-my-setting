@@ -1,7 +1,7 @@
 //! Supervision of one child process group: bounded output, timeout,
 //! cancellation, and cleanup of whatever the leader leaves behind.
 use crate::types::{Failure, FailureKind, ProcessId, Result};
-use rustix::process::{Pid, Signal, WaitIdOptions, kill_process_group, waitid};
+use rustix::process::{Pid, Signal, WaitIdOptions, getpgid, kill_process_group, waitid};
 use std::{ffi::OsString, os::fd::OwnedFd, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -15,6 +15,8 @@ use tokio::{
 const MAX_LINE: usize = 4 * 1024 * 1024;
 const STDERR_TAIL: usize = 16 * 1024;
 const GRACE: Duration = Duration::from_secs(3);
+/// More for what outlives the leader: an inner core gives its own workers `GRACE`.
+const REST: Duration = Duration::from_secs(2);
 
 /// Names the run in a worker's environment. Agent CLIs start their tools in new
 /// sessions, which a signal to the process group does not reach.
@@ -184,16 +186,20 @@ pub async fn stream(
     };
     if end.is_some() {
         group.signal(Signal::TERM);
-        let until = Instant::now() + GRACE;
-        let mut ask = Some(Signal::TERM);
+        let mut until = Instant::now() + GRACE;
+        let mut asked = false;
         while Instant::now() < until {
-            // What outlives the leader may be a core that stops workers of its own.
-            if exited(pid)?
-                && !marker
-                    .as_ref()
-                    .is_some_and(|(_, run)| marked(run, ask.take()))
-            {
-                break;
+            if exited(pid)? {
+                let Some((_, run)) = &marker else { break };
+                // The group has had its signal; to Pi a second one means now.
+                let others = |p| getpgid(Some(p)) != Ok(pid);
+                let ask = |p| (!asked && others(p)).then_some(Signal::TERM);
+                if !marked(run, ask) {
+                    break;
+                }
+                if !asked {
+                    (asked, until) = (true, until + REST);
+                }
             }
             sleep(Duration::from_millis(25)).await;
         }
@@ -393,16 +399,16 @@ pub fn stop_orphan(id: Option<&ProcessId>, run: &str) {
 /// Kills every process that carries the run's marker, until none is left.
 fn sweep(run: &str) {
     for _ in 0..50 {
-        if !marked(run, Some(Signal::KILL)) {
+        if !marked(run, |_| Some(Signal::KILL)) {
             return;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
-/// Whether a process carries the run's marker. Each one gets the signal.
+/// Whether a process carries the run's marker. Each one gets the signal for it.
 #[cfg(target_os = "linux")]
-fn marked(run: &str, signal: Option<Signal>) -> bool {
+fn marked(run: &str, signal: impl Fn(Pid) -> Option<Signal>) -> bool {
     use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
     let marker = format!("{RUN_ENV}={run}");
     let mut found = false;
@@ -418,14 +424,14 @@ fn marked(run: &str, signal: Option<Signal>) -> bool {
         };
         let env = std::fs::read(entry.path().join("environ")).unwrap_or_default();
         if env.split(|b| *b == 0).any(|var| var == marker.as_bytes()) {
-            found |= signal.is_none_or(|signal| pidfd_send_signal(&handle, signal).is_ok());
+            found |= signal(pid).is_none_or(|signal| pidfd_send_signal(&handle, signal).is_ok());
         }
     }
     found
 }
 
 #[cfg(not(target_os = "linux"))]
-fn marked(_run: &str, _signal: Option<Signal>) -> bool {
+fn marked(_run: &str, _signal: impl Fn(Pid) -> Option<Signal>) -> bool {
     false
 }
 

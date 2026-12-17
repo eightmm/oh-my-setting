@@ -19,6 +19,8 @@ const JOB_HEAD: u64 = 3 * 1024 * 1024;
 const JOB_TAIL: u64 = 512 * 1024;
 /// The most bytes of output in one answer.
 pub const PAGE: u64 = 64 * 1024;
+/// As much as a model gets at once.
+pub const PART: u64 = 24_000;
 const CUT: &str = "[… the middle of this output was not kept …]\n";
 
 #[derive(Clone)]
@@ -185,6 +187,15 @@ impl Store {
     /// The snapshot a run's copy started from, saved once the copy is complete.
     pub fn base(&self, id: &str) -> Option<String> {
         fs::read_to_string(self.dir(id).join("base")).ok()
+    }
+
+    /// Notes that nothing more is to be taken from a run's copy.
+    pub fn collected(&self, run: &RunRecord) -> Result<()> {
+        self.save(run)?;
+        self.put(&run.id, "collected", "")
+    }
+    pub fn is_collected(&self, id: &str) -> bool {
+        self.dir(id).join("collected").exists()
     }
 
     /// Keeps the runs that ended last: what a long one says at its end names its

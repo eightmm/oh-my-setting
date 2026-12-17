@@ -881,22 +881,41 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     c.child.wait().unwrap();
 
     // Collecting the change can take long; the answer does not wait for all of it.
-    let slow =
-        "#!/bin/sh\nwhile [ ! -e ~/collect ]; do sleep 0.05; done\nexec /usr/bin/git \"$@\"\n";
-    rig.put("bin/git", slow);
+    // This core dies too: before it, git with its lock; then while it cleans up.
+    let gates = "#!/bin/sh\ncase \"$*\" in *\"worktree remove\"*) gate=remove;; *) gate=collect;; esac\n\
+                 while [ ! -e ~/$gate ]; do sleep 0.05; done\nexec /usr/bin/git \"$@\"\n";
     let git = rig.home.join("bin/git");
+    rig.put("bin/git", gates);
     fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(rig.repo.join(format!(".git/worktrees/{id}/index.lock")), "").unwrap();
     let mut c = rig.serve_raw();
     let hello = c
         .call("initialize", json!({"protocol_version": 2}))
         .unwrap();
     assert_eq!(hello["recovered"], 1);
-    let state =
-        |c: &mut Client| c.call("agent.get", json!({"id": id})).unwrap()["run"]["status"].take();
-    assert_eq!(state(&mut c), "running");
+    let get = |c: &mut Client| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+    assert_eq!(get(&mut c)["status"], "running");
+    assert!(!alive(&rig.read("grandchild")));
     rig.put("collect", "");
-    eventually("the run is settled", || state(&mut c) == "interrupted");
+    eventually("the change is kept", || {
+        get(&mut c)["changed_files"] != json!([])
+    });
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    fs::remove_file(copy.join(".git")).unwrap();
+    fs::remove_file(copy.join("half.txt")).unwrap();
+
+    // The next one is told to end while it works, and finishes first.
+    let mut c = rig.serve_raw();
+    c.call("initialize", json!({"protocol_version": 2}))
+        .unwrap();
+    drop(c.stdin.take());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(c.child.try_wait().unwrap().is_none());
+    rig.put("remove", "");
+    assert!(c.child.wait().unwrap().success());
     fs::remove_file(git).unwrap();
+    let mut c = rig.serve();
     eventually("orphan is gone", || !alive(&rig.read("grandchild")));
     assert!(!alive(&rig.read("detached")));
     let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();

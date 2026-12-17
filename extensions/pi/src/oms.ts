@@ -396,8 +396,8 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** A part of a transcript; offsets are bytes, as the core counts them. */
 	async function output(run: Run, offset?: number): Promise<string> {
-		const { text: page, next } = await core.call("agent.output", { id: run.id, limit: PAGE, ...(offset === undefined ? {} : { offset }) });
-		if (offset === undefined) return `${format.quote(page, run)}\n[the end so far; offset 0 is the beginning]`;
+		const { text: page, next } = await core.call("agent.output", { id: run.id, ...(offset === undefined ? {} : { offset }) });
+		if (offset === undefined) return `${format.quote(page.slice(-PAGE), run)}\n[the end so far; offset 0 is the beginning]`;
 		if (!page) return "[nothing after this offset]";
 		return `${format.quote(page, run)}\n[continue with offset ${next}]`;
 	}

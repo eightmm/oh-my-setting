@@ -148,6 +148,16 @@ test("a core that is slow to answer holds up neither the start nor the end", asy
 	rmSync(dir, { recursive: true });
 });
 
+run("a program with nothing else to do still comes back from closing the core", async () => {
+	const core = join(import.meta.dirname, "../src/core.ts");
+	const script = `const { Core } = await import(${JSON.stringify(core)});
+		const core = new Core({ onNotice() {}, onLost() {}, onRecovered() {} });
+		await core.call("agent.list", {});
+		await core.close();
+		console.log("closed");`;
+	assert.equal(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" }), "closed\n");
+});
+
 run("commands go on over /new, and an end in between reaches the session that asked", async (r) => {
 	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; exit 4");
 	await r.replace("new", "session-2");

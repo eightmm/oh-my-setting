@@ -4,7 +4,7 @@ use crate::{
     PROTOCOL_VERSION, VERSION, digest,
     process::Lines,
     runs::{Manager, Notice},
-    store::PAGE,
+    store::{PAGE, PART},
     types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
     workspace,
 };
@@ -95,8 +95,6 @@ struct Id {
 struct Output {
     id: String,
     offset: Option<u64>,
-    /// The most bytes of output to return.
-    limit: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -365,7 +363,8 @@ impl Server {
             }
             "agent.output" => {
                 let p: Output = parse(params)?;
-                let limit = p.limit.unwrap_or(PAGE).clamp(1, PAGE);
+                // Whoever reads on shows all of it, or `next` would be wrong.
+                let limit = if p.offset.is_some() { PART } else { PAGE };
                 let (text, next) = manager.store.transcript(&p.id, p.offset, limit)?;
                 json!({"text": text, "next": next})
             }

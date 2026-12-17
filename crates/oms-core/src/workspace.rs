@@ -603,6 +603,15 @@ impl Checkout {
 
     /// Takes over a complete copy left by a dead owner.
     pub fn reopen(at: &Path, base: String) -> Self {
+        // Git that was killed with its owner leaves its lock. The worker could
+        // have written the link, so only the place made for this copy counts.
+        let link = std::fs::read_to_string(at.join(".git")).unwrap_or_default();
+        let admin = Path::new(link.trim_end().strip_prefix("gitdir: ").unwrap_or_default());
+        if admin.parent().is_some_and(|dir| dir.ends_with("worktrees"))
+            && admin.file_name() == at.file_name()
+        {
+            let _ = std::fs::remove_file(admin.join("index.lock"));
+        }
         Self {
             repo: None,
             skipped: Vec::new(),
@@ -689,8 +698,12 @@ impl Checkout {
     pub async fn discard(from: &Path, at: &Path) {
         let path = at.display().to_string();
         let args = ["worktree", "remove", "--force", "--force", &path];
-        let _ = git(from, &args, &[]).await;
+        let removed = git(from, &args, &[]).await.is_ok();
         let _ = std::fs::remove_dir_all(at);
+        if !removed {
+            // It refuses half a copy, but not one that is gone.
+            let _ = git(from, &args, &[]).await;
+        }
         let _ = std::fs::remove_file(at.with_extension("index"));
     }
 
