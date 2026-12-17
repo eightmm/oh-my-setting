@@ -239,6 +239,9 @@ fn apart(direct: Command) -> Command {
         scope.args(["--property=OOMPolicy=continue", "--"]);
         scope
     };
+    // tmux starts a program first and moves it into that scope after, which would take it
+    // back out of this one. It answers nothing until it has done that.
+    ask(&["list-sessions"]);
     let mut probe = scope();
     probe.arg("true").stdin(Stdio::null());
     probe.stdout(Stdio::null()).stderr(Stdio::null());

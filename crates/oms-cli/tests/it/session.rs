@@ -175,9 +175,10 @@ fn every_terminal_reaches_the_one_session_of_its_directory() {
     assert_eq!(window(), "100\n");
 
     let mut taken = open("taken", "--takeover");
-    for other in [&mut again, &mut phone, &mut looks] {
-        other.wait().unwrap();
-    }
+    // Not `wait`: it would close their input first, which types a ^D.
+    [&mut again, &mut phone, &mut looks]
+        .into_iter()
+        .for_each(leaves);
     assert_eq!(shown(), "repo 1\n");
     assert!(alive(&pid));
     assert_eq!(opened().lines().count(), 1, "{}", opened());
