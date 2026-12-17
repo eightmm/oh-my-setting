@@ -16,6 +16,10 @@
     "workspace.status": [
       "added", "ahead", "behind", "branch", "changed", "commit", "conflicts", "deleted", "linked", "name", "staged", "untracked"
     ],
+    "history.list": ["entries", "root"],
+    "history.record": ["entry", "files", "tree"],
+    "history.show": ["files", "left_out", "text", "total"],
+    "history.undo": ["already", "conflicts", "entry", "files", "left_out", "total"],
     "shutdown": []
   },
   "notifications": {
@@ -32,6 +36,9 @@
   "provider": [
     "account", "auth", "auth_method", "billing", "checked_at", "id", "models", "models_source", "notes",
     "plan", "program", "provider", "quota", "state", "supports", "transport", "vendor", "version"
+  ],
+  "change": [
+    "after", "at", "before", "files", "gone", "id", "kind", "label", "left_out", "of", "session", "total"
   ],
   "error": ["code", "data", "message"],
   "run_status": ["queued", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"],

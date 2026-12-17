@@ -98,11 +98,58 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		await session.until(/slow answer/);
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
-		const ours = ["oms_delegate", "oms_agents", "oms_result", "oms_cancel"];
+		const ours = ["oms_delegate", "oms_agents", "oms_result", "oms_cancel", "oms_changes"];
 		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ours);
 		const answers = requests[1].messages.filter((m: { role: string }) => m.role === "tool");
 		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+/);
 		assert.equal(r.calls().length, 2);
+	} finally {
+		await session.stop();
+		server.close();
+		await r.close();
+	}
+});
+
+test("the real Pi's turns are recorded, and its agent loop undoes one", async () => {
+	const r = rig();
+	const call = (name: string, args: object) => ({
+		tool_calls: [{ index: 0, id: `c${Math.random()}`, type: "function", function: { name, arguments: JSON.stringify(args) } }],
+	});
+	let seen = "";
+	const steps = [
+		() => call("write", { path: "made.txt", content: "one\n" }),
+		() => ({ content: "first done" }),
+		() => call("oms_changes", {}),
+		() => call("oms_changes", { id: /(c[0-9a-f]{8}) 0m ago/.exec(seen)?.[1], undo: true }),
+		() => ({ content: "second done" }),
+	];
+	const server = createServer(async (request, response) => {
+		seen = "";
+		for await (const chunk of request) seen += chunk;
+		const delta = steps.shift()?.() ?? { content: "over" };
+		response.writeHead(200, { "content-type": "text/event-stream" });
+		const reason = "tool_calls" in delta ? "tool_calls" : "stop";
+		const row = { id: "c", object: "chat.completion.chunk", created: 1, model: "local" };
+		for (const choice of [{ delta: { role: "assistant", ...delta } }, { delta: {}, finish_reason: reason }]) {
+			response.write(`data: ${JSON.stringify({ ...row, choices: [{ index: 0, ...choice }] })}\n\n`);
+		}
+		response.end("data: [DONE]\n\n");
+	});
+	await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+	const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+	mkdirSync(join(r.home, ".pi/agent"), { recursive: true });
+	const local = { baseUrl, api: "openai-completions", apiKey: "none", models: [{ id: "local" }] };
+	writeFileSync(join(r.home, ".pi/agent/models.json"), JSON.stringify({ providers: { local } }));
+	const session = start(r.repo, "--model", "local/local");
+	try {
+		session.send({ id: "1", type: "prompt", message: "make a file" });
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(existsSync(join(r.repo, "made.txt")), true);
+		session.send({ id: "2", type: "prompt", message: "undo that" });
+		await session.until(/second done/);
+		assert.match(seen, /make a file\\": made.txt \+1 -0/);
+		assert.match(seen, /Undone, recorded as c/);
+		assert.equal(existsSync(join(r.repo, "made.txt")), false);
 	} finally {
 		await session.stop();
 		server.close();

@@ -3,6 +3,7 @@
 use crate::{
     billing,
     config::{Config, Login, OnExhausted, Paths, Project},
+    history::{self, History},
     process::{self, End, Spec},
     provider::{Billing, Event, Job, Kind, Status, classify},
     quota::Overage,
@@ -15,7 +16,7 @@ use crate::{
 use regex::Regex;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::Path,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard,
@@ -65,6 +66,9 @@ pub struct Manager {
     repeats: Mutex<HashMap<String, u32>>,
     notices: Option<mpsc::Sender<Notice>>,
     closing: AtomicBool,
+    /// What the latest snapshots did not hold, by tree.
+    looks: Mutex<VecDeque<(String, Vec<String>)>>,
+    writing: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Serialize)]
@@ -127,6 +131,8 @@ impl Manager {
             repeats: Mutex::default(),
             notices,
             closing: AtomicBool::new(false),
+            looks: Mutex::default(),
+            writing: Default::default(),
         }))
     }
 
@@ -908,8 +914,62 @@ impl Manager {
     }
 
     pub async fn changes(&self, cwd: &str, since: Option<&str>) -> Result<workspace::Changes> {
-        let index = self.store.worktree(&self.store.new_id()?);
-        workspace::changes(Path::new(cwd), since, &index.with_extension("index")).await
+        let mut seen = history::look(&self.store, Path::new(cwd), since).await?;
+        if let (None, Some(tree)) = (since, &seen.tree) {
+            let mut looks = lock(&self.looks);
+            looks.push_front((tree.clone(), std::mem::take(&mut seen.left_out)));
+            looks.truncate(16);
+        }
+        Ok(seen)
+    }
+
+    async fn history(&self, cwd: &str) -> Result<History> {
+        let found = History::open(&self.store, Path::new(cwd)).await;
+        found.ok_or_else(|| Failure::invalid("changes are kept only inside a Git repository"))
+    }
+
+    pub async fn history_list(&self, cwd: &str) -> Result<history::List> {
+        match History::open(&self.store, Path::new(cwd)).await {
+            Some(history) => history.list().await,
+            None => Ok(history::List::default()),
+        }
+    }
+
+    pub async fn record_turn(&self, turn: &history::Turn) -> Result<history::Recorded> {
+        let looks = lock(&self.looks).clone();
+        let unseen = looks.into_iter().find(|(tree, _)| *tree == turn.since);
+        let unseen = unseen.map(|(_, names)| names).unwrap_or_default();
+        self.history(&turn.cwd).await?.record(turn, &unseen).await
+    }
+
+    /// The step behind a change, or behind what a write run produced.
+    async fn step(&self, history: &History, id: &str) -> Result<history::Step> {
+        if id.starts_with('c') {
+            return history.step(id);
+        }
+        let run = self.get(id)?;
+        let base = self.store.base(id);
+        let (Some(patch), Some(base)) = (&run.patch, base) else {
+            let text = format!("run {id} has no patch; it is {:?}", run.status);
+            return Err(Failure::invalid(text.to_lowercase()));
+        };
+        history
+            .patched(history::label(&run.task), &base, Path::new(patch))
+            .await
+    }
+
+    pub async fn show_change(&self, ask: &history::Request) -> Result<history::Shown> {
+        let history = self.history(&ask.cwd).await?;
+        let step = self.step(&history, &ask.id).await?;
+        history.show(step, Path::new(&ask.cwd), &ask.files).await
+    }
+
+    pub async fn revert(&self, ask: &history::Request) -> Result<history::Outcome> {
+        // `shutdown` waits for this: Git must not be stopped between two files.
+        let _writing = self.writing.lock().await;
+        let history = self.history(&ask.cwd).await?;
+        let step = self.step(&history, &ask.id).await?;
+        history.revert(step, ask).await
     }
 
     pub fn get(&self, id: &str) -> Result<RunRecord> {
@@ -979,6 +1039,7 @@ impl Manager {
             for mut done in pending {
                 let _ = done.wait_for(|d| *d).await;
             }
+            let _ = self.writing.lock().await;
         };
         // Time for the grace period and for collecting a large change. Beyond
         // it the next core settles the run.

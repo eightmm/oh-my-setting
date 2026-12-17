@@ -55,6 +55,15 @@ worktree, and the record says where.
 `transcript.txt` and `change.patch`. The newest 200 runs stay. There is no
 database and no other copy of this data; V1 files are never read.
 
+`history/` lists the last 50 changes per repository: what each turn, undo or
+applied patch did to the files, as two unreferenced Git trees. Taking one back
+applies the reverse patch to the working files, all of it or nothing, so later
+edits elsewhere stay; the index, commits and refs are never written. Git drops
+such trees after about two weeks. Ignored files, untracked files over 20 MB and
+submodules are not covered; an entry names those a turn touched. Pi takes the
+first snapshot before the first tool call that could change a file, and stops
+recording for the session if that takes over 1.5 seconds.
+
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
@@ -72,6 +81,10 @@ field changes meaning.
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `workspace.changes` | `cwd`, `since` | `tree` of the files now, `files` that differ from `since` |
+| `history.list` | `cwd` | `root`, `entries`, newest first |
+| `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
+| `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
+| `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry`, or `conflicts` and no change |
 | `shutdown` | | cancels what runs, then exits |
 
 Notifications: `agent.started` (one per attempt), `agent.progress` and

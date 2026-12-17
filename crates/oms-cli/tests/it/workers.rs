@@ -57,6 +57,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ("agent.cancel", id.clone()),
         ("agent.verdict", judged),
         ("workspace.status", json!({"cwd": cwd})),
+        ("history.list", json!({"cwd": cwd})),
     ] {
         let reply = c.call(method, params).unwrap();
         assert_eq!(

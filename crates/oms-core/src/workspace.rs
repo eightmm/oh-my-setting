@@ -31,11 +31,22 @@ const BUILD_DIRS: &[&str] = &[
     "venv",
 ];
 
-async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
+/// Options that keep a user's settings from making a patch `git apply` refuses.
+pub(crate) const PATCH: [&str; 7] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--submodule=short",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "-U3",
+];
+
+pub(crate) async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
     git_with(cwd, args, env, Vec::new()).await
 }
 
-async fn git_with(
+pub(crate) async fn git_with(
     cwd: &Path,
     args: &[&str],
     env: &[(&str, &Path)],
@@ -163,7 +174,7 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
-async fn tree(root: &Path, name: &str) -> Result<String> {
+pub(crate) async fn tree(root: &Path, name: &str) -> Result<String> {
     let wanted = format!("{name}^{{tree}}");
     let args = ["rev-parse", "--verify", "-q", "--end-of-options", &wanted];
     let found = git(root, &args, &[]).await;
@@ -178,6 +189,9 @@ pub struct Changes {
     pub tree: Option<String>,
     /// What differs from `since`, apart from white space.
     pub files: Vec<Changed>,
+    /// Without `since`: what is there but not in `tree`, ignored files included.
+    #[serde(skip)]
+    pub left_out: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -238,9 +252,10 @@ pub async fn overview(cwd: &Path) -> Result<Overview> {
                     seen.branch = Some(name.into());
                 }
                 (Some("branch.ab"), Some(ahead)) => {
-                    let count = |n: &str| n[1..].parse().ok();
-                    seen.ahead = count(ahead);
-                    seen.behind = words.next().and_then(count);
+                    // Signed, as in `+1 -2`.
+                    seen.ahead = ahead.strip_prefix('+').and_then(|n| n.parse().ok());
+                    let behind = words.next().and_then(|n| n.strip_prefix('-'));
+                    seen.behind = behind.and_then(|n| n.parse().ok());
                 }
                 _ => {}
             },
@@ -278,50 +293,70 @@ pub async fn changes(cwd: &Path, since: Option<&str>, index: &Path) -> Result<Ch
     let Some(root) = root(cwd).await else {
         return Ok(Changes::default());
     };
-    let now = snapshot(&root, index).await;
-    let _ = std::fs::remove_file(index);
-    let (now, _) = now?;
-    let mut files = Vec::new();
-    if let Some(since) = since {
-        let since = tree(&root, since).await?;
-        let args = [
-            "diff",
-            "--numstat",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-w",
-            "--ignore-blank-lines",
-            &since,
-            &now,
-        ];
-        for line in git(&root, &args, &[]).await?.lines() {
-            let mut parts = line.splitn(3, '\t');
-            let mut count = || parts.next().and_then(|n| n.parse().ok());
-            let (added, deleted) = (count(), count());
-            if (added, deleted) != (Some(0), Some(0)) {
-                let path = unquote(parts.next().unwrap_or_default());
-                files.push(Changed {
-                    path: path.to_string_lossy().into_owned(),
-                    added,
-                    deleted,
-                });
-            }
+    let env = [("GIT_INDEX_FILE", index)];
+    let look = async {
+        let (now, mut left_out) = snapshot(&root, index).await?;
+        if since.is_none() {
+            let args = ["status", "--porcelain", "--ignored=matching", "-uall"];
+            let all = git(&root, &args, &env).await?;
+            left_out.extend(
+                all.lines()
+                    .filter_map(|l| Some(l.strip_prefix("!! ")?.into())),
+            );
         }
+        Ok::<_, Failure>((now, left_out))
     }
+    .await;
+    let _ = std::fs::remove_file(index);
+    let (now, left_out) = look?;
+    let files = match since {
+        Some(since) => differ(&root, &tree(&root, since).await?, &now).await?,
+        None => Vec::new(),
+    };
     Ok(Changes {
         tree: Some(now),
         files,
+        left_out,
     })
+}
+
+/// The files in which two states differ by more than white space.
+pub(crate) async fn differ(root: &Path, since: &str, now: &str) -> Result<Vec<Changed>> {
+    let args = [
+        "diff",
+        "--numstat",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-w",
+        "--ignore-blank-lines",
+        since,
+        now,
+    ];
+    let mut files = Vec::new();
+    for line in git(root, &args, &[]).await?.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let mut count = || parts.next().and_then(|n| n.parse().ok());
+        let (added, deleted) = (count(), count());
+        if (added, deleted) != (Some(0), Some(0)) {
+            let path = unquote(parts.next().unwrap_or_default());
+            files.push(Changed {
+                path: path.to_string_lossy().into_owned(),
+                added,
+                deleted,
+            });
+        }
+    }
+    Ok(files)
 }
 
 /// Writes the files as they are now into the object store and returns the tree,
 /// with the paths that were left out.
-async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
+pub(crate) async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
     let env = [("GIT_INDEX_FILE", index)];
     // A copy of the real index knows which files did not change.
     let own = git(root, &["rev-parse", "--git-path", "index"], &[]).await?;
-    if std::fs::copy(root.join(own.trim_end()), index).is_err()
+    if copy_index(&root.join(own.trim_end()), index).is_err()
         && git(root, &["rev-parse", "--verify", "-q", "HEAD"], &[])
             .await
             .is_ok()
@@ -339,8 +374,19 @@ async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
     Ok((tree.trim().to_string(), skipped))
 }
 
+/// Git looks closer at files as new as the index. A copy with a later time would
+/// hide an edit of the same size made in the second of the last commit.
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    let time = std::fs::metadata(from)?.modified()?;
+    std::fs::File::options()
+        .write(true)
+        .open(to)?
+        .set_modified(time)
+}
+
 /// A path as Git prints it: plain, or quoted with C escapes.
-fn unquote(name: &str) -> PathBuf {
+pub(crate) fn unquote(name: &str) -> PathBuf {
     let Some(body) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
         return name.into();
     };
@@ -396,7 +442,7 @@ async fn untracked(repo: &Path, env: &[(&str, &Path)]) -> Result<(Vec<u8>, Vec<S
     }
     if total > MAX_UNTRACKED {
         return Err(Failure::invalid(format!(
-            "the untracked files add up to {} MB, too much to copy for a worker; \
+            "the untracked files add up to {} MB, too much to copy; \
              ignore or commit the large ones",
             total >> 20
         )));
@@ -497,23 +543,8 @@ impl Checkout {
         let files = git(&self.path, &names, &[]).await?;
         if !files.is_empty() {
             let output = format!("--output={}", patch.display());
-            // Every option here overrides a user setting that would make a
-            // patch `git apply` refuses.
-            let args = [
-                "diff",
-                "--cached",
-                "--binary",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--submodule=short",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-U3",
-                &output,
-                &self.base,
-            ];
-            git(&self.path, &args, &[]).await?;
+            let args = ["--cached", "--binary", &output, &self.base];
+            git(&self.path, &[&["diff"], &PATCH[..], &args].concat(), &[]).await?;
             self.check(patch).await?;
         }
         Ok(Change {

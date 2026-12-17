@@ -29,6 +29,10 @@ pub const METHODS: &[&str] = &[
     "agent.verdict",
     "workspace.changes",
     "workspace.status",
+    "history.list",
+    "history.record",
+    "history.show",
+    "history.undo",
     "shutdown",
 ];
 
@@ -347,6 +351,13 @@ impl Server {
                 let p: Place = parse(params)?;
                 json!(workspace::overview(Path::new(&p.cwd)).await?)
             }
+            "history.list" => {
+                let p: Place = parse(params)?;
+                json!(manager.history_list(&p.cwd).await?)
+            }
+            "history.record" => json!(manager.record_turn(&parse(params)?).await?),
+            "history.show" => json!(manager.show_change(&parse(params)?).await?),
+            "history.undo" => json!(manager.revert(&parse(params)?).await?),
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
     }
