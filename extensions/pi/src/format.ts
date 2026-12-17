@@ -57,8 +57,10 @@ export function facts(run: Run): string {
 		out.push("No file was changed, whatever the report says.");
 	}
 	if (run.action === "job") {
-		if (!run.summary && !isLive(run)) out.push("It printed nothing.");
+		if (run.log && !run.summary) out.push("It printed nothing.");
 		if (run.log) out.push(`Full output, with the same line numbers: ${run.log}`);
+		// The core was lost; the next one finds the log.
+		else if (!isLive(run)) out.push("What it printed until then: oms_result with its id.");
 	} else if (run.status === "succeeded" && !run.tools) out.push("It used no tool: it read no file and ran nothing.");
 	for (const note of run.route.filter((r) => /^(no diff|overlap: )/.test(r))) out.push(note);
 	return clean(out.join("\n"));

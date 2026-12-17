@@ -911,7 +911,7 @@ impl Manager {
             program: call.program.into(),
             args: command.args,
             env,
-            inherit: false,
+            merged: false,
             cwd,
             stdin: command.stdin,
             hold_stdin: false,

@@ -178,7 +178,7 @@ export interface Methods {
 	"agent.steer": [{ id: string; text: string }, { run: Run }];
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"job.start": [
-		{ command: string; cwd: string; name?: string; timeout_secs?: number; session?: string; shell?: string },
+		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string },
 		{ run: Run },
 	];
 	/** The text without routine lines, and how many of those there were. */

@@ -39,6 +39,12 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Continue in a new session", "continue with another model": it writes a short
   brief and takes its running agents along. `/resume` goes back.
 
+Long builds and tests can run in the background: Pi's own `bash` gets a parameter
+for it. If another extension replaces `bash` later than at the start, for example
+a sandbox with a command of its own, it must be loaded before OMS, or OMS's `bash`
+stays in use outside the sandbox. `bash = false` in the [settings](docs/providers.md#settings)
+leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
+
 The model decides when help is worth it; nothing is planned, reviewed or
 delegated automatically.
 

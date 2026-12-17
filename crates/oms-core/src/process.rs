@@ -2,10 +2,10 @@
 //! cancellation, and cleanup of whatever the leader leaves behind.
 use crate::types::{Failure, FailureKind, ProcessId, Result};
 use rustix::process::{Pid, Signal, WaitIdOptions, kill_process_group, waitid};
-use std::{ffi::OsString, path::PathBuf, process::Stdio, time::Duration};
+use std::{ffi::OsString, os::fd::OwnedFd, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    process::{ChildStdout, Command},
     signal::unix::{SignalKind, signal},
     sync::{mpsc, watch},
     time::{Instant, sleep, timeout},
@@ -23,9 +23,10 @@ pub const RUN_ENV: &str = "OMS_V2_RUN";
 pub struct Spec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
-    /// The whole environment, or with `inherit` what comes on top of ours.
+    /// The whole environment.
     pub env: Vec<(String, String)>,
-    pub inherit: bool,
+    /// No input, and one pipe for both outputs, which keeps their order.
+    pub merged: bool,
     pub cwd: PathBuf,
     pub stdin: Vec<u8>,
     /// Keep stdin open until the run ends, for servers that exit on EOF.
@@ -89,27 +90,35 @@ pub async fn stream(
     let mut exits = signal(SignalKind::child())?;
     let marker = spec.env.iter().find(|(name, _)| name == RUN_ENV).cloned();
     let mut command = Command::new(&spec.program);
-    if !spec.inherit {
-        command.env_clear();
-    }
-    let mut child = command
+    command
         .args(&spec.args)
+        .env_clear()
         .envs(spec.env)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            let kind = match e.kind() {
-                std::io::ErrorKind::NotFound => FailureKind::NotInstalled,
-                std::io::ErrorKind::PermissionDenied => FailureKind::PermissionDenied,
-                _ => FailureKind::ProviderCrashed,
-            };
-            Failure::new(kind, format!("{}: {e}", spec.program.display()))
-        })?;
+        .kill_on_drop(true);
+    let mut merged = None;
+    if spec.merged {
+        let (reader, writer) = std::io::pipe()?;
+        command
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone()?)
+            .stderr(writer);
+        merged = Some(ChildStdout::from_std(OwnedFd::from(reader).into())?);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        let kind = match e.kind() {
+            std::io::ErrorKind::NotFound => FailureKind::NotInstalled,
+            std::io::ErrorKind::PermissionDenied => FailureKind::PermissionDenied,
+            _ => FailureKind::ProviderCrashed,
+        };
+        Failure::new(kind, format!("{}: {e}", spec.program.display()))
+    })?;
+    // With it go our own ends of the pipe, which would keep it open.
+    drop(command);
     let pid = child
         .id()
         .and_then(|id| Pid::from_raw(id as i32))
@@ -121,9 +130,10 @@ pub async fn stream(
         started: String::new(),
     }));
 
-    let mut stdin = child.stdin.take().expect("piped");
+    let stdin = child.stdin.take();
     let (input, hold) = (spec.stdin, spec.hold_stdin);
     let feed = tokio::spawn(async move {
+        let Some(mut stdin) = stdin else { return };
         // A worker may exit without reading; its exit status tells the story.
         let _ = stdin.write_all(&input).await;
         let _ = stdin.flush().await;
@@ -137,10 +147,15 @@ pub async fn stream(
             std::future::pending::<()>().await;
         }
     });
-    let mut stderr = child.stderr.take().expect("piped");
-    let errors = tokio::spawn(async move { read_tail(&mut stderr).await });
+    let stderr = child.stderr.take();
+    let errors = tokio::spawn(async move {
+        match stderr {
+            Some(mut stderr) => read_tail(&mut stderr).await,
+            None => String::new(),
+        }
+    });
 
-    let mut stdout = child.stdout.take().expect("piped");
+    let mut stdout = merged.or(child.stdout.take()).expect("piped");
     let mut chunk = vec![0u8; 32 * 1024];
     let mut open = true;
     let deadline = sleep(spec.timeout);
@@ -407,7 +422,7 @@ mod tests {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
             env: vec![("PATH".into(), "/usr/bin:/bin".into())],
-            inherit: false,
+            merged: false,
             cwd: std::env::temp_dir(),
             stdin: b"input\n".to_vec(),
             hold_stdin: false,

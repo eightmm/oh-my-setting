@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -223,12 +223,15 @@ impl RunRequest {
     }
 }
 
-/// A shell command that runs beside the caller, in its own directory.
-#[derive(Debug, Deserialize)]
+/// A shell command that runs beside the caller, in its own directory. It cannot
+/// be printed: the environment holds the user's secrets.
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobRequest {
     pub command: String,
     pub cwd: String,
+    /// All of it, as the same command would have in the foreground.
+    pub env: BTreeMap<String, String>,
     /// What lists call it, in place of the command.
     pub name: Option<String>,
     /// No limit but the hard one of seven days when absent.

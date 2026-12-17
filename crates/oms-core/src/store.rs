@@ -17,7 +17,7 @@ const MAX_TRANSCRIPT: u64 = 4 * 1024 * 1024;
 /// then two files that take turns as the last part.
 const JOB_HEAD: u64 = 3 * 1024 * 1024;
 const JOB_TAIL: u64 = 512 * 1024;
-const PARTS: [&str; 3] = ["transcript.txt", "tail.old", "tail.new"];
+const CUT: &str = "[… the middle of this output was not kept …]\n";
 
 #[derive(Clone)]
 pub struct Store {
@@ -185,11 +185,18 @@ impl Store {
         fs::read_to_string(self.dir(id).join("base")).ok()
     }
 
-    /// Best effort: two processes may do this at once, and an old record that
-    /// cannot be removed must not stop anything else.
+    /// Keeps the runs that ended last: what a long one says at its end names its
+    /// files. Best effort: two processes may do this at once, and an old record
+    /// that cannot be removed must not stop anything else.
     pub fn prune(&self, keep: usize) {
-        let runs = self.list().unwrap_or_default();
-        for run in runs.iter().skip(keep).filter(|r| !r.status.is_live()) {
+        let mut runs = self.list().unwrap_or_default();
+        runs.retain(|r| !r.status.is_live());
+        // The records count in seconds, in which many short runs can end.
+        runs.sort_by_cached_key(|r| {
+            let saved = fs::metadata(self.dir(&r.id).join("run.json"));
+            std::cmp::Reverse(saved.and_then(|m| m.modified()).ok())
+        });
+        for run in runs.iter().skip(keep) {
             let _ = fs::remove_dir_all(self.dir(&run.id));
             // Present only if its changes could not be collected.
             let _ = fs::remove_dir_all(self.worktree(&run.id));
@@ -210,67 +217,180 @@ impl Store {
         })
     }
 
-    /// A transcript that also keeps the end of a long output.
+    /// A transcript that also keeps the end of a long output. Until `seal` each
+    /// part is a file named by where it begins in the whole output, so an offset
+    /// means the same before and after the middle is dropped.
     pub fn open_log(&self, id: &str) -> Result<Transcript> {
-        let mut log = self.open_transcript(id)?;
-        log.tail = Some(Tail {
-            dir: self.dir(id),
-            file: None,
+        let dir = self.dir(id);
+        Ok(Transcript {
+            file: part(&dir, 0)?,
             size: 0,
-            cut: false,
-        });
-        Ok(log)
+            in_key: false,
+            tail: Some(Tail {
+                dir,
+                file: None,
+                at: 0,
+                size: 0,
+                older: None,
+            }),
+        })
     }
 
     /// Joins the parts of an ended job's log and returns where it is.
     pub fn seal(&self, id: &str) -> Result<PathBuf> {
-        let [whole, ends @ ..] = PARTS.map(|name| self.dir(id).join(name));
-        let mut log = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(&whole)?;
-        for end in ends.iter().filter(|p| p.exists()) {
-            std::io::copy(&mut fs::File::open(end)?, &mut log)?;
-            fs::remove_file(end)?;
+        let dir = self.dir(id);
+        let whole = dir.join("transcript.txt");
+        let parts = live_parts(&dir)?;
+        if !whole.exists() {
+            let temp = dir.join("transcript.tmp");
+            let mut log = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&temp)?;
+            let mut end = 0;
+            for mut part in parts {
+                if part.at > end {
+                    log.write_all(CUT.as_bytes())?;
+                    self.put(id, "cut", &format!("{end} {}", part.at))?;
+                }
+                end = part.at + std::io::copy(&mut part.file, &mut log)?;
+            }
+            fs::rename(&temp, &whole)?;
+        }
+        for (_, path) in live_files(&dir)? {
+            fs::remove_file(path)?;
         }
         Ok(whole)
     }
 
-    /// Text from `offset`, or the last part when none is given or the log has
-    /// become shorter, and the next offset to read from.
+    /// Text from `offset`, or the last part when none is given or there is less,
+    /// and the next offset to read from. Where the output is no longer kept the
+    /// text says so and goes on behind the gap.
     pub fn transcript(&self, id: &str, offset: Option<u64>) -> Result<(String, u64)> {
         const PAGE: u64 = 64 * 1024;
         let dir = self.checked(id)?;
-        let mut parts = Vec::new();
-        for file in PARTS
-            .iter()
-            .filter_map(|n| fs::File::open(dir.join(n)).ok())
-        {
-            parts.push((file.metadata()?.len(), file));
-        }
-        let size = parts.iter().map(|(size, _)| size).sum::<u64>();
-        let start = offset
-            .filter(|at| *at <= size)
-            .unwrap_or(size.saturating_sub(PAGE));
-        let mut skip = start;
-        let mut bytes = Vec::new();
-        for (size, mut file) in parts {
-            if skip >= size {
-                skip -= size;
-                continue;
+        let mut parts = sealed_parts(&dir)?;
+        if parts.is_empty() {
+            parts = live_parts(&dir)?;
+            // The command may have ended while its parts were opened.
+            let sealed = sealed_parts(&dir)?;
+            if !sealed.is_empty() {
+                parts = sealed;
             }
-            file.seek(SeekFrom::Start(std::mem::take(&mut skip)))?;
-            file.take(PAGE - bytes.len() as u64)
-                .read_to_end(&mut bytes)?;
+        }
+        let end = parts.last().map_or(0, |p| p.at + p.size);
+        let mut next = offset
+            .filter(|at| *at <= end)
+            .unwrap_or(end.saturating_sub(PAGE));
+        let (mut text, mut room) = (Vec::new(), PAGE);
+        for mut part in parts {
+            if room == 0 {
+                break;
+            }
+            if part.at > next {
+                text.extend_from_slice(CUT.as_bytes());
+                next = part.at;
+            }
+            let skip = next - part.at;
+            if skip < part.size {
+                part.file.seek(SeekFrom::Start(part.skip + skip))?;
+                let some = room.min(part.size - skip);
+                let read = part.file.take(some).read_to_end(&mut text)? as u64;
+                (next, room) = (next + read, room - read);
+            }
         }
         // Stop at the last full line, so a page never splits a character.
-        if let Some(end) = bytes.iter().rposition(|b| *b == b'\n') {
-            bytes.truncate(end + 1);
+        if let Some(end) = text.iter().rposition(|b| *b == b'\n') {
+            next -= (text.len() - end - 1) as u64;
+            text.truncate(end + 1);
         }
-        let next = start + bytes.len() as u64;
-        Ok((String::from_utf8_lossy(&bytes).into_owned(), next))
+        Ok((String::from_utf8_lossy(&text).into_owned(), next))
     }
+}
+
+/// A piece of a log: where it begins in the whole output and in its file.
+struct Part {
+    at: u64,
+    skip: u64,
+    size: u64,
+    file: fs::File,
+}
+
+fn part(dir: &Path, at: u64) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(dir.join(format!("log-{at}")))
+}
+
+fn live_files(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let mut files: Vec<_> = fs::read_dir(dir)?
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            let at = path.file_name()?.to_str()?.strip_prefix("log-")?;
+            Some((at.parse().ok()?, path.clone()))
+        })
+        .collect();
+    files.sort_unstable();
+    Ok(files)
+}
+
+fn live_parts(dir: &Path) -> Result<Vec<Part>> {
+    let mut parts = Vec::new();
+    for (at, path) in live_files(dir)? {
+        // One that has just been dropped is a gap like the others.
+        if let Ok(file) = fs::File::open(path) {
+            let size = file.metadata()?.len();
+            parts.push(Part {
+                at,
+                skip: 0,
+                size,
+                file,
+            });
+        }
+    }
+    Ok(parts)
+}
+
+/// Those of one finished file, which `cut` says has a gap. Empty while there is
+/// none.
+fn sealed_parts(dir: &Path) -> Result<Vec<Part>> {
+    let path = dir.join("transcript.txt");
+    let Ok(file) = fs::File::open(&path) else {
+        return Ok(Vec::new());
+    };
+    let size = file.metadata()?.len();
+    let cut = fs::read_to_string(dir.join("cut")).unwrap_or_default();
+    let cut = cut
+        .split_once(' ')
+        .and_then(|(from, to)| Some((from.parse().ok()?, to.parse().ok()?)));
+    let Some((from, to)) = cut else {
+        return Ok(vec![Part {
+            at: 0,
+            skip: 0,
+            size,
+            file,
+        }]);
+    };
+    let skip = from + CUT.len() as u64;
+    let rest = fs::File::open(path)?;
+    Ok(vec![
+        Part {
+            at: 0,
+            skip: 0,
+            size: from,
+            file,
+        },
+        Part {
+            at: to,
+            skip,
+            size: size.saturating_sub(skip),
+            file: rest,
+        },
+    ])
 }
 
 pub struct Transcript {
@@ -306,10 +426,13 @@ impl Transcript {
         {
             // From now on every line goes there, also a short one.
             self.size = JOB_HEAD;
-            let _ = tail.push(&text, &mut self.file);
+            let _ = tail.push(&text);
             return Some(text);
         }
         self.size += text.len() as u64;
+        if let Some(tail) = &mut self.tail {
+            tail.at = self.size;
+        }
         if self.size > MAX_TRANSCRIPT {
             text.push_str("[transcript limit reached]\n");
         }
@@ -327,36 +450,75 @@ impl Transcript {
     }
 }
 
-/// The last part of a long log: when the newer file is full it replaces the older.
+/// The last part of a long log: when the newer file is full the older one goes.
 struct Tail {
     dir: PathBuf,
     file: Option<BufWriter<fs::File>>,
+    at: u64,
     size: u64,
-    cut: bool,
+    older: Option<u64>,
 }
 
 impl Tail {
-    fn push(&mut self, text: &str, head: &mut fs::File) -> std::io::Result<()> {
+    fn push(&mut self, text: &str) -> std::io::Result<()> {
         if self.size > 0 && self.size + text.len() as u64 > JOB_TAIL {
-            let [old, new] = [PARTS[1], PARTS[2]].map(|name| self.dir.join(name));
-            if !self.cut && old.exists() {
-                self.cut = true;
-                head.write_all("[… the middle of this output was not kept …]\n".as_bytes())?;
+            // Written out before the next one begins.
+            self.file = None;
+            if let Some(older) = self.older.replace(self.at) {
+                let _ = fs::remove_file(self.dir.join(format!("log-{older}")));
             }
-            fs::rename(&new, old)?;
-            (self.file, self.size) = (None, 0);
+            (self.at, self.size) = (self.at + self.size, 0);
         }
         let file = match &mut self.file {
             Some(file) => file,
-            None => self.file.insert(BufWriter::new(
-                fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .mode(0o600)
-                    .open(self.dir.join(PARTS[2]))?,
-            )),
+            None => self.file.insert(BufWriter::new(part(&self.dir, self.at)?)),
         };
         self.size += text.len() as u64;
         file.write_all(text.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_offset_means_the_same_before_and_after_the_middle_is_dropped() {
+        const LINE: u64 = 64;
+        let root = std::env::temp_dir().join(format!("oms-v2-store-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let id = store.new_id().unwrap();
+        let mut log = store.open_log(&id).unwrap();
+        let first = |offset: u64| {
+            let (text, next) = store.transcript(&id, Some(offset)).unwrap();
+            let gap = text.starts_with(CUT);
+            let text = text.strip_prefix(CUT).unwrap_or(&text);
+            let at = |line: Option<&str>| line.unwrap().trim().parse::<u64>().unwrap() * LINE;
+            // Where a page ends the next one begins.
+            assert_eq!(at(text.lines().last()) + LINE, next);
+            (at(text.lines().next()), gap)
+        };
+        // Around the end of the first part, in what will be dropped, and near the end.
+        let (head, lost, late) = (JOB_HEAD - LINE, JOB_HEAD + 100 * LINE, 6 * 1024 * 1024);
+        for n in 0..(7 * 1024 * 1024) / LINE {
+            log.line(&format!("{n:>63}"));
+            if n * LINE == 4 * 1024 * 1024 - LINE {
+                log.flush();
+                assert_eq!((first(head), first(lost)), ((head, false), (lost, false)));
+            }
+        }
+        log.flush();
+        let live = [0, head, lost, late, late + 100 * LINE].map(first);
+        let kept = live[2].0;
+        assert!(live[2].1 && kept > lost && kept <= late, "{live:?}");
+        assert_eq!((live[0], live[1]), ((0, false), (head, false)));
+        assert_eq!(live[4], (late + 100 * LINE, false));
+        let whole = store.seal(&id).unwrap();
+        assert_eq!([0, head, lost, late, late + 100 * LINE].map(first), live);
+        // Again, as after a crash in between.
+        let text = fs::read_to_string(&whole).unwrap();
+        assert_eq!(fs::read_to_string(store.seal(&id).unwrap()).unwrap(), text);
+        assert_eq!(text.matches(CUT).count(), 1);
+        fs::remove_dir_all(root).unwrap();
     }
 }

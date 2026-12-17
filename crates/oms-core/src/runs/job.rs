@@ -14,7 +14,7 @@ const REPORT: usize = 20_000;
 const MAX_LINE: usize = 256 * 1024;
 
 impl Manager {
-    pub fn start_job(self: &Arc<Self>, job: JobRequest) -> Result<RunRecord> {
+    pub fn start_job(self: &Arc<Self>, mut job: JobRequest) -> Result<RunRecord> {
         if job.command.trim().is_empty() || job.command.len() > MAX_TASK {
             return Err(Failure::invalid(format!(
                 "command must be 1 to {MAX_TASK} bytes"
@@ -85,7 +85,9 @@ impl Manager {
                 let run = Box::new(began);
                 let _ = tx.send(Notice::Started { run }).await;
             }
-            let outcome = me.supervise(&id, &job, shell, cwd, cancelled).await;
+            // Ours replaces the one of a run that Pi itself may work in.
+            job.env.insert(process::RUN_ENV.into(), id.clone());
+            let outcome = me.supervise(&id, job, shell, cwd, cancelled).await;
             let mut run = me.update(&id, |_| {}).expect("live until it is settled");
             run.child = None;
             let (code, failure) = match outcome {
@@ -115,24 +117,18 @@ impl Manager {
     async fn supervise(
         &self,
         id: &str,
-        job: &JobRequest,
+        job: JobRequest,
         shell: String,
         cwd: std::path::PathBuf,
         cancelled: watch::Receiver<bool>,
     ) -> std::result::Result<i32, (Option<i32>, Failure)> {
         let limit = job.timeout_secs.unwrap_or(HARD_LIMIT).clamp(1, HARD_LIMIT);
         let spec = Spec {
-            program: "/bin/sh".into(),
-            // One pipe keeps the order of both outputs. Standard input is the null
-            // device as in Pi; a tool such as rg would search an empty pipe.
-            args: ["-c", r#"exec "$0" -c "$1" </dev/null 2>&1"#, &shell]
-                .into_iter()
-                .chain([job.command.as_str()])
-                .map(Into::into)
-                .collect(),
-            // The user's own command, not a worker: it gets all that Pi has.
-            env: vec![(process::RUN_ENV.into(), id.into())],
-            inherit: true,
+            program: shell.into(),
+            args: vec!["-c".into(), job.command.into()],
+            // The user's own command, not a worker: nothing is held back.
+            env: job.env.into_iter().collect(),
+            merged: true,
             cwd,
             stdin: Vec::new(),
             hold_stdin: false,

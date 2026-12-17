@@ -686,6 +686,7 @@ async function turn(r: Rig, prompt: string, calls: [tool: string, input: object,
 
 run("one turn is undone by itself, found by its request, and brought back", async (r) => {
 	r.ctx.mode = "rpc";
+	r.bash = "extension"; // For Pi's own the core is asked at the start.
 	const path = join(r.repo, "a.txt");
 	const numbers = Array.from({ length: 30 }, (_, i) => `${i}`);
 	writeFileSync(path, numbers.join("\n"));

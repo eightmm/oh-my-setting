@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
@@ -173,6 +174,50 @@ run("what a command writes later is no edit of the agent in that turn", async (r
 	assert.match(list, /^c\w+ 0m ago "rename it": a\.txt \+1 -1, built \+1 -0 \[changed by a command, or by the user meanwhile: built \+1 -0\]$/);
 });
 
+run("a background command gets what the foreground gets now, and no terminal either", async (r) => {
+	process.env.EARLY = "gone before the command";
+	await start(r, "true");
+	delete process.env.EARLY;
+	Object.assign(process.env, { LATE: "set since", "BASH_FUNC_module%%": "() {  echo loaded\n}" });
+	const seen = (name: string) => {
+		const lines = readFileSync(join(r.home, name), "utf8").split("\n");
+		return lines.filter((line) => !/^(OMS_V2_RUN|SHLVL|_)=/.test(line)).sort();
+	};
+	await r.tool("bash", { command: "module; env >../fore" });
+	await start(r, "module; env >../back; ps -o sid=,tty= -p $$ >../session", { wake: true });
+	await until("the message", () => r.messages.some((m) => /\nloaded\n/.test(m.message.content)));
+	assert.ok(seen("fore").includes("LATE=set since") && seen("fore").includes("PI_SESSION_ID=session-1"));
+	assert.deepEqual(seen("back"), seen("fore"));
+	const session = (text: string) => text.trim().split(/\s+/);
+	const [id, tty] = session(readFileSync(join(r.home, "session"), "utf8"));
+	assert.equal(tty, "?");
+	assert.notEqual(id, session(execFileSync("ps", ["-o", "sid=", "-p", `${process.pid}`], { encoding: "utf8" }))[0]);
+});
+
+run("a script is refused, and what a lost core does not know is not made up", async (r) => {
+	await start(r, "echo building; sleep 60");
+	const call = { toolName: "bash", toolCallId: "c/1", parentToolCallId: "c", input: { command: "make", background: true } };
+	assert.match((await r.emit("tool_call", call)).reason, /A script cannot start a background command/);
+	assert.equal(await r.emit("tool_call", { ...call, input: { command: "make" } }), undefined);
+	assert.equal(await r.emit("tool_call", { ...call, parentToolCallId: undefined }), undefined);
+
+	await until("its output", () => r.status.at(-1)?.includes("building") === true);
+	execFileSync("pkill", ["-KILL", "-P", `${process.pid}`, "-x", "oms-v2"]);
+	await until("the message", () => r.messages.length === 1);
+	const { content, details } = r.messages[0]?.message ?? {};
+	assert.match(content, /the OMS core stopped[^]*What it printed until then: oms_result with its id\.$/);
+	assert.doesNotMatch(content, /printed nothing/);
+	assert.match(body(await r.tool("oms_result", { id: details.run.id })), /\nbuilding\n/);
+});
+
+run("`bash = false` leaves Pi's bash alone", async (r) => {
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "bash = false\n");
+	await r.tool("oms_status", {});
+	assert.equal(r.tools.bash, undefined);
+	assert.equal(await r.emit("tool_result", result(passing)), undefined);
+});
+
 run("the foreground stays Pi's own, and print mode has nothing else", async (r) => {
 	const own = createBashToolDefinition(r.repo);
 	for (const command of ["echo out; echo err >&2", "exit 3"]) {
@@ -186,10 +231,13 @@ run("the foreground stays Pi's own, and print mode has nothing else", async (r) 
 	const { tools } = r;
 	assert.deepEqual([tools.bash.outputSchema, tools.bash.description, tools.bash.promptSnippet], [own.outputSchema, own.description, own.promptSnippet]);
 	assert.equal(tools.bash.renderResult, undefined, "Pi draws it as before");
-	r.ctx.mode = "print";
-	const note = body(await r.tool("bash", { command: "echo here", background: true }));
-	assert.match(note, /^here\n\n?\[Ran in the foreground/);
-
+	for (const mode of ["print", "json"]) {
+		r.ctx.mode = mode;
+		delete r.tools.bash;
+		await r.replace("new", "session-1");
+		assert.equal(r.tools.bash, undefined);
+		assert.ok(await r.emit("tool_result", result(passing)), "long output is shortened there too");
+	}
 	r.ctx.mode = "rpc";
 	writeFileSync(join(r.home, "shell"), '#!/bin/sh\necho "by my shell"\nexec /bin/sh "$@"\n');
 	chmodSync(join(r.home, "shell"), 0o755);
@@ -225,21 +273,48 @@ run("long routine output is shortened before the model sees it, and the whole is
 	assert.equal(short.structuredContent, structuredContent, "scripts get what they got before");
 
 	// Pi keeps the end only; an early failure is in its file.
-	const whole = `test suite::early ... FAILED\n${passing.repeat(8)}done\n`;
-	const saved = join(r.home, "pi-bash.log");
-	writeFileSync(saved, whole);
-	const cut = `${whole.slice(-40_000)}\n\n[Showing lines 2500-4002 of 4002 (50.0KB limit). Full output: ${saved}]\n\nCommand exited with code 1`;
-	const details = { fullOutputPath: saved, truncation: { truncated: true } };
-	const shorter = await r.emit("tool_result", result(cut, { details }));
-	assert.match(body(shorter), /^test suite::early \.\.\. FAILED\n\[lines 2-4001 left out.*\]\ndone\n\nCommand exited with code 1\n\n\[4000 routine/);
-	assert.deepEqual(shorter.details, { fullOutputPath: saved });
+	for (const [times, status] of [[8, "done\n"], [8, "é"], [280, "done\n"]] as const) {
+		writeFileSync(join(r.home, "log"), `test suite::early ... FAILED for CUSTOMER-1\n${passing.repeat(times)}owner CUSTOMER-2\n${status}`);
+		// biome-ignore lint: the context is the rig's.
+		const cut = (await createBashToolDefinition(r.repo).execute("c", { command: "cat ../log; exit 1" }, undefined, undefined, r.ctx)) as any;
+		const { fullOutputPath: saved } = cut.details;
+		const shorter = await r.emit("tool_result", result(body(cut), { details: cut.details }));
+		const end = `owner CUSTOMER-2\n${status.trim()}\n\n`;
+		if (times > 8) {
+			// Too much to read again, so only what Pi shows gets shorter.
+			assert.match(body(shorter), /^\[lines 1-\d+ left out.*\]\nowner[^]*\[\d+ routine lines are left out\. This part with/);
+			continue;
+		}
+		assert.ok(body(shorter).startsWith("test suite::early ... FAILED for CUSTOMER-1\n[lines 2-4001 left out: 4000 routine or repeated lines]\n"));
+		assert.ok(body(shorter).endsWith(`${end}Command exited with code 1\n\n[4000 routine lines are left out. Full output with the same line numbers: ${saved}]`));
+		assert.deepEqual(shorter.details, { fullOutputPath: saved });
+
+		// What another extension has hidden or dropped does not come back.
+		const hide = (text: string) => text.replaceAll(/CUSTOMER-\d/g, "[hidden]");
+		const { truncation } = cut.details;
+		for (const [filtered, details] of [
+			[hide(body(cut)), cut.details],
+			[hide(body(cut)), { ...cut.details, truncation: { ...truncation, content: hide(truncation.content) } }],
+			[body(cut).split("\n").slice(9).join("\n"), cut.details],
+		]) {
+			const left = await r.emit("tool_result", result(filtered, { details }));
+			assert.match(body(left), /^\[lines 1-\d+ left out.*\]\nowner /);
+			assert.equal(body(left).includes("CUSTOMER-2"), filtered.includes("CUSTOMER-2"));
+			assert.equal(left.details, undefined, "Pi's own stay");
+			const kept = /This part with the same line numbers: (.*)\]$/.exec(body(left))?.[1] ?? "";
+			assert.equal(readFileSync(kept, "utf8"), filtered);
+		}
+	}
+	// More bytes than characters, and more than the core takes.
+	const began = Date.now();
+	assert.equal(await r.emit("tool_result", result("█".repeat(1_500_000))), undefined);
+	assert.ok(Date.now() - began < 3000, "no answer is waited for");
 
 	assert.ok(await r.emit("tool_result", result(log, { input: { command: "cat list | xargs npm test" } })));
 	for (const [text, more] of [
 		["some text of a file\n".repeat(3) + "x = 1\n".repeat(2000), {}],
 		[passing.slice(0, 3000), {}],
 		[log, { parentToolCallId: "script" }],
-		[cut, {}],
 		[log, { toolName: "read" }],
 		...["cat build.log", "head -n 900 'a b.log'", "sed -n 1,900p build.log"].map((command) => [log, { input: { command } }] as const),
 	] as const) {
@@ -251,8 +326,8 @@ run("long routine output is shortened before the model sees it, and the whole is
 	assert.ok(!existsSync(join(fullOutputPath, "..")));
 });
 
-run("without a core output stays as it is and a background start says why", async (r) => {
+run("without a core Pi's bash stays as it is", async (r) => {
+	await assert.rejects(r.tool("oms_status", {}), /OMS core not found/);
 	assert.equal(await r.emit("tool_result", result(passing)), undefined);
-	await assert.rejects(r.tool("bash", { command: "true", background: true }), /OMS core not found/);
-	assert.equal(body(await r.tool("bash", { command: "echo works" })), "works\n");
+	assert.equal(r.tools.bash, undefined);
 }, { bin: "/no/such/oms-v2" });

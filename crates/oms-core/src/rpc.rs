@@ -310,6 +310,7 @@ impl Server {
             },
             "recovered": recovered,
             "hud": manager.cfg.hud,
+            "bash": manager.cfg.bash,
         }))
     }
 
