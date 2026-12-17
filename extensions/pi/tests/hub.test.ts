@@ -240,6 +240,25 @@ test("a patch is read file by file, whatever its text tries", async () => {
 	refused.hub.dispose();
 });
 
+test("an evicted open run never redirects patch actions to another run", async (t) => {
+	const other = { ...written, id: "w2" };
+	const replies: Record<string, unknown> = {
+		"agent.list": { runs: [written, other] },
+		"agent.patch": patch,
+	};
+	const h = open([], replies);
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	await h.press("d");
+	assert.match(h.text(), /diff.*codex/);
+	replies["agent.list"] = { runs: [other] };
+	await h.hub.load();
+	await h.press("a");
+	assert.match(h.text(), /w1 is no longer in the recent runs/);
+	await h.press("y", "v", "n");
+	assert.ok(!h.calls.some(([m]) => m === "history.undo" || m === "agent.verdict"));
+});
+
 test("a diff fits every size, drops no character and has only our colours", async () => {
 	const h = open([written], { "agent.patch": { ...patch, cut: 5 } }, true);
 	await h.settle();
@@ -267,7 +286,7 @@ test("a patch is applied after a second key only, and says when it does not fit"
 	const h = open([written], { "agent.patch": patch, "history.undo": { ...none, entry: { id: "c1" }, conflicts: [], already: false } });
 	await h.settle();
 	await h.press("a", "n", "a");
-	assert.match(h.text(), /Apply this patch to \/w\? y apply/);
+	assert.match(h.text(), /Apply patch w1 to \/w\? y apply/);
 	assert.equal(h.calls.some(([m]) => m === "history.undo"), false);
 	await h.press("y");
 	assert.deepEqual(h.calls.find(([m]) => m === "history.undo")?.[1], { cwd: "/w", id: "w1", forward: true });
