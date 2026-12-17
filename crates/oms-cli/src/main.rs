@@ -107,6 +107,7 @@ enum Command {
         /// An account from the config, or a provider.
         account: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(conflicts_with_all = ["new", "session", "view", "takeover"])]
         args: Vec<OsString>,
     },
     /// Show what Pi draws in a side pane; the extension starts this itself.
@@ -176,7 +177,8 @@ enum Judgement {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.command.is_some() && cli.open.given() {
-        let text = "these options open a session and go with no command but cli, after its name";
+        let text = "--new, --session, --view and --takeover open a session: `oms-v2 --view`, \
+                    or `oms-v2 cli --view ACCOUNT`";
         return fail(&Failure::invalid(text));
     }
     let command = match cli.command {
