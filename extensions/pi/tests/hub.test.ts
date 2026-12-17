@@ -79,7 +79,7 @@ test("a command shows itself and its exit code", async () => {
 	};
 	const h = open([job, { ...job, id: "r2", name: "the build", status: "succeeded", error: null, exit_code: 0 }]);
 	await h.settle();
-	assert.match(h.text(), /› ✗ job {6}make all 12s exit 2 *\n[^]*✓ job {6}the build 12s {2}make all/);
+	assert.match(h.text(), /› ✗ job {6}make all 12s exit 2 *\n[^]*✓ job {6}the build 12s *\n/);
 	assert.match(h.text(), /failed · 12s · exit code 2\][^]*Full output.*transcript\.txt[^]*a\.c:3: error/);
 	assert.doesNotMatch(h.text(), /unassigned|Error:|used no tool/);
 	h.hub.dispose();

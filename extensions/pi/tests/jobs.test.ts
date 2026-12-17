@@ -136,7 +136,7 @@ run("the foreground stays Pi's own, and print mode has nothing else", async (r) 
 	await r.replace("new", "session-1");
 	await start(r, "echo $X");
 	await until("the message", () => r.messages.length === 1);
-	assert.match(r.messages[0]?.message.content, /\nby my shell\nprefixed\n/);
+	assert.match(r.messages[0]?.message.content, /job · echo \$X · succeeded[^]*\nby my shell\nprefixed\n/);
 
 	r.bash = "extension";
 	delete r.tools.bash;

@@ -148,6 +148,15 @@ test("a background command goes through the same gate as any bash call and repor
 		const last = JSON.stringify(requests.at(-1).messages);
 		assert.match(last, /quiet end · succeeded/, "what was told quietly is there when the model goes on");
 		assert.match(last, /\[lines 1-400 left out: 400 routine or repeated lines\]\\ntest last \.\.\. FAILED\\n\\n\\nCommand exited with code 1\\n\\n\[400 routine lines/);
+
+		// A new session has tools of its own.
+		const before = requests.length;
+		session.send({ id: "3", type: "new_session" });
+		await session.until(/"id":"3"[^\n]*"success":true/);
+		session.send({ id: "4", type: "prompt", message: "once more" });
+		await until("a request of the new session", () => JSON.stringify(requests.slice(before)).includes("once more"));
+		const shells = requests.at(-1).tools.filter((t: { function: { name: string } }) => t.function.name === "bash");
+		assert.deepEqual(shells.map((t: { function: { parameters: { properties: object } } }) => Object.keys(t.function.parameters.properties)), [["command", "timeout", "background", "wake"]]);
 	} finally {
 		await session.stop();
 		close();

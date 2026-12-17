@@ -79,6 +79,8 @@ export function jobs(pi: ExtensionAPI, core: Core, started: (run: Run, wake: boo
 				if (timeout !== undefined && !(timeout > 0)) throw new Error("Invalid timeout: must be a positive number of seconds");
 				const { run } = await core.call("job.start", {
 					command: commandPrefix ? `${commandPrefix}\n${command}` : command,
+					// Not the user's prefix, which would be the first line of each.
+					name: command.trim().split("\n", 1)[0] ?? "",
 					cwd: ctx.cwd,
 					session: ctx.sessionManager.getSessionId(),
 					shell: getShellConfig(shellPath).shell,
