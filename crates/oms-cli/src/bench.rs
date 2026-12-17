@@ -4,7 +4,7 @@ use oms_core::{
     bench::{self, Record, Tail},
     config::{Config, Paths},
     remote::{self, Event, Progress},
-    scrub,
+    scrub, slurm,
     store::Store,
     types::{Failure, Result},
 };
@@ -206,7 +206,10 @@ async fn elsewhere(
 
 /// What a command that was started elsewhere left, as far as it is known.
 fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: i32) -> Record {
-    let mut rows = r.slurm.iter().flat_map(|s| &s.rows);
+    let rows = || r.slurm.iter().flat_map(|s| &s.rows);
+    // A job's time in the queue is no time of the benchmark.
+    let ran = rows().find_map(|j| slurm::seconds(&j.elapsed));
+    let secs = ran.map_or(r.seen_at - r.started_at, |s| s as i64);
     Record {
         name: name.into(),
         metric: metric.into(),
@@ -214,14 +217,14 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         lower,
         command: scrub::redact(scrub::head(&r.command, 500)).into_owned(),
         machine: r.machine.clone(),
-        computer: r.computer.clone(),
+        computer: r.slurm.is_none().then(|| r.computer.clone()).flatten(),
         job: r.slurm.as_ref().and_then(|s| s.job.clone()),
-        gpus: rows.find_map(|j| j.gpus),
+        gpus: rows().find_map(|j| j.gpus),
         commit: r.head.clone(),
         changed: r.changed,
         tree: r.commit.clone(),
         started_at: r.started_at,
-        secs: (r.seen_at - r.started_at).max(0),
+        secs: secs.max(0),
         exit,
     }
 }

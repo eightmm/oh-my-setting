@@ -24,6 +24,7 @@ pub struct Record {
     pub command: String,
     /// `local` or the registered name.
     pub machine: String,
+    /// None for a job: Slurm chose its node.
     pub computer: Option<String>,
     /// Slurm's number.
     pub job: Option<String>,
@@ -200,6 +201,11 @@ fn differences(then: &Record, now: &Record) -> Vec<String> {
     if then.computer != now.computer {
         out.push(format!("other computer ({})", unknown(&then.computer)));
     }
+    if let (Some(a), Some(b)) = (then.gpus, now.gpus)
+        && a != b
+    {
+        out.push(format!("other number of GPUs ({a})"));
+    }
     out
 }
 
@@ -363,6 +369,13 @@ mod tests {
             text.ends_with("other command, other machine (local)"),
             "{text}"
         );
+        // Numbers of jobs on one and on four GPUs say nothing about the code.
+        let gpus = |n| Record {
+            gpus: Some(n),
+            ..rec(1.0, "x")
+        };
+        let text = compare(&[gpus(4)], &gpus(1));
+        assert!(text.ends_with("other number of GPUs (4)"), "{text}");
         assert_eq!(compare(&[], &now), "b 1250 at 3f2a91bc+2 files");
     }
 }

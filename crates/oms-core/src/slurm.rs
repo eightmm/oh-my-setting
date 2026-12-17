@@ -81,7 +81,7 @@ impl Job {
 }
 
 /// `1-02:03:04`, `02:03:04`, `03:04` and, as a limit, `UNLIMITED`.
-fn seconds(text: &str) -> Option<u64> {
+pub fn seconds(text: &str) -> Option<u64> {
     let (days, rest) = text.split_once('-').unwrap_or(("0", text));
     let parts = rest.split(':').map(|p| p.parse().ok());
     let parts = parts.collect::<Option<Vec<u64>>>()?;

@@ -114,10 +114,11 @@ number of files that differ from it, and the tree of the files as they were. `--
 of the output as `attach` does; a job that left no output file says so.
 
 A number is compared with the last and the best earlier one that has the same name, metric, direction,
-command, machine and computer. Otherwise OMS says what differs and gives no verdict. It says
+command, machine, computer and number of GPUs; of a job, which Slurm places, not the computer.
+Otherwise OMS says what differs and gives no verdict. It says
 better or worse and nothing about whether that is more than chance: one run each cannot tell.
-Data, split, seed and hardware must be equal for a comparison to mean anything, and OMS checks only
-command, machine and computer. Put those in the command or name them in the benchmark.
+Data, split, seed and the kind of hardware must be equal too for a comparison to mean anything, and
+OMS cannot see them. Put them in the command or in the benchmark's name.
 
 ## States
 
