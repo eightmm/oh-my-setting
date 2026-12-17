@@ -12,6 +12,9 @@ What OMS V2 protects, and what it does not:
   Keep a provider away from a project with `deny_providers` in `.oms-v2.toml`.
 - Write runs are confined by the provider's sandbox to a disposable worktree.
   Review a patch before you apply it.
+- A worker's report may repeat text from files or the web. The main model gets it
+  in a marked block, as claims and not as instructions. That lowers the risk of
+  prompt injection; it does not remove it.
 - Key-shaped text is redacted from prompts and records. That is a safety net,
   not a guarantee.
 - Run records are private files in `~/.local/state/oms-v2`.

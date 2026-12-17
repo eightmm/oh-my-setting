@@ -172,6 +172,9 @@ impl Config {
             return Err("strict_no_overage and allow_credit_overage exclude each other".into());
         }
         for (id, provider) in &mut self.providers {
+            if Kind::parse(id).is_none() {
+                return Err(format!("providers.{id}: unknown provider"));
+            }
             let Some(home) = &mut provider.home else {
                 continue;
             };
@@ -242,18 +245,51 @@ pub struct Project {
 }
 
 impl Project {
+    /// Every file up to the repository root counts, so a nested one cannot lift
+    /// what an outer one denies. One that cannot be used is an error: a typo must
+    /// not open the project.
     pub fn load(cwd: &Path) -> Result<Self> {
+        let mut all = Self::default();
         for dir in cwd.ancestors() {
             let file = dir.join(".oms-v2.toml");
-            if let Ok(text) = std::fs::read_to_string(&file) {
-                return toml::from_str(&text)
-                    .map_err(|e| Failure::invalid(format!("{}: {e}", file.display())));
+            let wrong = |e: String| Failure::invalid(format!("{}: {e}", file.display()));
+            match std::fs::read_to_string(&file) {
+                Ok(text) => {
+                    let found: Self = toml::from_str(&text).map_err(|e| wrong(e.to_string()))?;
+                    for name in &found.deny_providers {
+                        let pi = name.strip_prefix("pi/").is_some_and(|p| !p.is_empty());
+                        if !pi && Kind::parse(name).is_none() {
+                            let known = Kind::ALL.map(Kind::id).join(", ");
+                            return Err(wrong(format!(
+                                "unknown provider `{name}`; use one of {known} or `pi/<provider>`"
+                            )));
+                        }
+                    }
+                    all.deny_providers.extend(found.deny_providers);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(wrong(e.to_string())),
             }
             if dir.join(".git").exists() {
                 break;
             }
         }
-        Ok(Self::default())
+        Ok(all)
+    }
+
+    /// Whether the code may not go to this model. Pi reaches some vendors whose
+    /// own CLI may be denied; that counts as well.
+    pub fn denies(&self, provider: &str, model: &str) -> bool {
+        let inner = model.split('/').next().unwrap_or_default();
+        self.deny_providers.iter().any(|name| {
+            name == provider
+                || provider == "pi"
+                    && (name.strip_prefix("pi/") == Some(inner)
+                        || matches!(
+                            (name.as_str(), inner),
+                            ("codex", "openai-codex") | ("agy", "google-ai-ultra")
+                        ))
+        })
     }
 }
 

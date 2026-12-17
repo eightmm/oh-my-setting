@@ -217,21 +217,36 @@ fn unsupported_choices_are_refused_before_any_call() {
 }
 
 #[test]
-fn a_project_can_keep_a_provider_out() {
+fn a_project_can_keep_a_provider_out_and_nothing_below_lets_it_in() {
     let rig = Rig::new();
-    fs::write(
-        rig.repo.join(".oms-v2.toml"),
-        "deny_providers = [\"codex\", \"agy\"]\n",
-    )
-    .unwrap();
+    let file = rig.repo.join(".oms-v2.toml");
+    fs::write(&file, "deny_providers = [\"codex\", \"agy\"]\n").unwrap();
     fs::create_dir(rig.repo.join("sub")).unwrap();
+    let nested = rig.repo.join("sub/.oms-v2.toml");
+    fs::write(&nested, "deny_providers = []\n").unwrap();
     let sub = rig.repo.join("sub").display().to_string();
     let mut c = rig.serve();
     assert_eq!(c.finish("x", json!({"cwd": sub}))["provider"], "claude");
-    let error = c
-        .try_run("x", json!({"cwd": sub, "provider": "agy"}))
-        .unwrap_err();
+    let pi = json!({"cwd": sub, "provider": "pi", "model": "openai-codex/gpt-9-luna"});
+    for denied in [json!({"cwd": sub, "provider": "agy"}), pi.clone()] {
+        let error = c.try_run("x", denied).unwrap_err();
+        assert_eq!(error["data"]["kind"], "permission_denied");
+    }
+    // What cannot be understood is refused, not skipped.
+    for text in [
+        &b"deny_providers = [\"antigravity\"]"[..],
+        b"# \xff",
+        b"deny = []",
+    ] {
+        fs::write(&nested, text).unwrap();
+        let error = c.try_run("x", json!({"cwd": sub})).unwrap_err();
+        assert_eq!(error["data"]["kind"], "invalid_request");
+    }
+    fs::remove_file(nested).unwrap();
+    fs::write(&file, "deny_providers = [\"pi/openai-codex\"]\n").unwrap();
+    let error = c.try_run("x", pi).unwrap_err();
     assert_eq!(error["data"]["kind"], "permission_denied");
+    assert_eq!(c.finish("x", json!({"cwd": sub}))["provider"], "codex");
 }
 
 #[test]

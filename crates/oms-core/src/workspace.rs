@@ -86,15 +86,39 @@ pub async fn root(cwd: &Path) -> Option<PathBuf> {
 }
 
 /// The uncommitted change of a repository, for a reviewer that has no shell.
-pub async fn diff(cwd: &Path) -> Option<String> {
-    let root = root(cwd).await?;
-    let head = git(&root, &["rev-parse", "--verify", "-q", "HEAD"], &[]).await;
-    let base = if head.is_ok() { "HEAD" } else { "--cached" };
-    let args = ["diff", "--no-ext-diff", "--no-textconv", "--no-color", base];
-    let mut text = git(&root, &args, &[]).await.ok()?;
-    let new = git(&root, &["ls-files", "--others", "--exclude-standard"], &[])
-        .await
-        .ok()?;
+pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
+    let Some(root) = root(cwd).await else {
+        return match base {
+            Some(_) => Err(Failure::invalid("`base` needs a git repository")),
+            None => Ok(None),
+        };
+    };
+    let from = match base {
+        Some(base) => {
+            let commit = format!("{base}^{{commit}}");
+            let args = ["rev-parse", "--verify", "-q", "--end-of-options", &commit];
+            let commit = git(&root, &args, &[]).await.map_err(|_| {
+                Failure::invalid(format!("base `{base}` is not a commit or branch here"))
+            })?;
+            // Where the branches parted, so that others' later work stays out.
+            let args = ["merge-base", commit.trim(), "HEAD"];
+            git(&root, &args, &[]).await?.trim().to_string()
+        }
+        None => {
+            let args = ["rev-parse", "--verify", "-q", "HEAD"];
+            let head = git(&root, &args, &[]).await;
+            if head.is_ok() { "HEAD" } else { "--cached" }.to_string()
+        }
+    };
+    let args = [
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-color",
+        &from,
+    ];
+    let mut text = git(&root, &args, &[]).await?;
+    let new = git(&root, &["ls-files", "--others", "--exclude-standard"], &[]).await?;
     if text.len() > MAX_DIFF {
         let cut = crate::scrub::head(&text, MAX_DIFF).len();
         let rest = text.len() - cut;
@@ -107,7 +131,7 @@ pub async fn diff(cwd: &Path) -> Option<String> {
         text.push_str("\nUntracked files (read them directly):\n");
         text.push_str(crate::scrub::head(&new, 8 * 1024));
     }
-    (!text.trim().is_empty()).then_some(text)
+    Ok((!text.trim().is_empty()).then_some(text))
 }
 
 /// A path as Git prints it: plain, or quoted with C escapes.
@@ -449,7 +473,7 @@ mod tests {
         assert_eq!(bytes("crlf"), b"x\r\nz\r\n");
         assert_eq!(bytes("latin1"), b"caf\xe9 \xe8\n");
         assert_eq!(bytes("long").len(), 5 << 20);
-        assert!(diff(&repo).await.unwrap().contains("three"));
+        assert!(diff(&repo, None).await.unwrap().unwrap().contains("three"));
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

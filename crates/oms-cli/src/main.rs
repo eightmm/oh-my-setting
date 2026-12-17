@@ -95,6 +95,9 @@ struct Run {
     /// Follow up on an earlier read-only run.
     #[arg(long = "continue", value_name = "RUN")]
     continue_run: Option<String>,
+    /// Review everything since this commit or branch, not only uncommitted changes.
+    #[arg(long, value_name = "REF")]
+    base: Option<String>,
     /// Only show which provider, model and effort would be used.
     #[arg(long)]
     dry_run: bool,
@@ -349,6 +352,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         mode: args.write.then_some(Mode::Write),
         timeout_secs: args.timeout,
         continue_run: args.continue_run,
+        base: args.base,
         main_provider: None,
         session: Some("cli".into()),
     };

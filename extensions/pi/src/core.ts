@@ -36,6 +36,8 @@ const STRICT: MainPolicy = { subscription_only: true, metered_allowed: false, al
 export interface CoreOptions {
 	command?: string;
 	onNotice(notice: Notice): void;
+	/** Runs of a core that died were settled when this one started. */
+	onRecovered(count: number): void;
 	/** The child ended although nobody closed it. */
 	onLost(reason: string): void;
 }
@@ -47,12 +49,17 @@ export function findCore(): string {
 }
 
 export class Core {
-	private readonly options: CoreOptions;
+	private options: CoreOptions;
 	private connecting: Promise<Connection> | undefined;
 	private next = 1;
 	private closed = false;
 
 	constructor(options: CoreOptions) {
+		this.options = options;
+	}
+
+	/** Hands a running core to another listener. */
+	attach(options: CoreOptions): void {
 		this.options = options;
 	}
 
@@ -139,7 +146,9 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			connection.policy = (reply as { main_policy?: MainPolicy }).main_policy ?? STRICT;
+			const { main_policy, recovered } = reply as { main_policy?: MainPolicy; recovered?: number };
+			connection.policy = main_policy ?? STRICT;
+			if (recovered) this.options.onRecovered(recovered);
 		} catch (error) {
 			end("the OMS core was not usable");
 			child.kill();

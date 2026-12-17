@@ -37,6 +37,8 @@ export class Hub implements Component {
 	private selected: string | undefined;
 	private pages: Partial<Record<Tab, string>> = {};
 	private message = "Loading…";
+	/** The last error, shown until the next key. */
+	private problem: string | undefined;
 	/** An opened report or transcript; `offset` is set while it follows a run. */
 	private reader: { run: string; title: string; text: string; offset?: number } | undefined;
 	private top = 0;
@@ -62,6 +64,8 @@ export class Hub implements Component {
 			if (this.tab === "agents") {
 				this.runs = (await this.host.core.call("agent.list", { limit: 50 })).runs;
 				this.message = "No agents yet.";
+				// Pinned, so a run that starts later does not move the selection.
+				this.selected ??= this.runs[0]?.id;
 			} else if (!this.pages[this.tab]) {
 				const { providers } = await this.host.core.call("providers.list", {});
 				const main = await this.host.main();
@@ -69,7 +73,7 @@ export class Hub implements Component {
 				this.pages.models = providers.filter((p) => p.program).map(format.models).join("\n");
 			}
 		} catch (error) {
-			this.message = (error as Error).message;
+			this.message = this.problem = (error as Error).message;
 		} finally {
 			this.busy = false;
 		}
@@ -98,13 +102,14 @@ export class Hub implements Component {
 	private async open(kind: "report" | "transcript"): Promise<void> {
 		const run = this.current;
 		if (!run) return;
+		this.selected = run.id;
 		this.top = 0;
 		this.follow = kind === "transcript";
 		this.reader = { run: run.id, title: `${kind} · ${format.who(run)}`, text: "" };
 		if (kind === "transcript") this.reader.offset = -1;
 		else {
 			const { run: full, text } = await this.host.core.call("agent.result", { id: run.id });
-			const head = format.report({ ...full, summary: "" });
+			const head = format.facts(full);
 			this.reader.text = `${head}\n${format.clean(full.route.join("; "))}\n\n${format.clean(text || full.summary)}`;
 		}
 		await this.load();
@@ -124,13 +129,14 @@ export class Hub implements Component {
 		work.then(
 			() => this.load(),
 			(error: Error) => {
-				this.message = error.message;
+				this.problem = error.message;
 				this.host.redraw();
 			},
 		);
 	}
 
 	handleInput(data: string): void {
+		this.problem = undefined;
 		const key = (...ids: Parameters<typeof matchesKey>[1][]) => ids.some((id) => matchesKey(data, id));
 		const step = key("up", "k") ? -1 : key("down", "j") ? 1 : key("pageUp") ? -this.page : key("pageDown") ? this.page : 0;
 		if (key("escape", "q", "ctrl+c")) {
@@ -154,8 +160,9 @@ export class Hub implements Component {
 			this.act(this.open("report"));
 		} else if (key("t") && this.tab === "agents") {
 			this.act(this.open("transcript"));
-		} else if (key("x") && this.current && this.tab === "agents") {
-			this.act(this.host.core.call("agent.cancel", { id: this.current.id }));
+		} else if (key("x") && this.tab === "agents") {
+			const id = this.reader?.run ?? this.current?.id;
+			if (id) this.act(this.host.core.call("agent.cancel", { id }));
 		}
 		this.host.redraw();
 	}
@@ -172,10 +179,11 @@ export class Hub implements Component {
 		const keys = this.reader
 			? "↑↓ scroll · end follow · x cancel · esc back"
 			: this.tab === "agents"
-				? "↑↓ select · enter report · t transcript · x cancel · tab limits · esc close"
+				? "↑↓ · enter report · t transcript · x cancel · tab limits · esc close"
 				: "↑↓ scroll · tab next · esc close";
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : this.main(width);
-		return [rule, ` OMS  ${title}`, "", ...body, "", ` ${theme.fg("dim", keys)}`, rule].map((l) =>
+		const foot = this.problem ? theme.fg("error", format.clean(this.problem)) : theme.fg("dim", keys);
+		return [rule, ` OMS  ${title}`, "", ...body, "", ` ${foot}`, rule].map((l) =>
 			truncateToWidth(l, width),
 		);
 	}
@@ -196,7 +204,7 @@ export class Hub implements Component {
 			const task = theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
 			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s  ${place}${task}`;
 		});
-		const note = isLive(current) ? (current.activity ?? current.status) : format.report(current);
+		const note = isLive(current) ? (current.activity ?? current.status) : `${format.facts(current)}\n${current.summary}`;
 		const detail = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
 		return [...rows, "", ...detail.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}

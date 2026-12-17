@@ -120,5 +120,9 @@ exclude = ["argon"]                 # never automatic, still usable by name
 A repository can only narrow this, in `.oms-v2.toml`:
 
 ```toml
-deny_providers = ["agy", "kiro"]
+deny_providers = ["agy", "kiro"]    # or one login of Pi: "pi/xai"
 ```
+
+Files in nested directories add to it and cannot take anything back. `codex` and
+`agy` also cover the same vendor's login in Pi. An unknown name or a file that
+cannot be read refuses every run there, so a typo does not open the project.

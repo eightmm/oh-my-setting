@@ -38,6 +38,7 @@ export interface Run {
 	summary: string;
 	findings: { severity: string; text: string }[];
 	evidence: string[];
+	tools: number;
 	changed_files: string[];
 	patch: string | null;
 	root: string | null;
@@ -87,6 +88,7 @@ export interface RunRequest {
 	mode?: Run["mode"];
 	timeout_secs?: number;
 	continue_run?: string;
+	base?: string;
 	main_provider?: string;
 	session?: string;
 }

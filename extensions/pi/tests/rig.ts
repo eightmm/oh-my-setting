@@ -24,6 +24,8 @@ export interface Rig {
 	tool(name: string, params: object, signal?: AbortSignal, onUpdate?: (r: Any) => void): Promise<Any>;
 	command(args: string): Promise<void>;
 	emit(event: string, data?: object): Promise<void>;
+	/** What Pi does on /new, /resume, /fork and /reload. */
+	replace(reason: string, session: string): Promise<void>;
 	close(): Promise<void>;
 }
 
@@ -85,13 +87,20 @@ export function rig(options: { bin?: string } = {}): Rig {
 		emit: async (event, data = {}) => {
 			for (const handler of handlers[event] ?? []) await handler(data, self.ctx);
 		},
+		async replace(reason, session) {
+			await self.emit("session_shutdown", { reason });
+			for (const event of Object.keys(handlers)) delete handlers[event];
+			self.ctx.sessionManager = { getSessionId: () => session };
+			oms(api);
+			await self.emit("session_start", { reason });
+		},
 		async close() {
-			await self.emit("session_shutdown");
+			await self.emit("session_shutdown", { reason: "quit" });
 			process.env = env;
 			rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 		},
 	};
-	oms({
+	const api = {
 		registerTool: (tool: Any) => {
 			self.tools[tool.name] = tool;
 		},
@@ -103,7 +112,8 @@ export function rig(options: { bin?: string } = {}): Rig {
 			(handlers[event] ??= []).push(handler);
 		},
 		sendMessage: (message: Any, options: Any) => self.messages.push({ message, options }),
-	} as unknown as ExtensionAPI);
+	} as unknown as ExtensionAPI;
+	oms(api);
 	void self.emit("session_start");
 	return self;
 }
