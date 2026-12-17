@@ -352,3 +352,21 @@ test("ordinary and live reports do not check the workspace", async (t) => {
 		assert.deepEqual(h.calls.find(([m]) => m === "agent.result"), ["agent.result", { id: run.id }]);
 	}
 });
+
+test("Hub labels interrupted output without calling a nonzero exit partial", async (t) => {
+	const job: Run = { ...base, action: "job", provider: null, model: null, route: [], summary: "" };
+	const cases: [Run, string, RegExp, RegExp][] = [
+		[{ ...job, status: "cancelled" }, "first line", /Partial output[^]*first line/, /No output/],
+		[{ ...job, status: "timed_out" }, "", /No output captured/, /Partial output/],
+		[{ ...job, status: "failed", exit_code: 2 }, "test failed", /exit code 2[^]*test failed/, /Partial output/],
+		[{ ...job, status: "running", finished_at: null }, "line so far", /Output so far[^]*line so far/, /Partial output/],
+	];
+	for (const [run, body, yes, no] of cases) {
+		const h = open([run], { "agent.result": { run, text: body } });
+		t.after(() => h.hub.dispose());
+		await h.settle();
+		await h.press(ENTER as string);
+		assert.match(h.text(), yes);
+		assert.doesNotMatch(h.text(), no);
+	}
+});

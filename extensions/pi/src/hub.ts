@@ -146,7 +146,14 @@ export class Hub implements Component {
 			const head = format.facts(full);
 			const comparison = format.workspaceComparison(workspace_comparison);
 			const route = format.clean(full.route.join("; "));
-			reader.text = [head, comparison, route].filter(Boolean).join("\n") + "\n\n" + format.clean(text || full.summary);
+			const body = format.clean(text || full.summary);
+			const live = isLive(full);
+			const truncated = full.status === "cancelled" || full.status === "timed_out" || full.status === "interrupted"
+				|| (full.status === "failed" && !!full.error && full.exit_code === null);
+			const output = body.trim()
+				? (live ? "Output so far:\n" : truncated ? "Partial output:\n" : "") + body
+				: live ? "No output yet." : "No output captured.";
+			reader.text = [head, comparison, route].filter(Boolean).join("\n") + "\n\n" + output;
 		}
 		await this.load();
 	}
