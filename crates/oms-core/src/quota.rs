@@ -191,7 +191,8 @@ pub fn kiro(report: &str) -> Option<(String, Quota)> {
     Some((plan.trim().to_lowercase(), quota))
 }
 
-fn epoch(text: &str) -> Option<i64> {
+/// Seconds since the epoch of an RFC 3339 time.
+pub(crate) fn epoch(text: &str) -> Option<i64> {
     time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
         .ok()
         .map(|t| t.unix_timestamp())

@@ -33,6 +33,19 @@ pub fn own_env() -> Vec<(String, String)> {
     std::env::vars_os().filter_map(text).collect()
 }
 
+/// The same for a program that only helps. The run's mark itself would end the
+/// command that asks together with this one.
+pub fn helper_env(also: &[(&str, &str)]) -> Vec<(String, String)> {
+    let mut env = own_env();
+    for (name, _) in &mut env {
+        if name == RUN_ENV {
+            *name = PART_ENV.into();
+        }
+    }
+    env.extend(also.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    env
+}
+
 pub struct Spec {
     pub program: PathBuf,
     pub args: Vec<OsString>,

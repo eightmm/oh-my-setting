@@ -49,6 +49,15 @@ export function onGitHub(r: Rig): (conclusion: string | null, pull?: object) => 
 	};
 }
 
+/** Registers a Slurm cluster: a directory behind stand-ins for `ssh` and for Slurm's programs. */
+export function onCluster(r: Rig): void {
+	symlinkSync(join(root, "tests/fake/ssh.sh"), join(r.home, "bin/ssh"));
+	for (const directory of ["far/bin", "far/slurm", ".config/oms-v2"]) mkdirSync(join(r.home, directory), { recursive: true });
+	for (const name of ["sbatch", "squeue", "sacct", "scancel", "scontrol", "sinfo"]) symlinkSync(join(root, "tests/fake/slurm.sh"), join(r.home, "far/bin", name));
+	const text = '[machines.lab]\nscheduler = "slurm"\n[machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n';
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), text);
+}
+
 export function rig(options: { bin?: string } = {}): Rig {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "oms-v2-pi-")));
 	const repo = join(home, "repo");

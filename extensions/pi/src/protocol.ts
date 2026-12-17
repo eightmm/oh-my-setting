@@ -199,6 +199,39 @@ export interface Hosted {
 	} | null;
 }
 
+/** One of the user's other computers, as the configuration and the last contact show it. */
+export interface Machine {
+	name: string;
+	state: "available" | "registered" | "offline" | "unreachable" | "login_required" | "disabled" | "expired" | "archived" | "unknown";
+	role: string;
+	scheduler: "slurm" | null;
+	submit: { max_gpus: number; max_hours: number; max_jobs: number; partitions: string[]; account: string | null } | null;
+	last: { at: number; detail: string | null } | null;
+	until: string | null;
+	notes: string | null;
+	/** What this project does there. */
+	uses: string[];
+}
+
+/** A command or Slurm job of this project on another computer. */
+export interface Work {
+	id: string;
+	machine: string;
+	command: string;
+	started_at: number;
+	seen_at: number;
+	progress: { state: "unknown" | "running" | "lost" | "never" } | { state: "ended"; code: number };
+	head: string | null;
+	changed: number;
+	slurm: {
+		job: string | null;
+		held: boolean;
+		/** Slurm's words, such as `RUNNING` or, for an array, `2 RUNNING, 1 PENDING`. */
+		state: string;
+		rows: { reason: string | null; gpus: number | null; output: string | null }[];
+	} | null;
+}
+
 /** `value` is the last good one when `error` says why there is no newer one. */
 export interface Reading<T> {
 	observed_at: number;
@@ -238,6 +271,8 @@ export interface Methods {
 	"workspace.status": [{ cwd: string }, GitState];
 	/** `reading` is null where GitHub has no part; `again_secs` tells when something is due. */
 	"github.status": [{ cwd: string; refresh?: boolean }, { reading: Reading<Hosted> | null; again_secs: number | null }];
+	/** What OMS started elsewhere for this project; empty without registered machines. */
+	"machines.status": [{ cwd: string; refresh?: boolean }, { machines: Machine[]; work: Work[]; again_secs: number | null }];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
 	"history.record": [
 		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },

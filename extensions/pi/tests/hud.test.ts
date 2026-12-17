@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import type { GitState, Hosted, Provider, Run } from "../src/protocol.ts";
+import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
+import { elsewhere } from "../src/status.ts";
 import { band, column, compact, hosted, middle, NARROW, type Paint, quota, span, type View, work } from "../src/view.ts";
 
 const now = 1_800_000_000;
@@ -53,6 +54,7 @@ const heavy = (): View => ({
 	),
 	using: ["계정-b"],
 	runs: Array.from({ length: 8 }, (_, i) => run(i, i % 2 ? { status: "failed", finished_at: now - 5, error: { kind: "실패-종류", message: "m" } } : {})),
+	elsewhere: { work: [job("한글-상태 ".repeat(9), { machine: "아주긴이름의-클러스터-🚀" }), job("RUNNING")], machines: [machine()] },
 	attention: ["첫째 질문이 기다립니다 🚀 ".repeat(5), "둘째", "셋째"],
 	problem: undefined,
 });
@@ -92,7 +94,7 @@ test("compact keeps to its line budget and minimal to one line", () => {
 		// What must not be missed comes first.
 		assert.match(compact(view, theme, width, now, true)[0] ?? "", /^!/);
 	}
-	assert.deepEqual(compact({ ...heavy(), attention: [], runs: [], providers: [], git: undefined, hosted: undefined }, theme, 80, now, true), []);
+	assert.deepEqual(compact({ ...heavy(), attention: [], runs: [], providers: [], git: undefined, hosted: undefined, elsewhere: undefined }, theme, 80, now, true), []);
 });
 
 test("a plan shows what is left, rounded down and never made up", () => {
@@ -261,8 +263,8 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.doesNotMatch(tall, /shows the rest/);
 	assert.match(tall, /left of each plan[^]*now[^]*agents 4 running/);
 	// Not more than eight agents, and without a repository or runs the column is short.
-	assert.equal(column({ ...view, runs: Array.from({ length: 12 }, (_, i) => run(i)) }, theme, 38, 200, now).join("\n").match(/● /g)?.length, 8);
-	assert.doesNotMatch(column({ ...view, runs: [], objective: undefined, doing: undefined }, theme, 38, 200, now).join("\n"), /agents|now/);
+	assert.equal(column({ ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) }, theme, 38, 200, now).join("\n").match(/● /g)?.length, 8);
+	assert.doesNotMatch(column({ ...view, elsewhere: undefined, runs: [], objective: undefined, doing: undefined }, theme, 38, 200, now).join("\n"), /agents|now/);
 });
 
 test("above Pi the parts stand side by side, each in its place and within the size", () => {
@@ -301,4 +303,36 @@ test("span says seconds, minutes, then hours", () => {
 	for (const [total, said] of [
 		[0, "0s"], [0.4, "0s"], [59, "59s"], [59.6, "1m"], [60, "1m"], [3599, "59m"], [3600, "1h 0m"], [3661, "1h 1m"], [100 * 3600 + 59 * 60, "100h 59m"], [-5, "0s"],
 	] as [number, string][]) assert.equal(span(total), said, String(total));
+});
+
+const machine = (extra: Partial<Machine> = {}): Machine => ({
+	name: "lab", state: "available", role: "slurm-login", scheduler: "slurm", submit: { max_gpus: 2, max_hours: 4, max_jobs: 4, partitions: [], account: null },
+	last: { at: now - 60, detail: null }, until: null, notes: null, uses: [], ...extra,
+});
+const job = (state: string, extra: Partial<Work> = {}, row: Partial<NonNullable<Work["slurm"]>["rows"][number]> = {}): Work => ({
+	id: "m1", machine: "lab", command: "job.sh", started_at: now - 600, seen_at: now - 60, progress: { state: "running" }, head: "abc1234def", changed: 2,
+	slurm: { job: "101", held: false, state, rows: [{ reason: null, gpus: 2, output: null, ...row }] }, ...extra,
+});
+
+test("work on another computer shows its last known state, and never a guess", () => {
+	const cases: [Work, Machine, string][] = [
+		[job("RUNNING"), machine(), "● lab job 101 running 2 GPU 10m"],
+		[job("PENDING", {}, { reason: "Resources" }), machine(), "○ lab job 101 pending (Resources) 2 GPU 10m"],
+		[job("2 RUNNING, 1 PENDING"), machine(), "● lab job 101 2 running, 1 pending 2 GPU 10m"],
+		[job("FAILED", { progress: { state: "ended", code: 3 } }), machine(), "✗ lab job 101 failed 2 GPU 9m"],
+		[job("COMPLETED", { progress: { state: "ended", code: 0 } }), machine(), "✓ lab job 101 completed 2 GPU 9m"],
+		// Out of reach is no failure.
+		[job("RUNNING"), machine({ state: "offline" }), "! lab job 101 running 2 GPU offline, seen 1m ago"],
+		[job("", { slurm: null, command: "python train.py" }), machine(), "● lab python train.py 10m"],
+		[job("", { slurm: null, command: "make", progress: { state: "lost" } }), machine(), "✗ lab make lost 9m"],
+	];
+	for (const [work, at, want] of cases) {
+		const view = { ...heavy(), runs: [], attention: [], git: null, hosted: null, providers: [], elsewhere: { work: [work], machines: [at] } };
+		assert.equal(compact(view, theme, 100, now).join("\n"), want);
+		assert.match(column(view, theme, 70, 60, now).join("\n"), new RegExp(`on other computers\n ${want.replace(/[()]/g, "\\$&")}`));
+	}
+	const told = elsewhere([machine({ state: "offline", uses: ["train"], notes: "shared" })], [job("RUNNING")], now).join("\n");
+	assert.match(told, /\n {2}lab: slurm-login; offline \(seen 1m ago\); jobs up to 2 GPUs and 4 h each, 4 at once; this project's train\. shared\n/);
+	assert.match(told, /\n {2}m1 on lab: job 101, RUNNING; seen 1m ago, the machine is offline now, which says nothing about the work; commit abc1234d and 2 uncommitted files: job\.sh$/);
+	assert.deepEqual(elsewhere([], []), []);
 });

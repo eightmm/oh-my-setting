@@ -530,6 +530,120 @@ fn readable(name: &str) -> String {
     }
 }
 
+/// The code of a project as it goes to another machine.
+pub struct Sendable {
+    pub repo: PathBuf,
+    /// The commit that is checked out, and the one that holds the files as they are.
+    pub head: String,
+    pub commit: String,
+    /// Files in which they differ.
+    pub changed: usize,
+    /// Files that stay here.
+    pub left_out: Vec<String>,
+    /// Repositories inside it, which arrive as empty directories.
+    pub submodules: Vec<String>,
+    /// Where in the repository the caller is.
+    pub inside: PathBuf,
+}
+
+/// Names that hold secrets more often than code. Only new files are judged by
+/// them: one that is in Git already is everywhere the project is.
+fn is_private(name: &str) -> bool {
+    let file = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+    let ending = [
+        ".pem",
+        ".key",
+        ".p12",
+        ".pfx",
+        ".keystore",
+        ".netrc",
+        ".pgpass",
+        ".jks",
+        ".kdbx",
+        ".tfvars",
+        ".env",
+        ".envrc",
+        ".pypirc",
+        ".git-credentials",
+    ];
+    let start = [
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "credentials",
+        "service-account",
+        "service_account",
+        "secrets",
+        ".npmrc",
+    ];
+    let env = file.starts_with(".env.") && !file.ends_with(".example");
+    env || ending.iter().any(|e| file.ends_with(e)) || start.iter().any(|s| file.starts_with(s))
+}
+
+pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
+    let repo = root(cwd).await;
+    let repo = repo.ok_or_else(|| Failure::invalid("this is no git repository"))?;
+    let (commit, mut left_out) = frozen(&repo, index).await?;
+    let head = git(&repo, &["rev-parse", "HEAD"], &[]).await?;
+    let head = head.trim().to_string();
+    let args = [
+        "diff-tree",
+        "-r",
+        "--no-renames",
+        "--name-status",
+        &head,
+        &commit,
+    ];
+    let names = git(&repo, &args, &[]).await?;
+    let mut changed = names.lines().count();
+    let new = names.lines().filter_map(|l| l.strip_prefix("A\t"));
+    let private: Vec<_> = new.filter(|name| is_private(&readable(name))).collect();
+    let mut sent = commit;
+    if !private.is_empty() {
+        let env = [("GIT_INDEX_FILE", index)];
+        let list = (private.join("\n") + "\n").into_bytes();
+        let args = ["update-index", "--force-remove", "--stdin"];
+        git_with(&repo, &args, &env, list).await?;
+        let tree = git(&repo, &["write-tree"], &env).await?;
+        let date = git(&repo, &["log", "-1", "--format=%ct"], &[]).await?;
+        changed -= private.len();
+        sent = match changed {
+            0 => head.clone(),
+            _ => commit_tree(&repo, tree.trim(), &head, date.trim()).await?,
+        };
+        left_out.extend(private.into_iter().map(Into::into));
+    }
+    let links = git(&repo, &["ls-tree", "-r", &sent], &[]).await?;
+    let links = links.lines().filter(|l| l.starts_with("160000 "));
+    let links = links.filter_map(|l| Some(readable(l.split_once('\t')?.1)));
+    let inside = std::fs::canonicalize(cwd)?;
+    let inside = inside.strip_prefix(&repo).unwrap_or(Path::new(""));
+    Ok(Sendable {
+        head,
+        commit: sent,
+        changed,
+        left_out: left_out.iter().map(|name| readable(name)).collect(),
+        submodules: links.collect(),
+        inside: inside.into(),
+        repo,
+    })
+}
+
+/// The directory name of the repository, also from one of its linked worktrees,
+/// and where its objects are.
+pub async fn project(cwd: &Path) -> Option<(String, PathBuf)> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let common = git(cwd, &args, &[]).await.ok()?;
+    let common = PathBuf::from(common.trim_end());
+    let named = match common.file_name()?.to_str()? {
+        ".git" => common.parent()?,
+        _ => &common,
+    };
+    let name = named.file_name()?.to_str()?.to_string();
+    Some((name, common))
+}
+
 /// What is at a path below `root`. Behind a link there is nothing for Git.
 pub(crate) fn found(root: &Path, path: &Path) -> Option<Metadata> {
     let mut above = path.ancestors().skip(1).filter(|p| *p != Path::new(""));
@@ -548,6 +662,47 @@ fn as_dir(name: &str) -> String {
         Some(open) => format!("{open}/\""),
         None => format!("{name}/"),
     }
+}
+
+/// The files as they are now as a commit that nothing refers to: HEAD itself when
+/// nothing differs, and the same one again for the same files.
+async fn frozen(repo: &Path, index: &Path) -> Result<(String, Vec<String>)> {
+    let args = ["log", "-1", "--format=%H %T %ct"];
+    let head = git(repo, &args, &[]).await?;
+    let mut head = head.split_whitespace();
+    let mut next = || head.next().unwrap_or_default().to_string();
+    let (commit, tree, date) = (next(), next(), next());
+    let (now, skipped) = snapshot(repo, index).await?;
+    if now == tree {
+        return Ok((commit, skipped));
+    }
+    Ok((commit_tree(repo, &now, &commit, &date).await?, skipped))
+}
+
+async fn commit_tree(repo: &Path, tree: &str, parent: &str, date: &str) -> Result<String> {
+    let date = format!("@{date} +0000");
+    let env: Vec<_> = [
+        ("NAME", "oms-v2"),
+        ("EMAIL", "oms-v2@localhost"),
+        ("DATE", &date),
+    ]
+    .iter()
+    .flat_map(|(what, value)| {
+        ["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_{what}"), Path::new(*value)))
+    })
+    .collect();
+    let env: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+    let args = [
+        "-c",
+        "commit.gpgSign=false",
+        "commit-tree",
+        tree,
+        "-p",
+        parent,
+    ];
+    let args = [&args[..], &["-m", "oms-v2 snapshot"]].concat();
+    let made = git(repo, &args, &env).await?;
+    Ok(made.trim().into())
 }
 
 /// Brings the index `env` names to what is on disk and returns the names it
@@ -738,30 +893,9 @@ impl Checkout {
             Failure::invalid("write and verify runs need a git repository to isolate changes in")
         })?;
         let index = at.with_extension("index");
-        let snapshot = async {
-            let head = git(&repo, &["rev-parse", "--verify", "HEAD"], &[]).await?;
-            let (tree, skipped) = snapshot(&repo, &index).await?;
-            let args = [
-                "-c",
-                "user.name=oms-v2",
-                "-c",
-                "user.email=oms-v2@localhost",
-                "-c",
-                "commit.gpgSign=false",
-                "commit-tree",
-                &tree,
-                "-p",
-                head.trim(),
-                "-m",
-                "oms-v2 worker snapshot",
-            ];
-            let base = git(&repo, &args, &[]).await?;
-            Ok::<_, Failure>((base, skipped))
-        }
-        .await;
+        let snapshot = frozen(&repo, &index).await;
         let _ = std::fs::remove_file(&index);
         let (base, skipped) = snapshot?;
-        let base = base.trim().to_string();
         let at_text = at.display().to_string();
         git(
             &repo,

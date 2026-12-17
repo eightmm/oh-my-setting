@@ -173,6 +173,106 @@ impl Login {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Role {
+    Workstation,
+    #[default]
+    Development,
+    /// Where jobs are handed to a scheduler, not where they compute.
+    SlurmLogin,
+    Compute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scheduler {
+    Slurm,
+}
+
+/// What jobs submitted by OMS may use on one cluster, counted over all that wait or run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submit {
+    pub max_gpus: u64,
+    /// The time limit of one job.
+    pub max_hours: u64,
+    #[serde(default = "few")]
+    pub max_jobs: u64,
+    /// Any when empty.
+    #[serde(default)]
+    pub partitions: Vec<String>,
+    /// What every job is charged to.
+    pub account: Option<String>,
+}
+
+fn few() -> u64 {
+    4
+}
+
+/// A computer the user may run work on. How to reach it and as whom is in the
+/// user's own `ssh` configuration; nothing secret belongs here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Machine {
+    /// The name `ssh` knows it by; the machine's own name when left out.
+    pub host: Option<String>,
+    pub role: Role,
+    pub scheduler: Option<Scheduler>,
+    /// OMS keeps its copies of projects in `.oms-v2` below this directory.
+    pub root: String,
+    /// Named to commands as `$OMS_DATA` and `$OMS_SCRATCH`.
+    pub data: Option<String>,
+    pub scratch: Option<String>,
+    /// Lets OMS submit jobs there, within these limits. Without it, it submits none.
+    pub submit: Option<Submit>,
+    /// Shell lines that prepare the environment of every command.
+    pub setup: Option<String>,
+    /// Its name or address in Tailscale, to know whether it is online.
+    pub tailscale: Option<String>,
+    /// What the main agent should know about it.
+    pub notes: Option<String>,
+    pub enabled: bool,
+    /// The last day it may be used, as `2026-12-31`.
+    pub until: Option<String>,
+}
+
+impl Default for Machine {
+    fn default() -> Self {
+        Self {
+            host: None,
+            role: Role::default(),
+            scheduler: None,
+            root: "~".into(),
+            data: None,
+            scratch: None,
+            submit: None,
+            setup: None,
+            tailscale: None,
+            notes: None,
+            enabled: true,
+            until: None,
+        }
+    }
+}
+
+impl Machine {
+    pub fn host<'a>(&'a self, name: &'a str) -> &'a str {
+        self.host.as_deref().unwrap_or(name)
+    }
+    /// Over once the last day has ended everywhere on earth.
+    pub fn expired(&self, now: i64) -> bool {
+        let until = self.until.as_deref().and_then(last_day);
+        until.is_some_and(|end| now > end + 12 * 3600)
+    }
+}
+
+/// When a day ends in UTC.
+fn last_day(text: &str) -> Option<i64> {
+    let midnight = crate::quota::epoch(&format!("{text}T00:00:00Z"))?;
+    Some(midnight + 24 * 3600)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Hud {
@@ -200,6 +300,10 @@ pub struct Config {
     pub bash: bool,
     pub providers: BTreeMap<String, Provider>,
     pub accounts: BTreeMap<String, Account>,
+    pub machines: BTreeMap<String, Machine>,
+    /// For a repository's directory name, what is done on which machine, such as
+    /// `benchmark = "lab"`. The word `local` stands for this computer.
+    pub projects: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for Config {
@@ -214,6 +318,8 @@ impl Default for Config {
             bash: true,
             providers: BTreeMap::new(),
             accounts: BTreeMap::new(),
+            machines: BTreeMap::new(),
+            projects: BTreeMap::new(),
         }
     }
 }
@@ -287,6 +393,15 @@ impl Config {
                     crate::store::private_dir(&home).map_err(|e| format!("accounts.{id}: {e}"))?;
                     account.home = Some(home);
                 }
+            }
+        }
+        for (id, machine) in &self.machines {
+            machine_of(id, machine).map_err(|e| format!("machines.{id}: {e}"))?;
+        }
+        for (project, uses) in &self.projects {
+            let known = |m: &&String| *m != "local" && !self.machines.contains_key(*m);
+            if let Some(wrong) = uses.values().find(known) {
+                return Err(format!("projects.{project}: no machine `{wrong}`"));
             }
         }
         Ok(self)
@@ -374,6 +489,44 @@ impl Config {
     }
 }
 
+fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {
+    let name = |c: char| c.is_ascii_lowercase() || c == '-' || c == '_';
+    if id == "local" || id.starts_with('-') || !is_word(id, name) {
+        return Err("use lower-case letters, digits, `-` and `_`, and not `local`".into());
+    }
+    // `ssh` would read a leading `-` as an option.
+    let host = machine.host(id);
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._@-".contains(c);
+    if host.starts_with('-') || !is_word(host, plain) {
+        return Err("host takes a name from your ssh configuration".into());
+    }
+    for (what, path) in [
+        ("root", Some(&machine.root)),
+        ("data", machine.data.as_ref()),
+        ("scratch", machine.scratch.as_ref()),
+    ] {
+        let Some(path) = path else { continue };
+        let from = path == "~" || path.starts_with("~/") || path.starts_with('/');
+        if !from || path.contains(char::is_control) {
+            return Err(format!("{what} takes a path that starts with `/` or `~/`"));
+        }
+    }
+    if machine.submit.is_some() && machine.scheduler.is_none() {
+        return Err("submit needs scheduler = \"slurm\"".into());
+    }
+    if machine.tailscale.as_deref() == Some("") {
+        return Err("tailscale takes a name or an address".into());
+    }
+    if machine
+        .until
+        .as_deref()
+        .is_some_and(|d| last_day(d).is_none())
+    {
+        return Err("until takes a day such as 2026-12-31".into());
+    }
+    Ok(())
+}
+
 fn is_word(text: &str, also: impl Fn(char) -> bool) -> bool {
     !text.is_empty() && text.len() <= 64 && text.chars().all(|c| c.is_ascii_digit() || also(c))
 }
@@ -397,6 +550,8 @@ fn settle(home: &mut PathBuf) -> std::result::Result<(), String> {
 #[serde(default, deny_unknown_fields)]
 pub struct Project {
     pub deny_providers: Vec<String>,
+    /// Machines this code may not be sent to; `*` for all of them.
+    pub deny_machines: Vec<String>,
 }
 
 impl Project {
@@ -421,6 +576,7 @@ impl Project {
                         }
                     }
                     all.deny_providers.extend(found.deny_providers);
+                    all.deny_machines.extend(found.deny_machines);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(wrong(e.to_string())),
@@ -430,6 +586,11 @@ impl Project {
             }
         }
         Ok(all)
+    }
+
+    /// Whether the code may not go to this machine.
+    pub fn bars(&self, machine: &str) -> bool {
+        self.deny_machines.iter().any(|m| m == "*" || m == machine)
     }
 
     /// Whether the code may not go to this model, whatever the account. Pi reaches some vendors whose

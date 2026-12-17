@@ -84,12 +84,14 @@ Ask in plain words; the agent finds and uses the right tool itself:
   the background and goes on when there is something to do. Needs [`gh`](https://cli.github.com), logged in.
 - "Undo what you just did", "take out only Claude's patch": that change goes, and
   everything done since stays.
+- "Run the benchmark on the lab server", "submit this with 2 GPUs where I need not wait long",
+  "how is my job?": on [computers you registered](docs/machines.md), within limits you set.
 - "Continue in a new session", "continue with another model": it writes a short
   brief and takes its running agents along. `/resume` goes back.
 
 Long builds and tests can run in the background: Pi's own `bash` gets a parameter
 for it. They stop when Pi quits, so a training of days belongs in a process of its
-own or on the cluster. If another extension replaces `bash` later than at the start, for example
+own or [on the cluster](docs/machines.md#slurm). If another extension replaces `bash` later than at the start, for example
 a sandbox with a command of its own, it must be loaded before OMS, or OMS's `bash`
 stays in use outside the sandbox. `bash = false` in the [settings](docs/providers.md#settings)
 leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
@@ -123,6 +125,9 @@ oms-v2 run --dry-run --action review x              # who would run, and why
 oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms-v2 agents | watch | result ID [--patch] | cancel ID
 oms-v2 ci                                           # waits for GitHub's checks of this commit
+oms-v2 on lab [--submit] -- make bench              # on another computer of yours, on the code as it is here
+oms-v2 machines [NAME] | attach ID                  # those computers; what was started there
+oms-v2 bench NAME --metric M -- make bench          # records M with the code, compares it with earlier runs
 ```
 
 A write run works in a disposable copy and returns a patch. Nothing is applied
@@ -138,4 +143,4 @@ end of the plan if the account could pay beyond it. That is a safety margin, not
 a guarantee: [Providers](docs/providers.md) says what each CLI allows, and how to
 be stricter.
 
-More: [architecture](docs/architecture.md) · [evaluation](docs/evaluation.md) · [development](docs/development.md)
+More: [other computers](docs/machines.md) · [architecture](docs/architecture.md) · [evaluation](docs/evaluation.md) · [development](docs/development.md)

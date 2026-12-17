@@ -7,7 +7,7 @@ import { Consent } from "../src/consent.ts";
 import { report } from "../src/format.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
-import { type Rig, onGitHub, rig, until } from "./rig.ts";
+import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
 const alive = (pid: string) => /^[^Z]/.test(spawnSync("ps", ["-o", "stat=", "-p", pid]).stdout.toString().trim());
@@ -671,6 +671,29 @@ run("Git counts go on after a change of mode while a reading was due", async (r)
 	writeFileSync(join(r.repo, "a.txt"), "changed\n");
 	await r.emit("tool_execution_end", { toolCallId: "t", toolName: "bash" });
 	await until("the change", () => /±1 file/.test(text()));
+});
+
+run("a job on a cluster is seen without asking, and oms_status says how to send one", async (r) => {
+	const told = async () => body(await r.tool("oms_status", {}));
+	assert.doesNotMatch(await told(), /Other computers/, "nothing is said where nothing is registered");
+	onCluster(r);
+	await r.replace("reload", "session-1");
+	const { text, up } = tui(r);
+	await r.emit("session_start");
+	await until("the widget", up);
+	const command = "oms-v2 on lab --submit -- --gpus=1 --time=1:00:00 job.sh";
+	await r.emit("tool_execution_start", { toolCallId: "a", toolName: "bash", args: { command } });
+	const said = execFileSync(binary, command.split(" ").slice(1), { cwd: r.repo, stdio: "pipe" }).toString();
+	assert.match(said, /^submitted to lab as job 101;/);
+	await r.emit("tool_execution_end", { toolCallId: "a", toolName: "bash" });
+	await until("the job", () => /○ lab job 101 pending 1 GPU \d+s/.test(text()));
+	const state = await told();
+	assert.match(state, /\nOther computers \(`oms-v2 on NAME -- COMMAND`[^]*\n {2}lab: development; available \(seen \d+s ago\); jobs up to 2 GPUs and 4 h each, 4 at once\nStarted there, newest first:\n {2}m\w+ on lab: job 101, PENDING; seen \d+s ago; commit \w{8}: --gpus=1 --time=1:00:00 job\.sh\nLeft of each plan:/);
+	const looks = () => readFileSync(join(r.home, "far/slurm/calls"), "utf8").split("squeue").length - 1;
+	const before = looks();
+	await r.emit("agent_settled", {});
+	await told();
+	assert.equal(looks(), before, "a look is shared for a while");
 });
 
 run("the HUD follows the checks of the commit here, and hears of a push", async (r) => {

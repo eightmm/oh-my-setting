@@ -1,11 +1,11 @@
 //! Worker lifecycle: admission, routing, execution, fallback, cancellation and
 //! recovery. Pi and the CLI are both thin callers of [`Manager`].
 use crate::{
-    billing,
+    billing, cache,
     config::{Config, Login, OnExhausted, Paths, Project},
     history::{self, History},
     process::{self, End, Spec},
-    provider::{Billing, Event, Job, Kind, Status, classify},
+    provider::{Auth, Billing, Event, Job, Kind, Status, classify},
     quota::Overage,
     routing::{self, Choice, Plan, Want},
     scrub,
@@ -246,24 +246,61 @@ impl Manager {
                 // Callers that waited for the same probe share it.
                 && (!refresh || s.checked_at > asked)
         };
+        // A run that ended left its provider's limits changed (`checked_at` 0): ask anew.
+        let stale = slot.as_ref().is_some_and(|s| s.checked_at == 0);
         let mut status = match slot.take().filter(fresh) {
             Some(status) => status,
-            None => {
-                let mut status = Kind::probe(login, &self.cfg, &self.paths).await;
-                status.read = Some(std::time::Instant::now());
-                let said = [
-                    &mut status.version,
-                    &mut status.plan,
-                    &mut status.auth_method,
-                ];
-                for text in said.into_iter().flatten().chain(&mut status.notes) {
-                    *text = scrub::redact(text).into_owned();
-                }
-                status
-            }
+            None => self.read(login, refresh || stale).await,
         };
         status.state = billing::state(&self.cfg, &status);
         *slot = Some(status.clone());
+        status
+    }
+
+    /// A new reading, or the one another session of this user took less than
+    /// `STATUS_TTL` ago for the same login, program and settings. `ask` reads at
+    /// once, and so for every session that asks at that moment.
+    async fn read(&self, login: &Login, ask: bool) -> Status {
+        let probe = async || {
+            let mut status = Kind::probe(login, &self.cfg, &self.paths).await;
+            let said = [
+                &mut status.version,
+                &mut status.plan,
+                &mut status.auth_method,
+            ];
+            for text in said.into_iter().flatten().chain(&mut status.notes) {
+                *text = scrub::redact(text).into_owned();
+                // No address is kept in a file.
+                if text.contains('@') {
+                    *text = "an address in this note was left out".into();
+                }
+            }
+            status
+        };
+        // Only a settled subscription login is taken from another session for minutes;
+        // a login that is missing, metered or unclear may be changed any moment.
+        let fresh = |s: &Status, age: i64| {
+            let settled = s.auth == Auth::Ok && s.billing == Billing::Subscription;
+            age <= if settled { STATUS_TTL } else { 15 }
+        };
+        // Only a core that serves a session shares; a command asks the CLIs itself.
+        let key = billing::probe_key(&self.cfg, login).filter(|_| self.notices.is_some());
+        let name = key.map(|k| cache::name("provider", &[&k]));
+        let shared = match &name {
+            Some(name) => {
+                cache::shared(&self.store, name, ask, fresh, async |_| Ok(probe().await)).await
+            }
+            None => Err(Failure::invalid("not shared")),
+        };
+        let mut status = match shared {
+            Ok(mut got) if got.error.is_none() && got.value.is_some() => {
+                let mut status = got.value.take().expect("checked");
+                status.read = Instant::now().checked_sub(got.tried_ago());
+                return status;
+            }
+            _ => probe().await,
+        };
+        status.read = Some(Instant::now());
         status
     }
 

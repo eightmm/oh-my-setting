@@ -26,8 +26,10 @@ macro_rules! say {
     }};
 }
 
+mod bench;
 mod ci;
 mod doctor;
+mod on;
 mod pane;
 mod session;
 
@@ -98,6 +100,53 @@ enum Command {
         /// Seconds between two looks.
         #[arg(long, value_name = "SECONDS", default_value_t = 30, hide = true)]
         every: u64,
+    },
+    /// Run a command on one of your machines, on a copy of this project as it is now.
+    ///
+    /// Ends with the command's own exit code. The command goes on if the connection
+    /// breaks or this one is stopped.
+    On {
+        machine: String,
+        /// Run in this directory there, as it is, instead of on a copy of this project.
+        #[arg(long = "in", value_name = "DIRECTORY")]
+        within: Option<String>,
+        /// Submit it as a Slurm job: what follows is what `sbatch` gets. `attach` waits for it.
+        #[arg(long)]
+        submit: bool,
+        /// Submit although the same job waits or runs already.
+        #[arg(long, requires = "submit")]
+        again: bool,
+        /// One argument is a line for the shell there; several are a program's own.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Return to a command on another machine: its output from the start, until it ends.
+    Attach {
+        id: String,
+        /// Bring these files of its directory here instead; patterns work.
+        #[arg(long, value_name = "PATH", conflicts_with = "stop")]
+        get: Vec<String>,
+        /// End it instead.
+        #[arg(long)]
+        stop: bool,
+        /// Drop its record here. There nothing changes: it goes on if it runs.
+        #[arg(long, conflicts_with_all = ["get", "stop"])]
+        forget: bool,
+        /// Seconds between two looks at a job.
+        #[arg(long, value_name = "SECONDS", default_value_t = 60, hide = true)]
+        every: i64,
+    },
+    /// Tie a measured number to the code that gave it, and compare it with earlier ones.
+    ///
+    /// `bench NAME --metric M -- COMMAND` runs it here and reads the last number after
+    /// M in its output; with `--from ID` it reads a finished command or job on another
+    /// machine. `bench NAME` lists the records, `bench` the benchmarks. It ends with
+    /// the command's exit code, or 1 if it gave no number.
+    Bench(bench::Bench),
+    /// Your other machines, and the commands that run there.
+    Machines {
+        /// Connect to this one now and say what it has, also of GPUs.
+        name: Option<String>,
     },
     /// The sessions that go on here, the last used first.
     Sessions,
@@ -253,9 +302,23 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             () = stop_signal() => Ok(ExitCode::from(130)),
         };
     }
+    if let Command::Bench(args) = command {
+        // Dropped, it ends the command that runs here.
+        return tokio::select! {
+            done = bench::run(args, json) => done,
+            () = stop_signal() => Ok(ExitCode::from(130)),
+        };
+    }
     if let Command::Sessions = command {
         sessions(json);
         return Ok(ExitCode::SUCCESS);
+    }
+    if let Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } = command {
+        // Dropped, it closes the connection. What runs there goes on.
+        return tokio::select! {
+            done = on::run(command, json) => done,
+            () = stop_signal() => Ok(ExitCode::from(130)),
+        };
     }
     let manager = Manager::open(None)?;
     let (_, settled) = manager.recover()?;
@@ -266,6 +329,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         | Command::Pane { .. }
         | Command::Cli { .. }
         | Command::Ci { .. }
+        | Command::Bench(_)
+        | Command::On { .. }
+        | Command::Attach { .. }
+        | Command::Machines { .. }
         | Command::Sessions => {
             unreachable!("handled above")
         }

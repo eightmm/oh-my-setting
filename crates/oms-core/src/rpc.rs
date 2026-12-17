@@ -1,8 +1,9 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, digest, github,
+    PROTOCOL_VERSION, VERSION, digest, github, machines,
     process::Lines,
+    remote,
     runs::{Manager, Notice},
     store::{PAGE, PART},
     types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
@@ -35,6 +36,7 @@ pub const METHODS: &[&str] = &[
     "workspace.changes",
     "workspace.status",
     "github.status",
+    "machines.status",
     "history.list",
     "history.record",
     "history.show",
@@ -439,6 +441,19 @@ impl Server {
                     "reading": {"observed_at": r.observed_at, "value": r.value, "error": r.error},
                     "again_secs": again
                 })
+            }
+            "machines.status" => {
+                let p: Hosted = parse(params)?;
+                let (store, cfg) = (&manager.store, &manager.cfg);
+                let project = workspace::project(Path::new(&p.cwd)).await;
+                let project = project.map_or(String::new(), |(name, _)| name);
+                if cfg.machines.is_empty() {
+                    return Ok(json!({"machines": [], "work": [], "again_secs": null}));
+                }
+                let (work, again) = remote::work(store, cfg, &project, p.refresh).await;
+                let started = work.iter().map(|r| r.machine.clone()).collect();
+                let all = machines::list(store, cfg, Some(&project), &started).await;
+                json!({"machines": all, "work": work, "again_secs": again})
             }
             "history.list" => {
                 let p: Place = parse(params)?;

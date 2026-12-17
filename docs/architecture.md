@@ -189,11 +189,29 @@ quoted, with their role in the repository. It never pushes,
 answers, reruns or merges. After a push the result of `bash` names this command; before
 that no prompt mentions it.
 
+## Other computers
+
+What they do for you is in [machines.md](machines.md). `remote.rs` runs one script, `remote.sh`,
+through your `ssh`; there is no daemon and nothing to install on the other side. Each
+connection starts with words behind a random mark, so a login banner cannot pass for an
+answer, and each ends with a word that says how. Without that word nothing is concluded.
+A run is a directory there, made by whoever comes first: the start, or the first look for it, which then marks it as never
+started. So a start that arrives late cannot run twice. The command has a process group of its own and writes
+output and exit code to files; `on` follows those files.
+
+`slurm.rs` reads the programs' own fields with a separator no name contains, and counts a line
+it cannot read as unknown. Jobs are known by machine and number. What a look finds is kept in
+the run's record, so every display shows the last known state and its age. All sessions share one
+look per machine (`cache.rs`).
+
 ## State
 
 `~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `result.md`,
 `transcript.txt` and `change.patch`. The 200 runs that ended last stay. `cache/` holds
-the last answers of GitHub. There is no database and no other copy of this data; V1
+the last answers of GitHub, of clusters and of provider logins, `remote/` a record of each command started
+elsewhere (the last 200; none that still runs is dropped), `machines/` how the last
+connection to each went, `bench/` one file per project with the last 1000 measured numbers
+and the code each came from. There is no database and no other copy of this data; V1
 files are never read.
 
 `history/` lists the last 50 changes per repository: what each turn, undo or
@@ -264,6 +282,8 @@ field changes meaning.
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since` | `tree` of the files now, `files` that differ from `since` |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
+| `github.status` | `cwd`, `refresh` | the `reading` for the commit here, in how many seconds it is worth asking again |
+| `machines.status` | `cwd`, `refresh` | `machines`, the `work` of this project there, `again_secs` |
 | `history.list` | `cwd` | `root`, `entries`, newest first |
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |

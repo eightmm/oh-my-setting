@@ -1,20 +1,24 @@
 //! Collaboration core shared by every harness adapter. It runs official agent
 //! CLIs as supervised workers; it owns no LLM loop, credential or chat history.
 
+pub mod bench;
 pub mod billing;
 pub mod cache;
 pub mod config;
 pub mod digest;
 pub mod github;
 pub mod history;
+pub mod machines;
 pub mod patches;
 pub mod process;
 pub mod provider;
 pub mod quota;
+pub mod remote;
 pub mod routing;
 pub mod rpc;
 pub mod runs;
 pub mod scrub;
+pub mod slurm;
 pub mod store;
 pub mod types;
 pub mod workspace;

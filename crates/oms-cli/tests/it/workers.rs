@@ -12,10 +12,10 @@ use std::{
 fn kind(run: &Value) -> &str {
     run["error"]["kind"].as_str().unwrap_or("none")
 }
-fn contract() -> Value {
+pub fn contract() -> Value {
     serde_json::from_str(include_str!("../../../../tests/fixtures/protocol.json")).unwrap()
 }
-fn keys(value: &Value) -> BTreeSet<String> {
+pub fn keys(value: &Value) -> BTreeSet<String> {
     value
         .as_object()
         .expect("an object")
@@ -23,7 +23,7 @@ fn keys(value: &Value) -> BTreeSet<String> {
         .cloned()
         .collect()
 }
-fn names(value: &Value) -> BTreeSet<String> {
+pub fn names(value: &Value) -> BTreeSet<String> {
     let list = value.as_array().unwrap().iter();
     list.map(|v| v.as_str().unwrap().to_string()).collect()
 }
@@ -69,6 +69,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ("agent.verdict", judged),
         ("workspace.status", json!({"cwd": cwd})),
         ("github.status", json!({"cwd": cwd})),
+        ("machines.status", json!({"cwd": cwd})),
         ("output.digest", json!({"text": "x"})),
         ("history.list", json!({"cwd": cwd})),
         ("history.show", change.clone()),
