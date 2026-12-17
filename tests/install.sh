@@ -7,7 +7,7 @@ home=$(mktemp -d)
 trap 'rm -rf "$home"' EXIT
 # `set -e` ignores a failing `!` and the left side of `&&`.
 refute() { if "$@"; then echo "unexpected success: $*" >&2; exit 1; fi; }
-unset "${!XDG_@}" "${!OMS_V2@}"
+unset "${!XDG_@}" "${!OMS_V2@}" "${!PI_@}"
 export HOME=$home PATH="$home/.local/bin:$root/extensions/pi/node_modules/.bin:$PATH"
 
 mkdir -p "$home/.local/bin" "$home/.local/share/oms"
@@ -36,7 +36,7 @@ pi install npm:pi-mobile@0.3.0 >/dev/null
 node -e 'const f=process.argv[1],j=require(f);j.keep="me";require("fs").writeFileSync(f,JSON.stringify(j))' "$settings"
 out=$(scripts/install.sh --with lsp --with mobile)
 grep -q '^lsp: installed npm:@ian-pascoe/pi-lsp@0.15.6$' <<<"$out"
-grep -q '^mobile: you already have npm:pi-mobile@0.3.0; left alone$' <<<"$out"
+grep -q '^mobile: npm:pi-mobile@0.3.0 is yours; left alone$' <<<"$out"
 [ "$(cat "$owned")" = npm:@ian-pascoe/pi-lsp@0.15.6 ]
 grep -q '"keep": "me"' "$settings"
 n=$(installs)
@@ -44,12 +44,20 @@ grep -q '^lsp: already installed' < <(scripts/install.sh --with lsp)
 [ "$(installs)" = "$n" ]
 grep -q 'not installed by this script' < <(scripts/install.sh --without mobile)
 grep -q pi-mobile@0.3.0 "$settings"
+# The user's entry is found however Pi would read it, and wherever Pi looks.
+for theirs in 'npm: pi-mobile@0.3.0' npm:pi-mobile@https://example.invalid/a.tgz npm:pi-mobile; do
+    mkdir -p "$home/else"
+    echo "{\"packages\":[{\"source\":\"$theirs\",\"skills\":[]}]}" >"$home/else/settings.json"
+    cp "$home/else/settings.json" "$home/before"
+    grep -qxF "mobile: $theirs is yours; left alone" < <(PI_CODING_AGENT_DIR='~/else' scripts/install.sh --with mobile)
+    cmp "$home/else/settings.json" "$home/before"
+done
 # One package that Pi cannot load goes again; the other stays; the exit code tells.
 pi remove npm:pi-mobile >/dev/null
 scripts/install.sh --without lsp >/dev/null
 echo @ian-pascoe/pi-lsp >"$home/npm.broken"
 out=$(scripts/install.sh --with lsp --with mobile) && exit 1
-grep -q '^lsp: Pi could not load it, so it was removed again' <<<"$out"
+grep -q '^lsp: not installed: .*boom' <<<"$out"
 refute grep -q pi-lsp "$settings"
 [ "$(cat "$owned")" = npm:pi-mobile@0.4.0 ]
 [ -z "$(pi --help --offline 2>&1 >/dev/null | grep 'Failed to load')" ]
@@ -60,13 +68,45 @@ touch "$home/npm.fail"
 pi remove npm:pi-mobile >/dev/null
 cp "$settings" "$home/before"
 out=$(scripts/install.sh --with mobile) && exit 1
-grep -q '^mobile: not installed; settings unchanged' <<<"$out"
+grep -q '^mobile: not installed: ' <<<"$out"
+grep -q 'network request failed' <<<"$out"
 cmp "$settings" "$home/before"
+refute grep -q pi-mobile "$owned"
 rm "$home/npm.fail"
+# Settings that cannot be written: nothing is downloaded or deleted.
+n=$(installs)
+chmod 444 "$settings"
+out=$(scripts/install.sh --with mobile --without lsp) && exit 1
+[ "$(grep -c 'settings.json is read-only; left alone' <<<"$out")" = 2 ]
+[ "$(installs)" = "$n" ]
+chmod 644 "$settings"
+# An older pin of ours is upgraded; a run that stopped in the middle is still ours.
+pi install npm:pi-mobile@0.3.0 >/dev/null
+echo npm:pi-mobile@0.3.0 >>"$owned"
+echo pi-mobile@0.4.0 >"$home/npm.broken"
+out=$(scripts/install.sh --with mobile) && exit 1
+grep -q '^mobile: not installed, npm:pi-mobile@0.3.0 stays: .*boom' <<<"$out"
+grep -qx npm:pi-mobile@0.3.0 "$owned"
+# The old one cannot be had again either: Pi must still start.
+echo pi-mobile@0.3.0 >"$home/npm.fail"
+out=$(scripts/install.sh --with mobile) && exit 1
+grep -q '^mobile: not installed: .*boom' <<<"$out"
+refute grep -q pi-mobile "$settings" "$owned"
+rm "$home/npm.broken" "$home/npm.fail"
+pi install npm:pi-mobile@0.3.0 >/dev/null
+echo npm:pi-mobile@0.3.0 >>"$owned"
+grep -q '^mobile: upgraded from npm:pi-mobile@0.3.0 to npm:pi-mobile@0.4.0$' < <(scripts/install.sh --with mobile)
+scripts/install.sh --without mobile >/dev/null
+touch "$home/npm.kill"
+refute setsid scripts/install.sh --with mobile >/dev/null 2>&1
+rm "$home/npm.kill"
+grep -q '^mobile: removed npm:pi-mobile' < <(scripts/install.sh --without mobile)
+refute test -e "$home/.pi/agent/npm/node_modules/pi-mobile"
+refute grep -q pi-mobile "$owned"
 # What the user changed is not ours to remove.
 scripts/install.sh --with mobile >/dev/null
 sed -i 's/pi-lsp@0.15.6/pi-lsp@0.15.5/' "$settings"
-grep -q 'you changed it to npm:@ian-pascoe/pi-lsp@0.15.5; left alone' < <(scripts/install.sh --without lsp)
+grep -q 'npm:@ian-pascoe/pi-lsp@0.15.5 is yours; left alone' < <(scripts/install.sh --without lsp)
 sed -i 's/pi-lsp@0.15.5/pi-lsp@0.15.6/' "$settings"
 grep -q '^lsp: removed' < <(scripts/install.sh --without lsp)
 refute grep -q pi-lsp "$settings"

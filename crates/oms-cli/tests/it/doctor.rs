@@ -30,8 +30,8 @@ fn rigged() -> Rig {
         &rig,
         "pi",
         r#"case "$*" in
---version) echo 1.10.0 ;;
-"--help --offline") [ ! -f "$HOME/pi.broken" ] || echo 'Error: Failed to load extension "x": boom' >&2 ;;
+--version) cat "$HOME/pi.version" 2>/dev/null || echo 1.10.0 ;;
+"--help --offline") [ ! -f "$HOME/pi.silent" ] || exit 1; [ ! -f "$HOME/pi.broken" ] || echo 'Error: Failed to load extension "x": boom' >&2 ;;
 esac"#,
     );
     stub(&rig, "tmux", "echo tmux 3.4");
@@ -44,7 +44,7 @@ esac"#,
         "gh",
         r#"case "$*" in
 --version) echo gh version 2.108.0 ;;
-"auth token") echo gho_NotForTheScreen99 ;;
+"auth token") [ -f "$HOME/gh.out" ] && exit 1; echo gho_NotForTheScreen99 ;;
 esac"#,
     );
     stub(
@@ -110,8 +110,9 @@ fn doctor_names_what_runs_beside_oms_and_keeps_secrets_off_the_screen() {
     };
     seen("Pi ", &["ready", "1.10.0"]);
     seen("Pi extensions", &["ready"]);
-    seen("OMS extension", &["ready", env!("CARGO_PKG_VERSION")]);
-    seen("OMS protocol", &["ready", "2"]);
+    // The version is longer than the others and still stands apart from the note.
+    let version = concat!(" ", env!("CARGO_PKG_VERSION"), " protocol 2");
+    seen("OMS extension", &["ready", version]);
     seen("Pi lsp", &["ready", "0.15.6", "installed by OMS"]);
     seen(
         "Pi mobile",
@@ -162,9 +163,10 @@ fn doctor_says_what_is_wrong_and_never_fails_for_a_missing_tool() {
     );
     let all = lines(&rig);
     assert!(line(&all, "Pi extensions").contains("conflict"));
+    assert!(line(&all, "Pi extensions").contains("Pi does not start"));
     assert!(line(&all, "Pi extensions").contains("boom"));
-    assert!(line(&all, "OMS protocol").contains("the extension speaks 1"));
-    assert!(line(&all, "OMS extension").contains("not configured"));
+    assert!(line(&all, "OMS extension").contains("unsupported version"));
+    assert!(line(&all, "OMS extension").contains("protocol 1; oms-v2 is"));
     assert!(line(&all, "Pi lsp").contains("available"));
     assert!(
         line(&all, "Pi mobile").contains("0.4.0"),
@@ -175,11 +177,51 @@ fn doctor_says_what_is_wrong_and_never_fails_for_a_missing_tool() {
 }
 
 #[test]
+fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
+    let mut rig = rigged();
+    let share = rig
+        .home
+        .join(".local/share/oms-v2/pi")
+        .display()
+        .to_string();
+    rig.put("gh.out", "");
+    rig.put("pi.silent", "");
+    let off = format!(
+        r#"{{"packages":[{{"source":"{share}","extensions":[]}},"npm: pi-mobile@https://example.invalid/a.tgz"]}}"#
+    );
+    rig.put(".pi/agent/settings.json", &off);
+    let all = lines(&rig);
+    assert!(line(&all, "OMS extension").contains("disabled"));
+    assert!(line(&all, "Pi mobile").contains("yours"));
+    assert!(line(&all, "Pi extensions").contains("does not answer"));
+    assert!(line(&all, "gh").contains("login required"));
+
+    rig.put(".pi/agent/settings.json", "{ // mine\n}");
+    rig.put("pi.version", "1.9.12");
+    let all = lines(&rig);
+    assert!(line(&all, "Pi settings").contains("cannot read settings.json"));
+    assert!(line(&all, "Pi ").contains("unsupported version"));
+    assert!(!all.iter().any(|l| l.contains("install it: scripts")));
+
+    rig.put(
+        "else/settings.json",
+        r#"{"packages":["npm:pi-mobile@1.0.0"]}"#,
+    );
+    rig.env
+        .push(("PI_CODING_AGENT_DIR".into(), "~/else".into()));
+    assert!(line(&lines(&rig), "Pi mobile").contains("its files are missing"));
+}
+
+#[test]
 fn a_probe_that_hangs_does_not_hang_doctor() {
     let rig = rigged();
     stub(&rig, "ssh", "sleep 60");
+    stub(&rig, "gh", "sleep 60");
     let start = Instant::now();
     let all = lines(&rig);
     assert!(start.elapsed().as_secs() < 20);
     assert!(line(&all, "ssh").contains("does not answer"));
+    assert!(line(&all, "gh").contains("does not answer"));
+    let probes = fs::read_to_string(rig.home.join("probes")).unwrap();
+    assert!(!probes.contains("gh auth token"), "asked again: {probes}");
 }

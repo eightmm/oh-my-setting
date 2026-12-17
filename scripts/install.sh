@@ -20,9 +20,10 @@ Alone, --with and --without only handle packages of an installed oms-v2; with
 yourself, in any version, is never replaced or removed. Packages, each pinned:
   lsp     language servers (starts none until `lsp` is set in Pi's settings;
           adds about 7,000 characters of tool descriptions to every session)
-  mobile  Pi on the phone (off until you run /remote, whose first run starts
-          `tailscale serve` unless `tailscale` is false in
-          ~/.pi/agent/pi-mobile/config.json; for a machine with one user)
+  mobile  Pi on the phone, for a machine with one user. Off until /remote, which
+          stays on for every later session and starts `tailscale serve` unless
+          `tailscale` is false in ~/.pi/agent/pi-mobile/config.json; removing
+          the package does not end that serve
 TEXT
 }
 
@@ -31,6 +32,7 @@ bin=$HOME/.local/bin/oms-v2
 share=${XDG_DATA_HOME:-$HOME/.local/share}/oms-v2
 state=${XDG_STATE_HOME:-$HOME/.local/state}/oms-v2
 agent=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
+agent=${agent/#"~/"/"$HOME/"} # as Pi does
 owned=$state/packages # one line per source string this script added to Pi
 ops=()
 register=0 uninstall=0 built=
@@ -57,8 +59,8 @@ done
 [ "$uninstall" = 0 ] || [ ${#ops[@]} = 0 ] || { usage >&2; exit 2; }
 
 failed=0
-# Source strings in settings.json that name npm package $1 in any version.
-# Exit 3 when the file is not valid JSON.
+# Source strings in settings.json that name npm package $1 in any version, read
+# as Pi reads them. Exit 3 when the file is not valid JSON.
 listed() {
     node -e '
 const [file, name] = process.argv.slice(1);
@@ -67,11 +69,12 @@ try { json = JSON.parse(require("fs").readFileSync(file, "utf8")); }
 catch (e) { if (e.code !== "ENOENT") process.exit(3); }
 for (const p of json.packages ?? []) {
     const src = typeof p === "string" ? p : p?.source;
-    if (typeof src === "string" && src.startsWith("npm:") && src.slice(4).replace(/(?<=.)@[^@\/]*$/, "") === name) console.log(src);
-}' "$agent/settings.json" "$1"
+    if (typeof src === "string" && src.startsWith("npm:") && src.slice(4).trim().match(/^@?[^@]+/)?.[0] === name) console.log(src);
+}' "$agent/settings.json" "${1#npm:}"
 }
 broken() { pi --help --offline 2>&1 >/dev/null </dev/null | grep 'Failed to load extension' || true; }
-record() { # replace the line of npm:NAME by SOURCE, or drop it: record NAME [SOURCE]
+quiet() { NPM_CONFIG_IGNORE_SCRIPTS=true pi "$@" >/dev/null 2>&1 </dev/null || true; }
+record() { # the sources of npm:NAME that are ours, none to forget it: record npm:NAME [LINES]
     local keep
     mkdir -p "$state"
     keep=$(grep -vF -- "$1@" "$owned" 2>/dev/null || true)
@@ -79,54 +82,53 @@ record() { # replace the line of npm:NAME by SOURCE, or drop it: record NAME [SO
     if [ -s "$owned.new" ]; then mv "$owned.new" "$owned"; else rm -f "$owned.new" "$owned"; fi
 }
 # Settings say what exists; $owned says what is ours.
-package() { # add|drop SOURCE LABEL
-    local act=$1 src=$2 label=$3 name have mine before log back
-    name=${src#npm:}; name=${name%@*}
-    mine=$(grep -F -- "npm:$name@" "$owned" 2>/dev/null || true)
+package() { # with|without SOURCE LABEL
+    local act=$1 src=$2 label=$3 name=${2%@*} have mine before log why
+    mine=$(grep -F -- "$name@" "$owned" 2>/dev/null || true)
     have=$(listed "$name") || { echo "$label: settings.json is not valid JSON; left alone"; failed=1; return; }
-    if [ "$act" = drop ]; then
-        if [ -z "$mine" ]; then echo "$label: not installed by this script; left alone"; return; fi
-        if [ -n "$have" ] && [ "$have" != "$mine" ]; then echo "$label: you changed it to $have; left alone"; return; fi
-        [ -z "$have" ] || pi remove "npm:$name" >/dev/null 2>&1 </dev/null || true
-        if [ -n "$(listed "$name")" ]; then echo "$label: could not remove $mine"; failed=1; return; fi
-        record "npm:$name"; echo "$label: removed $mine"; return
+    if [ "$act" = without ] && [ -z "$mine" ]; then echo "$label: not installed by this script; left alone"; return; fi
+    if [ -n "$have" ] && ! grep -qxF -- "$have" <<<"$mine"; then echo "$label: $have is yours; left alone"; return; fi
+    if [ "$act" = with ] && [ "$have" = "$src" ]; then echo "$label: already installed ($src)"; return; fi
+    if [ -e "$agent/settings.json" ] && [ ! -w "$agent/settings.json" ]; then
+        echo "$label: settings.json is read-only; left alone"; failed=1; return
     fi
-    if [ -n "$have" ] && [ "$have" != "$mine" ]; then echo "$label: you already have $have; left alone"; return; fi
-    if [ "$have" = "$src" ]; then echo "$label: already installed ($src)"; return; fi
+    if [ "$act" = without ]; then
+        quiet remove "$name"
+        if [ -n "$(listed "$name")" ]; then echo "$label: could not remove $have"; failed=1; return; fi
+        record "$name"; echo "$label: removed ${have:-$name}"; return
+    fi
     before=$(broken)
+    # Ours from here on, so an interrupted run can be repeated or taken back.
+    record "$name" "${have:+$have$'\n'}$src"
     log=$(NPM_CONFIG_IGNORE_SCRIPTS=true pi install "$src" --no-approve 2>&1 </dev/null) || true
-    if [ "$(listed "$name")" != "$src" ]; then
-        echo "$label: not installed; settings unchanged. ${log##*$'\n'}"; failed=1; return
+    if [ "$(listed "$name")" = "$src" ]; then
+        why=$(comm -13 <(sort <<<"$before") <(sort <<<"$(broken)"))
+        why=${why%%$'\n'*}
+    else
+        why=$(grep -m 3 '^npm error' <<<"$log" || tail -n 1 <<<"$log")
+        why=${why:-pi install failed}
     fi
-    if [ -n "$(comm -13 <(sort <<<"$before") <(sort <<<"$(broken)"))" ]; then
-        pi remove "npm:$name" >/dev/null 2>&1 </dev/null || true
-        # An upgrade that fails to load goes back to the old pin.
-        if [ -n "$mine" ] && NPM_CONFIG_IGNORE_SCRIPTS=true pi install "$mine" --no-approve >/dev/null 2>&1 </dev/null; then
-            back=" (back to $mine)"
-        else
-            record "npm:$name"
-        fi
-        echo "$label: Pi could not load it, so it was removed again${back-}"; failed=1; return
+    if [ -n "$why" ]; then # back to what was there
+        [ -z "$have" ] || quiet install "$have" --no-approve
+        # Nothing to go back to, or it is gone: a Pi that starts comes first.
+        case $(listed "$name") in "" | "$src") quiet remove "$name" ;; esac
+        have=$(listed "$name") || true
+        record "$name" "$have"
+        echo "$label: not installed${have:+, $have stays}: $why"; failed=1; return
     fi
-    record "npm:$name" "$src"
-    if [ -n "$mine" ]; then echo "$label: upgraded from $mine to $src"; else echo "$label: installed $src"; fi
+    record "$name" "$src"
+    if [ -n "$have" ]; then echo "$label: upgraded from $have to $src"; else echo "$label: installed $src"; fi
 }
-# Runs the --with and --without of the command line, then `--uninstall`'s drops.
-packages() {
+packages() { # runs the --with and --without of the command line
     local op
     command -v pi >/dev/null && command -v node >/dev/null || { echo "packages need pi and node on PATH" >&2; exit 1; }
-    for op in "$@"; do
-        case $op in
-        with:*) package add "$(pin "${op#*:}")" "${op#*:}" ;;
-        without:*) package drop "$(pin "${op#*:}")" "${op#*:}" ;;
-        esac
-    done
+    for op in "$@"; do package "${op%%:*}" "$(pin "${op#*:}")" "${op#*:}"; done
 }
 
 if [ "$uninstall" = 1 ]; then
     if [ -s "$owned" ]; then
         if command -v pi >/dev/null && command -v node >/dev/null; then
-            while read -r src; do package drop "$src" "$src"; done <"$owned"
+            while read -r name; do package without "$name@" "$name"; done < <(sed 's/@[^@]*$//' "$owned" | sort -u)
         else
             echo "kept the Pi packages this script installed (no pi or node on PATH): $owned"
         fi

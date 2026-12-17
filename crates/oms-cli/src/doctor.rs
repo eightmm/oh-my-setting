@@ -15,117 +15,91 @@ use std::{
 
 /// The packages `scripts/install.sh --with` installs; a test keeps both in step.
 const PACKAGES: [(&str, &str, &str); 2] = [
-    ("Pi lsp", "lsp", "npm:@ian-pascoe/pi-lsp@0.15.6"),
-    ("Pi mobile", "mobile", "npm:pi-mobile@0.4.0"),
+    ("Pi lsp", "@ian-pascoe/pi-lsp", "0.15.6"),
+    ("Pi mobile", "pi-mobile", "0.4.0"),
 ];
-const MIN_PI: [u32; 3] = [1, 10, 0];
 const LANGUAGE_SERVERS: [&str; 4] = [
     "rust-analyzer",
     "clangd",
     "pyright-langserver",
     "typescript-language-server",
 ];
+const READY: &str = "ready";
+const NOT_INSTALLED: &str = "not installed";
+const NOT_CONFIGURED: &str = "not configured";
+const UNSUPPORTED: &str = "unsupported version";
+const LOGIN: &str = "login required";
 
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub enum State {
-    Ready,
-    Available,
-    NotInstalled,
-    NotConfigured,
-    UnsupportedVersion,
-    LoginRequired,
-    Disabled,
-    Conflict,
-}
-
-impl State {
-    fn word(self) -> &'static str {
-        match self {
-            Self::Ready => "ready",
-            Self::Available => "available",
-            Self::NotInstalled => "not installed",
-            Self::NotConfigured => "not configured",
-            Self::UnsupportedVersion => "unsupported version",
-            Self::LoginRequired => "login required",
-            Self::Disabled => "disabled",
-            Self::Conflict => "conflict",
-        }
-    }
-}
-
-#[derive(Clone)]
 pub struct Tool {
     name: &'static str,
-    state: State,
+    state: &'static str,
     version: Option<String>,
     note: String,
 }
 
 impl Tool {
-    fn new(name: &'static str, state: State, version: Option<&str>, note: &str) -> Self {
+    fn new(name: &'static str, state: &'static str, note: impl Into<String>) -> Self {
         Self {
             name,
             state,
-            version: version.map(Into::into),
+            version: None,
             note: note.into(),
         }
     }
+    fn version(mut self, version: &str) -> Self {
+        self.version = Some(version.into());
+        self
+    }
+    fn turn(mut self, state: &'static str, note: impl Into<String>) -> Self {
+        (self.state, self.note) = (state, note.into());
+        self
+    }
     pub fn line(&self) -> String {
         let version = self.version.as_deref().unwrap_or("");
-        format!(
-            "{:<17} {:<19} {version:<9}{}",
-            self.name,
-            self.state.word(),
-            self.note
-        )
-        .trim_end()
-        .into()
+        let line = format!(
+            "{:<17} {:<19} {version:<13} {}",
+            self.name, self.state, self.note
+        );
+        line.trim_end().into()
     }
     pub fn json(&self) -> Value {
-        json!({"name": self.name, "state": self.state.word(), "version": self.version,
+        json!({"name": self.name, "state": self.state, "version": self.version,
             "note": self.note})
     }
 }
 
 pub async fn tools(paths: &Paths) -> Vec<Tool> {
-    let agent = agent_dir();
-    let (pi, tmux, git, ssh, gh, tailscale, slurm) = tokio::join!(
+    let (mut all, tmux, git, ssh, gh, tailscale, slurm) = tokio::join!(
         pi(),
-        simple(
+        program(
             "tmux",
             "tmux",
-            &["-V"],
+            "-V",
             "install it to keep sessions across disconnects"
         ),
-        simple("git", "git", &["--version"], "install it; workers use git"),
-        simple("ssh", "ssh", &["-V"], ""),
+        program("git", "git", "--version", "install it; workers use git"),
+        program("ssh", "ssh", "-V", ""),
         github(),
         tailscale(),
-        simple("Slurm", "squeue", &["--version"], ""),
+        program("Slurm", "squeue", "--version", ""),
     );
-    let extension = oms_extension(paths, &agent);
-    let packages = packages(paths, &agent);
-    [
-        pi,
-        extension,
-        packages,
-        tmux,
-        git,
-        ssh,
-        gh,
-        tailscale,
-        slurm,
-        language_servers(),
-    ]
-    .concat()
+    let agent = agent_dir();
+    if let Some(listed) = settings(&agent) {
+        all.push(oms_extension(paths, &agent, &listed));
+        all.extend(packages(paths, &agent, &listed));
+    } else {
+        let note = "Pi cannot read settings.json, so it loads no packages";
+        all.push(Tool::new("Pi settings", NOT_CONFIGURED, note));
+    }
+    all.extend([tmux, git, ssh, gh, tailscale, slurm, language_servers()]);
+    all
 }
 
 /// Runs a probe for a few seconds. `None` is a program that is not there; a
 /// program that hangs or fails to start answers with exit code -1.
 async fn probe(program: &str, args: &[&str], secs: u64) -> Option<(i32, String, String)> {
-    let path = find_program(None, program)?;
     let spec = Spec {
-        program: path,
+        program: find_program(None, program)?,
         args: args.iter().map(Into::into).collect(),
         env: process::own_env(),
         merged: false,
@@ -134,292 +108,228 @@ async fn probe(program: &str, args: &[&str], secs: u64) -> Option<(i32, String, 
         hold_stdin: false,
         timeout: Duration::from_secs(secs),
     };
-    Some(match process::capture(spec).await {
-        Ok(answer) => answer,
-        Err(e) => (-1, String::new(), e.to_string()),
-    })
+    let answer = process::capture(spec).await;
+    Some(answer.unwrap_or_else(|e| (-1, String::new(), e.to_string())))
+}
+
+/// A program by its version; `missing` is the note when it is not there.
+async fn program(name: &'static str, program: &str, arg: &str, missing: &str) -> Tool {
+    match probe(program, &[arg], 5).await {
+        None => Tool::new(name, NOT_INSTALLED, missing),
+        Some((0, out, err)) => Tool {
+            version: version_in(&format!("{out} {err}")),
+            ..Tool::new(name, READY, "")
+        },
+        Some(_) => Tool::new(name, NOT_CONFIGURED, "it is there but does not answer"),
+    }
 }
 
 /// The first dotted number in a text, such as `9.6` in `OpenSSH_9.6p1`.
 fn version_in(text: &str) -> Option<String> {
     text.split(|c: char| !c.is_ascii_digit() && c != '.')
         .map(|w| w.trim_matches('.'))
-        .find(|w| w.contains('.') && w.starts_with(|c: char| c.is_ascii_digit()))
+        .find(|w| w.contains('.'))
         .map(Into::into)
 }
 
-fn numbers(version: &str) -> [u32; 3] {
-    let mut parts = version.split('.').map(|p| p.parse().unwrap_or(0));
-    [(); 3].map(|()| parts.next().unwrap_or(0))
-}
-
-async fn simple(name: &'static str, program: &str, args: &[&str], hint: &str) -> Vec<Tool> {
-    let tool = match probe(program, args, 4).await {
-        None => Tool::new(name, State::NotInstalled, None, hint),
-        Some((0, out, err)) => Tool::new(
-            name,
-            State::Ready,
-            version_in(&format!("{out} {err}")).as_deref(),
-            "",
-        ),
-        Some(_) => Tool::new(
-            name,
-            State::NotConfigured,
-            None,
-            "it is there but does not answer",
-        ),
-    };
-    vec![tool]
-}
-
-fn agent_dir() -> PathBuf {
-    std::env::var_os("PI_CODING_AGENT_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".pi/agent")))
-        .unwrap_or_default()
-}
-
 async fn pi() -> Vec<Tool> {
-    let Some((code, out, err)) = probe("pi", &["--version"], 5).await else {
-        let how = "install it: npm install -g @earendil-works/pi-coding-agent";
-        return vec![Tool::new("Pi", State::NotInstalled, None, how)];
-    };
-    let version = version_in(&format!("{out} {err}"));
-    let min = MIN_PI.map(|n| n.to_string()).join(".");
-    let Some(version) = version.filter(|_| code == 0) else {
-        return vec![Tool::new(
-            "Pi",
-            State::NotConfigured,
-            None,
-            "it does not report a version",
-        )];
-    };
-    if numbers(&version) < MIN_PI {
-        let note = format!("OMS needs Pi {min} or newer");
-        return vec![Tool::new(
-            "Pi",
-            State::UnsupportedVersion,
-            Some(&version),
-            &note,
-        )];
+    let how = "install it: npm install -g @earendil-works/pi-coding-agent";
+    let pi = program("Pi", "pi", "--version", how).await;
+    if pi.state != READY {
+        return vec![pi];
     }
-    let ready = Tool::new("Pi", State::Ready, Some(&version), "");
+    let version = pi.version.as_deref().unwrap_or("0");
+    let mut parts = version.split('.').map(|p| p.parse().unwrap_or(0_u32));
+    if (parts.next(), parts.next()) < (Some(1), Some(10)) {
+        return vec![pi.turn(UNSUPPORTED, "OMS needs Pi 1.10 or newer")];
+    }
     // One extension that fails to load stops all of Pi at its start.
-    let (_, _, out) = probe("pi", &["--help", "--offline"], 10)
+    let (code, _, err) = probe("pi", &["--help", "--offline"], 10)
         .await
         .unwrap_or_default();
-    let failed: Vec<_> = out
-        .lines()
-        .filter(|l| l.contains("Failed to load extension"))
-        .collect();
-    let load = match failed.first() {
-        None => Tool::new("Pi extensions", State::Ready, None, "all load"),
-        Some(first) => {
-            let first = scrub::head(&scrub::redact(first), 200).to_string();
-            let note = format!(
-                "{} fail to load and stop Pi at its start: {first}",
-                failed.len()
-            );
-            Tool::new("Pi extensions", State::Conflict, None, &note)
-        }
-    };
-    vec![ready, load]
-}
-
-/// The entries of `packages` in Pi's settings: source, and false when switched off.
-fn settings(agent: &Path) -> Vec<(String, bool)> {
-    let text = std::fs::read_to_string(agent.join("settings.json")).unwrap_or_default();
-    let json: Value = serde_json::from_str(&text).unwrap_or_default();
-    let entries = json["packages"].as_array().into_iter().flatten();
-    entries
-        .filter_map(|e| match e {
-            Value::String(s) => Some((s.clone(), true)),
-            Value::Object(_) => {
-                let off = e["extensions"].as_array().is_some_and(Vec::is_empty);
-                Some((e["source"].as_str()?.into(), !off))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn file_json(path: &Path) -> Value {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    serde_json::from_str(&text).unwrap_or_default()
-}
-
-fn oms_extension(paths: &Paths, agent: &Path) -> Vec<Tool> {
-    let dir = paths.data.join("pi");
-    let manifest = file_json(&dir.join("package.json"));
-    let Some(version) = manifest["version"].as_str() else {
-        let how = "run scripts/install.sh --pi";
-        return vec![Tool::new("OMS extension", State::NotInstalled, None, how)];
-    };
-    let theirs = std::fs::read_to_string(dir.join("src/protocol.ts"))
-        .ok()
-        .and_then(|t| {
-            let rest = t.split("PROTOCOL_VERSION =").nth(1)?;
-            rest.trim()
-                .split(|c: char| !c.is_ascii_digit())
-                .next()?
-                .parse::<u32>()
-                .ok()
-        });
-    let here = std::fs::canonicalize(&dir).ok();
-    let registered = settings(agent)
-        .iter()
-        .any(|(s, _)| here.is_some() && std::fs::canonicalize(agent.join(s)).ok() == here);
-    let extension = if version != VERSION {
-        let note = format!("oms-v2 is {VERSION}; run scripts/install.sh --pi");
-        Tool::new(
-            "OMS extension",
-            State::UnsupportedVersion,
-            Some(version),
-            &note,
-        )
-    } else if !registered {
-        let note = format!("not in Pi's packages; run: pi install {}", dir.display());
-        Tool::new("OMS extension", State::NotConfigured, Some(version), &note)
-    } else {
-        Tool::new("OMS extension", State::Ready, Some(version), "")
-    };
-    let protocol = PROTOCOL_VERSION.to_string();
-    let protocol = match theirs {
-        Some(n) if n != PROTOCOL_VERSION => {
-            let note = format!("the extension speaks {n}; run scripts/install.sh --pi");
+    let failed = err.lines().find(|l| l.contains("Failed to load extension"));
+    let load = match failed {
+        Some(line) => {
+            let line = scrub::redact(line);
+            let line = scrub::head(line.trim_start_matches("Error: "), 400);
             Tool::new(
-                "OMS protocol",
-                State::UnsupportedVersion,
-                Some(&protocol),
-                &note,
+                "Pi extensions",
+                "conflict",
+                format!("Pi does not start: {line}"),
             )
         }
-        _ => Tool::new("OMS protocol", State::Ready, Some(&protocol), ""),
+        None if code == 0 => Tool::new("Pi extensions", READY, "all load"),
+        None => Tool::new(
+            "Pi extensions",
+            NOT_CONFIGURED,
+            "`pi --help` does not answer",
+        ),
     };
-    vec![extension, protocol]
+    vec![pi, load]
 }
 
-fn npm_name(source: &str) -> Option<&str> {
-    let rest = source.strip_prefix("npm:")?;
-    Some(
-        rest.rsplit_once('@')
-            .filter(|(n, _)| !n.is_empty())
-            .map_or(rest, |(n, _)| n),
-    )
+/// Where Pi looks, read as Pi reads it.
+fn agent_dir() -> PathBuf {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    match std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from) {
+        Some(dir) if !dir.as_os_str().is_empty() => match dir.strip_prefix("~") {
+            Ok(rest) => home.join(rest),
+            Err(_) => dir,
+        },
+        _ => home.join(".pi/agent"),
+    }
 }
 
-fn packages(paths: &Paths, agent: &Path) -> Vec<Tool> {
-    let listed = settings(agent);
-    let ours = std::fs::read_to_string(paths.state.join("packages")).unwrap_or_default();
-    PACKAGES
-        .map(|(display, label, pinned)| {
-            let name = npm_name(pinned).unwrap_or_default();
-            let tested = pinned.rsplit('@').next();
-            let Some((source, on)) = listed.iter().find(|(s, _)| npm_name(s) == Some(name)) else {
-                let how = format!("install it: scripts/install.sh --with {label}");
-                return Tool::new(display, State::Available, None, &how);
-            };
-            let manifest = file_json(
-                &agent
-                    .join("npm/node_modules")
-                    .join(name)
-                    .join("package.json"),
-            );
-            let version = manifest["version"].as_str();
-            let owner = if ours.lines().any(|l| l == source) {
-                "installed by OMS"
-            } else {
-                "yours"
-            };
-            if version.is_none() {
-                let note = format!("{source} is in Pi's settings but its files are missing");
-                Tool::new(display, State::NotInstalled, None, &note)
-            } else if !on {
-                Tool::new(display, State::Disabled, version, owner)
-            } else if version == tested {
-                Tool::new(display, State::Ready, version, owner)
-            } else {
-                let note = format!(
-                    "tested with {}; {owner}, left as it is",
-                    tested.unwrap_or("?")
-                );
-                Tool::new(display, State::UnsupportedVersion, version, &note)
+fn file_json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
+/// The entries of `packages` in Pi's settings: source, and false when switched
+/// off. `None` is a file that is there but cannot be read.
+fn settings(agent: &Path) -> Option<Vec<(String, bool)>> {
+    let file = agent.join("settings.json");
+    if !file.exists() {
+        return Some(Vec::new());
+    }
+    let json = file_json(&file)?;
+    let entries = json["packages"].as_array().into_iter().flatten();
+    let entry = |e: &Value| {
+        let off = e["extensions"].as_array().is_some_and(Vec::is_empty);
+        let source = e.as_str().or_else(|| e["source"].as_str())?;
+        Some((source.to_string(), !off))
+    };
+    Some(entries.filter_map(entry).collect())
+}
+
+fn oms_extension(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Tool {
+    const NAME: &str = "OMS extension";
+    let dir = paths.data.join("pi");
+    let manifest = file_json(&dir.join("package.json")).unwrap_or_default();
+    let Some(version) = manifest["version"].as_str() else {
+        return Tool::new(NAME, NOT_INSTALLED, "run scripts/install.sh --pi");
+    };
+    let source = std::fs::read_to_string(dir.join("src/protocol.ts")).unwrap_or_default();
+    let protocol = source
+        .split_once("PROTOCOL_VERSION = ")
+        .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .unwrap_or("?");
+    let here = std::fs::canonicalize(&dir).ok();
+    let entry = listed
+        .iter()
+        .find(|(s, _)| here.is_some() && std::fs::canonicalize(agent.join(s)).ok() == here);
+    let (state, note) = if version != VERSION || protocol != PROTOCOL_VERSION.to_string() {
+        let note = format!(
+            "protocol {protocol}; oms-v2 is {VERSION}, protocol {PROTOCOL_VERSION}; \
+             run scripts/install.sh --pi"
+        );
+        (UNSUPPORTED, note)
+    } else {
+        match entry {
+            None => {
+                let note = format!("not in Pi's packages; run: pi install {}", dir.display());
+                (NOT_CONFIGURED, note)
             }
-        })
-        .into()
+            Some((_, on)) => {
+                let state = if *on { READY } else { "disabled" };
+                (state, format!("protocol {protocol}"))
+            }
+        }
+    };
+    Tool::new(NAME, state, note).version(version)
 }
 
-async fn github() -> Vec<Tool> {
-    let Some((code, out, err)) = probe("gh", &["--version"], 4).await else {
-        return vec![Tool::new(
-            "gh",
-            State::NotInstalled,
-            None,
-            "install it to follow pull requests",
-        )];
-    };
-    let version = version_in(&format!("{out} {err}"));
-    // Whether it is logged in; the token itself is dropped unread.
-    let login = probe("gh", &["auth", "token"], 4)
-        .await
-        .is_some_and(|(code, ..)| code == 0);
-    let (state, note) = match (code, login) {
-        (0, true) => (State::Ready, ""),
-        (0, false) => (State::LoginRequired, "run: gh auth login"),
-        _ => (State::NotConfigured, "it is there but does not answer"),
-    };
-    vec![Tool::new("gh", state, version.as_deref(), note)]
+/// The name in `npm:NAME[@VERSION]`, where a version may be an address.
+fn npm_name(source: &str) -> Option<&str> {
+    let rest = source.strip_prefix("npm:")?.trim();
+    let scope = usize::from(rest.starts_with('@'));
+    let end = rest[scope..].find('@').map_or(rest.len(), |at| at + scope);
+    Some(&rest[..end])
 }
 
-async fn tailscale() -> Vec<Tool> {
-    let Some((_, out, err)) = probe("tailscale", &["version"], 4).await else {
-        return vec![Tool::new(
-            "tailscale",
-            State::NotInstalled,
-            None,
-            "needed only for reaching this machine from the phone",
-        )];
+fn packages(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Vec<Tool> {
+    let ours = std::fs::read_to_string(paths.state.join("packages")).unwrap_or_default();
+    let one = |(display, name, tested): (&'static str, &str, &str)| {
+        let install = format!("scripts/install.sh --with {}", &display["Pi ".len()..]);
+        let Some((source, on)) = listed.iter().find(|(s, _)| npm_name(s) == Some(name)) else {
+            return Tool::new(display, "available", format!("install it: {install}"));
+        };
+        let manifest = agent
+            .join("npm/node_modules")
+            .join(name)
+            .join("package.json");
+        let manifest = file_json(&manifest).unwrap_or_default();
+        let Some(version) = manifest["version"].as_str() else {
+            let note = format!("{source} is in Pi's settings but its files are missing");
+            return Tool::new(display, NOT_INSTALLED, note);
+        };
+        let ours = ours.lines().any(|l| l == source);
+        let owner = if ours { "installed by OMS" } else { "yours" };
+        let (state, note) = if !on {
+            ("disabled", owner.into())
+        } else if version == tested {
+            (READY, owner.into())
+        } else if ours {
+            (UNSUPPORTED, format!("tested with {tested}; run {install}"))
+        } else {
+            (UNSUPPORTED, format!("{owner}; tested with {tested}"))
+        };
+        Tool::new(display, state, note).version(version)
     };
-    let version = version_in(&format!("{out} {err}"));
+    PACKAGES.map(one).into()
+}
+
+async fn github() -> Tool {
+    let gh = program(
+        "gh",
+        "gh",
+        "--version",
+        "install it to follow pull requests",
+    )
+    .await;
+    if gh.state != READY {
+        return gh;
+    }
+    // Whether it is logged in. The shell drops the token: it never reaches OMS.
+    let ask = "exec gh auth token >/dev/null 2>&1";
+    match probe("sh", &["-c", ask], 5).await {
+        Some((0, ..)) => gh,
+        Some((-1, ..)) | None => gh.turn(NOT_CONFIGURED, "its login does not answer"),
+        Some(_) => gh.turn(LOGIN, "run: gh auth login"),
+    }
+}
+
+async fn tailscale() -> Tool {
+    let missing = "needed only for reaching this machine from the phone";
+    let tool = program("tailscale", "tailscale", "version", missing).await;
+    if tool.state != READY {
+        return tool;
+    }
     // Only the state is kept: the rest of the answer holds a login link, an e-mail and names.
     let status = probe("tailscale", &["status", "--json", "--peers=false"], 5).await;
-    let backend = status
-        .filter(|(code, ..)| *code == 0)
-        .and_then(|(_, out, _)| serde_json::from_str::<Value>(&out).ok())
-        .and_then(|v| v["BackendState"].as_str().map(String::from));
-    let (state, note) = match backend.as_deref() {
-        Some("Running") => (State::Ready, String::new()),
-        Some("NeedsLogin" | "NeedsMachineAuth") => {
-            (State::LoginRequired, "run: tailscale up".into())
-        }
-        Some("Stopped") => (State::Disabled, "run: tailscale up".into()),
-        Some(other) => (State::NotConfigured, format!("it reports {other}")),
-        None => (State::NotConfigured, "its daemon does not answer".into()),
-    };
-    vec![Tool::new("tailscale", state, version.as_deref(), &note)]
+    let status = status.and_then(|(_, out, _)| serde_json::from_str::<Value>(&out).ok());
+    match status.as_ref().and_then(|v| v["BackendState"].as_str()) {
+        Some("Running") => tool,
+        Some("NeedsLogin") => tool.turn(LOGIN, "run: tailscale up"),
+        Some("NeedsMachineAuth") => tool.turn(LOGIN, "an admin of the tailnet must approve it"),
+        Some("Stopped") => tool.turn("disabled", "run: tailscale up"),
+        Some(other) => tool.turn(NOT_CONFIGURED, format!("it reports {other}")),
+        None => tool.turn(NOT_CONFIGURED, "its daemon does not answer"),
+    }
 }
 
-fn language_servers() -> Vec<Tool> {
-    let found: Vec<_> = LANGUAGE_SERVERS
-        .into_iter()
-        .filter(|p| find_program(None, p).is_some())
-        .collect();
-    if found.is_empty() {
-        let note = "none of rust-analyzer, clangd, pyright-langserver, typescript-language-server; \
-                    only the lsp package uses them";
-        return vec![Tool::new(
-            "language servers",
-            State::NotInstalled,
-            None,
-            note,
-        )];
-    }
-    vec![Tool::new(
-        "language servers",
-        State::Ready,
-        None,
-        &found.join(", "),
-    )]
+fn language_servers() -> Tool {
+    let found = LANGUAGE_SERVERS.map(|p| find_program(None, p).map(|_| p));
+    let found: Vec<_> = found.into_iter().flatten().collect();
+    let (state, note) = if found.is_empty() {
+        let note = format!(
+            "none of {}; only lsp uses them",
+            LANGUAGE_SERVERS.join(", ")
+        );
+        (NOT_INSTALLED, note)
+    } else {
+        (READY, found.join(", "))
+    };
+    Tool::new("language servers", state, note)
 }
 
 #[cfg(test)]
@@ -427,11 +337,9 @@ mod tests {
     #[test]
     fn the_pins_are_the_ones_the_installer_installs() {
         let script = include_str!("../../../scripts/install.sh");
-        for (_, label, pinned) in super::PACKAGES {
-            assert!(
-                script.contains(&format!("{label}) echo {pinned} ;;")),
-                "{label}"
-            );
+        for (display, name, version) in super::PACKAGES {
+            let line = format!("{}) echo npm:{name}@{version} ;;", &display[3..]);
+            assert!(script.contains(&line), "{line}");
         }
     }
 }

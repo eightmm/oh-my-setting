@@ -221,15 +221,16 @@ tested versions (`lsp`, `mobile`) with `pi install`, npm scripts off. It reads P
 added is recorded in `~/.local/state/oms-v2/packages`, which outlives the data
 directory. After each install it runs `pi --help --offline`, which loads every
 extension without a model; an extension that newly fails to load (or registers a tool
-twice) would stop all of Pi, so that package is removed again.
+twice) would stop all of Pi, so that package is removed again. The record is written
+before Pi installs, so what an interrupted run left is still known as ours.
 
 `oms-v2 doctor` ends with one line per tool: ready, available, not installed, not
 configured, unsupported version, login required, disabled or conflict. It runs local
 probes in parallel, each with a few seconds' limit, and calls no model and no network.
-`gh` login is only whether `gh auth token` succeeds, its output dropped; from
+`gh` login is only whether `gh auth token` succeeds, its output going to `/dev/null`; from
 `tailscale status` only `BackendState` is kept. The pins in `doctor.rs` and in
 `install.sh` are kept equal by a test. `/oms doctor` adds a note when `bash`, `read`,
-`edit` or `write` comes from another extension, since that turns off background
+`edit` or `write` comes from another extension; another `bash` turns off background
 commands and short output.
 
 ## Protocol
