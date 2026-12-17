@@ -192,9 +192,7 @@ fn candidate(
     let (model, mut reasons) = pick_model(want, status, &settings)?;
     billing::admit(cfg, status, &model, fallback)?;
     let effort = pick_effort(want, &model, &mut reasons)?;
-    if status.quota.is_none() {
-        reasons.push("quota unknown".into());
-    }
+    reasons.extend(billing::caveat(cfg, status, &model).map(Into::into));
     Ok(Choice {
         provider: id.into(),
         model,
@@ -323,7 +321,7 @@ mod tests {
                 used_percent: percent,
                 resets_at: None,
             }],
-            credits_possible: false,
+            overage: crate::quota::Overage::Disabled,
             observed_at: crate::now(),
             source: "test".into(),
         });

@@ -110,6 +110,9 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         return;
     }
     (s.auth, s.billing) = (Auth::Ok, Billing::Subscription);
+    // Another tool's reading could be of another account.
+    s.notes
+        .push("Pi does not report accounts or plan limits".into());
     s.auth_method = Some(plans.join(", "));
     s.models_source = "pi --list-models".into();
     match p.text(&["--list-models"]).await {

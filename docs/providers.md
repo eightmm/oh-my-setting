@@ -12,7 +12,7 @@ the run while its shell tool was working and looked for survivors.
 | Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only |
 | Write run | yes | yes | yes | no | no |
 | Models from | `debug models` | control stream | `models` | `--list-models` | `--list-models` |
-| Limits from | app server | control stream, no prompt; else the last run | `usage` | `/usage` | Codex limits, same account assumed |
+| Limits from | app server | control stream, no prompt; else the last run | `usage` | `/usage` | nowhere |
 | Live: read-only | yes | yes | yes | yes | yes |
 | Live: write, escape blocked | yes | yes | yes | – | – |
 | Live: cancel, nothing left | yes | yes | yes | no | – |
@@ -31,14 +31,40 @@ CLI; Pi's Anthropic login is not used as a worker.
 
 ## Billing
 
-- A worker inherits a short allowlist of variables; API keys are not on it.
+- A worker inherits a short allowlist of variables. API keys, endpoints and cloud
+  switches are dropped even if `pass_env` names them, and a login variable goes
+  only to the CLI it belongs to. `oms-v2 doctor` lists what was kept back.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
-- If an account holds credits, a run is refused from 98% of the plan, because
-  some CLIs switch to credits silently. Codex is also refused while its limits
-  cannot be read. agy also gets `useG1Credits: false`.
-- If Claude reports overage during a run, the run is stopped.
-- A long run can still cross a limit after it started. OMS sees that only if the
-  provider reports it in the stream.
+- A plan login and its remaining quota are separate questions, and so are
+  credits. Status shows each one, or says that it is not known.
+
+| | Beyond the plan | What OMS does |
+|---|---|---|
+| codex | pays from credits silently; no switch per run | refuses from 98%, and while limits cannot be read; reads them every 60 s during a run and stops it |
+| claude | pays if extra usage is on | refuses from 98% unless extra usage is off; stops when the stream reports overage |
+| agy | pays if AI credits are on | runs with `useG1Credits: false`, its official switch, so up to 100% |
+| kiro | not reported | refuses from 98% |
+| pi | accounts, limits and credits are not reported | runs when you name it, and says so in the route |
+
+**What this cannot promise.** 98% is a margin, not a limit: percentages are
+rounded, arrive late, and one long request can use more than 2%. What was used
+before a stop is spent, possibly from credits. Only the provider's own account
+settings rule that out. With `strict_no_overage = true` OMS runs nothing unless
+the provider shows a current quota and credits that are off; that refuses Pi,
+Kiro and any account that holds credits.
+
+### A second account
+
+`home` points a provider at another configuration directory, so that workers use
+a second login of yours while your own sessions keep the first:
+
+```bash
+CODEX_HOME=~/.codex-work codex login       # or CLAUDE_CONFIG_DIR, PI_CODING_AGENT_DIR
+```
+
+Then set `home = "~/.codex-work"` under `[providers.codex]`. `oms-v2 doctor`
+shows a short fingerprint for each account. OMS never changes accounts by itself.
+agy and Kiro offer no such directory.
 
 ### Pi's own model
 
@@ -71,9 +97,11 @@ subscription_only = true
 allow_metered_api = false           # needs subscription_only = false as well
 allow_paid_fallback = false
 allow_credit_overage = false
+strict_no_overage = false           # run only where nothing beyond the plan can be spent
 allow_main_providers = []           # Pi providers the main model may use anyway
 on_quota_exhausted = "switch_or_stop" # to another subscription; or "stop"
 overage_margin_percent = 2.0
+recheck_secs = 60                   # limits during a run, where the stream lacks them
 
 [limits]
 max_parallel_workers = 3            # per core process

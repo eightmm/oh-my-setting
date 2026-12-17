@@ -22,7 +22,9 @@ const MAX_UNTRACKED: u64 = 200 << 20;
 const BUILD_DIRS: &[&str] = &[
     "__pycache__",
     "build",
+    "coverage",
     "dist",
+    "htmlcov",
     "node_modules",
     "target",
     "venv",
@@ -321,7 +323,10 @@ impl Checkout {
         let built = |name: &str| {
             unquote(name).components().any(|part| {
                 let part = part.as_os_str().to_string_lossy();
-                BUILD_DIRS.contains(&&*part) || (part.starts_with('.') && part.ends_with("cache"))
+                BUILD_DIRS.contains(&&*part)
+                    || part.ends_with(".egg-info")
+                    || [".venv", ".tox", ".nox", ".next", ".coverage"].contains(&&*part)
+                    || (part.starts_with('.') && part.ends_with("cache"))
             })
         };
         let ignored = git(&self.path, &args, &[]).await?;
@@ -339,6 +344,15 @@ impl Checkout {
             }
         }
         Ok(out)
+    }
+
+    /// Clears away a copy that was never finished.
+    pub async fn discard(from: &Path, at: &Path) {
+        let path = at.display().to_string();
+        let args = ["worktree", "remove", "--force", "--force", &path];
+        let _ = git(from, &args, &[]).await;
+        let _ = std::fs::remove_dir_all(at);
+        let _ = std::fs::remove_file(at.with_extension("index"));
     }
 
     pub async fn remove(self) {

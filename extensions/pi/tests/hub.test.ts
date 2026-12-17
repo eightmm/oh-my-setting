@@ -110,16 +110,16 @@ test("a transcript follows its run and cancel names the selected one", async () 
 test("limits and models are fetched once, on demand", async () => {
 	const provider = {
 		id: "kiro", vendor: "multiple", transport: "official_cli", program: "/bin/kiro-cli", version: "3", auth: "ok",
-		auth_method: "BuilderId", plan: "kiro pro", billing: "subscription", models_source: "x", notes: ["a note"],
+		auth_method: "BuilderId", plan: "kiro pro", account: "0a1b2c3d", state: "exhausted", billing: "subscription", models_source: "x", notes: ["a note"],
 		models: [{ id: "m1", efforts: ["low"], default_effort: null, quota_group: null }], checked_at: 1,
-		quota: { windows: [{ id: "monthly", group: null, used_percent: 3.9, resets_at: null }], credits_possible: true, observed_at: 1, source: "x" },
+		quota: { windows: [{ id: "monthly", group: null, used_percent: 3.9, resets_at: null }], overage: "unknown", observed_at: 1, source: "x" },
 		supports: { streaming: true, resume: true, read_only: true, write: false },
 	};
 	const h = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [provider] } });
 	await h.settle();
 	assert.match(h.text(), /No agents yet/);
 	await h.press(TAB as string);
-	assert.match(h.text(), /kiro: logged in, subscription \(kiro pro\), used monthly 3%[^]*a note/);
+	assert.match(h.text(), /kiro: logged in, subscription \(kiro pro\), used monthly 3%, credits unknown, plan used up[^]*#0a1b2c3d[^]*a note/);
 	await h.press(TAB as string);
 	assert.match(h.text(), /m1 \[low\]/);
 	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);

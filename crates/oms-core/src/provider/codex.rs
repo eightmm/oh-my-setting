@@ -104,7 +104,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
                         .get("default_reasoning_level")
                         .and_then(Value::as_str)
                         .map(Into::into),
-                    quota_group: None,
+                    quota_group: Some(text(m, "slug").into()),
                 })
                 .collect();
         }
@@ -120,12 +120,14 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     let row = account.get("account").cloned().unwrap_or_default();
     s.auth_method = Some(text(&row, "type").to_string()).filter(|t| !t.is_empty());
     (s.auth, s.billing) = match text(&row, "type") {
+        "chatgpt" if metered_plan(text(&row, "planType")) => (Auth::Ok, Billing::Unknown),
         "chatgpt" => (Auth::Ok, Billing::Subscription),
         "" => (Auth::Required, Billing::Unknown),
         "apiKey" => (Auth::Ok, Billing::Metered),
         _ => (Auth::Ok, Billing::Unknown),
     };
     s.plan = row.get("planType").and_then(Value::as_str).map(Into::into);
+    s.account = fingerprint(text(&limits, "accountId"));
     s.quota = quota::codex(&limits);
     if s.quota.is_none() && s.billing == Billing::Subscription {
         // Codex moves on to credits by itself, so a full plan must be visible.
@@ -135,6 +137,20 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
 }
 
 /// Login and limits from the CLI's own app server; credentials stay inside it.
+/// Workspace plans that bill what is used, and anything newer than this list
+/// that says so in its name.
+fn metered_plan(plan: &str) -> bool {
+    matches!(
+        plan,
+        "" | "unknown" | "hc_consumption" | "enterprise_cbp_automation"
+    ) || plan.contains("usage_based")
+}
+
+pub async fn limits(p: &Probe<'_>) -> Option<quota::Quota> {
+    let [_, limits] = account(p).await.ok()?;
+    quota::codex(&limits)
+}
+
 async fn account(p: &Probe<'_>) -> Result<[Value; 2]> {
     let input = concat!(
         r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"oms_v2","version":"2"}}}"#,

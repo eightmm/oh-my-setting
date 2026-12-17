@@ -9,13 +9,13 @@ const now = Math.floor(Date.now() / 1000);
 const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t } as ConstructorParameters<typeof Usage>[0];
 type Row = [id: string, group: string | null, used: number, resets: number | null];
 
-const provider = (id: string, rows?: Row[], extra: Partial<Provider> = {}, source = "test", at = now): Provider => ({
-	id, vendor: id, transport: "cli", program: `/bin/${id}`, version: "1", auth: "ok", auth_method: null, plan: null,
+const provider = (id: string, rows?: Row[], extra: Partial<Provider> = {}, at = now): Provider => ({
+	id, vendor: id, transport: "cli", program: `/bin/${id}`, version: "1", auth: "ok", auth_method: null, plan: null, account: null, state: "available",
 	billing: "subscription", models: [], models_source: "", notes: [], checked_at: now,
 	quota: rows
 		? {
 				windows: rows.map(([w, group, used_percent, resets_at]) => ({ id: w, group, used_percent, resets_at })),
-				credits_possible: false, observed_at: at, source,
+				overage: "disabled", observed_at: at, source: "test",
 			}
 		: null,
 	supports: { streaming: true, resume: true, read_only: true, write: true },
@@ -29,15 +29,13 @@ test("a cell shows each plan window, or the fullest of each model group", () => 
 		at(provider("agy", [["g-5h", "g", 0, now + 60], ["g-weekly", "g", 99, now + 7200], ["3p-5h", "3p", 10, null]])),
 		"agy █████ 99% g-weekly 2h  █░░░░ 10% 3p-5h",
 	);
-	assert.equal(at(provider("claude", [["5h", null, 40, now - 1]], {}, "run", now - 7200)), "claude 5h was reset · read 2h ago");
+	assert.equal(at(provider("claude", [["5h", null, 40, now - 1]], {}, now - 7200)), "claude 5h was reset · read 2h ago");
 });
 
 test("what is not known is said, not guessed", () => {
 	assert.match(cell(provider("claude"), theme), /usage unknown$/);
 	assert.match(cell(provider("kiro", undefined, { auth: "required" }), theme), /login required$/);
-	const copied = cell(provider("pi", [["weekly", "openai-codex", 86, null]], {}, "codex app-server, same account assumed"), theme);
-	assert.match(copied, /usage unknown/);
-	assert.doesNotMatch(copied, /86/);
+	assert.match(cell(provider("pi"), theme), /reports no usage$/);
 });
 
 test("cells share lines, fit any width and skip what is not installed", () => {

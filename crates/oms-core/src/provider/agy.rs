@@ -124,7 +124,11 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         // Only a plan login has an account quota; key logins are refused here.
         Ok(row) if text(&row, "status") == "SUCCESS" => {
             s.quota = quota::agy(&row);
-            if s.quota.is_some() {
+            if let Some(quota) = &mut s.quota {
+                // Every run switches credits off for itself; see `command`.
+                if !p.cfg.billing.allow_credit_overage {
+                    quota.overage = quota::Overage::Disabled;
+                }
                 (s.auth, s.billing) = (Auth::Ok, Billing::Subscription);
                 s.auth_method = Some("google account".into());
             }

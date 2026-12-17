@@ -1,6 +1,7 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
 use crate::rig::{Rig, alive, eventually};
 use serde_json::{Value, json};
+use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeSet,
     fs,
@@ -624,6 +625,24 @@ fn files_git_ignores_are_named_and_kept_until_the_run_is_pruned() {
     rig.json(&["run", "--provider", "codex", "x"]);
     rig.json(&["agents"]);
     assert!(!kept.exists());
+}
+
+#[test]
+fn cancelling_while_the_copy_is_made_leaves_nothing_behind() {
+    let rig = Rig::new();
+    let slow = "#!/bin/sh\n/usr/bin/git \"$@\" || exit\ncase \"$*\" in *'worktree add'*) \
+                echo x >\"$HOME/copied\"; sleep 60 ;; esac\n";
+    rig.put("bin/git", slow);
+    fs::set_permissions(rig.home.join("bin/git"), fs::Permissions::from_mode(0o755)).unwrap();
+    let mut c = rig.serve();
+    let id = c.run("x", json!({"provider": "codex", "mode": "write"}));
+    eventually("the copy exists", || !rig.read("copied").is_empty());
+    c.call("agent.cancel", json!({"id": id})).unwrap();
+    assert_eq!(c.wait(&id)["status"], "cancelled");
+    assert!(rig.model_calls().is_empty());
+    assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
+    let left = fs::read_dir(rig.home.join(".local/state/oms-v2/worktrees"));
+    assert_eq!(left.unwrap().count(), 0);
 }
 
 #[test]

@@ -1,28 +1,26 @@
 //! Keeps worker runs on the subscription the user already pays for.
 use crate::{
     config::Config,
-    provider::{Billing as Source, ModelInfo, Status},
+    provider::{Billing as Source, Kind, ModelInfo, State, Status},
+    quota::Overage,
     types::{Failure, FailureKind, Result},
 };
 
 /// Variables that switch an official CLI from the subscription login to metered
-/// or third-party billing. Claude Code, for example, prefers its key variable
-/// over a stored claude.ai login.
+/// or third-party billing, or to another endpoint. Claude Code, for example,
+/// prefers its key variable over a stored claude.ai login.
 pub const METERED_ENV: &[&str] = &[
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_CUSTOM_HEADERS",
-    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_FOUNDRY",
-    "CLAUDE_CODE_USE_VERTEX",
+    "ANTHROPIC_*",
+    "CLAUDE_CODE_USE_*",
+    "AWS_BEARER_TOKEN_BEDROCK",
     "CODEX_API_KEY",
-    "OPENAI_API_KEY",
-    "OPENAI_BASE_URL",
+    "CODEX_ACCESS_TOKEN",
+    "OPENAI_*",
     "AGY_ADC_AUTH",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
+    "GOOGLE_CLOUD_*",
+    "GOOGLE_GEMINI_BASE_URL",
     "GOOGLE_GENAI_USE_VERTEXAI",
     "KIRO_API_KEY",
 ];
@@ -55,10 +53,6 @@ const BASE_ENV: &[&str] = &[
     "https_proxy",
     "all_proxy",
     "no_proxy",
-    "CODEX_HOME",
-    "CLAUDE_CONFIG_DIR",
-    "CLAUDE_CODE_OAUTH_TOKEN",
-    "PI_CODING_AGENT_DIR",
     "CARGO_HOME",
     "RUSTUP_HOME",
     "NVM_DIR",
@@ -72,75 +66,149 @@ fn matches(pattern: &str, name: &str) -> bool {
         .map_or(pattern == name, |prefix| name.starts_with(prefix))
 }
 
+fn metered(name: &str) -> bool {
+    METERED_ENV.iter().any(|p| matches(p, name))
+}
+
+/// The environment of one provider's CLI. Login variables go only to the CLI
+/// they belong to.
 pub fn worker_env(
     cfg: &Config,
+    kind: Kind,
     vars: impl Iterator<Item = (String, String)>,
 ) -> Vec<(String, String)> {
-    vars.filter(|(name, _)| {
-        let wanted = BASE_ENV.iter().any(|p| matches(p, name))
-            || cfg.pass_env.iter().any(|p| matches(p, name));
-        wanted && (cfg.metered_allowed() || !METERED_ENV.contains(&name.as_str()))
-    })
-    .collect()
+    let home = kind.home_env();
+    let own = |name: &str| {
+        Some(name) == home || (kind == Kind::Claude && name == "CLAUDE_CODE_OAUTH_TOKEN")
+    };
+    let mut env: Vec<_> = vars
+        .filter(|(name, _)| {
+            let wanted = own(name)
+                || BASE_ENV.iter().any(|p| matches(p, name))
+                || cfg.pass_env.iter().any(|p| matches(p, name));
+            wanted && (cfg.metered_allowed() || !metered(name))
+        })
+        .collect();
+    if let (Some(name), Some(dir)) = (home, cfg.provider(kind.id()).home) {
+        env.retain(|(n, _)| n != name);
+        env.push((name.into(), dir.display().to_string()));
+    }
+    env
 }
 
 /// Names only; a value is never read into a message.
 pub fn ignored_metered_env(vars: impl Iterator<Item = String>) -> Vec<String> {
-    let mut found: Vec<_> = vars
-        .filter(|name| METERED_ENV.contains(&name.as_str()))
-        .collect();
+    let mut found: Vec<_> = vars.filter(|name| metered(name)).collect();
     found.sort();
     found
+}
+
+/// Usage only rises until a reset, so an old reading can prove a full plan but
+/// not one with something left.
+const FRESH: i64 = 1800;
+
+/// Percent at which a run no longer starts.
+fn limit(cfg: &Config, overage: Overage) -> f64 {
+    match (overage, cfg.billing.allow_credit_overage) {
+        (Overage::Disabled, _) => 100.0,
+        (_, true) => f64::INFINITY,
+        // Credits take over silently at 100%, so stop a little before that.
+        (_, false) => 100.0 - cfg.billing.overage_margin_percent,
+    }
+}
+
+fn state_for(cfg: &Config, status: &Status, model: &ModelInfo) -> State {
+    match status.billing {
+        Source::Subscription => {}
+        Source::Metered => return State::Metered,
+        Source::Unknown => return State::Unknown,
+    }
+    let now = crate::now();
+    let Some(quota) = &status.quota else {
+        return State::QuotaUnknown;
+    };
+    match quota.fullest(model.quota_group.as_deref(), now) {
+        None => State::QuotaUnknown,
+        Some(w) if w.used_percent >= limit(cfg, quota.overage) => State::Exhausted,
+        Some(_) if now - quota.observed_at > FRESH => State::QuotaStale,
+        Some(_) => State::Available,
+    }
+}
+
+/// The state of the model with most left; one spent group leaves the rest usable.
+pub fn state(cfg: &Config, status: &Status) -> State {
+    let models = status.models.iter().map(|m| state_for(cfg, status, m));
+    let any = || state_for(cfg, status, &ModelInfo::named(""));
+    models.min().unwrap_or_else(any)
+}
+
+/// What a caller should know about an admitted run, if anything.
+pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'static str> {
+    match state_for(cfg, status, model) {
+        State::QuotaUnknown => Some("quota unknown, so use beyond the plan cannot be ruled out"),
+        State::QuotaStale => Some("the last quota reading is old"),
+        _ => None,
+    }
 }
 
 /// Refuses a run that is not known to be covered by a subscription, or whose
 /// next tokens would be paid from credits. `fallback` is true when the provider
 /// was not the first choice.
 pub fn admit(cfg: &Config, status: &Status, model: &ModelInfo, fallback: bool) -> Result<()> {
+    let id = &status.id;
     let blocked = |text: String| Err(Failure::new(FailureKind::BillingBlocked, text));
-    match status.billing {
-        Source::Subscription => {}
-        Source::Metered if !cfg.metered_allowed() => {
-            return blocked(format!("{} would use a metered API account", status.id));
+    let state = state_for(cfg, status, model);
+    match state {
+        State::Metered if !cfg.metered_allowed() => {
+            return blocked(format!("{id} would use a metered API account"));
         }
-        Source::Metered => {}
-        Source::Unknown if cfg.billing.subscription_only => {
+        State::Unknown if cfg.billing.subscription_only => {
             return blocked(format!(
-                "{}: the billing source could not be confirmed as a subscription",
-                status.id
+                "{id}: the billing source could not be confirmed as a subscription"
             ));
         }
-        Source::Unknown => {}
+        _ => {}
     }
     if fallback && status.billing != Source::Subscription && !cfg.billing.allow_paid_fallback {
-        return blocked(format!("{}: paid fallback is off", status.id));
+        return blocked(format!("{id}: paid fallback is off"));
     }
-    let Some(quota) = &status.quota else {
-        return Ok(());
-    };
-    let now = crate::now();
-    if let Some(window) = quota.fullest(model.quota_group.as_deref(), now) {
-        // Credits take over silently at 100%, so stop a little before that.
-        let guard = quota.credits_possible && !cfg.billing.allow_credit_overage;
-        let limit = match (guard, quota.credits_possible) {
-            (true, _) => 100.0 - cfg.billing.overage_margin_percent,
-            (false, true) => f64::INFINITY,
-            (false, false) => 100.0,
+    let overage = status
+        .quota
+        .as_ref()
+        .map_or(Overage::Unknown, |q| q.overage);
+    if state == State::Exhausted {
+        let quota = status.quota.as_ref().expect("exhausted comes from a quota");
+        let window = quota
+            .fullest(model.quota_group.as_deref(), crate::now())
+            .expect("exhausted comes from a window");
+        let detail = if window.used_percent < 100.0 {
+            "; stopping early because further use could spend credits"
+        } else {
+            ""
         };
-        if window.used_percent >= limit {
-            let detail = if guard && window.used_percent < 100.0 {
-                "; stopping early because further use would spend credits"
+        return Err(Failure::new(
+            FailureKind::QuotaExhausted,
+            format!(
+                "{id} {} window is {:.1}% used{detail}",
+                window.id, window.used_percent
+            ),
+        ));
+    }
+    if cfg.billing.strict_no_overage && (state, overage) != (State::Available, Overage::Disabled) {
+        return blocked(format!(
+            "{id}: strict_no_overage needs a current quota and credits that are known to be off \
+             (quota {}, credits {})",
+            if state == State::Available {
+                "read"
             } else {
-                ""
-            };
-            return Err(Failure::new(
-                FailureKind::QuotaExhausted,
-                format!(
-                    "{} {} window is {:.1}% used{detail}",
-                    status.id, window.id, window.used_percent
-                ),
-            ));
-        }
+                "not known"
+            },
+            match overage {
+                Overage::Disabled => "off",
+                Overage::Enabled => "on",
+                Overage::Unknown => "not known",
+            }
+        ));
     }
     Ok(())
 }
@@ -150,7 +218,8 @@ mod tests {
     use super::*;
     use crate::quota::{Quota, Window};
 
-    fn status(billing: Source, used: f64, credits: bool) -> Status {
+    fn status(billing: Source, used: f64, overage: Overage, age: i64) -> Status {
+        let now = crate::now();
         Status {
             billing,
             quota: Some(Quota {
@@ -158,10 +227,10 @@ mod tests {
                     id: "weekly".into(),
                     group: None,
                     used_percent: used,
-                    resets_at: Some(crate::now() + 60),
+                    resets_at: Some(now + 60),
                 }],
-                credits_possible: credits,
-                observed_at: crate::now(),
+                overage,
+                observed_at: now - age,
                 source: "test".into(),
             }),
             ..Status::new("codex", "openai")
@@ -169,75 +238,151 @@ mod tests {
     }
 
     #[test]
-    fn metered_unknown_and_exhausted_paths_are_refused() {
-        let (mut cfg, model) = (Config::default(), ModelInfo::named("m"));
-        let kind = |cfg: &Config, s: &Status, fb| admit(cfg, s, &model, fb).err().map(|e| e.kind);
+    fn each_state_is_told_apart_and_admitted_by_one_rule() {
+        use Overage::{Disabled, Enabled, Unknown};
+        use Source::Subscription as Plan;
         let blocked = Some(FailureKind::BillingBlocked);
-        let exhausted = Some(FailureKind::QuotaExhausted);
-        assert_eq!(
-            kind(&cfg, &status(Source::Subscription, 99.0, false), false),
-            None
-        );
-        assert_eq!(
-            kind(&cfg, &status(Source::Metered, 0.0, false), false),
-            blocked
-        );
-        assert_eq!(
-            kind(&cfg, &status(Source::Unknown, 0.0, false), false),
-            blocked
-        );
-        assert_eq!(
-            kind(&cfg, &status(Source::Subscription, 100.0, false), false),
-            exhausted
-        );
-        // Credits would be drawn next: stop inside the margin.
-        assert_eq!(
-            kind(&cfg, &status(Source::Subscription, 98.5, true), false),
-            exhausted
-        );
-        assert_eq!(
-            kind(&cfg, &status(Source::Subscription, 97.0, true), false),
-            None
-        );
-        cfg.billing.allow_credit_overage = true;
-        assert_eq!(
-            kind(&cfg, &status(Source::Subscription, 100.0, true), false),
-            None
-        );
-        cfg.billing.subscription_only = false;
-        cfg.billing.allow_metered_api = true;
-        assert_eq!(
-            kind(&cfg, &status(Source::Metered, 0.0, false), false),
-            None
-        );
-        assert_eq!(
-            kind(&cfg, &status(Source::Metered, 0.0, false), true),
-            blocked
-        );
+        let spent = Some(FailureKind::QuotaExhausted);
+        let bare = |billing| Status {
+            billing,
+            ..Status::new("codex", "openai")
+        };
+        // Status, its state, and the answer in normal, strict and credit mode.
+        let table = [
+            (
+                status(Plan, 50.0, Disabled, 0),
+                State::Available,
+                [None, None, None],
+            ),
+            (
+                status(Plan, 50.0, Enabled, 0),
+                State::Available,
+                [None, blocked, None],
+            ),
+            (
+                status(Plan, 50.0, Unknown, 0),
+                State::Available,
+                [None, blocked, None],
+            ),
+            (
+                status(Plan, 50.0, Disabled, 3600),
+                State::QuotaStale,
+                [None, blocked, None],
+            ),
+            (bare(Plan), State::QuotaUnknown, [None, blocked, None]),
+            (
+                status(Plan, 99.0, Disabled, 0),
+                State::Available,
+                [None, None, None],
+            ),
+            // Credits could be drawn next: stop inside the margin.
+            (
+                status(Plan, 98.5, Enabled, 0),
+                State::Exhausted,
+                [spent, spent, None],
+            ),
+            (
+                status(Plan, 98.5, Unknown, 0),
+                State::Exhausted,
+                [spent, spent, None],
+            ),
+            (
+                status(Plan, 97.0, Enabled, 0),
+                State::Available,
+                [None, blocked, None],
+            ),
+            // An old reading still proves a full plan.
+            (
+                status(Plan, 100.0, Disabled, 3600),
+                State::Exhausted,
+                [spent; 3],
+            ),
+            (bare(Source::Metered), State::Metered, [blocked; 3]),
+            (bare(Source::Unknown), State::Unknown, [blocked; 3]),
+        ];
+        let mut strict = Config::default();
+        strict.billing.strict_no_overage = true;
+        let mut credit = Config::default();
+        credit.billing.allow_credit_overage = true;
+        for (s, expected, answers) in table {
+            let normal = Config::default();
+            assert_eq!(state(&normal, &s), expected, "{s:?}");
+            for (cfg, answer) in [&normal, &strict, &credit].into_iter().zip(answers) {
+                let got = admit(cfg, &s, &ModelInfo::named("m"), false);
+                assert_eq!(got.err().map(|e| e.kind), answer, "{s:?}");
+            }
+        }
     }
 
     #[test]
-    fn workers_never_inherit_keys_or_agent_markers() {
-        let mut cfg = Config {
-            pass_env: vec!["CUDA_*".into(), "OPENAI_API_KEY".into()],
-            ..Config::default()
-        };
-        let names = [
-            "PATH",
-            "CUDA_HOME",
-            "OPENAI_API_KEY",
-            "CLAUDECODE",
-            "AWS_PROFILE",
-        ];
-        let env = |cfg: &Config| -> Vec<String> {
-            worker_env(cfg, names.iter().map(|n| (n.to_string(), "x".into())))
-                .into_iter()
-                .map(|(n, _)| n)
-                .collect()
-        };
-        assert_eq!(env(&cfg), ["PATH", "CUDA_HOME"]);
+    fn metered_use_needs_consent_and_a_fallback_needs_more() {
+        let mut cfg = Config::default();
         cfg.billing.subscription_only = false;
         cfg.billing.allow_metered_api = true;
-        assert_eq!(env(&cfg), ["PATH", "CUDA_HOME", "OPENAI_API_KEY"]);
+        let paid = status(Source::Metered, 0.0, Overage::Unknown, 0);
+        let model = ModelInfo::named("m");
+        assert!(admit(&cfg, &paid, &model, false).is_ok());
+        let error = admit(&cfg, &paid, &model, true).unwrap_err();
+        assert_eq!(error.kind, FailureKind::BillingBlocked);
+    }
+
+    #[test]
+    fn no_worker_inherits_a_key_an_endpoint_or_another_login() {
+        let keys = [
+            "OPENAI_API_KEY",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "GOOGLE_GEMINI_BASE_URL",
+            "GOOGLE_CLOUD_PROJECT",
+            "KIRO_API_KEY",
+        ];
+        let logins = [
+            ("CODEX_HOME", Some(Kind::Codex)),
+            ("CLAUDE_CONFIG_DIR", Some(Kind::Claude)),
+            ("CLAUDE_CODE_OAUTH_TOKEN", Some(Kind::Claude)),
+            ("PI_CODING_AGENT_DIR", Some(Kind::Pi)),
+            ("CLAUDECODE", None),
+            ("AWS_PROFILE", None),
+        ];
+        let names = |cfg: &Config, kind| -> Vec<String> {
+            let all = keys.iter().chain(logins.iter().map(|(name, _)| name));
+            let vars = all.chain(&["PATH", "CUDA_HOME"]);
+            let env = worker_env(cfg, kind, vars.map(|n| (n.to_string(), "x".into())));
+            env.into_iter().map(|(name, _)| name).collect()
+        };
+        // Passing everything on is the widest a user can ask for.
+        let wide = Config {
+            pass_env: vec!["*".into()],
+            ..Config::default()
+        };
+        for kind in Kind::ALL {
+            let own = logins.iter().filter(|(_, k)| *k == Some(kind));
+            let mut expected: Vec<_> = own.map(|(name, _)| *name).collect();
+            expected.push("PATH");
+            assert_eq!(names(&Config::default(), kind), expected);
+            assert!(names(&wide, kind).iter().all(|n| !keys.contains(&&**n)));
+            assert!(names(&wide, kind).contains(&"CUDA_HOME".to_string()));
+        }
+        let mut paid = wide;
+        paid.billing.subscription_only = false;
+        paid.billing.allow_metered_api = true;
+        assert!(names(&paid, Kind::Codex).contains(&"OPENAI_API_KEY".to_string()));
+        let found = ignored_metered_env(keys.iter().map(ToString::to_string));
+        assert_eq!(found.len(), keys.len());
+    }
+
+    #[test]
+    fn a_configured_home_replaces_the_inherited_one() {
+        let cfg: Config = toml::from_str("[providers.codex]\nhome = \"/second\"").unwrap();
+        let vars = [("CODEX_HOME".to_string(), "/first".to_string())];
+        let env = worker_env(&cfg, Kind::Codex, vars.into_iter());
+        assert_eq!(env, [("CODEX_HOME".to_string(), "/second".to_string())]);
     }
 }

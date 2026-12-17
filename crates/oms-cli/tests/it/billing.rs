@@ -235,29 +235,109 @@ fn a_project_can_keep_a_provider_out() {
 }
 
 #[test]
-fn quota_seen_in_a_run_is_kept_for_the_next_process() {
+fn a_plan_that_runs_out_during_a_run_stops_it_and_keeps_the_work() {
     let rig = Rig::new();
-    let quota = |rig: &Rig| rig.json(&["status"])["providers"][1]["quota"].clone();
-    assert_eq!(quota(&rig)["windows"][0]["used_percent"], 20.0);
-    // Without that answer, only the stream of a run tells the limits.
-    rig.put(
-        "claude.usage",
-        r#"{"type":"control_response","response":{"request_id":"1","response":{}}}"#,
+    let limits = |used: u32, credits: bool| {
+        format!(
+            r#"{{"id":3,"result":{{"accountId":"acct-secret","rateLimits":{{"primary":{{"usedPercent":{used},"windowDurationMins":10080,"resetsAt":4102444800}},"credits":{{"hasCredits":{credits}}}}}}}}}"#
+        )
+    };
+    rig.config("[billing]\nrecheck_secs = 1\n");
+    rig.put("codex.limits", &limits(97, true));
+    let mut c = rig.serve();
+    let wanted = json!({"provider": "codex", "mode": "write"});
+    let (a, b) = (
+        c.run("FAKE=editgate", wanted.clone()),
+        c.run("y FAKE=editgate", wanted),
     );
-    rig.json(&["run", "--provider", "claude", "FAKE=overage"]);
-    assert_eq!(quota(&rig), Value::Null, "no window was reported");
-    let window = r#"{"windows":[{"id":"five_hour","group":null,"used_percent":100.0,"resets_at":RESET}],
-        "credits_possible":false,"observed_at":1,"source":"claude stream"}"#;
-    let file = ".local/state/oms-v2/quota/claude.json";
-    rig.put(file, &window.replace("RESET", "4102444800"));
-    let out = rig.cli(&["run", "--provider", "claude", "x"]);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("quota_exhausted"));
-    // After its reset time an old reading no longer blocks anything.
-    rig.put(file, &window.replace("RESET", "100"));
-    assert_eq!(
-        rig.json(&["run", "--provider", "claude", "x"])["run"]["status"],
-        "succeeded"
+    crate::rig::eventually("both are at work", || {
+        rig.read("edited").lines().count() == 2
+    });
+    rig.put("codex.limits", &limits(98, true));
+    for id in [a, b] {
+        let run = c.wait(&id);
+        assert_eq!(kind(&run), "quota_exhausted", "{run}");
+        let text = run["error"]["message"].as_str().unwrap();
+        assert!(
+            text.contains("98.0%") && text.contains("may include credits"),
+            "{text}"
+        );
+        assert_eq!(run["changed_files"], json!(["M\ta.txt"]));
+    }
+    // The account is told apart, never named.
+    let status = rig.json(&["status"]);
+    assert_eq!(status["providers"][0]["account"].as_str().unwrap().len(), 8);
+    assert!(!status.to_string().contains("acct-secret"));
+}
+
+#[test]
+fn pi_runs_without_the_limits_of_another_tool() {
+    let rig = Rig::new();
+    let run = rig.json(&[
+        "run",
+        "--provider",
+        "pi",
+        "--model",
+        "openai-codex/gpt-9-luna",
+        "x",
+    ]);
+    assert!(
+        run["run"]["route"].to_string().contains("quota unknown"),
+        "{run}"
     );
+    let calls = rig.read("calls");
+    assert!(!calls.lines().any(|l| l.starts_with("codex ")), "{calls}");
+    let status = rig.json(&["status"]);
+    assert_eq!(status["providers"][4]["quota"], Value::Null);
+    assert_eq!(status["providers"][4]["state"], "quota_unknown");
+    rig.config("[billing]\nstrict_no_overage = true\n");
+    let out = rig.cli(&[
+        "run",
+        "--provider",
+        "pi",
+        "--model",
+        "openai-codex/gpt-9-luna",
+        "x",
+    ]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("strict_no_overage"),
+        "{out:?}"
+    );
+    assert_eq!(rig.json(&["run", "x"])["run"]["provider"], "codex");
+}
+
+#[test]
+fn a_usage_based_workspace_is_not_a_plan() {
+    let rig = Rig::new();
+    let row = r#"{"id":2,"result":{"account":{"type":"chatgpt","planType":"enterprise_cbp_usage_based"}}}"#;
+    rig.put("codex.account", row);
+    let out = rig.cli(&["run", "--provider", "codex", "x"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("billing_blocked"));
+}
+
+#[test]
+fn a_second_login_is_used_by_probe_and_run() {
+    let rig = Rig::new();
+    fs::create_dir(rig.home.join("second")).unwrap();
+    rig.config("[providers.codex]\nhome = \"~/second\"\n");
+    rig.json(&["run", "--provider", "codex", "x"]);
+    let home = format!("CODEX_HOME={}", rig.home.join("second").display());
+    assert!(rig.read("env.codex").contains(&home));
+    for (text, said) in [
+        ("[providers.codex]\nhome = \"~/none\"\n", "no directory"),
+        ("[providers.agy]\nhome = \"~/second\"\n", "no setting"),
+        (
+            "[billing]\nstrict_no_overage = true\nallow_credit_overage = true\n",
+            "exclude",
+        ),
+    ] {
+        rig.config(text);
+        let out = rig.cli(&["status"]);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(said),
+            "{out:?}"
+        );
+    }
 }
 
 #[test]

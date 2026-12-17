@@ -57,8 +57,10 @@ export function provider(p: Provider, notes = false): string {
 	const quota = p.quota
 		? `used ${p.quota.windows.map((w) => `${w.id} ${Math.floor(w.used_percent)}%${reset(w.resets_at)}`).join(", ")}`
 		: "quota unknown";
-	const text = `${p.id}: ${login}, ${p.billing}${plan}, ${quota}`;
-	return clean(notes ? [text, `  ${p.program} ${p.version ?? ""}`, ...p.notes.map((n) => `  ${n}`)].join("\n") : text);
+	const credits = p.quota ? { disabled: ", credits off", enabled: ", account has credits", unknown: ", credits unknown" }[p.quota.overage] : "";
+	const state = { exhausted: ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
+	const text = `${p.id}: ${login}, ${p.billing}${plan}, ${quota}${credits}${state}`;
+	return clean(notes ? [text, `  ${p.program} ${p.version ?? ""}${p.account ? ` account #${p.account}` : ""}`, ...p.notes.map((n) => `  ${n}`)].join("\n") : text);
 }
 
 function reset(at: number | null): string {
