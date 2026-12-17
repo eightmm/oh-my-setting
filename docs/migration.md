@@ -44,8 +44,8 @@ V1 counted at the tag, V2 at its first complete version; code lines by `tokei`.
 
 | | V1 | V2 |
 |---|---|---|
-| Tracked files | 1,144 | 61 |
-| Code lines, all languages | 754,870 | 7,515 |
+| Tracked files | 1,144 | 62 |
+| Code lines, all languages | 754,870 | 8,025 |
 | Crates | 52 | 2 |
 | External packages in `Cargo.lock` | 113 | 61 |
 | Direct external dependencies | 21 | 7 |

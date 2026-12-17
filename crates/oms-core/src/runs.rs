@@ -2,7 +2,7 @@
 //! recovery. Pi and the CLI are both thin callers of [`Manager`].
 use crate::{
     billing,
-    config::{Config, Paths, Project},
+    config::{Config, OnExhausted, Paths, Project},
     process::{self, End, Spec},
     provider::{Billing, Event, Job, Kind, Status, classify},
     routing::{self, Choice, Plan, Want},
@@ -95,18 +95,27 @@ impl Manager {
     }
 
     /// Settles runs whose owner died: stops a worker that outlived it and keeps
-    /// the text and file changes it had produced so far.
+    /// the text and file changes it had produced so far. One process at a time
+    /// does this; the others go on without waiting.
     pub async fn recover(&self) -> Result<usize> {
+        let Some(_claim) = self.store.claim_recovery()? else {
+            return Ok(0);
+        };
         let orphans = self.store.orphans()?;
         for mut run in orphans.iter().cloned() {
-            if let Some(child) = &run.child {
-                process::stop_orphan(child);
-            }
+            process::stop_orphan(run.child.as_ref(), &run.id);
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
-                match Checkout::reopen(Path::new(&run.cwd), &copy).await {
-                    Some(checkout) => self.keep_change(&mut run, checkout).await,
-                    None => std::fs::remove_dir_all(&copy)?,
+                let kept = match self.store.base(&run.id) {
+                    Some(base) => {
+                        self.keep_change(&mut run, Checkout::reopen(&copy, base))
+                            .await
+                    }
+                    // The copy was never finished, so no worker ran in it.
+                    None => std::fs::remove_dir_all(&copy).map_err(Into::into),
+                };
+                if let Err(e) = kept {
+                    run.route.push(e.to_string());
                 }
             }
             run.status = RunStatus::Interrupted;
@@ -121,7 +130,7 @@ impl Manager {
             }
             self.store.save(&run)?;
         }
-        self.store.prune(self.cfg.limits.keep_runs)?;
+        self.store.prune(self.cfg.limits.keep_runs);
         Ok(orphans.len())
     }
 
@@ -158,8 +167,16 @@ impl Manager {
             probe(Kind::Kiro),
             probe(Kind::Pi)
         );
-        for status in [a, b, c, d, e].into_iter().flatten() {
+        for mut status in [a, b, c, d, e].into_iter().flatten() {
             let kind = Kind::parse(&status.id).expect("probes keep their id");
+            let said = [
+                &mut status.version,
+                &mut status.plan,
+                &mut status.auth_method,
+            ];
+            for text in said.into_iter().flatten().chain(&mut status.notes) {
+                *text = scrub::redact(text).into_owned();
+            }
             cache.insert(kind.id(), status);
         }
         let codex_quota = cache.get("codex").and_then(|s| s.quota.clone());
@@ -211,6 +228,7 @@ impl Manager {
             model: req.model.as_deref(),
             effort: req.effort.as_deref(),
             main_provider: req.main_provider.as_deref(),
+            resume: req.continue_run.is_some(),
         };
         let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
@@ -292,7 +310,10 @@ impl Manager {
             );
             run
         };
-        self.store.save(&run)?;
+        if let Err(e) = self.store.save(&run) {
+            lock(&self.live).remove(&run.id);
+            return Err(e);
+        }
         let (me, id) = (self.clone(), run.id.clone());
         tokio::spawn(async move {
             let run = me.drive(&id, req, resume, cancelled).await;
@@ -316,6 +337,7 @@ impl Manager {
             // Waiters read the store, so it is written before they wake.
             lock(&me.live).remove(&id);
             let _ = finished.send(true);
+            me.store.prune(me.cfg.limits.keep_runs);
             if let Some(tx) = &me.notices {
                 let _ = tx.send(Notice::Finished { run: Box::new(run) }).await;
             }
@@ -436,6 +458,20 @@ impl Manager {
         let total = plan.choices.len();
         for (at, choice) in plan.choices.iter().enumerate() {
             let kind = Kind::parse(&choice.provider).expect("routing returns known providers");
+            if self.store.cancel_requested(id) {
+                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+            }
+            if at > 0 {
+                // The attempt before this one may have taken long enough for
+                // the plan to fill up.
+                let fresh = self.statuses(&[kind], true).await;
+                let admitted = fresh
+                    .first()
+                    .map(|s| billing::admit(&self.cfg, s, &choice.model, true));
+                if let Some(Err(e)) = admitted {
+                    return finish(snapshot(), RunStatus::Failed, Some(e));
+                }
+            }
             let program = statuses.iter().find(|s| s.id == kind.id());
             let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
             let began = self.update(id, |run| {
@@ -447,6 +483,7 @@ impl Manager {
                 run.route = choice.reasons.clone();
                 run.served_model = None;
                 run.provider_session = None;
+                run.activity = None;
             });
             let began = began.expect("run is live until drive returns");
             let _ = self.store.save(&began);
@@ -479,8 +516,10 @@ impl Manager {
                 status.checked_at = 0;
             }
             let run = snapshot();
-            let next = failure.as_ref().is_some_and(|f| f.kind.allows_fallback())
-                && req.provider.is_none()
+            let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
+            let next = failure.as_ref().is_some_and(|f| {
+                f.kind.allows_fallback() && !(stay && f.kind == FailureKind::QuotaExhausted)
+            }) && req.provider.is_none()
                 && run.changed_files.is_empty()
                 && at + 1 < total;
             if !next {
@@ -521,7 +560,9 @@ impl Manager {
         let checkout = match mode {
             Mode::Write => {
                 let at = self.store.worktree(call.id);
-                Some(Checkout::create(Path::new(&call.req.cwd), &at).await?)
+                let copy = Checkout::create(Path::new(&call.req.cwd), &at).await?;
+                self.store.put(call.id, "base", &copy.base)?;
+                Some(copy)
             }
             Mode::ReadOnly => None,
         };
@@ -540,6 +581,7 @@ impl Manager {
         });
         let mut env = billing::worker_env(&self.cfg, std::env::vars());
         env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
+        env.push((process::RUN_ENV.into(), call.id.into()));
         let limit = call
             .req
             .timeout_secs
@@ -572,8 +614,13 @@ impl Manager {
             spec,
             cancelled,
             |child| {
-                if let Some(run) = self.update(call.id, |run| run.child = Some(child)) {
+                if let Some(run) = self.update(call.id, |run| run.child = Some(child.clone())) {
                     let _ = self.store.save(&run);
+                }
+                // Saved first, then checked; a canceller marks first, then looks
+                // for the child. So one of the two always sees the other.
+                if self.store.cancel_requested(call.id) {
+                    process::stop_orphan(Some(&child), call.id);
                 }
             },
             |line| seen.line(line),
@@ -583,33 +630,38 @@ impl Manager {
         let outcome = exit.and_then(|exit| seen.outcome(&exit, &text, limit));
         let usage = seen.usage.clone();
         let mut run = self.update(call.id, |_| {}).expect("run is live");
-        run.usage = usage;
+        if let Some(usage) = usage {
+            run.usage.get_or_insert_default().add(&usage);
+        }
         run.child = None;
         describe(&mut run, &text);
-        if !text.is_empty() {
-            self.store.put(call.id, "result.md", &text)?;
-        }
-        if let Some(copy) = checkout {
-            self.keep_change(&mut run, copy).await;
-        }
+        let kept = match checkout {
+            Some(copy) => self.keep_change(&mut run, copy).await,
+            None => Ok(()),
+        };
         self.update(call.id, |live| *live = run);
-        outcome
+        // Also when empty: the text of an earlier attempt is not this result.
+        self.store.put(call.id, "result.md", &text)?;
+        // Lost changes outrank how the worker ended, and forbid a fallback.
+        kept.and(outcome)
     }
 
     /// Stores what a write worker changed, finished or not, then drops its copy.
-    async fn keep_change(&self, run: &mut RunRecord, copy: Checkout) {
-        match copy.change().await {
-            Ok(change) if !change.files.is_empty() => {
-                run.changed_files = change.files;
-                match self.store.put(&run.id, "change.patch", &change.patch) {
-                    Ok(()) => run.patch = Some(self.store.patch(&run.id).display().to_string()),
-                    Err(e) => run.route.push(format!("patch not saved: {e}")),
-                }
-            }
-            Ok(_) => {}
-            Err(e) => run.route.push(format!("changes not collected: {e}")),
+    /// A copy whose changes cannot be read stays where it is.
+    async fn keep_change(&self, run: &mut RunRecord, copy: Checkout) -> Result<()> {
+        let patch = self.store.patch(&run.id);
+        run.changed_files = copy.change(&patch).await.map_err(|e| {
+            let at = copy.path.display();
+            Failure::new(
+                FailureKind::Unknown,
+                format!("the changes could not be collected and are still in {at}: {e}"),
+            )
+        })?;
+        if !run.changed_files.is_empty() {
+            run.patch = Some(patch.display().to_string());
         }
         copy.remove().await;
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Result<RunRecord> {
@@ -650,9 +702,7 @@ impl Manager {
         if run.status.is_live() {
             // Another process owns it: leave a marker, then stop its worker.
             self.store.request_cancel(id)?;
-            if let Some(child) = &run.child {
-                process::stop_orphan(child);
-            }
+            process::stop_orphan(run.child.as_ref(), id);
         }
         Ok(run)
     }
@@ -681,7 +731,9 @@ impl Manager {
                 let _ = done.wait_for(|d| *d).await;
             }
         };
-        let _ = tokio::time::timeout(Duration::from_secs(10), settle).await;
+        // Time for the grace period and for collecting a large change. Beyond
+        // it the next core settles the run.
+        let _ = tokio::time::timeout(Duration::from_secs(60), settle).await;
     }
 }
 
@@ -734,10 +786,12 @@ impl Collector<'_> {
                 manager.update(id, |run| run.provider_session = Some(session));
             }
             Event::Served(model) if !model.is_empty() => {
+                let model = scrub::redact(&model).into_owned();
                 manager.update(id, |run| run.served_model = Some(model));
             }
             Event::Session(_) | Event::Served(_) => {}
             Event::Text(text) => {
+                let text = scrub::redact(&text).into_owned();
                 if !text.trim().is_empty() {
                     // A later answer means an earlier error was retried.
                     self.error = None;
@@ -766,13 +820,7 @@ impl Collector<'_> {
                 self.tell(line, true);
             }
             Event::Usage(usage) => {
-                let sum = self.usage.get_or_insert_default();
-                sum.input_tokens += usage.input_tokens;
-                sum.output_tokens += usage.output_tokens;
-                sum.cached_tokens += usage.cached_tokens;
-                if let Some(credits) = usage.credits {
-                    *sum.credits.get_or_insert(0.0) += credits;
-                }
+                self.usage.get_or_insert_default().add(&usage);
             }
             Event::Quota(quota) => {
                 let _ = manager.store.save_quota(self.call.kind.id(), &quota);
@@ -783,9 +831,9 @@ impl Collector<'_> {
             }
             Event::Done(text) => {
                 self.done = true;
+                self.flush();
                 if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
                     self.text = text;
-                    self.delta.clear();
                 }
             }
             Event::Error(failure) => {
@@ -814,12 +862,17 @@ impl Collector<'_> {
         }
     }
 
-    fn finish(&mut self) -> String {
-        if !self.delta.is_empty() {
-            let rest = std::mem::take(&mut self.delta);
+    /// The last streamed line may come without its line break.
+    fn flush(&mut self) {
+        let rest = std::mem::take(&mut self.delta);
+        if !rest.is_empty() {
             self.log.line(&rest);
             self.text.push_str(&rest);
         }
+    }
+
+    fn finish(&mut self) -> String {
+        self.flush();
         scrub::redact(self.text.trim()).into_owned()
     }
 

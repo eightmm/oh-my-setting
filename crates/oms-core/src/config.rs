@@ -10,6 +10,8 @@ use std::{
 pub struct Paths {
     pub config: PathBuf,
     pub state: PathBuf,
+    /// Where the installer puts the Pi extension.
+    pub data: PathBuf,
 }
 
 impl Paths {
@@ -27,6 +29,7 @@ impl Paths {
         Ok(Self {
             config: base("XDG_CONFIG_HOME", ".config")?,
             state: base("XDG_STATE_HOME", ".local/state")?,
+            data: base("XDG_DATA_HOME", ".local/share")?,
         })
     }
     pub fn config_file(&self) -> PathBuf {
@@ -37,7 +40,7 @@ impl Paths {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnExhausted {
-    Switch,
+    SwitchOrStop,
     Stop,
 }
 
@@ -60,7 +63,7 @@ impl Default for Billing {
             allow_metered_api: false,
             allow_paid_fallback: false,
             allow_credit_overage: false,
-            on_quota_exhausted: OnExhausted::Switch,
+            on_quota_exhausted: OnExhausted::SwitchOrStop,
             overage_margin_percent: 2.0,
         }
     }
@@ -224,6 +227,21 @@ mod tests {
         assert_eq!(agy.fragments(Profile::Fast), ["carbon"]);
         assert_eq!(agy.fragments(Profile::Deep), ["neon"]);
         assert_eq!(agy.exclude.unwrap(), ["argon"]);
+    }
+
+    #[test]
+    fn the_documented_defaults_are_the_real_ones() {
+        let docs = include_str!("../../../docs/providers.md");
+        let block = docs.split("```toml\n").nth(1).unwrap();
+        let shown: Config = toml::from_str(block.split("```").next().unwrap()).unwrap();
+        let mut real = Config::default();
+        let agy = Provider {
+            enabled: None,
+            ..real.provider("agy")
+        };
+        real.providers.insert("agy".into(), agy);
+        let json = |c: &Config| serde_json::to_value(c).unwrap();
+        assert_eq!(json(&shown), json(&real));
     }
 
     #[test]

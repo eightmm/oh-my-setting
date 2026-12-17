@@ -16,6 +16,10 @@ const MAX_LINE: usize = 4 * 1024 * 1024;
 const STDERR_TAIL: usize = 16 * 1024;
 const GRACE: Duration = Duration::from_secs(3);
 
+/// Names the run in a worker's environment. Agent CLIs start their tools in new
+/// sessions, which a signal to the process group does not reach.
+pub const RUN_ENV: &str = "OMS_V2_RUN";
+
 pub struct Spec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
@@ -52,6 +56,7 @@ pub async fn run(
     mut line: impl FnMut(&str) -> bool,
 ) -> Result<Exit> {
     let mut exits = signal(SignalKind::child())?;
+    let marker = spec.env.iter().find(|(name, _)| name == RUN_ENV).cloned();
     let mut child = Command::new(&spec.program)
         .args(&spec.args)
         .env_clear()
@@ -133,8 +138,11 @@ pub async fn run(
     group.signal(Signal::KILL);
     let status = child.wait().await?;
     std::mem::forget(group);
+    if let Some((_, run)) = &marker {
+        sweep(run);
+    }
     feed.abort();
-    // A descendant that left the group could hold the pipe open forever.
+    // Where `sweep` does nothing, a descendant could hold the pipe open forever.
     let _ = timeout(Duration::from_secs(1), async {
         while open {
             match stdout.read(&mut chunk).await {
@@ -307,14 +315,48 @@ pub fn is_alive(id: &ProcessId) -> bool {
     !id.started.is_empty() && identify(id.pid).as_ref() == Some(id)
 }
 
-/// Stops a worker group left by a dead owner. Only an exact identity match
-/// counts; a reused PID is left alone.
-pub fn stop_orphan(id: &ProcessId) -> bool {
-    let Some(pid) = Pid::from_raw(id.pid).filter(|_| is_alive(id)) else {
-        return false;
-    };
-    kill_process_group(pid, Signal::KILL).is_ok()
+/// Stops a worker this process does not supervise. Only an exact identity match
+/// counts; a reused PID is left alone. The owner may have died before it could
+/// record an identity, so the marker is looked for in any case.
+pub fn stop_orphan(id: Option<&ProcessId>, run: &str) {
+    let leader = id.filter(|id| is_alive(id));
+    if let Some(pid) = leader.and_then(|id| Pid::from_raw(id.pid)) {
+        let _ = kill_process_group(pid, Signal::KILL);
+    }
+    sweep(run);
 }
+
+/// Kills every process that carries the run's marker, until none is left.
+#[cfg(target_os = "linux")]
+fn sweep(run: &str) {
+    use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
+    let marker = format!("{RUN_ENV}={run}");
+    for _ in 0..50 {
+        let mut found = false;
+        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let pid = name.to_str().and_then(|n| n.parse().ok());
+            let Some(pid) = pid.and_then(Pid::from_raw) else {
+                continue;
+            };
+            // Opened before the check, so a reused PID cannot be hit.
+            let Ok(handle) = pidfd_open(pid, PidfdFlags::empty()) else {
+                continue;
+            };
+            let env = std::fs::read(entry.path().join("environ")).unwrap_or_default();
+            if env.split(|b| *b == 0).any(|var| var == marker.as_bytes()) {
+                found |= pidfd_send_signal(&handle, Signal::KILL).is_ok();
+            }
+        }
+        if !found {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sweep(_run: &str) {}
 
 #[cfg(test)]
 mod tests {
@@ -416,6 +458,6 @@ mod tests {
         let mut me = identify(std::process::id() as i32).unwrap();
         assert!(is_alive(&me));
         me.started.push('0');
-        assert!(!is_alive(&me) && !stop_orphan(&me));
+        assert!(!is_alive(&me));
     }
 }

@@ -1,4 +1,4 @@
-//! Secret redaction for everything that is persisted, shown or sent to a worker.
+//! Makes worker text safe to store and show: no secrets, no terminal control.
 use regex::{Captures, Regex};
 use std::{borrow::Cow, sync::LazyLock};
 
@@ -6,7 +6,9 @@ const MARK: &str = "[redacted]";
 
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z)",
+        // Without an END line the key ends where its alphabet does.
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        r"(?:[\s\\\w+/=,:-]*?-----END [A-Z ]*PRIVATE KEY-----|[\s\\\w+/=,:-]*)",
         r"|\b(?:sk|rk|pk)[-_](?:live_|test_|ant-|proj-)?[A-Za-z0-9_-]{16,}",
         r"|\bgh[pousr]_[A-Za-z0-9_]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}",
         r"|\bglpat-[A-Za-z0-9_-]{20,}|\bnpm_[A-Za-z0-9]{36,}|\bhf_[A-Za-z0-9]{30,}",
@@ -21,20 +23,42 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
 // must look like a literal, so code such as `token = next()` stays intact.
 static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?i)((?:api[-_]?key|secret(?:[-_]?key)?|access[-_]?token|auth[-_]?token"#,
-        r#"|password|passwd)["']?\s*[:=]\s*["']?)([A-Za-z0-9+/_.~-]{16,}=*)"#,
+        r#"(?i)((?:api[-_]?key|secret(?:[-_]?key)?|token|password|passwd)"#,
+        r#"["']?\s*[:=]\s*["']?)([A-Za-z0-9+/_.~-]{6,}=*)"#,
         r#"|(authorization:\s*(?:bearer|basic)\s+)(\S+)|(://[^\s/:@]+:)([^\s/@]+)(?:@)"#,
     ))
     .expect("static pattern")
 });
 
+static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(\r\n)|\x1b\[[0-?]*[ -/]*[@-~]",
+        r"|\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[ -/]*[0-~]",
+        r"|[\x00-\x08\x0b-\x1f\x7f-\u{9f}]",
+    ))
+    .expect("static pattern")
+});
+
 pub fn redact(text: &str) -> Cow<'_, str> {
+    if CONTROL.is_match(text) {
+        let plain = CONTROL.replace_all(text, "$1");
+        return Cow::Owned(secrets(&plain).into_owned());
+    }
+    secrets(text)
+}
+
+fn secrets(text: &str) -> Cow<'_, str> {
     let first = TOKENS.replace_all(text, MARK);
     let second = ASSIGNED.replace_all(&first, |c: &Captures<'_>| {
         if let Some(name) = c.get(1) {
-            // A value needs a digit; plain identifiers are not credentials.
+            // A value needs a digit; plain identifiers are not credentials, and
+            // short ones count only for passwords that are not a call.
             let value = &c[2];
-            if !value.bytes().any(|b| b.is_ascii_digit()) {
+            let after = &first[c.get(0).map_or(0, |m| m.end())..];
+            let password = name.as_str().to_ascii_lowercase().contains("passw");
+            if !value.bytes().any(|b| b.is_ascii_digit())
+                || (value.len() < 16 && (!password || after.starts_with('(')))
+            {
                 return c[0].to_string();
             }
             format!("{}{MARK}", name.as_str())
@@ -91,15 +115,50 @@ mod tests {
             "let token = parser.next_significant_token();",
             "password: PasswordFieldDefinition,",
             "https://example.com:8080/path",
+            "token: u32, password = read_line2(), max_tokens: 1234567890123456",
+            "line one\r\n\tline two",
         ] {
             assert_eq!(redact(code), code);
         }
     }
 
     #[test]
-    fn an_unterminated_private_key_is_removed_to_the_end() {
-        let text = format!("a\n-----BEGIN RSA {} KEY-----\nMIIabc\nrest", "PRIVATE");
-        assert_eq!(redact(&text), format!("a\n{MARK}"));
+    fn credentials_are_found_by_their_name() {
+        let long = "abcdEFGH1234".repeat(2);
+        for (text, want) in [
+            (
+                format!("GITHUB_TOKEN={long}"),
+                format!("GITHUB_TOKEN={MARK}"),
+            ),
+            (
+                format!("\"refresh_token\": \"1//0{long}\""),
+                format!("\"refresh_token\": \"{MARK}\""),
+            ),
+            ("password=hunter2 x".into(), format!("password={MARK} x")),
+        ] {
+            assert_eq!(redact(&text), want);
+        }
+    }
+
+    #[test]
+    fn a_private_key_goes_and_the_text_around_it_stays() {
+        let begin = format!("-----BEGIN RSA {} KEY-----", "PRIVATE");
+        let end = begin.replace("BEGIN", "END");
+        let whole = format!("a\n{begin}\nMIIabc+/=\n{end}\nrest");
+        assert_eq!(redact(&whole), format!("a\n{MARK}\nrest"));
+        assert_eq!(redact(&format!("a\n{begin}\nMIIabc")), format!("a\n{MARK}"));
+        // A report that only mentions the header keeps its findings.
+        let prose = format!("the `{begin}` line matters.\n- [high] a.rs:1 bug");
+        assert_eq!(
+            redact(&prose),
+            format!("the `{MARK}` line matters.\n- [high] a.rs:1 bug")
+        );
+    }
+
+    #[test]
+    fn terminal_control_is_removed() {
+        let text = "a\u{1b}[2Jb\u{1b}]52;c;aGk=\u{7}c\u{1b}]0;t\u{1b}\\d\re\u{9b}f\u{1b}(Bg";
+        assert_eq!(redact(text), "abcdefg");
     }
 
     #[test]

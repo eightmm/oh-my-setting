@@ -103,9 +103,6 @@ pub fn admit(cfg: &Config, status: &Status, model: &ModelInfo, fallback: bool) -
         Source::Metered if !cfg.metered_allowed() => {
             return blocked(format!("{} would use a metered API account", status.id));
         }
-        Source::Metered if fallback && !cfg.billing.allow_paid_fallback => {
-            return blocked(format!("{}: paid fallback is off", status.id));
-        }
         Source::Metered => {}
         Source::Unknown if cfg.billing.subscription_only => {
             return blocked(format!(
@@ -114,6 +111,9 @@ pub fn admit(cfg: &Config, status: &Status, model: &ModelInfo, fallback: bool) -
             ));
         }
         Source::Unknown => {}
+    }
+    if fallback && status.billing != Source::Subscription && !cfg.billing.allow_paid_fallback {
+        return blocked(format!("{}: paid fallback is off", status.id));
     }
     let Some(quota) = &status.quota else {
         return Ok(());

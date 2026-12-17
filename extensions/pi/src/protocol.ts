@@ -1,0 +1,105 @@
+// The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
+// sides to it; policy such as routing and billing lives in the core only.
+export const PROTOCOL_VERSION = 1;
+
+export type RunStatus =
+	| "queued"
+	| "running"
+	| "succeeded"
+	| "failed"
+	| "timed_out"
+	| "cancelled"
+	| "interrupted";
+export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
+export const PROFILES = ["fast", "balanced", "deep"] as const;
+export const VERDICTS = ["accepted", "partially_accepted", "rejected", "superseded"] as const;
+
+export interface Failure {
+	kind: string;
+	message: string;
+}
+
+export interface Run {
+	id: string;
+	action: (typeof ACTIONS)[number];
+	mode: "read_only" | "write";
+	task: string;
+	cwd: string;
+	session: string | null;
+	provider: string | null;
+	model: string | null;
+	served_model: string | null;
+	effort: string | null;
+	status: RunStatus;
+	created_at: number;
+	started_at: number | null;
+	finished_at: number | null;
+	activity: string | null;
+	summary: string;
+	findings: { severity: string; text: string }[];
+	evidence: string[];
+	changed_files: string[];
+	patch: string | null;
+	error: Failure | null;
+	usage: { input_tokens: number; output_tokens: number; cached_tokens: number; credits?: number } | null;
+	route: string[];
+	attempts: { provider: string; model: string | null; error: Failure }[];
+	provider_session: string | null;
+	verdict: (typeof VERDICTS)[number] | null;
+}
+
+export interface Provider {
+	id: string;
+	vendor: string;
+	transport: string;
+	program: string | null;
+	version: string | null;
+	auth: "ok" | "required" | "unknown";
+	auth_method: string | null;
+	plan: string | null;
+	billing: "subscription" | "metered" | "unknown";
+	models: { id: string; efforts: string[]; default_effort: string | null; quota_group: string | null }[];
+	models_source: string;
+	quota: {
+		windows: { id: string; group: string | null; used_percent: number; resets_at: number | null }[];
+		credits_possible: boolean;
+		observed_at: number;
+		source: string;
+	} | null;
+	supports: { streaming: boolean; resume: boolean; read_only: boolean; write: boolean };
+	notes: string[];
+	checked_at: number;
+}
+
+export interface RunRequest {
+	action: Run["action"];
+	task: string;
+	cwd: string;
+	provider?: string;
+	model?: string;
+	effort?: string;
+	profile?: (typeof PROFILES)[number];
+	mode?: Run["mode"];
+	timeout_secs?: number;
+	continue_run?: string;
+	main_provider?: string;
+	session?: string;
+}
+
+export interface Methods {
+	"providers.list": [{ refresh?: boolean }, { providers: Provider[] }];
+	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
+	"agent.wait": [{ id: string }, { run: Run }];
+	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
+	"agent.result": [{ id: string }, { run: Run; text: string }];
+	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
+	"agent.cancel": [{ id: string }, { run: Run }];
+	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
+}
+
+export type Notice =
+	| { method: "agent.started"; params: { run: Run } }
+	| { method: "agent.progress"; params: { id: string; activity: string } }
+	| { method: "agent.finished"; params: { run: Run } };
+
+export const isLive = (run: Run): boolean => run.status === "queued" || run.status === "running";

@@ -140,16 +140,36 @@ impl Store {
         Ok(runs)
     }
 
-    pub fn prune(&self, keep: usize) -> Result<()> {
-        for run in self
-            .list()?
-            .iter()
-            .skip(keep)
-            .filter(|r| !r.status.is_live())
-        {
-            fs::remove_dir_all(self.dir(&run.id))?;
+    /// Held until the returned file is dropped; None when another process
+    /// holds it. The kernel releases it if that process dies.
+    pub fn claim_recovery(&self) -> Result<Option<fs::File>> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.root.join("recovery.lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
         }
-        Ok(())
+    }
+
+    /// The snapshot a run's copy started from, saved once the copy is complete.
+    pub fn base(&self, id: &str) -> Option<String> {
+        fs::read_to_string(self.dir(id).join("base")).ok()
+    }
+
+    /// Best effort: two processes may do this at once, and an old record that
+    /// cannot be removed must not stop anything else.
+    pub fn prune(&self, keep: usize) {
+        let runs = self.list().unwrap_or_default();
+        for run in runs.iter().skip(keep).filter(|r| !r.status.is_live()) {
+            let _ = fs::remove_dir_all(self.dir(&run.id));
+            // Present only if its changes could not be collected.
+            let _ = fs::remove_dir_all(self.worktree(&run.id));
+        }
     }
 
     pub fn open_transcript(&self, id: &str) -> Result<Transcript> {
@@ -158,7 +178,11 @@ impl Store {
             .create(true)
             .mode(0o600)
             .open(self.dir(id).join("transcript.txt"))?;
-        Ok(Transcript { file, size: 0 })
+        Ok(Transcript {
+            size: file.metadata()?.len(),
+            file,
+            in_key: false,
+        })
     }
 
     /// Text from `offset`, or the last part when none is given, and the next
@@ -197,6 +221,8 @@ impl Store {
 pub struct Transcript {
     file: fs::File,
     size: u64,
+    /// Streamed text arrives line by line, so a private key spans calls.
+    in_key: bool,
 }
 
 impl Transcript {
@@ -205,6 +231,17 @@ impl Transcript {
         if self.size > MAX_TRANSCRIPT {
             return;
         }
+        if self.in_key {
+            let end = text.contains("-----END ");
+            let body = |b: u8| b.is_ascii_alphanumeric() || b"+/=:,- ".contains(&b);
+            self.in_key = !end && text.trim().bytes().all(body);
+            if end || self.in_key {
+                return;
+            }
+        }
+        self.in_key = text.contains("-----BEGIN ")
+            && text.contains("PRIVATE KEY-----")
+            && !text.contains("-----END ");
         let mut text = crate::scrub::redact(text).into_owned();
         text.push('\n');
         self.size += text.len() as u64;

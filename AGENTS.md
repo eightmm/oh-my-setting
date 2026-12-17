@@ -19,7 +19,7 @@ OMS lets a main agent use other agents. It is not a workflow engine.
 13. Signal only processes whose identity (PID and start time) was recorded.
 14. Bound every buffer, list, retry and wait.
 15. Failures keep their real message and partial output.
-16. Worker text is untrusted: strip it for terminals, redact it for storage.
+16. Worker text is untrusted: `scrub::redact` it once, where it enters.
 17. No placeholder, no speculative option, no abstraction with one user.
 18. Delete before adding. A new dependency needs a reason in the PR.
 19. Test behaviour through the real binary and the fake CLIs; extend the

@@ -5,7 +5,7 @@ use crate::{
     process::Lines,
     provider::Kind,
     runs::{Manager, Notice},
-    types::{Failure, Result, RunRecord, RunRequest, Verdict},
+    types::{Failure, FailureKind, Result, RunRecord, RunRequest, Verdict},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -33,7 +33,8 @@ pub const METHODS: &[&str] = &[
 /// Messages waiting for a slow reader. Progress is dropped beyond this;
 /// replies and results wait.
 const OUTBOX: usize = 256;
-/// Requests answered at once; further input waits in the pipe.
+/// Requests answered at once. More are refused, so that input is always read
+/// and a cancel always gets through.
 const CONCURRENT: usize = 64;
 
 #[derive(Deserialize)]
@@ -144,73 +145,86 @@ pub async fn serve(
     let mut lines = Lines::default();
     let mut chunk = vec![0u8; 32 * 1024];
     let mut ready = false;
-    tokio::pin!(stop);
-    'serve: loop {
-        let n = tokio::select! {
-            n = input.read(&mut chunk) => n.unwrap_or(0),
-            () = &mut stop => break,
-            () = server.out.closed() => break,
-        };
-        if n == 0 {
-            break;
-        }
-        let mut rows = Vec::new();
-        let dropped = lines.dropped;
-        lines.push(&chunk[..n], &mut |line| {
-            rows.push(line.to_string());
-            true
-        });
-        if lines.dropped > dropped {
-            server
-                .reply(Value::Null, error(-32700, "message too large", None))
-                .await;
-        }
-        for row in rows.iter().filter(|r| !r.trim().is_empty()) {
-            let Ok(row) = serde_json::from_str::<Value>(row) else {
+    let read = async {
+        loop {
+            let n = input.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            let mut rows = Vec::new();
+            let dropped = lines.dropped;
+            lines.push(&chunk[..n], &mut |line| {
+                rows.push(line.to_string());
+                true
+            });
+            if lines.dropped > dropped {
                 server
-                    .reply(Value::Null, error(-32700, "parse error", None))
+                    .reply(Value::Null, error(-32700, "message too large", None))
                     .await;
-                continue;
-            };
-            let id = row.get("id").cloned().unwrap_or_default();
-            let method = row.get("method").and_then(Value::as_str).map(String::from);
-            let params = row.get("params").cloned().unwrap_or_else(|| json!({}));
-            let body = match method.as_deref() {
-                _ if row.get("jsonrpc") != Some(&json!("2.0")) => {
-                    error(-32600, "expected jsonrpc 2.0", None)
-                }
-                None => error(-32600, "missing method", None),
-                Some("initialize") => match server.initialize(params).await {
-                    Ok(value) => {
-                        ready = true;
-                        json!({"result": value})
-                    }
-                    Err(fault) => fault.body(),
-                },
-                Some(name) if !METHODS.contains(&name) => {
-                    error(-32601, &format!("unknown method `{name}`"), None)
-                }
-                Some("shutdown") => {
-                    server.reply(id, json!({"result": {}})).await;
-                    break 'serve;
-                }
-                Some(_) if !ready => error(-32600, "call initialize first", None),
-                Some(name) => {
-                    let (server, name) = (server.clone(), name.to_string());
-                    let permit = server.slots.clone().acquire_owned().await;
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        let body = match server.call(&name, params).await {
-                            Ok(value) => json!({"result": value}),
-                            Err(fault) => fault.body(),
-                        };
-                        server.reply(id, body).await;
-                    });
+            }
+            for row in rows.iter().filter(|r| !r.trim().is_empty()) {
+                let Ok(row) = serde_json::from_str::<Value>(row) else {
+                    server
+                        .reply(Value::Null, error(-32700, "parse error", None))
+                        .await;
                     continue;
-                }
-            };
-            server.reply(id, body).await;
+                };
+                let id = row.get("id").cloned().unwrap_or_default();
+                let method = row.get("method").and_then(Value::as_str).map(String::from);
+                let params = row.get("params").cloned().unwrap_or_else(|| json!({}));
+                let body = match method.as_deref() {
+                    _ if row.get("jsonrpc") != Some(&json!("2.0")) => {
+                        error(-32600, "expected jsonrpc 2.0", None)
+                    }
+                    None => error(-32600, "missing method", None),
+                    Some("initialize") => match server.initialize(params).await {
+                        Ok(value) => {
+                            ready = true;
+                            json!({"result": value})
+                        }
+                        Err(fault) => fault.body(),
+                    },
+                    Some(name) if !METHODS.contains(&name) => {
+                        error(-32601, &format!("unknown method `{name}`"), None)
+                    }
+                    Some("shutdown") => {
+                        server.reply(id, json!({"result": {}})).await;
+                        return;
+                    }
+                    Some(_) if !ready => error(-32600, "call initialize first", None),
+                    // Quick, and the way out when every slot waits for a run.
+                    Some(name @ "agent.cancel") => match server.call(name, params).await {
+                        Ok(value) => json!({"result": value}),
+                        Err(fault) => fault.body(),
+                    },
+                    Some(name) => {
+                        let Ok(permit) = server.slots.clone().try_acquire_owned() else {
+                            let text = format!("{CONCURRENT} requests are already open");
+                            let busy = Failure::new(FailureKind::LimitReached, text);
+                            server.reply(id, Fault::Failed(busy).body()).await;
+                            continue;
+                        };
+                        let (server, name) = (server.clone(), name.to_string());
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let body = match server.call(&name, params).await {
+                                Ok(value) => json!({"result": value}),
+                                Err(fault) => fault.body(),
+                            };
+                            server.reply(id, body).await;
+                        });
+                        continue;
+                    }
+                };
+                server.reply(id, body).await;
+            }
         }
+    };
+    // Raced as a whole: not even a reply to a stuck client may delay a stop.
+    tokio::select! {
+        () = read => {}
+        () = stop => {}
+        () = server.out.closed() => {}
     }
     if let Ok(manager) = &server.manager {
         manager.shutdown().await;

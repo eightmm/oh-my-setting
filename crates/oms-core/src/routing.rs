@@ -17,6 +17,8 @@ pub struct Want<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub main_provider: Option<&'a str>,
+    /// The run continues an earlier session.
+    pub resume: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -66,6 +68,7 @@ pub fn plan(
     let main = want.main_provider.and_then(vendor);
     let mut excluded = Vec::new();
     let mut ranked = Vec::new();
+    let mut spent = None;
     for (order, id) in ids.into_iter().enumerate() {
         let status = statuses
             .iter()
@@ -94,19 +97,36 @@ pub fn plan(
                 }
                 ranked.push(((shaky, same, low, order), choice));
             }
-            Err(reason) => excluded.push(Excluded {
-                provider: id.into(),
-                reason,
-            }),
+            Err(reason) => {
+                if reason.kind == FailureKind::QuotaExhausted && spent.is_none() {
+                    spent = Some((order, reason.clone()));
+                }
+                excluded.push(Excluded {
+                    provider: id.into(),
+                    reason,
+                });
+            }
         }
     }
     ranked.sort_by_key(|(rank, _)| *rank);
-    let mut choices: Vec<_> = ranked.into_iter().map(|(_, c)| c).collect();
-    let spent = excluded
-        .iter()
-        .find(|e| e.reason.kind == FailureKind::QuotaExhausted);
-    if let (OnExhausted::Stop, Some(e)) = (cfg.billing.on_quota_exhausted, spent) {
-        return Err(e.reason.clone());
+    // `stop` forbids moving past a spent provider, not having one further down.
+    if let (OnExhausted::Stop, Some((at, reason))) = (cfg.billing.on_quota_exhausted, spent)
+        && ranked.iter().all(|((.., order), _)| at < *order)
+    {
+        return Err(reason);
+    }
+    // Ranking can turn the first choice into a fallback, so this comes last.
+    let mut choices: Vec<Choice> = Vec::new();
+    for (_, choice) in ranked {
+        let status = statuses.iter().find(|s| s.id == choice.provider);
+        let fallback = !choices.is_empty();
+        match billing::admit(cfg, status.expect("ranked above"), &choice.model, fallback) {
+            Ok(()) => choices.push(choice),
+            Err(reason) => excluded.push(Excluded {
+                provider: choice.provider,
+                reason,
+            }),
+        }
     }
     if choices.is_empty() {
         // One candidate: its own reason is the answer. Several: list them.
@@ -161,6 +181,12 @@ fn candidate(
         return refuse(
             FailureKind::PermissionDenied,
             format!("{id} runs read-only here"),
+        );
+    }
+    if want.resume && !status.supports.resume {
+        return refuse(
+            FailureKind::InvalidRequest,
+            format!("{id} keeps no session to continue; start a new run"),
         );
     }
     let (model, mut reasons) = pick_model(want, status, &settings)?;
@@ -327,6 +353,7 @@ mod tests {
             model: None,
             effort: None,
             main_provider: None,
+            resume: false,
         }
     }
     fn go(w: &Want<'_>, s: &[Status]) -> Result<Plan> {
@@ -373,6 +400,33 @@ mod tests {
             false
         });
         assert_eq!(stop.unwrap_err().kind, FailureKind::QuotaExhausted);
+        // A spent provider further down does not stop a healthy first choice.
+        let mut s = all();
+        s[1] = used(s[1].clone(), 100.0);
+        let p = plan(&want(Action::Ask), &s, &cfg, &Project::default(), &|_| {
+            false
+        });
+        assert_eq!(ids(&p.unwrap()), ["codex", "agy"]);
+    }
+
+    #[test]
+    fn a_paid_provider_never_becomes_a_fallback_by_ranking() {
+        let mut cfg = Config::default();
+        cfg.billing.subscription_only = false;
+        cfg.billing.allow_metered_api = true;
+        let mut s = all();
+        for billing in [Billing::Metered, Billing::Unknown] {
+            s[0].billing = billing;
+            let go = |shaky: bool| {
+                let shaky = move |id: &str| shaky && id == "codex";
+                let p = plan(&want(Action::Ask), &s, &cfg, &Project::default(), &shaky);
+                p.unwrap()
+            };
+            assert_eq!(ids(&go(false)), ["codex", "claude", "agy"]);
+            let p = go(true);
+            assert_eq!(ids(&p), ["claude", "agy"]);
+            assert_eq!(p.excluded[0].reason.kind, FailureKind::BillingBlocked);
+        }
     }
 
     #[test]

@@ -1,7 +1,12 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
 use crate::rig::{Rig, alive, eventually};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fs,
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 fn kind(run: &Value) -> &str {
     run["error"]["kind"].as_str().unwrap_or("none")
@@ -276,11 +281,11 @@ fn timeout_and_cancel_keep_partial_text_and_kill_the_whole_group() {
         ("timeout", &json!("timed_out"))
     );
     assert_eq!(run["summary"], "partial finding");
-    assert!(!alive(&rig.read("grandchild")));
+    assert!(!alive(&rig.read("grandchild")) && !alive(&rig.read("detached")));
 
-    fs::remove_file(rig.home.join("grandchild")).unwrap();
+    fs::remove_file(rig.home.join("detached")).unwrap();
     let id = c.run("other FAKE=hang", json!({"provider": "claude"}));
-    eventually("worker is up", || rig.read("grandchild").ends_with('\n'));
+    eventually("worker is up", || rig.read("detached").ends_with('\n'));
     c.call("agent.cancel", json!({"id": id})).unwrap();
     let run = c.wait(&id);
     assert_eq!(
@@ -289,6 +294,7 @@ fn timeout_and_cancel_keep_partial_text_and_kill_the_whole_group() {
     );
     assert_eq!(run["summary"], "partial finding");
     eventually("group is gone", || !alive(&rig.read("grandchild")));
+    eventually("detached is gone", || !alive(&rig.read("detached")));
     // A second cancel finds a settled run and leaves it alone.
     assert_eq!(
         c.call("agent.cancel", json!({"id": id})).unwrap()["run"]["status"],
@@ -411,6 +417,37 @@ fn secrets_are_redacted_from_every_record() {
 }
 
 #[test]
+fn worker_text_is_safe_to_show_and_store_however_it_arrives() {
+    let rig = Rig::new();
+    let (begin, end) = ("-----BEGIN RSA ", "-----END RSA ");
+    let key = "PRIVATE KEY-----";
+    rig.put(
+        "secret",
+        &format!(
+            r"\u001b]52;c;aGk=\u0007\u001b[2J{begin}{key}\nMIIsecretbody12\n{end}{key}\nafter"
+        ),
+    );
+    for provider in ["codex", "agy", "kiro"] {
+        let out = rig.cli(&["run", "FAKE=secret", "--provider", provider]);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("after") && !text.contains('\u{1b}'),
+            "{text:?}"
+        );
+        let run = &rig.json(&["agents"])[0];
+        let log = format!(
+            ".local/state/oms-v2/runs/{}/transcript.txt",
+            run["id"].as_str().unwrap()
+        );
+        let log = rig.read(&log);
+        assert!(
+            log.contains("after") && !log.contains("MIIsecret"),
+            "{provider}: {log}"
+        );
+    }
+}
+
+#[test]
 fn a_follow_up_continues_the_provider_session() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -427,13 +464,56 @@ fn a_follow_up_continues_the_provider_session() {
 }
 
 #[test]
+fn a_follow_up_is_refused_where_no_session_is_kept() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let first = c.finish(
+        "look",
+        json!({"provider": "pi", "model": "openai-codex/gpt-9-luna"}),
+    );
+    assert_eq!(first["status"], "succeeded", "{first}");
+    let error = c.try_run("and why?", json!({"continue_run": first["id"]}));
+    assert!(
+        error.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("no session")
+    );
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn many_waiting_requests_do_not_block_cancel_or_a_stop() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let first = c.run("FAKE=hang", json!({"provider": "codex"}));
+    let second = c.run("other FAKE=hang", json!({"provider": "claude"}));
+    let waits: Vec<_> = (0..64)
+        .map(|_| c.send("agent.wait", json!({"id": first})))
+        .collect();
+    let error = c.call("agent.list", json!({})).unwrap_err();
+    assert_eq!(error["data"]["kind"], "limit_reached");
+    c.call("agent.cancel", json!({"id": first})).unwrap();
+    for id in waits {
+        assert_eq!(c.reply(json!(id))["result"]["run"]["status"], "cancelled");
+    }
+    for _ in 0..64 {
+        c.send("agent.wait", json!({"id": second}));
+    }
+    let pid = c.child.id().to_string();
+    assert!(Command::new("kill").arg(&pid).status().unwrap().success());
+    eventually("the core stops", || !alive(&pid));
+    assert!(!alive(&rig.read("detached")));
+}
+
+#[test]
 fn closing_the_client_stops_its_workers() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex"}));
-    eventually("worker is up", || rig.read("grandchild").ends_with('\n'));
+    eventually("worker is up", || rig.read("detached").ends_with('\n'));
     drop(c);
-    assert!(!alive(&rig.read("grandchild")));
+    assert!(!alive(&rig.read("grandchild")) && !alive(&rig.read("detached")));
     let runs = rig.json(&["agents"]);
     assert_eq!(
         (&runs[0]["id"], &runs[0]["status"]),
@@ -446,7 +526,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex", "mode": "write"}));
-    eventually("worker is up", || rig.read("grandchild").ends_with('\n'));
+    eventually("worker is up", || rig.read("detached").ends_with('\n'));
     let copy = rig.home.join(".local/state/oms-v2/worktrees").join(&id);
     fs::write(copy.join("half.txt"), "half\n").unwrap();
     c.child.kill().unwrap();
@@ -458,6 +538,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
         .unwrap();
     assert_eq!(hello["recovered"], 1);
     eventually("orphan is gone", || !alive(&rig.read("grandchild")));
+    assert!(!alive(&rig.read("detached")));
     let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
     assert_eq!(
         (kind(&run), &run["status"]),
@@ -471,11 +552,51 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
 }
 
 #[test]
+fn several_processes_settle_a_dead_run_once_and_keep_committed_work() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=hang", json!({"provider": "codex", "mode": "write"}));
+    eventually("worker is up", || rig.read("detached").ends_with('\n'));
+    let copy = rig.home.join(".local/state/oms-v2/worktrees").join(&id);
+    let script = "echo done > kept.txt; git add .; git -c user.name=w -c user.email=w@example.invalid commit -qm w; echo more > loose.txt";
+    let shell = Command::new("sh")
+        .args(["-ec", script])
+        .current_dir(&copy)
+        .status();
+    assert!(shell.unwrap().success());
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+
+    let all: Vec<_> = (0..6)
+        .map(|_| {
+            rig.command()
+                .args(["--json", "agents"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut child in all {
+        assert!(child.wait().unwrap().success());
+    }
+    let run = &rig.json(&["agents"])[0];
+    assert_eq!(run["status"], "interrupted");
+    assert_eq!(
+        run["changed_files"],
+        json!(["A\tkept.txt", "A\tloose.txt"]),
+        "{run}"
+    );
+    let patch = fs::read_to_string(run["patch"].as_str().unwrap()).unwrap();
+    assert!(patch.contains("+done") && patch.contains("+more"));
+    assert!(!copy.exists());
+}
+
+#[test]
 fn another_process_can_see_and_cancel_a_run() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex"}));
-    eventually("worker is up", || rig.read("grandchild").ends_with('\n'));
+    eventually("worker is up", || rig.read("detached").ends_with('\n'));
     assert_eq!(rig.json(&["agents"])[0]["status"], "running");
     assert!(rig.cli(&["cancel", &id]).status.success());
     let run = c.wait(&id);

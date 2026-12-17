@@ -21,7 +21,7 @@ async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String>
         env.iter()
             .map(|(k, v)| (k.to_string(), v.display().to_string())),
     );
-    // Repository hooks and filters of an untrusted tree have no say here.
+    // Hooks of the repository have no say here.
     let mut full: Vec<OsString> = [
         "-c",
         "core.hooksPath=/dev/null",
@@ -84,16 +84,10 @@ pub async fn diff(cwd: &Path) -> Option<String> {
 }
 
 pub struct Checkout {
-    repo: PathBuf,
-    base: String,
+    pub base: String,
     pub path: PathBuf,
     /// Same place inside the copy as the caller's directory in the repository.
     pub cwd: PathBuf,
-}
-
-pub struct Change {
-    pub files: Vec<String>,
-    pub patch: String,
 }
 
 impl Checkout {
@@ -140,56 +134,60 @@ impl Checkout {
             .ok()
             .and_then(|c| c.strip_prefix(&repo).map(Path::to_path_buf).ok())
             .unwrap_or_default();
+        let cwd = at.join(inner);
+        // Git does not keep a directory that holds only ignored files.
+        std::fs::create_dir_all(&cwd)?;
         Ok(Self {
-            cwd: at.join(inner),
-            repo,
+            cwd,
             base,
             path: at.into(),
         })
     }
 
-    /// Takes over a copy left by a dead owner; its HEAD is still the snapshot.
-    pub async fn reopen(cwd: &Path, at: &Path) -> Option<Self> {
-        let repo = root(cwd).await?;
-        let base = git(at, &["rev-parse", "HEAD"], &[]).await.ok()?;
-        Some(Self {
-            repo,
-            base: base.trim().into(),
+    /// Takes over a complete copy left by a dead owner.
+    pub fn reopen(at: &Path, base: String) -> Self {
+        Self {
+            base,
             path: at.into(),
             cwd: at.into(),
-        })
+        }
     }
 
-    pub async fn change(&self) -> Result<Change> {
+    /// Lists the changed files and, if there are any, has Git itself write the
+    /// patch: its bytes must survive line endings and encodings unchanged.
+    pub async fn change(&self, patch: &Path) -> Result<Vec<String>> {
         git(&self.path, &["add", "-A", "."], &[]).await?;
-        let diff = |extra: &'static [&'static str]| {
-            let mut args = vec![
+        let names = ["diff", "--cached", "--name-status", &self.base];
+        let files = git(&self.path, &names, &[]).await?;
+        if !files.is_empty() {
+            let output = format!("--output={}", patch.display());
+            // Every option here overrides a user setting that would make a
+            // patch `git apply` refuses.
+            let args = [
                 "diff",
                 "--cached",
+                "--binary",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
+                "--submodule=short",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "-U3",
+                &output,
+                &self.base,
             ];
-            args.extend(extra);
-            args.push(&self.base);
-            async move { git(&self.path, &args, &[]).await }
-        };
-        Ok(Change {
-            files: diff(&["--name-status"])
-                .await?
-                .lines()
-                .map(Into::into)
-                .collect(),
-            patch: diff(&["--binary"]).await?,
-        })
+            git(&self.path, &args, &[]).await?;
+        }
+        Ok(files.lines().map(Into::into).collect())
     }
 
     pub async fn remove(self) {
         let path = self.path.display().to_string();
         let args = ["worktree", "remove", "--force", &path];
-        if git(&self.repo, &args, &[]).await.is_err() {
+        if git(&self.path, &args, &[]).await.is_err() {
+            // Git drops the leftover entry of a missing worktree by itself.
             let _ = std::fs::remove_dir_all(&self.path);
-            let _ = git(&self.repo, &["worktree", "prune"], &[]).await;
         }
     }
 }
@@ -221,6 +219,8 @@ mod tests {
         sh(
             &repo,
             "git init -q; git config user.name t; git config user.email t@example.invalid
+            git config diff.noprefix true; git config diff.context 0
+            printf 'x\\r\\ny\\r\\n' > crlf; printf 'caf\\351\\n' > latin1
             echo one > a; echo s > sub/s; echo skip > .gitignore; git add .; git commit -qm i
             echo two > a; echo new > fresh; echo x > skip; git add fresh",
         );
@@ -237,12 +237,19 @@ mod tests {
         assert_eq!(read("a").as_deref(), Some("two\n"));
         assert_eq!(read("fresh").as_deref(), Some("new\n"));
         assert_eq!(read("skip"), None, "ignored files stay out");
-        assert!(copy.change().await.unwrap().files.is_empty());
+        let patch = tmp.join("p");
+        assert!(copy.change(&patch).await.unwrap().is_empty());
 
         std::fs::write(copy.path.join("a"), "three\n").unwrap();
         std::fs::write(copy.path.join("made"), "m\n").unwrap();
-        let change = copy.change().await.unwrap();
-        assert_eq!(change.files, ["M\ta", "A\tmade"]);
+        std::fs::write(copy.path.join("crlf"), "x\r\nz\r\n").unwrap();
+        std::fs::write(copy.path.join("latin1"), b"caf\xe9 \xe8\n").unwrap();
+        std::fs::write(copy.path.join("long"), vec![b'l'; 5 << 20]).unwrap();
+        let files = copy.change(&patch).await.unwrap();
+        assert_eq!(
+            files,
+            ["M\ta", "M\tcrlf", "M\tlatin1", "A\tlong", "A\tmade"]
+        );
         assert_eq!(std::fs::read_to_string(repo.join("a")).unwrap(), "two\n");
         copy.remove().await;
         assert_eq!(
@@ -254,8 +261,11 @@ mod tests {
         );
         assert_eq!(sh(&repo, "git worktree list | wc -l").trim(), "1");
 
-        std::fs::write(tmp.join("p"), &change.patch).unwrap();
         sh(&repo, "git apply ../p; grep -q three a; grep -q m made");
+        let bytes = |f: &str| std::fs::read(repo.join(f)).unwrap();
+        assert_eq!(bytes("crlf"), b"x\r\nz\r\n");
+        assert_eq!(bytes("latin1"), b"caf\xe9 \xe8\n");
+        assert_eq!(bytes("long").len(), 5 << 20);
         assert!(diff(&repo).await.unwrap().contains("three"));
         std::fs::remove_dir_all(&tmp).unwrap();
     }

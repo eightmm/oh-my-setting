@@ -1,0 +1,58 @@
+# OMS V2
+
+Lets one coding agent use others: Codex, Claude Code, Antigravity, Kiro and Pi
+run as supervised workers on the subscriptions you already have. A small Rust
+core does the work; a thin extension shows it in the [Pi](https://pi.dev)
+coding agent.
+
+V2 is an independent rewrite on the `v2` branch. V1 stays on `main`, and both
+can be installed side by side ([migration](docs/migration.md)).
+
+## Install
+
+Needs Rust (the version in `rust-toolchain.toml`), Git, and any of the
+`codex`, `claude`, `agy`, `kiro-cli` and `pi` commands, already logged in.
+Pi also needs Node (the version in `.node-version`).
+
+```bash
+git clone -b v2 https://github.com/eightmm/oh-my-setting && cd oh-my-setting
+scripts/install.sh --pi        # drop --pi to use only the command line
+oms-v2 doctor                  # logins, billing source, limits; calls no model
+oms-v2                         # opens Pi with OMS in it
+```
+
+`scripts/install.sh --uninstall` removes the command and the extension.
+
+## In Pi
+
+Ask in plain words: "have another model review this", "check this claim with
+Codex in the background". The model decides when that is worth it; nothing is
+planned, reviewed or delegated automatically.
+
+| | |
+|---|---|
+| `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, cancel |
+| `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
+| `/oms advisor on` | after a turn that edits files, another model reviews the diff (off by default) |
+
+## On the command line
+
+```bash
+oms-v2 run "Is this locking scheme sound?"          # ask
+oms-v2 run --action review "Check the retry logic"  # gets the uncommitted diff
+oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
+oms-v2 run --dry-run --action review x              # who would run, and why
+oms-v2 agents | watch | result ID [--patch] | cancel ID
+```
+
+A write run works in a disposable copy and returns a patch. Nothing is applied
+for you.
+
+## Costs
+
+Only subscription logins are used. API keys in your environment never reach a
+worker, a metered or unknown billing source is refused, and a run stops when the
+account starts to pay beyond its plan. [Providers](docs/providers.md) has the
+details and the settings.
+
+More: [architecture](docs/architecture.md) · [development](docs/development.md)
