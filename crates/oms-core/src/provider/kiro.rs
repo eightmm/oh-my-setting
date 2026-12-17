@@ -101,7 +101,6 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         read_only: true,
         // A trusted write tool also writes outside the workspace.
         write: false,
-        ..Supports::default()
     };
     s.notes.push("effort levels are not in its catalog".into());
     let usage = [

@@ -73,6 +73,10 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 	const { core, live, background } = host;
 	let pending: { brief: string; model: Model } | undefined;
 	let landing = false;
+	/** The turn has ended, so the command may take the brief. */
+	let settledOnce = false;
+	/** The user spoke in this session after the tool was called. */
+	let spoke = false;
 
 	/** Facts come from Git and the core, not from the model's memory. */
 	async function facts(ctx: ExtensionContext): Promise<string[]> {
@@ -129,18 +133,28 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			}
 			const brief = [
 				"Go on with this work. An earlier session handed it over with this brief; its conversation is not here.",
-				...PARTS.flatMap((part) => (params[part]?.trim() ? [`${part[0]?.toUpperCase()}${part.slice(1)}: ${params[part]?.trim()}`] : [])),
+				...PARTS.flatMap((part) => {
+					// The model may have read hostile text; the brief reaches the next session as the user's words.
+					const text = format.clean(params[part] ?? "").trim();
+					return text ? [`${part[0]?.toUpperCase()}${part.slice(1)}: ${text}`] : [];
+				}),
 				["Known to OMS at the handover:", ...(await facts(ctx))].join("\n"),
 			].join("\n\n");
 			// From here on results wait for the new session; the old one would lose them.
 			host.hold();
 			pending = { brief, model };
+			settledOnce = spoke = false;
 			return {
 				content: [{ type: "text", text: `The new session with ${name(model)} starts when this turn ends. Stop here.` }],
 				details: {},
 				terminate: true,
 			};
 		},
+	});
+
+	// Pi starts queued steering and follow-ups in this session after the tool ended the turn.
+	pi.on("message_start", ({ message }) => {
+		if (pending && message.role === "user") spoke = true;
 	});
 
 	pi.on("agent_start", () => {
@@ -158,15 +172,22 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 		settled(aborted: boolean, ctx: ExtensionContext): void {
 			if (!pending) return;
 			// Pi runs it as a command once every listener of this event is done.
-			if (!aborted) return pi.sendUserMessage("/oms handoff", { expandPromptTemplates: true });
+			if (!aborted && !spoke) {
+				settledOnce = true;
+				return pi.sendUserMessage("/oms handoff", { expandPromptTemplates: true });
+			}
 			pending = undefined;
 			host.release();
-			ctx.ui.notify("The handoff was stopped; this session goes on.", "info");
+			ctx.ui.notify(
+				aborted ? "The handoff was stopped; this session goes on." : "The handoff was not done because you went on in this session.",
+				"info",
+			);
 		},
 
 		/** The `/oms handoff` command. After the switch only plain data and `next` are valid. */
 		async go(ctx: ExtensionCommandContext): Promise<void> {
 			if (!pending) return ctx.ui.notify("Ask for it in your own words, such as: continue this in a new session.", "info");
+			if (!settledOnce) return ctx.ui.notify("The handoff starts when this turn has ended.", "info");
 			const { brief, model } = pending;
 			pending = undefined;
 			const here = ctx.sessionManager.getSessionId();

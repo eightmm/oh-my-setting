@@ -590,9 +590,14 @@ impl Manager {
         let stop = Failure::new(FailureKind::Cancelled, "cancelled on request");
         // It takes no place while it waits: the run it waits for may need one.
         if let (Some(mut done), Some(first)) = (after, req.continue_run.clone()) {
-            let ended = tokio::select! {
-                _ = done.wait_for(|d| *d) => true,
-                _ = cancelled.wait_for(|c| *c) => false,
+            // A cancel from another process leaves only a marker, so look for it.
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            let ended = loop {
+                tokio::select! {
+                    _ = done.wait_for(|d| *d) => break true,
+                    _ = cancelled.wait_for(|c| *c) => break false,
+                    _ = tick.tick() => if self.store.cancel_requested(id) { break false },
+                }
             };
             if !ended {
                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
@@ -896,6 +901,7 @@ impl Manager {
             usage: None,
             error: None,
             done: false,
+            answered: false,
             overage: false,
             events: 0,
             told: None,
@@ -1221,6 +1227,8 @@ struct Collector<'a> {
     usage: Option<Usage>,
     error: Option<Failure>,
     done: bool,
+    /// A turn gave its final answer, and another turn began after it.
+    answered: bool,
     overage: bool,
     events: usize,
     told: Option<Instant>,
@@ -1249,6 +1257,7 @@ impl Collector<'_> {
         if self.done && works {
             // An instruction came too late for the last turn and gets its own.
             self.done = false;
+            self.answered = true;
             self.earlier.push_str(std::mem::take(&mut self.text).trim());
             self.earlier.push_str("\n\n");
         }
@@ -1348,7 +1357,30 @@ impl Collector<'_> {
         scrub::redact(whole.trim()).into_owned()
     }
 
+    /// A later turn that dies does not take back the answer of a finished one.
+    /// Only a timeout or a crash counts; a stop for money or an error the CLI
+    /// reported stays a failure.
     fn outcome(&mut self, exit: &process::Exit, text: &str, limit: u64) -> Result<()> {
+        let kept = (self.done || self.answered)
+            && !text.is_empty()
+            && self.error.is_none()
+            && !self.overage;
+        match self.check(exit, text, limit) {
+            Err(e)
+                if kept
+                    && matches!(e.kind, FailureKind::Timeout | FailureKind::ProviderCrashed) =>
+            {
+                let note =
+                    format!("a later instruction failed ({e}); the answer before it is kept");
+                self.manager
+                    .update(self.call.id, |run| run.route.push(note));
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn check(&mut self, exit: &process::Exit, text: &str, limit: u64) -> Result<()> {
         let fail = |kind, message: String| Err(Failure::new(kind, message));
         if exit.dropped_lines > 0 {
             self.log

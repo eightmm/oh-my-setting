@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { test } from "node:test";
 import { report } from "../src/format.ts";
-import { ACTIONS, PROTOCOL_VERSION, VERDICTS } from "../src/protocol.ts";
+import { status } from "../src/status.ts";
+import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
 import { type Rig, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -341,12 +342,30 @@ run("the status names what waits, other sessions and what fills the context", as
 			said("assistant", [call]),
 			said("toolResult", [{ type: "text", text: "x".repeat(8000) }], { toolName: "bash", toolCallId: "c1" }),
 			said("custom", "w".repeat(4000), { customType: "oms-result" }),
+			said("bashExecution", undefined, { command: "cat big", output: "z".repeat(40_000), excludeFromContext: true }),
 		],
 	});
 	r.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 400_000, percent: null });
 	const parts = body(await r.tool("oms_status", { about: "context" }));
 	assert.match(parts, /context use unknown of 400k tokens[^]*Estimate[^]*system prompt: 100\n {2}schemas of 6 tools: [\d.]+k?\n {2}user: 10\n/);
 	assert.match(parts, /tool results: 2k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
+});
+
+test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {
+	const mk = (id: string, session: string) => ({ id, action: "ask", mode: "read_only", task: "t", cwd: "/w", session, provider: "codex", status: "succeeded", created_at: 1, attempts: [], route: [], changed_files: [] }) as unknown as Run;
+	const all = [...Array.from({ length: 200 }, (_, i) => mk(`o${i}`, "other")), mk("mine", "session-1")];
+	let tool: { execute(...args: unknown[]): Promise<{ content: { text: string }[] }> } | undefined;
+	const pi = { registerTool: (t: typeof tool) => (tool = t) } as never;
+	const core = {
+		// The core filters by session, then cuts to the limit, newest first.
+		call: async (method: string, p: { session?: string; limit?: number }) =>
+			method === "agent.list" ? { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) } : method === "providers.list" ? { providers: [] } : { name: null },
+	};
+	status(pi, { core: core as never, owner: (r) => r.session });
+	const ctx = { sessionManager: { getSessionId: () => "session-1" }, cwd: "/w", getContextUsage: () => undefined, modelRegistry: {} };
+	const text = (await tool?.execute("c", {}, undefined, undefined, ctx))?.content[0]?.text ?? "";
+	assert.doesNotMatch(text, /Nothing was started/);
+	assert.match(text, /Finished, newest first:\n {2}mine /);
 });
 
 run("news of the agents waits while a handoff is under way and comes after the brief", async (r) => {
@@ -378,11 +397,16 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	r.ctx.newSession = async () => ({ cancelled: true });
 	assert.equal(r.messages.length, 1);
 	await r.command("handoff");
+	assert.match(r.notes.at(-1) ?? "", /starts when this turn has ended/, "not while the turn runs");
+	assert.equal(r.messages.length, 1);
+	await r.emit("agent_settled", { aborted: false });
+	await r.command("handoff");
 	assert.equal(r.messages.length, 2);
 
 	const sent: string[] = [];
 	const told: number[] = [];
 	const id = await hand();
+	await r.emit("agent_settled", { aborted: false });
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-2");
 		const sendUserMessage = async (text: string) => {
@@ -404,6 +428,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	// The new session has another model than the one that was chosen: nothing is sent.
 	let left = "";
 	await r.tool("oms_handoff", brief);
+	await r.emit("agent_settled", { aborted: false });
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-3");
 		await withSession({ model: { provider: "x", id: "y" }, ui: { ...r.ctx.ui, setEditorText: (text: string) => (left = text) } });
@@ -422,6 +447,14 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await r.emit("agent_settled", { aborted: false });
 	assert.equal(r.notes.at(-1), "sent /oms handoff");
 	assert.match(body(await r.tool("oms_status", {})), /Running:\n {2}r\w+ \w+ review /);
+
+	// Words of the user after the call win: nothing is handed over.
+	await r.tool("oms_handoff", { ...brief, goal: "G\u001b[31m" });
+	await r.emit("message_start", { message: { role: "user" } });
+	await r.emit("agent_settled", { aborted: false });
+	assert.match(r.notes.at(-1) ?? "", /not done because you went on/);
+	await r.command("handoff");
+	assert.match(r.notes.at(-1) ?? "", /Ask for it in your own words/);
 });
 
 run("a review can cover commits and says when there is nothing to see", async (r) => {

@@ -93,9 +93,6 @@ pub struct Supports {
     pub resume: bool,
     pub read_only: bool,
     pub write: bool,
-    /// A worker takes another instruction while it works.
-    #[serde(default)]
-    pub steer: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

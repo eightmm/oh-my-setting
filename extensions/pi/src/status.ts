@@ -77,7 +77,10 @@ const orUnknown = (error: Error) => `unknown (${oneLine(error.message, 160)})`;
 
 async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
-	const [{ runs }, repo, plans] = await Promise.all([
+	// This session's runs come by the session filter, so other sessions cannot push them out of the
+	// newest 200; the wide list is for runs handed over to this session and for the other sessions.
+	const [{ runs: ofHere }, { runs: wide }, repo, plans] = await Promise.all([
+		core.call("agent.list", { session: here, limit: 200 }),
 		core.call("agent.list", { limit: 200 }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		core.call("providers.list", {}).then(
@@ -85,6 +88,8 @@ async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise
 			(error: Error) => `  ${orUnknown(error)}`,
 		),
 	]);
+	const seen = new Set(ofHere.map((r) => r.id));
+	const runs = [...ofHere, ...wide.filter((r) => !seen.has(r.id))];
 	const mine = runs.filter((r) => owner(r) === here);
 	const others = runs.filter((r) => isLive(r) && r.cwd === ctx.cwd && owner(r) !== here);
 	const main = inspect(ctx);
@@ -133,6 +138,7 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 			part = WORKERS.has(message.toolName) ? "worker reports" : "tool results";
 			what = calls.get(message.toolCallId) ?? message.toolName;
 		} else if (message.role === "bashExecution") {
+			if (message.excludeFromContext) continue; // Pi drops it before it sends anything.
 			[part, what] = ["user", `user's shell: ${message.command}`];
 		} else if (message.role === "user" || message.role === "custom") {
 			const { content } = message;

@@ -123,7 +123,12 @@ impl Manager {
             };
             let files = shared(theirs);
             if !files.is_empty() {
-                let verb = if ended { "also changed" } else { "has changed" };
+                // A note kept with the run must stay true after the other one moves on.
+                let (state, verb) = if ended {
+                    (format!("{state} when this run ended"), "also changed")
+                } else {
+                    (state.to_string(), "has changed")
+                };
                 notes.push(format!(
                     "overlap: {} ({state}) {verb} {}",
                     other.id,

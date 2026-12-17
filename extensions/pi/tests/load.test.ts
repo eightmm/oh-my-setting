@@ -135,7 +135,10 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		"once more": ["oms_handoff", { goal: "GOAL-2", next: "NEXT-2" }],
 		"what fills it": ["oms_status", { about: "context" }],
 		"only the model": ["oms_handoff", { goal: "g", next: "n", model: "local/one", fresh: false }],
+		"hold this": ["oms_handoff", { goal: "GOAL-3", next: "NEXT-3" }],
 	};
+	let gate: (() => void) | undefined;
+	const held = new Promise<void>((open) => (gate = open));
 	const words = (m: { content: unknown }) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content));
 	const answer = async (request: IncomingMessage, response: ServerResponse) => {
 		let body = "";
@@ -143,6 +146,7 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		const sent = JSON.parse(body);
 		requests.push(sent);
 		const last = sent.messages.at(-1);
+		if (words(last).includes("hold this")) await held;
 		const [, call] = (last.role === "user" && Object.entries(calls).find(([said]) => words(last).includes(said))) || [];
 		const fn = call && { name: call[0], arguments: JSON.stringify(call[1]) };
 		const delta = fn ? { tool_calls: [{ index: 0, id: `c${requests.length}`, type: "function", function: fn }] } : { content: "fine" };
@@ -213,6 +217,21 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		assert.equal(kept.model, "one");
 		assert.match(users(kept).join(), /GOAL-2[^]*only the model/);
 		assert.equal(requests.some((sent) => sent.model === "paid"), false);
+
+		// The user speaks after the model asked for a handoff: their words win and nothing moves.
+		const [before, over] = [requests.length, settled() + 1];
+		session.send({ type: "prompt", message: "hold this" });
+		await until("the request is held", () => requests.length > before);
+		session.send({ type: "steer", message: "wait, stay here" });
+		await new Promise((next) => setTimeout(next, 200));
+		gate?.();
+		await until("the end of the turn", () => settled() >= over);
+		await new Promise((next) => setTimeout(next, 300));
+		const after = requests.slice(before);
+		assert.equal(after.length, 2, "the steering answered here, and no brief followed");
+		assert.match(users(after[1] as never).join(), /hold this[^]*wait, stay here/);
+		assert.doesNotMatch(JSON.stringify(after), /Goal: GOAL-3/, "the brief was never sent");
+		assert.match(session.seen.out, /not done because you went on/);
 	} finally {
 		await session.stop();
 		for (const { server } of servers) server.close();

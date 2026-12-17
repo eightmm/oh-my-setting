@@ -616,6 +616,44 @@ fn a_claude_worker_takes_instructions_while_it_works() {
 }
 
 #[test]
+fn a_later_turn_that_dies_keeps_the_answer_before_it() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run(
+        "FAKE=gate",
+        json!({"provider": "claude", "timeout_secs": 4}),
+    );
+    eventually("it takes input", || rig.model_calls().len() == 1);
+    let steer = json!({"id": id, "text": "more HANG"});
+    eventually_ok(|| c.call("agent.steer", steer.clone()));
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!(run["status"], "succeeded", "{run}");
+    assert!(run["summary"].as_str().unwrap().starts_with("let through"));
+    let route = run["route"].to_string();
+    assert!(route.contains("a later instruction failed"), "{route}");
+}
+
+#[test]
+fn a_cancel_from_another_process_reaches_a_waiting_follow_up() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let first = c.run("FAKE=hang", json!({"provider": "claude"}));
+    let waiting = c.run("b", json!({"continue_run": first}));
+    // Another core only leaves a marker; the waiting one has to look for it.
+    rig.serve()
+        .call("agent.cancel", json!({"id": waiting}))
+        .unwrap();
+    let run = c.wait(&waiting);
+    assert_eq!(kind(&run), "cancelled");
+    assert_eq!(
+        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"],
+        "running"
+    );
+    c.call("agent.cancel", json!({"id": first})).unwrap();
+}
+
+#[test]
 fn a_run_takes_only_so_many_instructions() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -654,11 +692,6 @@ fn an_instruction_is_refused_where_it_could_not_arrive_and_kept_for_a_fallback()
     let rig = Rig::new();
     rig.config("order = [\"claude\", \"codex\"]\n");
     let mut c = rig.serve();
-    let status = c.call("providers.list", json!({})).unwrap();
-    for provider in status["providers"].as_array().unwrap() {
-        let steer = &provider["supports"]["steer"];
-        assert_eq!(steer, &json!(provider["id"] == "claude"), "{provider}");
-    }
     let id = c.run("FAKE=hang", json!({"provider": "codex"}));
     c.until(|n| n["params"]["activity"] == "partial finding");
     let error = c
@@ -709,7 +742,7 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     assert_eq!(
         notes(&quick),
         [format!(
-            "overlap: {slow} (still at work) also changed a.txt"
+            "overlap: {slow} (still at work when this run ended) also changed a.txt"
         )]
     );
 
@@ -748,7 +781,8 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
 
     fs::write(rig.repo.join("a.txt"), "mine\n").unwrap();
     c.call("agent.cancel", json!({"id": slow})).unwrap();
-    let open = format!("overlap: {quick_id} (not judged yet) also changed a.txt");
+    let open =
+        format!("overlap: {quick_id} (not judged yet when this run ended) also changed a.txt");
     let moved = "overlap: changed in the repository while it worked: a.txt";
     assert_eq!(notes(&c.wait(&slow)), [open.as_str(), moved]);
     // What was decided is not open any more.

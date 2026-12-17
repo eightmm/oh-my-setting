@@ -166,6 +166,8 @@ esac
 if [ "$me" = claude ]; then
     while IFS= read -r more; do
         printf '%s\n' "$more" >>"$HOME/late.$me"
-        begin; say "and that"; end "and that"
+        begin
+        case $more in *HANG*) say "then it hung"; sleep 300 ;; esac
+        say "and that"; end "and that"
     done
 fi

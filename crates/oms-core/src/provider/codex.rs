@@ -106,7 +106,6 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         resume: true,
         read_only: true,
         write: true,
-        ..Supports::default()
     };
     let (models, account) = tokio::join!(p.json(&["debug", "models"]), account(p));
     match models {

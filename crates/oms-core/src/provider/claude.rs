@@ -185,7 +185,6 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         resume: true,
         read_only: true,
         write: true,
-        steer: true,
     };
     let (login, control) = tokio::join!(process::capture(p.spec(&["auth", "status"])), control(p));
     match control {

@@ -82,7 +82,7 @@ export interface Provider {
 		observed_at: number;
 		source: string;
 	} | null;
-	supports: { streaming: boolean; resume: boolean; read_only: boolean; write: boolean; steer?: boolean };
+	supports: { streaming: boolean; resume: boolean; read_only: boolean; write: boolean };
 	notes: string[];
 	checked_at: number;
 }
