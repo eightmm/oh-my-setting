@@ -225,6 +225,7 @@ impl Manager {
             Some(status) => status,
             None => {
                 let mut status = Kind::probe(login, &self.cfg, &self.paths).await;
+                status.read = Some(std::time::Instant::now());
                 let said = [
                     &mut status.version,
                     &mut status.plan,
@@ -264,7 +265,7 @@ impl Manager {
                     kept.quota.clone_from(&status.quota);
                 }
             }
-            let paid = call.req.paid.as_deref();
+            let paid = call.req.consent();
             if let Err(e) = billing::admit(&self.cfg, &status, &call.choice.model, false, paid)
                 && e.kind == FailureKind::QuotaExhausted
             {
@@ -308,7 +309,7 @@ impl Manager {
             effort: req.effort.as_deref(),
             main_provider: req.main_provider.as_deref(),
             resume: req.continue_run.is_some(),
-            paid: req.paid.as_deref(),
+            paid: req.consent(),
         };
         let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
@@ -382,8 +383,6 @@ impl Manager {
             }
             workspace::diff(&cwd, req.base.as_deref()).await?;
         }
-        self.route(&req).await?;
-
         let key = serde_json::json!([
             asked.action,
             asked.mode(),
@@ -403,6 +402,7 @@ impl Manager {
                 "this exact request already failed twice; change the task or the provider",
             ));
         }
+        self.route(&req).await?;
         let (cancel, cancelled) = watch::channel(false);
         let (finished, done) = watch::channel(false);
         let run = {
@@ -620,6 +620,7 @@ impl Manager {
         if permit.is_err() || self.store.cancel_requested(id) {
             return finish(snapshot(), RunStatus::Cancelled, Some(stop));
         }
+        let placed = std::time::Instant::now();
         // Routed again here because limits can change while a run is queued.
         let (plan, statuses) = match self.route(&req).await {
             Ok(found) => found,
@@ -670,10 +671,14 @@ impl Manager {
                     return finish(snapshot(), RunStatus::Cancelled, Some(stop));
                 }
             };
-            if at > 0 || waited {
-                // The plan may have filled up since it was looked at.
+            // A reading older than the run's place can predate a new login or a full plan.
+            let old = statuses
+                .iter()
+                .find(|s| s.id == name)
+                .is_none_or(|s| s.read.is_none_or(|at| at < placed));
+            if at > 0 || waited || old {
                 let fresh = self.statuses(&[name], true).await;
-                let paid = req.paid.as_deref();
+                let paid = req.consent();
                 let admitted = fresh
                     .first()
                     .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0, paid));

@@ -1,7 +1,6 @@
 // Asks the user before a run that costs money. The core decides which runs need
 // that and refuses them until a request carries the answer, which is kept here.
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { CoreError } from "./core.ts";
 import { clean } from "./format.ts";
 import type { Paid, RunRequest } from "./protocol.ts";
 
@@ -31,7 +30,8 @@ export class Consent {
 		try {
 			return await start(request);
 		} catch (error) {
-			const paid = error instanceof CoreError ? error.paid : undefined;
+			// Not `instanceof`: a core kept over a reload throws the class of the old modules.
+			const paid = (error as { paid?: Paid } | null)?.paid;
 			if (!paid || !ctx.hasUI) throw error;
 			// One dialog at a time: the answer to the first can settle the others.
 			const answer = this.last.then(() => this.ask(ctx, paid, request.task, signal));

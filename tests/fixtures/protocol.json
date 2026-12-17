@@ -1,5 +1,5 @@
 {
-  "protocol_version": 1,
+  "protocol_version": 2,
   "methods": {
     "initialize": ["hud", "limits", "main_policy", "methods", "protocol_version", "providers", "recovered", "version"],
     "providers.list": ["providers"],

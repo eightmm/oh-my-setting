@@ -119,6 +119,9 @@ pub struct Status {
     pub supports: Supports,
     pub notes: Vec<String>,
     pub checked_at: i64,
+    /// When this process read it, to the instant; `checked_at` counts whole seconds.
+    #[serde(skip)]
+    pub read: Option<std::time::Instant>,
 }
 
 impl Status {
@@ -142,6 +145,7 @@ impl Status {
             supports: Supports::default(),
             notes: Vec::new(),
             checked_at: crate::now(),
+            read: None,
         }
     }
     pub fn installed(&self) -> bool {
@@ -307,6 +311,11 @@ impl Kind {
             provider: kind.id().into(),
             ..Status::new(&login.id, kind.vendor())
         };
+        // The user's word counts even where the CLI cannot be asked.
+        let marked = login.account.metered;
+        if marked {
+            status.billing = Billing::Metered;
+        }
         let Some(program) = kind.find(cfg) else {
             status.notes.push("not installed".into());
             return status;
@@ -343,8 +352,10 @@ impl Kind {
             let env = probe.spec(&[]).env;
             env.iter().any(|(name, v)| name == key && !v.is_empty())
         });
-        if (key || login.account.key_env.is_some()) && status.auth == Auth::Ok {
-            // Whatever the CLI says: only a login can count as a subscription.
+        // Whatever the CLI says: only a login can count as a subscription. A key
+        // account stays paid when its probe failed; the key is what is used.
+        let keyed = login.account.key_env.is_some() && status.auth != Auth::Required;
+        if marked || keyed || key && status.auth == Auth::Ok {
             status.billing = Billing::Metered;
         }
         if login.own() && login.account.key_env.is_none() && status.auth == Auth::Required {

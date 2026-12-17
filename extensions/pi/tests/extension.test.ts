@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Consent } from "../src/consent.ts";
 import { report } from "../src/format.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
@@ -161,6 +162,52 @@ run("a switch to another account holds for every agent until it is taken back", 
 	} finally {
 		delete process.env.HOME_KEY;
 	}
+});
+
+run("an account marked as paid is not switched to, whatever its login says", async (r) => {
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	// A plan login, and a key variable that is not set: neither says "metered" itself.
+	const config = '[accounts.codex-plan]\nprovider = "codex"\nmetered = true\n[accounts.codex-nokey]\nprovider = "codex"\nkey_env = "NO_SUCH_KEY"\nmetered = true\n';
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), config);
+	for (const id of ["codex-plan", "codex-nokey"]) {
+		await r.command(`use ${id}`);
+		assert.match(r.notes.at(-1) ?? "", /paid per use/);
+		const run = (await r.tool("oms_delegate", { action: "ask", task: "x", provider: "codex" })).details.run;
+		assert.equal(run.provider, "codex");
+	}
+});
+
+run("a core of an older version only finishes its agents", async (r) => {
+	await r.tool("oms_delegate", { action: "ask", task: "x FAKE=gate", provider: "claude", background: true });
+	await until("claude works", () => r.calls().length === 1);
+	// What a core kept by an older extension looks like: it never said its protocol.
+	const kept = Symbol.for("oms-v2.kept");
+	await r.replace("new", "session-2", () => {
+		delete (globalThis as { [kept]?: { protocol?: number } })[kept]?.protocol;
+	});
+	for (let i = 0; i < 2; i++) {
+		await assert.rejects(r.tool("oms_delegate", { action: "ask", task: "y", provider: "codex" }), /OMS was updated/);
+	}
+	assert.equal(r.notes.filter((n) => /OMS was updated/.test(n)).length, 1, "the user is told once");
+	assert.equal(r.calls().length, 1);
+	writeFileSync(join(r.home, "open"), "");
+});
+
+test("a core kept over a reload still lets the user agree to pay", async () => {
+	// A reload evaluates the modules again, so the kept core throws the old class.
+	const file = "../src/core.ts?before-the-reload";
+	const old = (await import(file)) as typeof import("../src/core.ts");
+	const paid = { account: "codex-api", provider: "codex", model: "m", cost: "paid per use" };
+	const seen: (string | undefined)[] = [];
+	const ctx = { hasUI: true, ui: { select: async () => "Yes, this run" } };
+	const consent = new Consent(new Set());
+	const result = await consent.start(ctx as never, { action: "ask", task: "x", cwd: "/" }, async (request) => {
+		seen.push(request.paid);
+		if (!request.paid) throw new old.CoreError("paid", "billing_blocked", paid);
+		return "started";
+	});
+	assert.equal(result, "started");
+	assert.deepEqual(seen, [undefined, "codex-api"]);
 });
 
 run("a paid account runs after the user's yes, whatever the model says", async (r) => {
