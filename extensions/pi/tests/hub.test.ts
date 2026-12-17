@@ -423,3 +423,30 @@ test("Hub labels interrupted output without calling a nonzero exit partial", asy
 		assert.doesNotMatch(h.text(), no);
 	}
 });
+
+test("an unreadable transcript preserves captured text and does not stop Hub refresh", async (t) => {
+	const live: Run = { ...base, status: "running", finished_at: null };
+	const replies: Record<string, unknown> = {
+		"agent.list": { runs: [live] },
+		"agent.output": { text: "captured work\n", next: 14 },
+	};
+	const h = open([], replies);
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	await h.press("t");
+	const lists = h.calls.filter(([m]) => m === "agent.list").length;
+	replies["agent.output"] = new Error("transcript unreadable");
+	replies["agent.list"] = { runs: [{ ...live, status: "interrupted", finished_at: 120 }] };
+	await h.hub.load();
+	assert.ok(h.calls.filter(([m]) => m === "agent.list").length > lists);
+	assert.match(h.text(), /captured work/);
+	assert.match(h.text(), /transcript unreadable/);
+	const reads = h.calls.filter(([m]) => m === "agent.output").length;
+	await h.hub.load();
+	assert.equal(h.calls.filter(([m]) => m === "agent.output").length, reads);
+	await h.press(ESC);
+	assert.match(h.text(), /Interrupted/iu);
+	replies["agent.output"] = { text: "available again\n", next: 16 };
+	await h.press("t");
+	assert.match(h.text(), /available again/);
+});
