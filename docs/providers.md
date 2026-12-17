@@ -12,6 +12,7 @@ the run while its shell tool was working and looked for survivors.
 | Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only |
 | Apps, plugins, MCP, hooks closed by | feature switches | tool list, empty settings | deny rule | untrusted workspace, denied approvals | start options |
 | Write run | yes | yes | yes | no | no |
+| Instruction during a run | no | yes | no | no | no |
 | Models from | `debug models` | control stream | `models` | `--list-models` | RPC `get_available_models` |
 | Limits from | app server | control stream, no prompt; else the last run | `usage` | `/usage` | nowhere |
 | Live: read-only | yes | yes | yes | yes | yes |
@@ -29,6 +30,15 @@ the text does not name this case, so automatic use is your decision: add
 **agy** accepts use as a subagent of another harness in its unmodified form
 ([FAQ](https://antigravity.google/docs/faq)). **Claude** runs through its own
 CLI; Pi's Anthropic login is not used as a worker.
+
+**Instructions during a run.** Only Claude's headless input takes one that the
+running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has
+`steer`, but OMS starts `codex exec` and `pi --mode json`, which read one task.
+agy's stream input runs a turn per message, no more than a follow-up; its ACP
+server can steer. For Kiro it is unknown. For these OMS queues the text as a
+follow-up, or refuses it for a write run, whose copy does not outlive it.
+Claude's side was checked with the real CLI against a stand-in for its API on
+this machine, not with a live model.
 
 ## Billing
 

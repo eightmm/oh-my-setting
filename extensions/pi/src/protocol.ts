@@ -74,7 +74,7 @@ export interface Provider {
 		observed_at: number;
 		source: string;
 	} | null;
-	supports: { streaming: boolean; resume: boolean; read_only: boolean; write: boolean };
+	supports: { streaming: boolean; resume: boolean; read_only: boolean; write: boolean; steer?: boolean };
 	notes: string[];
 	checked_at: number;
 }
@@ -101,6 +101,13 @@ export interface RunRequest {
 export interface Changes {
 	tree: string | null;
 	files: { path: string; added: number | null; deleted: number | null }[];
+}
+
+/** The patch of a write run to look at; `cut` bytes at its end are not in `text`. */
+export interface Patch {
+	files: Changes["files"];
+	text: string;
+	cut: number;
 }
 
 /** What a status line shows of a repository; `name` is null outside one. */
@@ -135,6 +142,8 @@ export interface Methods {
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
 	"agent.result": [{ id: string }, { run: Run; text: string }];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
+	"agent.patch": [{ id: string }, Patch];
+	"agent.steer": [{ id: string; text: string }, { run: Run }];
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"workspace.changes": [{ cwd: string; since?: string }, Changes];
 	"workspace.status": [{ cwd: string }, GitState];

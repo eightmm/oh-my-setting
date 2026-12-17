@@ -39,6 +39,16 @@ and the tools return an error that says what is missing.
    transport trouble, and only if no file changed. Billing is checked again
    before each one.
 
+A follow-up to a run that still works is queued and starts when that run
+succeeds; if it ends otherwise, so does the follow-up. A Claude worker can take
+an instruction at once, because its stdin stays open until its final event. One
+that arrives after the last answer gets a turn of its own, and the report keeps
+both answers.
+
+When a write run starts and ends, its route names files that another write run of
+the last day, not judged yet, or the user changed as well (`overlap: …`). That is
+a hint; nothing is locked.
+
 Cancel and timeout send TERM to the group, then KILL after three seconds. The
 leader is reaped last, so its group id cannot have been reused. Agent CLIs start
 tools in sessions of their own; on Linux those are found by the run id in their
@@ -84,6 +94,8 @@ field changes meaning.
 | `agent.list` | `session`, `limit` | `runs`, newest first |
 | `agent.result` | `id` | `run`, full `text` |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
+| `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
+| `agent.steer` | `id`, `text` | `run`; refused where the CLI takes no instruction now |
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `workspace.changes` | `cwd`, `since` | `tree` of the files now, `files` that differ from `since` |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
