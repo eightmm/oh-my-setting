@@ -62,8 +62,6 @@ static ROUTINE: LazyLock<RegexSet> = LazyLock::new(|| {
         r"^  (CC|CXX|LD|AR|AS|GEN|HOSTCC|HOSTCXX|CCLD|NVCC|NVLD)( \[M\])? +\S",
         r"^make(\[\d+\])?: (Entering|Leaving) directory ",
         r"^libtool: (compile|link): ",
-        r"^-- (Found|Looking for|Performing Test|Check for|Detecting|Checking) ",
-        r"^checking .+\.\.\. ",
         // Packages and images.
         r"^(Get|Hit|Ign):\d+ |^(Selecting previously unselected|Preparing to unpack|Unpacking|Setting up|Processing triggers for) \S",
         r"^[0-9a-f]{12}: (Pulling|Waiting|Verifying|Download|Extracting|Pull complete|Already exists)",
@@ -80,9 +78,35 @@ static STEP: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?i)(\b|_)(loss|lr|learning_rate)\b.*(\b|_)(epoch|step|iter|iteration|batch)s?\b[\s:=\[('\x22#]*\d",
     ))
 });
-static MILESTONE: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?i)\b(best|saved|saving|checkpoint|early.stop\w*|diverged)\b"));
-static NOT_FINITE: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)[\s:=]([+-]?inf|nan)\b"));
+/// A step row only holds plain training steps. Anything about evaluation, a best
+/// result, a checkpoint or a metric of another kind than the step's own, and any
+/// data written as JSON, is not one: it stays, even if it sits inside a step line.
+static MILESTONE: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)\b(best|saved|saving|checkpoint\w*|early.stop\w*|diverge\w*|overflow\w*|skipp\w*|reduc\w*)\b",
+        r"|(?i:(?:^|[^a-z])(?:eval|val|valid|test|f1|auc|bleu|rouge|precision|recall|restor))",
+        r#"|[{\[]\s*["']"#,
+    ))
+});
+static NOT_FINITE: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r#"(?i)[\s:=(\["',]([+-]?inf|[+-]?nan)\b"#));
+/// What differs between two steps of one series is a number or a bar.
+static DIGITS: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"[+-]?\d[\d.]*(?:e[+-]?\d+)?|[█▉▊▋▌▍▎▏▓▒░]+|\s+"));
+/// Results of a cmake or configure probe that went well; one that did not stays.
+static PROBE_OK: LazyLock<RegexSet> = LazyLock::new(|| {
+    set(&[
+        r"^-- Found \S",
+        r"(?i)^-- (Looking for|Performing Test|Check for|Detecting|Checking) .+ - (found|done|works|success|yes)$",
+        r"^checking .+\.\.\. \S",
+    ])
+});
+static PROBE_BAD: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)not ?found|notfound|\bfalse\b|could not|\bfail\w*|broken|\bmissing\b|\bno\b($|[^-])",
+        r"|\.\.\. (\(cached\) )?(no|unknown|cannot|unsupported|not|n/a|disabled)\b",
+    ))
+});
 /// A carriage return is progress only between states like these.
 static PROGRESS: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?i)\d ?%|\d+/\d+|\d ?[kmg]i?b\b|\beta\b|it/s|--:--"));
@@ -125,10 +149,18 @@ fn settled(line: &str) -> (&str, usize) {
     }
 }
 
+fn is_step(line: &str) -> bool {
+    STEP.is_match(line)
+        && !MILESTONE.is_match(line)
+        && !FAILED.is_match(&NONE_FAILED.replace_all(line, ""))
+        && !WARNED.is_match(&NONE_FAILED.replace_all(line, ""))
+}
+
 /// Which lines are noise. Nothing is said about rows too short to matter.
 fn noise(lines: &[&str]) -> Vec<bool> {
     let mut noise = vec![false; lines.len()];
     let mut steps: Vec<usize> = Vec::new();
+    let mut shape = String::new();
     let row = |steps: &mut Vec<usize>, noise: &mut [bool]| {
         let broken = steps.iter().find(|at| NOT_FINITE.is_match(lines[**at]));
         let last = steps.len().saturating_sub(2);
@@ -154,9 +186,16 @@ fn noise(lines: &[&str]) -> Vec<bool> {
         if plain.trim().is_empty() {
             continue;
         }
-        if ROUTINE.is_match(&plain) {
+        let probe = PROBE_OK.is_match(&plain) && !PROBE_BAD.is_match(&plain);
+        if probe || ROUTINE.is_match(&plain) {
             noise[at] = true;
-        } else if STEP.is_match(&plain) && !MILESTONE.is_match(&plain) {
+        } else if is_step(&plain) {
+            // A series is made of lines that differ in numbers alone.
+            let now = DIGITS.replace_all(&plain, "0");
+            if !steps.is_empty() && now != shape {
+                row(&mut steps, &mut noise);
+            }
+            shape = now.into_owned();
             steps.push(at);
         } else {
             row(&mut steps, &mut noise);
@@ -526,7 +565,7 @@ mod tests {
         let log = "loading data\n".to_string()
             + &rows(200, "epoch 1 step § | loss 2.31 | lr 3e-4 | 12.1 it/s")
             + "validation: ppl 9.1, saved checkpoint ckpt/1.pt\n"
-            + &rows(50, "{'loss': 1.9, 'grad_norm': 0.4, 'epoch': 1.§}")
+            + &rows(50, "step § | loss 1.9 | grad_norm 0.4 | epoch 1.§")
             + &rows(50, "epoch 2 step § | loss nan | lr 3e-4")
             + "done in 00:41:10\n";
         let short = reduce(&log).text;
@@ -535,6 +574,7 @@ mod tests {
             &[
                 "step 0 |",
                 "step 199 |",
+                "step 49 | loss 1.9",
                 "saved checkpoint ckpt/1.pt",
                 "epoch 2 step 0 | loss nan",
                 "epoch 2 step 49 |",
@@ -559,6 +599,83 @@ mod tests {
             + "end\n";
         let short = reduce(&warned).text;
         assert_eq!(short.matches("UserWarning").count(), 1, "{short}");
+    }
+
+    #[test]
+    fn what_matters_in_a_step_row_is_never_called_routine() {
+        // Evaluation rows and an error inside a step line stay.
+        let mut hf = String::new();
+        for epoch in 1..=3 {
+            hf += &rows(
+                100,
+                &format!("step {epoch}§ | loss 1.2 | lr 3e-4 | epoch {epoch}.0"),
+            );
+            hf += &format!(
+                "step {epoch}x | eval_loss 0.9{epoch} | eval_accuracy 0.8 | epoch {epoch}.0\n"
+            );
+        }
+        hf += &rows(
+            10,
+            "step 7§ | loss 1.0 | lr 3e-4 | epoch 3.0 CUDA error: an illegal memory access",
+        );
+        let short = reduce(&hf).text;
+        has(
+            &short,
+            &[
+                "eval_loss 0.91",
+                "eval_loss 0.92",
+                "eval_loss 0.93",
+                "CUDA error",
+            ],
+        );
+        let keras = rows(20, "Epoch §/20 - loss: 0.3 - val_loss: 0.4 - lr: 0.001");
+        assert_eq!(reduce(&keras).text, keras);
+
+        // The step where a loss became nan shows, however the nan is written.
+        for bad in [
+            "loss tensor(nan, device='cuda:0')",
+            "loss [nan]",
+            "loss 'nan'",
+        ] {
+            let log = rows(250, "step § | loss tensor(1.5, device='cuda:0')")
+                + &rows(150, &format!("step 25§ | {bad}"));
+            let short = reduce(&log).text;
+            has(&short, &[&format!("step 250 | {bad}")]);
+            assert!(short.lines().count() < 12, "{short}");
+        }
+
+        // Data is never routine, and a series is one shape.
+        let json = rows(300, "{\"step\": §, \"loss\": 0.5, \"lr\": 0.001}");
+        assert_eq!(reduce(&json).text, json);
+        let mixed = rows(100, "step § | loss 1.0")
+            + "step 100 | loss 1.0 | gnorm 3.1 | clipped\n"
+            + &rows(100, "step 1§ | loss 1.0");
+        has(&reduce(&mixed).text, &["gnorm 3.1 | clipped"]);
+    }
+
+    #[test]
+    fn a_probe_that_found_nothing_is_not_routine() {
+        let good = rows(
+            6,
+            "-- Looking for lib§.h - found\nchecking for lib§.h... yes",
+        );
+        let cmake = "-- Looking for pthread.h - not found\n-- Performing Test HAS_FOO - Failed\n\
+            -- Check for working C compiler: /usr/bin/cc - broken\n-- Detecting C compiler ABI info - failed\n\
+            -- Found Foo: FALSE\nchecking for zlib.h... no\n";
+        let short = reduce(&(good.clone() + &cmake.repeat(3) + &good)).text;
+        assert_eq!(short.matches("not found").count(), 3, "{short}");
+        has(
+            &short,
+            &[
+                "HAS_FOO - Failed",
+                "- broken",
+                "ABI info - failed",
+                "zlib.h... no",
+                "Found Foo: FALSE",
+            ],
+        );
+        let all = reduce(&good).text;
+        assert!(all.starts_with("[lines 1-12 left out"), "{all}");
     }
 
     #[test]
