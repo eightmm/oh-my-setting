@@ -275,21 +275,12 @@ pub async fn graphql(here: &Here, query: &str, repo: [&str; 2], more: &[&str]) -
 
 /// Runs the user's own `gh`, which never asks anything here.
 pub async fn gh(cwd: &Path, args: &[&str]) -> Result<String> {
-    let mut env = process::own_env();
-    // The mark itself would end the command that asks together with this one.
-    for (name, _) in &mut env {
-        if name == process::RUN_ENV {
-            *name = process::PART_ENV.into();
-        }
-    }
-    for (name, value) in [
+    let env = process::helper_env(&[
         ("GH_PROMPT_DISABLED", "1"),
         ("GH_NO_UPDATE_NOTIFIER", "1"),
         ("NO_COLOR", "1"),
         ("GH_PAGER", "cat"),
-    ] {
-        env.push((name.into(), value.into()));
-    }
+    ]);
     let (code, out, err) = process::capture(Spec {
         program: "gh".into(),
         args: args.iter().map(Into::into).collect(),

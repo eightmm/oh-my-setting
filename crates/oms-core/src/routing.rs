@@ -614,6 +614,7 @@ mod tests {
     fn a_project_can_only_narrow_the_choice() {
         let deny = Project {
             deny_providers: vec!["agy".into(), "claude".into()],
+            ..Project::default()
         };
         let p = plan(
             &want(Action::Ask),

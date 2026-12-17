@@ -27,6 +27,7 @@ macro_rules! say {
 }
 
 mod ci;
+mod on;
 mod pane;
 mod session;
 
@@ -97,6 +98,34 @@ enum Command {
         /// Seconds between two looks.
         #[arg(long, value_name = "SECONDS", default_value_t = 30, hide = true)]
         every: u64,
+    },
+    /// Run a command on one of your machines, on a copy of this project as it is now.
+    ///
+    /// Ends with the command's own exit code. The command goes on if the connection
+    /// breaks or this one is stopped.
+    On {
+        machine: String,
+        /// Run in this directory there, as it is, instead of on a copy of this project.
+        #[arg(long = "in", value_name = "DIRECTORY")]
+        within: Option<String>,
+        /// One argument is a line for the shell there; several are a program's own.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Return to a command on another machine: its output from the start, until it ends.
+    Attach {
+        id: String,
+        /// Bring these files of its directory here instead; patterns work.
+        #[arg(long, value_name = "PATH", conflicts_with = "stop")]
+        get: Vec<String>,
+        /// End it instead.
+        #[arg(long)]
+        stop: bool,
+    },
+    /// Your other machines, and the commands that run there.
+    Machines {
+        /// Connect to this one now and say what it has.
+        name: Option<String>,
     },
     /// The sessions that go on here, the last used first.
     Sessions,
@@ -252,6 +281,13 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         sessions(json);
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } = command {
+        // Dropped, it closes the connection. What runs there goes on.
+        return tokio::select! {
+            done = on::run(command, json) => done,
+            () = stop_signal() => Ok(ExitCode::from(130)),
+        };
+    }
     let manager = Manager::open(None)?;
     let (_, settled) = manager.recover()?;
     settled.await.map_err(std::io::Error::from)??;
@@ -261,6 +297,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         | Command::Pane { .. }
         | Command::Cli { .. }
         | Command::Ci { .. }
+        | Command::On { .. }
+        | Command::Attach { .. }
+        | Command::Machines { .. }
         | Command::Sessions => {
             unreachable!("handled above")
         }

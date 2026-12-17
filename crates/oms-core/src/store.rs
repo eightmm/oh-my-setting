@@ -56,7 +56,15 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 impl Store {
     pub fn open(state: &Path) -> Result<Self> {
-        for dir in ["runs", "worktrees", "slots", "history", "cache"] {
+        for dir in [
+            "runs",
+            "worktrees",
+            "slots",
+            "history",
+            "cache",
+            "machines",
+            "remote",
+        ] {
             private_dir(&state.join(dir))?;
         }
         Ok(Self { root: state.into() })
@@ -184,6 +192,15 @@ impl Store {
     }
     pub fn recall(&self, kind: &str, about: &[&str]) -> Option<String> {
         fs::read_to_string(self.cache().join(crate::cache::name(kind, about))).ok()
+    }
+
+    /// What was last seen of each machine.
+    pub(crate) fn machines(&self) -> PathBuf {
+        self.root.join("machines")
+    }
+    /// Commands that were started on other machines.
+    pub(crate) fn remote(&self) -> PathBuf {
+        self.root.join("remote")
     }
 
     /// Readings that all cores of this user share.
