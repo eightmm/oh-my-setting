@@ -76,7 +76,7 @@ export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (
 			...bash,
 			promptGuidelines: [
 				...(bash.promptGuidelines ?? []),
-				"Use bash with background: true for long builds, tests or training while other useful work remains; keep short commands in the foreground.",
+				"Use bash with background: true for long builds, tests or short training while other useful work remains; keep short commands in the foreground. It stops when Pi quits: start what must outlast Pi as a detached process or a cluster job.",
 				"Do not poll or sleep for a background command: its end arrives as a message. With nothing else to do, end your turn.",
 			],
 			parameters: Type.Object({

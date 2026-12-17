@@ -35,7 +35,7 @@ static ROUTINE: LazyLock<RegexSet> = LazyLock::new(|| {
     set(&[
         // cargo, which aligns its verbs to the right, and cargo test.
         r"^ {1,9}(Compiling|Checking|Building|Downloading|Downloaded|Fresh|Documenting|Updating|Locking|Adding|Unpacking|Installing|Running|Dirty|Blocking|Packaging|Verifying|Scraping|Doc-tests) \S",
-        r"^test .+ \.\.\. (ok|ignored\b.*)$",
+        r"^test\S*( .+)? \.\.\. (ok|(ignored|skipped)\b.*)$",
         r"^running \d+ tests?$",
         r"^test result: ok\. 0 passed; 0 failed;",
         r"^ +PASS \[ *[\d.]+s\] ",
@@ -43,7 +43,6 @@ static ROUTINE: LazyLock<RegexSet> = LazyLock::new(|| {
         r"^\S+::\S.* (PASSED|SKIPPED|XFAIL)( .*)?( +\[ *\d+%\])?$",
         r"^\[gw\d+\] \[ *\d+%\] (PASSED|SKIPPED|XFAIL) ",
         r"^(\S+\.py )?[.sx]+ +\[ *\d+%\]$",
-        r"^test\w* \([\w.]+\).* \.\.\. (ok|skipped\b.*)$",
         r"^ *(Collecting|Downloading|Using cached|Requirement already satisfied:|Preparing metadata|Getting requirements|Installing build|Building wheel for) ?\S",
         // node --test as text and as TAP, jest and vitest.
         r"^\s*[✔✓√▶] ",
@@ -651,6 +650,17 @@ mod tests {
             + "step 100 | loss 1.0 | gnorm 3.1 | clipped\n"
             + &rows(100, "step 1§ | loss 1.0");
         has(&reduce(&mixed).text, &["gnorm 3.1 | clipped"]);
+    }
+
+    #[test]
+    fn a_passed_test_is_known_by_its_verdict() {
+        let log = rows(50, "test_a (mod.Case.test_a§) ... ok")
+            + &rows(50, "test_b[§] ... ok")
+            + "test_b[50] ... FAILED\ntest_b[51] ... okay, but slow\n"
+            + &rows(50, "test_c§ ... skipped 'no GPU'");
+        let short = reduce(&log).text;
+        has(&short, &["test_b[50] ... FAILED", "test_b[51] ... okay"]);
+        assert_eq!(short.lines().count(), 4, "{short}");
     }
 
     #[test]
