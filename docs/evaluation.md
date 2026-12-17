@@ -92,6 +92,9 @@ No one had to type a command or answer a question, and nothing was paid for. In 
 model slept 15 s beside the running test although the result comes by itself; the
 tool text now says so.
 
+A working claude (sonnet, on its plan) was also told something new 3 s into a 13 s run:
+the report of the same run carried out both the old and the new instruction.
+
 ## Without a model
 
 Fake provider CLIs, release build, n = 10 unless noted.
