@@ -120,6 +120,23 @@ export interface Patch {
 	cut: number;
 }
 
+/** What a turn, an undo or an applied patch did to the files. */
+export interface Change {
+	id: string;
+	at: number;
+	session: string | null;
+	label: string;
+	kind: "turn" | "undo" | "apply";
+	of: string | null;
+	before: string;
+	after: string;
+	files: { path: string; added: number | null; deleted: number | null; by_tool: boolean }[];
+	/** All files; `files` holds the first ones. */
+	total: number;
+	left_out: string[];
+	gone: boolean;
+}
+
 /** What a status line shows of a repository; `name` is null outside one. */
 export interface GitState {
 	name: string | null;
@@ -157,6 +174,16 @@ export interface Methods {
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"workspace.changes": [{ cwd: string; since?: string }, Changes];
 	"workspace.status": [{ cwd: string }, GitState];
+	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
+	"history.record": [
+		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },
+		Changes & { entry: Change | null },
+	];
+	"history.show": [{ cwd: string; id: string; files?: string[] }, Pick<Change, "files" | "total" | "left_out"> & { text: string }];
+	"history.undo": [
+		{ cwd: string; id: string; files?: string[]; forward?: boolean; dry_run?: boolean; session?: string },
+		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean },
+	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 }
 

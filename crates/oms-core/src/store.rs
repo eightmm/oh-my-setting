@@ -28,7 +28,7 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
 }
 
 /// Readers see the old or the new file, never a partial one.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     static SERIAL: AtomicU32 = AtomicU32::new(0);
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
@@ -47,7 +47,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 impl Store {
     pub fn open(state: &Path) -> Result<Self> {
-        for dir in ["runs", "worktrees", "slots"] {
+        for dir in ["runs", "worktrees", "slots", "history"] {
             private_dir(&state.join(dir))?;
         }
         Ok(Self { root: state.into() })
@@ -156,7 +156,12 @@ impl Store {
         self.lock("recovery.lock")
     }
 
-    fn lock(&self, name: &str) -> Result<Option<fs::File>> {
+    /// Where `history` keeps what it knows about repositories.
+    pub fn history(&self) -> PathBuf {
+        self.root.join("history")
+    }
+
+    pub(crate) fn lock(&self, name: &str) -> Result<Option<fs::File>> {
         let file = fs::OpenOptions::new()
             .write(true)
             .create(true)

@@ -4,6 +4,7 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
+import { changes } from "./changes.ts";
 import { Consent } from "./consent.ts";
 import { Core, type CoreError, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
@@ -445,8 +446,8 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!handed) release();
 		refresh();
 	});
-	const look = (ctx: ExtensionContext) => (since?: string) =>
-		core.call("workspace.changes", { cwd: ctx.cwd, ...(since ? { since } : {}) });
+	// Its hooks come before the advisor's below, which then shares its looks.
+	const { look } = changes(pi, core);
 
 	/** Asks for a review whose result waits for the next prompt. It starts no turn, so it cannot repeat itself. */
 	async function advise(ctx: ExtensionContext, range?: string): Promise<void> {

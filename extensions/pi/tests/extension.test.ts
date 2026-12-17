@@ -345,7 +345,7 @@ run("the status names what waits, other sessions and what fills the context", as
 	});
 	r.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 400_000, percent: null });
 	const parts = body(await r.tool("oms_status", { about: "context" }));
-	assert.match(parts, /context use unknown of 400k tokens[^]*Estimate[^]*system prompt: 100\n {2}schemas of 5 tools: [\d.]+k?\n {2}user: 10\n/);
+	assert.match(parts, /context use unknown of 400k tokens[^]*Estimate[^]*system prompt: 100\n {2}schemas of 6 tools: [\d.]+k?\n {2}user: 10\n/);
 	assert.match(parts, /tool results: 2k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
 });
 
@@ -459,7 +459,7 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	const codex = await start("FAKE=gate", "codex");
 	const queued = await r.tool("oms_delegate", { ...ask, task: "and why?", continue_run: codex });
 	assert.match(body(queued), new RegExp(`^Started: r\\w+, waiting for ${codex}\\.`));
-	assert.match(body(await r.tool("oms_agents", {})), new RegExp(`queued ask .*waiting for ${codex}`));
+	assert.match(body(await r.tool("oms_status", {})), new RegExp(`queued ask .*waiting for ${codex}`));
 	writeFileSync(join(r.home, "open"), "");
 	await until("both results", () => r.messages.length === 3);
 	assert.equal(r.calls().length, 3);
@@ -591,3 +591,104 @@ for (const mode of ["print", "json"]) {
 		assert.deepEqual(r.messages, []);
 	});
 }
+
+/** One turn as Pi reports it: the prompt, each tool call before it runs, the end. */
+async function turn(r: Rig, prompt: string, calls: [tool: string, input: object, work: () => void][]): Promise<void> {
+	await r.emit("before_agent_start", { prompt, messageType: "user" });
+	for (const [toolName, input, work] of calls) {
+		await r.emit("tool_call", { toolName, input });
+		work();
+	}
+	await r.emit("agent_settled");
+}
+
+run("one turn is undone by itself, found by its request, and brought back", async (r) => {
+	r.ctx.mode = "rpc";
+	const path = join(r.repo, "a.txt");
+	const numbers = Array.from({ length: 30 }, (_, i) => `${i}`);
+	writeFileSync(path, numbers.join("\n"));
+	const edit = (from: string, to: string) => () => writeFileSync(path, readFileSync(path, "utf8").replace(`\n${from}\n`, `\n${to}\n`));
+	await turn(r, "just a question", [["read", { path: "a.txt" }, () => {}]]);
+	assert.equal(existsSync(join(r.home, ".local/state/oms-v2")), false, "no core was started");
+
+	await turn(r, "make it faster", [["edit", { path: "a.txt" }, edit("5", "five")], ["bash", { command: "x" }, () => writeFileSync(join(r.repo, "lock"), "x\n")]]);
+	edit("15", "by hand")();
+	await turn(r, "rename it", [["edit", { path: "@a.txt" }, edit("25", "twentyfive")]]);
+	const list = body(await r.tool("oms_changes", {}));
+	const lines = list.split("\n");
+	assert.equal(lines.length, 2, list);
+	assert.match(lines[0] ?? "", /^c\w+ 0m ago "rename it": a\.txt \+1 -1$/);
+	assert.match(lines[1] ?? "", /"make it faster": a\.txt \+1 -1, lock \+1 -0 \[changed by a command, or by the user meanwhile: lock \+1 -0\]$/);
+	const [first = ""] = (lines[1] ?? "").split(" ");
+	const shown = body(await r.tool("oms_changes", { id: first }));
+	assert.match(shown, /undo would fit[^]*-5\n\+five/);
+	assert.match(body(await r.tool("oms_changes", { undo: true })), /^Nothing was changed: choose an id/);
+
+	// The undo comes in a turn of its own that also edits before and after it.
+	await r.emit("before_agent_start", { prompt: "undo the speedup", messageType: "user" });
+	await r.emit("tool_call", { toolName: "write", input: { path: "b.txt" } });
+	writeFileSync(join(r.repo, "b.txt"), "b\n");
+	await r.emit("tool_call", { toolName: "oms_changes", input: {} });
+	const undone = body(await r.tool("oms_changes", { id: first, undo: true }));
+	await r.emit("tool_call", { toolName: "write", input: { path: "c.txt" } });
+	writeFileSync(join(r.repo, "c.txt"), "c\n");
+	await r.emit("agent_settled");
+	assert.match(undone, /^Undone, recorded as c\w+; undo that to go back\.\nFiles of c\w+: a\.txt \+1 -1, lock \+0 -1$/);
+	const now = readFileSync(path, "utf8");
+	assert.match(now, /\n5\n[^]*\nby hand\n[^]*\ntwentyfive\n/);
+	assert.equal(existsSync(join(r.repo, "lock")), false);
+	const after = body(await r.tool("oms_changes", {})).split("\n");
+	assert.deepEqual(
+		after.slice(0, 3).map((l) => l.replace(/c\w{6,}/g, "c").replace(/ 0m ago/, "")),
+		['c "undo the speedup": c.txt +1 -0', 'c undo of c "make it faster": a.txt +1 -1, lock +0 -1', 'c "undo the speedup": b.txt +1 -0'],
+	);
+	const redo = /recorded as (c\w+)/.exec(undone)?.[1];
+	assert.match(body(await r.tool("oms_changes", { id: redo, undo: true })), /^Undone/);
+	assert.match(readFileSync(path, "utf8"), /\nfive\n/);
+	assert.match(body(await r.tool("oms_changes", { id: redo, undo: true })), /Nothing was changed\. The files do not have this change/);
+	edit("five", "six")();
+	assert.match(body(await r.tool("oms_changes", { id: first, undo: true })), /Nothing was changed: later edits are in the way in a\.txt\./);
+	assert.equal(existsSync(join(r.repo, "lock")), true);
+	assert.deepEqual(r.notes, []);
+});
+
+run("an agent's patch is listed, applied and removed again", async (r) => {
+	const { details } = await r.tool("oms_delegate", { action: "delegate", task: "FAKE=edit", write: true, provider: "claude" });
+	const { id } = details.run;
+	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`^Patches of agents:\n${id} claude .*"FAKE=edit": 2 files$`));
+	assert.match(body(await r.tool("oms_changes", { id })), /apply would fit[^]*\+changed/);
+	assert.match(body(await r.tool("oms_changes", { id, apply: true })), /^Applied, recorded as c/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "changed\n");
+	assert.match(body(await r.tool("oms_changes", { id, undo: true })), /^Undone/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+});
+
+run("the history and the advisor see the same turn", async (r) => {
+	r.ctx.mode = "rpc";
+	await r.command("advisor always");
+	await turn(r, "write it", [["write", { path: "x.py" }, () => writeFileSync(join(r.repo, "x.py"), "x = 1\n")]]);
+	await until("advice", () => r.messages.length > 0);
+	assert.match(readFileSync(join(r.home, "task.claude"), "utf8"), /write it[^]*\+x = 1/);
+	assert.match(body(await r.tool("oms_changes", {})), /"write it": x\.py \+1 -0$/);
+});
+
+run("a look that fails ends the history with one word and stops no tool", async (r) => {
+	r.ctx.mode = "rpc";
+	await turn(r, "a", [["bash", {}, () => {}], ["bash", {}, () => {}]]);
+	await turn(r, "b", [["bash", {}, () => {}]]);
+	assert.equal(r.notes.length, 1);
+	assert.match(r.notes[0] ?? "", /^Changes are not recorded for undo in this session: OMS core not found/);
+}, { bin: "/no/such/oms-v2" });
+
+run("a look that takes long does not hold up the agent", async (r) => {
+	const stuck = join(r.home, "stuck");
+	writeFileSync(stuck, `#!/bin/sh\nread -r _\necho '{"jsonrpc":"2.0","id":1,"result":{}}'\nexec cat >"$HOME/asked"\n`, { mode: 0o755 });
+	process.env.OMS_V2_BIN = stuck;
+	r.ctx.mode = "rpc";
+	const started = Date.now();
+	await turn(r, "a", [["bash", {}, () => {}], ["bash", {}, () => {}]]);
+	await turn(r, "b", [["bash", {}, () => {}]]);
+	assert.ok(Date.now() - started < 5000);
+	assert.match(r.notes.join("\n"), /^Changes are not recorded [^\n]* takes too long here\.$/);
+	assert.equal(readFileSync(join(r.home, "asked"), "utf8").trim().split("\n").length, 1, "asked once");
+});

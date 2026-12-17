@@ -27,7 +27,7 @@ const git = (extra: Partial<GitState> = {}): GitState => ({
 const run = (n: number, extra: Partial<Run> = {}): Run =>
 	({
 		id: `r${n}`, action: "delegate", status: "running", provider: `agent${n}`, model: "모델/긴이름", effort: "high", created_at: now - 100, started_at: now - 90, finished_at: null,
-		activity: "파일을 읽는 중 🚀 src/한글경로/아주긴이름의파일.ts", error: null, summary: "", ...extra,
+		activity: "파일을 읽는 중 🚀 src/한글경로/아주긴이름의파일.ts", error: null, summary: "", route: [], ...extra,
 	}) as Run;
 
 // Korean and emoji are two columns wide; long names must still fit.

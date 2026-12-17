@@ -34,6 +34,17 @@ fn every_method_and_notification_keeps_its_contract() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let cwd = rig.repo.display().to_string();
+    let since = c.call("workspace.changes", json!({"cwd": cwd})).unwrap();
+    assert_eq!(
+        keys(&since),
+        names(&contract["methods"]["workspace.changes"])
+    );
+    fs::write(rig.repo.join("new"), "x\n").unwrap();
+    let turn = json!({"cwd": cwd, "since": since["tree"]});
+    let turn = c.call("history.record", turn).unwrap();
+    assert_eq!(keys(&turn), names(&contract["methods"]["history.record"]));
+    assert_eq!(keys(&turn["entry"]), names(&contract["change"]));
+    let change = json!({"cwd": cwd, "id": turn["entry"]["id"]});
     let task = json!({"action": "ask", "task": "check", "cwd": cwd, "session": "s1"});
     let started = c.call("agent.run", task.clone()).unwrap();
     assert_eq!(keys(&started), names(&contract["methods"]["agent.run"]));
@@ -57,6 +68,9 @@ fn every_method_and_notification_keeps_its_contract() {
         ("agent.cancel", id.clone()),
         ("agent.verdict", judged),
         ("workspace.status", json!({"cwd": cwd})),
+        ("history.list", json!({"cwd": cwd})),
+        ("history.show", change.clone()),
+        ("history.undo", change),
     ] {
         let reply = c.call(method, params).unwrap();
         assert_eq!(
