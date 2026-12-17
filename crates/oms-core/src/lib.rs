@@ -3,6 +3,7 @@
 
 pub mod billing;
 pub mod config;
+pub mod patches;
 pub mod process;
 pub mod provider;
 pub mod quota;

@@ -93,6 +93,9 @@ pub struct Supports {
     pub resume: bool,
     pub read_only: bool,
     pub write: bool,
+    /// A worker takes another instruction while it works.
+    #[serde(default)]
+    pub steer: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -224,6 +227,16 @@ impl Kind {
             Self::Agy => agy::command(job),
             Self::Kiro => kiro::command(job),
             Self::Pi => pi::command(job),
+        }
+    }
+
+    /// Another instruction for a working process, in the form it reads from
+    /// stdin. None for a CLI that reads one task, or a message only after it has
+    /// ended the turn before; that is no more than a follow-up.
+    pub fn message(self, text: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Claude => Some(claude::message(text)),
+            _ => None,
         }
     }
 

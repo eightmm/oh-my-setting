@@ -1,5 +1,5 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
-use crate::rig::{Rig, alive, eventually};
+use crate::rig::{Client, Rig, alive, eventually};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::{
@@ -553,6 +553,147 @@ fn a_waiting_follow_up_ends_with_a_run_that_has_no_result() {
         .try_run("more", json!({"continue_run": writer}))
         .unwrap_err();
     assert!(error["message"].to_string().contains("worktree"));
+}
+
+#[test]
+fn a_claude_worker_takes_instructions_while_it_works() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let steer = |c: &mut Client, id: &str, text: &str| {
+        c.call("agent.steer", json!({"id": id, "text": text}))
+    };
+    // Read during the turn: one answer, and the run still ends.
+    let id = c.run("FAKE=steer", json!({"provider": "claude"}));
+    c.until(|n| n["params"]["activity"] == "at work");
+    let reply = steer(&mut c, &id, "/also \"b.txt\"\nplease").unwrap();
+    assert_eq!(keys(&reply), names(&contract()["methods"]["agent.steer"]));
+    let run = c.wait(&id);
+    assert_eq!(
+        (&run["status"], &run["summary"]),
+        (&json!("succeeded"), &json!("heard it"))
+    );
+    assert!(
+        run["route"]
+            .to_string()
+            .contains("told while it worked: /also")
+    );
+    let sent: Value = serde_json::from_str(&rig.read("more.claude")).unwrap();
+    let text = sent["message"]["content"].as_str().unwrap();
+    assert!(text.starts_with("Further instruction") && text.ends_with("/also \"b.txt\"\nplease"));
+    let log = c.call("agent.output", json!({"id": id})).unwrap();
+    assert!(log["text"].as_str().unwrap().contains("» /also"));
+
+    // Read after the last answer: a turn of its own, and neither answer is lost.
+    let write = json!({"provider": "claude", "action": "delegate", "mode": "write"});
+    let id = c.run("FAKE=gate", write);
+    c.until(|n| n["method"] == "agent.started" && n["params"]["run"]["id"] == *id);
+    eventually("it takes input", || rig.model_calls().len() == 2);
+    steer(&mut c, &id, "more").unwrap();
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!(
+        (&run["status"], &run["summary"]),
+        (&json!("succeeded"), &json!("let through\n\nand that"))
+    );
+    assert_eq!(run["usage"]["output_tokens"], 10);
+    let ended = steer(&mut c, &id, "late").unwrap_err();
+    assert!(ended["message"].as_str().unwrap().contains("has ended"));
+    assert_eq!(rig.model_calls().len(), 2);
+}
+
+#[test]
+fn an_instruction_is_refused_where_it_could_not_arrive_and_kept_for_a_fallback() {
+    let rig = Rig::new();
+    rig.config("order = [\"claude\", \"codex\"]\n");
+    let mut c = rig.serve();
+    let status = c.call("providers.list", json!({})).unwrap();
+    for provider in status["providers"].as_array().unwrap() {
+        let steer = &provider["supports"]["steer"];
+        assert_eq!(steer, &json!(provider["id"] == "claude"), "{provider}");
+    }
+    let id = c.run("FAKE=hang", json!({"provider": "codex"}));
+    c.until(|n| n["params"]["activity"] == "partial finding");
+    let error = c
+        .call("agent.steer", json!({"id": id, "text": "x"}))
+        .unwrap_err();
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("codex, which takes no instruction"),
+        "{message}"
+    );
+    assert!(message.contains("continue_run"), "{message}");
+    c.call("agent.cancel", json!({"id": id})).unwrap();
+
+    let id = c.run("FAKE=gatequota@claude", json!({}));
+    eventually("claude is up", || rig.model_calls().len() == 2);
+    c.call(
+        "agent.steer",
+        json!({"id": id, "text": "look at b.txt too"}),
+    )
+    .unwrap();
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!(
+        (&run["status"], &run["provider"]),
+        (&json!("succeeded"), &json!("codex"))
+    );
+    assert!(rig.read("task.codex").contains("look at b.txt too"));
+}
+
+#[test]
+fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let write = |p: &str| json!({"provider": p, "mode": "write", "action": "delegate"});
+    let notes = |run: &Value| -> Vec<String> {
+        let route = run["route"].as_array().unwrap().iter();
+        let notes = route
+            .filter_map(|r| r.as_str())
+            .filter(|r| r.starts_with("overlap"));
+        notes.map(Into::into).collect()
+    };
+    let slow = c.run("FAKE=editgate", write("codex"));
+    eventually("codex changed a file", || {
+        rig.read("edited").lines().count() == 1
+    });
+    let quick = c.finish("FAKE=edit", write("claude"));
+    let quick_id = quick["id"].as_str().unwrap();
+    assert_eq!(
+        notes(&quick),
+        [format!(
+            "overlap: {slow} (still at work) also changed a.txt"
+        )]
+    );
+
+    let reply = c.call("agent.patch", json!({"id": quick_id})).unwrap();
+    assert_eq!(keys(&reply), names(&contract()["methods"]["agent.patch"]));
+    assert_eq!(
+        reply["files"],
+        json!([
+            {"path": "a.txt", "added": 1, "deleted": 1},
+            {"path": "made-by-claude", "added": 1, "deleted": 0}
+        ])
+    );
+    let text = reply["text"].as_str().unwrap();
+    assert!(text.contains("-hello\n+changed\n"));
+    assert_eq!(reply["size"], text.len());
+    let none = c.finish("look", json!({}));
+    assert!(c.call("agent.patch", json!({"id": none["id"]})).is_err());
+
+    fs::write(rig.repo.join("a.txt"), "mine\n").unwrap();
+    c.call("agent.cancel", json!({"id": slow})).unwrap();
+    let open = format!("overlap: {quick_id} (not judged yet) also changed a.txt");
+    let moved = "overlap: changed in the repository while it worked: a.txt";
+    assert_eq!(notes(&c.wait(&slow)), [open.as_str(), moved]);
+    // What was decided is not open any more.
+    for id in [quick_id, &slow] {
+        c.call("agent.verdict", json!({"id": id, "verdict": "rejected"}))
+            .unwrap();
+    }
+    assert_eq!(
+        notes(&c.finish("again FAKE=edit", write("claude"))),
+        [""; 0]
+    );
 }
 
 #[test]

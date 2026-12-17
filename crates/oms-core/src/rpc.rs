@@ -25,6 +25,8 @@ pub const METHODS: &[&str] = &[
     "agent.get",
     "agent.result",
     "agent.output",
+    "agent.patch",
+    "agent.steer",
     "agent.cancel",
     "agent.verdict",
     "workspace.changes",
@@ -84,6 +86,13 @@ struct Id {
 struct Output {
     id: String,
     offset: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Steer {
+    id: String,
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -330,6 +339,14 @@ impl Server {
                 let p: Output = parse(params)?;
                 let (text, next) = manager.store.transcript(&p.id, p.offset)?;
                 json!({"text": text, "next": next})
+            }
+            "agent.patch" => {
+                let p: Id = parse(params)?;
+                json!(manager.patch(&p.id).await?)
+            }
+            "agent.steer" => {
+                let p: Steer = parse(params)?;
+                json!({"run": view(&manager.steer(&p.id, &p.text)?)})
             }
             "agent.cancel" => {
                 let p: Id = parse(params)?;

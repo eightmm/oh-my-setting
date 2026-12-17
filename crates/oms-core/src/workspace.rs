@@ -296,23 +296,36 @@ pub async fn changes(cwd: &Path, since: Option<&str>, index: &Path) -> Result<Ch
             &since,
             &now,
         ];
-        for line in git(&root, &args, &[]).await?.lines() {
-            let mut parts = line.splitn(3, '\t');
-            let mut count = || parts.next().and_then(|n| n.parse().ok());
-            let (added, deleted) = (count(), count());
-            if (added, deleted) != (Some(0), Some(0)) {
-                let path = unquote(parts.next().unwrap_or_default());
-                files.push(Changed {
-                    path: path.to_string_lossy().into_owned(),
-                    added,
-                    deleted,
-                });
-            }
-        }
+        let text = git(&root, &args, &[]).await?;
+        let moved = |f: &Changed| (f.added, f.deleted) != (Some(0), Some(0));
+        files.extend(numstat(&text).filter(moved));
     }
     Ok(Changes {
         tree: Some(now),
         files,
+    })
+}
+
+/// Lines a patch adds to and removes from each file.
+pub async fn counts(patch: &Path) -> Result<Vec<Changed>> {
+    let dir = patch.parent().unwrap_or(Path::new("/"));
+    // Inside a repository Git would skip the paths outside of it.
+    let env = [("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))];
+    let args = ["apply", "--numstat", &patch.display().to_string()];
+    Ok(numstat(&git(dir, &args, &env).await?).collect())
+}
+
+fn numstat(text: &str) -> impl Iterator<Item = Changed> {
+    text.lines().map(|line| {
+        let mut parts = line.splitn(3, '\t');
+        let mut count = || parts.next().and_then(|n| n.parse().ok());
+        let (added, deleted) = (count(), count());
+        let path = unquote(parts.next().unwrap_or_default());
+        Changed {
+            path: path.to_string_lossy().into_owned(),
+            added,
+            deleted,
+        }
     })
 }
 
@@ -341,7 +354,7 @@ async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
 }
 
 /// A path as Git prints it: plain, or quoted with C escapes.
-fn unquote(name: &str) -> PathBuf {
+pub(crate) fn unquote(name: &str) -> PathBuf {
     let Some(body) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
         return name.into();
     };
