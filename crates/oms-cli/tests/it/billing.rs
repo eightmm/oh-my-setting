@@ -648,6 +648,113 @@ fn a_login_that_becomes_paid_while_a_run_waits_is_not_used() {
     assert_eq!(rig.model_calls().len(), 1);
 }
 
+/// A plan login that turns into an API key after OMS last looked.
+fn turns_into_a_key(rig: &Rig) {
+    rig.put(
+        "codex.account",
+        r#"{"id":2,"result":{"account":{"type":"apiKey"}}}"#,
+    );
+}
+
+#[test]
+fn a_login_that_became_a_key_since_the_last_look_is_not_used() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    // The reading is cached for minutes, as the Pi panel's refresh leaves it.
+    c.call("providers.list", json!({})).unwrap();
+    turns_into_a_key(&rig);
+    let id = c.run("x", json!({"provider": "codex"}));
+    assert_eq!(kind(&c.wait(&id)), "billing_blocked");
+    assert_eq!(rig.model_calls(), [""; 0]);
+
+    // The same while the run waits for a place held by another provider.
+    rig.put(
+        "codex.account",
+        r#"{"id":2,"result":{"account":{"type":"chatgpt","planType":"pro"}}}"#,
+    );
+    rig.config("[limits]\nmax_parallel_workers = 1\n");
+    let mut c = rig.serve();
+    let held = c.run("FAKE=gate", json!({"provider": "claude"}));
+    crate::rig::eventually("claude works", || rig.model_calls().len() == 1);
+    let queued = c.run("second", json!({"provider": "codex"}));
+    c.call("providers.list", json!({})).unwrap();
+    turns_into_a_key(&rig);
+    rig.put("open", "");
+    assert_eq!(c.wait(&held)["status"], "succeeded");
+    assert_eq!(kind(&c.wait(&queued)), "billing_blocked");
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn a_probe_that_fails_does_not_make_a_key_account_free_to_pick() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(
+        "order = [\"codex-api\", \"agy\"]\n[billing]\nsubscription_only = false\n\
+         require_paid_confirmation = false\n\
+         [accounts.codex-api]\nprovider = \"codex\"\nkey_env = \"MY_KEY\"\n",
+    );
+    rig.put("codex.account", r#"{"id":9,"result":{}}"#);
+    let mut c = rig.serve();
+    let run = c.finish("x", json!({}));
+    assert_eq!(run["provider"], "agy", "{run}");
+    let error = c.try_run("x", json!({"provider": "codex-api"}));
+    assert!(error.is_err(), "{error:?}");
+    assert!(!rig.model_calls().iter().any(|l| l.starts_with("codex")));
+}
+
+#[test]
+fn a_paid_account_is_not_asked_about_when_the_repeat_limit_refuses() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(ACCOUNTS);
+    let mut c = rig.serve();
+    let paid = json!({"provider": "codex-api", "paid": "codex-api"});
+    for _ in 0..2 {
+        assert_eq!(c.finish("FAKE=crash", paid.clone())["status"], "failed");
+    }
+    // No question that ends in a refusal: the limit comes first, with or without consent.
+    for extra in [json!({"provider": "codex-api"}), paid] {
+        let error = c.try_run("FAKE=crash", extra).unwrap_err();
+        assert_eq!(error["data"]["kind"], "limit_reached", "{error}");
+    }
+}
+
+#[test]
+fn consent_without_a_named_provider_counts_nowhere() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(&format!(
+        "order = [\"codex\"]\n[billing]\nsubscription_only = false\nallow_metered_api = true\n\
+         [limits]\nmax_provider_workers = 1\n{ACCOUNTS}"
+    ));
+    let mut c = rig.serve();
+    let first = c.run("FAKE=gate", json!({"provider": "codex"}));
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    let second = c.run("second", json!({"paid": "codex"}));
+    c.until(|n| n.to_string().contains("all places for codex"));
+    turns_into_a_key(&rig);
+    rig.put("open", "");
+    assert_eq!(c.wait(&first)["status"], "succeeded");
+    let run = c.wait(&second);
+    assert_eq!(kind(&run), "billing_blocked", "{run}");
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn a_paid_account_without_a_key_variable_opens_its_cli_only_on_a_terminal() {
+    let rig = Rig::new();
+    rig.put("acc/.keep", "");
+    rig.config("[accounts.codex-home]\nprovider = \"codex\"\nhome = \"~/acc\"\nmetered = true\n");
+    let out = rig.cli(&["cli", "codex-home", "exec", "x"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("paid per use"),
+        "{out:?}"
+    );
+    assert_eq!(rig.model_calls(), [""; 0]);
+}
+
 #[test]
 fn a_key_passed_on_to_a_plan_login_makes_it_a_paid_one() {
     let mut rig = Rig::new();
@@ -717,7 +824,7 @@ fn a_broken_config_is_an_error_everywhere() {
     );
     let mut c = rig.serve_raw();
     let error = c
-        .call("initialize", json!({"protocol_version": 1}))
+        .call("initialize", json!({"protocol_version": 2}))
         .unwrap_err();
     assert!(error["message"].as_str().unwrap().contains("allow_metered"));
 }

@@ -9,7 +9,7 @@ import { Consent } from "./consent.ts";
 import { Core, type CoreError, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
-import { ACTIONS, HUDS, isLive, type Notice, PROFILES, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
+import { ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
 import { Hud, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
@@ -27,6 +27,8 @@ const PAGE = 24_000;
  */
 interface Kept {
 	core: Core;
+	/** What the core spoke when it started; a core of an older extension never says. */
+	protocol: number | undefined;
 	live: Map<string, Run>;
 	background: Map<string, "result" | "advice">;
 	/** The sessions that took over runs of another one. */
@@ -83,6 +85,9 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`${count} agent run(s) of an earlier session were interrupted; /oms agents lists them.`, "warning"),
 	};
 	const core = kept?.core ?? new Core(listener);
+	let told = false;
+	// An older core does not know that a paid run needs consent: it only finishes what it has.
+	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
 
 	function hold(): void {
 		core.attach({
@@ -151,6 +156,12 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	async function start(request: RunRequest): Promise<{ run: Run; duplicate: boolean }> {
+		if (stale) {
+			const why = "OMS was updated. The agents still working finish on the old version; start new ones once they have ended and /reload.";
+			if (!told) context?.ui.notify(why, "warning");
+			told = true;
+			throw new Error(why);
+		}
 		const reply = await core.call("agent.run", request);
 		// Its first notice can be late, or far off while it waits for a slot.
 		if (!live.has(reply.run.id) && !ended.has(reply.run.id)) live.set(reply.run.id, reply.run);
@@ -482,7 +493,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (event.reason === "quit") delete shelf[CHOSEN];
 		// Without live agents a new core is as good, and it may be a newer one.
 		if (event.reason === "quit" || !live.size) return core.close();
-		shelf[KEPT] = { core, live, background, owners, missed };
+		shelf[KEPT] = { core, protocol: core.protocol, live, background, owners, missed };
 		hold();
 	});
 }

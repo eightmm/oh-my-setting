@@ -57,6 +57,8 @@ export class Core {
 	private connecting: Promise<Connection> | undefined;
 	private next = 1;
 	private closed = false;
+	/** The protocol the core answered with; unknown before it has. */
+	protocol: number | undefined;
 
 	constructor(options: CoreOptions) {
 		this.options = options;
@@ -160,7 +162,13 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered, hud } = reply as { main_policy?: MainPolicy; recovered?: number; hud?: HudMode };
+			const { main_policy, recovered, hud, protocol_version } = reply as {
+				main_policy?: MainPolicy;
+				recovered?: number;
+				hud?: HudMode;
+				protocol_version?: number;
+			};
+			this.protocol = protocol_version;
 			connection.policy = main_policy ?? STRICT;
 			connection.hud = hud ?? "auto";
 			if (recovered) this.options.onRecovered(recovered);

@@ -74,7 +74,10 @@ pub fn account(id: &str, args: &[OsString]) -> Failure {
         {
             return Err(Failure::invalid(format!("{id}: {key} is not set")));
         }
-        if login.account.key_env.is_some() && cfg.billing.require_paid_confirmation && !can_ask() {
+        if (login.account.key_env.is_some() || login.account.metered)
+            && cfg.billing.require_paid_confirmation
+            && !can_ask()
+        {
             return Err(Failure::new(
                 FailureKind::BillingBlocked,
                 format!("{id} is paid per use, so its CLI opens only on the user's own terminal"),

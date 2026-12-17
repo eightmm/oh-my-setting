@@ -92,7 +92,7 @@ recording for the session if that takes over 1.5 seconds.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 1), which changes only when an existing
+and carries `protocol_version` (now 2, since `agent.run` needs consent for paid accounts), which changes only when an existing
 field changes meaning.
 
 | Method | Parameters | Result |

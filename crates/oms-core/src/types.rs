@@ -205,6 +205,10 @@ pub struct RunRequest {
 }
 
 impl RunRequest {
+    /// The account the user agreed to pay for. It counts only for a login that was named.
+    pub fn consent(&self) -> Option<&str> {
+        self.paid.as_deref().filter(|_| self.provider.is_some())
+    }
     pub fn mode(&self) -> Mode {
         self.mode.unwrap_or_else(|| self.action.default_mode())
     }

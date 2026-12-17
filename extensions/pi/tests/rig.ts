@@ -25,7 +25,7 @@ export interface Rig {
 	command(args: string): Promise<void>;
 	emit(event: string, data?: object): Promise<void>;
 	/** What Pi does on /new, /resume, /fork and /reload. */
-	replace(reason: string, session: string): Promise<void>;
+	replace(reason: string, session: string, between?: () => void): Promise<void>;
 	close(): Promise<void>;
 }
 
@@ -91,8 +91,9 @@ export function rig(options: { bin?: string } = {}): Rig {
 		emit: async (event, data = {}) => {
 			for (const handler of handlers[event] ?? []) await handler(data, self.ctx);
 		},
-		async replace(reason, session) {
+		async replace(reason, session, between) {
 			await self.emit("session_shutdown", { reason });
+			between?.();
 			for (const event of Object.keys(handlers)) delete handlers[event];
 			self.ctx.sessionManager = { getSessionId: () => session };
 			oms(api);
