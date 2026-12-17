@@ -220,16 +220,18 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
 		} else if (run.status !== "cancelled") {
 			ready.set(run.id, { run, kind });
-			soon ??= setTimeout(flush, TOGETHER_MS).unref();
+			soon ??= setTimeout(flush, TOGETHER_MS, false).unref();
 		}
 	}
 
-	function flush(): void {
+	/** A session that is being left gets them without a turn. */
+	function flush(leaving = false): void {
+		clearTimeout(soon);
 		soon = undefined;
 		const all = [...ready.values()];
 		ready.clear();
 		if (!all.length) return;
-		const wakes = all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
+		const wakes = !leaving && all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
 		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
 		if (wakes) return;
 		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
@@ -540,6 +542,8 @@ export default function oms(pi: ExtensionAPI): void {
 		hud.stop(event.reason !== "quit");
 		if (event.reason === "quit") delete shelf[CHOSEN];
 		// Without live agents a new core is as good, and it may be a newer one.
+		// After a reload the same session goes on and can be woken as usual.
+		if (event.reason !== "reload") flush(true);
 		hold();
 		if (event.reason === "quit" || !live.size) return core.close();
 		shelf[KEPT] = { core, live, background, owners, missed };

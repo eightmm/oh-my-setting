@@ -110,6 +110,16 @@ run("commands go on over /new, and an end in between reaches the session that as
 	assert.equal(r.messages.length, 1);
 	assert.equal(r.messages[0]?.message.details.run.id, id);
 	assert.equal(r.messages[0]?.message.details.run.exit_code, 4);
+
+	// A session that is left before its message is due still gets it, but no turn.
+	const last = await start(r, "echo over; exit 3");
+	await until("its start", () => r.status.at(-1)?.startsWith("oms echo") === true);
+	await until("its end", () => r.status.at(-1) === undefined);
+	await r.replace("new", "session-2");
+	assert.equal(r.messages[1]?.message.details.run.id, last);
+	assert.deepEqual(r.messages[1]?.options, { triggerTurn: false });
+	await quiet();
+	assert.equal(r.messages.length, 2);
 });
 
 run("a handoff takes along what runs and what has just ended, and tells each once", async (r) => {
