@@ -510,7 +510,7 @@ fn a_key_is_paid_for_only_when_its_account_is_named() {
     for (extra, said) in [
         (
             json!({"accounts": ["claude-api"], "provider": "claude"}),
-            "name it in the request",
+            "only when it is named",
         ),
         (json!({"provider": "claude-off"}), "metered = true"),
     ] {
@@ -528,6 +528,9 @@ fn a_key_is_paid_for_only_when_its_account_is_named() {
         ("claude", "claude", ""),
     ] {
         let mut extra = json!({"provider": id});
+        if !name.is_empty() {
+            extra["paid"] = json!(id);
+        }
         if id == "router" {
             extra["model"] = json!("openrouter/any/model");
         }
@@ -540,9 +543,10 @@ fn a_key_is_paid_for_only_when_its_account_is_named() {
     }
     // A worker that prints its key puts it in no record, log or answer.
     rig.put("secret", KEY);
-    let run = c.finish("FAKE=secret", json!({"provider": "claude-api"}));
+    let paid = |id: &str| json!({"provider": id, "paid": id});
+    let run = c.finish("FAKE=secret", paid("claude-api"));
     assert_eq!(run["summary"], "found [redacted]");
-    let run = c.finish("FAKE=secret", json!({"provider": "codex-api"}));
+    let run = c.finish("FAKE=secret", paid("codex-api"));
     assert!(!run.to_string().contains(KEY));
     drop(c);
     for args in [
@@ -560,6 +564,106 @@ fn a_key_is_paid_for_only_when_its_account_is_named() {
         .output()
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&found.stdout), "");
+}
+
+#[test]
+fn naming_a_paid_account_is_not_the_users_consent() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(ACCOUNTS);
+    let mut c = rig.serve();
+    let wanted = json!({"provider": "codex-api", "model": "gpt-9-sol"});
+    let error = c.try_run("x", wanted.clone()).unwrap_err();
+    assert_eq!(
+        error["data"],
+        json!({"kind": "billing_blocked", "paid": {"account": "codex-api", "provider": "codex",
+            "model": "gpt-9-sol", "cost": "paid per use"}})
+    );
+    let with = |paid: &str| {
+        let mut extra = wanted.clone();
+        extra["paid"] = json!(paid);
+        extra
+    };
+    // Consent for one account is none for another.
+    assert!(c.try_run("x", with("claude-api")).is_err());
+    // A request that cannot run is not worth a question.
+    let mut bad = wanted.clone();
+    bad["effort"] = json!("ultra");
+    let error = c.try_run("x", bad).unwrap_err();
+    assert_eq!(error["data"], json!({"kind": "unsupported_effort"}));
+    assert_eq!(rig.model_calls(), [""; 0]);
+
+    let first = c.finish("x", with("codex-api"));
+    assert_eq!(first["status"], "succeeded", "{first}");
+    let route = first["route"].as_array().unwrap();
+    assert!(route.contains(&json!("paid per use")), "{first}");
+    // A follow-up is another paid run, though it names no account.
+    let next = json!({"continue_run": first["id"]});
+    let error = c.try_run("more", next.clone()).unwrap_err();
+    assert_eq!(error["data"]["paid"]["account"], "codex-api");
+    let mut next = next;
+    next["paid"] = json!("codex-api");
+    assert_eq!(c.finish("more", next)["status"], "succeeded");
+    assert_eq!(rig.model_calls().len(), 2);
+
+    let run = ["run", "--provider", "codex-api", "y"];
+    let out = rig.cli(&run);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("billing_blocked"));
+    assert!(said.contains("the user agrees") && !said.contains("--paid"));
+    // Looking at the route is free and says what it would cost.
+    let plan = rig.cli(&["run", "--dry-run", "--provider", "codex-api", "y"]);
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("paid per use"));
+    assert_eq!(rig.model_calls().len(), 2);
+    let out = rig.cli(&[&run[..], &["--paid"]].concat());
+    assert!(out.status.success(), "{out:?}");
+
+    rig.config(&format!(
+        "[billing]\nrequire_paid_confirmation = false\n{ACCOUNTS}"
+    ));
+    assert!(rig.cli(&run).status.success());
+    assert_eq!(rig.model_calls().len(), 4);
+}
+
+#[test]
+fn a_login_that_becomes_paid_while_a_run_waits_is_not_used() {
+    let rig = Rig::new();
+    rig.config(
+        "[billing]\nsubscription_only = false\nallow_metered_api = true\n\
+         [limits]\nmax_provider_workers = 1\n",
+    );
+    let mut c = rig.serve();
+    let first = c.run("FAKE=gate", json!({"provider": "codex"}));
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    let second = c.run("second", json!({"provider": "codex"}));
+    c.until(|n| n.to_string().contains("all places for codex"));
+    rig.put(
+        "codex.account",
+        r#"{"id":2,"result":{"account":{"type":"apiKey"}}}"#,
+    );
+    rig.put("open", "");
+    assert_eq!(c.wait(&first)["status"], "succeeded");
+    let run = c.wait(&second);
+    assert_eq!(kind(&run), "billing_blocked", "{run}");
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn a_key_passed_on_to_a_plan_login_makes_it_a_paid_one() {
+    let mut rig = Rig::new();
+    rig.env.push(("CODEX_API_KEY".into(), KEY.into()));
+    let billing = |rig: &Rig| rig.json(&["status"])["providers"][0]["billing"].clone();
+    // Kept from workers, it changes nothing.
+    assert_eq!(billing(&rig), "subscription");
+    rig.config(
+        "pass_env = [\"CODEX_API_KEY\"]\n\
+         [billing]\nsubscription_only = false\nallow_metered_api = true\n",
+    );
+    assert_eq!(billing(&rig), "metered");
+    let mut c = rig.serve();
+    assert_eq!(c.finish("x", json!({}))["provider"], "claude");
+    let error = c.try_run("x", json!({"provider": "codex"})).unwrap_err();
+    assert_eq!(error["data"]["paid"]["account"], "codex");
 }
 
 #[test]
@@ -590,6 +694,12 @@ fn a_providers_own_cli_opens_as_an_account() {
 
     assert!(!rig.cli(&["cli", "claude-api"]).status.success());
     rig.env.push(("MY_KEY".into(), KEY.into()));
+    // An agent's shell has no terminal, and its user has not agreed to anything.
+    let out = rig.cli(&["cli", "claude-api", "-p", "x"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("billing_blocked"));
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    let off = "[billing]\nrequire_paid_confirmation = false\n";
+    rig.config(&format!("{off}{ACCOUNTS}"));
     let paid = shown(&rig, &["cli", "claude-api", "-p", "x"]);
     assert!(paid.contains(&format!("ANTHROPIC_API_KEY={KEY}")));
     assert!(!paid.contains("MY_KEY="));

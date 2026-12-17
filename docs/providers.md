@@ -65,6 +65,34 @@ settings rule that out. With `strict_no_overage = true` OMS runs nothing unless
 the provider shows a current quota and credits that are off; that refuses Pi,
 Kiro and any account that holds credits.
 
+### Paid runs
+
+An account in the config is not consent to spend money on a run. Who pays is
+settled in this order, and the first rule that says no ends it:
+
+| Login | Allowed at all by | Named | Picked by OMS |
+|---|---|---|---|
+| a plan | always | runs | runs |
+| an `[accounts]` key | its own `metered = true`, whatever `subscription_only` says, or the two switches below | asks you | never |
+| a CLI's own login with a key | `subscription_only = false` and `allow_metered_api = true` together | asks you | never |
+| who pays is unknown | `subscription_only = false` | asks you | never |
+
+- `strict_no_overage = true` refuses all but the first row.
+- **Asking.** In Pi a dialog names the account, the model and the task: no, this
+  run, or every run on this account until Pi quits. After a no, the model cannot
+  ask again until you write something. `oms-v2 run` asks on a terminal. A
+  follow-up is asked for like any other run. Without anyone to ask, as in
+  `pi -p`, the run is refused; `oms-v2 run --paid` is for your own scripts.
+- `require_paid_confirmation = false` takes the question away: "asks you" becomes
+  "runs". The last two rows may then also be OMS's first choice, and its
+  fallback with `allow_paid_fallback = true`. An `[accounts]` key never is.
+- `allow_credit_overage` is another matter: it lets a plan spend its credits.
+- **What this cannot stop.** The main model has a shell. It could add `--paid`,
+  which `run --help` lists, change the config, fake a terminal, talk to
+  `oms-v2 serve` itself, or call a paid API without OMS. Keep a key
+  out of the environment Pi starts in if that worries you, and set a limit with
+  the provider.
+
 ### Several accounts
 
 Every provider can have more logins next to the one its CLI uses by itself: other
@@ -77,7 +105,7 @@ provider = "codex"
 [accounts.claude-api]              # an API key
 provider = "claude"
 key_env = "WORK_ANTHROPIC_KEY"     # the variable that holds the key, not the key
-metered = true                     # allow paid use of this account only
+metered = true                     # allow paid use of this account, after a question
 
 [accounts.router]                  # a key for one of Pi's providers
 provider = "pi"
@@ -102,8 +130,8 @@ account. Restart OMS after a change of the file.
   For Pi keys kept in `models.json` or `auth.json`, set `home = "~/.pi/agent"`.
 - **Keys.** OMS hands a key only to a worker of its account and removes it from
   everything it records. The CLI gets it as an environment variable, so programs
-  that this worker starts can read it. A paid account runs only when a request names it, never from
-  `order`, as a fallback or through `/oms use`. The main model can name it, too.
+  that this worker starts can read it. A paid account runs only when a request names it and
+  [you agree](#paid-runs), never from `order`, as a fallback or through `/oms use`.
   OMS sees no spending for keys; set a limit with the provider.
 - **No rotation.** OMS uses two subscriptions of one provider in turn only if you
   put both in `order`. Whether that is allowed is up to the provider's terms.
@@ -181,6 +209,7 @@ hud = "auto"                        # or "compact", "minimal", "sidebar", "off"
 subscription_only = true
 allow_metered_api = false           # needs subscription_only = false as well
 allow_paid_fallback = false
+require_paid_confirmation = true    # ask before each run that may be paid per use
 allow_credit_overage = false
 strict_no_overage = false           # run only where nothing beyond the plan can be spent
 allow_main_providers = []           # Pi providers the main model may use anyway

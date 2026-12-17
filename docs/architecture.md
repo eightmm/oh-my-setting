@@ -101,6 +101,10 @@ field changes meaning.
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `shutdown` | | cancels what runs, then exits |
 
+An error carries `kind`. If only the user's consent to pay is missing it also has
+`paid` with `account`, `provider`, `model` and `cost`; the client asks the user and
+sends the request again with `paid` set to that account.
+
 Notifications: `agent.started` (one per attempt), `agent.progress` and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
 core is only in the list). At most 64 requests are open at once; more are

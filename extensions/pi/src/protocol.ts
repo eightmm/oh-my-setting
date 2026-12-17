@@ -19,6 +19,14 @@ export interface Failure {
 	message: string;
 }
 
+/** What a refused run would cost money on; only the user's yes is missing. */
+export interface Paid {
+	account: string;
+	provider: string;
+	model: string;
+	cost: string;
+}
+
 export interface Run {
 	id: string;
 	action: (typeof ACTIONS)[number];
@@ -93,6 +101,8 @@ export interface RunRequest {
 	base?: string;
 	/** Accounts that take the place of their provider's own login. */
 	accounts?: string[];
+	/** The account the user agreed to pay for, from a dialog and never from a model. */
+	paid?: string;
 	main_provider?: string;
 	session?: string;
 }

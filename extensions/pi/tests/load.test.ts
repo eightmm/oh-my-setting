@@ -75,6 +75,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 						tool_calls: [
 							delegate(0, { action: "review", task: "check it" }),
 							delegate(1, { action: "ask", task: "FAKE=slow", background: true }),
+							delegate(2, { action: "ask", task: "pay", provider: "codex-api", paid: "codex-api" }),
 						],
 					}
 				: { content: `turn ${requests.length}` };
@@ -92,18 +93,28 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 	const local = { baseUrl, api: "openai-completions", apiKey: "none", models: [{ id: "local" }] };
 	writeFileSync(join(r.home, ".pi/agent/models.json"), JSON.stringify({ providers: { local } }));
 
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	const paid = '[accounts.codex-api]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n';
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), paid);
+	process.env.HOME_KEY = "x";
+
 	const session = start(r.repo, "--model", "local/local");
 	try {
 		session.send({ id: "1", type: "prompt", message: "have it reviewed" });
+		await session.until(/"method":"select"[^\n]*\n/);
+		const dialog = session.seen.out.split("\n").find((l) => l.includes('"method":"select"')) as string;
+		assert.match(dialog, /Pay for an agent on codex-api\?/);
+		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, cancelled: true });
 		await session.until(/slow answer/);
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
 		const ours = ["oms_delegate", "oms_agents", "oms_result", "oms_cancel"];
 		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ours);
 		const answers = requests[1].messages.filter((m: { role: string }) => m.role === "tool");
-		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+/);
+		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+[^]*user declined to pay for codex-api/);
 		assert.equal(r.calls().length, 2);
 	} finally {
+		delete process.env.HOME_KEY;
 		await session.stop();
 		server.close();
 		await r.close();

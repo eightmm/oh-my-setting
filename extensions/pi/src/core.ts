@@ -6,16 +6,18 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { HudMode } from "./hud.ts";
-import { type MainPolicy, type Methods, type Notice, PROTOCOL_VERSION } from "./protocol.ts";
+import { type MainPolicy, type Methods, type Notice, type Paid, PROTOCOL_VERSION } from "./protocol.ts";
 
 const MAX_BUFFER = 32 * 1024 * 1024;
 const HELLO_TIMEOUT = 15_000;
 
 export class CoreError extends Error {
 	readonly kind: string;
-	constructor(message: string, kind: string) {
+	readonly paid: Paid | undefined;
+	constructor(message: string, kind: string, paid?: Paid) {
 		super(message);
 		this.kind = kind;
+		this.paid = paid;
 	}
 }
 
@@ -174,7 +176,7 @@ export class Core {
 	}
 
 	private receive(line: string, pending: Map<number, Pending>): void {
-		let row: { id?: number; method?: string; result?: unknown; error?: { message: string; data?: { kind?: string } } };
+		let row: { id?: number; method?: string; result?: unknown; error?: { message: string; data?: { kind?: string; paid?: Paid } } };
 		try {
 			row = JSON.parse(line);
 		} catch {
@@ -187,7 +189,7 @@ export class Core {
 		const waiter = pending.get(row.id ?? -1);
 		if (!waiter) return;
 		pending.delete(row.id as number);
-		if (row.error) waiter.reject(new CoreError(row.error.message, row.error.data?.kind ?? "protocol"));
+		if (row.error) waiter.reject(new CoreError(row.error.message, row.error.data?.kind ?? "protocol", row.error.data?.paid));
 		else waiter.resolve(row.result);
 	}
 }

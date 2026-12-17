@@ -53,6 +53,8 @@ pub struct Billing {
     pub subscription_only: bool,
     pub allow_metered_api: bool,
     pub allow_paid_fallback: bool,
+    /// Nothing that may be paid per use runs without the user's yes to that run.
+    pub require_paid_confirmation: bool,
     pub allow_credit_overage: bool,
     /// Run only where the provider shows that nothing beyond the plan can be spent.
     pub strict_no_overage: bool,
@@ -71,6 +73,7 @@ impl Default for Billing {
             subscription_only: true,
             allow_metered_api: false,
             allow_paid_fallback: false,
+            require_paid_confirmation: true,
             allow_credit_overage: false,
             strict_no_overage: false,
             allow_main_providers: Vec::new(),
@@ -149,7 +152,8 @@ pub struct Account {
     pub key_as: Option<String>,
     /// The one provider inside Pi that this account stands for.
     pub pi_provider: Option<String>,
-    /// Allows paid use of this account, and only when it is named.
+    /// Allows paid use of this account, and only when it is named. Each run still
+    /// needs the user's yes; see `require_paid_confirmation`.
     pub metered: bool,
 }
 

@@ -3,7 +3,7 @@ use crate::{
     config::{Config, Login},
     provider::{Billing as Source, Kind, ModelInfo, State, Status},
     quota::Overage,
-    types::{Failure, FailureKind, Result},
+    types::{Failure, FailureKind, Paid, Result},
 };
 
 /// Variables that switch an official CLI from the subscription login to metered
@@ -214,10 +214,25 @@ pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'stat
     }
 }
 
+/// How a run that no known plan covers is paid for.
+pub fn cost(status: &Status) -> Option<&'static str> {
+    match status.billing {
+        Source::Subscription => None,
+        Source::Metered => Some("paid per use"),
+        Source::Unknown => Some("possibly paid per use"),
+    }
+}
+
 /// Refuses a run that is not known to be covered by a subscription, or whose
 /// next tokens would be paid from credits. `fallback` is true when the provider
-/// was not the first choice.
-pub fn admit(cfg: &Config, status: &Status, model: &ModelInfo, fallback: bool) -> Result<()> {
+/// was not the first choice; `paid` is the account the user agreed to pay for.
+pub fn admit(
+    cfg: &Config,
+    status: &Status,
+    model: &ModelInfo,
+    fallback: bool,
+    paid: Option<&str>,
+) -> Result<()> {
     let id = &status.id;
     let blocked = |text: String| Err(Failure::new(FailureKind::BillingBlocked, text));
     let state = state_for(cfg, status, model);
@@ -281,6 +296,26 @@ pub fn admit(cfg: &Config, status: &Status, model: &ModelInfo, fallback: bool) -
                 Overage::Unknown => "not known",
             }
         ));
+    }
+    // Last, so that the user is asked only about a run that can then start.
+    if let Some(cost) = cost(status)
+        && cfg.billing.require_paid_confirmation
+        && paid != Some(id)
+    {
+        // A model reads this: it names who decides, not how to get around it.
+        let text = format!(
+            "{id} is {cost}, so it runs only when a request names it and the user agrees to pay. \
+             This run was not started. Tell the user and leave it to them"
+        );
+        return Err(Failure {
+            paid: Some(Box::new(Paid {
+                account: id.clone(),
+                provider: status.provider.clone(),
+                model: model.id.clone(),
+                cost: cost.into(),
+            })),
+            ..Failure::new(FailureKind::BillingBlocked, text)
+        });
     }
     Ok(())
 }
@@ -380,22 +415,85 @@ mod tests {
             let normal = Config::default();
             assert_eq!(state(&normal, &s), expected, "{s:?}");
             for (cfg, answer) in [&normal, &strict, &credit].into_iter().zip(answers) {
-                let got = admit(cfg, &s, &ModelInfo::named("m"), false);
+                let got = admit(cfg, &s, &ModelInfo::named("m"), false, None);
                 assert_eq!(got.err().map(|e| e.kind), answer, "{s:?}");
             }
         }
     }
 
+    /// The table in `docs/providers.md`, row by row.
     #[test]
-    fn metered_use_needs_consent_and_a_fallback_needs_more() {
-        let mut cfg = Config::default();
-        cfg.billing.subscription_only = false;
-        cfg.billing.allow_metered_api = true;
-        let paid = status(Source::Metered, 0.0, Overage::Unknown, 0);
-        let model = ModelInfo::named("m");
-        assert!(admit(&cfg, &paid, &model, false).is_ok());
-        let error = admit(&cfg, &paid, &model, true).unwrap_err();
-        assert_eq!(error.kind, FailureKind::BillingBlocked);
+    fn paid_use_needs_a_setting_and_then_the_users_yes() {
+        use Source::{Metered, Subscription, Unknown};
+        const ACCOUNT: &str = "[accounts.api]\nprovider = \"codex\"\nkey_env = \"K\"\n";
+        const BOTH: &str = "subscription_only = false\nallow_metered_api = true\n";
+        // Account, billing, settings, then: allowed at all, as a fallback.
+        let table = [
+            ("codex", Subscription, "", "", true, true),
+            ("api", Metered, "", "", false, false),
+            ("api", Metered, "", "metered = true", true, false),
+            ("api", Metered, BOTH, "", true, false),
+            ("codex", Metered, "", "", false, false),
+            (
+                "codex",
+                Metered,
+                "allow_metered_api = true\n",
+                "",
+                false,
+                false,
+            ),
+            (
+                "codex",
+                Metered,
+                "subscription_only = false\n",
+                "",
+                false,
+                false,
+            ),
+            ("codex", Metered, BOTH, "", true, false),
+            ("codex", Unknown, "", "", false, false),
+            (
+                "codex",
+                Unknown,
+                "subscription_only = false\n",
+                "",
+                true,
+                false,
+            ),
+        ];
+        for (id, billing, settings, account, allowed, fallback) in table {
+            let row = format!("{id} {billing:?} {settings} {account}");
+            let s = Status {
+                id: id.into(),
+                ..status(billing, 50.0, Overage::Disabled, 0)
+            };
+            let model = ModelInfo::named("m");
+            let go = |more: &str, at: bool, paid: Option<&str>| {
+                let text = format!("[billing]\n{settings}{more}\n{ACCOUNT}{account}\n");
+                let cfg: Config = toml::from_str(&text).unwrap();
+                admit(&cfg, &s, &model, at, paid)
+            };
+            let free = billing == Subscription;
+            let off = "require_paid_confirmation = false";
+            assert_eq!(go(off, false, None).is_ok(), allowed, "{row}");
+            assert_eq!(go(off, true, None).is_ok(), fallback, "{row}");
+            assert_eq!(go("", false, Some(id)).is_ok(), allowed, "{row}");
+            // Consent lifts no other rule, and is for one account.
+            assert_eq!(go("", true, Some(id)).is_ok(), fallback, "{row}");
+            let strict = "strict_no_overage = true";
+            assert_eq!(go(strict, false, Some(id)).is_ok(), free, "{row}");
+            for paid in [None, Some("other")] {
+                let got = go("", false, paid);
+                assert_eq!(got.is_ok(), free, "{row}");
+                let asks = got.err().and_then(|e| e.paid).map(|p| p.account);
+                assert_eq!(asks.as_deref(), (allowed && !free).then_some(id), "{row}");
+            }
+            let more = "allow_paid_fallback = true";
+            assert_eq!(go(more, true, Some(id)).is_ok(), allowed, "{row}");
+            assert_eq!(go(more, true, None).is_ok(), free, "{row}");
+            let both = format!("{more}\n{off}");
+            assert_eq!(go(&both, true, None).is_ok(), allowed, "{row}");
+        }
     }
 
     #[test]

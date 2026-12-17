@@ -13,8 +13,10 @@ export function seconds(run: Run, now = Date.now() / 1000): number {
 	return Math.max(0, Math.round((run.finished_at ?? now) - (run.started_at ?? run.created_at)));
 }
 
-export const who = (run: Run): string =>
-	[run.provider ?? "unassigned", run.model, run.effort].filter(Boolean).join(" ");
+export const who = (run: Run): string => {
+	const paid = run.route.find((r) => r.endsWith("paid per use"));
+	return [run.provider ?? "unassigned", run.model, run.effort, paid].filter(Boolean).join(" ");
+};
 
 export function line(run: Run): string {
 	const note = run.error ? `${run.error.kind}: ${run.error.message}` : isLive(run) ? run.activity : run.summary;

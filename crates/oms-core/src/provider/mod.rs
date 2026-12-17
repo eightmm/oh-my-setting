@@ -340,7 +340,13 @@ impl Kind {
             Self::Kiro => kiro::probe(&probe, &mut status).await,
             Self::Pi => pi::probe(&probe, &mut status).await,
         }
-        if login.account.key_env.is_some() && status.auth == Auth::Ok {
+        // `pass_env` can hand a CLI's own login a key as well. Codex answers for
+        // the login then, but runs on the key.
+        let key = kind.key_env().is_some_and(|key| {
+            let env = probe.spec(&[]).env;
+            env.iter().any(|(name, v)| name == key && !v.is_empty())
+        });
+        if (key || login.account.key_env.is_some()) && status.auth == Auth::Ok {
             // Whatever the CLI says: only a login can count as a subscription.
             status.billing = Billing::Metered;
         }
