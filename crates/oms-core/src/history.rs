@@ -260,6 +260,15 @@ pub async fn look(store: &Store, cwd: &Path, since: Option<&str>) -> Result<work
     workspace::changes(cwd, since, &index.0).await
 }
 
+/// Compute the same Git identity in disposable storage, without retaining blobs.
+pub(crate) async fn observe(store: &Store, cwd: &Path) -> Result<workspace::Changes> {
+    let temp = Temp::new(&store.history());
+    let objects = temp.0.join("objects");
+    store::private_dir(&temp.0)?;
+    store::private_dir(&objects)?;
+    workspace::observe(cwd, &temp.0.join("index"), &objects).await
+}
+
 /// The changes of one repository, or of one linked worktree of it.
 pub struct History {
     root: PathBuf,

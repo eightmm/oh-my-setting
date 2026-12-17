@@ -59,6 +59,7 @@ impl Manager {
             let name = job.name.as_deref().and_then(|n| n.trim().lines().next());
             run.name = name.map(|n| scrub::head(&scrub::redact(n), 80).to_string());
             run.status = RunStatus::Running;
+            run.workspace_observation = job.record_workspace.then(WorkspaceObservation::default);
             run.started_at = Some(run.created_at);
             live.insert(
                 run.id.clone(),
@@ -87,7 +88,18 @@ impl Manager {
             }
             // Ours replaces the one of a run that Pi itself may work in.
             job.env.insert(process::RUN_ENV.into(), id.clone());
-            let outcome = me.supervise(&id, job, shell, cwd, cancelled).await;
+            let record = job.record_workspace;
+            if record {
+                let before = me.observe_workspace(&cwd).await;
+                if let Some(run) = me.update(&id, |run| {
+                    if let Some(observation) = &mut run.workspace_observation {
+                        observation.before = before;
+                    }
+                }) {
+                    let _ = me.store.save(&run);
+                }
+            }
+            let outcome = me.supervise(&id, job, shell, cwd.clone(), cancelled).await;
             let mut run = me.update(&id, |_| {}).expect("live until it is settled");
             run.child = None;
             let (code, failure) = match outcome {
@@ -95,6 +107,9 @@ impl Manager {
                 Err((code, failure)) => (code, Some(failure)),
             };
             run.exit_code = code;
+            if let Some(observation) = &mut run.workspace_observation {
+                observation.after = me.observe_workspace(&cwd).await;
+            }
             // A long log takes a moment to read; others are served meanwhile.
             let (core, before) = (me.clone(), run.clone());
             let work = move || {
@@ -112,6 +127,40 @@ impl Manager {
             me.settle(run, finished).await;
         });
         Ok(run)
+    }
+
+    pub(crate) async fn compare_job_workspace(&self, run: &RunRecord) -> &'static str {
+        let Some(observation) = &run.workspace_observation else {
+            return "not_recorded";
+        };
+        let (Some(before), Some(after)) = (&observation.before, &observation.after) else {
+            return "unknown";
+        };
+        if before.tree != after.tree {
+            return "changed_during";
+        }
+        if before.omitted != after.omitted {
+            return "unknown";
+        }
+        match self.observe_workspace(Path::new(&run.cwd)).await {
+            Some(now) if now.tree != after.tree => "changed_since",
+            Some(now) if now.omitted == after.omitted => "matches_snapshot",
+            _ => "unknown",
+        }
+    }
+
+    async fn observe_workspace(&self, cwd: &Path) -> Option<WorkspacePoint> {
+        // Reuse the turn-history rules and temporary index, without changing
+        // the real index or consuming the turn-history start cache.
+        let seen = tokio::time::timeout(Duration::from_secs(5), history::observe(&self.store, cwd))
+            .await
+            .ok()?
+            .ok()?;
+        let tree = seen.tree?;
+        Some(WorkspacePoint {
+            tree,
+            omitted: seen.left_out.len(),
+        })
     }
 
     async fn supervise(

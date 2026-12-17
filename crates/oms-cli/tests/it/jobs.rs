@@ -72,6 +72,46 @@ fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
 }
 
 #[test]
+fn a_job_can_record_the_git_tree_at_both_ends() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let original_objects = rig.git(&["count-objects"]);
+    let ordinary = finish(&mut c, &rig, "true", json!({}));
+    assert!(ordinary.get("workspace_observation").is_none());
+    let check =
+        |c: &mut Client, command| finish(c, &rig, command, json!({"record_workspace": true}));
+    let same_run = check(&mut c, "true");
+    let compare = |c: &mut Client, run: &Value| {
+        c.call(
+            "agent.result",
+            json!({"id": run["id"], "check_workspace": true}),
+        )
+        .unwrap()["workspace_comparison"]
+            .clone()
+    };
+    assert_eq!(compare(&mut c, &ordinary), "not_recorded");
+    assert_eq!(compare(&mut c, &same_run), "matches_snapshot");
+    let same = &same_run["workspace_observation"];
+    assert!(same["before"]["tree"].is_string());
+    assert_eq!(same["before"], same["after"]);
+
+    let changed_run = check(&mut c, "printf 'changed\\n' > tracked.txt");
+    assert_eq!(changed_run["exit_code"], 0);
+    assert_eq!(compare(&mut c, &changed_run), "changed_during");
+    assert_eq!(compare(&mut c, &same_run), "changed_since");
+    let changed = &changed_run["workspace_observation"];
+    assert_eq!(changed["before"], same["after"]);
+    assert!(changed["after"]["tree"].is_string());
+    assert_ne!(changed["before"]["tree"], changed["after"]["tree"]);
+
+    let failed = check(&mut c, "exit 3");
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["exit_code"], 3);
+    assert!(failed["workspace_observation"]["before"]["tree"].is_string());
+    assert_eq!(rig.git(&["count-objects"]), original_objects);
+}
+
+#[test]
 fn what_cannot_be_a_job_is_refused() {
     let rig = Rig::new();
     let mut c = rig.serve();

@@ -315,7 +315,7 @@ test("a background command goes through the same gate as any bash call and repor
 		session.send({ id: "4", type: "prompt", message: "once more" });
 		await until("a request of the new session", () => JSON.stringify(requests.slice(before)).includes("once more"));
 		const shells = requests.at(-1).tools.filter((t: { function: { name: string } }) => t.function.name === "bash");
-		assert.deepEqual(shells.map((t: { function: { parameters: { properties: object } } }) => Object.keys(t.function.parameters.properties)), [["command", "timeout", "background", "wake"]]);
+		assert.deepEqual(shells.map((t: { function: { parameters: { properties: object } } }) => Object.keys(t.function.parameters.properties)), [["command", "timeout", "background", "wake", "record_workspace"]]);
 	} finally {
 		await session.stop();
 		close();

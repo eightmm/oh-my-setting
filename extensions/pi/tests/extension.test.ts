@@ -54,7 +54,7 @@ run("a missing core is a clear tool error, not a crash", async (r) => {
 run("a review goes to another vendor and reports progress", async (r) => {
 	const seen: string[] = [];
 	const result = await r.tool("oms_delegate", { action: "review", task: "look" }, undefined, (u) => seen.push(body(u)));
-	assert.match(body(result), /^\[r\w+ · review · claude opus high · succeeded · \d+s\]\nAnswered by served, not by the model above\.\nIt used no tool[^]*\nText of another agent[^]*\nThe change is fine/);
+	assert.match(body(result), /^\[r\w+ · review · claude opus high · succeeded · \d+s\]\nSelected model: opus\nProvider-reported model: served\nIt used no tool[^]*\nText of another agent[^]*\nThe change is fine/);
 	assert.equal(result.details.run.findings[0].severity, "high");
 	assert.ok(seen.length > 0);
 	await until("an empty footer", () => r.status.at(-1) === undefined);
@@ -462,6 +462,8 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	const sent: string[] = [];
 	const told: number[] = [];
 	const id = await hand();
+	// The old turn requested handoff before another client made this edit.
+	writeFileSync(join(r.repo, "a.txt"), "edited while the handoff was queued\n");
 	await r.emit("agent_settled", { aborted: false });
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-2");
@@ -476,6 +478,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	};
 	await r.command("handoff");
 	assert.deepEqual(told, [2, 2], "the brief is first, then the result");
+	assert.match(sent.join(), /Files not committed: a\.txt/, "Git is read at the switch, not when the tool queued it");
 	await until("the result in the new session", () => r.messages.length === 3);
 	assert.equal(r.messages[2]?.message.details.run.id, id);
 	assert.match(sent.join(), /Goal: GOAL\n\nNext: NEXT\n\nKnown to OMS[^]*Earlier session, only if something is missing: \/x\/old\.jsonl$/);

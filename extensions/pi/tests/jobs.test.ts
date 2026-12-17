@@ -92,6 +92,16 @@ run("a failure wakes the model, and so does a success it waits for", async (r) =
 	assert.match(r.messages[2]?.message.content, /timed_out[^]*stopped after 1 s[^]*It printed nothing/);
 });
 
+run("verification output distinguishes exit success from later Git edits", async (r) => {
+	await assert.rejects(r.tool("bash", { command: "true", record_workspace: true }), /requires background: true/);
+	const id = await start(r, "true", { record_workspace: true });
+	await until("the job result", () => r.messages.some(({ message }) => String(message.content).includes(id)));
+	const checked = () => r.tool("oms_result", { id, check_workspace: true }).then(body);
+	assert.match(await checked(), /exit code 0[^]*Current recorded Git content matches/);
+	writeFileSync(join(r.repo, "a.txt"), "later edit\n");
+	assert.match(await checked(), /exit code 0[^]*Current recorded Git content differs[^]*rerun/);
+});
+
 run("what was cancelled or already read is not told again", async (r) => {
 	const id = await start(r, "echo begun; sleep 60", { wake: true });
 	await until("output", () => r.status.some((s) => s?.includes("begun")));

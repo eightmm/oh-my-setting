@@ -102,6 +102,14 @@ struct Id {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ResultRequest {
+    id: String,
+    #[serde(default)]
+    check_workspace: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Output {
     id: String,
     offset: Option<u64>,
@@ -367,9 +375,15 @@ impl Server {
                 json!({"run": view(&manager.get(&p.id)?)})
             }
             "agent.result" => {
-                let p: Id = parse(params)?;
+                let p: ResultRequest = parse(params)?;
                 let text = manager.store.result(&p.id)?;
-                json!({"run": view(&manager.get(&p.id)?), "text": text})
+                let run = manager.get(&p.id)?;
+                let mut result = json!({"run": view(&run), "text": text});
+                if p.check_workspace {
+                    result["workspace_comparison"] =
+                        json!(manager.compare_job_workspace(&run).await);
+                }
+                result
             }
             "agent.output" => {
                 let p: Output = parse(params)?;

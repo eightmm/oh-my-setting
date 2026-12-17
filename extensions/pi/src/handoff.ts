@@ -144,7 +144,6 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 					const text = format.clean(params[part] ?? "").trim();
 					return text ? [`${part[0]?.toUpperCase()}${part.slice(1)}: ${text}`] : [];
 				}),
-				["Known to OMS at the handover:", ...(await facts(ctx))].join("\n"),
 			].join("\n\n");
 			// From here on results wait for the new session; the old one would lose them.
 			host.hold();
@@ -196,21 +195,25 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			if (!settledOnce) return ctx.ui.notify("The handoff starts when this turn has ended.", "info");
 			const { brief, model } = pending;
 			pending = undefined;
-			const here = ctx.sessionManager.getSessionId();
-			const file = ctx.sessionManager.getSessionFile();
-			const runs = [...live.values()].filter((r) => background.has(r.id) && host.owner(r) === here);
-			const working = runs.filter((r) => background.get(r.id) !== "advice");
-			// Only words of OMS and of the main model: a worker's text must not pass for the user's.
-			const rows = working.map((r) => `- ${r.id} ${r.action} ${format.who(r)}${r.action === "job" ? "" : `: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`}`);
-			const message = [
-				brief,
-				...(rows.length ? ["Still working; their results will arrive here as messages:", ...rows.map(format.clean)] : []),
-				file ? `Earlier session, only if something is missing: ${file}` : "The earlier session was not saved.",
-			].join("\n");
-			const same = ctx.model && name(ctx.model) === name(model);
-			const handed: Handed = { model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id) };
-			shelf[HANDED] = handed;
 			try {
+				// Read when the command actually switches, after the old turn settles.
+				const known = await facts(ctx);
+				const here = ctx.sessionManager.getSessionId();
+				const file = ctx.sessionManager.getSessionFile();
+				const runs = [...live.values()].filter((r) => background.has(r.id) && host.owner(r) === here);
+				const working = runs.filter((r) => background.get(r.id) !== "advice");
+				// Only words of OMS and of the main model: a worker's text must not pass for the user's.
+				const rows = working.map((r) => `- ${r.id} ${r.action} ${format.who(r)}${r.action === "job" ? "" : `: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`}`);
+				const message = [
+					brief,
+					"",
+					["Known to OMS at the handover:", ...known].join("\n"),
+					...(rows.length ? ["Still working; their results will arrive here as messages:", ...rows.map(format.clean)] : []),
+					file ? `Earlier session, only if something is missing: ${file}` : "The earlier session was not saved.",
+				].join("\n");
+				const same = ctx.model && name(ctx.model) === name(model);
+				const handed: Handed = { model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id) };
+				shelf[HANDED] = handed;
 				const { cancelled } = await ctx.newSession({
 					...(file ? { parentSession: file } : {}),
 					// An error that leaves this callback would end Pi.

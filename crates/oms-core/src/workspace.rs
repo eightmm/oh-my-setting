@@ -334,12 +334,48 @@ pub async fn overview(cwd: &Path) -> Result<Overview> {
 /// The state of the files, tracked or not, and how it differs from an earlier
 /// one. `index` is a path for a temporary file; the caller's index stays as it is.
 pub async fn changes(cwd: &Path, since: Option<&str>, index: &Path) -> Result<Changes> {
+    changes_with(cwd, since, index, None).await
+}
+
+/// Observe a tree ID without retaining any new blobs in the repository.
+pub(crate) async fn observe(cwd: &Path, index: &Path, objects: &Path) -> Result<Changes> {
+    changes_with(cwd, None, index, Some(objects)).await
+}
+
+async fn changes_with(
+    cwd: &Path,
+    since: Option<&str>,
+    index: &Path,
+    objects: Option<&Path>,
+) -> Result<Changes> {
     let Some(root) = root(cwd).await else {
         return Ok(Changes::default());
     };
-    let env = [("GIT_INDEX_FILE", index)];
+    let alternates = if objects.is_some() {
+        let args = [
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "objects",
+        ];
+        let path = git(&root, &args, &[]).await?;
+        // Git interprets a colon as an alternate directory separator.
+        if path.trim_end().contains(':') {
+            return Err(Failure::invalid(
+                "cannot observe a Git object path containing a colon",
+            ));
+        }
+        Some(PathBuf::from(path.trim_end()))
+    } else {
+        None
+    };
+    let mut env = vec![("GIT_INDEX_FILE", index)];
+    if let (Some(objects), Some(alternates)) = (objects, alternates.as_deref()) {
+        env.push(("GIT_OBJECT_DIRECTORY", objects));
+        env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates));
+    }
     let look = async {
-        let (now, mut left_out) = snapshot(&root, index).await?;
+        let (now, mut left_out) = snapshot_in(&root, index, &env).await?;
         if since.is_none() {
             let args = ["status", "--porcelain", "--ignored=matching", "-uall"];
             let all = git(&root, &args, &env).await?;
@@ -414,17 +450,24 @@ pub(crate) async fn differ(root: &Path, since: &str, now: &str) -> Result<Vec<Ch
 /// Writes the files as they are now into the object store and returns the tree,
 /// with the paths that were left out.
 pub(crate) async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
-    let env = [("GIT_INDEX_FILE", index)];
+    snapshot_in(root, index, &[("GIT_INDEX_FILE", index)]).await
+}
+
+async fn snapshot_in(
+    root: &Path,
+    index: &Path,
+    env: &[(&str, &Path)],
+) -> Result<(String, Vec<String>)> {
     // A copy of the real index knows which files did not change.
     if copy_index(&own_index(root).await?, index).is_err()
         && git(root, &["rev-parse", "--verify", "-q", "HEAD"], &[])
             .await
             .is_ok()
     {
-        git(root, &["read-tree", "HEAD"], &env).await?;
+        git(root, &["read-tree", "HEAD"], env).await?;
     }
-    let skipped = stage(root, &env, true).await?;
-    let tree = git(root, &["write-tree"], &env).await?;
+    let skipped = stage(root, env, true).await?;
+    let tree = git(root, &["write-tree"], env).await?;
     Ok((tree.trim().to_string(), skipped))
 }
 

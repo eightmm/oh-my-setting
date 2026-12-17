@@ -180,13 +180,12 @@ fn limit(cfg: &Config, overage: Overage) -> f64 {
     }
 }
 
-fn state_for(cfg: &Config, status: &Status, model: &ModelInfo) -> State {
+fn state_for(cfg: &Config, status: &Status, model: &ModelInfo, now: i64) -> State {
     match status.billing {
         Source::Subscription => {}
         Source::Metered => return State::Metered,
         Source::Unknown => return State::Unknown,
     }
-    let now = crate::now();
     let Some(quota) = &status.quota else {
         return State::QuotaUnknown;
     };
@@ -200,14 +199,15 @@ fn state_for(cfg: &Config, status: &Status, model: &ModelInfo) -> State {
 
 /// The state of the model with most left; one spent group leaves the rest usable.
 pub fn state(cfg: &Config, status: &Status) -> State {
-    let models = status.models.iter().map(|m| state_for(cfg, status, m));
-    let any = || state_for(cfg, status, &ModelInfo::named(""));
+    let now = crate::now();
+    let models = status.models.iter().map(|m| state_for(cfg, status, m, now));
+    let any = || state_for(cfg, status, &ModelInfo::named(""), now);
     models.min().unwrap_or_else(any)
 }
 
 /// What a caller should know about an admitted run, if anything.
 pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'static str> {
-    match state_for(cfg, status, model) {
+    match state_for(cfg, status, model, crate::now()) {
         State::QuotaUnknown => Some("quota unknown, so use beyond the plan cannot be ruled out"),
         State::QuotaStale => Some("the last quota reading is old"),
         _ => None,
@@ -233,9 +233,20 @@ pub fn admit(
     fallback: bool,
     paid: Option<&str>,
 ) -> Result<()> {
+    admit_at(cfg, status, model, fallback, paid, crate::now())
+}
+
+fn admit_at(
+    cfg: &Config,
+    status: &Status,
+    model: &ModelInfo,
+    fallback: bool,
+    paid: Option<&str>,
+    now: i64,
+) -> Result<()> {
     let id = &status.id;
     let blocked = |text: String| Err(Failure::new(FailureKind::BillingBlocked, text));
-    let state = state_for(cfg, status, model);
+    let state = state_for(cfg, status, model, now);
     match state {
         State::Metered if !cfg.may_pay(id) => {
             let how = if cfg.accounts.contains_key(id) {
@@ -262,7 +273,7 @@ pub fn admit(
     if state == State::Exhausted {
         let quota = status.quota.as_ref().expect("exhausted comes from a quota");
         let window = quota
-            .fullest(model.quota_group.as_deref(), crate::now())
+            .fullest(model.quota_group.as_deref(), now)
             .expect("exhausted comes from a window");
         let detail = if window.used_percent < 100.0 {
             "; stopping early because further use could spend credits"
@@ -276,7 +287,7 @@ pub fn admit(
                 window.id,
                 window.used_percent,
                 window.resets_at.map_or(String::new(), |t| {
-                    format!(" and resets in {}", span(t - crate::now()))
+                    format!(" and resets in {}", span(t - now))
                 })
             ),
         ));
@@ -419,6 +430,32 @@ mod tests {
                 assert_eq!(got.err().map(|e| e.kind), answer, "{s:?}");
             }
         }
+    }
+
+    #[test]
+    fn admission_uses_one_snapshot_at_reset() {
+        let reset = 1_800_000_000;
+        let mut s = status(Source::Subscription, 100.0, Overage::Disabled, 0);
+        let quota = s.quota.as_mut().unwrap();
+        quota.observed_at = reset - 60;
+        quota.windows[0].resets_at = Some(reset);
+        let model = ModelInfo::named("");
+        let mut cfg = Config::default();
+        assert_eq!(
+            admit_at(&cfg, &s, &model, false, None, reset - 1)
+                .unwrap_err()
+                .kind,
+            FailureKind::QuotaExhausted
+        );
+        assert_eq!(state_for(&cfg, &s, &model, reset), State::QuotaUnknown);
+        assert!(admit_at(&cfg, &s, &model, false, None, reset).is_ok());
+        cfg.billing.strict_no_overage = true;
+        assert_eq!(
+            admit_at(&cfg, &s, &model, false, None, reset)
+                .unwrap_err()
+                .kind,
+            FailureKind::BillingBlocked
+        );
     }
 
     /// The table in `docs/providers.md`, row by row.

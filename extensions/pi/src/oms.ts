@@ -375,10 +375,11 @@ export default function oms(pi: ExtensionAPI): void {
 			transcript: Type.Optional(Type.Boolean({ description: "What it printed, also while it runs: the end, or a part from offset" })),
 			offset: Type.Optional(Type.Number({ minimum: 0, description: "Where to go on; 0 is the beginning" })),
 			verdict: Type.Optional(choice(VERDICTS)),
+			check_workspace: Type.Optional(Type.Boolean({ description: "Compare the current Git state to a recorded verification job" })),
 		}),
-		async execute(_id, { id, transcript, offset, verdict }) {
+		async execute(_id, { id, transcript, offset, verdict, check_workspace }) {
 			if (verdict) await core.call("agent.verdict", { id, verdict });
-			const { run, text: full } = await core.call("agent.result", { id });
+			const { run, text: full, workspace_comparison } = await core.call("agent.result", { id, ...(check_workspace ? { check_workspace } : {}) });
 			// The session that takes over has not read it.
 			if (!isLive(run) && !passing.waiting) known(id);
 			if (transcript) return text(`${format.line(run)}\n${await output(run, offset)}`, run);
@@ -390,7 +391,14 @@ export default function oms(pi: ExtensionAPI): void {
 			const body = format.clean(full || run.summary);
 			const rest = body.length - from - PAGE;
 			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${from + PAGE}]` : "";
-			return text(`${format.facts(run)}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run);
+			const comparison = workspace_comparison && {
+				matches_snapshot: "Current recorded Git content matches the job snapshots; this does not cover omitted files.",
+				changed_during: "The recorded Git content changed while the job ran.",
+				changed_since: "Current recorded Git content differs from the job snapshots; rerun before relying on this result.",
+				unknown: "Comparison to the job's workspace is unknown.",
+				not_recorded: "This job did not record workspace snapshots.",
+			}[workspace_comparison];
+			return text(`${format.facts(run)}${comparison ? `\n${comparison}` : ""}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run);
 		},
 	});
 
