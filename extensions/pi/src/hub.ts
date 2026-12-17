@@ -181,10 +181,19 @@ export class Hub implements Component {
 		const reader = this.reader;
 		if (reader?.offset === undefined) return;
 		const from = reader.offset < 0 ? {} : { offset: reader.offset };
-		const { text, next } = await this.host.core.call("agent.output", { id: reader.run, ...from });
-		reader.offset = next;
-		// Long transcripts keep their end; the core stores the rest.
-		reader.text = (reader.text + format.clean(text)).slice(-200_000);
+		try {
+			const { text, next } = await this.host.core.call("agent.output", { id: reader.run, ...from });
+			if (this.closed || this.reader !== reader) return;
+			reader.offset = next;
+			// Long transcripts keep their end; the core stores the rest.
+			reader.text = (reader.text + format.clean(text)).slice(-200_000);
+		} catch (error) {
+			if (this.closed || this.reader !== reader) return;
+			// Stop following this transcript, not the Hub's run list.
+			reader.offset = undefined;
+			const reason = format.clean((error as Error).message).slice(0, 500);
+			reader.text = (reader.text + `\n\nCould not read more: ${reason}\nReopen the transcript to retry.`).slice(-200_000);
+		}
 	}
 
 	private question({ run, apply }: NonNullable<Hub["asking"]>, width: number): string[] {
