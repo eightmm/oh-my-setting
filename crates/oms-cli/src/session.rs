@@ -52,6 +52,67 @@ fn extension(paths: &Paths) -> Result<std::path::PathBuf> {
     }
 }
 
+/// Joins one existing local OMS session, leaving other clients connected.
+pub fn attach(account: Option<&str>) -> Failure {
+    let join = || {
+        if !on_terminal() || std::env::var_os("TMUX").is_some() {
+            return Err(Failure::invalid(
+                "attach needs an interactive terminal outside tmux on the original OMS host",
+            ));
+        }
+        let cwd = std::env::current_dir()?;
+        let base = name(&cwd, account.unwrap_or_default());
+        let listing = tmux()
+            .args([
+                "list-sessions",
+                "-F",
+                "#{session_id} #{session_name} #{session_path}",
+            ])
+            .output()?;
+        if !listing.status.success() {
+            return Err(Failure::invalid(format!(
+                "cannot list OMS tmux sessions: {}",
+                String::from_utf8_lossy(&listing.stderr).trim()
+            )));
+        }
+        let list = std::str::from_utf8(&listing.stdout)
+            .map_err(|_| Failure::invalid("OMS tmux session list is not valid UTF-8"))?;
+        let target = existing(list, &base, &cwd)?;
+        // The tmux ID cannot accidentally attach by name to a later replacement.
+        // Do not detach other clients or update the existing session environment.
+        Ok(failed(tmux().args(["attach-session", "-E", "-t", target])))
+    };
+    join().unwrap_or_else(|e| e)
+}
+
+fn existing<'a>(list: &'a str, base: &str, cwd: &Path) -> Result<&'a str> {
+    let mut found = None;
+    for row in list.lines() {
+        let mut fields = row.splitn(3, ' ');
+        let (Some(id), Some(session), Some(path)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let numbered = session
+            .strip_prefix(base)
+            .and_then(|suffix| suffix.strip_prefix('+'))
+            .and_then(|n| n.parse::<usize>().ok())
+            .is_some_and(|n| n >= 2);
+        let valid_id = id
+            .strip_prefix('$')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()));
+        if valid_id && Path::new(path) == cwd && (session == base || numbered) {
+            if found.is_some() {
+                return Err(Failure::invalid(
+                    "multiple matching OMS sessions; use tmux -L oms-v2 list-sessions to choose one",
+                ));
+            }
+            found = Some(id);
+        }
+    }
+    found.ok_or_else(|| Failure::invalid("no matching OMS session in this directory on this host"))
+}
+
 /// Becomes the CLI of an account, logged in as that account.
 pub fn account(id: &str, args: &[OsString]) -> Failure {
     let start = || {
@@ -230,6 +291,17 @@ fn quoted(word: &OsStr) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_requires_a_unique_local_directory_and_account() {
+        let list = "$0 app /w/app\n$1 app+archive /w/app\n$2 app@codex-work /w/app\n";
+        let here = Path::new("/w/app");
+        assert_eq!(existing(list, "app", here).unwrap(), "$0");
+        assert_eq!(existing(list, "app@codex-work", here).unwrap(), "$2");
+        assert!(existing(list, "app", Path::new("/other/app")).is_err());
+        assert!(existing(&format!("{list}$3 app+2 /w/app\n"), "app", here).is_err());
+        assert!(existing("not-id app /w/app\n", "app", here).is_err());
+    }
 
     #[test]
     fn a_hidden_session_of_this_directory_and_account_is_picked_up() {

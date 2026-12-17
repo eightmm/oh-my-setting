@@ -23,7 +23,7 @@ oms-v2                         # opens Pi with OMS in it
 
 With tmux installed, Pi and its agents go on when the terminal closes: run
 `oms-v2` in the same directory to return, or leave yourself with `Ctrl-b d`. A
-reboot still ends them. `tmux = false` in the [settings](docs/providers.md#settings)
+reboot still ends them. To join the same session from a second terminal while\nthe first is connected, run \`oms-v2 attach\` in the same directory on the\noriginal host, outside tmux. This never starts a new session; it reports an\nerror if there is no unique match. Use \`--account NAME\` for a provider CLI\nsession. `tmux = false` in the [settings](docs/providers.md#settings)
 turns this off; inside your own tmux Pi opens directly.
 
 `scripts/install.sh --uninstall` removes the command and the extension.

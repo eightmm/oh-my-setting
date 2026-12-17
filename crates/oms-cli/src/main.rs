@@ -81,6 +81,12 @@ enum Command {
         id: String,
         verdict: Judgement,
     },
+    /// Join an existing OMS tmux session on this host without starting another.
+    Attach {
+        /// Join the session opened by an account CLI instead of the default Pi session.
+        #[arg(long)]
+        account: Option<String>,
+    },
     /// Open a provider's own CLI as one of your accounts, for example to log in.
     Cli {
         /// An account from the config, or a provider.
@@ -156,6 +162,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let command = match cli.command {
         Some(Command::Cli { account, args }) => return fail(&session::account(&account, &args)),
+        Some(Command::Attach { account }) => return fail(&session::attach(account.as_deref())),
         Some(command) => command,
         None => return fail(&session::pi()),
     };
@@ -207,7 +214,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
     settled.await.map_err(std::io::Error::from)??;
     let show = |value: serde_json::Value| say!("{value:#}");
     match command {
-        Command::Serve | Command::Pane { .. } | Command::Cli { .. } => {
+        Command::Serve | Command::Pane { .. } | Command::Cli { .. } | Command::Attach { .. } => {
             unreachable!("handled above")
         }
         Command::Status | Command::Doctor => {
