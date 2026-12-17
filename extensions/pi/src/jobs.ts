@@ -38,9 +38,10 @@ export type Told = "result" | "quiet" | "advice";
 const READS = /^\s*(cat|head|tail|sed\s+-n)\s[^|&;<>$`\n]*$/;
 
 /** Commands after which GitHub has something new. */
-export const PUBLISHES = /\bgit(\s+-[cC]\s+\S+|\s+-\S+)*\s+push\b|\bgh\s+(pr|run|workflow)\s/;
+const PUSHES = /\bgit(\s+-[cC]\s+\S+|\s+-\S+)*\s+push\b|\bgh\s+pr\s+(create|ready)\b/;
+export const PUBLISHES = new RegExp(`${PUSHES.source}|\\bgh\\s+(pr|run|workflow)\\s`);
 /** What Git and `gh` print once commits are where checks run: a ref that moved or is new, or the request's address. */
-const ARRIVED = /^ (  [0-9a-f]+\.\.|\+ [0-9a-f]+\.\.\.|\* \[new branch\]).* -> |\/pull\/\d+$/m;
+const ARRIVED = /^ (  [0-9a-f]+\.\.|\+ [0-9a-f]+\.\.\.|\* \[new branch\]).* -> |\/pull\/\d+$|#\d+ is marked as "ready/m;
 /** What a line of help may cost. */
 const HINT = 2_000;
 
@@ -172,7 +173,7 @@ async function checks(event: ToolResultEvent, ctx: ExtensionContext, core: Core)
 	const command = String(event.input.command);
 	const [part] = event.content;
 	const said = part?.type === "text" ? part.text : "";
-	if (!PUBLISHES.test(command) || !ARRIVED.test(said) || /--dry-run|oms-v2 ci/.test(command)) return undefined;
+	if (!PUSHES.test(command) || !ARRIVED.test(said) || /--dry-run|oms-v2 ci/.test(command)) return undefined;
 	const { reading } = await core.call("github.status", { cwd: ctx.cwd });
 	// It may have gone somewhere else than this repository.
 	const { repo, pull } = reading?.value ?? {};

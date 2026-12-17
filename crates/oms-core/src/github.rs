@@ -40,7 +40,7 @@ reviews(last:20){nodes{submittedAt author{login}}} comments(last:20){nodes{creat
 fragment checks on Commit{
 checkSuites(first:50){nodes{status conclusion createdAt workflowRun{event url workflow{name}}}}
 statusCheckRollup{state contexts(first:100){totalCount nodes{__typename
-...on CheckRun{name status conclusion startedAt detailsUrl checkSuite{app{slug} workflowRun{event workflow{name}}}}
+...on CheckRun{name status conclusion startedAt detailsUrl checkSuite{createdAt app{slug} workflowRun{event workflow{name}}}}
 ...on StatusContext{context state targetUrl}}}}}";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,7 +184,8 @@ pub async fn here(cwd: &Path) -> Result<Option<Here>> {
         let there = there.strip_prefix(&format!("refs/remotes/{name}/"));
         branch = there.unwrap_or(branch);
     }
-    if remote.is_empty() {
+    // `.` is this repository, as for a branch that follows a local one.
+    if remote.is_empty() || remote == "." {
         let all = git(cwd, &["remote"], &[]).await?;
         let all: Vec<_> = all.lines().collect();
         match &all[..] {
@@ -223,6 +224,7 @@ fn address(url: &str, own: Option<&str>) -> Option<(String, String, String)> {
         "ssh.github.com" | "www.github.com" => "github.com".into(),
         // An alias in the SSH configuration.
         alias if !alias.contains('.') && alias.contains("github") => "github.com".into(),
+        alias if alias.starts_with("github.com-") => "github.com".into(),
         _ => host,
     };
     if !host.contains("github") && !host.ends_with(".ghe.com") && own != Some(&*host) {
@@ -417,26 +419,25 @@ fn checks(commit: &Value) -> Checks {
     let none = Value::Null;
     let rollup = commit.get("statusCheckRollup").unwrap_or(&none);
     let all: Vec<_> = rows(rollup, "/contexts/nodes").collect();
-    // A workflow that ran again has several runs of one name; the newest counts.
-    let mut newest = BTreeMap::new();
+    // Of a workflow that was started again for this commit only the last start
+    // counts. Within one, two jobs may have the same name.
+    let flow = |row: &&Value| {
+        let part = |path: &str| words(row, &format!("/checkSuite{path}")).map(String::from);
+        (
+            part("/app/slug"),
+            part("/workflowRun/workflow/name"),
+            part("/workflowRun/event"),
+        )
+    };
+    let start = |row: &&Value| words(row, "/checkSuite/createdAt").map(String::from);
+    let mut last = BTreeMap::new();
     for row in &all {
-        let suite = "/checkSuite/workflowRun";
-        let key = (
-            words(row, "/__typename"),
-            words(row, "/checkSuite/app/slug"),
-            words(row, &format!("{suite}/workflow/name")),
-            words(row, &format!("{suite}/event")),
-            words(row, "/name").or_else(|| words(row, "/context")),
-        );
-        // Not started yet: newer than any that has.
-        let began = words(row, "/startedAt").unwrap_or("9");
-        let seen = newest.entry(key).or_insert((began, *row));
-        if began > seen.0 {
-            *seen = (began, *row);
-        }
+        let seen = last.entry(flow(row)).or_insert(None);
+        *seen = start(row).max(seen.take());
     }
-    let mut out = tally(newest.into_values().map(|(_, row)| row));
-    // Two jobs of one name look like two runs of one job. GitHub can tell.
+    let counts = |row: &&Value| last.get(&flow(row)) == Some(&start(row));
+    let mut out = tally(all.iter().copied().filter(counts));
+    // GitHub itself still counts an earlier one.
     let bad = matches!(words(rollup, "/state"), Some("FAILURE" | "ERROR"));
     if bad && out.failed + out.cancelled == 0 {
         out = tally(all.iter().copied());
@@ -543,6 +544,7 @@ mod tests {
             "git@github.com:me/it.git",
             "ssh://git@ssh.github.com:443/me/it.git",
             "github-work:me/it",
+            "git@github.com-work:me/it.git",
         ] {
             assert_eq!(at(url), is("github.com"), "{url}");
         }

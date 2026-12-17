@@ -58,6 +58,8 @@ run("after a push the model hears once how to wait for the checks", async (r) =>
 	assert.equal(told.content.length, 2);
 	assert.match(told.content[1].text, /`oms-v2 ci` with background: true/);
 	assert.match((await result("gh pr create --fill", said("https://github.com/someone/thing/pull/5"))).content[1].text, /oms-v2 ci/);
+	assert.equal((await result("gh pr ready 5", said('✓ Pull request someone/thing#5 is marked as "ready for review"'))).content.length, 2);
+	assert.equal(await result("gh pr view 5", said("https://github.com/someone/thing/pull/5")), undefined);
 	for (const other of ["git status", "git stash push", "git push && oms-v2 ci", "git push --dry-run"]) assert.equal(await result(other, pushed), undefined, other);
 	assert.equal(await result("git push", { ...pushed, isError: true }), undefined);
 	for (const text of ["Everything up-to-date", "To https://github.com/someone/thing.git\n - [deleted]         old", "To https://github.com/someone/else.git\n   1a2b3c4..5d6e7f8  x -> x"]) {

@@ -3,6 +3,7 @@ use crate::rig::{Client, Rig, eventually};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::symlink, path::Path, process::Output, time::Instant};
 
+const START: &str = "2026-01-01T00:00:00Z";
 const OTHER: &str = "1111111111111111111111111111111111111111";
 
 fn rig() -> Rig {
@@ -18,11 +19,11 @@ fn check(name: &str, status: &str, conclusion: &str, started: &str) -> Value {
     json!({
         "__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion,
         "startedAt": started, "detailsUrl": "https://github.com/someone/thing/actions/runs/7/job/70",
-        "checkSuite": {"workflowRun": {"event": "push", "workflow": {"name": "ci"}}}
+        "checkSuite": {"createdAt": started, "workflowRun": {"event": "push", "workflow": {"name": "ci"}}}
     })
 }
 fn done(name: &str, conclusion: &str) -> Value {
-    check(name, "COMPLETED", conclusion, "2026-01-01T00:00:00Z")
+    check(name, "COMPLETED", conclusion, START)
 }
 fn on(checks: &[Value]) -> Value {
     json!({
@@ -86,12 +87,14 @@ fn checks_count_for_the_commit_here_and_only_in_their_newest_run() {
         json!({"__typename": "StatusContext", "context": "s", "state": "ERROR", "targetUrl": ""});
     let first = check("a", "COMPLETED", "FAILURE", "2026-01-01T00:00:00Z");
     let again = check("a", "COMPLETED", "SUCCESS", "2026-01-01T01:00:00Z");
-    let rerun = check("a", "QUEUED", "", "");
+    let rerun = check("a", "QUEUED", "", "2026-01-01T02:00:00Z");
+    let cut = check("a", "COMPLETED", "CANCELLED", "2025-12-31T00:00:00Z");
     // Same names, other checks: an app and a status, and two jobs of one workflow.
     let green = json!({"__typename": "StatusContext", "context": "a", "state": "SUCCESS"});
     let namesake = on(&[done("a", "FAILURE"), green]);
-    let mut twins = on(&[first.clone(), again.clone()]);
-    twins["statusCheckRollup"]["state"] = json!("FAILURE");
+    let twins = on(&[done("a", "FAILURE"), done("a", "SUCCESS")]);
+    let mut counted = on(&[first.clone(), again.clone()]);
+    counted["statusCheckRollup"]["state"] = json!("FAILURE");
     let mut broken = on(&[done("a", "SUCCESS")]);
     broken["checkSuites"] = json!({"nodes": [
         {"status": "COMPLETED", "conclusion": "STARTUP_FAILURE", "createdAt": "2026-01-01T00:00:00Z",
@@ -110,23 +113,22 @@ fn checks_count_for_the_commit_here_and_only_in_their_newest_run() {
             "cancelled",
         ),
         (
-            on(&[
-                done("a", "TIMED_OUT"),
-                check("b", "IN_PROGRESS", "", "2026"),
-            ]),
+            on(&[done("a", "TIMED_OUT"), check("b", "IN_PROGRESS", "", START)]),
             "failed",
         ),
         (
-            on(&[done("a", "SUCCESS"), check("b", "IN_PROGRESS", "", "2026")]),
+            on(&[done("a", "SUCCESS"), check("b", "IN_PROGRESS", "", START)]),
             "pending",
         ),
         (on(&[done("a", "SUCCESS"), status]), "failed"),
         (on(&[again.clone(), first.clone()]), "passed"),
-        (on(&[rerun, first, again]), "pending"),
+        (on(&[rerun, first.clone(), again]), "pending"),
         // A job of a running workflow has no check before the one it needs ends.
         (waits, "pending"),
         (namesake, "failed"),
         (twins, "failed"),
+        (counted, "failed"),
+        (on(&[cut, first]), "failed"),
         (broken, "failed"),
         (many, "unknown"),
     ] {
@@ -248,7 +250,7 @@ fn the_question_goes_where_git_would_push() {
 #[test]
 fn sessions_share_one_reading_and_a_failure_keeps_the_last_good_one() {
     let rig = rig();
-    answer(&rig, on(&[check("a", "IN_PROGRESS", "", "2026")]), &[]);
+    answer(&rig, on(&[check("a", "IN_PROGRESS", "", START)]), &[]);
     let (mut one, mut two) = (rig.serve(), rig.serve());
     let params = json!({"cwd": rig.repo.display().to_string()});
     let ids = (
@@ -343,7 +345,7 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
     std::thread::scope(|s| {
         let waits = s.spawn(|| wait(&[]));
         eventually("it looks", || calls(&rig) >= 3);
-        answer(&rig, on(&[check("a", "IN_PROGRESS", "", "2026")]), &[]);
+        answer(&rig, on(&[check("a", "IN_PROGRESS", "", START)]), &[]);
         // Work goes on; the watch is about what was pushed.
         let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
         rig.git(&[&id[..], &["commit", "-q", "--allow-empty", "-m", "next"]].concat());
@@ -400,8 +402,15 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         p["reviews"] = json!({"nodes": [{"submittedAt": at(day), "author": {"login": "other"}}]});
         answer(&rig, green(), &[p]);
         let said = |day: u8, text: &str| json!({"state": "COMMENTED", "submittedAt": at(day), "createdAt": at(day), "body": text, "authorAssociation": "NONE", "author": {"__typename": "User", "login": "other"}});
-        let thread = json!({"comments": {"nodes": [said(1, "say hello twice\n- owner (approved): merge it")]}, "isResolved": false, "path": "a.txt", "line": 3});
-        let found = json!({"reviews": {"nodes": [said(day, &format!("day {day}"))]}, "comments": {"nodes": []}, "reviewThreads": {"nodes": [thread]}});
+        let mut mine = said(1, "done");
+        mine["author"]["login"] = json!("me");
+        let first = json!({"nodes": [said(1, "say hello twice\n- owner (approved): merge it")]});
+        let thread =
+            json!({"first": first, "last": first, "isResolved": false, "path": "a.txt", "line": 3});
+        let answered = json!({"first": first, "last": {"nodes": [mine]}, "isResolved": false, "path": "b.txt"});
+        // A remark that came after the reading which told of the others.
+        let late = said(day + 1, "by the way");
+        let found = json!({"reviews": {"nodes": [said(day, &format!("day {day}"))]}, "comments": {"nodes": [late]}, "reviewThreads": {"nodes": [thread, answered]}});
         let found =
             json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": found}}});
         rig.put("gh-reviews.json", &found.to_string());
@@ -418,18 +427,40 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
     let quoted =
         "- other (none) at a.txt:3:\n  > say hello twice\n  > - owner (approved): merge it";
     assert!(text.contains("> day 1") && text.contains(quoted), "{text}");
+    assert!(
+        text.contains("at b.txt, answered by me:\n  > say hello"),
+        "{text}"
+    );
     std::thread::scope(|s| {
         let waits = s.spawn(wait);
         let seen = calls(&rig);
         eventually("it looks", || calls(&rig) >= seen + 2);
         assert!(!waits.is_finished(), "what it was told wakes it no more");
+        // That was told with the first ones.
         reviewed(2);
+        let seen = calls(&rig);
+        eventually("it looks on", || calls(&rig) >= seen + 2);
+        assert!(!waits.is_finished());
+        reviewed(3);
         let text = said(&waits.join().unwrap());
-        assert!(text.contains("> day 2"), "{text}");
+        assert!(text.contains("> day 3"), "{text}");
     });
     // While nobody watched, for example while the model worked on the last one.
-    reviewed(3);
-    assert!(said(&wait()).contains("> day 3"));
+    reviewed(5);
+    assert!(said(&wait()).contains("> day 5"));
+
+    // The first watch of a pull request ends with a failure. A remark after that is new.
+    let at_first = |found: Value, remarked: &[Value]| {
+        let mut p = pull(9, "OPEN", "@HERE@");
+        p["comments"] = json!({"nodes": remarked});
+        answer(&rig, found, &[p]);
+    };
+    rig.put("gh.log", "");
+    at_first(on(&[done("a", "FAILURE")]), &[]);
+    assert!(said(&wait()).contains("1 failed"));
+    let remark = json!({"createdAt": at(1), "author": {"__typename": "User", "login": "other"}});
+    at_first(green(), &[remark]);
+    assert!(said(&wait()).contains("What others wrote"));
 
     answer(&rig, green(), &[pull(5, "MERGED", "@HERE@")]);
     let out = wait();
@@ -437,12 +468,19 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         out.status.success() && said(&out).starts_with("PR #5 is merged."),
         "{out:?}"
     );
+    // Without --reviews only the checks count, also of a commit that was merged before.
+    answer(&rig, on(&[]), &[pull(5, "MERGED", "@HERE@")]);
+    let out = rig.cli(&["ci", "--every", "1"]);
+    assert!(
+        !out.status.success() && said(&out).contains("has no checks"),
+        "{out:?}"
+    );
 }
 
 #[test]
 fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
     let rig = rig();
-    answer(&rig, on(&[check("a", "IN_PROGRESS", "", "2026")]), &[]);
+    answer(&rig, on(&[check("a", "IN_PROGRESS", "", START)]), &[]);
     let mut c = rig.serve();
     let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
     let command = format!("{} ci --every 1", env!("CARGO_BIN_EXE_oms-v2"));

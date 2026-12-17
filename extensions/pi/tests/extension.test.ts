@@ -690,7 +690,13 @@ run("the HUD follows the checks of the commit here, and hears of a push", async 
 	await new Promise((resolve) => setTimeout(resolve, 600));
 	assert.equal(asked(), 1);
 	await r.emit("tool_execution_start", { toolCallId: "b", toolName: "bash", args: { command: "git push -u origin x" } });
+	// The turn ends while GitHub still answers: what the core has kept must not win.
+	const waiting = join(r.home, `gh.hold-${execFileSync("git", ["rev-parse", "HEAD"], { cwd: r.repo }).toString().trim()}`);
+	writeFileSync(waiting, "");
 	await r.emit("tool_execution_end", { toolCallId: "b", toolName: "bash" });
+	await r.emit("agent_settled", {});
+	await until("the question", () => asked() === 2);
+	rmSync(waiting);
 	await until("the failure", () => /PR #5 ✗ CI 1 failed changes requested/.test(text()));
 	assert.equal(asked(), 2);
 	const said = body(await r.tool("oms_status", {}));

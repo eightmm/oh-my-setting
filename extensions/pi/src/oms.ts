@@ -391,13 +391,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const body = format.clean(full || run.summary);
 			const rest = body.length - from - PAGE;
 			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${from + PAGE}]` : "";
-			const comparison = workspace_comparison && {
-				matches_snapshot: "Current recorded Git content matches the job snapshots; this does not cover omitted files.",
-				changed_during: "The recorded Git content changed while the job ran.",
-				changed_since: "Current recorded Git content differs from the job snapshots; rerun before relying on this result.",
-				unknown: "Comparison to the job's workspace is unknown.",
-				not_recorded: "This job did not record workspace snapshots.",
-			}[workspace_comparison];
+			const comparison = format.workspaceComparison(workspace_comparison);
 			return text(`${format.facts(run)}${comparison ? `\n${comparison}` : ""}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run);
 		},
 	});
