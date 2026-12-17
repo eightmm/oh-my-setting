@@ -14,6 +14,7 @@ fi
 bash -n scripts/*.sh tests/*.sh
 sh -n tests/fake/provider.sh
 sh -n tests/fake/gh.sh
+sh -n tests/fake/npm.sh
 cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked

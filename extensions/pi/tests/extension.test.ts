@@ -136,6 +136,14 @@ run("commands answer without a TUI", async (r) => {
 	assert.deepEqual(r.calls(), []);
 });
 
+run("doctor names a bash that is not Pi's own", async (r) => {
+	await r.command("doctor");
+	assert.equal(r.notes.length, 1, "nothing to add while the tools are Pi's own");
+	r.bash = "npm:pi-ssh-remote@1.0.0";
+	await r.command("doctor");
+	assert.match(r.notes.at(-1) ?? "", /^bash comes from npm:pi-ssh-remote@1.0.0, not from Pi\.\nBackground commands and shortened command output are off/);
+});
+
 run("asking for a background run that still works costs one short answer", async (r) => {
 	const started = await r.tool("oms_delegate", { action: "ask", task: "x FAKE=gate", provider: "claude", background: true });
 	const { id } = started.details.run;
@@ -755,7 +763,7 @@ run("one turn is undone by itself, found by its request, and brought back", asyn
 	const numbers = Array.from({ length: 30 }, (_, i) => `${i}`);
 	writeFileSync(path, numbers.join("\n"));
 	const edit = (from: string, to: string) => () => writeFileSync(path, readFileSync(path, "utf8").replace(`\n${from}\n`, `\n${to}\n`));
-	await turn(r, "just a question", [["read", { path: "a.txt" }, () => {}]]);
+	await turn(r, "just a question", [["read", { path: "a.txt" }, () => {}], ["lsp_goto_definition", { path: "a.txt" }, () => {}]]);
 	assert.equal(existsSync(join(r.home, ".local/state/oms-v2")), false, "no core was started");
 
 	await turn(r, "make it faster", [["edit", { path: "a.txt" }, edit("5", "five")], ["bash", { command: "x" }, () => writeFileSync(join(r.repo, "lock"), "x\n")]]);

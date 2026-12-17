@@ -27,6 +27,7 @@ macro_rules! say {
 }
 
 mod ci;
+mod doctor;
 mod pane;
 mod session;
 
@@ -274,9 +275,18 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             let mut live = manager.list(None, usize::MAX)?;
             live.retain(|r| r.status.is_live());
             let paths = Paths::from_env()?;
+            let tools = if full {
+                doctor::tools(&paths).await
+            } else {
+                Vec::new()
+            };
             if json {
-                show(json!({"providers": providers, "running": views(&live),
-                    "config": paths.config_file(), "state": paths.state}));
+                let mut all = json!({"providers": providers, "running": views(&live),
+                    "config": paths.config_file(), "state": paths.state});
+                if full {
+                    all["tools"] = tools.iter().map(doctor::Tool::json).collect();
+                }
+                show(all);
                 return Ok(ExitCode::SUCCESS);
             }
             let wide = providers.iter().map(|p| p.id.len()).max().unwrap_or(0);
@@ -332,6 +342,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 if !keys.is_empty() && !manager.cfg.metered_allowed() {
                     say!("kept from workers: {}", keys.join(", "));
                 }
+                say!("\nTools");
+                tools.iter().for_each(|t| say!("{}", t.line()));
             }
         }
         Command::Models { provider } => {

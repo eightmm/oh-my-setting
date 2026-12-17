@@ -16,8 +16,9 @@ const PATIENCE = 1500;
 const FEW = 6;
 const MANY = 40;
 
-/** Tools that change no file of the user. Any other one may, a shell above all. */
-const HARMLESS = /^(read|grep|find|ls|tool_search|oms_(delegate|status|result|cancel|changes|handoff))$/;
+/** Tools that change no file of the user. Any other one may, a shell above all; of the language servers' only these. */
+const HARMLESS =
+	/^(read|grep|find|ls|tool_search|oms_(delegate|status|result|cancel|changes|handoff)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
 
 export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionContext): Look } {
 	/** The state before the part of the turn that is not recorded yet; null when there is no repository. */
