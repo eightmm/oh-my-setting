@@ -122,6 +122,56 @@ pub fn events(row: &Value) -> Vec<Event> {
     }
 }
 
+fn model(row: &Value, quota: Option<&quota::Quota>) -> ModelInfo {
+    let id = text(row, "value");
+    let efforts = row.get("supportedEffortLevels").and_then(Value::as_array);
+    // Some models have a limit of their own beside the plan's.
+    let mut groups = quota
+        .into_iter()
+        .flat_map(|q| &q.windows)
+        .filter_map(|w| w.group.as_deref());
+    let own = groups.find(|g| id.contains(g));
+    ModelInfo {
+        efforts: efforts
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(Into::into)
+            .collect(),
+        quota_group: Some(own.unwrap_or("plan").into()),
+        ..ModelInfo::named(id)
+    }
+}
+
+/// The catalog and the plan limits over the CLI's control stream. No prompt is
+/// sent, so no model is called.
+async fn control(p: &Probe<'_>) -> Result<[Value; 2]> {
+    let args = [
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--no-session-persistence",
+        "-p",
+    ];
+    let input = concat!(
+        r#"{"type":"control_request","request_id":"0","request":{"subtype":"initialize"}}"#,
+        "\n",
+        r#"{"type":"control_request","request_id":"1","request":{"subtype":"get_usage","skip_behaviors":true}}"#,
+        "\n",
+    );
+    p.ask(&args, input, |row| {
+        let reply = row.get("response")?;
+        let at = text(reply, "request_id").parse().ok()?;
+        Some((at, reply.get("response").cloned().unwrap_or_default()))
+    })
+    .await
+}
+
 pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     s.supports = Supports {
         streaming: true,
@@ -129,18 +179,33 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         read_only: true,
         write: true,
     };
-    // The CLI has no catalog command; these aliases always track the latest.
-    s.models_source = "cli aliases".into();
-    s.models = ["haiku", "sonnet", "opus", "fable"]
-        .map(|id| ModelInfo {
-            efforts: EFFORTS.iter().map(|e| e.to_string()).collect(),
-            ..ModelInfo::named(id)
-        })
-        .into();
-    s.notes
-        .push("quota is known only after a run reports it".into());
+    let (login, control) = tokio::join!(process::capture(p.spec(&["auth", "status"])), control(p));
+    match control {
+        Ok([hello, usage]) => {
+            s.quota = quota::claude_usage(&usage);
+            s.models_source = "claude initialize".into();
+            let rows = hello.get("models").and_then(Value::as_array);
+            s.models = rows
+                .into_iter()
+                .flatten()
+                .filter(|m| text(m, "value") != "default")
+                .map(|m| model(m, s.quota.as_ref()))
+                .collect();
+        }
+        Err(e) => s.notes.push(format!("usage: {e}")),
+    }
+    if s.models.is_empty() {
+        // These aliases always track the latest.
+        s.models_source = "cli aliases".into();
+        s.models = ["haiku", "sonnet", "opus", "fable"]
+            .map(|id| ModelInfo {
+                efforts: EFFORTS.iter().map(|e| e.to_string()).collect(),
+                ..ModelInfo::named(id)
+            })
+            .into();
+    }
     // A logged-out CLI prints the same JSON with a non-zero exit.
-    let row = match process::capture(p.spec(&["auth", "status"])).await {
+    let row = match login {
         Ok((_, out, err)) => match serde_json::from_str::<Value>(&out) {
             Ok(row) => row,
             Err(_) => {
