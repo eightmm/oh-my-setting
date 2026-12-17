@@ -88,9 +88,13 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 				...bash.parameters.properties,
 				background: Type.Optional(Type.Boolean({ description: "Return at once; a message reports the end and lets you continue if it failed" })),
 				wake: Type.Optional(Type.Boolean({ description: "With background: let you continue also when it succeeds, for work that depends on it" })),
+				record_workspace: Type.Optional(Type.Boolean({ description: "With background: record Git trees before and after a verification command; omit for ordinary jobs" })),
 			}),
-			async execute(id, { background, wake, ...params }, signal, onUpdate, ctx) {
-				if (!background) return bash.execute(id, params, signal, onUpdate, ctx);
+			async execute(id, { background, wake, record_workspace, ...params }, signal, onUpdate, ctx) {
+				if (!background) {
+					if (record_workspace) throw new Error("Recording workspace observations requires background: true");
+					return bash.execute(id, params, signal, onUpdate, ctx);
+				}
 				signal?.throwIfAborted();
 				const { timeout } = params;
 				if (timeout !== undefined && !(timeout > 0)) throw new Error("Invalid timeout: must be a positive number of seconds");
@@ -106,6 +110,7 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 						session: ctx.sessionManager.getSessionId(),
 						shell: getShellConfig(shellPath).shell,
 						...(timeout ? { timeout_secs: Math.ceil(timeout) } : {}),
+						...(record_workspace ? { record_workspace: true } : {}),
 					});
 					started(run, wake ?? false);
 					const then = wake ? "you go on then" : "only a failure starts a new turn";

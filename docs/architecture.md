@@ -96,6 +96,16 @@ Other extensions and `bash`:
 Pi's `bash` and its output stay as they are. A project cannot turn it on again,
 and while the settings cannot be read it is off.
 
+A verification command can opt into `background: true, record_workspace: true`.
+The core then records best-effort Git tree IDs and omitted-path counts just before
+and after the command, using the existing history snapshot rules and disposable
+Git storage. This does not update the repository's index or keep new objects.
+Missing readings are unknown; a difference means the recorded content changed.
+Matching endpoints do not prove that all inputs were seen or unchanged between
+the readings. `oms_result` with `check_workspace: true` can compare the current
+Git content against matching job snapshots on demand; a later difference does
+not alter the recorded command exit status or output.
+
 Ends that fall within 400 ms share one message. A failure starts a model turn; a
 success does so only with `wake`. Of the output the first 3 MiB and at least the
 last 512 KiB are kept. An offset counts from the beginning of the whole output,

@@ -595,6 +595,7 @@ impl Manager {
             verdict: None,
             name: None,
             exit_code: None,
+            workspace_observation: None,
             log: None,
             owner: self.me.clone(),
             child: None,
