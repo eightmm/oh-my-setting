@@ -105,22 +105,20 @@ export class Hub implements Component {
 		return this.runs.find((r) => r.id === this.selected) ?? this.runs[0];
 	}
 
-	private async look(): Promise<Patch | undefined> {
-		const run = this.current;
+	private async look(run = this.current): Promise<Patch | undefined> {
 		if (!run?.patch) return undefined;
 		if (this.patch?.run !== run.id) {
 			const patch: Hub["patch"] = { run: run.id };
 			this.patch = patch;
 			patch.found = await this.host.core.call("agent.patch", { id: run.id });
+			return patch.found;
 		}
 		return this.patch?.found;
 	}
 
-	private async review(): Promise<void> {
-		const run = this.current;
-		if (!run) return;
+	private async review(run: Run): Promise<void> {
 		if (!this.patch?.found) this.patch = undefined;
-		const patch = await this.look();
+		const patch = await this.look(run);
 		if (!patch) throw new Error(`${run.id} has no patch.`);
 		this.selected = run.id;
 		this.top = 0;
@@ -165,7 +163,7 @@ export class Hub implements Component {
 
 	private question({ run, apply }: NonNullable<Hub["asking"]>): string {
 		if (!apply) return `Verdict on ${run.id}: y accepted · n rejected · any other key: none`;
-		return `Apply this patch to ${format.clean(run.cwd)}? y apply · any other key: no`;
+		return `Apply patch ${run.id} to ${format.clean(run.cwd)}? y apply · any other key: no`;
 	}
 
 	/** All of the patch or nothing; the history records it, so it can be undone. */
@@ -237,9 +235,14 @@ export class Hub implements Component {
 			if (id) this.act(this.cancel(id));
 		} else if (this.reader?.diff && key("n", "p")) {
 			this.top = this.reader.diff.jump(this.top, key("n") ? 1 : -1);
-		} else if (this.tab === "agents" && this.current) {
-			const run = this.runs.find((r) => r.id === this.reader?.run) ?? this.current;
-			if (key("d")) this.act(this.review());
+		} else if (this.tab === "agents" && key("d", "m", "v", "a")) {
+			const reader = this.reader;
+			const run = reader ? this.runs.find((r) => r.id === reader.run) : this.current;
+			if (!run) {
+				if (reader) this.problem = `Run ${reader.run} is no longer in the recent runs. Close this reader first.`;
+				return this.host.redraw();
+			}
+			if (key("d")) this.act(this.review(run));
 			else if (key("m")) this.marked = this.marked === run.id ? undefined : run.id;
 			else if (key("v") && isLive(run)) this.problem = "There is no result to judge yet.";
 			else if (key("v")) this.asking = { run, apply: false };
