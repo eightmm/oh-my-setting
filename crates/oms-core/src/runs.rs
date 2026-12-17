@@ -409,17 +409,25 @@ impl Manager {
                 "this exact request already failed twice; change the task or the provider",
             ));
         }
+        let twin = |live: &HashMap<String, Live>| {
+            let same = live.values().find(|l| l.key == key)?;
+            Some(Started {
+                run: same.run.clone(),
+                duplicate: true,
+            })
+        };
+        // Before the route, which asks for consent to pay: this starts nothing.
+        if let Some(twin) = twin(&lock(&self.live)) {
+            return Ok(twin);
+        }
         self.route(&req).await?;
         let (cancel, cancelled) = watch::channel(false);
         let (finished, done) = watch::channel(false);
         let run = {
             // No await between the duplicate check and the insert.
             let mut live = lock(&self.live);
-            if let Some(same) = live.values().find(|l| l.key == key) {
-                return Ok(Started {
-                    run: same.run.clone(),
-                    duplicate: true,
-                });
+            if let Some(twin) = twin(&live) {
+                return Ok(twin);
             }
             let mut run = self.record(&req)?;
             if let (Some(id), Some(_)) = (&req.continue_run, &after) {

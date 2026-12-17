@@ -704,12 +704,17 @@ fn a_probe_that_fails_does_not_make_a_key_account_free_to_pick() {
 }
 
 #[test]
-fn a_paid_account_is_not_asked_about_when_the_repeat_limit_refuses() {
+fn a_paid_account_is_not_asked_about_when_nothing_new_would_run() {
     let mut rig = Rig::new();
     rig.env.push(("MY_KEY".into(), KEY.into()));
     rig.config(ACCOUNTS);
     let mut c = rig.serve();
     let paid = json!({"provider": "codex-api", "paid": "codex-api"});
+    // An identical request joins the run that works.
+    let id = c.run("same FAKE=slow", paid.clone());
+    let twin = c.try_run("same FAKE=slow", json!({"provider": "codex-api"}));
+    assert_eq!(twin.unwrap()["run"]["id"], json!(id));
+    c.wait(&id);
     for _ in 0..2 {
         assert_eq!(c.finish("FAKE=crash", paid.clone())["status"], "failed");
     }
