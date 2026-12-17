@@ -173,6 +173,10 @@ pub struct RunRequest {
     /// `A..B`, instead of only the uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// Accounts the user switched to: each takes the place of its provider's own
+    /// login, also where the request names the provider.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<String>,
     /// Provider id of the calling model, so a second opinion can differ from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_provider: Option<String>,

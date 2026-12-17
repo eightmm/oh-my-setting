@@ -3,7 +3,7 @@
 use crate::{
     billing,
     config::{Config, OnExhausted, Project},
-    provider::{Auth, ModelInfo, Status},
+    provider::{Auth, Billing, ModelInfo, Status},
     types::{Action, Failure, FailureKind, Mode, Profile, Result},
 };
 use serde::Serialize;
@@ -54,22 +54,20 @@ fn vendor(id: &str) -> Option<&'static str> {
     }
 }
 
+/// Looks at `ids` in this order.
 pub fn plan(
     want: &Want<'_>,
+    ids: &[&str],
     statuses: &[Status],
     cfg: &Config,
     project: &Project,
     shaky: &dyn Fn(&str) -> bool,
 ) -> Result<Plan> {
-    let ids: Vec<&str> = match want.provider {
-        Some(id) => vec![id],
-        None => cfg.order.iter().map(String::as_str).collect(),
-    };
     let main = want.main_provider.and_then(vendor);
     let mut excluded = Vec::new();
     let mut ranked = Vec::new();
     let mut spent = None;
-    for (order, id) in ids.into_iter().enumerate() {
+    for (order, &id) in ids.iter().enumerate() {
         let status = statuses
             .iter()
             .find(|s| s.id == id)
@@ -182,7 +180,7 @@ fn candidate(
     fallback: bool,
 ) -> Result<Choice> {
     let id = status.id.as_str();
-    let settings = cfg.provider(id);
+    let settings = cfg.provider(&status.provider);
     let refuse = |kind, text: String| Err(Failure::new(kind, text));
     let denied = |model: &str| {
         Err(Failure::new(
@@ -190,7 +188,7 @@ fn candidate(
             format!("this project denies {id}{model}"),
         ))
     };
-    if project.denies(id, "") {
+    if project.denies(&status.provider, "") {
         return denied("");
     }
     if settings.enabled == Some(false) {
@@ -205,7 +203,19 @@ fn candidate(
     if status.auth == Auth::Required {
         return refuse(
             FailureKind::AuthRequired,
-            format!("{id} needs a login in its own CLI"),
+            match status.notes.last() {
+                Some(how) if id != status.provider => format!("{id} needs a login; {how}"),
+                _ => format!("{id} needs a login in its own CLI"),
+            },
+        );
+    }
+    if want.provider.is_none()
+        && status.billing == Billing::Metered
+        && cfg.accounts.contains_key(id)
+    {
+        return refuse(
+            FailureKind::BillingBlocked,
+            format!("{id} is a paid account, which runs only when it is named"),
         );
     }
     if want.mode == Mode::Write && !status.supports.write {
@@ -227,7 +237,7 @@ fn candidate(
     };
     let mut reasons = vec![by.into()];
     reasons.extend(why);
-    if project.denies(id, &model.id) {
+    if project.denies(&status.provider, &model.id) {
         return denied(&format!(" for {}", model.id));
     }
     billing::admit(cfg, status, &model, fallback)?;
@@ -252,7 +262,7 @@ fn pick_model(
             return Ok((model.clone(), vec!["model requested".into()]));
         }
         // Claude lists aliases only; a full name is checked by the CLI itself.
-        if status.id == "claude" && name.starts_with("claude-") {
+        if status.provider == "claude" && name.starts_with("claude-") {
             let family = status.models.iter().find(|m| name.contains(&m.id));
             let model = ModelInfo {
                 id: name.into(),
@@ -393,6 +403,18 @@ mod tests {
             main_provider: None,
             resume: false,
         }
+    }
+    /// Like the manager: the named provider, or all in `order`.
+    fn plan(
+        w: &Want<'_>,
+        s: &[Status],
+        cfg: &Config,
+        project: &Project,
+        shaky: &dyn Fn(&str) -> bool,
+    ) -> Result<Plan> {
+        let order = cfg.order.iter().map(String::as_str);
+        let ids = w.provider.map_or(order.collect(), |id| vec![id]);
+        super::plan(w, &ids, s, cfg, project, shaky)
     }
     fn go(w: &Want<'_>, s: &[Status]) -> Result<Plan> {
         plan(w, s, &Config::default(), &Project::default(), &|_| false)

@@ -33,7 +33,8 @@ CLI; Pi's Anthropic login is not used as a worker.
 ## Billing
 
 - A worker inherits a short allowlist of variables. API keys, endpoints and cloud
-  switches are dropped even if `pass_env` names them, and a login variable goes
+  switches are dropped even if `pass_env` names them, except the key of the
+  worker's own [account](#several-accounts), and a login variable goes
   only to the CLI it belongs to. `oms-v2 doctor` lists what was kept back.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
 - A plan login and its remaining quota are separate questions, and so are
@@ -54,18 +55,62 @@ settings rule that out. With `strict_no_overage = true` OMS runs nothing unless
 the provider shows a current quota and credits that are off; that refuses Pi,
 Kiro and any account that holds credits.
 
-### A second account
+### Several accounts
 
-`home` points a provider at another configuration directory, so that workers use
-a second login of yours while your own sessions keep the first:
+Every provider can have more logins next to the one its CLI uses by itself: other
+subscriptions, or API keys. Each gets a name in `config.toml`:
 
-```bash
-CODEX_HOME=~/.codex-work codex login       # or CLAUDE_CONFIG_DIR, PI_CODING_AGENT_DIR
+```toml
+[accounts.codex-work]              # another subscription
+provider = "codex"
+
+[accounts.claude-api]              # an API key
+provider = "claude"
+key_env = "WORK_ANTHROPIC_KEY"     # the variable that holds the key, not the key
+metered = true                     # allow paid use of this account only
+
+[accounts.router]                  # a key for one of Pi's providers
+provider = "pi"
+pi_provider = "openrouter"
+key_env = "WORK_OPENROUTER_KEY"
+key_as = "OPENROUTER_API_KEY"      # the name Pi knows it by, if another
+metered = true
 ```
 
-Then set `home = "~/.codex-work"` under `[providers.codex]`. `oms-v2 doctor`
-shows a short fingerprint for each account. OMS never changes accounts by itself.
-agy and Kiro offer no such directory.
+`oms-v2 cli codex-work login` logs in (`auth login` for claude and
+`auth login PROVIDER` for pi); `oms-v2 cli codex-work` opens that CLI as that
+account. Restart OMS after a change of the file.
+
+- **Use.** The name works wherever a provider's does: `--provider codex-work`, in
+  a request to the main model, in `order`. `/oms use codex-work` in Pi puts it in
+  the place of `codex` until Pi quits, and `/oms use codex` goes back. Each
+  account has its own limits, places and failure record; a follow-up stays with
+  the account that holds the session. `deny_providers` covers every account of a
+  provider.
+- **Directory.** A login lives in its own directory,
+  `~/.local/state/oms-v2/accounts/NAME`, or in an existing one given as `home`.
+  For Pi keys kept in `models.json` or `auth.json`, set `home = "~/.pi/agent"`.
+- **Keys.** OMS hands a key only to a worker of its account and removes it from
+  everything it records. The CLI gets it as an environment variable, so programs
+  that this worker starts can read it. A paid account runs only when a request names it, never from
+  `order`, as a fallback or through `/oms use`. The main model can name it, too.
+  OMS sees no spending for keys; set a limit with the provider.
+- **No rotation.** OMS uses two subscriptions of one provider in turn only if you
+  put both in `order`. Whether that is allowed is up to the provider's terms.
+
+| | Login directory | Key |
+|---|---|---|
+| codex | `CODEX_HOME` | `CODEX_API_KEY`; a wrong key shows in the first run only |
+| claude | `CLAUDE_CONFIG_DIR` | `ANTHROPIC_API_KEY` |
+| kiro | `XDG_DATA_HOME`, which tools the worker runs see as well | `KIRO_API_KEY`, which OMS treats as paid even if a plan covers it |
+| agy | `HOME`, so its worker also misses your Git, SSH and toolchain settings | none; use Pi with `pi_provider = "google"` |
+| pi | `PI_CODING_AGENT_DIR` | the variable of each provider |
+
+Checked with empty directories: each CLI kept the accounts apart. A false key
+reached OpenAI, Anthropic and, through Pi, Google, which refused it; Kiro lists no
+models for one. A second real login and a paid run were not tried.
+
+`home` under `[providers.codex]` replaces the CLI's own login instead of adding one.
 
 ### Pi's own model
 
@@ -119,6 +164,7 @@ nothing decides who is next.
 ```toml
 order = ["codex", "claude", "agy"]
 pass_env = []                       # more variables for workers, `NAME` or `PREFIX*`
+tmux = true                         # open Pi inside tmux, so that it outlives its terminal
 
 [billing]
 subscription_only = true
@@ -134,7 +180,7 @@ recheck_secs = 60                   # limits during a run, where the stream lack
 [limits]
 max_parallel_workers = 3            # per Pi session
 max_global_workers = 6              # over all sessions of this user
-max_provider_workers = 3            # over all sessions, for one provider
+max_provider_workers = 3            # over all sessions, for one account
 max_nested_depth = 1
 max_fallbacks = 2
 timeout_secs = 1800

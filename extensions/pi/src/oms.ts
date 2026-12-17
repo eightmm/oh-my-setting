@@ -34,7 +34,7 @@ interface Kept {
 const KEPT = Symbol.for("oms-v2.kept");
 /** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
 const CHOSEN = Symbol.for("oms-v2.chosen");
-const shelf = globalThis as { [KEPT]?: Kept; [CHOSEN]?: { advisor: Mode; usage: boolean } };
+const shelf = globalThis as { [KEPT]?: Kept; [CHOSEN]?: { advisor: Mode; usage: boolean; accounts?: Record<string, string> } };
 
 const ADVISOR: Record<Mode, string> = {
 	off: "no reviews.",
@@ -63,6 +63,8 @@ export default function oms(pi: ExtensionAPI): void {
 	let usageTimer: NodeJS.Timeout | undefined;
 	let redraw = () => {};
 	const chosen = (shelf[CHOSEN] ??= { advisor: "off", usage: true });
+	/** The account to use instead of a provider's own login. */
+	const accounts = (chosen.accounts ??= {});
 	const advisor = new Advisor();
 	advisor.set(chosen.advisor);
 
@@ -114,7 +116,7 @@ export default function oms(pi: ExtensionAPI): void {
 			if (usage && context) usage.main = await mainLine(context);
 			redraw();
 			const { providers } = await core.call("providers.list", {});
-			if (usage) usage.providers = providers;
+			if (usage) [usage.providers, usage.using] = [providers, Object.values(accounts)];
 		} catch (error) {
 			if (usage) usage.problem = `usage: ${(error as Error).message}`;
 		}
@@ -202,6 +204,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const base = (ctx: ExtensionContext) => ({
 		cwd: ctx.cwd,
 		session: ctx.sessionManager.getSessionId(),
+		accounts: Object.values(accounts),
 		...(ctx.model ? { main_provider: `${ctx.model.provider}/${ctx.model.id}` } : {}),
 	});
 
@@ -220,7 +223,9 @@ export default function oms(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			action: choice(ACTIONS),
 			task: Type.String({ description: "Goal, relevant paths, constraints and what to report" }),
-			provider: Type.Optional(Type.String({ description: "Omit to let OMS choose" })),
+			provider: Type.Optional(
+				Type.String({ description: "Or an account from oms_agents, a metered one only if the user asks for it. Omit to let OMS choose" }),
+			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
@@ -321,6 +326,21 @@ export default function oms(pi: ExtensionAPI): void {
 		},
 	});
 
+	/** Uses an account for its provider until Pi quits; the provider's name goes back. */
+	async function use(ctx: ExtensionContext, id: string): Promise<void> {
+		const { providers } = await core.call("providers.list", {});
+		const account = providers.find((p) => p.id === id);
+		if (!account) return ctx.ui.notify(`Unknown account ${id}. There are: ${providers.map((p) => p.id).join(", ")}`, "warning");
+		if (account.billing === "metered") {
+			return ctx.ui.notify(`${id} is paid per use, so it runs only when a request names it.`, "warning");
+		}
+		if (id === account.provider) delete accounts[account.provider];
+		else accounts[account.provider] = id;
+		const login = account.auth === "required" ? ` It needs a login first: ${account.notes.at(-1) ?? ""}` : "";
+		ctx.ui.notify(`Agents on ${account.provider} now use ${id === account.provider ? "its own login" : id}.${login}`, "info");
+		void loadUsage();
+	}
+
 	async function open(ctx: ExtensionContext, tab: Tab): Promise<void> {
 		context = ctx;
 		if (ctx.mode !== "tui") {
@@ -357,9 +377,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, usage on|off, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, usage on|off, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "usage on", "usage off", "advisor now", ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "quota", "models", "doctor", "cancel", "use", "usage on", "usage off", "advisor now", ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -367,6 +387,8 @@ export default function oms(pi: ExtensionAPI): void {
 			try {
 				if (verb === "cancel" && value) {
 					await core.call("agent.cancel", { id: value });
+				} else if (verb === "use" && value) {
+					await use(ctx, value);
 				} else if (verb === "usage" && (value === "on" || value === "off")) {
 					chosen.usage = value === "on";
 					if (ctx.mode === "tui") showUsage(ctx, chosen.usage);
@@ -379,7 +401,7 @@ export default function oms(pi: ExtensionAPI): void {
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
 					if (TABS.includes(tab as Tab)) await open(ctx, tab as Tab);
-					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, usage on|off, advisor ${MODES.join("|")}|now`, "warning");
+					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, usage on|off, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");

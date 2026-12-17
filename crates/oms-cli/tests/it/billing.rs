@@ -393,7 +393,10 @@ fn a_second_login_is_used_by_probe_and_run() {
     assert!(rig.read("env.codex").contains(&home));
     for (text, said) in [
         ("[providers.codex]\nhome = \"~/none\"\n", "no directory"),
-        ("[providers.agy]\nhome = \"~/second\"\n", "no setting"),
+        (
+            "[accounts.x]\nprovider = \"codex\"\nkey = \"sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaa\"\n",
+            "unknown field",
+        ),
         (
             "[billing]\nstrict_no_overage = true\nallow_credit_overage = true\n",
             "exclude",
@@ -405,7 +408,191 @@ fn a_second_login_is_used_by_probe_and_run() {
             String::from_utf8_lossy(&out.stderr).contains(said),
             "{out:?}"
         );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("aaaaaaaa"));
     }
+}
+
+const ACCOUNTS: &str = r#"
+[accounts.codex-work]
+provider = "codex"
+[accounts.claude-api]
+provider = "claude"
+key_env = "MY_KEY"
+metered = true
+[accounts.claude-off]
+provider = "claude"
+key_env = "MY_KEY"
+[accounts.codex-api]
+provider = "codex"
+key_env = "MY_KEY"
+metered = true
+[accounts.router]
+provider = "pi"
+pi_provider = "openrouter"
+key_env = "ROUTER_WORK"
+key_as = "OPENROUTER_API_KEY"
+metered = true
+[accounts.kiro-api]
+provider = "kiro"
+key_env = "MY_KEY"
+metered = true
+"#;
+const KEY: &str = "not-a-real-key-1234";
+
+#[test]
+fn two_subscriptions_of_one_provider_work_side_by_side() {
+    let rig = Rig::new();
+    rig.config(&format!("order = [\"codex\", \"codex-work\"]\n{ACCOUNTS}"));
+    let home = rig.home.join(".local/state/oms-v2/accounts/codex-work");
+    let home = format!("CODEX_HOME={}", home.display());
+    let mut c = rig.serve();
+    let first = c.finish("x", json!({}));
+    assert_eq!(first["provider"], "codex");
+    assert!(!rig.read("env.codex").contains("CODEX_HOME"));
+    let second = c.finish("x", json!({"provider": "codex-work"}));
+    assert_eq!(second["status"], "succeeded");
+    assert_eq!(second["provider"], "codex-work");
+    assert!(rig.read("env.codex").contains(&home));
+
+    // Switched: requests that name the provider, and automatic ones, follow.
+    for (task, named) in [("y", json!({})), ("z", json!({"provider": "codex"}))] {
+        let mut extra = named;
+        extra["accounts"] = json!(["codex-work"]);
+        assert_eq!(c.finish(task, extra)["provider"], "codex-work");
+    }
+    // A follow-up stays with the account that holds the session.
+    let next = json!({"continue_run": first["id"], "accounts": ["codex-work"]});
+    assert_eq!(c.finish("more", next)["provider"], "codex");
+    let wrong = json!({"continue_run": first["id"], "provider": "codex-work"});
+    assert!(c.try_run("more", wrong).is_err());
+
+    // What denies a provider denies each account of it.
+    rig.put("repo/.oms-v2.toml", "deny_providers = [\"codex\"]");
+    let error = c
+        .try_run("x", json!({"provider": "codex-work"}))
+        .unwrap_err();
+    assert_eq!(error["data"]["kind"], "permission_denied");
+}
+
+#[test]
+fn a_key_is_paid_for_only_when_its_account_is_named() {
+    let mut rig = Rig::new();
+    let order = "order = [\"claude-api\", \"codex\"]\npass_env = [\"*\"]\n";
+    rig.config(&format!("{order}{ACCOUNTS}"));
+    let unset = rig.json(&["status"]);
+    let find = |status: &Value, id: &str| {
+        let all = status["providers"].as_array().unwrap().iter();
+        all.clone().find(|p| p["id"] == id).unwrap().clone()
+    };
+    assert_eq!(find(&unset, "claude-api")["auth"], "required");
+    assert_eq!(find(&unset, "claude-api")["notes"][0], "MY_KEY is not set");
+
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.env.push(("ROUTER_WORK".into(), KEY.into()));
+    let status = rig.json(&["status"]);
+    for id in [
+        "claude-api",
+        "claude-off",
+        "codex-api",
+        "router",
+        "kiro-api",
+    ] {
+        assert_eq!(find(&status, id)["billing"], "metered", "{id}");
+    }
+    assert_eq!(find(&status, "claude")["billing"], "subscription");
+
+    let mut c = rig.serve();
+    // Automatic routing passes it by, even at the head of `order`.
+    let auto = c.finish("x", json!({}));
+    assert_eq!(auto["provider"], "codex");
+    assert!(auto["route"].to_string().contains("only when it is named"));
+    // So does a switch, which would make every later request a paid one.
+    for (extra, said) in [
+        (
+            json!({"accounts": ["claude-api"], "provider": "claude"}),
+            "name it in the request",
+        ),
+        (json!({"provider": "claude-off"}), "metered = true"),
+    ] {
+        let error = c.try_run("x", extra).unwrap_err();
+        assert_eq!(error["data"]["kind"], "billing_blocked");
+        assert!(error["message"].as_str().unwrap().contains(said), "{error}");
+    }
+    assert!(!rig.model_calls().iter().any(|l| l.starts_with("claude")));
+
+    for (id, program, name) in [
+        ("claude-api", "claude", "ANTHROPIC_API_KEY"),
+        ("codex-api", "codex", "CODEX_API_KEY"),
+        ("router", "pi", "OPENROUTER_API_KEY"),
+        ("codex", "codex", ""),
+        ("claude", "claude", ""),
+    ] {
+        let mut extra = json!({"provider": id});
+        if id == "router" {
+            extra["model"] = json!("openrouter/any/model");
+        }
+        let run = c.finish("x", extra);
+        assert_eq!(run["status"], "succeeded", "{run}");
+        let env = rig.read(&format!("env.{program}"));
+        let with: Vec<_> = env.lines().filter(|l| l.contains(KEY)).collect();
+        let expected = (!name.is_empty()).then(|| format!("{name}={KEY}"));
+        assert_eq!(with, expected.iter().collect::<Vec<_>>(), "{id}");
+    }
+    // A worker that prints its key puts it in no record, log or answer.
+    rig.put("secret", KEY);
+    let run = c.finish("FAKE=secret", json!({"provider": "claude-api"}));
+    assert_eq!(run["summary"], "found [redacted]");
+    let run = c.finish("FAKE=secret", json!({"provider": "codex-api"}));
+    assert!(!run.to_string().contains(KEY));
+    drop(c);
+    for args in [
+        &["--json", "doctor"][..],
+        &["doctor"],
+        &["--json", "agents"],
+    ] {
+        let out = rig.cli(args);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(KEY));
+    }
+    let state = rig.home.join(".local/state/oms-v2");
+    let found = std::process::Command::new("grep")
+        .args(["-rl", KEY])
+        .arg(state)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&found.stdout), "");
+}
+
+#[test]
+fn a_providers_own_cli_opens_as_an_account() {
+    let mut rig = Rig::new();
+    rig.config(ACCOUNTS);
+    let shim = "#!/bin/sh\necho \"$0 $*\"\nenv\n";
+    for name in ["codex", "claude"] {
+        rig.uninstall(name);
+        rig.put(&format!("bin/{name}"), shim);
+        let path = rig.home.join("bin").join(name);
+        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    }
+    let shown = |rig: &Rig, args: &[&str]| {
+        let out = rig.cli(args);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    rig.env.push(("OPENAI_API_KEY".into(), "stray".into()));
+    rig.env.push(("EDITOR".into(), "vi".into()));
+    let work = shown(&rig, &["cli", "codex-work", "login", "--device-auth"]);
+    assert!(work.contains("codex login --device-auth"), "{work}");
+    assert!(work.contains("accounts/codex-work") && work.contains("EDITOR=vi"));
+    assert!(!work.contains("stray"));
+    // The login a CLI has by itself runs as if OMS were not there.
+    let plain = shown(&rig, &["cli", "codex", "login"]);
+    assert!(plain.contains("stray") && !plain.contains("CODEX_HOME"));
+
+    assert!(!rig.cli(&["cli", "claude-api"]).status.success());
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    let paid = shown(&rig, &["cli", "claude-api", "-p", "x"]);
+    assert!(paid.contains(&format!("ANTHROPIC_API_KEY={KEY}")));
+    assert!(!paid.contains("MY_KEY="));
 }
 
 #[test]

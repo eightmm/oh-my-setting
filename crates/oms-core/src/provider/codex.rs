@@ -143,6 +143,12 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             return;
         }
     };
+    if p.login.account.key_env.is_some() {
+        // Only `codex exec` reads the key; a wrong one shows in the first run.
+        s.auth = Auth::Ok;
+        s.auth_method = Some("api key".into());
+        return;
+    }
     let row = account.get("account").cloned().unwrap_or_default();
     s.auth_method = Some(text(&row, "type").to_string()).filter(|t| !t.is_empty());
     (s.auth, s.billing) = match text(&row, "type") {

@@ -95,15 +95,40 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         read_only: true,
         ..Supports::default()
     };
+    if let Some(only) = &p.login.account.pi_provider {
+        let args = [
+            "auth",
+            "check",
+            "--provider",
+            only,
+            "--json",
+            "--no-refresh",
+        ];
+        let row = p.json(&args).await.unwrap_or_default();
+        if text(&row, "status") != "ready" {
+            s.auth = Auth::Required;
+            s.notes.push(format!("no login for {only} in Pi"));
+            return;
+        }
+        if text(&row, "authType") == "api_key" {
+            (s.auth, s.billing) = (Auth::Ok, Billing::Metered);
+            s.auth_method = Some(format!("{only} api key"));
+            return catalog(p, s, &[(only, None)]).await;
+        }
+    }
     let mut plans = Vec::new();
     for (id, host) in PLANS {
+        let only = p.login.account.pi_provider.as_deref();
+        if only.is_some_and(|only| only != *id) {
+            continue;
+        }
         // Only the kind of credential is read, never its value.
         let args = ["auth", "check", "--provider", id, "--json", "--no-refresh"];
         if let Ok(row) = p.json(&args).await
             && text(&row, "status") == "ready"
             && text(&row, "authType") == "oauth"
         {
-            plans.push((*id, *host));
+            plans.push((*id, Some(*host)));
         }
     }
     if plans.is_empty() {
@@ -122,6 +147,11 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             .collect::<Vec<_>>()
             .join(", "),
     );
+    catalog(p, s, &plans).await;
+}
+
+/// Models of these providers in Pi; a plan counts only at its own endpoint.
+async fn catalog(p: &Probe<'_>, s: &mut Status, from: &[(&str, Option<&str>)]) {
     s.models_source = "pi get_available_models".into();
     // Pi lowers an effort that a model lacks without a word, so it must be known.
     let args = [
@@ -143,10 +173,10 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             let rows = data.get("models").and_then(Value::as_array);
             for row in rows.into_iter().flatten() {
                 let provider = text(row, "provider");
-                let Some((_, host)) = plans.iter().find(|(id, _)| *id == provider) else {
+                let Some((_, host)) = from.iter().find(|(id, _)| *id == provider) else {
                     continue;
                 };
-                if !is_at(text(row, "baseUrl"), host) {
+                if host.is_some_and(|host| !is_at(text(row, "baseUrl"), host)) {
                     let note = format!("{provider} points to another endpoint, so it is not used");
                     if !s.notes.contains(&note) {
                         s.notes.push(note);

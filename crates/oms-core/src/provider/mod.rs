@@ -2,7 +2,7 @@
 //! how to read its event stream. Adding a provider touches only this directory.
 use crate::{
     billing,
-    config::{Config, Paths},
+    config::{Config, Login, Paths},
     process::{self, Spec},
     quota::Quota,
     types::{Failure, FailureKind, Mode, Result, Usage},
@@ -97,7 +97,10 @@ pub struct Supports {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
+    /// The account, which for a CLI's own login is the provider.
     pub id: String,
+    /// The CLI behind it.
+    pub provider: String,
     pub vendor: String,
     pub transport: String,
     pub program: Option<PathBuf>,
@@ -122,6 +125,7 @@ impl Status {
     pub fn new(id: &str, vendor: &str) -> Self {
         Self {
             id: id.into(),
+            provider: id.into(),
             vendor: vendor.into(),
             transport: "official_cli".into(),
             program: None,
@@ -235,41 +239,78 @@ impl Kind {
         }
     }
 
-    /// Where this CLI keeps its login, for a second account of the same vendor.
-    pub fn home_env(self) -> Option<&'static str> {
+    /// Decides where this CLI keeps its login. agy and Kiro have no variable of
+    /// their own for that; `docs/providers.md` says what else moves with it.
+    pub fn home_env(self) -> &'static str {
         match self {
-            Self::Codex => Some("CODEX_HOME"),
-            Self::Claude => Some("CLAUDE_CONFIG_DIR"),
-            Self::Pi => Some("PI_CODING_AGENT_DIR"),
-            Self::Agy | Self::Kiro => None,
+            Self::Codex => "CODEX_HOME",
+            Self::Claude => "CLAUDE_CONFIG_DIR",
+            Self::Pi => "PI_CODING_AGENT_DIR",
+            Self::Agy => "HOME",
+            Self::Kiro => "XDG_DATA_HOME",
         }
+    }
+    /// The variable this CLI takes a key from. Pi has one for each provider.
+    pub fn key_env(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some("CODEX_API_KEY"),
+            Self::Claude => Some("ANTHROPIC_API_KEY"),
+            Self::Kiro => Some("KIRO_API_KEY"),
+            Self::Agy | Self::Pi => None,
+        }
+    }
+    fn login_words(self) -> &'static str {
+        match self {
+            Self::Claude => "auth login",
+            Self::Pi => "auth login PROVIDER",
+            _ => "login",
+        }
+    }
+    pub fn find(self, cfg: &Config) -> Option<PathBuf> {
+        find_program(cfg.provider(self.id()).program, self.program())
     }
 
     /// Only the limits, for a look during a run. None when they cannot be read
     /// or this provider tells a run about them itself.
-    pub async fn limits(self, cfg: &Config, paths: &Paths, program: &Path) -> Option<Quota> {
+    pub async fn limits(
+        login: &Login,
+        cfg: &Config,
+        paths: &Paths,
+        program: &Path,
+    ) -> Option<Quota> {
         let probe = Probe {
-            kind: self,
+            login,
             cfg,
             paths,
             program: program.into(),
         };
-        match self {
+        match login.kind {
             Self::Codex => codex::limits(&probe).await,
             _ => None,
         }
     }
 
     /// Reads installation, login, catalog and quota. Never calls a model.
-    pub async fn probe(self, cfg: &Config, paths: &Paths) -> Status {
-        let mut status = Status::new(self.id(), self.vendor());
-        let Some(program) = find_program(cfg.provider(self.id()).program, self.program()) else {
+    pub async fn probe(login: &Login, cfg: &Config, paths: &Paths) -> Status {
+        let kind = login.kind;
+        let mut status = Status {
+            provider: kind.id().into(),
+            ..Status::new(&login.id, kind.vendor())
+        };
+        let Some(program) = kind.find(cfg) else {
             status.notes.push("not installed".into());
             return status;
         };
         status.program = Some(program.clone());
+        if let Some(name) = &login.account.key_env
+            && std::env::var_os(name).is_none_or(|key| key.is_empty())
+        {
+            status.auth = Auth::Required;
+            status.notes.push(format!("{name} is not set"));
+            return status;
+        }
         let probe = Probe {
-            kind: self,
+            login,
             cfg,
             paths,
             program,
@@ -279,12 +320,22 @@ impl Kind {
             .await
             .ok()
             .and_then(|t| t.lines().next().map(|l| l.trim().to_string()));
-        match self {
+        match kind {
             Self::Codex => codex::probe(&probe, &mut status).await,
             Self::Claude => claude::probe(&probe, &mut status).await,
             Self::Agy => agy::probe(&probe, &mut status).await,
             Self::Kiro => kiro::probe(&probe, &mut status).await,
             Self::Pi => pi::probe(&probe, &mut status).await,
+        }
+        if login.account.key_env.is_some() && status.auth == Auth::Ok {
+            // Whatever the CLI says: only a login can count as a subscription.
+            status.billing = Billing::Metered;
+        }
+        if login.own() && login.account.key_env.is_none() && status.auth == Auth::Required {
+            let (id, how) = (&login.id, kind.login_words());
+            status
+                .notes
+                .push(format!("to log in: oms-v2 cli {id} {how}"));
         }
         status.checked_at = crate::now();
         status
@@ -307,7 +358,7 @@ fn is_executable(path: &Path) -> bool {
 }
 
 pub struct Probe<'a> {
-    pub kind: Kind,
+    pub login: &'a Login,
     pub cfg: &'a Config,
     pub paths: &'a Paths,
     pub program: PathBuf,
@@ -318,7 +369,7 @@ impl Probe<'_> {
         Spec {
             program: self.program.clone(),
             args: args.iter().map(OsString::from).collect(),
-            env: billing::worker_env(self.cfg, self.kind, std::env::vars()),
+            env: billing::worker_env(self.cfg, self.login, std::env::vars()),
             // A neutral directory, so no project settings apply.
             cwd: self.paths.state.clone(),
             stdin: Vec::new(),
@@ -434,6 +485,7 @@ pub fn classify(text: &str, code: i32) -> Failure {
                 "unauthorized",
                 "authentication",
                 "invalid api key",
+                "api key not valid",
                 "token expired",
                 "status 401",
             ],

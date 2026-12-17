@@ -53,7 +53,9 @@ export interface Run {
 }
 
 export interface Provider {
+	/** The account; for a CLI's own login this is the provider. */
 	id: string;
+	provider: string;
 	vendor: string;
 	transport: string;
 	program: string | null;
@@ -89,6 +91,8 @@ export interface RunRequest {
 	timeout_secs?: number;
 	continue_run?: string;
 	base?: string;
+	/** Accounts that take the place of their provider's own login. */
+	accounts?: string[];
 	main_provider?: string;
 	session?: string;
 }
