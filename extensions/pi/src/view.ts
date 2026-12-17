@@ -152,7 +152,7 @@ function flow(parts: string[], width: number, max = Number.POSITIVE_INFINITY): s
 	return lines;
 }
 
-/** A column of the pane below Pi needs this much. */
+/** A column of the pane above Pi needs this much. */
 const NARROWEST = 38;
 
 /** The share left of an account's tightest window; unknown sorts last. */
@@ -272,7 +272,7 @@ export function column(view: View, theme: Paint, width: number, height: number, 
 	return stack(Object.values(all), theme, height).map((line) => ` ${truncateToWidth(line, inner)}`);
 }
 
-/** The pane below Pi: the same parts side by side. Each has its place, so that none jumps. */
+/** The pane above Pi: the same parts side by side. Each has its place, so that none jumps. */
 export function band(view: View, theme: Paint, width: number, height: number, now: number): string[] {
 	const count = Math.min(4, Math.floor(width / NARROWEST));
 	if (count < 2) return column(view, theme, width, height, now);

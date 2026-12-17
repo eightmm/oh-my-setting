@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -69,13 +70,13 @@ test("the pane moves with the shape of the window without a new program", { skip
 		assert.deepEqual(await area(pane.id), { at: "beside", width: 200, height: 50 });
 		const [side, before] = [panes(tmux).find((id) => id !== main) as string, programs(dir)];
 		const at = () => tmux("display", "-p", "-t", side, "#{pane_width}x#{pane_height} #{pane_left},#{pane_top} #{pane_input_off}");
-		await pane.move("beside", { at: "below", size: 12 });
-		assert.deepEqual(await area(pane.id), { at: "below", width: 200, height: 50 });
-		await until("its place below", () => tmux("capture-pane", "-p", "-t", side).startsWith("200x12"));
-		assert.equal(at(), "200x12 0,38 1");
-		await pane.move("below", { at: "below", size: 9 });
+		await pane.moveTo("beside", { at: "above", size: 12 });
+		assert.deepEqual(await area(pane.id), { at: "above", width: 200, height: 50 });
+		await until("its place above", () => tmux("capture-pane", "-p", "-t", side).startsWith("200x12"));
+		assert.equal(at(), "200x12 0,0 1");
+		await pane.moveTo("above", { at: "above", size: 9 });
 		await until("a lower one", () => tmux("capture-pane", "-p", "-t", side).startsWith("200x9"));
-		await pane.move("below", { at: "beside", size: 50 });
+		await pane.moveTo("above", { at: "beside", size: 50 });
 		await until("its place beside", () => tmux("capture-pane", "-p", "-t", side).startsWith("50x50"));
 		assert.equal(at(), "50x50 150,0 1");
 		assert.deepEqual(programs(dir), before);
@@ -93,22 +94,39 @@ test("the pane moves with the shape of the window without a new program", { skip
 	});
 });
 
-test("a wide window gets the pane beside Pi, a tall one below, a small one none", () => {
+test("a wide window gets the pane beside Pi, a tall one above, a small one none", () => {
 	const at = (width: number, height: number, asked?: boolean) => {
 		const to = place(width, height, asked);
 		return to && `${to.at} ${to.size}`;
 	};
 	assert.deepEqual([at(140, 40), at(204, 46), at(240, 60), at(400, 100)], ["beside 38", "beside 40", "beside 48", "beside 60"]);
-	assert.deepEqual([at(140, 130), at(110, 60), at(80, 50), at(200, 200)], ["below 16", "below 9", "below 9", "below 16"]);
+	assert.deepEqual([at(140, 130), at(110, 60), at(80, 50), at(200, 200)], ["above 12", "above 9", "above 9", "above 12"]);
 	assert.deepEqual([at(139, 49), at(79, 200), at(200, 19), at(0, 0)], [undefined, undefined, undefined, undefined]);
-	assert.deepEqual([at(100, 40, true), at(99, 40, true), at(100, 90, true)], ["beside 38", undefined, "below 11"]);
+	assert.deepEqual([at(100, 40, true), at(99, 40, true), at(100, 90, true)], ["beside 38", undefined, "above 9"]);
 	for (let width = 0; width < 420; width += 7) {
 		for (let height = 0; height < 220; height += 3) {
 			const to = place(width, height);
 			if (to?.at === "beside") assert.ok(width - to.size - 1 >= 100, `${width}x${height}`);
-			if (to?.at === "below") assert.ok(height - to.size - 1 >= 40, `${width}x${height}`);
+			if (to?.at === "above") assert.ok(height - to.size - 1 >= 40, `${width}x${height}`);
 		}
 	}
+});
+
+test("a size that arrives in pieces counts", { skip: !hasTmux && "no tmux here" }, async () => {
+	await inside(async (_tmux, _main, dir) => {
+		const asked: string[] = [];
+		const pane = new Pane((width, height) => (asked.push(`${width}x${height}`), []), () => {});
+		await pane.open(BESIDE);
+		await until("the program's size", () => asked.length > 0);
+		const socket = connect(join(dir, "oms-v2", `pane-${process.pid}.sock`)).on("error", () => {});
+		for (const piece of ["90", " ", "10", "\n", "20", "0 1", "2", "\n"]) {
+			socket.write(piece);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+		}
+		socket.destroy();
+		pane.close();
+		assert.deepEqual(asked.slice(-2), ["90x10", "200x12"]);
+	});
 });
 
 test("closing the pane from Pi's side removes it and tells nobody", { skip: !hasTmux && "no tmux here" }, async () => {

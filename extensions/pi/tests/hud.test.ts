@@ -238,7 +238,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.doesNotMatch(column({ ...view, runs: [], objective: undefined, doing: undefined }, theme, 38, 200, now).join("\n"), /agents|now/);
 });
 
-test("below Pi the parts stand side by side, each in its place and within the size", () => {
+test("above Pi the parts stand side by side, each in its place and within the size", () => {
 	const view = heavy();
 	for (const width of [10, 60, 80, 114, 140, 200]) {
 		for (const height of [1, 6, 9, 20]) {

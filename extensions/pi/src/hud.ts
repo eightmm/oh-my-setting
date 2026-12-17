@@ -126,7 +126,7 @@ export class Hud {
 			this.shut = true;
 		}
 		// One of an older version, kept over /reload.
-		if (this.pane && !this.pane.move) this.drop();
+		if (this.pane && !this.pane.moveTo) this.drop();
 		if (this.pane) {
 			this.pane.draw = this.side;
 			this.pane.ended = this.closed;
@@ -154,7 +154,7 @@ export class Hud {
 		} else if (pane.area !== now && found.at) {
 			// In the same area another size or side is the user's choice.
 			pane.area = now;
-			await pane.move(found.at, to).catch(() => {});
+			await pane.moveTo(found.at, to).catch(() => {});
 		}
 		this.paint();
 	}
