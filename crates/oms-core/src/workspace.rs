@@ -292,15 +292,19 @@ impl Checkout {
                 &self.base,
             ];
             git(&self.path, &args, &[]).await?;
-            // Git reports success for a patch it could not write in full.
-            let patch = patch.display().to_string();
-            let check = ["apply", "-R", "--cached", "--check", &patch];
-            git(&self.path, &check, &[]).await?;
+            self.check(patch).await?;
         }
         Ok(Change {
             files: files.lines().map(Into::into).collect(),
             left_out: self.left_out().await?,
         })
+    }
+
+    /// Git reports success for a patch that a full disk cut short.
+    async fn check(&self, patch: &Path) -> Result<()> {
+        let patch = patch.display().to_string();
+        let args = ["apply", "-R", "--cached", "--check", &patch];
+        git(&self.path, &args, &[]).await.map(drop)
     }
 
     /// The copy starts without ignored files and with empty submodules, so what
@@ -409,13 +413,12 @@ mod tests {
             ["M\ta", "M\tcrlf", "M\tlatin1", "A\tlong", "A\tmade"]
         );
         assert_eq!(change.left_out, ["skip"]);
-        let full = Path::new("/dev/full");
-        if full.exists() {
-            assert!(
-                copy.change(full).await.is_err(),
-                "a patch cut by a full disk"
-            );
+        let whole = std::fs::read(&patch).unwrap();
+        for size in [0, whole.len() / 2, whole.len() - 1] {
+            std::fs::write(&patch, &whole[..size]).unwrap();
+            assert!(copy.check(&patch).await.is_err(), "cut at {size}");
         }
+        std::fs::write(&patch, &whole).unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("a")).unwrap(), "two\n");
         copy.remove().await;
         assert_eq!(
