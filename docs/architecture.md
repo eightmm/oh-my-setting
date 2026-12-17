@@ -208,7 +208,7 @@ look per machine (`cache.rs`).
 
 `~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `result.md`,
 `transcript.txt` and `change.patch`. The 200 runs that ended last stay. `cache/` holds
-the last answers of GitHub and of clusters, `remote/` a record of each command started
+the last answers of GitHub, of clusters and of provider logins, `remote/` a record of each command started
 elsewhere (the last 200; none that still runs is dropped), `machines/` how the last
 connection to each went, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data; V1
