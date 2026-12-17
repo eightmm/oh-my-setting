@@ -10,6 +10,8 @@ import { Hub, TABS, type Tab } from "./hub.ts";
 import { ACTIONS, isLive, type Notice, PROFILES, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
 import { Usage } from "./usage.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
+import { handoff } from "./handoff.ts";
+import { status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
@@ -28,6 +30,8 @@ interface Kept {
 	core: Core;
 	live: Map<string, Run>;
 	background: Map<string, "result" | "advice">;
+	/** The sessions that took over runs of another one. */
+	owners: Map<string, string>;
 	/** What happened between the two, for the next listener. */
 	missed: ((listener: CoreOptions) => void)[];
 }
@@ -54,6 +58,10 @@ export default function oms(pi: ExtensionAPI): void {
 	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */
 	const background = kept?.background ?? new Map<string, "result" | "advice">();
+	const owners = kept?.owners ?? new Map<string, string>();
+	const owner = (run: Run) => owners.get(run.id) ?? run.session;
+	/** News that came while no session could take it. */
+	const missed = kept?.missed ?? [];
 	/** The latest ended runs: a quick one can end before its start is handled. */
 	const ended = new Map<string, Run>();
 	const progress = new Map<string, (activity: string) => void>();
@@ -75,6 +83,20 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`${count} agent run(s) of an earlier session were interrupted; /oms agents lists them.`, "warning"),
 	};
 	const core = kept?.core ?? new Core(listener);
+
+	function hold(): void {
+		core.attach({
+			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
+			onLost: (reason) => missed.push((next) => next.onLost(reason)),
+			onRecovered: () => {},
+		});
+	}
+	function release(): void {
+		// A session that has ended leaves the news to the next one.
+		if (!context) return;
+		core.attach(listener);
+		for (const tell of missed.splice(0)) tell(listener);
+	}
 
 	guard(pi, () => core.policy());
 
@@ -163,7 +185,7 @@ export default function oms(pi: ExtensionAPI): void {
 		const kind = background.get(run.id);
 		if (!kind || !background.delete(run.id)) return;
 		// Asked for in a session that is not open any more.
-		if (run.session !== context?.sessionManager.getSessionId()) {
+		if (owner(run) !== context?.sessionManager.getSessionId()) {
 			context?.ui.notify(`Agent ${run.id} of another session ended: ${run.status}. /oms agents shows its report.`, "info");
 			return;
 		}
@@ -224,7 +246,7 @@ export default function oms(pi: ExtensionAPI): void {
 			action: choice(ACTIONS),
 			task: Type.String({ description: "Goal, relevant paths, constraints and what to report" }),
 			provider: Type.Optional(
-				Type.String({ description: "Or an account from oms_agents, a metered one only if the user asks for it. Omit to let OMS choose" }),
+				Type.String({ description: "Or an account from oms_status, a metered one only if the user asks for it. Omit to let OMS choose" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
@@ -275,20 +297,7 @@ export default function oms(pi: ExtensionAPI): void {
 		},
 	});
 
-	pi.registerTool({
-		name: "oms_agents",
-		label: "OMS agents",
-		description: "List this session's agent runs, or the available providers with models and remaining quota.",
-		parameters: Type.Object({ providers: Type.Optional(Type.Boolean()) }),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
-			if (params.providers) {
-				const { providers } = await core.call("providers.list", {});
-				return text(providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n"));
-			}
-			const { runs } = await core.call("agent.list", { session: base(ctx).session, limit: 30 });
-			return text(runs.map(format.line).join("\n") || "No agent runs in this session.");
-		},
-	});
+	status(pi, { core, owner });
 
 	pi.registerTool({
 		name: "oms_result",
@@ -325,6 +334,8 @@ export default function oms(pi: ExtensionAPI): void {
 			return text(isLive(run) ? `Cancelling ${id}.` : `${id} had already ended: ${run.status}.`);
 		},
 	});
+
+	const passing = handoff(pi, { core, live, background, owner, give: (run, to) => owners.set(run, to), hold, release });
 
 	/** Uses an account for its provider until Pi quits; the provider's name goes back. */
 	async function use(ctx: ExtensionContext, id: string): Promise<void> {
@@ -392,6 +403,8 @@ export default function oms(pi: ExtensionAPI): void {
 				} else if (verb === "usage" && (value === "on" || value === "off")) {
 					chosen.usage = value === "on";
 					if (ctx.mode === "tui") showUsage(ctx, chosen.usage);
+				} else if (verb === "handoff") {
+					await passing.go(ctx);
 				} else if (verb === "advisor" && value === "now") {
 					context = ctx;
 					await advise(ctx, advisor.last);
@@ -414,12 +427,13 @@ export default function oms(pi: ExtensionAPI): void {
 		handler: (ctx) => open(ctx, "agents").catch((error: Error) => ctx.ui.notify(error.message, "error")),
 	});
 
-	pi.on("session_start", (_event, ctx) => {
+	pi.on("session_start", async (_event, ctx) => {
 		context = ctx;
 		if (ctx.mode === "tui") showUsage(ctx, chosen.usage);
+		const handed = await passing.arrive(ctx);
 		if (!kept) return;
-		core.attach(listener);
-		for (const tell of kept.missed) tell(listener);
+		// After a handoff the brief comes first, then the results.
+		if (!handed) release();
 		refresh();
 	});
 	pi.on("model_select", () => {
@@ -441,16 +455,20 @@ export default function oms(pi: ExtensionAPI): void {
 		advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx)),
 	);
 	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError));
-	pi.on("agent_settled", async (_event, ctx) => {
+	pi.on("agent_settled", async ({ aborted }, ctx) => {
 		if (usage) void loadUsage();
 		try {
 			const found = await advisor.settle(look(ctx));
 			// Starting can take seconds of probing; Pi need not wait for it.
-			if (found?.run) void advise(ctx, found.base).catch(troubled(ctx));
-			else if (found) ctx.ui.notify(`Worth a review: ${found.why}. /oms advisor now asks another model.`, "info");
+			if (found?.run) {
+				const asked = advise(ctx, found.base).catch(troubled(ctx));
+				// Only a review that has started can follow into the next session.
+				if (passing.waiting) await asked;
+			} else if (found) ctx.ui.notify(`Worth a review: ${found.why}. /oms advisor now asks another model.`, "info");
 		} catch (error) {
 			troubled(ctx)(error as Error);
 		}
+		passing.settled(aborted, ctx);
 	});
 	pi.on("session_shutdown", async (event) => {
 		context = undefined;
@@ -459,12 +477,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (event.reason === "quit") delete shelf[CHOSEN];
 		// Without live agents a new core is as good, and it may be a newer one.
 		if (event.reason === "quit" || !live.size) return core.close();
-		const missed: Kept["missed"] = [];
-		shelf[KEPT] = { core, live, background, missed };
-		core.attach({
-			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
-			onLost: (reason) => missed.push((next) => next.onLost(reason)),
-			onRecovered: () => {},
-		});
+		shelf[KEPT] = { core, live, background, owners, missed };
+		hold();
 	});
 }

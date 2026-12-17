@@ -39,7 +39,7 @@ run("loading starts no process and says nothing", async (r) => {
 });
 
 run("a missing core is a clear tool error, not a crash", async (r) => {
-	await assert.rejects(r.tool("oms_agents", {}), /OMS core not found .* Pi works without it/);
+	await assert.rejects(r.tool("oms_status", {}), /OMS core not found .* Pi works without it/);
 	await r.command("agents");
 	assert.match(r.notes[0] ?? "", /not found/);
 }, { bin: "/no/such/oms-v2" });
@@ -61,7 +61,11 @@ run("parallel calls run side by side and one failure hurts only itself", async (
 	assert.match(a, /succeeded[^]*\nslow answer/);
 	assert.match(b, /failed.*\nError: provider_crashed: .*segfault[^]*Partial output\. [^]*\nhalf done/);
 	assert.match(c, /succeeded/);
-	assert.match(body(await r.tool("oms_agents", {})), /(r\w+ .*\n?){3}/);
+	const state = body(await r.tool("oms_status", {}));
+	assert.match(state, /^Repository: repo, \w+ at \w+, no upstream; clean\nMain model: openai-codex\/gpt-9-sol: verified subscription, plan login; context 45k of 400k tokens used \(11%\), 355k left\n/);
+	assert.match(state, /\nEnded, newest first:\n( {2}r\w+ .*\n){3}Left of each plan:\n {2}codex: 90% weekly \(resets in \d+d\)\n/);
+	assert.match(state, /failed delegate claude .*provider_crashed: .*segfault/);
+	assert.ok(state.length < 1500, `${state.length} characters`);
 });
 
 run("a background result arrives once and wakes the agent", async (r) => {
@@ -69,7 +73,7 @@ run("a background result arrives once and wakes the agent", async (r) => {
 	assert.match(body(started), /Started: r\w+/);
 	assert.equal(r.messages.length, 0);
 	await until("message", () => r.messages.length > 0);
-	await r.tool("oms_agents", {});
+	await r.tool("oms_status", {});
 	assert.equal(r.messages.length, 1);
 	assert.match(r.messages[0]?.message.content, /slow answer/);
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
@@ -102,7 +106,7 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 	const worker = readFileSync(pid, "utf8").trim();
 	await until("the orphan's end without another call", () => !alive(worker));
 	assert.match(body(await r.tool("oms_delegate", { action: "ask", task: "go on" })), /succeeded/);
-	assert.match(body(await r.tool("oms_agents", {})), /interrupted/);
+	assert.match(body(await r.tool("oms_status", {})), /interrupted/);
 	assert.equal(r.messages.length, 1);
 });
 
@@ -229,7 +233,7 @@ run("agents go on over /new; their result waits for the session that asked", asy
 	const second = (await hold("two")).details.run.id;
 	await until("workers", () => r.calls().length === 2);
 	await r.replace("new", "session-2");
-	assert.match(body(await r.tool("oms_agents", {})), /No agent runs/);
+	assert.match(body(await r.tool("oms_status", {})), /Nothing was started in this session/);
 	await r.replace("resume", "session-1");
 	writeFileSync(join(r.home, "open"), "");
 	await until("both results", () => r.messages.length === 2);
@@ -243,6 +247,109 @@ run("agents go on over /new; their result waits for the session that asked", asy
 	writeFileSync(join(r.home, "open"), "");
 	await until("a notice", () => r.notes.some((n) => n.includes(third)));
 	assert.equal(r.messages.length, 2, "not told to a session that did not ask");
+});
+
+run("the status names what waits, other sessions and what fills the context", async (r) => {
+	await r.tool("oms_delegate", { action: "delegate", task: "FAKE=edit", write: true });
+	await r.tool("oms_delegate", { action: "ask", task: "FAKE=gate", background: true });
+	writeFileSync(join(r.home, "claude.auth"), '{"loggedIn":false}');
+	writeFileSync(join(r.repo, "new.txt"), "x");
+	const state = body(await r.tool("oms_status", {}));
+	assert.match(state, /; 1 untracked\n[^]*\nRunning:\n {2}r\w+ (queued|running) ask [^]*\[patch waits for a decision\]/);
+	await r.replace("new", "session-2");
+	assert.match(body(await r.tool("oms_status", {})), /Nothing was started in this session\.\nRunning for other sessions in this directory:\n {2}r\w+ /);
+	assert.match(body(await r.tool("oms_status", { about: "models" })), /\[low medium high\]: gpt-9-astra/);
+
+	const said = (role: string, content: unknown, more = {}) => ({ role, content, ...more });
+	const call = { type: "toolCall", id: "c1", name: "bash", arguments: { command: "cargo test" } };
+	r.ctx.sessionManager.buildSessionProjection = () => ({
+		messages: [
+			said("system", "s".repeat(9000)),
+			said("user", "u".repeat(40)),
+			said("assistant", [call]),
+			said("toolResult", [{ type: "text", text: "x".repeat(8000) }], { toolName: "bash", toolCallId: "c1" }),
+			said("custom", "w".repeat(4000), { customType: "oms-result" }),
+		],
+	});
+	r.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 400_000, percent: null });
+	const parts = body(await r.tool("oms_status", { about: "context" }));
+	assert.match(parts, /context use unknown of 400k tokens[^]*Estimate[^]*system prompt: 100\n {2}schemas of 5 tools: [\d.]+k?\n {2}user: 10\n/);
+	assert.match(parts, /tool results: 2k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
+});
+
+run("news of the agents waits while a handoff is under way and comes after the brief", async (r) => {
+	const brief = { goal: "GOAL", next: "NEXT" };
+	await assert.rejects(r.tool("oms_handoff", brief), /needs a running Pi session.*print mode/);
+	r.ctx.mode = "rpc";
+	await assert.rejects(r.tool("oms_handoff", { ...brief, done: "x".repeat(2001) }), /Too long: done/);
+	await assert.rejects(r.tool("oms_handoff", { ...brief, model: "nobody" }), /No model with a login fits "nobody"; nothing was changed/);
+	await r.command("handoff");
+	assert.match(r.notes.at(-1) ?? "", /Ask for it in your own words/);
+
+	/** An agent that ends between the tool call and the new session. */
+	const hand = async () => {
+		rmSync(join(r.home, "open"), { force: true });
+		const { details } = await r.tool("oms_delegate", { action: "ask", task: "FAKE=gate", background: true });
+		assert.equal((await r.tool("oms_handoff", brief)).terminate, true);
+		writeFileSync(join(r.home, "open"), "");
+		const pause = (ms: number) => new Promise((next) => setTimeout(next, ms));
+		while (/Still working/.test(body(await r.tool("oms_result", { id: details.run.id })))) await pause(20);
+		await pause(100); // The notice follows on its own.
+		return details.run.id;
+	};
+	await hand();
+	assert.equal(r.messages.length, 0);
+	await r.emit("agent_settled", { aborted: true });
+	assert.equal(r.messages.length, 1, "the user stopped it, so this session hears of it");
+	await hand();
+	r.ctx.sessionManager.getSessionFile = () => "/x/old.jsonl";
+	r.ctx.newSession = async () => ({ cancelled: true });
+	assert.equal(r.messages.length, 1);
+	await r.command("handoff");
+	assert.equal(r.messages.length, 2);
+
+	const sent: string[] = [];
+	const told: number[] = [];
+	const id = await hand();
+	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+		await r.replace("new", "session-2");
+		const sendUserMessage = async (text: string) => {
+			sent.push(text);
+			told.push(r.messages.length);
+			await r.emit("agent_start");
+			told.push(r.messages.length);
+		};
+		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });
+		return { cancelled: false };
+	};
+	await r.command("handoff");
+	assert.deepEqual(told, [2, 3], "the brief is first, then the result");
+	assert.equal(r.messages[2]?.message.details.run.id, id);
+	assert.match(sent.join(), /Goal: GOAL\n\nNext: NEXT\n\nKnown to OMS[^]*Earlier session, only if something is missing: \/x\/old\.jsonl$/);
+	await r.emit("agent_start");
+	assert.equal(r.messages.length, 3, "told once");
+
+	// The new session has another model than the one that was chosen: nothing is sent.
+	let left = "";
+	await r.tool("oms_handoff", brief);
+	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+		await r.replace("new", "session-3");
+		await withSession({ model: { provider: "x", id: "y" }, ui: { ...r.ctx.ui, setEditorText: (text: string) => (left = text) } });
+		return { cancelled: false };
+	};
+	r.ctx.sessionManager.getSessionFile = () => undefined;
+	await r.command("handoff");
+	assert.match(left, /GOAL[^]*The earlier session was not saved\.$/);
+	assert.match(r.notes.at(-1) ?? "", /could not switch to openai-codex\/gpt-9-sol, so nothing was sent/);
+
+	// A review of this turn has started before the session is left, so it can follow.
+	await r.command("advisor smart");
+	await r.emit("before_agent_start", { prompt: "FAKE=hang", messageType: "user" });
+	writeFileSync(join(r.repo, "big.py"), "x = 1\n".repeat(40));
+	await r.tool("oms_handoff", brief);
+	await r.emit("agent_settled", { aborted: false });
+	assert.equal(r.notes.at(-1), "sent /oms handoff");
+	assert.match(body(await r.tool("oms_status", {})), /Running:\n {2}r\w+ \w+ review /);
 });
 
 run("a review can cover commits and says when there is nothing to see", async (r) => {

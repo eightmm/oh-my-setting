@@ -67,8 +67,12 @@ export function rig(options: { bin?: string } = {}): Rig {
 				getRegisteredProviderConfig: () => undefined,
 				getRegisteredNativeProvider: () => undefined,
 				getProviderAuthStatus: () => ({ configured: true, source: "stored" }),
+				getAvailable: () => [],
+				find: () => undefined,
 			},
-			sessionManager: { getSessionId: () => "session-1" },
+			sessionManager: { getSessionId: () => "session-1", buildSessionProjection: () => ({ messages: [] }) },
+			getContextUsage: () => ({ tokens: 45_000, contextWindow: 400_000, percent: 11.25 }),
+			getSystemPrompt: () => "p".repeat(400),
 			ui: {
 				setStatus: (_key: string, value?: string) => self.status.push(value),
 				notify: (note: string) => self.notes.push(note),
@@ -108,10 +112,13 @@ export function rig(options: { bin?: string } = {}): Rig {
 			commands[name] = command;
 		},
 		registerShortcut: () => {},
+		getActiveTools: () => Object.keys(self.tools),
+		getAllTools: () => Object.values(self.tools),
 		on: (event: string, handler: Any) => {
 			(handlers[event] ??= []).push(handler);
 		},
 		sendMessage: (message: Any, options: Any) => self.messages.push({ message, options }),
+		sendUserMessage: (text: string) => self.notes.push(`sent ${text}`),
 	} as unknown as ExtensionAPI;
 	oms(api);
 	void self.emit("session_start");

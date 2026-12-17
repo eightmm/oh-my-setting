@@ -15,12 +15,12 @@ you ── oms-v2 run / agents / … ──────────────�
 |---|---|
 | `crates/oms-core` | providers, billing guard, routing, processes, worktrees, run records |
 | `crates/oms-cli` | the `oms-v2` command, including the `serve` endpoint |
-| `extensions/pi` | four tools, `/oms`, the Agent Hub. No policy |
+| `extensions/pi` | five tools, `/oms`, the Agent Hub. No policy |
 
 Pi keeps the conversation, the model loop, its own logins, themes and sessions.
 Pi starts one core per Pi process, on first use. It outlives `/new`, `/resume`,
 `/fork` and `/reload` while agents work; a result reaches only the session that
-asked for it. Quitting Pi stops them. Without a core Pi works as usual
+asked for it, or the one a handoff passed it to. Quitting Pi stops them. Without a core Pi works as usual
 and the tools return an error that says what is missing.
 
 ## A run
