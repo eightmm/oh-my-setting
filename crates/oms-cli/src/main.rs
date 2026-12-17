@@ -28,8 +28,8 @@ macro_rules! say {
 
 mod bench;
 mod ci;
-mod on;
 mod doctor;
+mod on;
 mod pane;
 mod session;
 
