@@ -884,8 +884,13 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
     let one = ask_together(&alone, &mut [alone.serve()], false);
     assert!(one > 0);
 
-    let rig = Rig::new();
-    let mut cores: Vec<_> = (0..4).map(|_| rig.serve()).collect();
+    // Each from a login of its own, as over ssh.
+    let mut rig = Rig::new();
+    let mut cores = Vec::new();
+    for login in 0..4 {
+        rig.env.push(("XDG_SESSION_ID".into(), login.to_string()));
+        cores.push(rig.serve());
+    }
     let at_once = ask_together(&rig, &mut cores, false);
     assert_eq!(at_once, one, "four sessions cost what one costs");
     // Within the freshness time nothing is started again, by anyone.

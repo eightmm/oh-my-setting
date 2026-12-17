@@ -130,6 +130,16 @@ pub fn probe_key(cfg: &Config, login: &Login) -> Option<String> {
         "COLORTERM",
         "DBUS_SESSION_BUS_ADDRESS",
         "TMPDIR",
+        // Of the login to the desktop or over ssh, not of the CLI's account.
+        "XDG_SESSION_ID",
+        "XDG_SESSION_TYPE",
+        "XDG_SESSION_CLASS",
+        "XDG_SESSION_DESKTOP",
+        "XDG_SESSION_PATH",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SEAT",
+        "XDG_SEAT_PATH",
+        "XDG_VTNR",
     ];
     for (name, value) in env.iter().filter(|(n, _)| !volatile.contains(&n.as_str())) {
         let upper = name.to_uppercase();
