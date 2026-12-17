@@ -112,6 +112,7 @@ hang)
     setsid sleep 300 &
     echo $! >"$HOME/detached"
     wait ;;
+gate) begin; while [ ! -e "$HOME/open" ]; do sleep 0.05; done; say "let through"; end "let through" ;;
 slow) begin; sleep 1; say "slow answer"; end "slow answer" ;;
 huge)
     begin
