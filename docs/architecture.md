@@ -71,6 +71,7 @@ field changes meaning.
 | `agent.result` | `id` | `run`, full `text` |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.verdict` | `id`, `verdict` | `run` |
+| `workspace.changes` | `cwd`, `since` | `tree` of the files now, `files` that differ from `since` |
 | `shutdown` | | cancels what runs, then exits |
 
 Notifications: `agent.started` (one per attempt), `agent.progress` and

@@ -34,7 +34,7 @@ planned, reviewed or delegated automatically.
 | `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, cancel |
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
 | `/oms usage off` | hide the usage panel above the input (on by default) |
-| `/oms advisor on` | after a turn that edits files, another model reviews the diff (off by default) |
+| `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
 
 ## On the command line
 

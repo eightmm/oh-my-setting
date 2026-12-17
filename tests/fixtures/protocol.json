@@ -12,6 +12,7 @@
     "agent.output": ["next", "text"],
     "agent.cancel": ["run"],
     "agent.verdict": ["run"],
+    "workspace.changes": ["files", "tree"],
     "shutdown": []
   },
   "notifications": {

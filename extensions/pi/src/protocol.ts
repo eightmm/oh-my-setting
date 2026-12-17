@@ -93,6 +93,12 @@ export interface RunRequest {
 	session?: string;
 }
 
+/** The files now, and how they differ from an earlier state. */
+export interface Changes {
+	tree: string | null;
+	files: { path: string; added: number | null; deleted: number | null }[];
+}
+
 /** What the main model may use; workers are checked by the core itself. */
 export interface MainPolicy {
 	subscription_only: boolean;
@@ -108,6 +114,7 @@ export interface Methods {
 	"agent.result": [{ id: string }, { run: Run; text: string }];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
 	"agent.cancel": [{ id: string }, { run: Run }];
+	"workspace.changes": [{ cwd: string; since?: string }, Changes];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 }
 

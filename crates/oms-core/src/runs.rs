@@ -832,6 +832,11 @@ impl Manager {
         Ok(())
     }
 
+    pub async fn changes(&self, cwd: &str, since: Option<&str>) -> Result<workspace::Changes> {
+        let index = self.store.worktree(&self.store.new_id()?);
+        workspace::changes(Path::new(cwd), since, &index.with_extension("index")).await
+    }
+
     pub fn get(&self, id: &str) -> Result<RunRecord> {
         if let Some(run) = self.update(id, |_| {}) {
             return Ok(run);
