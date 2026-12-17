@@ -44,7 +44,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 	git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "i");
 
 	const env = { ...process.env };
-	for (const key of Object.keys(env)) if (key.startsWith("XDG_") || key.startsWith("OMS_V2")) delete process.env[key];
+	for (const key of Object.keys(env)) if (key.startsWith("XDG_") || key.startsWith("OMS_V2") || key.startsWith("TMUX")) delete process.env[key];
 	process.env.HOME = home;
 	process.env.PATH = `${join(home, "bin")}:/usr/bin:/bin`;
 	process.env.OMS_V2_BIN = options.bin ?? binary;
@@ -112,6 +112,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 			(handlers[event] ??= []).push(handler);
 		},
 		sendMessage: (message: Any, options: Any) => self.messages.push({ message, options }),
+		sendUserMessage: (message: Any, options: Any) => self.messages.push({ message, options }),
 	} as unknown as ExtensionAPI;
 	oms(api);
 	void self.emit("session_start");

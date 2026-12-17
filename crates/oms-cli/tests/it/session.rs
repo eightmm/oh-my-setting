@@ -92,3 +92,131 @@ fn closing_the_terminal_ends_nothing_and_the_next_start_returns() {
     tmux(&["kill-server"]);
     eventually("pi ends with its session", || !alive(&pid));
 }
+
+/// A tmux server of this test only, gone with it.
+struct Tmux {
+    tmp: String,
+}
+
+impl Tmux {
+    fn run(&self, args: &[&str]) -> String {
+        let out = Command::new("tmux")
+            .args(["-L", "oms-pane-test"])
+            .args(args)
+            .env("TMUX_TMPDIR", &self.tmp)
+            .env_remove("TMUX")
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+impl Drop for Tmux {
+    fn drop(&mut self) {
+        self.run(&["kill-server"]);
+    }
+}
+
+#[test]
+fn the_pane_reports_its_size_shows_what_it_gets_and_ends_with_the_socket() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    if !Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        eprintln!("skipped: no tmux here");
+        return;
+    }
+    let rig = Rig::new();
+    let tmux = Tmux {
+        tmp: rig.home.display().to_string(),
+    };
+    let socket = rig.home.join("pane.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let status = rig.home.join("status");
+    let command = format!(
+        "{} pane {}; echo $? >{}",
+        env!("CARGO_BIN_EXE_oms-v2"),
+        socket.display(),
+        status.display()
+    );
+    let made = Command::new("tmux")
+        .args(["-L", "oms-pane-test", "new-session", "-d", "-s", "pane"])
+        .args(["-x", "80", "-y", "24", &command])
+        .env("TMUX_TMPDIR", &tmux.tmp)
+        .env("SHELL", "/bin/sh")
+        .env("TERM", "xterm")
+        .env_remove("TMUX")
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+
+    let accepted = std::cell::RefCell::new(None);
+    eventually("the pane connects", || {
+        *accepted.borrow_mut() = listener.accept().ok().map(|(s, _)| s);
+        accepted.borrow().is_some()
+    });
+    let mut stream = accepted.take().unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+        .unwrap();
+    let mut sizes = BufReader::new(stream.try_clone().unwrap());
+    let mut size = String::new();
+    sizes.read_line(&mut size).unwrap();
+    assert_eq!(size, "80 24\n");
+
+    stream.write_all(b"\x1b[Hfrom-pi\r\nsecond\r\n").unwrap();
+    eventually("the frame is on the terminal", || {
+        let screen = tmux.run(&["capture-pane", "-p", "-t", "pane"]);
+        screen.starts_with("from-pi\nsecond")
+    });
+
+    tmux.run(&["resize-window", "-t", "pane", "-x", "100", "-y", "30"]);
+    size.clear();
+    sizes.read_line(&mut size).unwrap();
+    assert_eq!(size, "100 30\n");
+
+    assert!(
+        !status.exists(),
+        "it keeps showing while the socket is open"
+    );
+    drop((sizes, stream));
+    eventually("it ends with the socket", || status.exists());
+    assert_eq!(fs::read_to_string(&status).unwrap(), "0\n");
+}
+
+#[test]
+fn a_pane_without_a_socket_fails_at_once() {
+    let rig = Rig::new();
+    let stale = rig.home.join("stale.sock");
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    for socket in [rig.home.join("missing.sock"), stale] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_oms-v2"))
+            .arg("pane")
+            .arg(&socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if std::time::Instant::now() > until {
+                child.kill().unwrap();
+                panic!("hangs on {}", socket.display());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(!status.success(), "{}", socket.display());
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut said).unwrap();
+        assert!(!said.trim().is_empty(), "an error is told, not swallowed");
+    }
+}

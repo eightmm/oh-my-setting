@@ -1,0 +1,273 @@
+// Keeps the HUD up to date. It listens to what happens anyway; limits come from
+// the core's cache and Git is read after something may have changed a file.
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
+import type { Core } from "./core.ts";
+import { allowed, describe, inspect } from "./main.ts";
+import { inTmux, PANE, Pane } from "./pane.ts";
+import { HUDS, isLive, type Run } from "./protocol.ts";
+import { column, compact, type View } from "./view.ts";
+
+export type HudMode = (typeof HUDS)[number];
+
+/** How often limits are asked for; the core caches them too. */
+const LIMITS_MS = 5 * 60_000;
+/** Edits often come in groups. */
+const SETTLE_MS = 400;
+/** A finished agent stays visible this many seconds, a failed one until the next prompt. */
+const RECENT = 60;
+/** From here on a pane leaves the conversation at least 100 columns. */
+const WIDE = 140;
+
+/** The pane outlives /new and /reload, for which Pi builds the extension anew. */
+const PANES = Symbol.for("oms-v2.pane");
+const shelf = globalThis as { [PANES]?: Pane };
+
+export interface HudHost {
+	core: Core;
+	/** This session's runs, newest last. */
+	runs(): Run[];
+	accounts(): string[];
+}
+
+export class Hud {
+	mode: HudMode;
+	private readonly host: HudHost;
+	private ctx: ExtensionContext | undefined;
+	private theme: Theme | undefined;
+	private redraw = () => {};
+	private pane: Pane | undefined;
+	/** The user closed the pane, so it does not come back by itself. */
+	private shut = false;
+	private readonly view: View;
+	private timers: NodeJS.Timeout[] = [];
+	private tick: NodeJS.Timeout | undefined;
+	private git: { timer?: NodeJS.Timeout; busy?: boolean; again?: boolean; next: number } = { next: 0 };
+	/** Failures from before this time were there when the user last spoke. */
+	private asked = 0;
+	private readonly resized = () => this.fit();
+
+	constructor(host: HudHost, mode: HudMode) {
+		this.host = host;
+		this.mode = mode;
+		this.view = { cwd: "", since: Date.now() / 1000, using: [], runs: [], attention: [] };
+	}
+
+	get shown(): boolean {
+		return this.ctx !== undefined && this.mode !== "off";
+	}
+
+	start(ctx: ExtensionContext): void {
+		if (ctx.mode !== "tui") return;
+		this.stop(true);
+		this.ctx = ctx;
+		this.theme = ctx.ui.theme;
+		this.view.cwd = ctx.cwd;
+		if (this.mode === "off") return;
+		ctx.ui.setStatus("oms", undefined);
+		const line: Component = { render: (width) => this.lines(width), invalidate: () => {} };
+		ctx.ui.setWidget("oms-hud", (tui, theme) => {
+			this.theme = theme;
+			this.redraw = () => tui.requestRender();
+			return line;
+		});
+		process.stdout.on("resize", this.resized);
+		const every = (ms: number, work: () => void) => this.timers.push(setInterval(work, ms).unref());
+		every(LIMITS_MS, () => void this.limits());
+		// Countdowns move by the minute, and files can change outside Pi.
+		every(60_000, () => this.touched());
+		this.fit();
+		void this.main();
+		void this.limits();
+		this.touched();
+	}
+
+	/** `keep` leaves the pane to the next session in this Pi. */
+	stop(keep: boolean): void {
+		for (const timer of this.timers.splice(0)) clearInterval(timer);
+		clearInterval(this.tick);
+		clearTimeout(this.git.timer);
+		this.tick = undefined;
+		process.stdout.off("resize", this.resized);
+		this.ctx?.ui.setWidget("oms-hud", undefined);
+		this.ctx = undefined;
+		if (!keep) this.pane?.close();
+		else if (this.pane) shelf[PANES] = this.pane;
+		this.pane = undefined;
+	}
+
+	set(ctx: ExtensionContext, mode: HudMode): string | undefined {
+		this.mode = mode;
+		this.shut = false;
+		if (mode !== "auto" && mode !== "sidebar") this.drop();
+		this.start(ctx);
+		if (mode !== "sidebar") return undefined;
+		if (!inTmux()) return "A side pane needs tmux: start Pi with oms-v2. Until then the lines above the input stay.";
+		return this.pane ? undefined : "This window is too narrow for a side pane; it opens when there is room.";
+	}
+
+	/** Opens or closes the pane for the size of the whole window. */
+	private fit(): void {
+		if (!this.ctx) return;
+		this.pane ??= shelf[PANES];
+		delete shelf[PANES];
+		const width = (process.stdout.columns ?? 0) + (this.pane ? PANE + 1 : 0);
+		const place = inTmux();
+		const wanted = this.mode === "sidebar" ? place && width >= 100 : this.mode === "auto" && place === "ours" && width >= WIDE;
+		if (!wanted || this.shut || (process.stdout.rows ?? 0) < 20) {
+			this.drop();
+		} else if (this.pane) {
+			this.pane.draw = this.side;
+			this.pane.ended = this.closed;
+		} else {
+			const pane = new Pane(this.side, this.closed);
+			this.pane = pane;
+			pane.open().catch(() => pane.close(false));
+		}
+		this.paint();
+	}
+
+	private drop(): void {
+		this.pane?.close();
+		this.pane = undefined;
+	}
+
+	private readonly closed = (byUser: boolean): void => {
+		this.pane = undefined;
+		this.shut = true;
+		if (!byUser) this.ctx?.ui.notify("The side pane did not open; the lines above the input take its place.", "warning");
+		this.paint();
+	};
+
+	private readonly side = (width: number, height: number): string[] =>
+		this.theme ? column(this.now(), this.theme, width, height, Date.now() / 1000) : [];
+
+	private lines(width: number): string[] {
+		if (!this.theme) return [];
+		const view = this.now();
+		// The pane has it all, except what must not be missed.
+		const shown = this.pane ? { ...view, providers: [], runs: [], git: undefined } : view;
+		const minimal = this.mode === "minimal" || (this.mode !== "compact" && (width < 50 || (process.stdout.rows ?? 24) < 16));
+		return compact(shown, this.theme, width, Date.now() / 1000, minimal);
+	}
+
+	private now(): View {
+		const now = Date.now() / 1000;
+		const fresh = (run: Run) =>
+			isLive(run) || (run.finished_at ?? 0) > (run.status === "succeeded" || run.status === "cancelled" ? now - RECENT : this.asked);
+		const runs = this.host.runs().filter(fresh);
+		this.view.runs = [...runs.filter(isLive), ...runs.filter((r) => !isLive(r)).reverse()];
+		this.view.using = this.host.accounts();
+		const used = this.ctx?.getContextUsage();
+		this.view.context = used && { percent: used.percent, window: used.contextWindow };
+		return this.view;
+	}
+
+	/** Draws what is known already. */
+	paint(): void {
+		if (!this.ctx) return;
+		this.redraw();
+		this.pane?.paint();
+		const busy = this.view.runs.some(isLive) || (this.pane && this.view.doing);
+		if (busy) this.tick ??= setInterval(() => this.paint(), 1000).unref();
+		else {
+			clearInterval(this.tick);
+			this.tick = undefined;
+		}
+	}
+
+	private async main(): Promise<void> {
+		const { ctx } = this;
+		if (!ctx) return;
+		this.view.model = ctx.model?.id;
+		this.view.effort = ctx.model?.reasoning ? ctx.thinkingLevel : undefined;
+		const main = inspect(ctx);
+		const ok = !main || allowed(main, await this.host.core.policy());
+		this.view.billing = main && { text: `billing: ${main.billing.replace("_", " ")}`, ok };
+		const blocked = `OMS does not send to ${main && describe(main)}`;
+		this.view.attention = [...this.view.attention.filter((t) => !t.startsWith("OMS does")), ...(ok ? [] : [blocked])];
+		this.paint();
+	}
+
+	async limits(): Promise<void> {
+		if (!this.shown) return;
+		try {
+			this.view.providers = (await this.host.core.call("providers.list", {})).providers;
+			this.view.problem = undefined;
+		} catch (error) {
+			this.view.problem = `limits: ${(error as Error).message}`;
+		}
+		this.paint();
+	}
+
+	/** Something may have changed a file or a ref. */
+	touched(): void {
+		if (!this.shown || this.git.timer) return;
+		const wait = Math.max(SETTLE_MS, this.git.next - Date.now());
+		this.git.timer = setTimeout(() => {
+			this.git.timer = undefined;
+			void this.look();
+		}, wait).unref();
+	}
+
+	private async look(): Promise<void> {
+		const { ctx } = this;
+		if (!ctx) return;
+		const began = Date.now();
+		try {
+			this.view.git = await this.host.core.call("workspace.status", { cwd: ctx.cwd });
+		} catch {
+			this.view.git = undefined;
+		}
+		// Where this is slow it takes a tenth of the time at most.
+		this.git.next = Date.now() + 10 * (Date.now() - began);
+		this.paint();
+	}
+
+	listen(pi: ExtensionAPI): void {
+		const doing = (text?: string) => {
+			this.view.doing = text ? { text, at: Date.now() / 1000 } : undefined;
+			this.paint();
+		};
+		const tools = new Map<string, string>();
+		pi.on("before_agent_start", (event) => {
+			if (event.messageType !== "custom") {
+				this.view.objective = event.prompt;
+				this.asked = Date.now() / 1000;
+			}
+			doing("thinking");
+		});
+		pi.on("tool_execution_start", (event) => {
+			const args = event.args as { command?: unknown; path?: unknown; task?: unknown } | undefined;
+			const about = [args?.command, args?.path, args?.task].find((a) => typeof a === "string") ?? "";
+			tools.set(event.toolCallId, `${event.toolName} ${about}`.slice(0, 300));
+			doing(tools.get(event.toolCallId));
+		});
+		pi.on("tool_execution_end", (event) => {
+			tools.delete(event.toolCallId);
+			doing([...tools.values()].at(-1) ?? "thinking");
+			if (!["read", "grep", "find", "ls"].includes(event.toolName)) this.touched();
+		});
+		pi.on("agent_settled", () => {
+			tools.clear();
+			doing();
+			void this.limits();
+			this.touched();
+		});
+		pi.on("user_bash", () => {
+			setTimeout(() => this.touched(), 2000).unref();
+			return undefined;
+		});
+		const waiting = "a question waits for your answer";
+		pi.on("ui_prompt_start", (event) => {
+			if (event.kind !== "custom" && !this.view.attention.includes(waiting)) this.view.attention.push(waiting);
+			this.paint();
+		});
+		pi.on("ui_prompt_end", () => {
+			this.view.attention = this.view.attention.filter((text) => text !== waiting);
+			this.paint();
+		});
+		pi.on("model_select", () => void this.main());
+		pi.on("thinking_level_select", () => void this.main());
+	}
+}

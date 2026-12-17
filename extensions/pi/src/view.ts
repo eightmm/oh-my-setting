@@ -1,0 +1,249 @@
+// What the HUD shows, as lines of text. Nothing here reads or starts anything:
+// the same state gives the lines above the editor and the side pane.
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { clean, left, seconds, until, who } from "./format.ts";
+import { type GitState, isLive, type Provider, type Run } from "./protocol.ts";
+
+export type Paint = Pick<Theme, "fg" | "bold">;
+type Window = NonNullable<Provider["quota"]>["windows"][number];
+
+export interface View {
+	cwd: string;
+	git?: GitState;
+	model?: string;
+	effort?: string;
+	/** Who pays for Pi's own model. */
+	billing?: { text: string; ok: boolean };
+	context?: { percent: number | null; window: number };
+	/** Seconds since the epoch. */
+	since: number;
+	objective?: string;
+	/** What the main agent does now, and since when. */
+	doing?: { text: string; at: number };
+	providers?: Provider[];
+	/** Accounts the user switched to. */
+	using: string[];
+	runs: Run[];
+	/** Things only the user can settle. */
+	attention: string[];
+	problem?: string;
+}
+
+const BAR = 5;
+const GAP = "   ";
+/** Older readings say how old they are, in seconds. */
+const OLD = 1800;
+/** Below this width every line costs more than it tells. */
+export const NARROW = 80;
+
+/** Icons differ in shape too, so nothing rests on colour alone. */
+export const ICONS: Record<Run["status"], [string, "accent" | "success" | "error" | "warning" | "muted"]> = {
+	queued: ["○", "muted"],
+	running: ["●", "accent"],
+	succeeded: ["✓", "success"],
+	failed: ["✗", "error"],
+	timed_out: ["⏱", "warning"],
+	cancelled: ["■", "warning"],
+	interrupted: ["!", "warning"],
+};
+
+/** Untrusted text as a single line. */
+const flat = (text: string): string => clean(text).replace(/\s+/g, " ").trim();
+
+/** Cuts the middle out: the ends of branch and model names tell them apart. */
+export function middle(text: string, max: number): string {
+	const wide = visibleWidth(text);
+	if (wide <= max) return text;
+	const head = Math.ceil((max - 1) / 2);
+	const tail = Math.max(0, max - 1 - head);
+	return `${sliceByColumn(text, 0, head, true)}…${sliceByColumn(text, wide - tail, tail, true)}`;
+}
+
+export function span(total: number): string {
+	const s = Math.max(0, Math.round(total));
+	if (s < 60) return `${s}s`;
+	const minutes = Math.floor(s / 60);
+	return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+/** All windows of a plan, or the fullest one of each model group. */
+function shown(windows: Window[]): Window[] {
+	const groups = new Map<string, Window>();
+	for (const w of windows) {
+		const key = w.group ?? w.id;
+		const seen = groups.get(key);
+		if (!seen || w.used_percent > seen.used_percent) groups.set(key, w);
+	}
+	return [...groups.values()];
+}
+
+function meter(w: Window, theme: Paint, now: number, bar: boolean): string {
+	// After its reset a window says nothing until the next reading.
+	if (w.resets_at && w.resets_at <= now) return theme.fg("muted", `${w.id} was reset`);
+	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
+	const color = rest <= 10 ? "error" : rest <= 30 ? "warning" : "success";
+	const full = Math.min(BAR, Math.max(rest > 0 ? 1 : 0, Math.round((rest / 100) * BAR)));
+	const blocks = bar ? `${theme.fg(color, "█".repeat(full))}${theme.fg("dim", "░".repeat(BAR - full))} ` : "";
+	return `${blocks}${theme.fg(color, `${rest <= 10 ? "!" : ""}${left(w.used_percent)}`)} ${theme.fg("muted", `${w.id}${until(w.resets_at, now)}`)}`;
+}
+
+/** What is left of one account's plan, in parts that may go on lines of their own; `one` gives the tightest window. */
+export function quota(p: Provider, theme: Paint, now: number, bar = true, used = false, one = false): string[] {
+	const name = theme.bold(p.id) + (used ? theme.fg("accent", " in use") : "");
+	const only = (color: "warning" | "muted", text: string) => [name, theme.fg(color, text)];
+	if (p.auth === "required") return only("warning", "login required");
+	if (p.billing === "metered") return only("warning", "paid API");
+	if (!p.quota) return only("muted", p.provider === "pi" ? "reports no limits" : "limits unknown");
+	const age = now - p.quota.observed_at;
+	const old = age > OLD ? [theme.fg("muted", `read ${age < 5400 ? `${Math.round(age / 60)}m` : `${Math.round(age / 3600)}h`} ago`)] : [];
+	let windows = shown(p.quota.windows);
+	if (one) windows = windows.sort((a, b) => b.used_percent - a.used_percent).slice(0, 1);
+	return [name, ...windows.map((w) => meter(w, theme, now, bar)), ...old];
+}
+
+/** Uncommitted work and the distance to the upstream; nothing when all is even. */
+export function work(git: GitState | undefined, theme: Paint): string {
+	if (!git?.name) return "";
+	const out = [];
+	if (git.conflicts) out.push(theme.fg("error", `✗ ${git.conflicts} in conflict`));
+	const files = git.changed + git.untracked;
+	if (files) out.push(theme.fg("warning", `±${files} ${files === 1 ? "file" : "files"}`));
+	if (git.added || git.deleted) out.push(`${theme.fg("success", `+${git.added}`)} ${theme.fg("error", `−${git.deleted}`)}`);
+	if (git.staged) out.push(theme.fg("muted", `${git.staged} staged`));
+	if (git.ahead) out.push(theme.fg("accent", `↑${git.ahead}`));
+	if (git.behind) out.push(theme.fg("warning", `↓${git.behind}`));
+	return out.join(" ");
+}
+
+const branch = (git: GitState) => git.branch ?? `detached ${git.commit ?? ""}`;
+
+function context(view: View): string {
+	if (!view.context) return "";
+	const { percent, window } = view.context;
+	return `ctx ${percent === null ? "?" : `${Math.round(percent)}%`} used of ${Math.round(window / 1000)}k`;
+}
+
+function agent(run: Run, theme: Paint, now: number): string {
+	const [icon, color] = ICONS[run.status];
+	return `${theme.fg(color, icon)} ${run.action} ${flat(run.provider ?? "…")} ${theme.fg("muted", span(seconds(run, now)))}`;
+}
+
+const note = (run: Run): string => clean((isLive(run) ? run.activity : run.error?.kind) ?? "").split("\n", 1)[0] ?? "";
+
+/** Puts parts side by side as long as they fit, and counts those that found no line. */
+function flow(parts: string[], width: number, max = Number.POSITIVE_INFINITY): string[] {
+	const lines: string[] = [];
+	const all = parts.filter(Boolean);
+	for (const [at, part] of all.entries()) {
+		const last = lines.at(-1);
+		if (last !== undefined && visibleWidth(last) + GAP.length + visibleWidth(part) <= width) {
+			lines[lines.length - 1] = last + GAP + part;
+		} else if (lines.length < max) lines.push(part);
+		else {
+			const more = ` +${all.length - at} more`;
+			lines[lines.length - 1] = truncateToWidth(last ?? "", width - more.length, "…") + more;
+			break;
+		}
+	}
+	return lines;
+}
+
+/** The share left of an account's tightest window; unknown sorts last. */
+const tightest = (p: Provider) => 100 - Math.max(-1, ...(p.quota?.windows ?? []).map((w) => w.used_percent));
+
+/**
+ * Lines above the editor. Pi's footer below it already has path, branch, model
+ * and context. Two lines at most on a narrow screen, four on any.
+ */
+export function compact(view: View, theme: Paint, width: number, now: number, minimal = false): string[] {
+	const narrow = width < NARROW;
+	const alerts = view.attention.map((text) => theme.fg("error", `! ${flat(text)}`));
+	const running = view.runs.map((run) => {
+		const about = !narrow && view.runs.length < 3 && note(run);
+		return agent(run, theme, now) + (about ? theme.fg("dim", ` ${truncateToWidth(about, 40, "…")}`) : "");
+	});
+	// Without limits or a problem there is nothing to say here.
+	const telling = (view.providers ?? []).filter((p) => p.program && (p.provider !== "pi" || p.quota || p.auth === "required"));
+	const name = (p: Provider) => quota(p, theme, now, !narrow, view.using.includes(p.id), narrow).join(" ");
+	const sorted = narrow ? [...telling].sort((a, b) => tightest(a) - tightest(b)) : telling;
+	let limits = sorted.map(name);
+	if (!view.providers) limits = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];
+	else if (limits.length) limits[0] = `${theme.fg("muted", "left")} ${limits[0]}`;
+	const changes = work(view.git, theme);
+	let lines: string[];
+	if (minimal || narrow) {
+		const live = view.runs.filter(isLive).length;
+		const busy = live > 2 || (minimal && live) ? [theme.fg("accent", `● ${live} running`)] : minimal ? [] : running;
+		const first = [...alerts, ...busy, changes];
+		lines = minimal ? flow([...first, ...limits], width, 1) : [...flow(first, width, 1), ...flow(limits, width, 1)];
+	} else {
+		const most = alerts.length ? 1 : 2;
+		lines = [...alerts.slice(0, 1), ...flow([changes, ...running], width, most), ...flow(limits, width, 4 - most - alerts.slice(0, 1).length)];
+	}
+	return lines.map((line) => truncateToWidth(line, width));
+}
+
+/** The side pane, most important first, because a low terminal cuts off its end. */
+export function column(view: View, theme: Paint, width: number, height: number, now: number): string[] {
+	const inner = width - 2;
+	const out: string[] = [];
+	const title = (text: string, extra = "") => out.push("", `${theme.fg("accent", theme.bold(text))}${theme.fg("muted", extra)}`);
+	const wrap = (text: string, max: number) => {
+		const all = wrapTextWithAnsi(text, inner);
+		const some = all.slice(0, max);
+		if (all.length > max) some.push(`${truncateToWidth(some.pop() ?? "", inner - 1, "")}…`);
+		out.push(...some);
+	};
+
+	const { git } = view;
+	out.push(theme.bold(middle(git?.name ?? flat(view.cwd.split("/").pop() || "/"), inner)));
+	if (git?.name) {
+		out.push(`${theme.fg("accent", middle(branch(git), inner - 11))} ${theme.fg("muted", git.branch ? (git.commit ?? "no commit") : "")}`);
+		if (git.linked) out.push(theme.fg("muted", "linked worktree"));
+		for (const line of flow(work(git, theme).split(/ (?=\D*[±↑↓]|\S*\d+ staged)/), inner)) out.push(line);
+	} else out.push(theme.fg("muted", git ? "not a Git repository" : "…"));
+
+	if (view.attention.length) {
+		title("needs you");
+		for (const text of view.attention.slice(0, 3)) wrap(theme.fg("error", `! ${flat(text)}`), 3);
+	}
+
+	title("main", ` ${span(now - view.since)}`);
+	if (view.model) out.push(`${middle(view.model, inner - 8)}${view.effort ? theme.fg("muted", ` ${view.effort}`) : ""}`);
+	if (view.billing) wrap(theme.fg(view.billing.ok ? "muted" : "error", view.billing.text), 2);
+	if (view.context) out.push(context(view));
+
+	title("left of each plan");
+	if (!view.providers) wrap(theme.fg("muted", flat(view.problem ?? "loading…")), 2);
+	for (const p of view.providers ?? []) {
+		if (!p.program) continue;
+		const [name = "", ...rest] = quota(p, theme, now, true, view.using.includes(p.id));
+		const pad = " ".repeat(Math.max(1, 8 - visibleWidth(name)));
+		// The first limit stands beside the name, further ones below it.
+		rest.forEach((part, at) => {
+			const beside = at === 0 && visibleWidth(name + pad + part) <= inner;
+			if (at === 0 && !beside) out.push(name);
+			const indent = " ".repeat(visibleWidth(part) + 8 <= inner ? 8 : 2);
+			out.push(beside ? name + pad + part : indent + part);
+		});
+	}
+
+	if (view.objective || view.doing) {
+		title("now", view.doing ? ` ${span(now - view.doing.at)}` : "");
+		if (view.objective) wrap(flat(view.objective), 3);
+		if (view.doing) wrap(theme.fg("muted", flat(view.doing.text)), 2);
+	}
+
+	if (view.runs.length) {
+		const live = view.runs.filter(isLive).length;
+		title("agents", live ? ` ${live} running` : "");
+		for (const run of view.runs.slice(0, 8)) {
+			out.push(agent(run, theme, now));
+			const about = [run.model && who(run).split(" ").slice(1).join(" "), note(run)].filter(Boolean).join(" · ");
+			if (about) out.push(theme.fg("dim", `  ${flat(about)}`));
+		}
+	}
+	if (out.length > height) out.splice(height - 1, Number.POSITIVE_INFINITY, theme.fg("muted", "… /oms shows the rest"));
+	return out.map((line) => ` ${truncateToWidth(line, inner)}`);
+}

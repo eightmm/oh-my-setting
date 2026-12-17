@@ -5,6 +5,7 @@ import { type Component, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { isLive, type Run } from "./protocol.ts";
+import { ICONS } from "./view.ts";
 
 export const TABS = ["agents", "providers", "models"] as const;
 export type Tab = (typeof TABS)[number];
@@ -19,16 +20,6 @@ export interface HubHost {
 	redraw(): void;
 	done(): void;
 }
-
-const ICONS: Record<Run["status"], [string, "accent" | "success" | "error" | "warning" | "muted"]> = {
-	queued: ["○", "muted"],
-	running: ["●", "accent"],
-	succeeded: ["✓", "success"],
-	failed: ["✗", "error"],
-	timed_out: ["⏱", "warning"],
-	cancelled: ["■", "warning"],
-	interrupted: ["!", "warning"],
-};
 
 export class Hub implements Component {
 	private readonly host: HubHost;

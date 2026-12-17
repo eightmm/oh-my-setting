@@ -120,7 +120,7 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 run("commands answer without a TUI", async (r) => {
 	for (const args of ["", "quota", "models", "doctor", "nonsense"]) await r.command(args);
 	assert.match(r.notes[0] ?? "", /No agents/);
-	assert.match(r.notes[1] ?? "", /codex: logged in, subscription \(pro\), used weekly 10%/);
+	assert.match(r.notes[1] ?? "", /codex: logged in, subscription \(pro\), left weekly 90%/);
 	assert.match(r.notes[2] ?? "", /\[low medium high\]: gpt-9-astra, gpt-9-sol\n/);
 	assert.match(r.notes[4] ?? "", /Unknown: \/oms nonsense/);
 	assert.deepEqual(r.calls(), []);
@@ -261,3 +261,107 @@ run("a review can cover commits and says when there is nothing to see", async (r
 	await assert.rejects(r.tool("oms_delegate", { action: "review", task: "x", base: "--output=/tmp/x" }), /not a commit or branch/);
 	await assert.rejects(r.tool("oms_delegate", { action: "ask", task: "x", base: main }), /belongs to a review/);
 });
+
+/** What Pi gives a TUI: a widget slot, a theme and the context share. */
+function tui(r: Rig) {
+	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+	const seen: { widget?: { render(width: number): string[] }; keys: string[] } = { keys: [] };
+	r.ctx.mode = "tui";
+	r.ctx.ui.theme = theme;
+	r.ctx.thinkingLevel = "high";
+	r.ctx.getContextUsage = () => ({ percent: 12, contextWindow: 200_000 });
+	r.ctx.ui.setWidget = (key: string, make?: (tui: object, theme: object) => typeof seen.widget) => {
+		seen.keys.push(key);
+		seen.widget = make?.({ requestRender() {} }, theme);
+	};
+	const render = (width = 200) => seen.widget?.render(width) ?? [];
+	return { seen, render, text: (width = 200) => render(width).join("\n"), up: () => seen.widget !== undefined };
+}
+
+run("the HUD is up from the start, can be switched and asks no model", async (r) => {
+	const { seen, render, text, up } = tui(r);
+	await r.emit("session_start");
+	await until("the widget", up);
+	await until("limits", () => /codex.*90%/.test(text()));
+	assert.match(text(), /left /);
+
+	await r.command("hud off");
+	assert.equal(up(), false);
+	await r.command("hud compact");
+	assert.equal(up(), true);
+	assert.match(text(), /codex.*90%/, "what was known stays");
+	await r.command("hud minimal");
+	assert.equal(render().length, 1);
+
+	await r.command("hud sidebar");
+	assert.match(r.notes.at(-1) ?? "", /needs tmux/, "without tmux the lines stay");
+	assert.equal(up(), true);
+	for (const bad of ["hud nonsense", "hud"]) {
+		await r.command(bad);
+		assert.match(r.notes.at(-1) ?? "", new RegExp(`Unknown: /oms ${bad}\\..*hud auto\\|compact\\|minimal\\|sidebar\\|off`));
+	}
+	assert.deepEqual([...new Set(seen.keys)], ["oms-hud"]);
+	assert.deepEqual(r.calls(), []);
+	assert.deepEqual(r.messages, []);
+});
+
+run("the HUD shows a live run, keeps a failure until the next prompt and never speaks to the model", async (r) => {
+	const { text, up } = tui(r);
+	await r.emit("session_start");
+	await until("the widget", up);
+
+	await r.tool("oms_delegate", { action: "ask", task: "x FAKE=gate", provider: "claude", background: true });
+	await until("the run on screen", () => /● ask claude/.test(text()));
+	writeFileSync(join(r.home, "open"), "");
+	await until("its end", () => r.messages.length === 1);
+	await until("the run gone from the live part", () => !text().includes("● ask claude"));
+	assert.match(text(), /✓ ask claude/, "a finished run stays for a minute");
+
+	const before = r.messages.length;
+	await r.tool("oms_delegate", { action: "ask", task: "FAKE=crash", provider: "claude" });
+	await until("the failure", () => /✗ ask claude/.test(text()));
+	// Every event the HUD listens to, in the order of a turn.
+	await r.emit("before_agent_start", { prompt: "한글로 된 목표 🚀", messageType: "user" });
+	assert.doesNotMatch(text(), /✗ ask claude/, "a failure is seen until the user speaks again");
+	await r.emit("tool_execution_start", { toolCallId: "t1", toolName: "bash", args: { command: "npm test" } });
+	await r.emit("tool_execution_end", { toolCallId: "t1", toolName: "bash" });
+	await r.emit("ui_prompt_start", { kind: "confirm" });
+	await r.emit("ui_prompt_end", {});
+	await r.emit("model_select", {});
+	await r.emit("thinking_level_select", {});
+	await r.emit("agent_settled", {});
+	await r.emit("user_bash", {});
+	assert.equal(r.messages.length, before, "no HUD event sends a message or a prompt");
+	assert.deepEqual(r.calls().filter((c) => !c.startsWith("claude")), [], "and asks no model of its own");
+});
+
+run("the HUD waits for a question and says so", async (r) => {
+	const { text, up } = tui(r);
+	await r.emit("session_start");
+	await until("the widget", up);
+	await r.emit("ui_prompt_start", { kind: "confirm" });
+	assert.match(text(), /^! a question waits for your answer/m);
+	await r.emit("ui_prompt_end", {});
+	assert.doesNotMatch(text(), /a question waits/);
+});
+
+for (const mode of ["print", "json"]) {
+	run(`in ${mode} mode the HUD registers no widget and starts no core`, async (r) => {
+		const widgets: string[] = [];
+		r.ctx.mode = mode;
+		r.ctx.ui.setWidget = (key: string) => widgets.push(key);
+		const marker = join(r.home, "core-started");
+		// The core is the program the extension runs; a wrapper that leaves a mark shows any start.
+		writeFileSync(join(r.home, "wrapper"), `#!/bin/sh\n: >'${marker}'\nexec '${process.env.OMS_V2_BIN}' "$@"\n`, { mode: 0o755 });
+		process.env.OMS_V2_BIN = join(r.home, "wrapper");
+		await r.emit("session_start");
+		await r.emit("before_agent_start", { prompt: "go", messageType: "user" });
+		await r.emit("tool_execution_start", { toolCallId: "t", toolName: "bash", args: { command: "ls" } });
+		await r.emit("agent_settled", {});
+		await r.command("hud compact");
+		await new Promise((resolve) => setTimeout(resolve, 600));
+		assert.deepEqual(widgets, [], "a widget slot is touched only in a TUI");
+		assert.equal(existsSync(marker), false, "the HUD alone starts no core");
+		assert.deepEqual(r.messages, []);
+	});
+}

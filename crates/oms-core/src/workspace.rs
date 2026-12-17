@@ -238,9 +238,10 @@ pub async fn overview(cwd: &Path) -> Result<Overview> {
                     seen.branch = Some(name.into());
                 }
                 (Some("branch.ab"), Some(ahead)) => {
-                    let count = |n: &str| n[1..].parse().ok();
-                    seen.ahead = count(ahead);
-                    seen.behind = words.next().and_then(count);
+                    // Signed, as in `+1 -2`.
+                    seen.ahead = ahead.strip_prefix('+').and_then(|n| n.parse().ok());
+                    let behind = words.next().and_then(|n| n.strip_prefix('-'));
+                    seen.behind = behind.and_then(|n| n.parse().ok());
                 }
                 _ => {}
             },

@@ -5,6 +5,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import type { HudMode } from "./hud.ts";
 import { type MainPolicy, type Methods, type Notice, PROTOCOL_VERSION } from "./protocol.ts";
 
 const MAX_BUFFER = 32 * 1024 * 1024;
@@ -28,6 +29,7 @@ interface Connection {
 	pending: Map<number, Pending>;
 	ended: Promise<void>;
 	policy: MainPolicy;
+	hud: HudMode;
 }
 
 /** What applies while no core has answered. */
@@ -83,6 +85,16 @@ export class Core {
 		}
 	}
 
+	/** How the user wants the HUD, from the settings. */
+	async hud(): Promise<HudMode> {
+		try {
+			this.connecting ??= this.connect();
+			return (await this.connecting).hud;
+		} catch {
+			return "auto";
+		}
+	}
+
 	/** Ends the child, which cancels its workers. It finishes that on its own. */
 	async close(): Promise<void> {
 		this.closed = true;
@@ -133,7 +145,7 @@ export class Core {
 		);
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
-		const connection: Connection = { child, pending, ended, policy: STRICT };
+		const connection: Connection = { child, pending, ended, policy: STRICT, hud: "auto" };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
 			client: "oms-v2-pi",
@@ -146,8 +158,9 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered } = reply as { main_policy?: MainPolicy; recovered?: number };
+			const { main_policy, recovered, hud } = reply as { main_policy?: MainPolicy; recovered?: number; hud?: HudMode };
 			connection.policy = main_policy ?? STRICT;
+			connection.hud = hud ?? "auto";
 			if (recovered) this.options.onRecovered(recovered);
 		} catch (error) {
 			end("the OMS core was not usable");

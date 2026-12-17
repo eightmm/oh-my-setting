@@ -34,12 +34,17 @@ Ask in plain words: "have another model review this", "check this claim with
 Codex in the background". The model decides when that is worth it; nothing is
 planned, reviewed or delegated automatically.
 
+What you need to know stays in view: uncommitted work, what is **left** of each
+plan, running agents and whatever waits for you. `auto` shows it in a side pane when
+`oms-v2` runs in tmux and the window has 140 columns, else in one to four lines
+above the input. Close the pane like any tmux pane; Pi goes on.
+
 | | |
 |---|---|
 | `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, cancel |
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
-| `/oms usage off` | hide the usage panel above the input (on by default) |
+| `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
 | `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
 
 ## On the command line

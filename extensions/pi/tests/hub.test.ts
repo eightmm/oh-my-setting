@@ -137,7 +137,7 @@ test("limits and models are fetched once, on demand", async () => {
 	await h.settle();
 	assert.match(h.text(), /No agents yet/);
 	await h.press(TAB as string);
-	assert.match(h.text(), /kiro: logged in, subscription \(kiro pro\), used monthly 3%, credits unknown, plan used up[^]*#0a1b2c3d[^]*a note/);
+	assert.match(h.text(), /kiro: logged in, subscription \(kiro pro\), left monthly 96%, credits unknown, plan used up[^]*#0a1b2c3d[^]*a note/);
 	await h.press(TAB as string);
 	assert.match(h.text(), /\[low\] 272k: m1/);
 	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);
