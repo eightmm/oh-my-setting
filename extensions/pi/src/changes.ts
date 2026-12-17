@@ -206,7 +206,7 @@ function line(entry: Change, session: string): string {
 	const notes = [
 		entry.session === session ? "" : "another session",
 		others.length ? `changed by a command, or by the user meanwhile: ${names(others, others.length, FEW)}` : "",
-		entry.left_out.length ? `cannot be undone, not tracked here: ${entry.left_out.slice(0, FEW).join(", ")}` : "",
+		entry.left_out.length ? `cannot be undone, or not in full: ${entry.left_out.slice(0, FEW).join(", ")}` : "",
 		entry.gone ? "too old to undo" : "",
 	].filter(Boolean);
 	const files = entry.total ? names(entry.files, entry.total, FEW) : "no tracked file";
@@ -221,7 +221,7 @@ function about(of: Pick<Methods["history.show"][1], "files" | "total" | "left_ou
 	return [
 		`Files of ${id}: ${of.total ? names(of.files, of.total, MANY) : "none"}`,
 		...(others.length ? [`Changed by a command, or by the user meanwhile: ${names(others, others.length, MANY)}`] : []),
-		...(of.left_out.length ? [`Not covered, because Git does not track them here: ${clean(of.left_out.join(", "))}`] : []),
+		...(of.left_out.length ? [`Not covered, or not in full, because Git ignores them or converts what is written: ${clean(of.left_out.join(", "))}`] : []),
 	];
 }
 
@@ -235,7 +235,10 @@ function verdict(trial: Methods["history.undo"][1], forward: boolean): string {
 function outcome(done: Methods["history.undo"][1], id: string, forward: boolean): string {
 	if (done.entry) {
 		const past = forward ? "Applied" : "Undone";
-		return [`${past}, recorded as ${done.entry.id}; undo that to go back.`, ...about({ ...done, files: done.entry.files }, id)].join("\n");
+		const reset = done.new_modes.length
+			? [`Now with the permissions of a new file, as are their directories: ${clean(done.new_modes.join(", "))}. Tell the user if one may have been private.`]
+			: [];
+		return [`${past}, recorded as ${done.entry.id}; undo that to go back.`, ...about({ ...done, files: done.entry.files }, id), ...reset].join("\n");
 	}
 	if (done.already) return `Nothing was changed. ${verdict(done, forward)}`;
 	return (

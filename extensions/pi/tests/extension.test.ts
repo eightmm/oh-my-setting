@@ -725,7 +725,7 @@ run("one turn is undone by itself, found by its request, and brought back", asyn
 		['c "undo the speedup": c.txt +1 -0', 'c undo of c "make it faster": a.txt +1 -1, lock +0 -1', 'c "undo the speedup": b.txt +1 -0'],
 	);
 	const redo = /recorded as (c\w+)/.exec(undone)?.[1];
-	assert.match(body(await r.tool("oms_changes", { id: redo, undo: true })), /^Undone/);
+	assert.match(body(await r.tool("oms_changes", { id: redo, undo: true })), /^Undone[^]*\nNow with the permissions of a new file, as are their directories: lock\. /);
 	assert.match(readFileSync(path, "utf8"), /\nfive\n/);
 	assert.match(body(await r.tool("oms_changes", { id: redo, undo: true })), /Nothing was changed\. The files do not have this change/);
 	edit("five", "six")();

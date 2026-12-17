@@ -193,7 +193,7 @@ export interface Methods {
 	"history.show": [{ cwd: string; id: string; files?: string[] }, Pick<Change, "files" | "total" | "left_out"> & { text: string }];
 	"history.undo": [
 		{ cwd: string; id: string; files?: string[]; forward?: boolean; dry_run?: boolean; session?: string },
-		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean },
+		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 }
