@@ -64,7 +64,7 @@ export interface Provider {
 	account: string | null;
 	state: "available" | "quota_stale" | "quota_unknown" | "exhausted" | "metered" | "unknown";
 	billing: "subscription" | "metered" | "unknown";
-	models: { id: string; efforts: string[]; default_effort: string | null; quota_group: string | null }[];
+	models: { id: string; efforts: string[]; default_effort: string | null; quota_group: string | null; context_window: number | null }[];
 	models_source: string;
 	quota: {
 		windows: { id: string; group: string | null; used_percent: number; resets_at: number | null }[];

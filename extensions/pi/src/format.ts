@@ -92,7 +92,13 @@ export function until(at: number | null, now: number): string {
 }
 
 export const models = (p: Provider): string =>
-	[`${p.id}:`, ...p.models.map((m) => `  ${m.id}${m.efforts.length ? ` [${m.efforts.join(" ")}]` : ""}`)].join("\n");
+	[
+		`${p.id}:`,
+		...p.models.map((m) => {
+			const size = m.context_window ? ` ${Math.round(m.context_window / 1000)}k` : "";
+			return `  ${m.id}${m.efforts.length ? ` [${m.efforts.join(" ")}]` : ""}${size}`;
+		}),
+	].join("\n");
 
 export function footer(live: Run[]): string | undefined {
 	const [run] = live;

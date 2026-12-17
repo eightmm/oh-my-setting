@@ -11,7 +11,7 @@ the run while its shell tool was working and looked for survivors.
 | Picked automatically | yes | yes | yes | no | no |
 | Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only |
 | Write run | yes | yes | yes | no | no |
-| Models from | `debug models` | control stream | `models` | `--list-models` | `--list-models` |
+| Models from | `debug models` | control stream | `models` | `--list-models` | RPC `get_available_models` |
 | Limits from | app server | control stream, no prompt; else the last run | `usage` | `/usage` | nowhere |
 | Live: read-only | yes | yes | yes | yes | yes |
 | Live: write, escape blocked | yes | yes | yes | – | – |
@@ -84,6 +84,33 @@ without this extension, calls other extensions make on their own, and credits a
 plan may spend by itself. Name a provider in `allow_main_providers` to use it
 anyway; workers stay on subscriptions.
 
+## How one is chosen
+
+A provider or model you name is used or refused, never replaced. Otherwise the
+first one in `order` that can do the job is taken, moved down or up by what can
+be observed:
+
+1. failed twice in the last ten minutes: last
+2. for opinions, reviews and checks, same vendor as the main model: later
+3. little of its plan left: later, from 90% used, or from 70% for work that is
+   not `deep`
+4. at least half left in a window that resets within the hour: earlier, also not
+   for `deep` work, because what is left expires
+
+The run's route records these reasons and why others were skipped. Small tasks
+need no worker at all; the tool text tells the main model so.
+
+agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
+exists, but Google ranks it beside Neon, not above it, both draw on the same
+quota, and it has no `xhigh`. Name it if you want it.
+
+Efforts come from each CLI's own catalog, per model. An effort a model lacks is
+an error. Pi would lower it silently, so OMS asks Pi for its model map first.
+
+Places are file locks that the kernel frees when a session ends or dies, so a
+crash leaves none behind. A run that finds all of them taken waits and says so;
+nothing decides who is next.
+
 ## Settings
 
 `~/.config/oms-v2/config.toml`, all optional; these are the defaults:
@@ -104,7 +131,9 @@ overage_margin_percent = 2.0
 recheck_secs = 60                   # limits during a run, where the stream lacks them
 
 [limits]
-max_parallel_workers = 3            # per core process
+max_parallel_workers = 3            # per Pi session
+max_global_workers = 6              # over all sessions of this user
+max_provider_workers = 3            # over all sessions, for one provider
 max_nested_depth = 1
 max_fallbacks = 2
 timeout_secs = 1800
@@ -114,7 +143,7 @@ keep_runs = 200
 fast = ["hydrogen"]
 balanced = ["neon"]
 deep = ["neon"]
-exclude = ["argon"]                 # never automatic, still usable by name
+exclude = ["argon", "orchestrator"]                 # never automatic, still usable by name
 ```
 
 A repository can only narrow this, in `.oms-v2.toml`:

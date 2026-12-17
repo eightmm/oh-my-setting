@@ -42,6 +42,12 @@ pub fn events(row: &Value) -> Vec<Event> {
                 "agent_message" if done => vec![Event::Text(text(item, "text").into())],
                 // The wrapper item repeats the command it runs.
                 "agent_message" | "reasoning" | "todo_list" | "tool_call" => vec![],
+                // `model rerouted: A -> B (reason)`
+                "error" if text(item, "message").starts_with("model rerouted: ") => {
+                    let to = text(item, "message").split_once(" -> ");
+                    let to = to.and_then(|(_, rest)| rest.split_whitespace().next());
+                    to.map(|m| Event::Served(m.into())).into_iter().collect()
+                }
                 kind => {
                     let failed = matches!(text(item, "status"), "failed" | "declined");
                     if done && !failed {
@@ -105,6 +111,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
                         .and_then(Value::as_str)
                         .map(Into::into),
                     quota_group: Some(text(m, "slug").into()),
+                    context_window: m.get("context_window").and_then(Value::as_u64),
                 })
                 .collect();
         }

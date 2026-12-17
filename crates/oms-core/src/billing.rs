@@ -103,6 +103,16 @@ pub fn ignored_metered_env(vars: impl Iterator<Item = String>) -> Vec<String> {
     found
 }
 
+/// A time left, as `40m`, `5h` or `3d`.
+pub fn span(seconds: i64) -> String {
+    let minutes = (seconds.max(0) + 30) / 60;
+    match minutes {
+        ..60 => format!("{minutes}m"),
+        60..2880 => format!("{}h", (minutes + 30) / 60),
+        _ => format!("{}d", (minutes + 720) / 1440),
+    }
+}
+
 /// Usage only rises until a reset, so an old reading can prove a full plan but
 /// not one with something left.
 const FRESH: i64 = 1800;
@@ -189,8 +199,12 @@ pub fn admit(cfg: &Config, status: &Status, model: &ModelInfo, fallback: bool) -
         return Err(Failure::new(
             FailureKind::QuotaExhausted,
             format!(
-                "{id} {} window is {:.1}% used{detail}",
-                window.id, window.used_percent
+                "{id} {} window is {:.1}% used{}{detail}",
+                window.id,
+                window.used_percent,
+                window.resets_at.map_or(String::new(), |t| {
+                    format!(" and resets in {}", span(t - crate::now()))
+                })
             ),
         ));
     }

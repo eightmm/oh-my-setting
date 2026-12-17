@@ -82,7 +82,7 @@ impl Rig {
             "claude -p",
             "agy --input-format",
             "kiro-cli chat --v3",
-            "pi --mode",
+            "pi --mode json",
         ];
         calls
             .lines()

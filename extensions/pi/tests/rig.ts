@@ -77,7 +77,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 		calls() {
 			try {
 				const lines = readFileSync(join(home, "calls"), "utf8").split("\n");
-				return lines.filter((l) => /^(codex exec|claude -p|agy --input|kiro-cli chat --v3|pi --mode)/.test(l));
+				return lines.filter((l) => /^(codex exec|claude -p|agy --input|kiro-cli chat --v3|pi --mode json)/.test(l));
 			} catch {
 				return [];
 			}

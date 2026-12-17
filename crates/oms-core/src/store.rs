@@ -47,7 +47,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 impl Store {
     pub fn open(state: &Path) -> Result<Self> {
-        for dir in ["runs", "worktrees"] {
+        for dir in ["runs", "worktrees", "slots"] {
             private_dir(&state.join(dir))?;
         }
         Ok(Self { root: state.into() })
@@ -139,15 +139,30 @@ impl Store {
         Ok(runs)
     }
 
+    /// One of `count` places that all cores of this user share, or None while
+    /// every one is taken. Like the lock below it ends with its process.
+    pub fn slot(&self, name: &str, count: usize) -> Result<Option<fs::File>> {
+        for at in 0..count.clamp(1, 64) {
+            if let Some(file) = self.lock(&format!("slots/{name}-{at}"))? {
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
+    }
+
     /// Held until the returned file is dropped; None when another process
     /// holds it. The kernel releases it if that process dies.
     pub fn claim_recovery(&self) -> Result<Option<fs::File>> {
+        self.lock("recovery.lock")
+    }
+
+    fn lock(&self, name: &str) -> Result<Option<fs::File>> {
         let file = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(self.root.join("recovery.lock"))?;
+            .open(self.root.join(name))?;
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),
             Err(fs::TryLockError::WouldBlock) => Ok(None),

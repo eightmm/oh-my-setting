@@ -18,6 +18,14 @@ use std::{
 };
 use tokio::signal::unix::{SignalKind, signal};
 
+/// Like `println!`, but a reader that has gone away, as with `| head`, is no panic.
+macro_rules! say {
+    ($($text:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($text)*);
+    }};
+}
+
 #[derive(Parser)]
 #[command(
     name = "oms-v2",
@@ -191,7 +199,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
     }
     let manager = Manager::open(None)?;
     manager.recover().await?;
-    let show = |value: serde_json::Value| println!("{value:#}");
+    let show = |value: serde_json::Value| say!("{value:#}");
     match command {
         Command::Serve => unreachable!("handled above"),
         Command::Status | Command::Doctor => {
@@ -206,10 +214,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             for p in &providers {
-                println!("{}", provider_line(p));
+                say!("{}", provider_line(p));
                 if full {
                     if let Some(path) = &p.program {
-                        println!(
+                        say!(
                             "         {} ({})",
                             path.display(),
                             p.version.as_deref().unwrap_or("?")
@@ -218,13 +226,13 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                     let home = manager.cfg.provider(&p.id).home;
                     let home = home.map(|h| format!(" from {}", h.display()));
                     if let Some(account) = &p.account {
-                        println!("         account #{account}{}", home.unwrap_or_default());
+                        say!("         account #{account}{}", home.unwrap_or_default());
                     }
-                    p.notes.iter().for_each(|n| println!("         note: {n}"));
+                    p.notes.iter().for_each(|n| say!("         note: {n}"));
                 }
             }
-            println!("\n{} running", live.len());
-            live.iter().for_each(|r| println!("{}", run_line(r)));
+            say!("\n{} running", live.len());
+            live.iter().for_each(|r| say!("{}", run_line(r)));
             if full {
                 let file = paths.config_file();
                 let state = if file.exists() {
@@ -232,13 +240,13 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 } else {
                     " (absent, defaults apply)"
                 };
-                println!(
+                say!(
                     "\nconfig  {}{state}\nstate   {}",
                     file.display(),
                     paths.state.display()
                 );
                 let b = &manager.cfg.billing;
-                println!(
+                say!(
                     "billing metered_api={} credit_overage={} paid_fallback={} strict_no_overage={}",
                     manager.cfg.metered_allowed(),
                     b.allow_credit_overage,
@@ -248,7 +256,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
                 let keys = billing::ignored_metered_env(names);
                 if !keys.is_empty() && !manager.cfg.metered_allowed() {
-                    println!("kept from workers: {}", keys.join(", "));
+                    say!("kept from workers: {}", keys.join(", "));
                 }
             }
         }
@@ -271,9 +279,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             for p in &providers {
-                println!("{} ({})", p.id, p.models_source);
+                say!("{} ({})", p.id, p.models_source);
                 for m in &p.models {
-                    println!("  {:<44} {}", m.id, m.efforts.join(" "));
+                    say!("  {:<44} {}", m.id, m.efforts.join(" "));
                 }
             }
         }
@@ -283,7 +291,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             if json {
                 show(json!(views(&runs)));
             } else {
-                runs.iter().for_each(|r| println!("{}", run_line(r)));
+                runs.iter().for_each(|r| say!("{}", run_line(r)));
             }
         }
         Command::Watch { id } => watch(&manager, id).await?,
@@ -302,7 +310,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         }
         Command::Cancel { id } => {
             let run = manager.cancel(&id)?;
-            println!(
+            say!(
                 "{}",
                 if run.status.is_live() {
                     "cancelling"
@@ -359,13 +367,13 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
     if args.dry_run {
         let (plan, _) = manager.route(&req).await?;
         if json {
-            println!("{:#}", json!(plan));
+            say!("{:#}", json!(plan));
             return Ok(ExitCode::SUCCESS);
         }
         for (at, c) in plan.choices.iter().enumerate() {
             let role = if at == 0 { "use" } else { "then" };
             let effort = c.effort.as_deref().unwrap_or("default");
-            println!(
+            say!(
                 "{role:<5}{} {} effort={effort}: {}",
                 c.provider,
                 c.model.id,
@@ -374,7 +382,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         }
         plan.excluded
             .iter()
-            .for_each(|e| println!("skip {}: {}", e.provider, e.reason));
+            .for_each(|e| say!("skip {}: {}", e.provider, e.reason));
         return Ok(ExitCode::SUCCESS);
     }
     let id = manager.start(req).await?.run.id;
@@ -388,7 +396,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
     };
     let text = manager.store.result(&id)?;
     if json {
-        println!("{:#}", json!({"run": rpc::view(&run), "text": text}));
+        say!("{:#}", json!({"run": rpc::view(&run), "text": text}));
     } else {
         report(&run, &text);
     }
@@ -416,7 +424,7 @@ async fn watch(manager: &Manager, id: Option<String>) -> Result<()> {
             let (text, next) = manager.store.transcript(&run.id, Some(*offset))?;
             *offset = next;
             text.lines()
-                .for_each(|l| println!("{} {l}", &run.id[run.id.len() - 6..]));
+                .for_each(|l| say!("{} {l}", &run.id[run.id.len() - 6..]));
         }
         if !live {
             return Ok(());
@@ -495,19 +503,19 @@ fn run_line(r: &RunRecord) -> String {
 }
 
 fn report(run: &RunRecord, text: &str) {
-    println!("{}\n", run_line(run));
-    println!("{}", if text.is_empty() { &run.summary } else { text });
+    say!("{}\n", run_line(run));
+    say!("{}", if text.is_empty() { &run.summary } else { text });
     if let Some(patch) = &run.patch {
-        println!(
+        say!(
             "\nchanged: {}\npatch:   {patch}",
             run.changed_files.join(", ")
         );
         if let Some(root) = &run.root {
-            println!("apply:   git -C '{root}' apply '{patch}'");
+            say!("apply:   git -C '{root}' apply '{patch}'");
         }
     }
     if let Some(copy) = &run.kept {
-        println!(
+        say!(
             "\nnot in a patch (Git ignores these or they are repositories): {}\nkept in: {copy}",
             run.left_out.join(", ")
         );
@@ -517,6 +525,6 @@ fn report(run: &RunRecord, text: &str) {
         && run.status == RunStatus::Succeeded
     {
         // Small models sometimes report an edit they never made.
-        println!("\nNo file was changed, whatever the report says.");
+        say!("\nNo file was changed, whatever the report says.");
     }
 }

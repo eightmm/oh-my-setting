@@ -70,6 +70,8 @@ pub struct ModelInfo {
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
     pub quota_group: Option<String>,
+    /// Tokens, where the catalog says so.
+    pub context_window: Option<u64>,
 }
 
 impl ModelInfo {
@@ -79,6 +81,7 @@ impl ModelInfo {
             efforts: Vec::new(),
             default_effort: None,
             quota_group: None,
+            context_window: None,
         }
     }
 }

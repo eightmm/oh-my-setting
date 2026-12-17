@@ -80,22 +80,42 @@ pub fn plan(
                 let same = matches!(want.action, Action::Ask | Action::Review | Action::Verify)
                     && main.is_some()
                     && main == vendor(&choice.model.id).or(vendor(&status.vendor));
-                let low = status
+                let now = crate::now();
+                let window = status
                     .quota
                     .as_ref()
-                    .and_then(|q| q.fullest(choice.model.quota_group.as_deref(), crate::now()))
-                    .is_some_and(|w| w.used_percent >= 90.0);
+                    .and_then(|q| q.fullest(choice.model.quota_group.as_deref(), now));
+                let used = window.map_or(0.0, |w| w.used_percent);
+                // Where quality matters most, only a nearly spent plan counts.
+                let easy = want.profile != Profile::Deep;
+                let low = used >= 90.0;
+                let tight = u8::from(low) + u8::from(low || easy && used >= 70.0);
+                let soon = window
+                    .and_then(|w| w.resets_at)
+                    .is_some_and(|t| t - now <= 3600);
+                let expiring = easy && soon && used <= 50.0;
+                if let Some(w) = window {
+                    let reset = w.resets_at.map_or(String::new(), |t| {
+                        format!(", resets in {}", billing::span(t - now))
+                    });
+                    let left = 100.0 - used;
+                    choice.reasons.push(format!(
+                        "subscription with {left:.0}% of {} left{reset}",
+                        w.id
+                    ));
+                }
                 let shaky = shaky(id);
                 for (flag, text) in [
                     (shaky, "failed recently, so it ranks last"),
                     (same, "same vendor as the main model, so it ranks lower"),
-                    (low, "less than 10% of its quota is left, so it ranks lower"),
+                    (tight > 0, "little of its plan is left, so it ranks lower"),
+                    (expiring, "what is left expires soon, so it ranks higher"),
                 ] {
                     if flag && want.provider.is_none() {
                         choice.reasons.push(text.into());
                     }
                 }
-                ranked.push(((shaky, same, low, order), choice));
+                ranked.push(((shaky, same, tight, !expiring, order), choice));
             }
             Err(reason) => {
                 if reason.kind == FailureKind::QuotaExhausted && spent.is_none() {
@@ -131,6 +151,14 @@ pub fn plan(
     if choices.is_empty() {
         // One candidate: its own reason is the answer. Several: list them.
         return Err(match excluded.as_slice() {
+            [only] if only.reason.kind == FailureKind::QuotaExhausted => Failure::new(
+                only.reason.kind,
+                format!(
+                    "{}. It was asked for by name, so nothing else was tried; leave the provider \
+                     out to let OMS use another subscription",
+                    only.reason.message
+                ),
+            ),
             [only] => only.reason.clone(),
             [] => Failure::invalid("no provider is configured in `order`"),
             many => Failure::new(
@@ -192,7 +220,13 @@ fn candidate(
             format!("{id} keeps no session to continue; start a new run"),
         );
     }
-    let (model, mut reasons) = pick_model(want, status, &settings)?;
+    let (model, why) = pick_model(want, status, &settings)?;
+    let by = match want.provider {
+        Some(_) => "provider named by the caller",
+        None => "provider chosen by OMS",
+    };
+    let mut reasons = vec![by.into()];
+    reasons.extend(why);
     if project.denies(id, &model.id) {
         return denied(&format!(" for {}", model.id));
     }
@@ -219,10 +253,10 @@ fn pick_model(
         }
         // Claude lists aliases only; a full name is checked by the CLI itself.
         if status.id == "claude" && name.starts_with("claude-") {
-            let efforts = status.models.first().map(|m| m.efforts.clone());
+            let family = status.models.iter().find(|m| name.contains(&m.id));
             let model = ModelInfo {
-                efforts: efforts.unwrap_or_default(),
-                ..ModelInfo::named(name)
+                id: name.into(),
+                ..family.cloned().unwrap_or_else(|| ModelInfo::named(name))
             };
             return Ok((model, vec!["model requested by full name".into()]));
         }
@@ -498,5 +532,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ids(&p), ["codex"]);
+    }
+
+    #[test]
+    fn remaining_quota_and_its_reset_steer_easy_work_only() {
+        let at = |s: &Status, percent: f64, hours: i64| {
+            let mut s = used(s.clone(), percent);
+            s.quota.as_mut().unwrap().windows[0].resets_at = Some(crate::now() + hours * 3600 - 60);
+            s
+        };
+        let a = all();
+        // The main model's plan is short, and agy's window is about to reset.
+        let s = [at(&a[0], 85.0, 4), at(&a[1], 25.0, 2), at(&a[2], 10.0, 1)];
+        let w = |action| Want {
+            main_provider: Some("openai-codex"),
+            ..want(action)
+        };
+        let explore = go(&w(Action::Delegate), &s).unwrap();
+        assert_eq!(ids(&explore), ["agy", "claude", "codex"]);
+        let why = explore.choices[0].reasons.join("; ");
+        assert!(
+            why.contains("chosen by OMS") && why.contains("90% of weekly left"),
+            "{why}"
+        );
+        let review = go(&w(Action::Review), &s).unwrap();
+        assert_eq!(ids(&review), ["claude", "agy", "codex"]);
+        let hard = Want {
+            profile: Profile::Deep,
+            ..w(Action::Delegate)
+        };
+        assert_eq!(ids(&go(&hard, &s).unwrap())[0], "codex");
+        // A named provider that is spent is an answer, not a reason to switch.
+        let named = Want {
+            provider: Some("claude"),
+            ..w(Action::Ask)
+        };
+        let error = go(&named, &[at(&a[1], 100.0, 5)]).unwrap_err();
+        assert_eq!(error.kind, FailureKind::QuotaExhausted);
+        assert!(error.message.contains("leave the provider out"), "{error}");
+        assert!(error.message.contains("resets in 5h"), "{error}");
     }
 }

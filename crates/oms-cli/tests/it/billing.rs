@@ -165,6 +165,46 @@ fn fallback_follows_provider_trouble_only() {
 }
 
 #[test]
+fn a_fallback_that_filled_up_meanwhile_is_passed_over() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=gatequota@codex", json!({}));
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    let full = r#"{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"limits":[{"kind":"weekly_all","percent":100,"resets_at":"2099-01-01T00:00:00Z"}]}}}}"#;
+    rig.put("claude.usage", full);
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!((&run["provider"], kind(&run)), (&json!("agy"), "none"));
+    let tried: Vec<_> = (0..2).map(|i| &run["attempts"][i]["provider"]).collect();
+    assert_eq!(tried, ["codex", "claude"]);
+}
+
+#[test]
+fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
+    let rig = Rig::new();
+    let models = rig.json(&["models", "pi"])[0]["models"].clone();
+    assert_eq!(models.as_array().unwrap().len(), 1, "{models}");
+    assert_eq!(models[0]["efforts"], json!(["low", "medium", "high"]));
+    assert_eq!(models[0]["context_window"], 272000);
+    let wanted = [
+        "run",
+        "--provider",
+        "pi",
+        "--model",
+        "openai-codex/gpt-9-luna",
+    ];
+    let out = rig.cli(&[&wanted[..], &["--effort", "max", "x"]].concat());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_effort"));
+    rig.put(
+        "pi.models",
+        r#"{"id":"1","data":{"models":[{"provider":"openai-codex","id":"gpt-9-luna","baseUrl":"https://proxy.test","reasoning":true}]}}"#,
+    );
+    let pi = &rig.json(&["status"])["providers"][4];
+    assert_eq!(pi["models"], json!([]));
+    assert!(pi["notes"].to_string().contains("another endpoint"), "{pi}");
+}
+
+#[test]
 fn a_run_stops_when_the_account_starts_to_pay_extra() {
     let rig = Rig::new();
     let mut c = rig.serve();
