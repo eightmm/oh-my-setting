@@ -1,0 +1,71 @@
+# Architecture
+
+```
+you ── Pi ── extensions/pi (TypeScript) ── JSON-RPC over stdio ── oms-v2 serve
+                                                                      │
+you ── oms-v2 run / agents / … ───────────────────── crates/oms-core ─┤
+                                                                      ├─ codex
+                                                                      ├─ claude
+                                                                      ├─ agy
+                                                                      ├─ kiro-cli
+                                                                      └─ pi
+```
+
+| Part | Owns |
+|---|---|
+| `crates/oms-core` | providers, billing guard, routing, processes, worktrees, run records |
+| `crates/oms-cli` | the `oms-v2` command, including the `serve` endpoint |
+| `extensions/pi` | four tools, `/oms`, the Agent Hub. No policy |
+
+Pi keeps the conversation, the model loop, its own logins, themes and sessions.
+Pi starts one core per session, on first use. Without a core Pi works as usual
+and the tools return an error that says what is missing.
+
+## A run
+
+1. **Admission.** Depth limit, duplicate check, resumable session.
+2. **Routing.** Candidates come from `order` or from the named provider. Each is
+   dropped with a reason if it is missing, logged out, denied, not a
+   subscription, or at its limit. The rest are ranked: providers that failed
+   recently, the main model's own vendor (for opinions) and nearly full plans go
+   last. Routing happens again when a queued run starts.
+3. **Execution.** The official CLI runs in its own process group with the task
+   on stdin. Its JSON stream becomes a few common events.
+4. **Outcome.** Success needs the provider's end marker, an answer and exit
+   code 0. Anything else is a named failure with the partial text kept.
+5. **Fallback.** Only for an unnamed provider, only on login, limit, model or
+   transport trouble, and only if no file changed.
+
+Cancel and timeout send TERM to the group, then KILL after three seconds. The
+leader is reaped last, so its group id cannot have been reused. A core that
+was killed leaves records with its PID and start time; the next core stops any
+surviving worker and marks the run `interrupted`.
+
+## State
+
+`~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `result.md`,
+`transcript.txt` and `change.patch`. The newest 200 runs stay. There is no
+database and no other copy of this data; V1 files are never read.
+
+## Protocol
+
+JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
+and carries `protocol_version` (now 1), which changes only when an existing
+field changes meaning.
+
+| Method | Parameters | Result |
+|---|---|---|
+| `providers.list` | `refresh` | `providers` with login, billing, models, quota |
+| `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons |
+| `agent.run` | `action`, `task`, `cwd`, options | `run`, `duplicate`; returns at once |
+| `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
+| `agent.list` | `session`, `limit` | `runs`, newest first |
+| `agent.result` | `id` | `run`, full `text` |
+| `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
+| `agent.verdict` | `id`, `verdict` | `run` |
+| `shutdown` | | cancels what runs, then exits |
+
+Notifications: `agent.started`, `agent.progress`, `agent.finished` (exactly one
+per run, whatever its status). Progress is dropped when the client is slow;
+replies and results are not. `tests/fixtures/protocol.json` is the contract that
+Rust and TypeScript tests both check.
