@@ -17,13 +17,14 @@ while [ $# -gt 0 ]; do
 done
 shift
 home=$HOME
-export HOME="$home/far"
+export HOME="$home/far" PATH="$home/far/bin:$PATH"
 mkdir -p "$HOME"
 cd "$HOME" || exit 255
 if [ -f "$home/far.cut" ]; then
 	bytes=$(cat "$home/far.cut")
 	rm "$home/far.cut"
 	sh -c "$*" | head -c "$bytes"
+	sleep 0.5
 	echo "client_loop: send disconnect: Broken pipe" >&2
 	exit 255
 fi

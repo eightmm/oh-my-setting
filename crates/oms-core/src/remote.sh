@@ -120,6 +120,43 @@ follow() {
 	done
 }
 
+# What is begun is finished also when nobody listens any more. Children get the
+# signals as usual.
+finish() { trap : PIPE HUP; }
+
+# One answer of Slurm: rows of fields that end with the byte 0x1f, and the words of
+# a program that failed. Settings of the login that filter or reformat stay out.
+quiet() {
+	unset SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
+	export SLURM_TIME_FORMAT=%s
+	timeout 40 "$@" 2>&1
+}
+fields() {
+	local all='' name
+	for name; do all+=$name:0$'\x1f',; done
+	printf '%s' "${all%,}"
+}
+queue() {
+	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID State \
+		Partition NumNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
+		TimeLimit SubmitTime exit_code Reason WorkDir StdOut Name)")
+	code=$?
+	say queue
+	printf '%s\n' "$rows"
+	[ $code = 0 ] || return $code
+	# What the queue has forgotten is asked of the accounting, once and by name.
+	gone=
+	for id in $JOBS; do
+		case $'\n'$rows in *$'\n'"$id"$'\x1f'*) ;; *) gone=$gone,$id ;; esac
+	done
+	[ -n "$gone" ] || return 0
+	rows=$(quiet sacct -X -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
+		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,ExitCode,WorkDir,JobName)
+	say history
+	printf '%s\n' "$rows"
+	return 0
+}
+
 found() {
 	claim && : >"$run/never"
 	[ ! -e "$run/never" ] || {
@@ -130,6 +167,63 @@ found() {
 }
 
 case $DO in
+submit)
+	prepare
+	claim || no "this run was given up before it started"
+	printf '%s\n' "$me" >"$run/host"
+	printf '%s' "$tree" >"$run/tree"
+	printf '%s' "$rev $changed" >"$run/code"
+	printf '%s\n' "$JOB" >"$run/job"
+	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || no "cannot enter $tree/$SUB"
+	export OMS_RUN=$ID
+	finish
+	report
+	echo $$ >"$run/trying"
+	answer=$(timeout 60 bash -l "$run/job" 2>"$run/out")
+	code=$?
+	id=$(printf '%s\n' "$answer" | sed -n 's/^\([0-9][0-9]*\)\(;.*\)\{0,1\}$/\1/p' | tail -n 1)
+	[ -n "$id" ] && printf '%s' "$id" >"$run/slurm"
+	[ -n "$id" ] || no "$(printf '%s\n' "$answer" | cat - "$run/out" | tail -n 5 | tr '\n' ' ')(exit code $code)"
+	say job "$id"
+	;;
+submitted)
+	found
+	report
+	if [ -s "$run/slurm" ]; then
+		say job "$(cat "$run/slurm")"
+	elif elsewhere || [ ! -s "$run/trying" ] || kill -0 "$(cat "$run/trying")" 2>/dev/null; then
+		no "it is only just being submitted"
+	else
+		say lost
+	fi
+	;;
+control)
+	# Only a job that OMS submitted, by the number Slurm gave for it.
+	found
+	[ "$(cat "$run/slurm" 2>/dev/null)" = "$JOB" ] || no "that is not the job of this run"
+	words=$(quiet $HOW "$JOB")
+	code=$?
+	[ $code = 0 ] || no "$words"
+	say end 0
+	;;
+state)
+	for one in $RUNS; do
+		run=$base/$one
+		if [ -e "$run/exit" ]; then
+			say run "${one##*/}" "$(cat "$run/exit")"
+		elif [ -e "$run/pid" ] && began=$SECONDS && lost; then
+			say run "${one##*/}" "$(cat "$run/exit" 2>/dev/null || echo lost)"
+		fi
+	done
+	[ -z "$SLURM" ] || queue
+	say end $?
+	;;
+tail)
+	found
+	say file
+	tail -c "$MOST" -- "$FILE" 2>&1
+	say end $?
+	;;
 run)
 	start
 	report
@@ -183,5 +277,10 @@ look)
 		! command -v "$tool" >/dev/null || tools="$tools $tool"
 	done
 	say here "${me%% *}" "${room:--}" "$tools"
+	if [ -n "$SLURM" ]; then
+		say nodes
+		quiet sinfo --noheader -N -O "$(fields Partition StateLong Gres GresUsed Time)"
+	fi
+	say end 0
 	;;
 esac

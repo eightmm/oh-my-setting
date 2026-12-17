@@ -36,6 +36,8 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::On {
             machine,
             within,
+            submit,
+            again,
             command,
         } => {
             let line = match &command[..] {
@@ -51,8 +53,19 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 machine: &machine,
                 command: &line,
                 within: within.as_deref(),
+                submit,
+                again,
             };
-            remote::start(&store, &cfg, &asked, &mut tell).await?
+            let record = remote::start(&store, &cfg, &asked, &mut tell).await?;
+            if let Some(slurm) = &record.slurm {
+                let job = slurm.job.as_deref().unwrap_or("?");
+                say!(
+                    "submitted to {machine} as job {job}; `oms-v2 attach {}` waits for its end",
+                    record.id
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
+            record
         }
         Command::Attach { id, get, .. } if !get.is_empty() => {
             let to = remote::fetch(&store, &cfg, &id, &get).await?;
@@ -60,13 +73,13 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         Command::Attach { id, stop: true, .. } => remote::stop(&store, &cfg, &id).await?,
-        Command::Attach { id, .. } => remote::attach(&store, &cfg, &id, &mut tell).await?,
+        Command::Attach { id, every, .. } => {
+            remote::attach(&store, &cfg, &id, every.max(1), &mut tell).await?
+        }
         Command::Machines { name: Some(name) } => {
             let machine = machines::known(&cfg, &name)?;
-            say!(
-                "{name}: {}",
-                Link::new(&store, &name, machine).look().await?
-            );
+            let lines = Link::new(&store, &name, machine).describe().await?;
+            say!("{name}: {}", lines.join("\n  "));
             return Ok(ExitCode::SUCCESS);
         }
         _ => {
@@ -77,6 +90,15 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
     };
     let Record { id, machine, .. } = &record;
     let after = oms_core::now() - record.started_at;
+    if let Some(slurm) = &record.slurm {
+        let job = slurm.job.as_deref().unwrap_or("?");
+        say!("[{id}: job {job} on {machine}: {}]", slurm.state);
+        return Ok(match record.progress {
+            Progress::Ended(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
+            Progress::Running => ExitCode::SUCCESS,
+            _ => ExitCode::FAILURE,
+        });
+    }
     match record.progress {
         Progress::Ended(code) => {
             eprintln!("[{id} on {machine} ended after {after}s with exit code {code}]");
@@ -121,8 +143,7 @@ async fn list(store: &Store, cfg: &Config, project: Option<&str>, json: bool) {
     let records = remote::records(store);
     let started: BTreeSet<_> = records.iter().map(|r| r.machine.clone()).collect();
     let all = machines::list(store, cfg, project, &started).await;
-    let live = |r: &&Record| matches!(r.progress, Progress::Running | Progress::Unknown);
-    let live: Vec<_> = records.iter().filter(live).collect();
+    let live: Vec<_> = records.iter().filter(|r| r.live()).collect();
     if json {
         say!(
             "{:#}",
@@ -139,8 +160,9 @@ async fn list(store: &Store, cfg: &Config, project: Option<&str>, json: bool) {
     }
     for r in live {
         let ago = (oms_core::now() - r.seen_at) / 60;
+        let state = r.slurm.as_ref().map_or("ran", |s| &s.state);
         say!(
-            "{} on {} ran {ago} min ago: {}",
+            "{} on {}: {state} {ago} min ago: {}",
             r.id,
             r.machine,
             scrub::head(r.command.lines().next().unwrap_or_default(), 80)

@@ -5,21 +5,26 @@
 //! A command has its name before anything is sent. When a connection breaks, the
 //! next one asks for that name, so nothing ever starts twice.
 use crate::{
-    config::{Config, Machine, Project},
+    cache::{self, Reading},
+    config::{Config, Machine, Project, Submit},
     machines::{self, State},
     process::{self, End, Spec},
     scrub,
+    slurm::{self, Job, Phase},
     store::{Store, write_atomic},
     types::{Failure, FailureKind, Result},
     workspace::{self, Sendable},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::Cell,
     ffi::OsString,
     hash::Hasher,
     io::Write,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use tokio::{sync::watch, time::Instant};
@@ -47,9 +52,17 @@ const ANSWER: Duration = Duration::from_secs(90);
 const LONGEST: Duration = Duration::from_secs(14 * 24 * 3600);
 const PUSH: Duration = Duration::from_secs(1800);
 /// How long a broken connection is tried again while nothing answers.
+/// The words that end a connection as it should.
+const LAST: [&str; 6] = ["end", "need", "no", "never", "lost", "job"];
 const PATIENCE: Duration = Duration::from_secs(600);
 const MOST_BYTES: u64 = 200 << 20;
 const MOST_RECORDS: usize = 200;
+const MOST_ROWS: usize = 20;
+const MOST_TEXT: usize = 4 << 20;
+/// Seconds between two looks at what lives on a machine.
+const PACE: i64 = 120;
+/// Looks that have to agree before something uncertain counts.
+const SURE: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "code")]
@@ -86,6 +99,28 @@ pub struct Record {
     pub changed_there: usize,
     pub directory: Option<String>,
     pub computer: Option<String>,
+    /// For a job that was submitted instead of a command that was started.
+    pub slurm: Option<Submitted>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Submitted {
+    /// Slurm's number on that cluster; another cluster may have the same.
+    pub job: Option<String>,
+    /// Not released yet: nobody has compared it with the user's limits.
+    pub held: bool,
+    /// Slurm's words, such as `RUNNING` or, for an array, `2 RUNNING, 1 PENDING`.
+    pub state: String,
+    /// The last rows of the queue about it, some of them.
+    pub rows: Vec<Job>,
+    /// Looks in a row that found nothing certain.
+    unsure: u32,
+}
+
+impl Record {
+    pub fn live(&self) -> bool {
+        matches!(self.progress, Progress::Running | Progress::Unknown)
+    }
 }
 
 pub struct Asked<'a> {
@@ -94,6 +129,10 @@ pub struct Asked<'a> {
     pub command: &'a str,
     /// Run in this directory there as it is, instead of on this project's code.
     pub within: Option<&'a str>,
+    /// The command is what `sbatch` gets.
+    pub submit: bool,
+    /// Also when the same job waits or runs already.
+    pub again: bool,
 }
 
 /// What happens while a command is followed.
@@ -235,8 +274,8 @@ impl<'a> Link<'a> {
         &self,
         vars: &[(&str, &str)],
         paths: &[String],
-        said: &mut dyn FnMut(&str),
-        bytes: &mut dyn FnMut(&[u8]) -> bool,
+        said: &mut (dyn FnMut(&str) + Send),
+        bytes: &mut (dyn FnMut(&[u8]) -> bool + Send),
     ) -> Result<Contact> {
         let mark = format!("oms-v2-{:016x}", fresh());
         let mut text = format!("MARK={mark}\nROOT={}\n", sh(&self.machine.root));
@@ -262,8 +301,8 @@ impl<'a> Link<'a> {
             timeout: LONGEST,
         };
         let (stop, cancel) = watch::channel(false);
-        let last = Cell::new(false);
-        let heard = Cell::new(false);
+        let last = AtomicBool::new(false);
+        let heard = AtomicBool::new(false);
         let mut marked = Marked {
             mark: format!("\n{mark} ").into_bytes(),
             held: Vec::new(),
@@ -278,8 +317,9 @@ impl<'a> Link<'a> {
                 let mut go_on = true;
                 marked.push(chunk, |piece| match piece {
                     Piece::Said(line) => {
-                        heard.set(true);
-                        last.set(!line.starts_with("at ") && line != "files");
+                        heard.store(true, Relaxed);
+                        let word = line.split(' ').next().unwrap_or_default();
+                        last.store(LAST.contains(&word), Relaxed);
                         said(line);
                     }
                     Piece::Bytes(b) => go_on &= bytes(b),
@@ -289,7 +329,7 @@ impl<'a> Link<'a> {
         );
         let watchdog = async {
             tokio::time::sleep(ANSWER).await;
-            if !heard.get() {
+            if !heard.load(Relaxed) {
                 let _ = stop.send(true);
             }
             std::future::pending().await
@@ -299,11 +339,11 @@ impl<'a> Link<'a> {
             () = watchdog => unreachable!("it never ends"),
         };
         let words = scrub::redact(exit.stderr.trim()).into_owned();
-        if last.get() {
+        if last.load(Relaxed) {
             machines::met(self.store, self.name, State::Available, None);
             return Ok(Contact::Said);
         }
-        if !heard.get()
+        if !heard.load(Relaxed)
             && let Some(state) = refused(&words, host)
         {
             let line = words.lines().last().unwrap_or_default().to_string();
@@ -359,32 +399,34 @@ impl<'a> Link<'a> {
     }
 
     /// One short look: is it there, and what has it got. The user asked for it.
-    pub async fn look(&self) -> Result<String> {
-        let mut answer = None;
-        let contact = self
-            .contact(
-                &[("DO", "look"), ("PROJECT", "-"), ("ID", "-")],
-                &[],
-                &mut |line| answer = Some(line.to_string()),
-                &mut |_| true,
-            )
-            .await?;
-        match (contact, answer) {
-            (Contact::Said, Some(line)) => {
-                let mut words = line.split(' ').skip(1);
-                let computer = words.next().unwrap_or("?").to_string();
-                let room = words.next().and_then(|r| r.parse::<u64>().ok());
-                let room = room.map_or("nothing can be written".into(), |kb| {
-                    format!("{} GB free", kb >> 20)
-                });
-                let tools: Vec<_> = words.filter(|w| !w.is_empty()).collect();
-                Ok(format!("{computer}, {room}, has {}", tools.join(" ")))
-            }
-            (Contact::Refused(_, why) | Contact::Broke(why), _) => {
-                Err(Failure::new(FailureKind::TransportError, why))
-            }
-            (Contact::Said, None) => Err(Failure::new(FailureKind::Unknown, "no answer")),
-        }
+    pub async fn describe(&self) -> Result<Vec<String>> {
+        let slurm = self.machine.scheduler.map_or("", |_| "1");
+        let vars = [
+            ("DO", "look"),
+            ("PROJECT", "-"),
+            ("ID", "-"),
+            ("SLURM", slurm),
+        ];
+        let (mut answer, mut heard, mut text) = (String::new(), None, Vec::new());
+        let mut said = |line: &str| match line.strip_prefix("here ") {
+            Some(line) => answer = line.into(),
+            None => heard = Some(word(line)),
+        };
+        let mut bytes = |more: &[u8]| {
+            text.extend(more);
+            text.len() < MOST_TEXT
+        };
+        let contact = self.contact(&vars, &[], &mut said, &mut bytes).await?;
+        settled(contact, heard)?;
+        let mut words = answer.split(' ');
+        let computer = words.next().unwrap_or("?");
+        let room = words.next().and_then(|r| r.parse::<u64>().ok());
+        let room = room.map(|kb| format!("{} GB free", kb >> 20));
+        let room = room.unwrap_or_else(|| "nothing can be written".into());
+        let tools: Vec<_> = words.filter(|w| !w.is_empty()).collect();
+        let mut out = vec![format!("{computer}, {room}, has {}", tools.join(" "))];
+        out.extend(slurm::partitions(&String::from_utf8_lossy(&text)));
+        Ok(out)
     }
 }
 
@@ -420,8 +462,8 @@ pub fn records(store: &Store) -> Vec<Record> {
 
 /// Ended ones make room; one that may still run is kept, whatever its age.
 fn prune(store: &Store) {
-    let over = |r: &Record| !matches!(r.progress, Progress::Running | Progress::Unknown);
-    for old in records(store).into_iter().skip(MOST_RECORDS).filter(over) {
+    let old = records(store).into_iter().skip(MOST_RECORDS);
+    for old in old.filter(|r| !r.live()) {
         let _ = std::fs::remove_file(store.remote().join(format!("{}.json", old.id)));
     }
 }
@@ -431,10 +473,23 @@ pub async fn start(
     store: &Store,
     cfg: &Config,
     asked: &Asked<'_>,
-    on: &mut dyn FnMut(Event),
+    on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
     let barred = Project::load(asked.cwd)?.bars(asked.machine);
     let machine = machines::allowed(cfg, asked.machine, barred)?;
+    // Two at once would not see each other's jobs.
+    let mut _turn = None;
+    if asked.submit {
+        if machine.submit.is_none() {
+            return Err(Failure::invalid(format!(
+                "{0}: you have not allowed submitting there; [machines.{0}.submit] with \
+                 max_gpus and max_hours in the configuration does",
+                asked.machine
+            )));
+        }
+        let turn = store.lock("remote/submit.lock")?;
+        _turn = Some(turn.ok_or_else(|| Failure::invalid("another submission is under way"))?);
+    }
     let id = format!("m{:x}{:04x}", crate::now(), fresh() as u16);
     let code = match asked.within {
         Some(_) => None,
@@ -468,13 +523,40 @@ pub async fn start(
         progress: Progress::Unknown,
         head: code.as_ref().map(|c| c.head.clone()),
         changed: code.as_ref().map_or(0, |c| c.changed),
-        commit: None,
+        commit: code.as_ref().map(|c| c.commit.clone()),
         changed_there: 0,
         directory: None,
         computer: None,
+        slurm: asked.submit.then(Submitted::default),
     };
+    let twin = records(store).into_iter().find(|r| {
+        let same = (&r.machine, &r.place, &r.commit, &r.command);
+        r.live()
+            && same
+                == (
+                    &record.machine,
+                    &record.place,
+                    &record.commit,
+                    &record.command,
+                )
+    });
+    if let Some(twin) = twin.filter(|_| asked.submit && !asked.again) {
+        return Err(Failure::invalid(format!(
+            "the same job was submitted as {} and has not ended; --again submits another",
+            twin.id
+        )));
+    }
     let setup = machine.setup.as_deref().unwrap_or_default();
-    let job = format!("{setup}\n{}", asked.command);
+    let command = match &machine.submit {
+        Some(limits) if asked.submit => {
+            let account = limits.account.as_ref();
+            let account = account.map(|a| format!("--account={} ", sh(a)));
+            let account = account.unwrap_or_default();
+            format!("sbatch --parsable --hold {account}{}", asked.command)
+        }
+        _ => asked.command.into(),
+    };
+    let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());
     let vars = [
         ("COMMIT", code.as_ref().map_or("", |c| &c.commit)),
@@ -498,22 +580,314 @@ pub async fn start(
     )
     .await;
     save(store, &record)?;
-    done.map(|()| record)
+    done?;
+    if let Some(limits) = machine.submit.as_ref().filter(|_| asked.submit) {
+        vet(&link, &mut record, limits).await?;
+    }
+    Ok(record)
 }
 
-/// Follows a command that was started before, from the first byte of its output.
+/// Lets a job go that keeps to the user's limits, and cancels one that does not. It
+/// was submitted on hold: only Slurm knows what all its options add up to.
+async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -> Result<()> {
+    let seen = look(link, true, 0).await?;
+    let Some(seen) = seen.value.filter(|_| seen.error.is_none()) else {
+        let why = seen
+            .error
+            .map_or(String::new(), |e| format!(": {}", e.message));
+        return Err(Failure::new(
+            FailureKind::TransportError,
+            format!("{} is on hold, as nobody could check it{why}", record.id),
+        ));
+    };
+    let ours = records(link.store);
+    let ours = ours
+        .iter()
+        .filter(|r| r.live() && r.machine == record.machine);
+    let ours: Vec<_> = ours
+        .filter_map(|r| r.slurm.as_ref()?.job.as_ref())
+        .collect();
+    let slurm = record.slurm.get_or_insert_default();
+    let job = slurm.job.clone().unwrap_or_default();
+    let jobs = seen
+        .jobs
+        .iter()
+        .filter(|j| j.live() && ours.contains(&&j.id));
+    if let Some(why) = slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>()) {
+        control(link, record, "scancel").await?;
+        record.progress = Progress::Never;
+        save(link.store, record)?;
+        return Err(Failure::new(
+            FailureKind::LimitReached,
+            format!("job {job} was cancelled before it started: {why}"),
+        ));
+    }
+    control(link, record, "scontrol release").await?;
+    if let Some(slurm) = &mut record.slurm {
+        slurm.held = false;
+        slurm.state = "PENDING".into();
+    }
+    save(link.store, record)
+}
+
+/// Does something to exactly the job that this run submitted.
+async fn control(link: &Link<'_>, record: &Record, how: &str) -> Result<()> {
+    let job = record.slurm.as_ref().and_then(|s| s.job.as_deref());
+    let job = job.ok_or_else(|| Failure::invalid("it has no job number"))?;
+    let vars = [
+        ("DO", "control"),
+        ("PROJECT", &*record.place),
+        ("ID", &*record.id),
+        ("JOB", job),
+        ("HOW", how),
+    ];
+    let mut heard = None;
+    let mut said = |line: &str| heard = Some(word(line));
+    let contact = link.contact(&vars, &[], &mut said, &mut |_| true).await?;
+    settled(contact, heard).map(drop)
+}
+
+/// What one look at a machine found out about what OMS started there.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Found {
+    /// Commands that have ended, with the exit code if they left one.
+    runs: Vec<(String, Option<i32>)>,
+    jobs: Vec<Job>,
+    /// Lines of the queue that nobody can read.
+    odd: usize,
+}
+
+/// One connection for all that lives on a machine, shared by every session. A
+/// reading younger than `age` seconds will do.
+async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading<Found>> {
+    let live = || {
+        let all = records(link.store).into_iter();
+        all.filter(|r| r.live() && r.machine == link.name)
+    };
+    let read = async |_| {
+        let (jobs, runs): (Vec<_>, Vec<_>) = live().partition(|r| r.slurm.is_some());
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|r| format!("{}/runs/{}", r.place, r.id))
+            .collect();
+        let jobs: Vec<_> = jobs.into_iter().filter_map(|r| r.slurm?.job).collect();
+        let slurm = if jobs.is_empty() { "" } else { "1" };
+        let (runs, jobs) = (runs.join(" "), jobs.join(" "));
+        let vars = [
+            ("DO", "state"),
+            ("PROJECT", "-"),
+            ("ID", "-"),
+            ("RUNS", &*runs),
+            ("JOBS", &*jobs),
+            ("SLURM", slurm),
+        ];
+        let (mut found, mut ended) = (Found::default(), None);
+        let texts = Mutex::new(vec![Vec::new()]);
+        let mut said = |line: &str| match word(line) {
+            Word::Run(id, code) => found.runs.push((id, code)),
+            Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
+            other => ended = Some(other),
+        };
+        let mut bytes = |more: &[u8]| {
+            let mut texts = texts.lock().unwrap();
+            let text = texts.last_mut().expect("the queue comes first");
+            text.extend(more);
+            text.len() < MOST_TEXT
+        };
+        let contact = link.contact(&vars, &[], &mut said, &mut bytes).await?;
+        let code = settled(contact, ended)?;
+        let texts = texts.into_inner().unwrap();
+        let text = String::from_utf8_lossy(&texts[0]);
+        let failed = |why: String| Failure::new(FailureKind::CommandFailed, why);
+        let (jobs, odd) = slurm::queue(&text).map_err(failed)?;
+        if code != Progress::Ended(0) {
+            return Err(failed(format!("squeue: {}", scrub::tail(text.trim(), 300))));
+        }
+        found.jobs = jobs;
+        found.odd = odd;
+        found.jobs.extend(slurm::history(&String::from_utf8_lossy(
+            texts.get(1).map_or(&[][..], |t| t),
+        )));
+        Ok(found)
+    };
+    let name = cache::name("machine", &[link.name]);
+    let reading = cache::shared(link.store, &name, now, |_, old| old < age, read).await?;
+    if let Some(found) = reading.value.as_ref().filter(|_| reading.error.is_none()) {
+        // Only records older than the reading learn from it.
+        for mut record in live().filter(|r| r.seen_at < reading.observed_at) {
+            if learn(&mut record, found) {
+                record.seen_at = reading.observed_at;
+                save(link.store, &record)?;
+            }
+        }
+    }
+    Ok(reading)
+}
+
+/// Takes over what a look found; false when it says nothing about this one.
+fn learn(record: &mut Record, found: &Found) -> bool {
+    let Some(slurm) = &mut record.slurm else {
+        let mine = found.runs.iter().find(|(id, _)| *id == record.id);
+        if let Some((_, code)) = mine {
+            record.progress = code.map_or(Progress::Lost, Progress::Ended);
+        }
+        return mine.is_some();
+    };
+    let Some(job) = &slurm.job else { return false };
+    let rows: Vec<_> = found.jobs.iter().filter(|j| j.id == *job).collect();
+    let mut states = std::collections::BTreeMap::new();
+    for row in &rows {
+        *states.entry((row.phase(), &*row.state)).or_insert(0u64) += row.tasks();
+    }
+    slurm.state = match &states.iter().collect::<Vec<_>>()[..] {
+        [] => "no longer known to Slurm".into(),
+        [((_, state), 1)] => state.to_string(),
+        all => {
+            let all = all.iter().map(|((_, state), n)| format!("{n} {state}"));
+            all.collect::<Vec<_>>().join(", ")
+        }
+    };
+    record.progress = Progress::Running;
+    let worst = states.keys().map(|(phase, _)| *phase);
+    if !rows.iter().any(|r| r.live()) {
+        let worst = worst.min().unwrap_or(Phase::Unknown);
+        // The accounting may lag behind, and Slurm may start a job again.
+        slurm.unsure += 1;
+        let sure = !matches!(worst, Phase::Unknown | Phase::Broken);
+        if sure || slurm.unsure >= SURE {
+            let code = rows
+                .iter()
+                .filter_map(|r| r.exit)
+                .map(|(code, _)| code)
+                .max();
+            record.progress = match worst {
+                Phase::Done => Progress::Ended(0),
+                Phase::Unknown => Progress::Lost,
+                _ => Progress::Ended(code.filter(|c| *c != 0).unwrap_or(1)),
+            };
+        }
+    } else {
+        slurm.unsure = 0;
+    }
+    slurm.rows = rows.into_iter().take(MOST_ROWS).cloned().collect();
+    true
+}
+
+/// What OMS started for a project elsewhere: all that lives, and what ended in the
+/// last day. Machines are asked only about what lives on them, seldom, and once for
+/// all sessions. Also says in how many seconds it is worth asking again.
+pub async fn work(
+    store: &Store,
+    cfg: &Config,
+    project: &str,
+    now: bool,
+) -> (Vec<Record>, Option<i64>) {
+    let of = |r: &Record| r.project == project;
+    let names: std::collections::BTreeSet<_> = records(store)
+        .into_iter()
+        .filter(|r| r.live() && of(r))
+        .map(|r| r.machine)
+        .collect();
+    let mut again = None;
+    for (name, machine) in names.iter().filter_map(|n| cfg.machines.get_key_value(n)) {
+        if !machine.enabled {
+            continue;
+        }
+        let reading = look(&Link::new(store, name, machine), now, PACE).await;
+        let pause = reading.ok().and_then(|r| r.retry_secs()).unwrap_or(PACE);
+        again = Some(again.map_or(pause, |a: i64| a.min(pause)));
+    }
+    let recent = crate::now() - 86_400;
+    let mut all = records(store);
+    all.retain(|r| of(r) && (r.live() || r.seen_at > recent));
+    all.truncate(MOST_ROWS);
+    (all, again)
+}
+
+/// Waits for the end of a job and gives the last part of its output.
+async fn outlast(
+    link: &Link<'_>,
+    record: &mut Record,
+    every: i64,
+    on: &mut (dyn FnMut(Event) + Send),
+) -> Result<()> {
+    let (mut told, mut trouble) = (String::new(), None::<Instant>);
+    let mut first = true;
+    loop {
+        // Somebody asked just now: that also ends the pause after a failure.
+        let reading = look(link, std::mem::take(&mut first), every).await?;
+        *record = load(link.store, &record.id)?;
+        let slurm = record.slurm.clone().unwrap_or_default();
+        if slurm.state != told {
+            let reason = slurm.rows.iter().find_map(|r| r.reason.clone());
+            let reason = reason.map_or(String::new(), |r| format!(" ({r})"));
+            on(Event::Note(format!("{}{reason}", slurm.state)));
+            told = slurm.state;
+        }
+        if !record.live() {
+            break;
+        }
+        match reading.error {
+            None => trouble = None,
+            Some(error) => {
+                let since = *trouble.get_or_insert_with(Instant::now);
+                if since.elapsed() > PATIENCE * 36 {
+                    return Err(error);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(every as u64)).await;
+    }
+    let rows = record.slurm.iter().flat_map(|s| &s.rows);
+    let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
+    let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
+        return Ok(());
+    };
+    on(Event::Note(format!("the end of {file}")));
+    let vars = [
+        ("DO", "tail"),
+        ("PROJECT", &*record.place),
+        ("ID", &*record.id),
+        ("FILE", &file),
+        ("MOST", "8000"),
+    ];
+    // The result is known; the output is an extra.
+    let mut bytes = |b: &[u8]| {
+        on(Event::Output(b));
+        true
+    };
+    let _ = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await;
+    Ok(())
+}
+
+/// Follows a command that was started before, from the first byte of its output. Of
+/// a job it waits for the end.
 pub async fn attach(
     store: &Store,
     cfg: &Config,
     id: &str,
-    on: &mut dyn FnMut(Event),
+    every: i64,
+    on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
     let mut record = load(store, id)?;
     let name = record.machine.clone();
-    let link = Link::new(store, &name, machines::known(cfg, &name)?);
-    let done = follow(&link, &mut record, None, on).await;
-    save(store, &record)?;
-    done.map(|()| record)
+    let machine = machines::known(cfg, &name)?;
+    let link = Link::new(store, &name, machine);
+    let known = record.slurm.as_ref().map(|s| s.job.is_some());
+    if known != Some(true) {
+        let done = follow(&link, &mut record, None, on).await;
+        save(store, &record)?;
+        done?;
+    }
+    if record.slurm.as_ref().is_some_and(|s| s.held) {
+        let limits = machine.submit.as_ref();
+        let limits = limits.ok_or_else(|| Failure::invalid("submitting is not allowed there"))?;
+        vet(&link, &mut record, limits).await?;
+    }
+    if record.slurm.is_some() {
+        outlast(&link, &mut record, every, on).await?;
+    }
+    Ok(record)
 }
 
 /// Ends a command there. The user asked for it.
@@ -521,6 +895,11 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     let mut record = load(store, id)?;
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
+    if record.slurm.is_some() {
+        control(&link, &record, "scancel").await?;
+        // What became of it is seen at the next look.
+        return Ok(record);
+    }
     let mut heard = None;
     let vars = [("DO", "stop"), ("PROJECT", &*record.place), ("ID", id)];
     let contact = link
@@ -620,6 +999,10 @@ enum Word {
     Lost,
     Never,
     No(String),
+    /// The number Slurm gave.
+    Job(String),
+    /// How a command ended that nobody follows.
+    Run(String, Option<i32>),
     Other,
 }
 
@@ -637,6 +1020,11 @@ fn word(line: &str) -> Word {
         "lost" => Word::Lost,
         "never" => Word::Never,
         "no" => Word::No(rest.into()),
+        "job" => Word::Job(rest.trim().into()),
+        "run" => {
+            let (id, code) = rest.split_once(' ').unwrap_or((rest, ""));
+            Word::Run(id.into(), code.trim().parse().ok())
+        }
         _ => Word::Other,
     }
 }
@@ -665,7 +1053,7 @@ async fn follow(
     link: &Link<'_>,
     record: &mut Record,
     first: Option<First<'_>>,
-    on: &mut dyn FnMut(Event),
+    on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<()> {
     let (id, place) = (record.id.clone(), record.place.clone());
     let (mut start, mut from, mut sent) = (first.is_some(), 0u64, false);
@@ -673,7 +1061,15 @@ async fn follow(
     loop {
         let at = from.to_string();
         let mut vars = vec![
-            ("DO", if start { "run" } else { "follow" }),
+            (
+                "DO",
+                match (record.slurm.is_some(), start) {
+                    (false, true) => "run",
+                    (false, false) => "follow",
+                    (true, true) => "submit",
+                    (true, false) => "submitted",
+                },
+            ),
             ("PROJECT", &*place),
             ("ID", &*id),
             ("FROM", &*at),
@@ -682,7 +1078,7 @@ async fn follow(
             vars.extend(more);
         }
         let (mut last, mut met) = (None, None);
-        let events = std::cell::RefCell::new(&mut *on);
+        let events = Mutex::new(&mut *on);
         let contact = link
             .contact(
                 &vars,
@@ -698,14 +1094,14 @@ async fn follow(
                         known.directory = Some(directory);
                         // Saved at once: this process may not live to the end.
                         let _ = save(link.store, &known);
-                        (events.borrow_mut())(Event::About(&known));
+                        (events.lock().unwrap())(Event::About(&known));
                         met = Some(known);
                     }
                     other => last = Some(other),
                 },
                 &mut |bytes| {
                     from += bytes.len() as u64;
-                    (events.borrow_mut())(Event::Output(bytes));
+                    (events.lock().unwrap())(Event::Output(bytes));
                     true
                 },
             )
@@ -734,8 +1130,22 @@ async fn follow(
                 record.progress = Progress::Ended(code);
                 return Ok(());
             }
+            (Contact::Said, Some(Word::Job(job))) => {
+                let slurm = record.slurm.get_or_insert_default();
+                slurm.job = Some(job);
+                slurm.held = true;
+                slurm.state = "on hold".into();
+                return Ok(());
+            }
             (Contact::Said, Some(Word::Lost)) => {
                 record.progress = Progress::Lost;
+                if record.slurm.is_some() {
+                    return no(
+                        "sbatch left no job number; see with squeue whether the job is \
+                               there before you submit it again"
+                            .into(),
+                    );
+                }
                 return Ok(());
             }
             (Contact::Said, Some(Word::Never)) => {

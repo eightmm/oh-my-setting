@@ -190,6 +190,25 @@ pub enum Scheduler {
     Slurm,
 }
 
+/// What jobs submitted by OMS may use on one cluster, counted over all that wait or run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submit {
+    pub max_gpus: u64,
+    /// The time limit of one job.
+    pub max_hours: u64,
+    #[serde(default = "few")]
+    pub max_jobs: u64,
+    /// Any when empty.
+    #[serde(default)]
+    pub partitions: Vec<String>,
+    pub account: Option<String>,
+}
+
+fn few() -> u64 {
+    4
+}
+
 /// A computer the user may run work on. How to reach it and as whom is in the
 /// user's own `ssh` configuration; nothing secret belongs here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -204,6 +223,8 @@ pub struct Machine {
     /// Named to commands as `$OMS_DATA` and `$OMS_SCRATCH`.
     pub data: Option<String>,
     pub scratch: Option<String>,
+    /// Lets OMS submit jobs there, within these limits. Without it, it only looks.
+    pub submit: Option<Submit>,
     /// Shell lines that prepare the environment of every command.
     pub setup: Option<String>,
     /// Its name or address in Tailscale, to know whether it is online.
@@ -224,6 +245,7 @@ impl Default for Machine {
             root: "~".into(),
             data: None,
             scratch: None,
+            submit: None,
             setup: None,
             tailscale: None,
             notes: None,
@@ -487,6 +509,9 @@ fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {
         if !from || path.contains(char::is_control) {
             return Err(format!("{what} takes a path that starts with `/` or `~/`"));
         }
+    }
+    if machine.submit.is_some() && machine.scheduler.is_none() {
+        return Err("submit needs scheduler = \"slurm\"".into());
     }
     if machine.tailscale.as_deref() == Some("") {
         return Err("tailscale takes a name or an address".into());

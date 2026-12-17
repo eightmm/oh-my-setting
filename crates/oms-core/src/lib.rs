@@ -17,6 +17,7 @@ pub mod routing;
 pub mod rpc;
 pub mod runs;
 pub mod scrub;
+pub mod slurm;
 pub mod store;
 pub mod types;
 pub mod workspace;

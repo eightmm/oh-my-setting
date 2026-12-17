@@ -245,3 +245,158 @@ fn only_machines_that_may_be_used_are_reached() {
         "{nowhere:?}"
     );
 }
+
+fn cluster(rig: &Rig) {
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/slurm.sh");
+    let fake = fs::canonicalize(fake).unwrap();
+    fs::create_dir_all(rig.home.join("far/bin")).unwrap();
+    fs::create_dir_all(rig.home.join("far/slurm")).unwrap();
+    for name in ["sbatch", "squeue", "sacct", "scancel", "scontrol", "sinfo"] {
+        symlink(&fake, rig.home.join("far/bin").join(name)).unwrap();
+    }
+    rig.config(
+        "[machines.lab]\nscheduler = \"slurm\"\n[machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n\
+         [machines.watched]\nhost = \"lab\"\nscheduler = \"slurm\"",
+    );
+}
+/// Sets one line of a job: 1 its state, 2 the reason, 5 the exit code.
+fn set(rig: &Rig, job: &str, line: usize, word: &str) {
+    let file = rig.home.join("far/slurm").join(job);
+    let text = fs::read_to_string(&file).unwrap();
+    let mut lines: Vec<_> = text.lines().collect();
+    lines[line - 1] = word;
+    fs::write(file, lines.join("\n") + "\n").unwrap();
+}
+
+#[test]
+fn a_job_is_submitted_once_within_the_limits_of_the_user() {
+    let rig = rig();
+    cluster(&rig);
+    let submit = |words: &[&str]| rig.cli(&[&["on", "lab", "--submit"], words].concat());
+    let no = rig.cli(&["on", "watched", "--submit", "--", "job.sh"]);
+    assert!(
+        err(&no).contains("you have not allowed submitting there"),
+        "{no:?}"
+    );
+    assert_eq!(connections(&rig), 0);
+
+    let good = submit(&["--", "--gpus=1", "--time=2:00:00", "job.sh"]);
+    assert!(
+        out(&good).starts_with("submitted to lab as job 101; `oms-v2 attach m"),
+        "{good:?}"
+    );
+    let calls = rig.read("far/slurm/calls");
+    assert!(
+        calls.contains("sbatch --parsable --hold --gpus=1"),
+        "{calls}"
+    );
+    assert!(calls.contains("scontrol release 101"), "{calls}");
+
+    let twin = submit(&["--", "--gpus=1", "--time=2:00:00", "job.sh"]);
+    assert!(
+        err(&twin).contains("the same job was submitted as m"),
+        "{twin:?}"
+    );
+    // Too much together with the first one, too long, and without any limit.
+    for (words, why) in [
+        (
+            &["--gpus=2", "--time=1:00:00"][..],
+            "3 GPUs, and max_gpus = 2",
+        ),
+        (&["--time=1-00:00:00"], "over max_hours = 4"),
+        (&["--gpus=1"], "over max_hours = 4"),
+    ] {
+        let over = submit(&[&["--"], words, &["big.sh"]].concat());
+        assert!(
+            !over.status.success() && err(&over).contains(why),
+            "{over:?}"
+        );
+    }
+    let states = ["102", "103", "104"].map(|id| rig.read(&format!("far/slurm/{id}")));
+    assert!(
+        states.iter().all(|s| s.starts_with("CANCELLED")),
+        "{states:?}"
+    );
+    assert!(!rig.read("far/slurm/calls").contains("release 102"));
+    let wrong = submit(&["--", "--broken", "job.sh"]);
+    assert!(err(&wrong).contains("no such partition"), "{wrong:?}");
+
+    // The answer is lost on the way: the job is looked up, not submitted again.
+    let before = rig.read("far/slurm/calls").matches("sbatch").count();
+    rig.put("far.cut", "60");
+    let cut = submit(&["--again", "--", "--time=1:00:00", "job.sh"]);
+    assert!(
+        cut.status.success() && err(&cut).contains("looking again"),
+        "{cut:?}"
+    );
+    assert_eq!(
+        rig.read("far/slurm/calls").matches("sbatch").count(),
+        before + 1
+    );
+}
+
+#[test]
+fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
+    let rig = rig();
+    cluster(&rig);
+    let sent = rig.cli(&[
+        "on",
+        "lab",
+        "--submit",
+        "--",
+        "--gpus=1",
+        "--time=1:00:00",
+        "job.sh",
+    ]);
+    let text = out(&sent);
+    let id = text
+        .split("attach ")
+        .nth(1)
+        .unwrap()
+        .split('`')
+        .next()
+        .unwrap();
+    let job = || rig.json(&["machines"])["running"][0]["slurm"].clone();
+    let wait = || {
+        let mut wait = rig.command();
+        wait.args(["attach", id, "--every", "1"]);
+        wait.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        wait.spawn().unwrap()
+    };
+    let mut first = wait();
+    eventually("it waits", || job()["rows"][0]["reason"] == "Priority");
+    set(&rig, "101", 1, "RUNNING");
+    eventually("it runs", || job()["state"] == "RUNNING");
+    assert_eq!(job()["rows"][0]["gpus"], 1);
+    // The cluster does not answer, and later has forgotten the job.
+    rig.put(
+        "far/slurm/fail",
+        "slurm_load_jobs error: Unable to contact slurm controller\n",
+    );
+    let looks = || rig.read("far/slurm/calls").matches("squeue").count();
+    let before = looks();
+    eventually("it asks", || looks() > before);
+    assert_eq!(job()["state"], "RUNNING");
+    let tree = rig.json(&["machines"])["running"][0]["directory"].clone();
+    let log = Path::new(tree.as_str().unwrap()).join("slurm-101.out");
+    fs::write(log, "epoch 1\nout of memory\n").unwrap();
+    set(&rig, "101", 1, "FAILED");
+    set(&rig, "101", 5, "3:0");
+    rig.put("far/slurm/101.gone", "");
+    fs::remove_file(rig.home.join("far/slurm/fail")).unwrap();
+    first.kill().unwrap();
+    first.wait().unwrap();
+    let done = wait().wait_with_output().unwrap();
+    assert_eq!(done.status.code(), Some(3), "{done:?}");
+    assert!(
+        out(&done).ends_with(&format!("[{id}: job 101 on lab: FAILED]\n")),
+        "{done:?}"
+    );
+    assert_eq!(rig.json(&["machines"])["running"], serde_json::json!([]));
+    let look = rig.cli(&["machines", "lab"]);
+    assert!(
+        out(&look).contains("gpu: 2 nodes, 3 of 8 a100 GPUs not in use, limit 1-00:00:00"),
+        "{look:?}"
+    );
+}

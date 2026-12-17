@@ -108,6 +108,12 @@ enum Command {
         /// Run in this directory there, as it is, instead of on a copy of this project.
         #[arg(long = "in", value_name = "DIRECTORY")]
         within: Option<String>,
+        /// Submit it as a Slurm job: what follows is what `sbatch` gets. `attach` waits for it.
+        #[arg(long)]
+        submit: bool,
+        /// Submit although the same job waits or runs already.
+        #[arg(long, requires = "submit")]
+        again: bool,
         /// One argument is a line for the shell there; several are a program's own.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -121,10 +127,13 @@ enum Command {
         /// End it instead.
         #[arg(long)]
         stop: bool,
+        /// Seconds between two looks at a job.
+        #[arg(long, value_name = "SECONDS", default_value_t = 60, hide = true)]
+        every: i64,
     },
     /// Your other machines, and the commands that run there.
     Machines {
-        /// Connect to this one now and say what it has.
+        /// Connect to this one now and say what it has, also of GPUs.
         name: Option<String>,
     },
     /// The sessions that go on here, the last used first.
