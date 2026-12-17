@@ -139,9 +139,16 @@ export class Hub implements Component {
 		this.reader = { run: run.id, title: `${kind} · ${format.who(run)}`, text: "" };
 		if (kind === "transcript") this.reader.offset = -1;
 		else {
-			const { run: full, text } = await this.host.core.call("agent.result", { id: run.id });
+			const reader = this.reader;
+			const check = run.action === "job" && !isLive(run) && run.workspace_observation != null;
+			const { run: full, text, workspace_comparison } = await this.host.core.call("agent.result", {
+				id: run.id, ...(check ? { check_workspace: true } : {}),
+			});
+			if (this.closed || this.reader !== reader) return;
 			const head = format.facts(full);
-			this.reader.text = `${head}\n${format.clean(full.route.join("; "))}\n\n${format.clean(text || full.summary)}`;
+			const comparison = format.workspaceComparison(workspace_comparison);
+			const route = format.clean(full.route.join("; "));
+			reader.text = [head, comparison, route].filter(Boolean).join("\n") + "\n\n" + format.clean(text || full.summary);
 		}
 		await this.load();
 	}
