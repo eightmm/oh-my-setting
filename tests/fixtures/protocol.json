@@ -1,0 +1,36 @@
+{
+  "protocol_version": 1,
+  "methods": {
+    "initialize": ["limits", "methods", "protocol_version", "providers", "recovered", "version"],
+    "providers.list": ["providers"],
+    "route.resolve": ["choices", "excluded"],
+    "agent.run": ["duplicate", "run"],
+    "agent.wait": ["run"],
+    "agent.list": ["runs"],
+    "agent.get": ["run"],
+    "agent.result": ["run", "text"],
+    "agent.output": ["next", "text"],
+    "agent.cancel": ["run"],
+    "agent.verdict": ["run"],
+    "shutdown": []
+  },
+  "notifications": {
+    "agent.started": ["run"],
+    "agent.progress": ["activity", "id"],
+    "agent.finished": ["run"]
+  },
+  "run": [
+    "action", "activity", "attempts", "changed_files", "created_at", "cwd", "effort", "error",
+    "evidence", "findings", "finished_at", "id", "mode", "model", "patch", "provider",
+    "provider_session", "route", "served_model", "session", "started_at", "status", "summary",
+    "task", "usage", "verdict"
+  ],
+  "provider": [
+    "auth", "auth_method", "billing", "checked_at", "id", "models", "models_source", "notes",
+    "plan", "program", "quota", "supports", "transport", "vendor", "version"
+  ],
+  "error": ["code", "data", "message"],
+  "run_status": ["queued", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"],
+  "actions": ["ask", "delegate", "review", "verify"],
+  "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"]
+}
