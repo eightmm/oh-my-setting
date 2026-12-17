@@ -45,6 +45,8 @@ async fn git_with(
         .filter(|(k, _)| matches!(k.as_str(), "PATH" | "HOME" | "XDG_CONFIG_HOME" | "LANG"))
         .collect();
     vars.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+    // Some answers are read as text.
+    vars.push(("LC_ALL".into(), "C".into()));
     vars.extend(
         env.iter()
             .map(|(k, v)| (k.to_string(), v.display().to_string())),
@@ -186,6 +188,108 @@ pub struct Changed {
     /// None for a binary file.
     pub added: Option<u64>,
     pub deleted: Option<u64>,
+}
+
+/// What a status line shows. It reads only: not even Git's index is refreshed.
+#[derive(Debug, Default, Serialize)]
+pub struct Overview {
+    /// The repository's own name, also in a linked worktree; None without files of one.
+    pub name: Option<String>,
+    pub linked: bool,
+    /// None while no branch is checked out.
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+    /// Against the upstream as last fetched; None without one.
+    pub ahead: Option<u64>,
+    pub behind: Option<u64>,
+    /// Files; one can be both staged and changed again.
+    pub changed: u64,
+    pub staged: u64,
+    /// A new directory counts once: looking into it could take long.
+    pub untracked: u64,
+    pub conflicts: u64,
+    /// Lines since the last commit, without untracked files.
+    pub added: u64,
+    pub deleted: u64,
+}
+
+pub async fn overview(cwd: &Path) -> Result<Overview> {
+    let mut seen = Overview::default();
+    let args = ["rev-parse", "--git-dir", "--git-common-dir"];
+    let dirs = match git(cwd, &args, &[]).await {
+        Ok(dirs) => dirs,
+        Err(e) if e.message.contains("not a git repository") => return Ok(seen),
+        Err(e) => return Err(e),
+    };
+    let args = ["rev-parse", "--is-inside-work-tree"];
+    if git(cwd, &args, &[]).await?.trim() != "true" {
+        return Ok(seen);
+    }
+    // Relative to `cwd`, and `--path-format` is missing before Git 2.31.
+    let mut dirs = dirs.lines().map(|dir| cwd.join(dir).canonicalize());
+    let (Some(Ok(own)), Some(Ok(common))) = (dirs.next(), dirs.next()) else {
+        return Err(Failure::new(
+            FailureKind::Unknown,
+            "Git names no directory of its own",
+        ));
+    };
+    seen.linked = own != common;
+    // A bare repository with worktrees has no directory around it, but a name.
+    let name = match common.file_name() {
+        Some(dir) if dir == ".git" => common.parent().and_then(Path::file_name),
+        dir => dir,
+    };
+    seen.name = name.map(|n| n.to_string_lossy().into_owned());
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--untracked-files=normal",
+    ];
+    for line in git(cwd, &args, &[]).await?.lines() {
+        let mut words = line.split(' ');
+        match words.next() {
+            Some("#") => match (words.next(), words.next()) {
+                (Some("branch.oid"), Some(id)) if id != "(initial)" => {
+                    seen.commit = Some(crate::scrub::head(id, 8).into());
+                }
+                (Some("branch.head"), Some(name)) if name != "(detached)" => {
+                    seen.branch = Some(name.into());
+                }
+                (Some("branch.ab"), Some(ahead)) => {
+                    // Signed, as in `+1 -2`.
+                    seen.ahead = ahead.strip_prefix('+').and_then(|n| n.parse().ok());
+                    let behind = words.next().and_then(|n| n.strip_prefix('-'));
+                    seen.behind = behind.and_then(|n| n.parse().ok());
+                }
+                _ => {}
+            },
+            Some("1" | "2") => {
+                let state = words.next().unwrap_or_default();
+                seen.changed += 1;
+                seen.staged += u64::from(!state.starts_with('.'));
+            }
+            Some("u") => {
+                seen.changed += 1;
+                seen.conflicts += 1;
+            }
+            Some("?") => seen.untracked += 1,
+            _ => {}
+        }
+    }
+    if seen.changed > 0 && seen.commit.is_some() {
+        let args = ["diff", "--shortstat", "--no-ext-diff", "HEAD"];
+        let text = git(cwd, &args, &[]).await?;
+        for part in text.trim().split(", ") {
+            let count = part.split(' ').next().and_then(|n| n.parse().ok());
+            if part.contains("insertion") {
+                seen.added = count.unwrap_or(0);
+            } else if part.contains("deletion") {
+                seen.deleted = count.unwrap_or(0);
+            }
+        }
+    }
+    Ok(seen)
 }
 
 /// The state of the files, tracked or not, and how it differs from an earlier
@@ -638,6 +742,45 @@ mod tests {
                 .is_none()
         );
         assert!(!index.exists());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_overview_counts_without_touching_the_repository() {
+        let tmp = std::env::temp_dir().join(format!("oms-v2-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("app");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        assert_eq!(overview(&tmp).await.unwrap().name, None);
+        sh(
+            &repo,
+            "git init -q -b main; git config user.name t; git config user.email t@example.invalid",
+        );
+        let fresh = overview(&repo).await.unwrap();
+        assert_eq!(fresh.branch.as_deref(), Some("main"));
+        assert_eq!((fresh.commit, fresh.changed), (None, 0));
+        sh(
+            &repo,
+            "printf 'a\\nb\\n' > old; echo s > sub/s; git add .; git commit -qm i
+            git switch -qc topic --track main; echo x > x; git add x; git commit -qm x
+            echo c >> old; git add old; echo d >> old; git rm -q sub/s; echo n > '새 파일'
+            mkdir new; touch new/a new/b; git config status.showUntrackedFiles no
+            git clone -q --bare . ../bare
+            git worktree add -q --detach ../copy",
+        );
+        let index = std::fs::read(repo.join(".git/index")).unwrap();
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        let seen = overview(&repo.join("sub")).await.unwrap();
+        assert_eq!(seen.name.as_deref(), Some("app"));
+        assert_eq!(seen.branch.as_deref(), Some("topic"));
+        assert_eq!((seen.ahead, seen.behind), (Some(1), Some(0)));
+        assert_eq!((seen.changed, seen.staged, seen.untracked), (2, 2, 2));
+        assert_eq!((seen.added, seen.deleted, seen.linked), (2, 1, false));
+        assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
+        let copy = overview(&tmp.join("copy")).await.unwrap();
+        assert_eq!((copy.name.as_deref(), copy.linked), (Some("app"), true));
+        assert_eq!((copy.branch, copy.ahead), (None, None));
+        assert_eq!(overview(&tmp.join("bare")).await.unwrap().name, None);
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

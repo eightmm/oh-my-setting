@@ -74,7 +74,7 @@ export function provider(p: Provider, notes = false): string {
 	const login = { ok: "logged in", required: "login required", unknown: "login unknown" }[p.auth];
 	const plan = p.plan ? ` (${p.plan})` : "";
 	const quota = p.quota
-		? `used ${p.quota.windows.map((w) => `${w.id} ${Math.floor(w.used_percent)}%${reset(w.resets_at)}`).join(", ")}`
+		? `left ${p.quota.windows.map((w) => `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`).join(", ")}`
 		: "quota unknown";
 	const credits = p.quota ? { disabled: ", credits off", enabled: ", account has credits", unknown: ", credits unknown" }[p.quota.overage] : "";
 	const state = { exhausted: ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
@@ -85,6 +85,12 @@ export function provider(p: Provider, notes = false): string {
 function reset(at: number | null): string {
 	const left = until(at, Date.now() / 1000);
 	return left && ` (resets in${left})`;
+}
+
+/** What is left of a window, never rounded up: the core's `billing::left`. */
+export function left(used: number): string {
+	const rest = Math.min(100, Math.max(0, 100 - used));
+	return rest > 0 && rest < 1 ? "<1%" : `${Math.floor(rest)}%`;
 }
 
 /** The time left until `at` with a leading space, or nothing when unknown. */

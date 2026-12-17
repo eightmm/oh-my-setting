@@ -165,6 +165,7 @@ nothing decides who is next.
 order = ["codex", "claude", "agy"]
 pass_env = []                       # more variables for workers, `NAME` or `PREFIX*`
 tmux = true                         # open Pi inside tmux, so that it outlives its terminal
+hud = "auto"                        # or "compact", "minimal", "sidebar", "off"
 
 [billing]
 subscription_only = true

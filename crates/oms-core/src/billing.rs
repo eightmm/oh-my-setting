@@ -145,6 +145,17 @@ pub fn ignored_metered_env(vars: impl Iterator<Item = String>) -> Vec<String> {
     found
 }
 
+/// What is left of a window, never rounded up: 99.7% used is not "0%", nor is
+/// 0.4% used "100%".
+pub fn left(used: f64) -> String {
+    let left = (100.0 - used).clamp(0.0, 100.0);
+    if left > 0.0 && left < 1.0 {
+        "<1%".into()
+    } else {
+        format!("{}%", left.floor())
+    }
+}
+
 /// A time left, as `40m`, `5h` or `3d`.
 pub fn span(seconds: i64) -> String {
     let minutes = (seconds.max(0) + 30) / 60;

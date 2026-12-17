@@ -169,6 +169,16 @@ impl Login {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hud {
+    Auto,
+    Compact,
+    Minimal,
+    Sidebar,
+    Off,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -180,6 +190,8 @@ pub struct Config {
     pub pass_env: Vec<String>,
     /// Open Pi inside tmux, so that it outlives its terminal.
     pub tmux: bool,
+    /// How Pi shows the workspace when it starts.
+    pub hud: Hud,
     pub providers: BTreeMap<String, Provider>,
     pub accounts: BTreeMap<String, Account>,
 }
@@ -192,6 +204,7 @@ impl Default for Config {
             order: ["codex", "claude", "agy"].map(String::from).to_vec(),
             pass_env: Vec::new(),
             tmux: true,
+            hud: Hud::Auto,
             providers: BTreeMap::new(),
             accounts: BTreeMap::new(),
         }

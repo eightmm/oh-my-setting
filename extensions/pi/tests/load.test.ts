@@ -142,7 +142,7 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 	let session = start(r.repo, "--model", "paid/paid");
 	try {
 		session.send({ id: "1", type: "prompt", message: "hello" });
-		await session.until(/OMS did not send this: paid\/paid: verified metered, API key/);
+		await session.until(/OMS did not send this: paid\/paid: verified metered, API key.*Pick a model of free with \/model/);
 		session.send({ id: "2", type: "compact" });
 		await session.until(/"id":"2"/);
 		assert.deepEqual(seen, []);

@@ -49,6 +49,20 @@ core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their
 worktree, and the record says where.
 
+## The HUD
+
+`hud.ts` collects, `view.ts` turns the same state into the lines above the input
+or the side pane. It costs no model call and no extra provider call: limits come from the
+core's cache, Git is read after a tool, a turn or a run may have changed files
+and once a minute, and only running work redraws each second. Nothing of it
+enters the conversation.
+
+Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
+header scrolls away with it. So the pane is tmux's own. `oms-v2 pane` copies
+frames from a private socket to its terminal and reports its size; it reads no
+state and no credential, and it ends with Pi. Closing it changes nothing for Pi.
+Automatic panes open only in the tmux server `oms-v2` made, never in yours.
+
 ## State
 
 `~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `result.md`,
@@ -72,6 +86,7 @@ field changes meaning.
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `workspace.changes` | `cwd`, `since` | `tree` of the files now, `files` that differ from `since` |
+| `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `shutdown` | | cancels what runs, then exits |
 
 Notifications: `agent.started` (one per attempt), `agent.progress` and

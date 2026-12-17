@@ -7,15 +7,12 @@ import { Advisor, MODES, type Mode } from "./advisor.ts";
 import { Core, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
-import { ACTIONS, isLive, type Notice, PROFILES, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
-import { Usage } from "./usage.ts";
+import { ACTIONS, HUDS, isLive, type Notice, PROFILES, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
+import { Hud, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
-
-/** How often the usage panel asks for new limits; the core caches them too. */
-const USAGE_MS = 5 * 60_000;
 
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
@@ -34,7 +31,7 @@ interface Kept {
 const KEPT = Symbol.for("oms-v2.kept");
 /** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
 const CHOSEN = Symbol.for("oms-v2.chosen");
-const shelf = globalThis as { [KEPT]?: Kept; [CHOSEN]?: { advisor: Mode; usage: boolean; accounts?: Record<string, string> } };
+const shelf = globalThis as { [KEPT]?: Kept; [CHOSEN]?: { advisor: Mode; hud?: HudMode; accounts?: Record<string, string> } };
 
 const ADVISOR: Record<Mode, string> = {
 	off: "no reviews.",
@@ -59,10 +56,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const progress = new Map<string, (activity: string) => void>();
 	let context: ExtensionContext | undefined;
 	let hub: Hub | undefined;
-	let usage: Usage | undefined;
-	let usageTimer: NodeJS.Timeout | undefined;
-	let redraw = () => {};
-	const chosen = (shelf[CHOSEN] ??= { advisor: "off", usage: true });
+	const chosen = (shelf[CHOSEN] ??= { advisor: "off" });
 	/** The account to use instead of a provider's own login. */
 	const accounts = (chosen.accounts ??= {});
 	const advisor = new Advisor();
@@ -77,8 +71,18 @@ export default function oms(pi: ExtensionAPI): void {
 	const core = kept?.core ?? new Core(listener);
 
 	guard(pi, () => core.policy());
+	const hud = new Hud(
+		{ core, runs: () => [...ended.values(), ...live.values()].filter(ours), accounts: () => Object.values(accounts) },
+		chosen.hud ?? "auto",
+	);
+	hud.listen(pi);
 
-	/** The line about Pi's own model for the Hub and the usage panel. */
+	/** Runs of this session; others can be live after /new. */
+	function ours(run: Run): boolean {
+		return isLive(run) || run.session === context?.sessionManager.getSessionId();
+	}
+
+	/** The line about Pi's own model for the Hub. */
 	async function mainLine(ctx: ExtensionContext): Promise<{ text: string; ok: boolean } | undefined> {
 		const main = inspect(ctx);
 		if (!main) return undefined;
@@ -87,40 +91,10 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	function refresh(): void {
-		context?.ui.setStatus("oms", format.footer([...live.values()]));
+		// One place is enough.
+		if (!hud.shown) context?.ui.setStatus("oms", format.footer([...live.values()]));
+		hud.paint();
 		void hub?.load();
-	}
-
-	function showUsage(ctx: ExtensionContext, on: boolean): void {
-		clearInterval(usageTimer);
-		usage = usageTimer = undefined;
-		ctx.ui.setWidget(
-			"oms-usage",
-			on
-				? (tui, theme) => {
-						usage ??= new Usage(theme);
-						redraw = () => tui.requestRender();
-						return usage;
-					}
-				: undefined,
-		);
-		if (!on) return;
-		usageTimer = setInterval(() => void loadUsage(), USAGE_MS);
-		usageTimer.unref();
-		void loadUsage();
-	}
-
-	async function loadUsage(): Promise<void> {
-		if (!usageTimer) return;
-		try {
-			if (usage && context) usage.main = await mainLine(context);
-			redraw();
-			const { providers } = await core.call("providers.list", {});
-			if (usage) [usage.providers, usage.using] = [providers, Object.values(accounts)];
-		} catch (error) {
-			if (usage) usage.problem = `usage: ${(error as Error).message}`;
-		}
-		redraw();
 	}
 
 	function receive(notice: Notice): void {
@@ -130,7 +104,8 @@ export default function oms(pi: ExtensionAPI): void {
 			if (run) run.activity = activity;
 			progress.get(id)?.(format.clean(activity));
 			// The hub has its own clock while something runs.
-			context?.ui.setStatus("oms", format.footer([...live.values()]));
+			if (hud.shown) hud.paint();
+			else context?.ui.setStatus("oms", format.footer([...live.values()]));
 			return;
 		}
 		const { run } = notice.params;
@@ -141,7 +116,8 @@ export default function oms(pi: ExtensionAPI): void {
 			const [oldest] = ended.keys();
 			if (ended.size > 50 && oldest) ended.delete(oldest);
 			deliver(run);
-			if (usage) void loadUsage();
+			void hud.limits();
+			hud.touched();
 		}
 		refresh();
 	}
@@ -338,7 +314,7 @@ export default function oms(pi: ExtensionAPI): void {
 		else accounts[account.provider] = id;
 		const login = account.auth === "required" ? ` It needs a login first: ${account.notes.at(-1) ?? ""}` : "";
 		ctx.ui.notify(`Agents on ${account.provider} now use ${id === account.provider ? "its own login" : id}.${login}`, "info");
-		void loadUsage();
+		void hud.limits();
 	}
 
 	async function open(ctx: ExtensionContext, tab: Tab): Promise<void> {
@@ -377,9 +353,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, usage on|off, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, hud auto|compact|minimal|sidebar|off, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "use", "usage on", "usage off", "advisor now", ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "quota", "models", "doctor", "cancel", "use", "advisor now", ...HUDS.map((m) => `hud ${m}`), ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -389,9 +365,9 @@ export default function oms(pi: ExtensionAPI): void {
 					await core.call("agent.cancel", { id: value });
 				} else if (verb === "use" && value) {
 					await use(ctx, value);
-				} else if (verb === "usage" && (value === "on" || value === "off")) {
-					chosen.usage = value === "on";
-					if (ctx.mode === "tui") showUsage(ctx, chosen.usage);
+				} else if (verb === "hud" && HUDS.includes(value as HudMode)) {
+					const note = hud.set(ctx, (chosen.hud = value as HudMode));
+					if (note) ctx.ui.notify(note, "info");
 				} else if (verb === "advisor" && value === "now") {
 					context = ctx;
 					await advise(ctx, advisor.last);
@@ -401,7 +377,7 @@ export default function oms(pi: ExtensionAPI): void {
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
 					if (TABS.includes(tab as Tab)) await open(ctx, tab as Tab);
-					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, usage on|off, advisor ${MODES.join("|")}|now`, "warning");
+					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -416,14 +392,15 @@ export default function oms(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		context = ctx;
-		if (ctx.mode === "tui") showUsage(ctx, chosen.usage);
+		if (ctx.mode === "tui") void core.hud().then((mode) => {
+			if (context !== ctx) return;
+			hud.mode = chosen.hud ??= mode;
+			hud.start(ctx);
+		});
 		if (!kept) return;
 		core.attach(listener);
 		for (const tell of kept.missed) tell(listener);
 		refresh();
-	});
-	pi.on("model_select", () => {
-		if (usage) void loadUsage();
 	});
 	const look = (ctx: ExtensionContext) => (since?: string) =>
 		core.call("workspace.changes", { cwd: ctx.cwd, ...(since ? { since } : {}) });
@@ -442,7 +419,6 @@ export default function oms(pi: ExtensionAPI): void {
 	);
 	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError));
 	pi.on("agent_settled", async (_event, ctx) => {
-		if (usage) void loadUsage();
 		try {
 			const found = await advisor.settle(look(ctx));
 			// Starting can take seconds of probing; Pi need not wait for it.
@@ -454,8 +430,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	pi.on("session_shutdown", async (event) => {
 		context = undefined;
-		clearInterval(usageTimer);
-		usage = usageTimer = undefined;
+		hud.stop(event.reason !== "quit");
 		if (event.reason === "quit") delete shelf[CHOSEN];
 		// Without live agents a new core is as good, and it may be a newer one.
 		if (event.reason === "quit" || !live.size) return core.close();

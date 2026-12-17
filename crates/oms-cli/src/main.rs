@@ -10,9 +10,10 @@ use oms_core::{
     types::{Action, Failure, Mode, Profile, Result, RunRecord, RunRequest, RunStatus, Verdict},
 };
 use serde_json::json;
-use std::{ffi::OsString, io::Read, process::ExitCode, time::Duration};
+use std::{ffi::OsString, io::Read, path::PathBuf, process::ExitCode, time::Duration};
 use tokio::signal::unix::{SignalKind, signal};
 
+mod pane;
 mod session;
 
 /// Like `println!`, but a reader that has gone away, as with `| head`, is no panic.
@@ -81,6 +82,11 @@ enum Command {
         account: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<OsString>,
+    },
+    /// Show what Pi draws in a side pane; the extension starts this itself.
+    #[command(hide = true)]
+    Pane {
+        socket: PathBuf,
     },
     /// Serve JSON-RPC on stdin and stdout for a harness extension.
     Serve,
@@ -183,11 +189,17 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         rpc::serve(tokio::io::stdin(), tokio::io::stdout(), stop_signal()).await?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Pane { socket } = &command {
+        pane::show(socket).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let manager = Manager::open(None)?;
     manager.recover().await?;
     let show = |value: serde_json::Value| say!("{value:#}");
     match command {
-        Command::Serve | Command::Cli { .. } => unreachable!("handled above"),
+        Command::Serve | Command::Pane { .. } | Command::Cli { .. } => {
+            unreachable!("handled above")
+        }
         Command::Status | Command::Doctor => {
             let full = matches!(command, Command::Doctor);
             let providers = manager.statuses(&manager.ids(), true).await;
@@ -459,14 +471,14 @@ fn provider_line(p: &Status, wide: usize) -> String {
             let windows: Vec<_> = q
                 .windows
                 .iter()
-                .map(|w| format!("{} {}%", w.id, w.used_percent.floor()))
+                .map(|w| format!("{} {}", w.id, billing::left(w.used_percent)))
                 .collect();
             let credits = match q.overage {
                 Overage::Disabled => ", credits off",
                 Overage::Enabled => ", account has credits",
                 Overage::Unknown => ", credits unknown",
             };
-            format!("used: {}{credits}", windows.join(" "))
+            format!("left: {}{credits}", windows.join(" "))
         }
     };
     let plan = p
