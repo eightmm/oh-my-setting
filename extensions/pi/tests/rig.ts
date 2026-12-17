@@ -19,11 +19,15 @@ export interface Rig {
 	messages: { message: Any; options: Any }[];
 	notes: string[];
 	status: (string | undefined)[];
+	/** Pi's own settings, and where its `bash` comes from. */
+	settings: Record<string, string>;
+	bash: string;
 	ctx: Any;
 	calls(): string[];
 	tool(name: string, params: object, signal?: AbortSignal, onUpdate?: (r: Any) => void): Promise<Any>;
 	command(args: string): Promise<void>;
-	emit(event: string, data?: object): Promise<void>;
+	/** Returns what the last handler that answered said. */
+	emit(event: string, data?: object): Promise<Any>;
 	/** What Pi does on /new, /resume, /fork and /reload. */
 	replace(reason: string, session: string): Promise<void>;
 	close(): Promise<void>;
@@ -58,6 +62,8 @@ export function rig(options: { bin?: string } = {}): Rig {
 		messages: [],
 		notes: [],
 		status: [],
+		settings: {},
+		bash: "builtin",
 		ctx: {
 			mode: "print",
 			cwd: repo,
@@ -68,7 +74,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 				getRegisteredNativeProvider: () => undefined,
 				getProviderAuthStatus: () => ({ configured: true, source: "stored" }),
 			},
-			sessionManager: { getSessionId: () => "session-1" },
+			sessionManager: { getSessionId: () => "session-1", getSessionFile: () => undefined },
 			ui: {
 				setStatus: (_key: string, value?: string) => self.status.push(value),
 				notify: (note: string) => self.notes.push(note),
@@ -85,18 +91,23 @@ export function rig(options: { bin?: string } = {}): Rig {
 		tool: (name, params, signal, onUpdate) => self.tools[name].execute("call", params, signal, onUpdate, self.ctx),
 		command: (args) => commands.oms.handler(args, self.ctx),
 		emit: async (event, data = {}) => {
-			for (const handler of handlers[event] ?? []) await handler(data, self.ctx);
+			let answer: Any;
+			for (const handler of handlers[event] ?? []) answer = (await handler(data, self.ctx)) ?? answer;
+			return answer;
 		},
 		async replace(reason, session) {
 			await self.emit("session_shutdown", { reason });
 			for (const event of Object.keys(handlers)) delete handlers[event];
-			self.ctx.sessionManager = { getSessionId: () => session };
+			self.ctx.sessionManager = { getSessionId: () => session, getSessionFile: () => undefined };
 			oms(api);
 			await self.emit("session_start", { reason });
+			await self.emit("resources_discover");
 		},
 		async close() {
 			await self.emit("session_shutdown", { reason: "quit" });
-			process.env = env;
+			// In place: homedir() does not see an object put there instead.
+			for (const key of Object.keys(process.env)) delete process.env[key];
+			Object.assign(process.env, env);
 			rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 		},
 	};
@@ -111,10 +122,14 @@ export function rig(options: { bin?: string } = {}): Rig {
 		on: (event: string, handler: Any) => {
 			(handlers[event] ??= []).push(handler);
 		},
+		getAllTools: () => [{ name: "bash", sourceInfo: { source: self.bash } }],
+		getActiveTools: () => ["read", "bash", "edit", "write"],
+		getSettings: () => self.settings,
 		sendMessage: (message: Any, options: Any) => self.messages.push({ message, options }),
 	} as unknown as ExtensionAPI;
 	oms(api);
 	void self.emit("session_start");
+	void self.emit("resources_discover");
 	return self;
 }
 

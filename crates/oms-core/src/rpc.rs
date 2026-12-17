@@ -1,10 +1,10 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION,
+    PROTOCOL_VERSION, VERSION, digest,
     process::Lines,
     runs::{Manager, Notice},
-    types::{Failure, FailureKind, Result, RunRecord, RunRequest, Verdict},
+    types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
     workspace,
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -27,6 +27,8 @@ pub const METHODS: &[&str] = &[
     "agent.output",
     "agent.cancel",
     "agent.verdict",
+    "job.start",
+    "output.digest",
     "workspace.changes",
     "workspace.status",
     "shutdown",
@@ -84,6 +86,12 @@ struct Id {
 struct Output {
     id: String,
     offset: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Long {
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -338,6 +346,17 @@ impl Server {
             "agent.verdict" => {
                 let p: Judge = parse(params)?;
                 json!({"run": view(&manager.judge(&p.id, p.verdict)?)})
+            }
+            "job.start" => {
+                let p: JobRequest = parse(params)?;
+                json!({"run": view(&manager.start_job(p)?)})
+            }
+            "output.digest" => {
+                let p: Long = parse(params)?;
+                let work = move || digest::Output::new(&p.text).reduced();
+                let short = tokio::task::spawn_blocking(work).await;
+                let short = short.map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
+                json!({"text": short.text, "dropped": short.dropped})
             }
             "workspace.changes" => {
                 let p: Since = parse(params)?;

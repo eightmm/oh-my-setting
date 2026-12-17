@@ -26,6 +26,8 @@ use std::{
 };
 use tokio::sync::{Semaphore, mpsc, watch};
 
+mod job;
+
 pub const DEPTH_ENV: &str = "OMS_V2_DEPTH";
 const STATUS_TTL: i64 = 300;
 const MAX_TASK: usize = 256 * 1024;
@@ -170,7 +172,9 @@ impl Manager {
                 FailureKind::Interrupted,
                 "the process that ran this worker ended before it finished",
             ));
-            if run.summary.is_empty() {
+            if run.action == Action::Job {
+                self.conclude(&mut run);
+            } else if run.summary.is_empty() {
                 let (text, _) = self.store.transcript(&run.id, None)?;
                 run.summary = scrub::tail(&text, 1500).to_string();
             }
@@ -263,6 +267,9 @@ impl Manager {
     }
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
+        if req.action == Action::Job {
+            return Err(Failure::invalid("job.start runs a shell command, no agent"));
+        }
         if req.model.is_some() && req.provider.is_none() {
             return Err(Failure::invalid("name the provider together with a model"));
         }
@@ -420,21 +427,26 @@ impl Manager {
                     Some(_) => {}
                 }
             }
-            if let Err(e) = me.store.save(&run) {
-                eprintln!("oms-v2: cannot save run {}: {e}", run.id);
-            }
-            // Waiters read the store, so it is written before they wake.
-            lock(&me.live).remove(&id);
-            let _ = finished.send(true);
-            me.store.prune(me.cfg.limits.keep_runs);
-            if let Some(tx) = &me.notices {
-                let _ = tx.send(Notice::Finished { run: Box::new(run) }).await;
-            }
+            me.settle(run, finished).await;
         });
         Ok(Started {
             run,
             duplicate: false,
         })
+    }
+
+    /// Makes an ended run known, first to the store, then to who waits for it.
+    async fn settle(&self, run: RunRecord, finished: watch::Sender<bool>) {
+        if let Err(e) = self.store.save(&run) {
+            eprintln!("oms-v2: cannot save run {}: {e}", run.id);
+        }
+        // Waiters read the store, so it is written before they wake.
+        lock(&self.live).remove(&run.id);
+        let _ = finished.send(true);
+        self.store.prune(self.cfg.limits.keep_runs);
+        if let Some(tx) = &self.notices {
+            let _ = tx.send(Notice::Finished { run: Box::new(run) }).await;
+        }
     }
 
     fn resumable(
@@ -497,6 +509,9 @@ impl Manager {
             attempts: vec![],
             provider_session: None,
             verdict: None,
+            name: None,
+            exit_code: None,
+            log: None,
             owner: self.me.clone(),
             child: None,
         })
@@ -521,19 +536,7 @@ impl Manager {
             self.update(id, |_| {})
                 .expect("run is live until drive returns")
         };
-        let finish = |mut run: RunRecord, status, error| {
-            run.status = status;
-            run.error = error;
-            if let Some(e) = run.error.as_mut()
-                && e.kind == FailureKind::Cancelled
-                && self.closing.load(Ordering::Relaxed)
-            {
-                e.message = "its session ended".into();
-            }
-            run.finished_at = Some(crate::now());
-            run.activity = None;
-            run
-        };
+        let finish = |run, status, error| self.ended(run, status, error);
         let stop = Failure::new(FailureKind::Cancelled, "cancelled on request");
         let permit = tokio::select! {
             permit = self.slots.acquire() => permit,
@@ -687,6 +690,20 @@ impl Manager {
         unreachable!("a plan has at least one choice")
     }
 
+    fn ended(&self, mut run: RunRecord, status: RunStatus, error: Option<Failure>) -> RunRecord {
+        run.status = status;
+        run.error = error;
+        if let Some(e) = run.error.as_mut()
+            && e.kind == FailureKind::Cancelled
+            && self.closing.load(Ordering::Relaxed)
+        {
+            e.message = "its session ended".into();
+        }
+        run.finished_at = Some(crate::now());
+        run.activity = None;
+        run
+    }
+
     fn note_health(&self, name: &str, failure: Option<&Failure>) {
         let mut health = lock(&self.health);
         match failure.map(|f| f.kind) {
@@ -801,6 +818,7 @@ impl Manager {
             program: call.program.into(),
             args: command.args,
             env,
+            inherit: false,
             cwd,
             stdin: command.stdin,
             hold_stdin: false,
@@ -1183,6 +1201,7 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             "Check independently whether the claim below holds. Run the relevant tests or \
              reproduce it; do not fix anything."
         }
+        Action::Job => unreachable!("routing refuses a job"),
     };
     let access = match req.mode() {
         Mode::ReadOnly => "You have read access only; do not try to change files.",

@@ -21,7 +21,8 @@ export interface Failure {
 
 export interface Run {
 	id: string;
-	action: (typeof ACTIONS)[number];
+	/** `job` is a shell command in the background; no agent does it. */
+	action: (typeof ACTIONS)[number] | "job";
 	mode: "read_only" | "write";
 	task: string;
 	cwd: string;
@@ -50,6 +51,10 @@ export interface Run {
 	attempts: { provider: string; model: string | null; error: Failure }[];
 	provider_session: string | null;
 	verdict: (typeof VERDICTS)[number] | null;
+	/** Of a job. `log` is the file with its output once it has ended. */
+	name: string | null;
+	exit_code: number | null;
+	log: string | null;
 }
 
 export interface Provider {
@@ -80,7 +85,7 @@ export interface Provider {
 }
 
 export interface RunRequest {
-	action: Run["action"];
+	action: (typeof ACTIONS)[number];
 	task: string;
 	cwd: string;
 	provider?: string;
@@ -136,6 +141,12 @@ export interface Methods {
 	"agent.result": [{ id: string }, { run: Run; text: string }];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
 	"agent.cancel": [{ id: string }, { run: Run }];
+	"job.start": [
+		{ command: string; cwd: string; name?: string; timeout_secs?: number; session?: string; shell?: string },
+		{ run: Run },
+	];
+	/** The text without routine lines, and how many of those there were. */
+	"output.digest": [{ text: string }, { text: string; dropped: number }];
 	"workspace.changes": [{ cwd: string; since?: string }, Changes];
 	"workspace.status": [{ cwd: string }, GitState];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];

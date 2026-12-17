@@ -1,0 +1,606 @@
+//! Shortens the output of a command without a model. Lines that are known to be
+//! routine, such as passing tests and build steps, become one line that says
+//! which they were. Everything else stays as it is, byte for byte.
+use crate::scrub;
+use regex::{Regex, RegexSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+    sync::LazyLock,
+};
+
+pub struct Digest {
+    pub text: String,
+    /// Lines, and earlier states of a progress line, that are not in the text.
+    pub dropped: usize,
+}
+
+/// Fewer routine lines in a row stay: a marker would save next to nothing.
+const MIN_RUN: usize = 4;
+/// So many equal lines in a row are noise; a table in a source file has fewer.
+const MIN_REPEATS: usize = 100;
+/// What a line may take in a summary.
+const MAX_LINE: usize = 300;
+
+fn set(patterns: &[&str]) -> RegexSet {
+    RegexSet::new(patterns).expect("static pattern")
+}
+fn pattern(text: &str) -> Regex {
+    Regex::new(text).expect("static pattern")
+}
+
+/// Whole lines that say only that something went as it should. They are strict,
+/// because a line that is wrongly taken for one of these goes unseen.
+static ROUTINE: LazyLock<RegexSet> = LazyLock::new(|| {
+    set(&[
+        // cargo, which aligns its verbs to the right, and cargo test.
+        r"^ {1,9}(Compiling|Checking|Building|Downloading|Downloaded|Fresh|Documenting|Updating|Locking|Adding|Unpacking|Installing|Running|Dirty|Blocking|Packaging|Verifying|Scraping|Doc-tests) \S",
+        r"^test .+ \.\.\. (ok|ignored\b.*)$",
+        r"^running \d+ tests?$",
+        r"^test result: ok\. 0 passed; 0 failed;",
+        r"^ +PASS \[ *[\d.]+s\] ",
+        // pytest, unittest and pip.
+        r"^\S+::\S.* (PASSED|SKIPPED|XFAIL)( .*)?( +\[ *\d+%\])?$",
+        r"^\[gw\d+\] \[ *\d+%\] (PASSED|SKIPPED|XFAIL) ",
+        r"^(\S+\.py )?[.sx]+ +\[ *\d+%\]$",
+        r"^test\w* \([\w.]+\).* \.\.\. (ok|skipped\b.*)$",
+        r"^ *(Collecting|Downloading|Using cached|Requirement already satisfied:|Preparing metadata|Getting requirements|Installing build|Building wheel for) ?\S",
+        // node --test as text and as TAP, jest and vitest.
+        r"^\s*[✔✓√▶] ",
+        r"^\s*(ok \d+\b|# Subtest: )",
+        r"^\s+(---|\.\.\.|duration_ms: [\d.]+|type: '\w+')$",
+        r"^\s*PASS +\S+\.\w+",
+        r"^npm (http|timing|sill|verb) ",
+        // go test.
+        r"^\s*=== (RUN|PAUSE|CONT|NAME) ",
+        r"^\s*--- (PASS|SKIP): ",
+        r"^(ok\s+\S+\s+(\(cached\)|[\d.]+s)|\?\s+\S+\s+\[no test files\])",
+        r"^go: (downloading|finding|extracting) ",
+        // Compilers started by make, cmake, ninja and the kernel's kind of make.
+        r"^(\S*/)?(ccache )?(\S*[-/])?(gcc|g\+\+|cc|c\+\+|clang|clang\+\+|nvcc|gfortran|mpicc|mpicxx)(-[\d.]+)? .*-[co] ",
+        r"^(\[ *\d+%\]|\[\d+/\d+\]) (Building|Built target|Linking|Compiling|Generating|Automatic|Copying|Checking|Performing|Creating|Completed|Scanning|Bundling) ?",
+        r"^  (CC|CXX|LD|AR|AS|GEN|HOSTCC|HOSTCXX|CCLD|NVCC|NVLD)( \[M\])? +\S",
+        r"^make(\[\d+\])?: (Entering|Leaving) directory ",
+        r"^libtool: (compile|link): ",
+        r"^-- (Found|Looking for|Performing Test|Check for|Detecting|Checking) ",
+        r"^checking .+\.\.\. ",
+        // Packages and images.
+        r"^(Get|Hit|Ign):\d+ |^(Selecting previously unselected|Preparing to unpack|Unpacking|Setting up|Processing triggers for) \S",
+        r"^[0-9a-f]{12}: (Pulling|Waiting|Verifying|Download|Extracting|Pull complete|Already exists)",
+        // A bar that was drawn as a line of its own.
+        r"^\s*\[?[-=#>█▓▒░━╸ ]{8,}\]?\s*\d{1,3}(\.\d+)?%|^\s*\d{1,3}(\.\d+)?%\s*[\[|]",
+    ])
+});
+/// One step of many. The first and the last ones of a row stay.
+static STEP: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"\d{1,3}%\|[^|]*\| *\d+/",
+        r"|(?i)(\b|_)(epoch|step|iter|iteration|batch)s?\b[\s:=\[('\x22#]*\d.*",
+        r"(\b|_)(loss|lr|acc|accuracy|ppl|perplexity|grad_norm|eta|it/s|s/it|tok/s|samples/s|learning_rate)\b",
+        r"|(?i)(\b|_)(loss|lr|learning_rate)\b.*(\b|_)(epoch|step|iter|iteration|batch)s?\b[\s:=\[('\x22#]*\d",
+    ))
+});
+static MILESTONE: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)\b(best|saved|saving|checkpoint|early.stop\w*|diverged)\b"));
+static NOT_FINITE: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)[\s:=]([+-]?inf|nan)\b"));
+/// A carriage return is progress only between states like these.
+static PROGRESS: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)\d ?%|\d+/\d+|\d ?[kmg]i?b\b|\beta\b|it/s|--:--"));
+/// A difference shows lines of other texts; none of them is noise here.
+static DIFF: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?m)^diff (--git|-\w+) |^--- .+\n\+\+\+ "));
+
+static FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i:\b(error|errors|fatal|panicked|exception|segmentation fault|undefined reference|out of memory|killed|failed|failures?|not ok|no such file|command not found|assertion)\b)",
+        r"|\w(Error|Exception)\b|^E {2,}|\bFAIL\b|^\s*[✖✗×] |^Traceback |^---- .+ ----$",
+    ))
+});
+static WARNED: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bwarn(ing)?s?\b|Warning\b"));
+/// Totals that count no failure.
+static NONE_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(
+        r"(?i)\b(0|no) (errors?|failed|failures?|warnings?)\b|\b(failed|failures|errors|warnings|fail)[:=]? 0\b",
+    )
+});
+
+fn bare(line: &str) -> &str {
+    line.trim_end_matches(['\n', '\r'])
+}
+
+/// The last state of a line that was drawn several times, and how many went.
+fn settled(line: &str) -> (&str, usize) {
+    let body = bare(line);
+    match body.rsplit_once('\r') {
+        Some((before, last)) if PROGRESS.is_match(body) => {
+            // A final blank only clears the bar.
+            let last = match last.trim() {
+                "" => before.rsplit('\r').find(|s| !s.trim().is_empty()),
+                _ => Some(last),
+            };
+            let states = body.matches('\r').count();
+            (last.unwrap_or_default(), states)
+        }
+        _ => (body, 0),
+    }
+}
+
+/// Which lines are noise. Nothing is said about rows too short to matter.
+fn noise(lines: &[&str]) -> Vec<bool> {
+    let mut noise = vec![false; lines.len()];
+    let mut steps: Vec<usize> = Vec::new();
+    let row = |steps: &mut Vec<usize>, noise: &mut [bool]| {
+        let broken = steps.iter().find(|at| NOT_FINITE.is_match(lines[**at]));
+        let last = steps.len().saturating_sub(2);
+        for at in steps.get(1..last).unwrap_or_default() {
+            noise[*at] = Some(at) != broken;
+        }
+        steps.clear();
+    };
+    for (at, line) in lines.iter().enumerate() {
+        let shown = settled(line).0;
+        if shown.len() < 4 {
+            // Too short for any pattern, and some outputs have millions of them.
+            if !shown.trim().is_empty() {
+                row(&mut steps, &mut noise);
+            }
+            continue;
+        }
+        let plain = if shown.contains('\u{1b}') {
+            scrub::redact(shown)
+        } else {
+            Cow::Borrowed(shown)
+        };
+        if plain.trim().is_empty() {
+            continue;
+        }
+        if ROUTINE.is_match(&plain) {
+            noise[at] = true;
+        } else if STEP.is_match(&plain) && !MILESTONE.is_match(&plain) {
+            steps.push(at);
+        } else {
+            row(&mut steps, &mut noise);
+        }
+    }
+    row(&mut steps, &mut noise);
+
+    // A message of one or two lines that comes again and again.
+    for every in [1, 2] {
+        let mut from = every;
+        for at in every..=lines.len() {
+            let same = lines.get(at).is_some_and(|line| {
+                let text = bare(line);
+                text == bare(lines[at - every])
+                    && text.len() >= 8
+                    && text.bytes().any(|b| b.is_ascii_alphabetic())
+            });
+            if !same {
+                if at - from >= MIN_REPEATS {
+                    noise[from..at].fill(true);
+                }
+                from = at + 1;
+            }
+        }
+    }
+
+    // Blank lines between two noisy ones go with them; short rows stay.
+    let mut at = 0;
+    while at < lines.len() {
+        if !noise[at] {
+            at += 1;
+            continue;
+        }
+        let (from, mut last) = (at, at);
+        while at < lines.len() && (noise[at] || bare(lines[at]).trim().is_empty()) {
+            if noise[at] {
+                last = at;
+            }
+            at += 1;
+        }
+        noise[from..=last].fill(last + 1 - from >= MIN_RUN);
+    }
+    noise
+}
+
+/// Numbers are those of the whole text, for a reader that wants these lines.
+fn marker(from: usize, to: usize) -> String {
+    let count = to - from;
+    format!(
+        "[lines {}-{to} left out: {count} routine or repeated lines]\n",
+        from + 1
+    )
+}
+
+/// A text split into lines, with the noisy ones known.
+pub struct Output<'a> {
+    text: &'a str,
+    lines: Vec<&'a str>,
+    noise: Vec<bool>,
+    /// Nothing in it may change.
+    diff: bool,
+}
+
+impl<'a> Output<'a> {
+    pub fn new(text: &'a str) -> Self {
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let diff = DIFF.is_match(text);
+        let noise = match diff {
+            true => vec![false; lines.len()],
+            false => noise(&lines),
+        };
+        Self {
+            text,
+            lines,
+            noise,
+            diff,
+        }
+    }
+
+    /// Everything but the noise.
+    pub fn reduced(&self) -> Digest {
+        let Self {
+            text, lines, noise, ..
+        } = self;
+        let mut out = String::with_capacity(text.len() / 2);
+        let (mut dropped, mut at) = (0, 0);
+        while at < lines.len() {
+            if noise[at] {
+                let from = at;
+                while noise.get(at) == Some(&true) {
+                    at += 1;
+                }
+                dropped += at - from;
+                out.push_str(&marker(from, at));
+                continue;
+            }
+            let (shown, states) = settled(lines[at]);
+            if states > 0 {
+                dropped += states;
+                out.push_str(shown);
+                out.push_str(&lines[at][bare(lines[at]).len()..]);
+            } else {
+                out.push_str(lines[at]);
+            }
+            at += 1;
+        }
+        // A source file may hold a piece of such a log; a small gain is not worth it.
+        if self.diff || dropped == 0 || out.len() > text.len() / 10 * 9 {
+            return Digest {
+                text: text.to_string(),
+                dropped: 0,
+            };
+        }
+        Digest { text: out, dropped }
+    }
+
+    /// At most `max` bytes: the end, what failed with the lines around it, then
+    /// warnings, then the beginning, as far as there is room.
+    pub fn summary(&self, max: usize) -> String {
+        let mut short = self.reduced().text;
+        if short.len() <= max {
+            short.truncate(short.trim_end().len());
+            return short;
+        }
+        let Self { lines, noise, .. } = self;
+        let cut = |at: usize| scrub::head(settled(lines[at]).0, MAX_LINE);
+        let mut chosen = BTreeSet::new();
+        // Each line may open a gap, so it pays for a marker unless it has a neighbour.
+        let mut room = max.saturating_sub(80);
+        let take = |at: usize, limit: &mut usize, chosen: &mut BTreeSet<usize>| {
+            if chosen.contains(&at) || lines.get(at).is_none() || noise[at] {
+                return true;
+            }
+            let beside = at > 0 && chosen.contains(&(at - 1)) || chosen.contains(&(at + 1));
+            let cost = cut(at).len() + 5 + if beside { 0 } else { 60 };
+            let fits = cost <= *limit;
+            if fits {
+                *limit -= cost;
+                chosen.insert(at);
+            }
+            fits
+        };
+
+        let mut end = room * 35 / 100;
+        room -= end;
+        let last = lines.iter().rposition(|l| !l.trim().is_empty());
+        for at in (0..=last.unwrap_or(0)).rev() {
+            if !take(at, &mut end, &mut chosen) {
+                break;
+            }
+        }
+        room += end;
+        let mut seen = HashSet::new();
+        for (pattern, before, after) in [(&FAILED, 3, 5), (&WARNED, 0, 2)] {
+            for at in 0..lines.len() {
+                let line = settled(lines[at]).0;
+                if noise[at]
+                    || !pattern.is_match(&NONE_FAILED.replace_all(line, ""))
+                    || !seen.insert(line.trim())
+                {
+                    continue;
+                }
+                if !take(at, &mut room, &mut chosen) {
+                    break;
+                }
+                for near in at + 1..=at + after {
+                    if lines.get(near).is_none_or(|l| l.trim().is_empty()) {
+                        break;
+                    }
+                    take(near, &mut room, &mut chosen);
+                }
+                for near in (at.saturating_sub(before)..at).rev() {
+                    if lines[near].trim().is_empty() {
+                        break;
+                    }
+                    take(near, &mut room, &mut chosen);
+                }
+            }
+        }
+        for at in 0..lines.len() {
+            if !take(at, &mut room, &mut chosen) {
+                break;
+            }
+        }
+
+        let mut out = String::new();
+        let mut next = 0;
+        for at in chosen {
+            if at > next {
+                out.push_str(&format!("[lines {}-{at} left out]\n", next + 1));
+            }
+            let line = settled(lines[at]).0;
+            out.push_str(cut(at));
+            out.push_str(if line.len() > MAX_LINE { "…\n" } else { "\n" });
+            next = at + 1;
+        }
+        if next < lines.len() {
+            out.push_str(&format!("[lines {}-{} left out]\n", next + 1, lines.len()));
+        }
+        out.truncate(out.trim_end().len());
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `count` lines made from a pattern that holds one `§`.
+    fn rows(count: usize, line: &str) -> String {
+        (0..count)
+            .map(|n| line.replace('§', &n.to_string()) + "\n")
+            .collect()
+    }
+    fn reduce(text: &str) -> Digest {
+        Output::new(text).reduced()
+    }
+    fn summary(text: &str, max: usize) -> String {
+        Output::new(text).summary(max)
+    }
+    fn has(text: &str, words: &[&str]) {
+        for word in words {
+            assert!(text.contains(word), "no {word:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn cargo_keeps_diagnostics_failures_and_totals() {
+        let log = rows(40, "   Compiling crate-§ v1.0.§")
+            + "warning: unused variable: `x`\n --> src/lib.rs:7:9\n  |\n7 |     let x = 1;\n\n"
+            + "    Finished `test` profile [unoptimized] target(s) in 41.02s\n"
+            + "     Running unittests src/lib.rs (target/debug/deps/a-0a1b)\n\nrunning 302 tests\n"
+            + &rows(150, "test parser::reads_error_§ ... ok")
+            + "test parser::empty_input ... FAILED\n"
+            + &rows(151, "test solver::step_§ ... ok")
+            + "\nfailures:\n\n---- parser::empty_input stdout ----\n\
+               thread 'parser::empty_input' panicked at src/parser.rs:88:5:\n\
+               assertion `left == right` failed\n  left: 0\n right: 1\n\n\nfailures:\n    parser::empty_input\n\n\
+               test result: FAILED. 301 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n";
+        let kept = [
+            "unused variable: `x`\n --> src/lib.rs:7:9",
+            "test parser::empty_input ... FAILED",
+            "panicked at src/parser.rs:88:5:\nassertion `left == right` failed\n  left: 0\n right: 1",
+            "301 passed; 1 failed",
+        ];
+        let short = reduce(&log);
+        has(&short.text, &kept);
+        has(
+            &short.text,
+            &["[lines 1-40 left out: 40 routine or repeated lines]\nwarning: "],
+        );
+        assert!(short.text.len() * 10 < log.len(), "{}", short.text);
+        let gone = log.lines().count() - short.text.lines().count();
+        assert_eq!(short.dropped, gone + 3, "each marker stands for its lines");
+        assert_eq!(summary(&log, 2500), short.text.trim_end());
+        assert_eq!(
+            reduce(&short.text).text,
+            short.text,
+            "nothing is left to do"
+        );
+    }
+
+    #[test]
+    fn python_keeps_the_traceback_and_the_failed_test() {
+        let log = "============ test session starts ============\ncollected 412 items\n\n"
+            .to_string()
+            + &rows(30, "tests/test_mod_§.py .......... [ 4%]")
+            + "tests/test_dist.py ...F..                  [ 80%]\n"
+            + &rows(20, "tests/test_late.py::test_case[§] PASSED [ 90%]")
+            + "\n=================== FAILURES ===================\n_______ test_kl _______\n\n\
+               >       assert kl(p, q) == approx(0.5)\nE       assert 0.25 == 0.5 ± 5.0e-07\n\n\
+               tests/test_dist.py:31: AssertionError\n\
+               =========== short test summary info ===========\n\
+               FAILED tests/test_dist.py::test_kl - assert 0.25 == 0.5\n\
+               ======== 1 failed, 411 passed in 12.31s ========\n";
+        let short = reduce(&log).text;
+        has(
+            &short,
+            &[
+                "tests/test_dist.py ...F..",
+                "E       assert 0.25",
+                "test_dist.py:31: AssertionError",
+                "1 failed, 411 passed in 12.31s",
+            ],
+        );
+        assert!(
+            !short.contains("PASSED") && !short.contains("test_mod_"),
+            "{short}"
+        );
+
+        // A crash in the middle of unknown output still makes it into a summary.
+        let crash = rows(400, "row § of something nobody knows")
+            + "Traceback (most recent call last):\n  File \"train.py\", line 41, in <module>\n    main()\n  \
+               File \"train.py\", line 12, in main\n    x = load()\nKeyError: 'weights'\n"
+            + &rows(400, "cleanup of worker § is done");
+        let short = summary(&crash, 2500);
+        has(
+            &short,
+            &[
+                "File \"train.py\", line 12, in main",
+                "KeyError: 'weights'",
+                "worker 399 is done",
+            ],
+        );
+        has(&short, &[" left out]\n", "row 0 of"]);
+        assert!(short.len() <= 2500, "{}", short.len());
+    }
+
+    #[test]
+    fn javascript_go_and_compilers_keep_what_failed() {
+        let node = rows(60, "✔ parses form § (0.4ms)")
+            + "✖ rejects an empty form (1.2ms)\nℹ tests 61\nℹ pass 60\nℹ fail 1\n";
+        has(
+            &reduce(&node).text,
+            &["✖ rejects an empty form", "ℹ fail 1"],
+        );
+        let tap = "TAP version 13\n".to_string()
+            + &rows(
+                30,
+                "# Subtest: case §\nok 1 - case §\n  ---\n  duration_ms: 0.4\n  type: 'test'\n  ...",
+            )
+            + "# Subtest: bad\nnot ok 31 - bad\n  ---\n  duration_ms: 3.1\n  location: 'a.test.js:4:1'\n  \
+               error: 'Expected 1'\n  ...\n1..31\n# fail 1\n";
+        let short = reduce(&tap).text;
+        has(
+            &short,
+            &[
+                "not ok 31 - bad\n  ---\n",
+                "location: 'a.test.js:4:1'\n  error:",
+                "# fail 1",
+            ],
+        );
+        assert!(short.len() * 5 < tap.len(), "{short}");
+        let go = rows(50, "=== RUN   TestCase§\n--- PASS: TestCase§ (0.00s)")
+            + "=== RUN   TestSum\n    sum_test.go:14: got 3, want 4\n--- FAIL: TestSum (0.00s)\nFAIL\n\
+               FAIL\texample.com/sum\t0.012s\n"
+            + &rows(5, "ok  \texample.com/pkg§\t0.101s");
+        has(
+            &reduce(&go).text,
+            &[
+                "sum_test.go:14: got 3, want 4\n--- FAIL: TestSum",
+                "FAIL\texample.com/sum",
+            ],
+        );
+        let make = rows(
+            90,
+            "[ 12%] Building CXX object src/CMakeFiles/app.dir/file§.cpp.o",
+        ) + &rows(10, "/usr/bin/nvcc -O3 -I. -x cu -c kernel§.cu -o kernel§.o")
+            + "kernel7.cu(41): error: identifier \"dim_t\" is undefined\n\
+               src/a.c:10:5: warning: implicit declaration of function 'f' [-Wimplicit]\n\
+               /usr/bin/ld: main.o: undefined reference to `g'\nmake: *** [Makefile:12: app] Error 1\n";
+        let short = reduce(&make).text;
+        has(
+            &short,
+            &[
+                "kernel7.cu(41): error:",
+                "a.c:10:5: warning:",
+                "undefined reference",
+                "Error 1",
+            ],
+        );
+        assert_eq!(short.lines().count(), 5, "{short}");
+    }
+
+    #[test]
+    fn training_keeps_both_ends_milestones_and_the_first_nan() {
+        let log = "loading data\n".to_string()
+            + &rows(200, "epoch 1 step § | loss 2.31 | lr 3e-4 | 12.1 it/s")
+            + "validation: ppl 9.1, saved checkpoint ckpt/1.pt\n"
+            + &rows(50, "{'loss': 1.9, 'grad_norm': 0.4, 'epoch': 1.§}")
+            + &rows(50, "epoch 2 step § | loss nan | lr 3e-4")
+            + "done in 00:41:10\n";
+        let short = reduce(&log).text;
+        has(
+            &short,
+            &[
+                "step 0 |",
+                "step 199 |",
+                "saved checkpoint ckpt/1.pt",
+                "epoch 2 step 0 | loss nan",
+                "epoch 2 step 49 |",
+                "done in 00:41:10",
+            ],
+        );
+        assert!(short.lines().count() < 16, "{short}");
+
+        let bar = (0..300)
+            .map(|n| format!("\r{}%|███   | {n}/300 [00:01<00:02, 9.1it/s]", n / 3))
+            .collect::<String>()
+            + "\r100%|██████| 300/300 [00:30<00:00, 9.9it/s]\nsaved\n";
+        let short = reduce(&bar);
+        assert_eq!(
+            short.text,
+            "100%|██████| 300/300 [00:30<00:00, 9.9it/s]\nsaved\n"
+        );
+        assert_eq!(short.dropped, 301);
+
+        let warned = "start\n".to_string()
+            + &"/x/y.py:3: UserWarning: slow path\n  warnings.warn(text)\n".repeat(80)
+            + "end\n";
+        let short = reduce(&warned).text;
+        assert_eq!(short.matches("UserWarning").count(), 1, "{short}");
+    }
+
+    #[test]
+    fn text_without_noise_comes_back_byte_for_byte() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        for file in std::fs::read_dir(root).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_file() {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let short = reduce(&text);
+                assert_eq!((short.dropped, short.text == text), (0, true), "{path:?}");
+            }
+        }
+        let log = rows(60, " test a::b§ ... ok") + &rows(60, "   Compiling x§ v1");
+        let csv = "epoch,step,loss\n".to_string() + &rows(300, "1,§,0.25");
+        for text in [
+            format!("diff --git a/log b/log\n--- a/log\n+++ b/log\n@@ -1,120 +1,121 @@\n{log}+x\n"),
+            csv,
+            "a: 1\r\nb: 2\r\n\r\nc: 3".into(),
+            "old\rmac\rtext\r".repeat(50),
+            "}\n".repeat(200),
+            "\n".repeat(50),
+            String::new(),
+        ] {
+            let short = reduce(&text);
+            assert_eq!((short.dropped, &short.text), (0, &text));
+        }
+        let few = "   Compiling a v1\n   Compiling b v1\nhello\n";
+        assert_eq!(reduce(few).text, few, "too little to be worth a marker");
+    }
+
+    #[test]
+    fn a_summary_fits_whatever_comes() {
+        for text in [
+            "x".repeat(100_000),
+            rows(5000, "error: number § of very many"),
+            "é".repeat(5000) + "\n" + &rows(900, "line §"),
+        ] {
+            let short = summary(&text, 2500);
+            assert!(short.len() <= 2500 && !short.is_empty(), "{}", short.len());
+        }
+        let none = summary(&rows(300, "1 passed, 0 errors in file §"), 1000);
+        has(&none, &["file 0\n", "file 299"]);
+    }
+}

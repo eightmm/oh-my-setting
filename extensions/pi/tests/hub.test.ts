@@ -10,6 +10,7 @@ const base: Run = {
 	created_at: 100, started_at: 100, finished_at: 112, activity: null, summary: "All fine.",
 	findings: [], evidence: [], tools: 1, changed_files: [], patch: null, root: null, left_out: [], kept: null, error: null, usage: null,
 	route: ["deep profile matches `sol`"], attempts: [], provider_session: null, verdict: null,
+	name: null, exit_code: null, log: null,
 };
 
 function open(runs: Run[], replies: Record<string, unknown> = {}) {
@@ -68,6 +69,19 @@ test("selection, report and escape", async () => {
 	assert.equal(h.closed(), false);
 	await h.press(ESC as string);
 	assert.equal(h.closed(), true);
+	h.hub.dispose();
+});
+
+test("a command shows itself and its exit code", async () => {
+	const job: Run = {
+		...base, action: "job", mode: "write", task: "make all\nmake check", provider: null, model: null, effort: null,
+		status: "failed", error: { kind: "command_failed", message: "exit code 2" }, exit_code: 2, log: "/s/transcript.txt", summary: "a.c:3: error", tools: 0, route: [],
+	};
+	const h = open([job, { ...job, id: "r2", name: "the build", status: "succeeded", error: null, exit_code: 0 }]);
+	await h.settle();
+	assert.match(h.text(), /› ✗ job {6}make all 12s exit 2 *\n[^]*✓ job {6}the build 12s {2}make all/);
+	assert.match(h.text(), /failed · 12s · exit code 2\][^]*Full output.*transcript\.txt[^]*a\.c:3: error/);
+	assert.doesNotMatch(h.text(), /unassigned|Error:|used no tool/);
 	h.hub.dispose();
 });
 

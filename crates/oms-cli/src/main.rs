@@ -7,6 +7,7 @@ use oms_core::{
     quota::Overage,
     rpc,
     runs::Manager,
+    scrub,
     types::{Action, Failure, Mode, Profile, Result, RunRecord, RunRequest, RunStatus, Verdict},
 };
 use serde_json::json;
@@ -492,13 +493,21 @@ fn provider_line(p: &Status, wide: usize) -> String {
 fn run_line(r: &RunRecord) -> String {
     let until = r.finished_at.unwrap_or_else(oms_core::now);
     let name = |v: serde_json::Value| v.as_str().unwrap_or("?").to_string();
+    let (provider, model) = match r.action {
+        Action::Job => {
+            let command = r.name.as_ref().unwrap_or(&r.task);
+            let line = command.lines().next().unwrap_or("");
+            (Some(scrub::head(line, 60)), Some(""))
+        }
+        _ => (r.provider.as_deref(), r.model.as_deref()),
+    };
     format!(
         "{} {:<11} {:<8} {} {} {}s  {}",
         r.id,
         name(json!(r.status)),
         name(json!(r.action)),
-        r.provider.as_deref().unwrap_or("-"),
-        r.model.as_deref().unwrap_or("-"),
+        provider.unwrap_or("-"),
+        model.unwrap_or("-"),
         until - r.started_at.unwrap_or(r.created_at),
         r.error
             .as_ref()
@@ -519,6 +528,9 @@ fn report(run: &RunRecord, text: &str) {
         if let Some(root) = &run.root {
             say!("apply:   git -C '{root}' apply '{patch}'");
         }
+    }
+    if let Some(log) = &run.log {
+        say!("\nfull output: {log}");
     }
     if let Some(copy) = &run.kept {
         say!(

@@ -1,0 +1,269 @@
+//! Background shell commands through the real binary.
+use crate::rig::{Client, Rig, alive, eventually};
+use serde_json::{Value, json};
+use std::{fs, time::Duration};
+
+fn start(c: &mut Client, rig: &Rig, command: &str, extra: Value) -> Result<Value, Value> {
+    let mut params = json!({"command": command, "cwd": rig.repo.display().to_string()});
+    for (key, value) in extra.as_object().unwrap() {
+        params[key] = value.clone();
+    }
+    Ok(c.call("job.start", params)?["run"].take())
+}
+fn finish(c: &mut Client, rig: &Rig, command: &str, extra: Value) -> Value {
+    let run = start(c, rig, command, extra).unwrap();
+    c.wait(run["id"].as_str().unwrap())
+}
+fn log(run: &Value) -> String {
+    fs::read_to_string(run["log"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_SETTING".into(), "from the user".into()));
+    // As in a job that runs a core of its own.
+    rig.env.push(("OMS_V2_RUN".into(), "outer".into()));
+    let mut c = rig.serve();
+    let command = "echo one; echo two >&2; echo three; echo \"$MY_SETTING in $PWD\"\n\
+                   read -r x || echo no input; printf 'four'; exit 3";
+    let run = start(&mut c, &rig, command, json!({"session": "s1"})).unwrap();
+    assert_eq!(
+        (&run["status"], &run["action"], &run["task"]),
+        (&json!("running"), &json!("job"), &json!(command))
+    );
+    let run = c.wait(run["id"].as_str().unwrap());
+    let said = format!(
+        "one\ntwo\nthree\nfrom the user in {}\nno input\nfour",
+        rig.repo.display()
+    );
+    assert_eq!(run["summary"], said);
+    assert_eq!(log(&run), said + "\n");
+    assert_eq!(
+        (&run["status"], &run["exit_code"], &run["error"]),
+        (
+            &json!("failed"),
+            &json!(3),
+            &json!({"kind": "command_failed", "message": "exit code 3"})
+        )
+    );
+    let done = c.until(|n| n["method"] == "agent.finished");
+    assert_eq!(done["params"]["run"]["id"], run["id"]);
+    let listed = c.call("agent.list", json!({"session": "s1"})).unwrap();
+    assert_eq!(listed["runs"][0]["id"], run["id"]);
+
+    // The same again at once and after failures: nothing holds a command back.
+    for _ in 0..3 {
+        let a = start(&mut c, &rig, "exit 1", json!({"name": "check"})).unwrap();
+        let b = start(&mut c, &rig, "exit 1", json!({})).unwrap();
+        assert_ne!(a["id"], b["id"]);
+        assert_eq!(a["name"], "check");
+        assert_eq!(c.wait(a["id"].as_str().unwrap())["exit_code"], 1);
+    }
+    let ok = finish(&mut c, &rig, "true", json!({"shell": "/bin/sh"}));
+    assert_eq!(
+        (&ok["status"], &ok["exit_code"], &ok["error"]),
+        (&json!("succeeded"), &json!(0), &Value::Null)
+    );
+    let text = String::from_utf8(rig.cli(&["agents"]).stdout).unwrap();
+    assert!(text.contains("failed      job      check"), "{text}");
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn what_cannot_be_a_job_is_refused() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    for (command, extra) in [
+        (" ", json!({})),
+        ("true", json!({"cwd": "/no/such/place"})),
+        ("true", json!({"shell": "/no/such/shell"})),
+    ] {
+        let error = start(&mut c, &rig, command, extra).unwrap_err();
+        assert_eq!(error["data"]["kind"], "invalid_request");
+    }
+    let error = c.try_run("rm -r x", json!({"action": "job"})).unwrap_err();
+    assert_eq!(error["data"]["kind"], "invalid_request", "{error}");
+
+    // Jobs take no worker's place, and their number has an end too.
+    for _ in 0..16 {
+        start(&mut c, &rig, "sleep 60", json!({})).unwrap();
+    }
+    let error = start(&mut c, &rig, "true", json!({})).unwrap_err();
+    assert_eq!(error["data"]["kind"], "limit_reached", "{error}");
+    assert_eq!(c.finish("look", json!({}))["status"], "succeeded");
+}
+
+#[test]
+fn the_end_of_a_long_log_survives_and_any_part_can_be_read() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let command =
+        "seq -f 'line %.0f of a long log' 1 300000; echo 'boom: error in the last part'; exit 1";
+    let run = finish(&mut c, &rig, command, json!({}));
+    let text = log(&run);
+    assert!(text.len() < 5 * 1024 * 1024, "{}", text.len());
+    assert!(text.starts_with("line 1 of") && text.contains("\n[… the middle of this output"));
+    assert!(text.ends_with("line 300000 of a long log\nboom: error in the last part\n"));
+    let summary = run["summary"].as_str().unwrap();
+    assert!(summary.len() <= 2500 && summary.ends_with("boom: error in the last part"));
+
+    let mut page = |offset: Value| {
+        let mut params = json!({"id": run["id"]});
+        if !offset.is_null() {
+            params["offset"] = offset;
+        }
+        c.call("agent.output", params).unwrap()
+    };
+    let (first, last) = (page(json!(0)), page(Value::Null));
+    assert!(last["text"].as_str().unwrap().ends_with("last part\n"));
+    let next = page(first["next"].clone());
+    let joined = format!(
+        "{}{}",
+        first["text"].as_str().unwrap(),
+        next["text"].as_str().unwrap()
+    );
+    assert!(text.starts_with(&joined) && joined.len() > 100_000);
+    let files = fs::read_dir(
+        std::path::Path::new(run["log"].as_str().unwrap())
+            .parent()
+            .unwrap(),
+    );
+    assert!(
+        files
+            .unwrap()
+            .all(|f| !f.unwrap().file_name().to_string_lossy().starts_with("tail"))
+    );
+}
+
+#[test]
+fn progress_shows_as_activity_and_only_its_last_state_is_kept() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let command = "for i in 1 2 3; do printf '\\r%d/3 steps' $i; sleep 0.4; done; echo; \
+                   printf 'dos\\r\\n'; while [ ! -e ../open ]; do sleep 0.05; done; \
+                   seq -f 'row %.0f 0123456789012345678901234567890123456789' 1 90000; \
+                   while [ ! -e ../close ]; do sleep 0.05; done";
+    let run = start(&mut c, &rig, command, json!({})).unwrap();
+    c.until(|n| n["params"]["activity"] == "2/3 steps");
+    let id = json!({"id": run["id"]});
+    eventually("the first lines", || {
+        rig.read(&format!(
+            ".local/state/oms-v2/runs/{}/transcript.txt",
+            run["id"].as_str().unwrap()
+        )) == "3/3 steps\ndos\n"
+    });
+    // Also beyond what the first part of a log holds, the newest lines show.
+    rig.put("open", "");
+    let mut shown = String::new();
+    for _ in 0..200 {
+        let page = c.call("agent.output", id.clone()).unwrap();
+        shown = page["text"].as_str().unwrap().into();
+        if shown.contains("row 90000 ") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(shown.contains("row 90000 "), "{}", &shown[..200]);
+    rig.put("close", "");
+    assert_eq!(c.wait(run["id"].as_str().unwrap())["status"], "succeeded");
+}
+
+#[test]
+fn timeout_and_cancel_end_the_whole_tree() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let tree = "echo begun; sleep 300 & echo $! >../grandchild; setsid sleep 300 & echo $! >../detached; wait";
+    let run = finish(&mut c, &rig, tree, json!({"timeout_secs": 1}));
+    assert_eq!(
+        (&run["status"], &run["error"]["kind"], &run["summary"]),
+        (&json!("timed_out"), &json!("timeout"), &json!("begun"))
+    );
+    assert_eq!(run["exit_code"], Value::Null);
+    eventually("nothing is left", || {
+        !alive(&rig.read("grandchild")) && !alive(&rig.read("detached"))
+    });
+
+    for elsewhere in [false, true] {
+        fs::remove_file(rig.home.join("detached")).unwrap();
+        let run = start(&mut c, &rig, tree, json!({})).unwrap();
+        let id = run["id"].as_str().unwrap();
+        eventually("it runs", || rig.read("detached").ends_with('\n'));
+        if elsewhere {
+            assert!(rig.cli(&["cancel", id]).status.success());
+        } else {
+            c.call("agent.cancel", json!({"id": id})).unwrap();
+        }
+        assert_eq!(c.wait(id)["status"], "cancelled");
+        eventually("nothing is left", || {
+            !alive(&rig.read("grandchild")) && !alive(&rig.read("detached"))
+        });
+    }
+}
+
+#[test]
+fn a_job_ends_with_its_core_however_that_ends() {
+    let rig = Rig::new();
+    let command = "echo begun; setsid sleep 300 & echo $! >../detached; wait";
+    let mut c = rig.serve();
+    let first = start(&mut c, &rig, command, json!({})).unwrap();
+    eventually("it runs", || rig.read("detached").ends_with('\n'));
+    drop(c);
+    assert!(!alive(&rig.read("detached")));
+    let runs = rig.json(&["agents"]);
+    assert_eq!(
+        (&runs[0]["id"], &runs[0]["error"]["message"]),
+        (&first["id"], &json!("its session ended"))
+    );
+
+    fs::remove_file(rig.home.join("detached")).unwrap();
+    let mut c = rig.serve();
+    let second = start(&mut c, &rig, command, json!({})).unwrap();
+    eventually("it runs", || rig.read("detached").ends_with('\n'));
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let mut c = rig.serve();
+    let run = c.call("agent.get", json!({"id": second["id"]})).unwrap()["run"].take();
+    assert_eq!(
+        (&run["status"], &run["summary"]),
+        (&json!("interrupted"), &json!("begun"))
+    );
+    assert_eq!(log(&run), "begun\n");
+    assert!(!alive(&rig.read("detached")));
+}
+
+#[test]
+fn secrets_stay_out_of_every_record_of_a_job() {
+    let rig = Rig::new();
+    let secret = [
+        "sk-",
+        "ant-",
+        "api03-",
+        "abcdefghijklmnopqrstuvwxyz0123456789",
+    ]
+    .concat();
+    rig.put("secret", &secret);
+    let mut c = rig.serve();
+    let command = format!("cat ../secret; echo; printf '\\033[31mred\\033[0m\\n'; [ {secret} ]");
+    let run = finish(
+        &mut c,
+        &rig,
+        &command,
+        json!({"name": format!("with {secret}")}),
+    );
+    assert_eq!(
+        run["status"], "succeeded",
+        "the command itself is untouched"
+    );
+    assert_eq!(run["summary"], "[redacted]\nred");
+    let dir = std::path::Path::new(run["log"].as_str().unwrap())
+        .parent()
+        .unwrap();
+    for file in fs::read_dir(dir).unwrap() {
+        let path = file.unwrap().path();
+        assert!(
+            !fs::read_to_string(&path).unwrap().contains(&secret),
+            "{path:?}"
+        );
+    }
+}

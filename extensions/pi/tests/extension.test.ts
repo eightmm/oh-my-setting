@@ -232,17 +232,17 @@ run("agents go on over /new; their result waits for the session that asked", asy
 	assert.match(body(await r.tool("oms_agents", {})), /No agent runs/);
 	await r.replace("resume", "session-1");
 	writeFileSync(join(r.home, "open"), "");
-	await until("both results", () => r.messages.length === 2);
-	const told = r.messages.map((m) => m.message.details.run);
-	assert.deepEqual(new Set(told.map((t) => t.id)), new Set([first, second]));
-	assert.deepEqual(told.map((t) => t.status), ["succeeded", "succeeded"]);
+	const told = () => r.messages.flatMap((m) => m.message.details.runs);
+	await until("both results", () => told().length === 2);
+	assert.deepEqual(new Set(told().map((t) => t.id)), new Set([first, second]));
+	assert.deepEqual(told().map((t) => t.status), ["succeeded", "succeeded"]);
 
 	rmSync(join(r.home, "open"));
 	const third = (await hold("three")).details.run.id;
 	await r.replace("new", "session-3");
 	writeFileSync(join(r.home, "open"), "");
 	await until("a notice", () => r.notes.some((n) => n.includes(third)));
-	assert.equal(r.messages.length, 2, "not told to a session that did not ask");
+	assert.equal(told().length, 2, "not told to a session that did not ask");
 });
 
 run("a review can cover commits and says when there is nothing to see", async (r) => {

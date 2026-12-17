@@ -1,0 +1,294 @@
+//! Shell commands in the background. A job is a run without a provider: it shows
+//! up, is cancelled, recovered and pruned like one, but takes no worker's place,
+//! works in its directory itself, and may be repeated as often as one likes.
+use super::*;
+use crate::digest;
+
+/// Commands at once; more is a mistake in a loop, not parallel work.
+const MAX_JOBS: usize = 16;
+const HARD_LIMIT: u64 = 7 * 24 * 3600;
+/// What goes into the conversation by itself, and what a reader gets on request.
+const SUMMARY: usize = 2500;
+const REPORT: usize = 20_000;
+/// More of one line is cut. Nobody reads it, and a log is made of lines.
+const MAX_LINE: usize = 256 * 1024;
+
+impl Manager {
+    pub fn start_job(self: &Arc<Self>, job: JobRequest) -> Result<RunRecord> {
+        if job.command.trim().is_empty() || job.command.len() > MAX_TASK {
+            return Err(Failure::invalid(format!(
+                "command must be 1 to {MAX_TASK} bytes"
+            )));
+        }
+        let cwd = std::fs::canonicalize(&job.cwd)
+            .ok()
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| Failure::invalid(format!("not a directory: {}", job.cwd)))?;
+        let shell = job.shell.clone().unwrap_or_else(|| "/bin/bash".into());
+        if !Path::new(&shell).is_file() {
+            return Err(Failure::invalid(format!("no such shell: {shell}")));
+        }
+        let (cancel, cancelled) = watch::channel(false);
+        let (finished, done) = watch::channel(false);
+        let run = {
+            let mut live = lock(&self.live);
+            let jobs = live.values().filter(|l| l.run.action == Action::Job);
+            if jobs.count() >= MAX_JOBS {
+                return Err(Failure::new(
+                    FailureKind::LimitReached,
+                    format!("{MAX_JOBS} background commands already run; cancel one or wait"),
+                ));
+            }
+            let mut run = self.record(&RunRequest {
+                action: Action::Job,
+                task: job.command.clone(),
+                cwd: cwd.display().to_string(),
+                provider: None,
+                model: None,
+                effort: None,
+                profile: None,
+                mode: None,
+                timeout_secs: None,
+                continue_run: None,
+                base: None,
+                accounts: Vec::new(),
+                main_provider: None,
+                session: job.session.clone(),
+            })?;
+            let name = job.name.as_deref().and_then(|n| n.trim().lines().next());
+            run.name = name.map(|n| scrub::head(&scrub::redact(n), 80).to_string());
+            run.status = RunStatus::Running;
+            run.started_at = Some(run.created_at);
+            live.insert(
+                run.id.clone(),
+                Live {
+                    run: run.clone(),
+                    // Never equal to another: the same command may run again.
+                    key: run.id.clone(),
+                    cancel,
+                    done,
+                },
+            );
+            run
+        };
+        if let Err(e) = self.store.save(&run) {
+            lock(&self.live).remove(&run.id);
+            return Err(e);
+        }
+        let (me, id) = (self.clone(), run.id.clone());
+        let began = run.clone();
+        tokio::spawn(async move {
+            if let Some(tx) = &me.notices {
+                let run = Box::new(began);
+                let _ = tx.send(Notice::Started { run }).await;
+            }
+            let outcome = me.supervise(&id, &job, shell, cwd, cancelled).await;
+            let mut run = me.update(&id, |_| {}).expect("live until it is settled");
+            run.child = None;
+            let (code, failure) = match outcome {
+                Ok(code) => (Some(code), None),
+                Err((code, failure)) => (code, Some(failure)),
+            };
+            run.exit_code = code;
+            // A long log takes a moment to read; others are served meanwhile.
+            let (core, before) = (me.clone(), run.clone());
+            let work = move || {
+                core.conclude(&mut run);
+                run
+            };
+            let run = tokio::task::spawn_blocking(work).await.unwrap_or(before);
+            let status = match failure.as_ref().map(|f| f.kind) {
+                None => RunStatus::Succeeded,
+                Some(FailureKind::Cancelled) => RunStatus::Cancelled,
+                Some(FailureKind::Timeout) => RunStatus::TimedOut,
+                Some(_) => RunStatus::Failed,
+            };
+            let run = me.ended(run, status, failure);
+            me.settle(run, finished).await;
+        });
+        Ok(run)
+    }
+
+    async fn supervise(
+        &self,
+        id: &str,
+        job: &JobRequest,
+        shell: String,
+        cwd: std::path::PathBuf,
+        cancelled: watch::Receiver<bool>,
+    ) -> std::result::Result<i32, (Option<i32>, Failure)> {
+        let limit = job.timeout_secs.unwrap_or(HARD_LIMIT).clamp(1, HARD_LIMIT);
+        let spec = Spec {
+            program: "/bin/sh".into(),
+            // One pipe keeps the order of both outputs. Standard input is the null
+            // device as in Pi; a tool such as rg would search an empty pipe.
+            args: ["-c", r#"exec "$0" -c "$1" </dev/null 2>&1"#, &shell]
+                .into_iter()
+                .chain([job.command.as_str()])
+                .map(Into::into)
+                .collect(),
+            // The user's own command, not a worker: it gets all that Pi has.
+            env: vec![(process::RUN_ENV.into(), id.into())],
+            inherit: true,
+            cwd,
+            stdin: Vec::new(),
+            hold_stdin: false,
+            timeout: Duration::from_secs(limit),
+        };
+        let mut out = Output {
+            manager: self,
+            id,
+            log: self.store.open_log(id).map_err(|e| (None, e))?,
+            line: Vec::new(),
+            cut: 0,
+            redrawn: false,
+            last: None,
+            told: None,
+        };
+        let exit = process::stream(
+            spec,
+            cancelled,
+            |child| {
+                if let Some(run) = self.update(id, |run| run.child = Some(child.clone())) {
+                    let _ = self.store.save(&run);
+                }
+                // As for workers: one of us and a canceller always sees the other.
+                if self.store.cancel_requested(id) {
+                    process::stop_orphan(Some(&child), id);
+                }
+            },
+            |bytes| {
+                out.push(bytes);
+                true
+            },
+        );
+        let exit = exit.await.map_err(|e| (None, e))?;
+        if !out.line.is_empty() {
+            out.emit();
+        }
+        let fail = |code, kind, text: String| Err((code, Failure::new(kind, text)));
+        match exit.end {
+            End::Cancelled | End::Stopped => {
+                fail(None, FailureKind::Cancelled, "cancelled on request".into())
+            }
+            End::TimedOut => fail(
+                None,
+                FailureKind::Timeout,
+                format!("stopped after {limit} s"),
+            ),
+            End::Exited(_) if self.store.cancel_requested(id) => fail(
+                None,
+                FailureKind::Cancelled,
+                "cancelled from another session".into(),
+            ),
+            End::Exited(0) => Ok(0),
+            End::Exited(code) => fail(
+                Some(code),
+                FailureKind::CommandFailed,
+                format!("exit code {code}"),
+            ),
+        }
+    }
+
+    /// Closes the log of an ended job and says what is in it.
+    pub(super) fn conclude(&self, run: &mut RunRecord) {
+        let Ok(path) = self.store.seal(&run.id) else {
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let text = String::from_utf8_lossy(&bytes);
+        let output = digest::Output::new(&text);
+        run.summary = output.summary(SUMMARY);
+        run.log = Some(path.display().to_string());
+        let report = output.summary(REPORT);
+        let _ = self.store.put(&run.id, "result.md", &report);
+    }
+}
+
+/// Turns the bytes of a command into log lines.
+struct Output<'a> {
+    manager: &'a Manager,
+    id: &'a str,
+    log: Transcript,
+    line: Vec<u8>,
+    /// Bytes of this line beyond the limit.
+    cut: usize,
+    /// The line was drawn before, so it shows progress and not a piece of text.
+    redrawn: bool,
+    last: Option<String>,
+    told: Option<Instant>,
+}
+
+impl Output<'_> {
+    fn push(&mut self, mut bytes: &[u8]) {
+        while let Some(end) = bytes.iter().position(|b| *b == b'\n') {
+            self.extend(&bytes[..end]);
+            self.emit();
+            bytes = &bytes[end + 1..];
+        }
+        self.extend(bytes);
+        self.tell();
+    }
+
+    /// A carriage return starts the line again, unless the line ends there.
+    fn extend(&mut self, mut bytes: &[u8]) {
+        let Some(end) = bytes.iter().rposition(|b| *b != b'\r') else {
+            if !bytes.is_empty() {
+                self.line.push(b'\r');
+            }
+            return;
+        };
+        let start = bytes[..end].iter().rposition(|b| *b == b'\r');
+        if start.is_some() || self.line.last() == Some(&b'\r') {
+            self.line.clear();
+            self.cut = 0;
+            self.redrawn = true;
+        }
+        bytes = &bytes[start.map_or(0, |at| at + 1)..];
+        let room = MAX_LINE.saturating_sub(self.line.len()).min(bytes.len());
+        self.line.extend_from_slice(&bytes[..room]);
+        self.cut += bytes.len() - room;
+    }
+
+    fn emit(&mut self) {
+        let mut text = String::from_utf8_lossy(&self.line).into_owned();
+        text.truncate(text.trim_end_matches('\r').len());
+        if self.cut > 0 {
+            text.push_str(&format!(" [… {} bytes of this line left out]", self.cut));
+        }
+        if let Some(line) = self.log.line(&text).filter(|l| !l.trim().is_empty()) {
+            self.last = Some(line);
+        }
+        self.line.clear();
+        (self.cut, self.redrawn) = (0, false);
+    }
+
+    /// The last line of output, as a hint that may be dropped.
+    fn tell(&mut self) {
+        if self
+            .told
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
+        let text = if self.redrawn {
+            scrub::redact(&String::from_utf8_lossy(&self.line)).into_owned()
+        } else {
+            match self.last.take() {
+                Some(line) => line,
+                None => return,
+            }
+        };
+        let activity = scrub::head(text.trim(), 120).to_string();
+        if activity.is_empty() {
+            return;
+        }
+        self.told = Some(Instant::now());
+        self.manager
+            .update(self.id, |run| run.activity = Some(activity.clone()));
+        if let Some(tx) = &self.manager.notices {
+            let id = self.id.into();
+            let _ = tx.try_send(Notice::Progress { id, activity });
+        }
+    }
+}

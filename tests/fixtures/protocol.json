@@ -12,6 +12,8 @@
     "agent.output": ["next", "text"],
     "agent.cancel": ["run"],
     "agent.verdict": ["run"],
+    "job.start": ["run"],
+    "output.digest": ["dropped", "text"],
     "workspace.changes": ["files", "tree"],
     "workspace.status": [
       "added", "ahead", "behind", "branch", "changed", "commit", "conflicts", "deleted", "linked", "name", "staged", "untracked"
@@ -25,7 +27,7 @@
   },
   "run": [
     "action", "activity", "attempts", "changed_files", "created_at", "cwd", "effort", "error",
-    "evidence", "findings", "finished_at", "id", "kept", "left_out", "mode", "model", "patch", "provider",
+    "evidence", "exit_code", "findings", "finished_at", "id", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
     "provider_session", "root", "route", "served_model", "session", "started_at", "status", "summary",
     "task", "tools", "usage", "verdict"
   ],

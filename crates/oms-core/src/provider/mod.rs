@@ -370,6 +370,7 @@ impl Probe<'_> {
             program: self.program.clone(),
             args: args.iter().map(OsString::from).collect(),
             env: billing::worker_env(self.cfg, self.login, std::env::vars()),
+            inherit: false,
             // A neutral directory, so no project settings apply.
             cwd: self.paths.state.clone(),
             stdin: Vec::new(),

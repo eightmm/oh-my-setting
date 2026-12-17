@@ -23,7 +23,9 @@ pub const RUN_ENV: &str = "OMS_V2_RUN";
 pub struct Spec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
+    /// The whole environment, or with `inherit` what comes on top of ours.
     pub env: Vec<(String, String)>,
+    pub inherit: bool,
     pub cwd: PathBuf,
     pub stdin: Vec<u8>,
     /// Keep stdin open until the run ends, for servers that exit on EOF.
@@ -51,15 +53,34 @@ pub struct Exit {
 /// each stdout line and returns false to stop the run.
 pub async fn run(
     spec: Spec,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
     started: impl FnOnce(ProcessId),
     mut line: impl FnMut(&str) -> bool,
 ) -> Result<Exit> {
+    let mut lines = Lines::default();
+    let push = |bytes: &[u8]| lines.push(bytes, &mut line);
+    let mut exit = stream(spec, cancel, started, push).await?;
+    lines.finish(&mut line);
+    exit.dropped_lines = lines.dropped;
+    Ok(exit)
+}
+
+/// The same for output that is not made of lines: `sink` sees the bytes as they
+/// come.
+pub async fn stream(
+    spec: Spec,
+    mut cancel: watch::Receiver<bool>,
+    started: impl FnOnce(ProcessId),
+    mut sink: impl FnMut(&[u8]) -> bool,
+) -> Result<Exit> {
     let mut exits = signal(SignalKind::child())?;
     let marker = spec.env.iter().find(|(name, _)| name == RUN_ENV).cloned();
-    let mut child = Command::new(&spec.program)
+    let mut command = Command::new(&spec.program);
+    if !spec.inherit {
+        command.env_clear();
+    }
+    let mut child = command
         .args(&spec.args)
-        .env_clear()
         .envs(spec.env)
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
@@ -101,7 +122,6 @@ pub async fn run(
     let errors = tokio::spawn(async move { read_tail(&mut stderr).await });
 
     let mut stdout = child.stdout.take().expect("piped");
-    let mut lines = Lines::default();
     let mut chunk = vec![0u8; 32 * 1024];
     let mut open = true;
     let deadline = sleep(spec.timeout);
@@ -113,7 +133,7 @@ pub async fn run(
         tokio::select! {
             read = stdout.read(&mut chunk), if open => match read {
                 Ok(0) | Err(_) => open = false,
-                Ok(n) => if !lines.push(&chunk[..n], &mut line) {
+                Ok(n) => if !sink(&chunk[..n]) {
                     break Some(End::Stopped);
                 },
             },
@@ -125,6 +145,8 @@ pub async fn run(
                 break Some(End::Cancelled);
             }
         }
+        // A flood of output must not hold up everything else.
+        tokio::task::yield_now().await;
     };
     if end.is_some() {
         group.signal(Signal::TERM);
@@ -148,13 +170,12 @@ pub async fn run(
             match stdout.read(&mut chunk).await {
                 Ok(0) | Err(_) => open = false,
                 Ok(n) => {
-                    lines.push(&chunk[..n], &mut line);
+                    sink(&chunk[..n]);
                 }
             }
         }
     })
     .await;
-    lines.finish(&mut line);
     let stderr = match timeout(Duration::from_secs(1), errors).await {
         Ok(Ok(text)) => text,
         _ => String::new(),
@@ -168,7 +189,7 @@ pub async fn run(
     Ok(Exit {
         end: end.unwrap_or_else(|| End::Exited(code())),
         stderr,
-        dropped_lines: lines.dropped,
+        dropped_lines: 0,
     })
 }
 
@@ -367,6 +388,7 @@ mod tests {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
             env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            inherit: false,
             cwd: std::env::temp_dir(),
             stdin: b"input\n".to_vec(),
             hold_stdin: false,

@@ -13,6 +13,11 @@ use std::{
 };
 
 const MAX_TRANSCRIPT: u64 = 4 * 1024 * 1024;
+/// A command says what matters at its end, so its log keeps the first part and
+/// then two files that take turns as the last part.
+const JOB_HEAD: u64 = 3 * 1024 * 1024;
+const JOB_TAIL: u64 = 512 * 1024;
+const PARTS: [&str; 3] = ["transcript.txt", "tail.old", "tail.new"];
 
 #[derive(Clone)]
 pub struct Store {
@@ -196,21 +201,64 @@ impl Store {
             size: file.metadata()?.len(),
             file,
             in_key: false,
+            tail: None,
         })
     }
 
-    /// Text from `offset`, or the last part when none is given, and the next
-    /// offset to read from.
+    /// A transcript that also keeps the end of a long output.
+    pub fn open_log(&self, id: &str) -> Result<Transcript> {
+        let mut log = self.open_transcript(id)?;
+        log.tail = Some(Tail {
+            dir: self.dir(id),
+            file: None,
+            size: 0,
+            cut: false,
+        });
+        Ok(log)
+    }
+
+    /// Joins the parts of an ended job's log and returns where it is.
+    pub fn seal(&self, id: &str) -> Result<PathBuf> {
+        let [whole, ends @ ..] = PARTS.map(|name| self.dir(id).join(name));
+        let mut log = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(&whole)?;
+        for end in ends.iter().filter(|p| p.exists()) {
+            std::io::copy(&mut fs::File::open(end)?, &mut log)?;
+            fs::remove_file(end)?;
+        }
+        Ok(whole)
+    }
+
+    /// Text from `offset`, or the last part when none is given or the log has
+    /// become shorter, and the next offset to read from.
     pub fn transcript(&self, id: &str, offset: Option<u64>) -> Result<(String, u64)> {
         const PAGE: u64 = 64 * 1024;
-        let Ok(mut file) = fs::File::open(self.checked(id)?.join("transcript.txt")) else {
-            return Ok((String::new(), 0));
-        };
-        let size = file.metadata()?.len();
-        let start = offset.unwrap_or(size.saturating_sub(PAGE)).min(size);
-        file.seek(SeekFrom::Start(start))?;
+        let dir = self.checked(id)?;
+        let mut parts = Vec::new();
+        for file in PARTS
+            .iter()
+            .filter_map(|n| fs::File::open(dir.join(n)).ok())
+        {
+            parts.push((file.metadata()?.len(), file));
+        }
+        let size = parts.iter().map(|(size, _)| size).sum::<u64>();
+        let start = offset
+            .filter(|at| *at <= size)
+            .unwrap_or(size.saturating_sub(PAGE));
+        let mut skip = start;
         let mut bytes = Vec::new();
-        file.take(PAGE).read_to_end(&mut bytes)?;
+        for (size, mut file) in parts {
+            if skip >= size {
+                skip -= size;
+                continue;
+            }
+            file.seek(SeekFrom::Start(std::mem::take(&mut skip)))?;
+            file.take(PAGE - bytes.len() as u64)
+                .read_to_end(&mut bytes)?;
+        }
         // Stop at the last full line, so a page never splits a character.
         if let Some(end) = bytes.iter().rposition(|b| *b == b'\n') {
             bytes.truncate(end + 1);
@@ -225,20 +273,22 @@ pub struct Transcript {
     size: u64,
     /// Streamed text arrives line by line, so a private key spans calls.
     in_key: bool,
+    tail: Option<Tail>,
 }
 
 impl Transcript {
-    /// Best effort: losing a log line must not fail the run.
-    pub fn line(&mut self, text: &str) {
+    /// Best effort: losing a log line must not fail the run. Returns the line as
+    /// it may be shown.
+    pub fn line(&mut self, text: &str) -> Option<String> {
         if self.size > MAX_TRANSCRIPT {
-            return;
+            return None;
         }
         if self.in_key {
             let end = text.contains("-----END ");
             let body = |b: u8| b.is_ascii_alphanumeric() || b"+/=:,- ".contains(&b);
             self.in_key = !end && text.trim().bytes().all(body);
             if end || self.in_key {
-                return;
+                return None;
             }
         }
         self.in_key = text.contains("-----BEGIN ")
@@ -246,10 +296,53 @@ impl Transcript {
             && !text.contains("-----END ");
         let mut text = crate::scrub::redact(text).into_owned();
         text.push('\n');
+        if let Some(tail) = &mut self.tail
+            && self.size + text.len() as u64 > JOB_HEAD
+        {
+            // From now on every line goes there, also a short one.
+            self.size = JOB_HEAD;
+            let _ = tail.push(&text, &mut self.file);
+            return Some(text);
+        }
         self.size += text.len() as u64;
         if self.size > MAX_TRANSCRIPT {
             text.push_str("[transcript limit reached]\n");
         }
         let _ = self.file.write_all(text.as_bytes());
+        Some(text)
+    }
+}
+
+/// The last part of a long log: when the newer file is full it replaces the older.
+struct Tail {
+    dir: PathBuf,
+    file: Option<fs::File>,
+    size: u64,
+    cut: bool,
+}
+
+impl Tail {
+    fn push(&mut self, text: &str, head: &mut fs::File) -> std::io::Result<()> {
+        let [old, new] = [PARTS[1], PARTS[2]].map(|name| self.dir.join(name));
+        if self.size > 0 && self.size + text.len() as u64 > JOB_TAIL {
+            if !self.cut && old.exists() {
+                self.cut = true;
+                head.write_all("[… the middle of this output was not kept …]\n".as_bytes())?;
+            }
+            fs::rename(&new, old)?;
+            (self.file, self.size) = (None, 0);
+        }
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert(
+                fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .mode(0o600)
+                    .open(new)?,
+            ),
+        };
+        self.size += text.len() as u64;
+        file.write_all(text.as_bytes())
     }
 }

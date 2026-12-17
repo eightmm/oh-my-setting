@@ -20,6 +20,8 @@ pub enum FailureKind {
     TransportError,
     InvalidRequest,
     LimitReached,
+    /// A background command ended with another exit code than 0.
+    CommandFailed,
     Unknown,
 }
 
@@ -86,13 +88,16 @@ pub enum Action {
     Delegate,
     Review,
     Verify,
+    /// A shell command in the background; `job.start` makes these, not `agent.run`.
+    Job,
 }
 
 impl Action {
     /// Verification has to build and run things, so it gets a disposable copy.
+    /// A job has no copy: it works in place, as the same command would in Pi.
     pub fn default_mode(self) -> Mode {
         match self {
-            Self::Verify => Mode::Write,
+            Self::Verify | Self::Job => Mode::Write,
             _ => Mode::ReadOnly,
         }
     }
@@ -195,6 +200,21 @@ impl RunRequest {
     }
 }
 
+/// A shell command that runs beside the caller, in its own directory.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobRequest {
+    pub command: String,
+    pub cwd: String,
+    /// What lists call it, in place of the command.
+    pub name: Option<String>,
+    /// No limit but the hard one of seven days when absent.
+    pub timeout_secs: Option<u64>,
+    pub session: Option<String>,
+    /// The shell that gets the command after `-c`.
+    pub shell: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
@@ -287,6 +307,14 @@ pub struct RunRecord {
     pub attempts: Vec<Attempt>,
     pub provider_session: Option<String>,
     pub verdict: Option<Verdict>,
+    /// For a job: its name, its exit code and, once it ended, the file with its
+    /// output.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub log: Option<String>,
     pub owner: Option<ProcessId>,
     pub child: Option<ProcessId>,
 }

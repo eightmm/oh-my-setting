@@ -7,6 +7,7 @@ import { Advisor, MODES, type Mode } from "./advisor.ts";
 import { Core, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
+import { jobs } from "./jobs.ts";
 import { ACTIONS, isLive, type Notice, PROFILES, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
 import { Usage } from "./usage.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
@@ -16,6 +17,12 @@ const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type
 
 /** How often the usage panel asks for new limits; the core caches them too. */
 const USAGE_MS = 5 * 60_000;
+
+/** Runs that end within this time share a message, and so a model call. */
+const TOGETHER_MS = 400;
+
+/** How an end is told: `quiet` starts a turn only when the run did not succeed. */
+type Told = "result" | "quiet" | "advice";
 
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
@@ -27,7 +34,7 @@ const PAGE = 24_000;
 interface Kept {
 	core: Core;
 	live: Map<string, Run>;
-	background: Map<string, "result" | "advice">;
+	background: Map<string, Told>;
 	/** What happened between the two, for the next listener. */
 	missed: ((listener: CoreOptions) => void)[];
 }
@@ -53,7 +60,10 @@ export default function oms(pi: ExtensionAPI): void {
 	delete shelf[KEPT];
 	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */
-	const background = kept?.background ?? new Map<string, "result" | "advice">();
+	const background = kept?.background ?? new Map<string, Told>();
+	/** Ended runs that wait for others to share their message. */
+	const ready = new Map<string, { run: Run; kind: Told }>();
+	let soon: NodeJS.Timeout | undefined;
 	/** The latest ended runs: a quick one can end before its start is handled. */
 	const ended = new Map<string, Run>();
 	const progress = new Map<string, (activity: string) => void>();
@@ -148,12 +158,21 @@ export default function oms(pi: ExtensionAPI): void {
 
 	async function start(request: RunRequest): Promise<{ run: Run; duplicate: boolean }> {
 		const reply = await core.call("agent.run", request);
-		// Its first notice can be late, or far off while it waits for a slot.
-		if (!live.has(reply.run.id) && !ended.has(reply.run.id)) live.set(reply.run.id, reply.run);
+		track(reply.run);
 		return reply;
 	}
 
-	function announce(id: string, kind: "result" | "advice"): void {
+	/** The first notice of a run can be late, or far off while it waits for a slot. */
+	function track(run: Run): void {
+		if (!live.has(run.id) && !ended.has(run.id)) live.set(run.id, run);
+	}
+
+	jobs(pi, core, (run, wake) => {
+		track(run);
+		announce(run.id, wake ? "result" : "quiet");
+	});
+
+	function announce(id: string, kind: Told): void {
 		background.set(id, kind);
 		const run = ended.get(id);
 		if (run) deliver(run);
@@ -164,7 +183,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!kind || !background.delete(run.id)) return;
 		// Asked for in a session that is not open any more.
 		if (run.session !== context?.sessionManager.getSessionId()) {
-			context?.ui.notify(`Agent ${run.id} of another session ended: ${run.status}. /oms agents shows its report.`, "info");
+			context?.ui.notify(`${run.action === "job" ? "Job" : "Agent"} ${run.id} of another session ended: ${run.status}. /oms agents shows its report.`, "info");
 			return;
 		}
 		if (kind === "advice") {
@@ -175,22 +194,41 @@ export default function oms(pi: ExtensionAPI): void {
 			const matters = run.findings.some((f) => f.severity !== "low");
 			// A report in another form may still hold something.
 			if (!matters && (run.findings.length || /\bno findings\b/i.test(run.summary))) return;
-			pi.sendMessage(message(run), { deliverAs: "nextTurn" });
+			pi.sendMessage(message([run]), { deliverAs: "nextTurn" });
 			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
 		} else if (run.status !== "cancelled") {
-			pi.sendMessage(message(run), { deliverAs: "steer", triggerTurn: true });
+			ready.set(run.id, { run, kind });
+			soon ??= setTimeout(flush, TOGETHER_MS).unref();
 		}
 	}
 
-	const message = (run: Run) => ({
+	function flush(): void {
+		soon = undefined;
+		const all = [...ready.values()];
+		ready.clear();
+		if (!all.length) return;
+		const wakes = all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
+		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
+		if (wakes) return;
+		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
+		context?.ui.notify(what.join("; "), "info");
+	}
+
+	/** The model has read how this run ended, so no message needs to tell it. */
+	function known(id: string): void {
+		background.delete(id);
+		ready.delete(id);
+	}
+
+	const message = (runs: Run[]) => ({
 		customType: "oms-result",
-		content: format.report(run),
+		content: runs.map(format.report).join("\n\n"),
 		display: true,
-		details: { run },
+		details: { run: runs[0], runs },
 	});
 
 	function lost(reason: string): void {
-		context?.ui.notify(`${reason}. Its running agents are stopped; the next call starts a new core.`, "warning");
+		context?.ui.notify(`${reason}. Its running agents and commands are stopped; the next call starts a new core.`, "warning");
 		// Workers outlive a killed core until the next one finds and stops them.
 		if (live.size) core.call("agent.list", { limit: 1 }).catch(() => {});
 		for (const run of live.values()) {
@@ -293,32 +331,45 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "oms_result",
 		label: "OMS result",
-		description: "Read a run's full report, transcript or patch path, and optionally record what you decided about it.",
+		description: "Read the full report, transcript or patch path of an agent or background command, and optionally record what you decided about it.",
 		parameters: Type.Object({
 			id: Type.String(),
-			transcript: Type.Optional(Type.Boolean()),
-			offset: Type.Optional(Type.Number({ minimum: 0, description: "Characters of the report to skip" })),
+			transcript: Type.Optional(Type.Boolean({ description: "What it printed, also while it runs: the end, or a part from offset" })),
+			offset: Type.Optional(Type.Number({ minimum: 0, description: "Where to go on; 0 is the beginning" })),
 			verdict: Type.Optional(choice(VERDICTS)),
 		}),
-		async execute(_id, { id, transcript, offset = 0, verdict }) {
+		async execute(_id, { id, transcript, offset, verdict }) {
 			if (verdict) await core.call("agent.verdict", { id, verdict });
-			if (transcript) return text(format.quote(format.clean((await core.call("agent.output", { id })).text).slice(-PAGE)));
 			const { run, text: full } = await core.call("agent.result", { id });
+			if (!isLive(run)) known(id);
+			if (transcript) return text(`${format.line(run)}\n${await output(run, offset)}`, run);
 			if (isLive(run)) {
 				const how = background.has(id) ? "Its result will arrive as a message; do not ask again." : "Ask again later.";
 				return text(`${format.line(run)}\nStill working. ${how}`, run);
 			}
+			const from = offset ?? 0;
 			const body = format.clean(full || run.summary);
-			const rest = body.length - offset - PAGE;
-			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${offset + PAGE}]` : "";
-			return text(`${format.facts(run)}\n${format.quote(body.slice(offset, offset + PAGE))}${more}`, run);
+			const rest = body.length - from - PAGE;
+			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${from + PAGE}]` : "";
+			return text(`${format.facts(run)}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run);
 		},
 	});
+
+	/** A part of a transcript; offsets are bytes, as the core counts them. */
+	async function output(run: Run, offset?: number): Promise<string> {
+		const { text: page, next } = await core.call("agent.output", { id: run.id, ...(offset === undefined ? {} : { offset }) });
+		if (offset === undefined) return `${format.quote(page.slice(-PAGE), run)}\n[the end so far; offset 0 is the beginning]`;
+		if (!page) return "[nothing after this offset]";
+		const cut = page.length > PAGE ? page.lastIndexOf("\n", PAGE) + 1 || PAGE : page.length;
+		const shown = page.slice(0, cut);
+		const then = cut < page.length ? offset + Buffer.byteLength(shown) : next;
+		return `${format.quote(shown, run)}\n[continue with offset ${then}]`;
+	}
 
 	pi.registerTool({
 		name: "oms_cancel",
 		label: "OMS cancel",
-		description: "Stop a running agent.",
+		description: "Stop a running agent or background command.",
 		parameters: Type.Object({ id: Type.String() }),
 		async execute(_id, { id }) {
 			const { run } = await core.call("agent.cancel", { id });
@@ -458,8 +509,13 @@ export default function oms(pi: ExtensionAPI): void {
 		usage = usageTimer = undefined;
 		if (event.reason === "quit") delete shelf[CHOSEN];
 		// Without live agents a new core is as good, and it may be a newer one.
-		if (event.reason === "quit" || !live.size) return core.close();
-		const missed: Kept["missed"] = [];
+		clearTimeout(soon);
+		if (event.reason === "quit" || !(live.size + ready.size)) return core.close();
+		// What has ended but was not told yet is told by the next session.
+		const missed: Kept["missed"] = [...ready.values()].map(({ run, kind }) => {
+			background.set(run.id, kind);
+			return (next) => next.onNotice({ method: "agent.finished", params: { run } });
+		});
 		shelf[KEPT] = { core, live, background, missed };
 		core.attach({
 			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
