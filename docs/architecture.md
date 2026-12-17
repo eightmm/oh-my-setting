@@ -134,11 +134,43 @@ size of the whole window whether it stands beside Pi or above it; a new window s
 the running pane, a size the user gave it stays until then. Closing it changes nothing for Pi.
 Automatic panes open only in the tmux server `oms-v2` made, never in yours.
 
+## GitHub
+
+`github.rs` asks one question through your own `gh`, which keeps the login to itself:
+what do the checks of **the commit checked out here** say, and which pull request belongs
+to it. So a green light is never that of an older commit. The question goes to the host
+and repository Git would push this branch to, and nowhere else; a GitHub whose name does
+not say so counts when `GH_HOST` names it. Pull requests are those GitHub itself links to
+the commit or the branch, so another one with the same branch name is never yours; for
+work in a fork the checks are read where its pull request is.
+
+A commit GitHub does not know has no `pushed_at`; a pull request at another commit says
+so; a check that ran again counts once, with its newest run; a running workflow whose
+next job has no check yet is still pending, and one that could not start has failed; more
+checks than one answer holds are `unknown`, not passed. Nothing passes that GitHub itself
+calls failed. The merged commit has checks of its own and is only named.
+
+All sessions share one answer per commit (`cache.rs`): while one asks, the others
+wait for it. It is asked again after a commit, a push, a change of branch or a `gh`
+command, and by itself only while checks run, every 30 s, then every 5 minutes for what is
+still pending after two hours. Nothing is asked for a repository without a GitHub remote. After a failure the last good answer stays, with
+the reason, and the pause before the next try doubles up to 15 minutes.
+
+`oms-v2 ci` is the one that waits, as a background command like any other. It ends
+with the failed checks and the end of their logs, so one failure is one message. It follows
+the commit it began with, whatever is committed meanwhile; a new watch in the same worktree
+ends the one before silently. With `--reviews` it goes on until others wrote something it
+has not told yet, also between two watches, or the pull request is closed. Their words come
+quoted, with their role in the repository. It never pushes,
+answers, reruns or merges. After a push the result of `bash` names this command; before
+that no prompt mentions it.
+
 ## State
 
 `~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `result.md`,
-`transcript.txt` and `change.patch`. The 200 runs that ended last stay. There is no
-database and no other copy of this data; V1 files are never read.
+`transcript.txt` and `change.patch`. The 200 runs that ended last stay. `cache/` holds
+the last answers of GitHub. There is no database and no other copy of this data; V1
+files are never read.
 
 `history/` lists the last 50 changes per repository: what each turn, undo or
 applied patch did to the files, as two unreferenced Git trees. Taking one back

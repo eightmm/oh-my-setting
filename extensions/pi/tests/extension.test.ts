@@ -7,7 +7,7 @@ import { Consent } from "../src/consent.ts";
 import { report } from "../src/format.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
-import { type Rig, rig, until } from "./rig.ts";
+import { type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
 const alive = (pid: string) => /^[^Z]/.test(spawnSync("ps", ["-o", "stat=", "-p", pid]).stdout.toString().trim());
@@ -663,6 +663,58 @@ run("Git counts go on after a change of mode while a reading was due", async (r)
 	writeFileSync(join(r.repo, "a.txt"), "changed\n");
 	await r.emit("tool_execution_end", { toolCallId: "t", toolName: "bash" });
 	await until("the change", () => /±1 file/.test(text()));
+});
+
+run("the HUD follows the checks of the commit here, and hears of a push", async (r) => {
+	const answer = onGitHub(r);
+	answer(null, {});
+	const { text, up } = tui(r);
+	await r.emit("session_start");
+	await until("the widget", up);
+	await until("the checks", () => /PR #5 ● CI 0\/1/.test(text()));
+	const asked = () => readFileSync(join(r.home, "gh-calls"), "utf8").split("\n").length - 1;
+	assert.equal(asked(), 1);
+	// What has nothing to do with GitHub asks nothing, and the core still has its answer.
+	await r.emit("tool_execution_start", { toolCallId: "a", toolName: "bash", args: { command: "echo push" } });
+	await r.emit("tool_execution_end", { toolCallId: "a", toolName: "bash" });
+	await r.emit("agent_settled", {});
+	answer("FAILURE", { reviewDecision: "CHANGES_REQUESTED" });
+	await new Promise((resolve) => setTimeout(resolve, 600));
+	assert.equal(asked(), 1);
+	await r.emit("tool_execution_start", { toolCallId: "b", toolName: "bash", args: { command: "git push -u origin x" } });
+	// The turn ends while GitHub still answers: what the core has kept must not win.
+	const waiting = join(r.home, `gh.hold-${execFileSync("git", ["rev-parse", "HEAD"], { cwd: r.repo }).toString().trim()}`);
+	writeFileSync(waiting, "");
+	await r.emit("tool_execution_end", { toolCallId: "b", toolName: "bash" });
+	await r.emit("agent_settled", {});
+	await until("the question", () => asked() === 2);
+	rmSync(waiting);
+	await until("the failure", () => /PR #5 ✗ CI 1 failed changes requested/.test(text()));
+	assert.equal(asked(), 2);
+	const said = body(await r.tool("oms_status", {}));
+	assert.match(said, /\nGitHub someone\/thing, checks of \w{8}: 1 failed\n {2}failed: test https:\S+\n {2}PR #5 into main: open, changes requested; A change https:\S+\n/);
+	// Another commit: its checks are not those of the old one, also while nobody knows its own.
+	const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: r.repo }).toString().trim();
+	const commit = async () => {
+		git("commit", "-qm", "n", "--allow-empty");
+		const held = join(r.home, `gh.hold-${git("rev-parse", "HEAD")}`);
+		writeFileSync(held, "");
+		const before = asked();
+		await r.emit("tool_execution_end", { toolCallId: "c", toolName: "bash" });
+		await until("the question", () => asked() > before);
+		return held;
+	};
+	answer("SUCCESS");
+	const slow = await commit();
+	assert.doesNotMatch(text(), /CI|PR #5/);
+	answer(null);
+	const last = await commit();
+	rmSync(last);
+	await until("the newest commit", () => /● CI 0\/1/.test(text()));
+	// The answer about the one before comes now, and green.
+	rmSync(slow);
+	await new Promise((resolve) => setTimeout(resolve, 500));
+	assert.match(text(), /● CI 0\/1/);
 });
 
 for (const mode of ["print", "json"]) {

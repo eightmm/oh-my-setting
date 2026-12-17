@@ -18,9 +18,6 @@ use serde_json::json;
 use std::{ffi::OsString, io::Read, path::PathBuf, process::ExitCode, time::Duration};
 use tokio::signal::unix::{SignalKind, signal};
 
-mod pane;
-mod session;
-
 /// Like `println!`, but a reader that has gone away, as with `| head`, is no panic.
 macro_rules! say {
     ($($text:tt)*) => {{
@@ -28,6 +25,10 @@ macro_rules! say {
         let _ = writeln!(std::io::stdout(), $($text)*);
     }};
 }
+
+mod ci;
+mod pane;
+mod session;
 
 #[derive(Parser)]
 #[command(
@@ -80,6 +81,19 @@ enum Command {
     Verdict {
         id: String,
         verdict: Judgement,
+    },
+    /// Wait for GitHub's checks of the commit checked out here, and say what failed.
+    ///
+    /// Ends with 0 when they passed. Needs `gh`, logged in.
+    Ci {
+        /// Go on after that until a review brings something new, or the pull request is closed.
+        #[arg(long)]
+        reviews: bool,
+        #[arg(long, value_name = "MINUTES", default_value_t = 180)]
+        timeout: u64,
+        /// Seconds between two looks.
+        #[arg(long, value_name = "SECONDS", default_value_t = 30, hide = true)]
+        every: u64,
     },
     /// Open a provider's own CLI as one of your accounts, for example to log in.
     Cli {
@@ -202,12 +216,31 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         pane::show(socket).await?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Ci {
+        reviews,
+        timeout,
+        every,
+    } = command
+    {
+        let timeout = Duration::from_secs(timeout.saturating_mul(60));
+        let cwd = std::env::current_dir()?;
+        let asked = ci::Asked {
+            every: Duration::from_secs(every.max(1)),
+            reviews,
+            timeout,
+        };
+        // Dropped, it takes a `gh` that still waits with it.
+        return tokio::select! {
+            done = ci::follow(&cwd, asked) => done,
+            () = stop_signal() => Ok(ExitCode::from(130)),
+        };
+    }
     let manager = Manager::open(None)?;
     let (_, settled) = manager.recover()?;
     settled.await.map_err(std::io::Error::from)??;
     let show = |value: serde_json::Value| say!("{value:#}");
     match command {
-        Command::Serve | Command::Pane { .. } | Command::Cli { .. } => {
+        Command::Serve | Command::Pane { .. } | Command::Cli { .. } | Command::Ci { .. } => {
             unreachable!("handled above")
         }
         Command::Status | Command::Doctor => {

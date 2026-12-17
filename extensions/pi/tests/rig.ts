@@ -1,6 +1,6 @@
 // The real core binary with the fake provider CLIs, and a stand-in for Pi's API.
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -31,6 +31,22 @@ export interface Rig {
 	/** What Pi does on /new, /resume, /fork and /reload. */
 	replace(reason: string, session: string, between?: () => void): Promise<void>;
 	close(): Promise<void>;
+}
+
+/** Puts the repository on GitHub, as far as a stand-in for `gh` can tell; returns what sets its answer. */
+export function onGitHub(r: Rig): (conclusion: string | null, pull?: object) => void {
+	symlinkSync(join(root, "tests/fake/gh.sh"), join(r.home, "bin/gh"));
+	execFileSync("git", ["remote", "add", "origin", "https://github.com/someone/thing.git"], { cwd: r.repo });
+	return (conclusion, pull) => {
+		const url = "https://github.com/someone/thing/actions/runs/7/job/70";
+		const check = { name: "test", status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion, startedAt: "2026-01-01T00:00:00Z", detailsUrl: url };
+		const checks = { statusCheckRollup: { contexts: { totalCount: 1, nodes: [check] } } };
+		const node = { number: 5, title: "A change", url: "https://github.com/someone/thing/pull/5", state: "OPEN", repository: { nameWithOwner: "someone/thing" }, baseRefName: "main", headRefOid: "@HERE@", ...pull };
+		const object = { ...checks, associatedPullRequests: { nodes: pull ? [node] : [] } };
+		const repository = { nameWithOwner: "someone/thing", ref: null, object };
+		writeFileSync(join(r.home, "gh.json.new"), JSON.stringify({ data: { viewer: { login: "me" }, repository } }));
+		renameSync(join(r.home, "gh.json.new"), join(r.home, "gh.json"));
+	};
 }
 
 export function rig(options: { bin?: string } = {}): Rig {

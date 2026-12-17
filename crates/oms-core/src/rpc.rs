@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, digest,
+    PROTOCOL_VERSION, VERSION, digest, github,
     process::Lines,
     runs::{Manager, Notice},
     store::{PAGE, PART},
@@ -34,6 +34,7 @@ pub const METHODS: &[&str] = &[
     "output.digest",
     "workspace.changes",
     "workspace.status",
+    "github.status",
     "history.list",
     "history.record",
     "history.show",
@@ -75,6 +76,15 @@ struct Since {
 #[serde(deny_unknown_fields)]
 struct Place {
     cwd: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hosted {
+    cwd: String,
+    /// For a question of the user: not older than now.
+    #[serde(default)]
+    refresh: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -416,6 +426,19 @@ impl Server {
             "workspace.status" => {
                 let p: Place = parse(params)?;
                 json!(workspace::overview(Path::new(&p.cwd)).await?)
+            }
+            "github.status" => {
+                let p: Hosted = parse(params)?;
+                let Some(here) = github::here(Path::new(&p.cwd)).await? else {
+                    return Ok(json!({"reading": null, "again_secs": null}));
+                };
+                let r = github::status(&manager.store, &here, p.refresh).await?;
+                let again = r.retry_secs();
+                let again = again.or_else(|| r.value.as_ref()?.again(crate::now()));
+                json!({
+                    "reading": {"observed_at": r.observed_at, "value": r.value, "error": r.error},
+                    "again_secs": again
+                })
             }
             "history.list" => {
                 let p: Place = parse(params)?;

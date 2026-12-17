@@ -4,6 +4,7 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import type { Component } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import { allowed, describe, inspect } from "./main.ts";
+import { PUBLISHES } from "./jobs.ts";
 import { area, inTmux, Pane, place } from "./pane.ts";
 import { HUDS, isLive, type Run } from "./protocol.ts";
 import { band, compact, type View } from "./view.ts";
@@ -43,6 +44,9 @@ export class Hud {
 	private timers: NodeJS.Timeout[] = [];
 	private tick: NodeJS.Timeout | undefined;
 	private git: { timer?: NodeJS.Timeout; busy: boolean; again: boolean; next: number } = { busy: false, again: false, next: 0 };
+	/** The commit, branch and distance to the upstream that GitHub was last asked about. */
+	/** What GitHub was asked about last, and how often. */
+	private hosted: { at?: string; ahead?: number | null; turn: number; asking?: boolean; timer?: NodeJS.Timeout } = { turn: 0 };
 	/** Failures from before this time were there when the user last spoke. */
 	private asked = 0;
 	private resizing: NodeJS.Timeout | undefined;
@@ -95,6 +99,8 @@ export class Hud {
 		clearInterval(this.tick);
 		clearTimeout(this.git.timer);
 		clearTimeout(this.resizing);
+		clearTimeout(this.hosted.timer);
+		this.hosted = { turn: 0 };
 		this.tick = this.git.timer = undefined;
 		process.stdout.off("resize", this.resized);
 		this.ctx?.ui.setWidget("oms-hud", undefined);
@@ -178,7 +184,7 @@ export class Hud {
 		if (!this.theme) return [];
 		const view = this.now();
 		// The pane has it all, except what must not be missed.
-		const shown = this.pane ? { ...view, providers: [], runs: [], git: undefined } : view;
+		const shown = this.pane ? { ...view, providers: [], runs: [], git: undefined, hosted: undefined } : view;
 		const minimal = this.mode === "minimal" || (this.mode !== "compact" && (width < 50 || (process.stdout.rows ?? 24) < 16));
 		return compact(shown, this.theme, width, Date.now() / 1000, minimal);
 	}
@@ -258,9 +264,38 @@ export class Hud {
 			this.view.git = null;
 		}
 		this.git.busy = false;
+		const { commit, branch, ahead } = this.view.git ?? {};
+		const at = commit && JSON.stringify([commit, branch]);
+		if (at !== this.hosted.at) {
+			// The light of one commit says nothing about another.
+			clearTimeout(this.hosted.timer);
+			this.hosted = { turn: 0, ...(at ? { at } : {}) };
+			this.view.hosted = undefined;
+		}
+		// New here, or a push from wherever.
+		if (at && (!this.hosted.turn || ahead !== this.hosted.ahead)) void this.remote(true);
+		this.hosted.ahead = ahead;
 		// Where this is slow it takes a tenth of the time at most.
 		this.git.next = Date.now() + 10 * (Date.now() - began);
 		if (this.git.again) this.touched();
+		this.paint();
+	}
+
+	/** Asks GitHub; it asks again by itself only while checks are due. */
+	private async remote(refresh: boolean): Promise<void> {
+		const { ctx, hosted } = this;
+		// A question for news gives a better answer than the one kept, if a later one.
+		if (!ctx || (hosted.asking && !refresh)) return;
+		const turn = ++hosted.turn;
+		hosted.asking = true;
+		const reply = await this.host.core.call("github.status", { cwd: ctx.cwd, refresh }).catch(() => undefined);
+		// It answers for a commit that is not here any more, or a newer question is under way.
+		if (hosted.turn !== turn) return;
+		hosted.asking = false;
+		if (this.hosted !== hosted || !reply) return;
+		this.view.hosted = reply.reading?.value;
+		clearTimeout(hosted.timer);
+		if (reply.again_secs) hosted.timer = setTimeout(() => void this.remote(false), reply.again_secs * 1000).unref();
 		this.paint();
 	}
 
@@ -270,6 +305,7 @@ export class Hud {
 			this.paint();
 		};
 		const tools = new Map<string, string>();
+		const published = new Set<string>();
 		pi.on("before_agent_start", (event) => {
 			if (event.messageType !== "custom") {
 				this.view.objective = event.prompt;
@@ -280,6 +316,7 @@ export class Hud {
 		pi.on("tool_execution_start", (event) => {
 			const args = event.args as { command?: unknown; path?: unknown; task?: unknown } | undefined;
 			const about = [args?.command, args?.path, args?.task].find((a) => typeof a === "string") ?? "";
+			if (event.toolName === "bash" && PUBLISHES.test(about)) published.add(event.toolCallId);
 			tools.set(event.toolCallId, `${event.toolName} ${about}`.slice(0, 300));
 			doing(tools.get(event.toolCallId));
 		});
@@ -287,12 +324,15 @@ export class Hud {
 			tools.delete(event.toolCallId);
 			doing([...tools.values()].at(-1) ?? "thinking");
 			if (!["read", "grep", "find", "ls"].includes(event.toolName)) this.touched();
+			if (published.delete(event.toolCallId)) void this.remote(true);
 		});
 		pi.on("agent_settled", () => {
 			tools.clear();
 			doing();
 			void this.limits();
 			this.touched();
+			// The core answers from what it has, unless that is old.
+			if (this.hosted.at) void this.remote(false);
 		});
 		pi.on("user_bash", () => {
 			setTimeout(() => this.touched(), 2000).unref();

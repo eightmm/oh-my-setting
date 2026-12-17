@@ -2,8 +2,10 @@
 //! CLIs as supervised workers; it owns no LLM loop, credential or chat history.
 
 pub mod billing;
+pub mod cache;
 pub mod config;
 pub mod digest;
+pub mod github;
 pub mod history;
 pub mod patches;
 pub mod process;

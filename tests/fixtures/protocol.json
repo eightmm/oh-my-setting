@@ -20,6 +20,7 @@
     "workspace.status": [
       "added", "ahead", "behind", "branch", "changed", "commit", "conflicts", "deleted", "linked", "name", "staged", "untracked"
     ],
+    "github.status": ["again_secs", "reading"],
     "history.list": ["entries", "root"],
     "history.record": ["entry", "files", "tree"],
     "history.show": ["files", "left_out", "text", "total"],
@@ -43,6 +44,12 @@
   ],
   "change": [
     "after", "at", "before", "files", "gone", "id", "kind", "label", "left_out", "of", "session", "total"
+  ],
+  "hosted": ["checks", "commit", "pull", "pushed_at", "repo"],
+  "checks": ["bad", "cancelled", "failed", "passed", "pending", "skipped", "state", "unseen"],
+  "pull": [
+    "base", "checks", "commit", "here", "merge", "merged_as", "number", "remarked_at", "repo", "review", "state", "title",
+    "unresolved", "url"
   ],
   "error": ["code", "data", "message"],
   "run_status": ["queued", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"],
