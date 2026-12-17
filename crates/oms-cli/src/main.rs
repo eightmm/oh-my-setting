@@ -432,7 +432,7 @@ fn provider_line(p: &Status) -> String {
             let windows: Vec<_> = q
                 .windows
                 .iter()
-                .map(|w| format!("{} {:.0}%", w.id, w.used_percent))
+                .map(|w| format!("{} {}%", w.id, w.used_percent.floor()))
                 .collect();
             let credits = if q.credits_possible {
                 ", credits guarded"

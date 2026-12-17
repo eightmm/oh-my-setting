@@ -320,9 +320,11 @@ fn parallel_runs_respect_the_limit_and_finish_once_each() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let ids: Vec<_> = (0..5)
-        .map(|n| c.run(&format!("job {n} FAKE=slow"), json!({"provider": "codex"})))
+        .map(|n| c.run(&format!("job {n} FAKE=gate"), json!({"provider": "codex"})))
         .collect();
-    std::thread::sleep(Duration::from_millis(700));
+    // Nothing ends before the gate opens, so a fourth start would show here.
+    eventually("three workers are up", || rig.model_calls().len() >= 3);
+    c.drain(Duration::from_millis(300));
     let list = c.call("agent.list", json!({})).unwrap();
     let count = |s: &str| {
         list["runs"]
@@ -335,6 +337,7 @@ fn parallel_runs_respect_the_limit_and_finish_once_each() {
     assert_eq!((count("running"), count("queued")), (3, 2));
     // A queued run can be cancelled without ever starting its provider.
     c.call("agent.cancel", json!({"id": ids[4]})).unwrap();
+    rig.put("open", "");
     for id in &ids[..4] {
         assert_eq!(c.wait(id)["status"], "succeeded");
     }
