@@ -26,6 +26,7 @@ macro_rules! say {
     }};
 }
 
+mod bench;
 mod ci;
 mod on;
 mod pane;
@@ -131,6 +132,13 @@ enum Command {
         #[arg(long, value_name = "SECONDS", default_value_t = 60, hide = true)]
         every: i64,
     },
+    /// Tie a measured number to the code that gave it, and compare it with earlier ones.
+    ///
+    /// `bench NAME --metric M -- COMMAND` runs it here and reads the last number after
+    /// M in its output; with `--from ID` it reads a finished command or job on another
+    /// machine. `bench NAME` lists the records, `bench` the benchmarks. It ends with
+    /// the command's exit code, or 1 if it gave no number.
+    Bench(bench::Bench),
     /// Your other machines, and the commands that run there.
     Machines {
         /// Connect to this one now and say what it has, also of GPUs.
@@ -288,6 +296,13 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             () = stop_signal() => Ok(ExitCode::from(130)),
         };
     }
+    if let Command::Bench(args) = command {
+        // Dropped, it ends the command that runs here.
+        return tokio::select! {
+            done = bench::run(args, json) => done,
+            () = stop_signal() => Ok(ExitCode::from(130)),
+        };
+    }
     if let Command::Sessions = command {
         sessions(json);
         return Ok(ExitCode::SUCCESS);
@@ -308,6 +323,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         | Command::Pane { .. }
         | Command::Cli { .. }
         | Command::Ci { .. }
+        | Command::Bench(_)
         | Command::On { .. }
         | Command::Attach { .. }
         | Command::Machines { .. }

@@ -1,6 +1,7 @@
 //! Collaboration core shared by every harness adapter. It runs official agent
 //! CLIs as supervised workers; it owns no LLM loop, credential or chat history.
 
+pub mod bench;
 pub mod billing;
 pub mod cache;
 pub mod config;

@@ -64,6 +64,7 @@ impl Store {
             "cache",
             "machines",
             "remote",
+            "bench",
         ] {
             private_dir(&state.join(dir))?;
         }
@@ -201,6 +202,11 @@ impl Store {
     /// Commands that were started on other machines.
     pub(crate) fn remote(&self) -> PathBuf {
         self.root.join("remote")
+    }
+
+    /// The measured numbers of each project.
+    pub(crate) fn bench(&self) -> PathBuf {
+        self.root.join("bench")
     }
 
     /// Readings that all cores of this user share.
