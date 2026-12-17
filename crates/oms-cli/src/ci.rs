@@ -127,6 +127,14 @@ async fn wait(store: &Store, here: &Here, asked: &Asked) -> Result<Verdict> {
                 scrub::head(&pull.commit, 8)
             )));
         }
+        if reviews && let Some(pull) = open {
+            // What was settled before the first watch is old. What is open is not.
+            let waits = pull.unresolved > 0 || pull.review.as_deref() == Some("changes_requested");
+            if !waits && store.recall("told", &[&pull.url]).is_none() {
+                let last = pull.remarked_at.as_deref().unwrap_or_default();
+                store.remember("told", &[&pull.url], last)?;
+            }
+        }
         let mut pause = step;
         match seen.checks.state {
             _ if !pushed && late => {
@@ -163,35 +171,22 @@ async fn wait(store: &Store, here: &Here, asked: &Asked) -> Result<Verdict> {
             _ => {}
         }
         if let Some(pull) = over
-            && (was_open || seen.checks.pending == 0)
+            && (was_open || reviews && seen.checks.pending == 0)
         {
             return Ok(Verdict::Good(line_of(pull, &seen)));
         }
         was_open |= open.is_some();
         if reviews && let Some(pull) = open {
             let told = store.recall("told", &[&pull.url]);
-            // At the first watch of a pull request everything still open is new.
-            let waits = pull.unresolved > 0 || pull.review.as_deref() == Some("changes_requested");
-            let new = match &told {
-                Some(told) => pull.remarked_at.as_ref() > Some(told),
-                None => waits && pull.remarked_at.is_some(),
-            };
-            if new {
+            if pull.remarked_at.is_some() && pull.remarked_at > told {
                 // Remarks of one review arrive one by one.
                 tokio::time::sleep(step).await;
                 let last = github::status(store, here, true).await?.value;
                 let pull = last.as_ref().and_then(|l| l.pull.as_ref()).unwrap_or(pull);
-                let text = remarks(here, pull, told.as_deref()).await?;
-                store.remember(
-                    "told",
-                    &[&pull.url],
-                    pull.remarked_at.as_deref().unwrap_or(""),
-                )?;
+                let (text, newest) = remarks(here, pull, told.as_deref()).await?;
+                let newest = newest.max(pull.remarked_at.clone()).unwrap_or_default();
+                store.remember("told", &[&pull.url], &newest)?;
                 return Ok(Verdict::Bad(text));
-            }
-            if told.is_none() {
-                let last = pull.remarked_at.as_deref().unwrap_or_default();
-                store.remember("told", &[&pull.url], last)?;
             }
         }
         tokio::time::sleep(pause).await;
@@ -293,14 +288,14 @@ fn shorten(log: &str) -> String {
     digest::Output::new(&lines.join("\n")).summary(LOG)
 }
 
-/// What others wrote since `told`, and all that is still open. It says whose words
-/// these are, and no line of them can pass for one of ours.
-async fn remarks(here: &Here, pull: &Pull, told: Option<&str>) -> Result<String> {
+/// What others wrote since `told`, and all that is still open, with the time of the
+/// newest. It says whose words these are, and no line of them can pass for one of ours.
+async fn remarks(here: &Here, pull: &Pull, told: Option<&str>) -> Result<(String, Option<String>)> {
     let query = "query($owner:String!,$name:String!,$pr:Int!){
         viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$pr){
         reviews(last:20){nodes{state submittedAt ...said}}
         comments(last:20){nodes{createdAt ...said}}
-        reviewThreads(last:100){nodes{isResolved path line comments(last:1){nodes{...said}}}}}}}
+        reviewThreads(last:100){nodes{isResolved path line first:comments(first:1){nodes{...said}} last:comments(last:1){nodes{...said}}}}}}}
         fragment said on Comment{body authorAssociation author{__typename login}}";
     let number = format!("pr={}", pull.number);
     let (owner, name) = pull.repo.split_once('/').unwrap_or_default();
@@ -334,6 +329,10 @@ async fn remarks(here: &Here, pull: &Pull, told: Option<&str>) -> Result<String>
         pull.review.as_deref().unwrap_or("no review decision"),
         pull.unresolved
     )];
+    let reviews = rows("reviews").map(|r| text(r, "/submittedAt"));
+    let newest = reviews
+        .chain(rows("comments").map(|r| text(r, "/createdAt")))
+        .max();
     for row in rows("reviews").filter(|r| new(r, "/submittedAt")) {
         out.push(quote(row, &text(row, "/state").to_lowercase()));
     }
@@ -346,10 +345,12 @@ async fn remarks(here: &Here, pull: &Pull, told: Option<&str>) -> Result<String>
         let path = text(row, "/path").replace(char::is_control, " ");
         let line = row["line"].as_u64().map(|n| format!(":{n}"));
         let at = format!("at {path}{}", line.unwrap_or_default());
-        out.extend(
-            row.pointer("/comments/nodes/0")
-                .map(|last| quote(last, &at)),
-        );
+        let last = row.pointer("/last/nodes/0").unwrap_or(&Value::Null);
+        if text(last, "/author/login") != me {
+            out.push(quote(last, &at));
+        } else if let Some(first) = row.pointer("/first/nodes/0") {
+            out.push(quote(first, &format!("{at}, answered by {me}")));
+        }
     }
-    Ok(out.join("\n"))
+    Ok((out.join("\n"), newest))
 }

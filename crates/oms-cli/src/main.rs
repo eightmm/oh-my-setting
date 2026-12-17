@@ -240,15 +240,17 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
     } = command
     {
         let timeout = Duration::from_secs(timeout.saturating_mul(60));
-        return ci::follow(
-            &std::env::current_dir()?,
-            ci::Asked {
-                every: Duration::from_secs(every.max(1)),
-                reviews,
-                timeout,
-            },
-        )
-        .await;
+        let cwd = std::env::current_dir()?;
+        let asked = ci::Asked {
+            every: Duration::from_secs(every.max(1)),
+            reviews,
+            timeout,
+        };
+        // Dropped, it takes a `gh` that still waits with it.
+        return tokio::select! {
+            done = ci::follow(&cwd, asked) => done,
+            () = stop_signal() => Ok(ExitCode::from(130)),
+        };
     }
     if let Command::Sessions = command {
         sessions(json);
