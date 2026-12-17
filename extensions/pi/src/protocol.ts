@@ -86,6 +86,13 @@ export interface RunRequest {
 	session?: string;
 }
 
+/** What the main model may use; workers are checked by the core itself. */
+export interface MainPolicy {
+	subscription_only: boolean;
+	metered_allowed: boolean;
+	allow_main_providers: string[];
+}
+
 export interface Methods {
 	"providers.list": [{ refresh?: boolean }, { providers: Provider[] }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];

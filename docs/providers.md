@@ -40,6 +40,24 @@ CLI; Pi's Anthropic login is not used as a worker.
 - A long run can still cross a limit after it started. OMS sees that only if the
   provider reports it in the stream.
 
+### Pi's own model
+
+Workers are checked by the core. The main model belongs to Pi, so the extension
+checks it, from the kind of login only. `/oms quota` shows the result:
+
+| | |
+|---|---|
+| `verified subscription` | a plan login of a provider Pi documents as one; sent |
+| `local` | an endpoint on this machine; sent |
+| `verified metered` | an API key, or a Claude login, which Anthropic bills per token in Pi; stopped |
+| `unknown billing` | virtual models, unknown logins, keys that may belong to a plan; stopped |
+
+Pi cannot refuse a model switch, so the request is stopped before it is sent:
+prompts, follow-ups, retries, compaction and cache warming. Not covered: Pi
+without this extension, calls other extensions make on their own, and credits a
+plan may spend by itself. Name a provider in `allow_main_providers` to use it
+anyway; workers stay on subscriptions.
+
 ## Settings
 
 `~/.config/oms-v2/config.toml`, all optional; these are the defaults:
@@ -53,6 +71,7 @@ subscription_only = true
 allow_metered_api = false           # needs subscription_only = false as well
 allow_paid_fallback = false
 allow_credit_overage = false
+allow_main_providers = []           # Pi providers the main model may use anyway
 on_quota_exhausted = "switch_or_stop" # to another subscription; or "stop"
 overage_margin_percent = 2.0
 

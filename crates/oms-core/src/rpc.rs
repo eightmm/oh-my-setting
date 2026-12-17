@@ -266,6 +266,12 @@ impl Server {
             "methods": METHODS,
             "providers": Kind::ALL.map(Kind::id),
             "limits": manager.cfg.limits,
+            // Only Pi knows its own model and login, so it applies this itself.
+            "main_policy": {
+                "subscription_only": manager.cfg.billing.subscription_only,
+                "metered_allowed": manager.cfg.metered_allowed(),
+                "allow_main_providers": manager.cfg.billing.allow_main_providers,
+            },
             "recovered": recovered,
         }))
     }

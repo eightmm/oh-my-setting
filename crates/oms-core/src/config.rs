@@ -51,6 +51,8 @@ pub struct Billing {
     pub allow_metered_api: bool,
     pub allow_paid_fallback: bool,
     pub allow_credit_overage: bool,
+    /// Pi providers the main model may use although no plan covers them.
+    pub allow_main_providers: Vec<String>,
     pub on_quota_exhausted: OnExhausted,
     /// Stop this many percent early when a provider would spend credits next.
     pub overage_margin_percent: f64,
@@ -63,6 +65,7 @@ impl Default for Billing {
             allow_metered_api: false,
             allow_paid_fallback: false,
             allow_credit_overage: false,
+            allow_main_providers: Vec::new(),
             on_quota_exhausted: OnExhausted::SwitchOrStop,
             overage_margin_percent: 2.0,
         }
