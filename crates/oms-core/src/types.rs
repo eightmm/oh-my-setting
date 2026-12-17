@@ -229,6 +229,9 @@ impl RunRequest {
 #[serde(deny_unknown_fields)]
 pub struct JobRequest {
     pub command: String,
+    /// Opt in to Git observations before and after the command.
+    #[serde(default)]
+    pub record_workspace: bool,
     pub cwd: String,
     /// All of it, as the same command would have in the foreground.
     pub env: BTreeMap<String, String>,
@@ -239,6 +242,19 @@ pub struct JobRequest {
     pub session: Option<String>,
     /// The shell that gets the command after `-c`.
     pub shell: Option<String>,
+}
+
+/// Git snapshots at the endpoints, not a guarantee about every input read.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WorkspaceObservation {
+    pub before: Option<WorkspacePoint>,
+    pub after: Option<WorkspacePoint>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspacePoint {
+    pub tree: String,
+    pub omitted: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -339,6 +355,8 @@ pub struct RunRecord {
     pub name: Option<String>,
     #[serde(default)]
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_observation: Option<WorkspaceObservation>,
     #[serde(default)]
     pub log: Option<String>,
     pub owner: Option<ProcessId>,

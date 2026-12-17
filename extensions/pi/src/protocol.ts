@@ -63,6 +63,10 @@ export interface Run {
 	name: string | null;
 	exit_code: number | null;
 	log: string | null;
+	workspace_observation?: {
+		before: { tree: string; omitted: number } | null;
+		after: { tree: string; omitted: number } | null;
+	};
 }
 
 export interface Provider {
@@ -172,13 +176,16 @@ export interface Methods {
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string }, { run: Run }];
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
-	"agent.result": [{ id: string }, { run: Run; text: string }];
+	"agent.result": [
+		{ id: string; check_workspace?: boolean },
+		{ run: Run; text: string; workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded" },
+	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
 	"agent.patch": [{ id: string }, Patch];
 	"agent.steer": [{ id: string; text: string }, { run: Run }];
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"job.start": [
-		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string },
+		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean },
 		{ run: Run },
 	];
 	/** The text without routine lines, and how many of those there were. */
