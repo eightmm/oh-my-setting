@@ -47,6 +47,7 @@ export function cell(p: Provider, theme: Paint, now = Date.now() / 1000): string
 export class Usage implements Component {
 	providers: Provider[] | undefined;
 	problem: string | undefined;
+	main: { text: string; ok: boolean } | undefined;
 	private readonly theme: Paint;
 
 	constructor(theme: Paint) {
@@ -57,12 +58,16 @@ export class Usage implements Component {
 
 	render(width: number): string[] {
 		const { theme } = this;
-		if (!this.providers) return [truncateToWidth(theme.fg("muted", clean(this.problem ?? "usage: loading…")), width)];
-		const lines: string[] = [];
+		// Pi's footer names the model already, so only a blocked one needs a line.
+		const lines = this.main && !this.main.ok ? [truncateToWidth(theme.fg("error", this.main.text), width)] : [];
+		if (!this.providers) {
+			return [...lines, truncateToWidth(theme.fg("muted", clean(this.problem ?? "usage: loading…")), width)];
+		}
+		const first = lines.length;
 		for (const p of this.providers) {
 			if (!p.program) continue;
 			const next = truncateToWidth(cell(p, theme), width);
-			const last = lines.at(-1);
+			const last = lines.length > first ? lines.at(-1) : undefined;
 			if (last !== undefined && visibleWidth(last) + GAP.length + visibleWidth(next) <= width) {
 				lines[lines.length - 1] = last + GAP + next;
 			} else lines.push(next);
