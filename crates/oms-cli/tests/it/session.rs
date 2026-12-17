@@ -77,6 +77,14 @@ fn closing_the_terminal_ends_nothing_and_the_next_start_returns() {
     let again = open("two", "");
     eventually("the same session is back", || shown() == "repo 1\n");
     assert_eq!(opened().lines().count(), 1, "{}", opened());
+    // Explicit handoff shares the running session without launching a second Pi.
+    let handoff = open("handoff", "attach");
+    eventually("both terminals show the same session", || {
+        shown() == "repo 2\n"
+    });
+    assert_eq!(opened().lines().count(), 1, "{}", opened());
+    close(handoff);
+    eventually("the original terminal remains", || shown() == "repo 1\n");
     // While it is shown, another terminal gets a session of its own, with the
     // environment of that terminal and not the one the server began with.
     let beside = open("three", "");
