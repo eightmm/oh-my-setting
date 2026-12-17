@@ -276,7 +276,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             let text = manager.store.result(&id)?;
             match &run.patch {
                 _ if json => show(json!({"run": rpc::view(&run), "text": text})),
-                Some(path) if patch => print!("{}", std::fs::read_to_string(path)?),
+                Some(path) if patch => {
+                    // Bytes: a patch need not be UTF-8.
+                    std::io::Write::write_all(&mut std::io::stdout(), &std::fs::read(path)?)?;
+                }
                 None if patch => return Err(Failure::invalid("this run has no patch")),
                 _ => report(&run, &text),
             }
@@ -477,7 +480,20 @@ fn report(run: &RunRecord, text: &str) {
             "\nchanged: {}\npatch:   {patch}",
             run.changed_files.join(", ")
         );
-    } else if run.mode == Mode::Write && run.status == RunStatus::Succeeded {
+        if let Some(root) = &run.root {
+            println!("apply:   git -C '{root}' apply '{patch}'");
+        }
+    }
+    if let Some(copy) = &run.kept {
+        println!(
+            "\nnot in a patch (Git ignores these or they are repositories): {}\nkept in: {copy}",
+            run.left_out.join(", ")
+        );
+    } else if run.patch.is_none()
+        && run.action == Action::Delegate
+        && run.mode == Mode::Write
+        && run.status == RunStatus::Succeeded
+    {
         // Small models sometimes report an edit they never made.
         println!("\nNo file was changed, whatever the report says.");
     }

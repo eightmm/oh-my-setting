@@ -235,6 +235,7 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     assert_eq!(b["changed_files"], json!(["M\ta.txt", "A\tmade-by-claude"]));
     assert_eq!(rig.git(&["status", "--porcelain"]), before);
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
+    assert_eq!(a["root"], rig.repo.display().to_string());
     rig.git(&["apply", a["patch"].as_str().unwrap()]);
     assert_eq!(
         fs::read_to_string(rig.repo.join("made-by-codex")).unwrap(),
@@ -592,6 +593,37 @@ fn several_processes_settle_a_dead_run_once_and_keep_committed_work() {
     let patch = fs::read_to_string(run["patch"].as_str().unwrap()).unwrap();
     assert!(patch.contains("+done") && patch.contains("+more"));
     assert!(!copy.exists());
+}
+
+#[test]
+fn files_git_ignores_are_named_and_kept_until_the_run_is_pruned() {
+    let rig = Rig::new();
+    fs::write(rig.repo.join(".gitignore"), "config/\n").unwrap();
+    let args = [
+        "run",
+        "--action",
+        "delegate",
+        "--write",
+        "--provider",
+        "codex",
+    ];
+    let out = rig.cli(&[&args[..], &["FAKE=ignored"]].concat());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("not in a patch") && text.contains("config/"),
+        "{text}"
+    );
+    assert!(!text.contains("No file was changed"), "{text}");
+    let run = &rig.json(&["agents"])[0];
+    let kept = std::path::PathBuf::from(run["kept"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(kept.join("config/settings")).unwrap(),
+        "made\n"
+    );
+    rig.config("[limits]\nkeep_runs = 1\n");
+    rig.json(&["run", "--provider", "codex", "x"]);
+    rig.json(&["agents"]);
+    assert!(!kept.exists());
 }
 
 #[test]

@@ -261,6 +261,15 @@ pub struct RunRecord {
     pub changed_files: Vec<String>,
     /// Path of the patch a write run produced; nothing is applied for the caller.
     pub patch: Option<String>,
+    /// The repository the patch applies to.
+    #[serde(default)]
+    pub root: Option<String>,
+    /// Paths a write worker made that the patch cannot carry, and the copy that
+    /// still holds them.
+    #[serde(default)]
+    pub left_out: Vec<String>,
+    #[serde(default)]
+    pub kept: Option<String>,
     pub error: Option<Failure>,
     pub usage: Option<Usage>,
     pub route: Vec<String>,

@@ -102,7 +102,14 @@ impl Manager {
             return Ok(0);
         };
         let orphans = self.store.orphans()?;
-        for mut run in orphans.iter().cloned() {
+        for stale in &orphans {
+            // Its owner may have finished it between the listing and its exit.
+            let Ok(mut run) = self.store.load(&stale.id) else {
+                continue;
+            };
+            if !run.status.is_live() {
+                continue;
+            }
             process::stop_orphan(run.child.as_ref(), &run.id);
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
@@ -405,6 +412,9 @@ impl Manager {
             evidence: vec![],
             changed_files: vec![],
             patch: None,
+            root: None,
+            left_out: vec![],
+            kept: None,
             error: None,
             usage: None,
             route: vec![],
@@ -528,6 +538,7 @@ impl Manager {
                 f.kind.allows_fallback() && !(stay && f.kind == FailureKind::QuotaExhausted)
             }) && req.provider.is_none()
                 && run.changed_files.is_empty()
+                && run.kept.is_none()
                 && at + 1 < total;
             if !next {
                 return finish(run, status, failure);
@@ -567,8 +578,24 @@ impl Manager {
         let checkout = match mode {
             Mode::Write => {
                 let at = self.store.worktree(call.id);
-                let copy = Checkout::create(Path::new(&call.req.cwd), &at).await?;
+                let mut stop = cancelled.clone();
+                let copy = tokio::select! {
+                    copy = Checkout::create(Path::new(&call.req.cwd), &at) => copy?,
+                    _ = stop.wait_for(|stop| *stop) => {
+                        let _ = std::fs::remove_dir_all(&at);
+                        let _ = std::fs::remove_file(at.with_extension("index"));
+                        return Err(Failure::new(FailureKind::Cancelled, "cancelled on request"));
+                    }
+                };
                 self.store.put(call.id, "base", &copy.base)?;
+                let skipped = copy.skipped.join(", ");
+                self.update(call.id, |run| {
+                    run.root = copy.repo.as_ref().map(|r| r.display().to_string());
+                    if !skipped.is_empty() {
+                        run.route
+                            .push(format!("not copied for the worker: {skipped}"));
+                    }
+                });
                 Some(copy)
             }
             Mode::ReadOnly => None,
@@ -577,9 +604,26 @@ impl Manager {
             Some(copy) => copy.cwd.clone(),
             None => call.req.cwd.clone().into(),
         };
+        let mut prompt = call.prompt.to_string();
+        if let Some(Checkout {
+            repo: Some(repo),
+            skipped,
+            ..
+        }) = &checkout
+        {
+            prompt.push_str(&format!(
+                "\n\nFiles that Git ignores, such as installed dependencies and build output, are \
+                 not in your copy. The original is {}; read it there, never change it.",
+                repo.display()
+            ));
+            if !skipped.is_empty() {
+                let names = skipped.join(", ");
+                prompt.push_str(&format!(" Also left out: {names}."));
+            }
+        }
         let command = call.kind.command(&Job {
             program: call.program,
-            prompt: call.prompt,
+            prompt: &prompt,
             model: &call.choice.model,
             effort: call.choice.effort.as_deref(),
             mode,
@@ -657,17 +701,24 @@ impl Manager {
     /// A copy whose changes cannot be read stays where it is.
     async fn keep_change(&self, run: &mut RunRecord, copy: Checkout) -> Result<()> {
         let patch = self.store.patch(&run.id);
-        run.changed_files = copy.change(&patch).await.map_err(|e| {
+        let change = copy.change(&patch).await.map_err(|e| {
             let at = copy.path.display();
             Failure::new(
                 FailureKind::Unknown,
                 format!("the changes could not be collected and are still in {at}: {e}"),
             )
         })?;
+        run.changed_files = change.files;
         if !run.changed_files.is_empty() {
             run.patch = Some(patch.display().to_string());
         }
-        copy.remove().await;
+        // What a verifier writes is a by-product, but work must not vanish.
+        if run.action == Action::Verify || change.left_out.is_empty() {
+            copy.remove().await;
+        } else {
+            run.left_out = change.left_out;
+            run.kept = Some(copy.path.display().to_string());
+        }
         Ok(())
     }
 

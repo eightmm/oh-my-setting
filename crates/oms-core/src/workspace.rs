@@ -6,13 +6,38 @@ use crate::{
 };
 use std::{
     ffi::OsString,
+    os::unix::ffi::OsStringExt,
     path::{Path, PathBuf},
     time::Duration,
 };
 
 const MAX_DIFF: usize = 200 * 1024;
 
+/// An untracked file above this size stays out of a copy: Git would store it in
+/// the repository for every run.
+const MAX_FILE: u64 = 20 << 20;
+const MAX_UNTRACKED: u64 = 200 << 20;
+
+/// Ignored directories every build or test run fills; nobody asks for them back.
+const BUILD_DIRS: &[&str] = &[
+    "__pycache__",
+    "build",
+    "dist",
+    "node_modules",
+    "target",
+    "venv",
+];
+
 async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
+    git_with(cwd, args, env, Vec::new()).await
+}
+
+async fn git_with(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(&str, &Path)],
+    stdin: Vec<u8>,
+) -> Result<String> {
     let mut vars: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| matches!(k.as_str(), "PATH" | "HOME" | "XDG_CONFIG_HOME" | "LANG"))
         .collect();
@@ -36,7 +61,7 @@ async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String>
         args: full,
         env: vars,
         cwd: cwd.into(),
-        stdin: Vec::new(),
+        stdin,
         hold_stdin: false,
         timeout: Duration::from_secs(120),
     })
@@ -83,7 +108,84 @@ pub async fn diff(cwd: &Path) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// A path as Git prints it: plain, or quoted with C escapes.
+fn unquote(name: &str) -> PathBuf {
+    let Some(body) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
+        return name.into();
+    };
+    let mut out = Vec::new();
+    let mut rest = body.bytes().peekable();
+    while let Some(byte) = rest.next() {
+        if byte != b'\\' {
+            out.push(byte);
+            continue;
+        }
+        out.push(match rest.next() {
+            Some(digit @ b'0'..=b'7') => {
+                let mut value = u32::from(digit - b'0');
+                for _ in 0..2 {
+                    value = value * 8 + u32::from(rest.next().unwrap_or(b'0') - b'0');
+                }
+                value as u8
+            }
+            Some(b't') => b'\t',
+            Some(b'n') => b'\n',
+            Some(b'r') => b'\r',
+            Some(b'a') => 7,
+            Some(b'b') => 8,
+            Some(b'f') => 12,
+            Some(b'v') => 11,
+            Some(other) => other,
+            None => break,
+        });
+    }
+    std::ffi::OsString::from_vec(out).into()
+}
+
+/// Splits the files missing from the index `env` names into those a copy takes and those it leaves out.
+async fn untracked(repo: &Path, env: &[(&str, &Path)]) -> Result<(Vec<u8>, Vec<String>)> {
+    let list = git(repo, &["ls-files", "--others", "--exclude-standard"], env).await?;
+    let (mut take, mut skip, mut total) = (Vec::new(), Vec::new(), 0);
+    for name in list.lines() {
+        // A nested repository is listed as a directory; Git cannot snapshot it.
+        let path = repo.join(unquote(name));
+        let size = match std::fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => std::fs::File::open(&path).ok().map(|_| meta.len()),
+            Ok(meta) if meta.is_symlink() => Some(0),
+            _ => None,
+        };
+        match size {
+            Some(size) if size <= MAX_FILE => {
+                total += size;
+                take.extend_from_slice(name.as_bytes());
+                take.push(b'\n');
+            }
+            _ => skip.push(name.to_string()),
+        }
+    }
+    if total > MAX_UNTRACKED {
+        return Err(Failure::invalid(format!(
+            "the untracked files add up to {} MB, too much to copy for a worker; \
+             ignore or commit the large ones",
+            total >> 20
+        )));
+    }
+    Ok((take, skip))
+}
+
+/// What a worker left behind.
+#[derive(Default)]
+pub struct Change {
+    pub files: Vec<String>,
+    /// Paths it made that no patch can carry.
+    pub left_out: Vec<String>,
+}
+
 pub struct Checkout {
+    /// The caller's repository; unknown for a copy taken over after a crash.
+    pub repo: Option<PathBuf>,
+    /// Untracked paths of the caller that are not in the copy.
+    pub skipped: Vec<String>,
     pub base: String,
     pub path: PathBuf,
     /// Same place inside the copy as the caller's directory in the repository.
@@ -102,7 +204,13 @@ impl Checkout {
         let snapshot = async {
             let head = git(&repo, &["rev-parse", "--verify", "HEAD"], &[]).await?;
             git(&repo, &["read-tree", "HEAD"], &env).await?;
-            git(&repo, &["add", "-A", "."], &env).await?;
+            git(&repo, &["add", "--update", "."], &env).await?;
+            let (take, skipped) = untracked(&repo, &env).await?;
+            if !take.is_empty() {
+                let args = ["add", "--pathspec-from-file=-"];
+                let literal = ("GIT_LITERAL_PATHSPECS", Path::new("1"));
+                git_with(&repo, &args, &[env[0], literal], take).await?;
+            }
             let tree = git(&repo, &["write-tree"], &env).await?;
             let args = [
                 "-c",
@@ -118,11 +226,13 @@ impl Checkout {
                 "-m",
                 "oms-v2 worker snapshot",
             ];
-            git(&repo, &args, &[]).await
+            let base = git(&repo, &args, &[]).await?;
+            Ok::<_, Failure>((base, skipped))
         }
         .await;
         let _ = std::fs::remove_file(&index);
-        let base = snapshot?.trim().to_string();
+        let (base, skipped) = snapshot?;
+        let base = base.trim().to_string();
         let at_text = at.display().to_string();
         git(
             &repo,
@@ -138,6 +248,8 @@ impl Checkout {
         // Git does not keep a directory that holds only ignored files.
         std::fs::create_dir_all(&cwd)?;
         Ok(Self {
+            repo: Some(repo),
+            skipped,
             cwd,
             base,
             path: at.into(),
@@ -147,6 +259,8 @@ impl Checkout {
     /// Takes over a complete copy left by a dead owner.
     pub fn reopen(at: &Path, base: String) -> Self {
         Self {
+            repo: None,
+            skipped: Vec::new(),
             base,
             path: at.into(),
             cwd: at.into(),
@@ -155,7 +269,7 @@ impl Checkout {
 
     /// Lists the changed files and, if there are any, has Git itself write the
     /// patch: its bytes must survive line endings and encodings unchanged.
-    pub async fn change(&self, patch: &Path) -> Result<Vec<String>> {
+    pub async fn change(&self, patch: &Path) -> Result<Change> {
         git(&self.path, &["add", "-A", "."], &[]).await?;
         let names = ["diff", "--cached", "--name-status", &self.base];
         let files = git(&self.path, &names, &[]).await?;
@@ -178,8 +292,53 @@ impl Checkout {
                 &self.base,
             ];
             git(&self.path, &args, &[]).await?;
+            self.check(patch).await?;
         }
-        Ok(files.lines().map(Into::into).collect())
+        Ok(Change {
+            files: files.lines().map(Into::into).collect(),
+            left_out: self.left_out().await?,
+        })
+    }
+
+    /// Git reports success for a patch that a full disk cut short.
+    async fn check(&self, patch: &Path) -> Result<()> {
+        let patch = patch.display().to_string();
+        let args = ["apply", "-R", "--cached", "--check", &patch];
+        git(&self.path, &args, &[]).await.map(drop)
+    }
+
+    /// The copy starts without ignored files and with empty submodules, so what
+    /// is there now is the worker's.
+    async fn left_out(&self) -> Result<Vec<String>> {
+        let args = [
+            "ls-files",
+            "--others",
+            "--ignored",
+            "--exclude-standard",
+            "--directory",
+            "--no-empty-directory",
+        ];
+        let built = |name: &str| {
+            unquote(name).components().any(|part| {
+                let part = part.as_os_str().to_string_lossy();
+                BUILD_DIRS.contains(&&*part) || (part.starts_with('.') && part.ends_with("cache"))
+            })
+        };
+        let ignored = git(&self.path, &args, &[]).await?;
+        let mut out: Vec<String> = ignored
+            .lines()
+            .filter(|name| !built(name) && !name.ends_with(".pyc"))
+            .map(Into::into)
+            .collect();
+        let index = git(&self.path, &["ls-files", "--stage"], &[]).await?;
+        for line in index.lines().filter(|l| l.starts_with("160000 ")) {
+            let name = line.split_once('\t').map_or("", |(_, name)| name);
+            let dir = std::fs::read_dir(self.path.join(unquote(name)));
+            if dir.is_ok_and(|mut entries| entries.next().is_some()) {
+                out.push(format!("{name}/"));
+            }
+        }
+        Ok(out)
     }
 
     pub async fn remove(self) {
@@ -238,18 +397,28 @@ mod tests {
         assert_eq!(read("fresh").as_deref(), Some("new\n"));
         assert_eq!(read("skip"), None, "ignored files stay out");
         let patch = tmp.join("p");
-        assert!(copy.change(&patch).await.unwrap().is_empty());
+        assert!(copy.change(&patch).await.unwrap().files.is_empty());
 
         std::fs::write(copy.path.join("a"), "three\n").unwrap();
         std::fs::write(copy.path.join("made"), "m\n").unwrap();
         std::fs::write(copy.path.join("crlf"), "x\r\nz\r\n").unwrap();
         std::fs::write(copy.path.join("latin1"), b"caf\xe9 \xe8\n").unwrap();
         std::fs::write(copy.path.join("long"), vec![b'l'; 5 << 20]).unwrap();
-        let files = copy.change(&patch).await.unwrap();
+        std::fs::write(copy.path.join("skip"), "only copy\n").unwrap();
+        std::fs::create_dir(copy.path.join("target")).unwrap();
+        std::fs::write(copy.path.join("target/skip"), "built\n").unwrap();
+        let change = copy.change(&patch).await.unwrap();
         assert_eq!(
-            files,
+            change.files,
             ["M\ta", "M\tcrlf", "M\tlatin1", "A\tlong", "A\tmade"]
         );
+        assert_eq!(change.left_out, ["skip"]);
+        let whole = std::fs::read(&patch).unwrap();
+        for size in [0, whole.len() / 2, whole.len() - 1] {
+            std::fs::write(&patch, &whole[..size]).unwrap();
+            assert!(copy.check(&patch).await.is_err(), "cut at {size}");
+        }
+        std::fs::write(&patch, &whole).unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("a")).unwrap(), "two\n");
         copy.remove().await;
         assert_eq!(
@@ -267,6 +436,40 @@ mod tests {
         assert_eq!(bytes("latin1"), b"caf\xe9 \xe8\n");
         assert_eq!(bytes("long").len(), 5 << 20);
         assert!(diff(&repo).await.unwrap().contains("three"));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn large_nested_and_oddly_named_untracked_files() {
+        let tmp = std::env::temp_dir().join(format!("oms-v2-big-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -q; git config user.name t; git config user.email t@example.invalid
+            echo a > a; git add .; git commit -qm i
+            git init -q nested; echo n > nested/n
+            echo odd > '한글 *?.txt'; echo tab > \"$(printf 'a\\tb')\"; ln -s nowhere link",
+        );
+        let big = std::fs::File::create(repo.join("big")).unwrap();
+        big.set_len(MAX_FILE + 1).unwrap();
+        let mut copy = Checkout::create(&repo, &tmp.join("copy")).await.unwrap();
+        copy.skipped.sort();
+        assert_eq!(copy.skipped, ["big", "nested/"]);
+        for name in ["한글 *?.txt", "a\tb", "link"] {
+            assert!(copy.path.join(name).symlink_metadata().is_ok(), "{name}");
+        }
+        assert!(!copy.path.join("big").exists());
+        // A repository the worker makes reaches a patch only as a commit number.
+        sh(
+            &copy.path,
+            "git init -q tool; cd tool; echo x > x; git add .
+            git -c user.name=t -c user.email=t@example.invalid commit -qm t",
+        );
+        let change = copy.change(&tmp.join("p")).await.unwrap();
+        assert_eq!(change.left_out, ["tool/"]);
+        copy.remove().await;
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 }
