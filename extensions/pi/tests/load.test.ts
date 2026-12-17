@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -106,6 +106,66 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 	} finally {
 		await session.stop();
 		server.close();
+		await r.close();
+	}
+});
+
+test("a model no plan covers gets no request, whatever starts it", async () => {
+	const r = rig();
+	const seen: string[] = [];
+	const answer = async (request: IncomingMessage, response: ServerResponse) => {
+		let body = "";
+		for await (const chunk of request) body += chunk;
+		const { model } = JSON.parse(body);
+		seen.push(model);
+		const call = { name: "oms_delegate", arguments: JSON.stringify({ action: "ask", task: "FAKE=slow" }) };
+		const delta = model === "free" ? { tool_calls: [{ index: 0, id: "c1", type: "function", function: call }] } : { content: "paid answer" };
+		const row = { id: "c", object: "chat.completion.chunk", created: 1, model };
+		response.writeHead(200, { "content-type": "text/event-stream" });
+		const reason = model === "free" ? "tool_calls" : "stop";
+		for (const choice of [{ delta: { role: "assistant", ...delta } }, { delta: {}, finish_reason: reason }]) {
+			response.write(`data: ${JSON.stringify({ ...row, choices: [{ index: 0, ...choice }] })}\n\n`);
+		}
+		response.end("data: [DONE]\n\n");
+	};
+	// Any address but the usual local ones counts as a remote endpoint.
+	const servers = ["127.0.0.1", "127.0.0.2"].map((host) => ({ host, server: createServer(answer) }));
+	const [free, paid] = await Promise.all(
+		servers.map(async ({ host, server }, i) => {
+			await new Promise<void>((done) => server.listen(0, host, done));
+			const baseUrl = `http://${host}:${(server.address() as AddressInfo).port}/v1`;
+			return { baseUrl, api: "openai-completions", apiKey: "none", models: [{ id: i ? "paid" : "free" }] };
+		}),
+	);
+	mkdirSync(join(r.home, ".pi/agent"), { recursive: true });
+	writeFileSync(join(r.home, ".pi/agent/models.json"), JSON.stringify({ providers: { free, paid } }));
+	let session = start(r.repo, "--model", "paid/paid");
+	try {
+		session.send({ id: "1", type: "prompt", message: "hello" });
+		await session.until(/OMS did not send this: paid\/paid: verified metered, API key/);
+		session.send({ id: "2", type: "compact" });
+		await session.until(/"id":"2"/);
+		assert.deepEqual(seen, []);
+		// A switch while a tool runs: the follow-up request passes no prompt.
+		session.send({ id: "3", type: "set_model", provider: "free", modelId: "free" });
+		await session.until(/"id":"3"[^\n]*"success":true/);
+		session.send({ id: "4", type: "prompt", message: "go" });
+		await until("the tool call", () => r.calls().length === 1);
+		session.send({ id: "5", type: "set_model", provider: "paid", modelId: "paid" });
+		await session.until(/OMS will not send to paid\/paid/);
+		await session.until(/"type":"agent_settled"/);
+		assert.deepEqual(seen, ["free"]);
+		await session.stop();
+
+		mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+		writeFileSync(join(r.home, ".config/oms-v2/config.toml"), '[billing]\nallow_main_providers = ["paid"]\n');
+		session = start(r.repo, "--model", "paid/paid");
+		session.send({ id: "1", type: "prompt", message: "hello" });
+		await session.until(/paid answer/);
+		assert.deepEqual(seen, ["free", "paid"]);
+	} finally {
+		await session.stop();
+		for (const { server } of servers) server.close();
 		await r.close();
 	}
 });

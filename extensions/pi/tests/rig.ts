@@ -47,7 +47,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 	process.env.PATH = `${join(home, "bin")}:/usr/bin:/bin`;
 	process.env.OMS_V2_BIN = options.bin ?? binary;
 
-	const handlers: Record<string, Any> = {};
+	const handlers: Record<string, Any[]> = {};
 	const commands: Record<string, Any> = {};
 	const self: Rig = {
 		home,
@@ -59,7 +59,13 @@ export function rig(options: { bin?: string } = {}): Rig {
 		ctx: {
 			mode: "print",
 			cwd: repo,
-			model: { provider: "openai-codex", id: "gpt-9-sol" },
+			model: { provider: "openai-codex", id: "gpt-9-sol", baseUrl: "https://chatgpt.com/backend-api" },
+			modelRegistry: {
+				isUsingOAuth: () => true,
+				getRegisteredProviderConfig: () => undefined,
+				getRegisteredNativeProvider: () => undefined,
+				getProviderAuthStatus: () => ({ configured: true, source: "stored" }),
+			},
 			sessionManager: { getSessionId: () => "session-1" },
 			ui: {
 				setStatus: (_key: string, value?: string) => self.status.push(value),
@@ -76,7 +82,9 @@ export function rig(options: { bin?: string } = {}): Rig {
 		},
 		tool: (name, params, signal, onUpdate) => self.tools[name].execute("call", params, signal, onUpdate, self.ctx),
 		command: (args) => commands.oms.handler(args, self.ctx),
-		emit: async (event, data = {}) => handlers[event]?.(data, self.ctx),
+		emit: async (event, data = {}) => {
+			for (const handler of handlers[event] ?? []) await handler(data, self.ctx);
+		},
 		async close() {
 			await self.emit("session_shutdown");
 			process.env = env;
@@ -92,7 +100,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 		},
 		registerShortcut: () => {},
 		on: (event: string, handler: Any) => {
-			handlers[event] = handler;
+			(handlers[event] ??= []).push(handler);
 		},
 		sendMessage: (message: Any, options: Any) => self.messages.push({ message, options }),
 	} as unknown as ExtensionAPI);

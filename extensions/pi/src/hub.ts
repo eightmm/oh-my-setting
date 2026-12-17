@@ -12,6 +12,8 @@ export type Tab = (typeof TABS)[number];
 export interface HubHost {
 	core: Pick<Core, "call">;
 	cwd: string;
+	/** Pi's own model and who pays for it. */
+	main(): Promise<string | undefined>;
 	theme: Pick<Theme, "fg" | "bold">;
 	rows(): number;
 	redraw(): void;
@@ -62,7 +64,8 @@ export class Hub implements Component {
 				this.message = "No agents yet.";
 			} else if (!this.pages[this.tab]) {
 				const { providers } = await this.host.core.call("providers.list", {});
-				this.pages.providers = providers.map((p) => format.provider(p, true)).join("\n");
+				const main = await this.host.main();
+				this.pages.providers = [...(main ? [main] : []), ...providers.map((p) => format.provider(p, true))].join("\n");
 				this.pages.models = providers.filter((p) => p.program).map(format.models).join("\n");
 			}
 		} catch (error) {

@@ -24,6 +24,7 @@ function open(runs: Run[], replies: Record<string, unknown> = {}) {
 			}) as HubHost["core"]["call"],
 		},
 		cwd: "/w",
+		main: async () => "main m: local",
 		theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t } as HubHost["theme"],
 		rows: () => rows,
 		redraw: () => {},

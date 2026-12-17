@@ -1,7 +1,7 @@
 {
   "protocol_version": 1,
   "methods": {
-    "initialize": ["limits", "methods", "protocol_version", "providers", "recovered", "version"],
+    "initialize": ["limits", "main_policy", "methods", "protocol_version", "providers", "recovered", "version"],
     "providers.list": ["providers"],
     "route.resolve": ["choices", "excluded"],
     "agent.run": ["duplicate", "run"],

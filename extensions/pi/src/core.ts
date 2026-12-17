@@ -5,7 +5,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import { type Methods, type Notice, PROTOCOL_VERSION } from "./protocol.ts";
+import { type MainPolicy, type Methods, type Notice, PROTOCOL_VERSION } from "./protocol.ts";
 
 const MAX_BUFFER = 32 * 1024 * 1024;
 const HELLO_TIMEOUT = 15_000;
@@ -27,7 +27,11 @@ interface Connection {
 	child: ChildProcessWithoutNullStreams;
 	pending: Map<number, Pending>;
 	ended: Promise<void>;
+	policy: MainPolicy;
 }
+
+/** What applies while no core has answered. */
+const STRICT: MainPolicy = { subscription_only: true, metered_allowed: false, allow_main_providers: [] };
 
 export interface CoreOptions {
 	command?: string;
@@ -61,6 +65,15 @@ export class Core {
 		this.connecting ??= this.connect();
 		const connection = await this.connecting;
 		return (await this.send(connection, method, params)) as Methods[M][1];
+	}
+
+	async policy(): Promise<MainPolicy> {
+		try {
+			this.connecting ??= this.connect();
+			return (await this.connecting).policy;
+		} catch {
+			return STRICT;
+		}
 	}
 
 	/** Ends the child, which cancels its workers. It finishes that on its own. */
@@ -113,19 +126,20 @@ export class Core {
 		);
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
-		const connection = { child, pending, ended };
+		const connection: Connection = { child, pending, ended, policy: STRICT };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
 			client: "oms-v2-pi",
 		});
 		let timer: NodeJS.Timeout | undefined;
 		try {
-			await Promise.race([
+			const reply = await Promise.race([
 				hello,
-				new Promise((_, reject) => {
+				new Promise<never>((_, reject) => {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
+			connection.policy = (reply as { main_policy?: MainPolicy }).main_policy ?? STRICT;
 		} catch (error) {
 			end("the OMS core was not usable");
 			child.kill();

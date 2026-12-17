@@ -8,6 +8,7 @@ import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
 import { ACTIONS, isLive, type Notice, PROFILES, type Run, VERDICTS } from "./protocol.ts";
 import { Usage } from "./usage.ts";
+import { allowed, describe, guard, inspect } from "./main.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
@@ -39,6 +40,16 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const core = new Core({ onNotice: receive, onLost: lost });
 
+	guard(pi, () => core.policy());
+
+	/** The line about Pi's own model for the Hub and the usage panel. */
+	async function mainLine(ctx: ExtensionContext): Promise<{ text: string; ok: boolean } | undefined> {
+		const main = inspect(ctx);
+		if (!main) return undefined;
+		const ok = allowed(main, await core.policy());
+		return { text: `main ${describe(main)}${ok ? "" : "; OMS does not send to it"}`, ok };
+	}
+
 	function refresh(): void {
 		context?.ui.setStatus("oms", format.footer([...live.values()]));
 		void hub?.load();
@@ -66,6 +77,8 @@ export default function oms(pi: ExtensionAPI): void {
 	async function loadUsage(): Promise<void> {
 		if (!usageTimer) return;
 		try {
+			if (usage && context) usage.main = await mainLine(context);
+			redraw();
 			const { providers } = await core.call("providers.list", {});
 			if (usage) usage.providers = providers;
 		} catch (error) {
@@ -259,6 +272,8 @@ export default function oms(pi: ExtensionAPI): void {
 					: (await core.call("providers.list", {})).providers.map((p) =>
 							tab === "models" ? format.models(p) : format.provider(p, true),
 						);
+			const main = tab === "providers" ? await mainLine(ctx) : undefined;
+			if (main) body.unshift(main.text);
 			ctx.ui.notify(body.join("\n") || "No agents yet.", "info");
 			return;
 		}
@@ -269,6 +284,7 @@ export default function oms(pi: ExtensionAPI): void {
 						core,
 						theme,
 						cwd: ctx.cwd,
+						main: async () => (await mainLine(ctx))?.text,
 						rows: () => tui.terminal.rows,
 						redraw: () => tui.requestRender(),
 						done: () => done(),
@@ -322,6 +338,9 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		context = ctx;
 		if (ctx.mode === "tui") showUsage(ctx, true);
+	});
+	pi.on("model_select", () => {
+		if (usage) void loadUsage();
 	});
 	pi.on("before_agent_start", (event) => {
 		if (advisor.on && event.messageType !== "custom") advisor.prompt = event.prompt;
