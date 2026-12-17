@@ -533,6 +533,18 @@ fn what_the_history_cannot_give_back_is_named_and_left_alone() {
     r.undo(&moved["id"], json!({}));
     assert_eq!(r.sh("cat a.txt/f; ls k 2>&1 || true").lines().count(), 2);
     assert_eq!(r.turn("nothing", &[], "true"), Value::Null);
+    // A submodule that is not checked out, so nobody can resolve its conflict.
+    let stages = |list: &str| {
+        let line = "printf '160000 %040d %d\\tdeep\\n'";
+        format!("{line} {list} | git update-index --force-remove deep --index-info")
+    };
+    r.sh(&format!("mkdir deep; {}", stages("2 0")));
+    let turn = r.turn("merge", &[], &stages("1 1 2 2 3 3"));
+    assert_eq!(
+        (turn["total"].as_u64(), names(&turn["left_out"])),
+        (Some(0), vec!["deep/"])
+    );
+    assert_eq!(r.turn("nothing", &[], "true"), Value::Null);
 
     for path in ["../home.txt", "/etc/passwd", "nested/n", "", "."] {
         let error = r

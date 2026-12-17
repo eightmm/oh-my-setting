@@ -5,7 +5,7 @@ use crate::{
     scrub,
     store::{self, Store},
     types::{Failure, FailureKind, Result},
-    workspace::{self, Changed, PATCH, PLAIN_NAMES, git, git_with, snapshot, tree, unquote},
+    workspace::{self, Changed, LFS, PATCH, PLAIN_NAMES, git, git_with, snapshot, tree, unquote},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -166,8 +166,6 @@ struct Row {
 
 const ABSENT: &str = "000000";
 const SUBMODULE: &str = "160000";
-/// How a file in Git LFS looks to whoever lacks its content.
-const LFS: &[u8] = b"version https://git-lfs";
 
 impl Row {
     /// The same difference seen from the other side.
@@ -410,8 +408,8 @@ impl History {
         let env = [("GIT_INDEX_FILE", &*index.0)];
         // Written although the trees show no change.
         let written = |path: &Path, later| (rest.remove(path) || later) && !known.contains(path);
-        let uncovered = workspace::uncovered(&self.root, &env, start.at, written).await?;
-        left_out.extend(uncovered.iter().map(|name| shown(name)));
+        let (marked, converted) = workspace::uncovered(&self.root, &env, start.at, written).await?;
+        left_out.extend(marked.iter().chain(&converted).map(|name| shown(name)));
         rest.retain(|path| !known.contains(path) && self.root.join(path).exists());
         left_out.extend(rest.into_iter().map(|path| path.display().to_string()));
         // A file whose place something else has taken is gone as well.

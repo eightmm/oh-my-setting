@@ -15,6 +15,8 @@ use std::{
 };
 
 const MAX_DIFF: usize = 200 * 1024;
+/// How a file in Git LFS looks to whoever lacks its content.
+pub(crate) const LFS: &[u8] = b"version https://git-lfs";
 
 /// An untracked file above this size stays out of a copy: Git would store it in
 /// the repository for every run.
@@ -413,8 +415,7 @@ pub(crate) async fn differ(root: &Path, since: &str, now: &str) -> Result<Vec<Ch
 pub(crate) async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
     let env = [("GIT_INDEX_FILE", index)];
     // A copy of the real index knows which files did not change.
-    let own = git(root, &["rev-parse", "--git-path", "index"], &[]).await?;
-    if copy_index(&root.join(own.trim_end()), index).is_err()
+    if copy_index(&own_index(root).await?, index).is_err()
         && git(root, &["rev-parse", "--verify", "-q", "HEAD"], &[])
             .await
             .is_ok()
@@ -424,6 +425,11 @@ pub(crate) async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<S
     let skipped = stage(root, &env, true).await?;
     let tree = git(root, &["write-tree"], &env).await?;
     Ok((tree.trim().to_string(), skipped))
+}
+
+async fn own_index(root: &Path) -> Result<PathBuf> {
+    let own = git(root, &["rev-parse", "--git-path", "index"], &[]).await?;
+    Ok(root.join(own.trim_end()))
 }
 
 /// Git looks closer at files as new as the index. A copy with a later time would
@@ -492,25 +498,42 @@ fn touched(meta: &Metadata) -> SystemTime {
     UNIX_EPOCH + Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec() as u32)
 }
 
+/// A directory as Git lists it.
+fn as_dir(name: &str) -> String {
+    match name.strip_suffix('"') {
+        Some(open) => format!("{open}/\""),
+        None => format!("{name}/"),
+    }
+}
+
 /// Brings the index `env` names to what is on disk and returns the names it
 /// leaves out. Unlike `git add` this also takes files outside a sparse checkout,
 /// and one that is gone again is no error.
 async fn stage(repo: &Path, env: &[(&str, &Path)], limited: bool) -> Result<Vec<String>> {
     let args = ["diff-files", "--name-status", "--ignore-submodules=dirty"];
     let changed = git(repo, &args, env).await?;
-    let (mut take, mut gone) = (Vec::new(), HashSet::new());
+    let unmerged = match changed.lines().any(|line| line.starts_with("U\t")) {
+        true => git(repo, &["ls-files", "--unmerged"], env).await?,
+        false => String::new(),
+    };
+    let links = unmerged.lines().filter(|l| l.starts_with("160000 "));
+    let links: Vec<_> = links.filter_map(|l| l.split_once('\t')).collect();
+    let (mut take, mut gone, mut open) = (Vec::new(), HashSet::new(), Vec::new());
     for (status, name) in changed.lines().filter_map(|line| line.split_once('\t')) {
         let path = unquote(name);
         let at = || found(repo, &path);
         // A directory in the place of a file is listed below, with what is in it.
-        // Only a submodule in conflict has to stay. One path can have two lines.
+        // Only a submodule that is checked out stays. One path can have two lines.
         let away = match status {
             "D" => true,
-            "T" => at().is_none_or(|meta| meta.is_dir()),
+            "A" | "T" => at().is_none_or(|meta| meta.is_dir()),
             "U" => at().is_none_or(|meta| meta.is_dir() && !repo.join(&path).join(".git").exists()),
             _ => false,
         };
         if away {
+            if status == "U" && at().is_some() && links.iter().any(|link| link.1 == name) {
+                open.push(name);
+            }
             gone.insert(name);
         } else {
             take.push(name);
@@ -522,6 +545,14 @@ async fn stage(repo: &Path, env: &[(&str, &Path)], limited: bool) -> Result<Vec<
         // `--remove` refuses a file whose directory is a link now.
         let args = ["update-index", "--force-remove", "--stdin"];
         git_with(repo, &args, env, lines(gone.into_iter().collect())).await?;
+    }
+    // Nobody can resolve a submodule that is not checked out: our side stays.
+    let ours = links.iter().filter(|(_, name)| open.contains(name));
+    let ours = ours.filter_map(|(about, name)| Some((about.strip_suffix(" 2")?, name)));
+    let ours: String = ours.map(|(id, name)| format!("{id} 0\t{name}\n")).collect();
+    if !ours.is_empty() {
+        let args = ["update-index", "--index-info"];
+        git_with(repo, &args, env, ours.into_bytes()).await?;
     }
     let list = git(repo, &["ls-files", "--others", "--exclude-standard"], env).await?;
     let (mut skip, mut total) = (Vec::new(), 0);
@@ -560,20 +591,28 @@ async fn stage(repo: &Path, env: &[(&str, &Path)], limited: bool) -> Result<Vec<
             skip = rest.lines().filter(there).map(Into::into).collect();
         }
     }
+    skip.extend(open.into_iter().map(as_dir));
     Ok(skip)
 }
 
+/// For a comparison without what Git fills in for `$Id$`, anew for each content.
+fn parts(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let id = |part: &[u8]| part.starts_with(b"Id:") && !part.contains(&b'\n');
+    let parts = text.split(|byte| *byte == b'$');
+    parts.map(move |part| if id(part) { b"Id" } else { part })
+}
+
 /// Names the tracked files `written` holds for although the index `env` names
-/// does not show what is in them: those Git does not look at, and those where it
-/// converts or drops what was written.
+/// does not show what is in them: first those Git does not look at, then those
+/// where it converts or drops what was written.
 pub(crate) async fn uncovered(
     root: &Path,
     env: &[(&str, &Path)],
     since: SystemTime,
     mut written: impl FnMut(&Path, bool) -> bool,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<String>)> {
     let list = git(root, &["ls-files", "-v", "--stage"], env).await?;
-    let (mut out, mut names, mut ids) = (Vec::new(), String::new(), Vec::new());
+    let (mut marked, mut names, mut ids) = (Vec::new(), String::new(), Vec::new());
     for line in list.lines() {
         let (about, name) = line.split_once('\t').unwrap_or_default();
         let path = unquote(name);
@@ -591,18 +630,19 @@ pub(crate) async fn uncovered(
             }
             Some(_) => {}
             // Skip-worktree or assume-unchanged.
-            None => out.push(name.to_string()),
+            None => marked.push(name.to_string()),
         }
     }
+    let mut converted = Vec::new();
     if !ids.is_empty() {
         let args = ["hash-object", "--no-filters", "--stdin-paths"];
         let raw = git_with(root, &args, &[], names.into_bytes()).await;
         let raw = raw.unwrap_or_default();
         let raw = raw.lines().chain(std::iter::repeat(""));
         let differ = ids.iter().zip(raw).filter(|((_, id), raw)| id != raw);
-        out.extend(differ.map(|((name, _), _)| name.to_string()));
+        converted.extend(differ.map(|((name, _), _)| name.to_string()));
     }
-    Ok(out)
+    Ok((marked, converted))
 }
 
 /// Puts a patch on exactly the files it was made from, so that every hunk is in
@@ -719,19 +759,38 @@ impl Checkout {
     /// Lists the changed files and, if there are any, has Git itself write the
     /// patch: its bytes must survive line endings and encodings unchanged.
     pub async fn change(&self, patch: &Path) -> Result<Change> {
-        let mut left_out = stage(&self.path, &[], false).await?;
-        left_out.extend(self.left_out().await?);
+        let tmp = patch.with_extension("tmp");
+        let _ = std::fs::remove_dir_all(&tmp);
+        crate::store::private_dir(&tmp)?;
+        let change = self.collect(patch, &tmp).await;
+        let _ = std::fs::remove_dir_all(&tmp);
+        change
+    }
+
+    /// The copy's own index stays as it is: a conflict must still be there if a
+    /// crash makes another core do this again.
+    async fn collect(&self, patch: &Path, tmp: &Path) -> Result<Change> {
+        let index = tmp.join("index");
+        match copy_index(&own_index(&self.path).await?, &index) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let env = [("GIT_INDEX_FILE", &*index)];
+        let mut left_out = stage(&self.path, &env, false).await?;
+        let mut more = self.left_out(&env).await?;
+        more.retain(|name| !left_out.contains(name));
+        left_out.append(&mut more);
         let names = ["diff", "--cached", "--name-status", &self.base];
-        let files = git(&self.path, &names, &[]).await?;
-        let changed = files.lines().flat_map(|line| line.split('\t').skip(1));
-        let named = left_out.iter().map(String::as_str).chain(changed);
-        let named: HashSet<_> = named.map(unquote).collect();
+        let files = git(&self.path, &names, &env).await?;
+        let named: HashSet<_> = left_out.iter().map(|name| unquote(name)).collect();
         let written = |path: &Path, later| later && !named.contains(path);
-        left_out.extend(uncovered(&self.path, &[], self.made, written).await?);
+        let (marked, converted) = uncovered(&self.path, &env, self.made, written).await?;
+        left_out.extend(marked);
+        left_out.extend(self.lossy(&env, converted, &tmp.join("files")).await);
         if !files.is_empty() {
             let output = format!("--output={}", patch.display());
             let args = ["--cached", "--binary", &output, &self.base];
-            git(&self.path, &[&["diff"], &PATCH[..], &args].concat(), &[]).await?;
+            git(&self.path, &[&["diff"], &PATCH[..], &args].concat(), &env).await?;
             self.check(patch).await?;
         }
         Ok(Change {
@@ -748,6 +807,46 @@ impl Checkout {
         })
     }
 
+    /// Of files Git converts, names those that are not as it would write them for
+    /// the index, which it does below `dir`.
+    async fn lossy(
+        &self,
+        env: &[(&str, &Path)],
+        mut names: Vec<String>,
+        dir: &Path,
+    ) -> Vec<String> {
+        if names.is_empty() {
+            return names;
+        }
+        let prefix = format!("--prefix={}/", dir.display());
+        // Without its filter, a file of Git LFS comes as a pointer. The content is
+        // in the store of LFS, which the copy shares with the repository.
+        let args = [
+            "-c",
+            "filter.lfs.smudge=",
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.required=false",
+            "checkout-index",
+            "--force",
+            "--stdin",
+            &prefix,
+        ];
+        let list = names.join("\n") + "\n";
+        // A file that a filter fails to write keeps its name in the list.
+        let _ = git_with(&self.path, &args, env, list.into_bytes()).await;
+        names.retain(|name| {
+            let path = unquote(name);
+            let Ok(out) = std::fs::read(dir.join(&path)) else {
+                return true;
+            };
+            let same = |here: Vec<u8>| parts(&here).eq(parts(&out));
+            !out.starts_with(LFS) && !std::fs::read(self.path.join(&path)).is_ok_and(same)
+        });
+        names
+    }
+
     /// Git reports success for a patch that a full disk cut short.
     async fn check(&self, patch: &Path) -> Result<()> {
         let index = patch.with_extension("index");
@@ -759,7 +858,7 @@ impl Checkout {
 
     /// The copy starts without ignored files and with empty submodules, so what
     /// is there now is the worker's.
-    async fn left_out(&self) -> Result<Vec<String>> {
+    async fn left_out(&self, env: &[(&str, &Path)]) -> Result<Vec<String>> {
         let args = [
             "ls-files",
             "--others",
@@ -777,18 +876,18 @@ impl Checkout {
                     || (part.starts_with('.') && part.ends_with("cache"))
             })
         };
-        let ignored = git(&self.path, &args, &[]).await?;
+        let ignored = git(&self.path, &args, env).await?;
         let mut out: Vec<String> = ignored
             .lines()
             .filter(|name| !built(name) && !name.ends_with(".pyc"))
             .map(Into::into)
             .collect();
-        let index = git(&self.path, &["ls-files", "--stage"], &[]).await?;
+        let index = git(&self.path, &["ls-files", "--stage"], env).await?;
         for line in index.lines().filter(|l| l.starts_with("160000 ")) {
             let name = line.split_once('\t').map_or("", |(_, name)| name);
             let dir = std::fs::read_dir(self.path.join(unquote(name)));
             if dir.is_ok_and(|mut entries| entries.next().is_some()) {
-                out.push(format!("{name}/"));
+                out.push(as_dir(name));
             }
         }
         Ok(out)
@@ -1035,15 +1134,18 @@ mod tests {
         sh(
             &repo,
             "git init -q; git config user.name t; git config user.email t@example.invalid
-            printf '* text=auto\\nwin* eol=crlf\\n' > .gitattributes; ln -s win link
-            for f in file kept moved run.bat seen.bat tree win win2; do echo 1 > $f; done
-            echo moved > moved; git add .; git commit -qm i",
+            printf '* text=auto\\nwin* eol=crlf\\nid ident\\nbig* filter=lfs\\n' > .gitattributes
+            git config filter.lfs.clean 'f=$(cat); case $f in version*) echo \"$f\";;
+                *) echo version https://git-lfs; echo \"$f\" | sha256sum;; esac'
+            ln -s win link; echo '$Id$' > id; echo moved > moved; echo ren > ren.bat
+            for f in big big2 big3 file kept edit.bat mode.bat run.bat seen.bat tree win win2 win3 win4; do
+                echo 1 > $f; done; git add .; git commit -qm i; git config filter.lfs.smudge false",
         );
         let copy = Checkout::create(&repo, &tmp.join("copy")).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         // Git converted these itself.
         let change = copy.change(&tmp.join("p")).await.unwrap();
-        assert!(change.files.is_empty() && change.left_out.is_empty());
+        assert_eq!((change.files, change.left_out), (vec![], vec![]));
         // Repositories in the place of files, names Git refuses, and line
         // endings it converts away, also after its index took note of them.
         sh(
@@ -1052,7 +1154,17 @@ mod tests {
                 git -C $f -c user.name=t -c user.email=t@example.invalid commit -qm i; done
             rm tree; git worktree add -q --detach tree; echo 2 > kept; mv moved new
             ln -s kept .gitmodules; echo 1 > 'git~1'
-            printf '1\\r\\n' > run.bat; printf '1\\r\\n' > seen.bat; git status > /dev/null",
+            for f in run.bat seen.bat mode.bat; do printf '1\\r\\n' > $f; done; git status > /dev/null
+            chmod +x mode.bat; printf '1\\r\\n2\\r\\n' > edit.bat; rm ren.bat; printf 'ren\\r\\n' > to.bat",
+        );
+        // Written, but with what Git would check out, or what the patch holds;
+        // the last one only if Git were to look at it.
+        sh(
+            &copy.path,
+            "cp win w; cat w > win; rm w; echo 2 > win2; git checkout -q win2
+            printf '1\\r\\n2\\r\\n' > win3; printf '1\\n2\\n' > win4; echo 2 >> id; echo content > big
+            grep -q 'Id: ' id; git update-index --assume-unchanged big2; echo content > big2
+            grep -q git-lfs big3; echo 1 > big3",
         );
         let again = Checkout::reopen(&copy.path, copy.base.clone());
         for copy in [&copy, &again] {
@@ -1062,18 +1174,29 @@ mod tests {
                 "D\tfile",
                 "D\tlink",
                 "D\ttree",
+                "M\tbig",
+                "M\tedit.bat",
+                "M\tid",
                 "M\tkept",
+                "M\tmode.bat",
+                "M\twin3",
+                "M\twin4",
                 "R100\tmoved\tnew",
+                "R100\tren.bat\tto.bat",
             ];
             assert_eq!(change.files, files);
             change.left_out.sort();
             let left = [
                 ".gitmodules",
+                "big2",
+                "edit.bat",
                 "file/",
                 "git~1",
                 "link/",
+                "mode.bat",
                 "run.bat",
                 "seen.bat",
+                "to.bat",
                 "tree/",
             ];
             assert_eq!(change.left_out, left);
@@ -1127,6 +1250,11 @@ mod tests {
             ("mv d e; ln -s e d".into(), "both d e/f gone split/x", ""),
             (nest("both"), "d/f gone split/x", "both/"),
             (nest("gone"), "both d/f gone split/x", "gone/"),
+            (
+                format!("echo 1 > new; git add -N new; {}", nest("new")),
+                "both d/f gone split/x",
+                "new/",
+            ),
             ("rm both gone".into(), "d/f split/x", ""),
         ] {
             let clean = format!("git reset -q --hard {}; git clean -qffd", copy.base.trim());
@@ -1135,10 +1263,14 @@ mod tests {
             let seen = changes(&copy.path, None, &index).await.unwrap();
             let change = copy.change(&tmp.join("p")).await.unwrap();
             assert_eq!(change.left_out.join(" "), left, "{script}");
+            let git = format!(
+                "export GIT_INDEX_FILE=$PWD/../staged; git read-tree {}; git apply --cached ../p",
+                copy.base
+            );
             // Git calls its own copy of our side `split~HEAD`, or keeps it there.
-            let list = "git ls-files | grep -v '^split~' | tr '\\n' ' '";
-            assert_eq!(sh(&copy.path, list).trim(), files, "{script}");
-            let tree = sh(&copy.path, "git write-tree");
+            let list = format!("{git}; git ls-files | grep -v '^split~' | tr '\\n' ' '");
+            assert_eq!(sh(&copy.path, &list).trim(), files, "{script}");
+            let tree = sh(&copy.path, &format!("{git}; git write-tree"));
             assert_eq!(seen.tree.as_deref(), Some(tree.trim()), "{script}");
         }
         // In the caller's files it may stay unresolved.
@@ -1149,6 +1281,28 @@ mod tests {
         let other = Checkout::create(&repo, &tmp.join("other")).await.unwrap();
         assert!(other.path.join("both/a").exists());
         other.remove().await;
+        copy.remove().await;
+        // A copy starts with empty submodules, so there Git cannot merge them.
+        sh(
+            &repo,
+            "git reset -q --hard; git clean -qffd
+            at() { for s in $1; do git update-index --add --cacheinfo 160000,$(printf %040d $2),$s; done; }
+            at 'sub su\\b' 1; git commit -qm 4; git switch -qc left; at 'sub su\\b' 2; echo 4 > x; git add x
+            git commit -qm 5; git switch -q ours; at sub 3; git rm -q --cached 'su\\b'; git commit -qm 6",
+        );
+        let copy = Checkout::create(&repo, &tmp.join("copy")).await.unwrap();
+        sh(
+            &copy.path,
+            "git merge left > /dev/null 2>&1 || true; git status --short | grep -q 'UU sub'",
+        );
+        let again = Checkout::reopen(&copy.path, copy.base.clone());
+        for copy in [&copy, &again] {
+            let change = copy.change(&tmp.join("p")).await.unwrap();
+            assert_eq!(change.files, ["A\tx"]);
+            assert_eq!(change.left_out, ["\"su\\\\b/\"", "sub/"]);
+            let seen = changes(&copy.path, None, &tmp.join("index")).await.unwrap();
+            assert_eq!(seen.left_out, change.left_out);
+        }
         copy.remove().await;
         std::fs::remove_dir_all(&tmp).unwrap();
     }
