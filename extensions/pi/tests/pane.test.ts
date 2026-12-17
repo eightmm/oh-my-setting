@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -109,6 +110,23 @@ test("a wide window gets the pane beside Pi, a tall one above, a small one none"
 			if (to?.at === "above") assert.ok(height - to.size - 1 >= 40, `${width}x${height}`);
 		}
 	}
+});
+
+test("a size that arrives in pieces counts", { skip: !hasTmux && "no tmux here" }, async () => {
+	await inside(async (_tmux, _main, dir) => {
+		const asked: string[] = [];
+		const pane = new Pane((width, height) => (asked.push(`${width}x${height}`), []), () => {});
+		await pane.open(BESIDE);
+		await until("the program's size", () => asked.length > 0);
+		const socket = connect(join(dir, "oms-v2", `pane-${process.pid}.sock`)).on("error", () => {});
+		for (const piece of ["90", " ", "10", "\n", "20", "0 1", "2", "\n"]) {
+			socket.write(piece);
+			await new Promise((resolve) => setTimeout(resolve, 30));
+		}
+		socket.destroy();
+		pane.close();
+		assert.deepEqual(asked.slice(-2), ["90x10", "200x12"]);
+	});
 });
 
 test("closing the pane from Pi's side removes it and tells nobody", { skip: !hasTmux && "no tmux here" }, async () => {

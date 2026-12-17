@@ -119,7 +119,9 @@ export class Pane {
 		socket.on("close", () => {
 			if (this.socket === socket) this.close(true);
 		});
-		socket.setEncoding("utf8").on("data", (text: string) => {
+		let text = "";
+		socket.setEncoding("utf8").on("data", (piece: string) => {
+			text = (text + piece).slice(-64);
 			const found = /(\d+) (\d+)\n$/.exec(text);
 			if (!found) return;
 			this.size = [Number(found[1]), Number(found[2])];
