@@ -1141,15 +1141,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         let repo = tmp.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
+        // Not `lfs`: where Git LFS is installed its own settings would win.
         sh(
             &repo,
             "git init -q; git config user.name t; git config user.email t@example.invalid
-            printf '* text=auto\\nwin* eol=crlf\\nid ident\\nbig* filter=lfs\\n' > .gitattributes
-            git config filter.lfs.clean 'f=$(cat); case $f in version*) echo \"$f\";;
+            printf '* text=auto\\nwin* eol=crlf\\nid ident\\nbig* filter=big\\n' > .gitattributes
+            git config filter.big.clean 'f=$(cat); case $f in version*) echo \"$f\";;
                 *) echo version https://git-lfs; echo \"$f\" | sha256sum;; esac'
             ln -s win link; echo '$Id$' > id; echo moved > moved; echo ren > ren.bat
             for f in big big2 big3 file kept edit.bat mode.bat run.bat seen.bat tree win win2 win3 win4; do
-                echo 1 > $f; done; git add .; git commit -qm i; git config filter.lfs.smudge false",
+                echo 1 > $f; done; git add .; git commit -qm i; git config filter.big.smudge false",
         );
         let copy = Checkout::create(&repo, &own(&tmp)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1298,7 +1299,7 @@ mod tests {
             "git reset -q --hard; git clean -qffd
             at() { for s in $1; do git update-index --add --cacheinfo 160000,$(printf %040d $2),$s; done; }
             at 'sub su\\b' 1; git commit -qm 4; git switch -qc left; at 'sub su\\b' 2; echo 4 > x; git add x
-            git commit -qm 5; git switch -q ours; at sub 3; git rm -q --cached 'su\\b'; git commit -qm 6",
+            git commit -qm 5; git switch -q ours; at sub 3; git update-index --force-remove 'su\\b'; git commit -qm 6",
         );
         let copy = Checkout::create(&repo, &own(&tmp)).await.unwrap();
         sh(
