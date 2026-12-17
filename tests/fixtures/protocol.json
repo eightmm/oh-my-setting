@@ -28,7 +28,7 @@
   ],
   "provider": [
     "account", "auth", "auth_method", "billing", "checked_at", "id", "models", "models_source", "notes",
-    "plan", "program", "quota", "state", "supports", "transport", "vendor", "version"
+    "plan", "program", "provider", "quota", "state", "supports", "transport", "vendor", "version"
   ],
   "error": ["code", "data", "message"],
   "run_status": ["queued", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"],

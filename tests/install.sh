@@ -24,7 +24,7 @@ grep -q '"name":"oms"' <<<"$commands"
 mkdir "$home/stub"
 printf '#!/bin/sh\necho "opened $*"\n' >"$home/stub/pi"
 chmod +x "$home/stub/pi"
-PATH=$home/stub:$PATH script -qec oms-v2 /dev/null </dev/null | grep -q "opened -e $home/.local/share/oms-v2/pi"
+TMUX=inside PATH=$home/stub:$PATH script -qec oms-v2 /dev/null </dev/null | grep -q "opened -e $home/.local/share/oms-v2/pi"
 refute env PATH="$home/stub:$PATH" oms-v2 </dev/null >/dev/null 2>&1
 
 scripts/install.sh --uninstall >/dev/null

@@ -127,7 +127,7 @@ test("x stops the run on screen, not a newer one, and a refusal is shown", async
 
 test("limits and models are fetched once, on demand", async () => {
 	const provider = {
-		id: "kiro", vendor: "multiple", transport: "official_cli", program: "/bin/kiro-cli", version: "3", auth: "ok",
+		id: "kiro", provider: "kiro", vendor: "multiple", transport: "official_cli", program: "/bin/kiro-cli", version: "3", auth: "ok",
 		auth_method: "BuilderId", plan: "kiro pro", account: "0a1b2c3d", state: "exhausted", billing: "subscription", models_source: "x", notes: ["a note"],
 		models: [{ id: "m1", efforts: ["low"], default_effort: null, quota_group: null, context_window: 272000 }], checked_at: 1,
 		quota: { windows: [{ id: "monthly", group: null, used_percent: 3.9, resets_at: null }], overage: "unknown", observed_at: 1, source: "x" },

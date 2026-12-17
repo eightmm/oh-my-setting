@@ -1,6 +1,6 @@
 //! Keeps worker runs on the subscription the user already pays for.
 use crate::{
-    config::Config,
+    config::{Config, Login},
     provider::{Billing as Source, Kind, ModelInfo, State, Status},
     quota::Overage,
     types::{Failure, FailureKind, Result},
@@ -74,26 +74,68 @@ fn metered(name: &str) -> bool {
 /// they belong to.
 pub fn worker_env(
     cfg: &Config,
-    kind: Kind,
+    login: &Login,
     vars: impl Iterator<Item = (String, String)>,
 ) -> Vec<(String, String)> {
-    let home = kind.home_env();
+    let vars: Vec<_> = vars.collect();
+    let chosen = login_env(login, |name| {
+        let found = vars.iter().find(|(n, _)| n == name);
+        found.map(|(_, value)| value.clone())
+    });
     let own = |name: &str| {
-        Some(name) == home || (kind == Kind::Claude && name == "CLAUDE_CODE_OAUTH_TOKEN")
+        name == login.kind.home_env()
+            // It would win over the login in another directory.
+            || login.kind == Kind::Claude && name == CLAUDE_TOKEN && login.account.home.is_none()
     };
     let mut env: Vec<_> = vars
+        .into_iter()
         .filter(|(name, _)| {
             let wanted = own(name)
                 || BASE_ENV.iter().any(|p| matches(p, name))
                 || cfg.pass_env.iter().any(|p| matches(p, name));
-            wanted && (cfg.metered_allowed() || !metered(name))
+            wanted
+                && (own(name) || name != CLAUDE_TOKEN)
+                && !is_account_key(cfg, name)
+                && (!metered(name) || cfg.metered_allowed() && !login.own())
+                && chosen.iter().all(|(n, _)| n != name)
         })
         .collect();
-    if let (Some(name), Some(dir)) = (home, cfg.provider(kind.id()).home) {
-        env.retain(|(n, _)| n != name);
-        env.push((name.into(), dir.display().to_string()));
+    env.extend(chosen);
+    env
+}
+
+const CLAUDE_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+fn is_account_key(cfg: &Config, name: &str) -> bool {
+    let mut keys = cfg.accounts.values().filter_map(|a| a.key_env.as_deref());
+    keys.any(|key| key == name)
+}
+
+/// What makes a CLI use this login. The only place that reads a key.
+pub fn login_env(login: &Login, get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let account = &login.account;
+    let home = account.home.as_ref();
+    let mut env: Vec<_> = home
+        .map(|dir| (login.kind.home_env().into(), dir.display().to_string()))
+        .into_iter()
+        .collect();
+    if let Some(from) = &account.key_env {
+        let to = login.kind.key_env().or(account.key_as.as_deref());
+        if let Some(key) = get(from).filter(|k| !k.is_empty()) {
+            env.push((to.unwrap_or(from).into(), key));
+        }
     }
     env
+}
+
+/// Whether a variable would log an account's CLI in as someone else.
+pub fn overrides_login(cfg: &Config, login: &Login, name: &str) -> bool {
+    login.own()
+        && (metered(name)
+            || is_account_key(cfg, name)
+            || name == CLAUDE_TOKEN
+            // For agy that is HOME, which is replaced but never missing.
+            || name == login.kind.home_env())
 }
 
 /// Names only; a value is never read into a message.
@@ -169,8 +211,13 @@ pub fn admit(cfg: &Config, status: &Status, model: &ModelInfo, fallback: bool) -
     let blocked = |text: String| Err(Failure::new(FailureKind::BillingBlocked, text));
     let state = state_for(cfg, status, model);
     match state {
-        State::Metered if !cfg.metered_allowed() => {
-            return blocked(format!("{id} would use a metered API account"));
+        State::Metered if !cfg.may_pay(id) => {
+            let how = if cfg.accounts.contains_key(id) {
+                "; to allow that, set `metered = true` for it"
+            } else {
+                ""
+            };
+            return blocked(format!("{id} would use a metered API account{how}"));
         }
         State::Unknown if cfg.billing.subscription_only => {
             return blocked(format!(
@@ -365,10 +412,11 @@ mod tests {
             ("CLAUDECODE", None),
             ("AWS_PROFILE", None),
         ];
-        let names = |cfg: &Config, kind| -> Vec<String> {
+        let names = |cfg: &Config, kind: Kind| -> Vec<String> {
             let all = keys.iter().chain(logins.iter().map(|(name, _)| name));
             let vars = all.chain(&["PATH", "CUDA_HOME"]);
-            let env = worker_env(cfg, kind, vars.map(|n| (n.to_string(), "x".into())));
+            let login = cfg.login(kind.id()).unwrap();
+            let env = worker_env(cfg, &login, vars.map(|n| (n.to_string(), "x".into())));
             env.into_iter().map(|(name, _)| name).collect()
         };
         // Passing everything on is the widest a user can ask for.
@@ -396,7 +444,51 @@ mod tests {
     fn a_configured_home_replaces_the_inherited_one() {
         let cfg: Config = toml::from_str("[providers.codex]\nhome = \"/second\"").unwrap();
         let vars = [("CODEX_HOME".to_string(), "/first".to_string())];
-        let env = worker_env(&cfg, Kind::Codex, vars.into_iter());
+        let env = worker_env(&cfg, &cfg.login("codex").unwrap(), vars.into_iter());
         assert_eq!(env, [("CODEX_HOME".to_string(), "/second".to_string())]);
+    }
+
+    #[test]
+    fn a_key_reaches_only_the_account_it_belongs_to() {
+        // Everything is passed on and paid use is allowed: the widest setting.
+        let cfg: Config = toml::from_str(
+            "pass_env = [\"*\"]\n[billing]\nsubscription_only = false\nallow_metered_api = true\n\
+             [accounts.paid]\nprovider = \"claude\"\nhome = \"/paid\"\nkey_env = \"MY_KEY\"\n\
+             [accounts.plan]\nprovider = \"claude\"\nhome = \"/plan\"\n\
+             [accounts.router]\nprovider = \"pi\"\nhome = \"/pi\"\npi_provider = \"openrouter\"\n\
+             key_env = \"ROUTER_WORK\"\nkey_as = \"OPENROUTER_API_KEY\"\n",
+        )
+        .unwrap();
+        let vars = [
+            ("MY_KEY", "mine"),
+            ("ROUTER_WORK", "work"),
+            ("ANTHROPIC_API_KEY", "stray"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "first"),
+            ("CLAUDE_CONFIG_DIR", "/first"),
+        ];
+        let env = |id: &str| {
+            let vars = vars.map(|(n, v)| (n.to_string(), v.to_string()));
+            let mut env = worker_env(&cfg, &cfg.login(id).unwrap(), vars.into_iter());
+            env.sort();
+            env.into_iter()
+                .map(|(n, v)| format!("{n}={v}"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            env("paid"),
+            ["ANTHROPIC_API_KEY=mine", "CLAUDE_CONFIG_DIR=/paid"]
+        );
+        assert_eq!(env("plan"), ["CLAUDE_CONFIG_DIR=/plan"]);
+        for id in ["claude", "codex", "agy", "kiro", "pi", "router"] {
+            let env = env(id).join(" ");
+            assert!(!env.contains("=mine"), "{id}: {env}");
+            assert_eq!(env.contains("=work"), id == "router", "{id}: {env}");
+        }
+        assert!(env("router").contains(&"OPENROUTER_API_KEY=work".to_string()));
+        // The user's own terminal keeps the rest of its environment.
+        let plan = cfg.login("plan").unwrap();
+        let dropped = |n: &str| overrides_login(&cfg, &plan, n);
+        assert!(vars.iter().all(|(n, _)| dropped(n)));
+        assert!(!dropped("PATH") && !dropped("EDITOR"));
     }
 }

@@ -1,6 +1,9 @@
 //! Makes worker text safe to store and show: no secrets, no terminal control.
 use regex::{Captures, Regex};
-use std::{borrow::Cow, sync::LazyLock};
+use std::{
+    borrow::Cow,
+    sync::{LazyLock, OnceLock},
+};
 
 const MARK: &str = "[redacted]";
 
@@ -39,6 +42,15 @@ static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
     .expect("static pattern")
 });
 
+/// Keys given to workers, whatever they look like.
+static KEYS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Keeps these values out of everything that is redacted from now on. Very short
+/// ones are left alone; they would blank out ordinary text.
+pub fn hide(keys: impl Iterator<Item = String>) {
+    let _ = KEYS.set(keys.filter(|k| k.len() >= 8).collect());
+}
+
 pub fn redact(text: &str) -> Cow<'_, str> {
     if CONTROL.is_match(text) {
         let plain = CONTROL.replace_all(text, "$1");
@@ -48,6 +60,18 @@ pub fn redact(text: &str) -> Cow<'_, str> {
 }
 
 fn secrets(text: &str) -> Cow<'_, str> {
+    let mut known = KEYS.get().into_iter().flatten();
+    if known.any(|key| text.contains(key)) {
+        let mut plain = text.to_string();
+        for key in KEYS.get().into_iter().flatten() {
+            plain = plain.replace(key, MARK);
+        }
+        return Cow::Owned(patterns(&plain).into_owned());
+    }
+    patterns(text)
+}
+
+fn patterns(text: &str) -> Cow<'_, str> {
     let first = TOKENS.replace_all(text, MARK);
     let second = ASSIGNED.replace_all(&first, |c: &Captures<'_>| {
         if let Some(name) = c.get(1) {

@@ -33,10 +33,11 @@ function meter(w: Window, theme: Paint, now: number): string {
 	return `${bar} ${theme.fg(color, `${used}%`)} ${theme.fg("muted", `${w.id}${until(w.resets_at, now)}`)}`;
 }
 
-export function cell(p: Provider, theme: Paint, now = Date.now() / 1000): string {
-	const name = theme.bold(p.id);
+export function cell(p: Provider, theme: Paint, now = Date.now() / 1000, used = false): string {
+	const name = theme.bold(p.id) + (used ? theme.fg("accent", " in use") : "");
 	if (p.auth === "required") return `${name} ${theme.fg("warning", "login required")}`;
-	if (!p.quota) return `${name} ${theme.fg("muted", p.id === "pi" ? "reports no usage" : "usage unknown")}`;
+	if (p.billing === "metered") return `${name} ${theme.fg("warning", "paid API")}`;
+	if (!p.quota) return `${name} ${theme.fg("muted", p.provider === "pi" ? "reports no usage" : "usage unknown")}`;
 	const age = now - p.quota.observed_at;
 	const old = age > OLD ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.round(age / 60)}m` : `${Math.round(age / 3600)}h`} ago`) : "";
 	return `${name} ${shown(p.quota.windows).map((w) => meter(w, theme, now)).join("  ")}${old}`;
@@ -46,6 +47,8 @@ export class Usage implements Component {
 	providers: Provider[] | undefined;
 	problem: string | undefined;
 	main: { text: string; ok: boolean } | undefined;
+	/** Accounts the user switched to. */
+	using: string[] = [];
 	private readonly theme: Paint;
 
 	constructor(theme: Paint) {
@@ -64,7 +67,7 @@ export class Usage implements Component {
 		const first = lines.length;
 		for (const p of this.providers) {
 			if (!p.program) continue;
-			const next = truncateToWidth(cell(p, theme), width);
+			const next = truncateToWidth(cell(p, theme, undefined, this.using.includes(p.id)), width);
 			const last = lines.length > first ? lines.at(-1) : undefined;
 			if (last !== undefined && visibleWidth(last) + GAP.length + visibleWidth(next) <= width) {
 				lines[lines.length - 1] = last + GAP + next;

@@ -3,7 +3,6 @@
 use crate::{
     PROTOCOL_VERSION, VERSION,
     process::Lines,
-    provider::Kind,
     runs::{Manager, Notice},
     types::{Failure, FailureKind, Result, RunRecord, RunRequest, Verdict},
 };
@@ -272,7 +271,7 @@ impl Server {
             "protocol_version": PROTOCOL_VERSION,
             "version": VERSION,
             "methods": METHODS,
-            "providers": Kind::ALL.map(Kind::id),
+            "providers": manager.ids(),
             "limits": manager.cfg.limits,
             // Only Pi knows its own model and login, so it applies this itself.
             "main_policy": {
@@ -289,7 +288,7 @@ impl Server {
         Ok(match method {
             "providers.list" => {
                 let p: Providers = parse(params)?;
-                json!({"providers": manager.statuses(&Kind::ALL, p.refresh).await})
+                json!({"providers": manager.statuses(&manager.ids(), p.refresh).await})
             }
             "route.resolve" => {
                 let req: RunRequest = parse(params)?;

@@ -1,22 +1,19 @@
 //! `oms-v2`: the core without Pi. `serve` is what a harness adapter starts.
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use oms_core::{
     billing,
     config::Paths,
-    provider::{Auth, Billing, Kind, State, Status},
+    provider::{Auth, Billing, State, Status},
     quota::Overage,
     rpc,
     runs::Manager,
     types::{Action, Failure, Mode, Profile, Result, RunRecord, RunRequest, RunStatus, Verdict},
 };
 use serde_json::json;
-use std::{
-    io::{IsTerminal, Read},
-    os::unix::process::CommandExt,
-    process::ExitCode,
-    time::Duration,
-};
+use std::{ffi::OsString, io::Read, process::ExitCode, time::Duration};
 use tokio::signal::unix::{SignalKind, signal};
+
+mod session;
 
 /// Like `println!`, but a reader that has gone away, as with `| head`, is no panic.
 macro_rules! say {
@@ -31,7 +28,8 @@ macro_rules! say {
     name = "oms-v2",
     version,
     about = "Run other coding agents as supervised workers",
-    after_help = "Without a command, oms-v2 opens Pi with the OMS extension."
+    after_help = "Without a command, oms-v2 opens Pi with the OMS extension, inside tmux if there is one. \
+                  It then goes on when the terminal closes; run oms-v2 in the same directory to return."
 )]
 struct Cli {
     /// Print machine-readable JSON.
@@ -76,6 +74,13 @@ enum Command {
     Verdict {
         id: String,
         verdict: Judgement,
+    },
+    /// Open a provider's own CLI as one of your accounts, for example to log in.
+    Cli {
+        /// An account from the config, or a provider.
+        account: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<OsString>,
     },
     /// Serve JSON-RPC on stdin and stdout for a harness extension.
     Serve,
@@ -134,10 +139,10 @@ enum Judgement {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let Some(command) = cli.command else {
-        let e = open_pi();
-        eprintln!("oms-v2: {e}");
-        return ExitCode::FAILURE;
+    let command = match cli.command {
+        Some(Command::Cli { account, args }) => return fail(&session::account(&account, &args)),
+        Some(command) => command,
+        None => return fail(&session::pi()),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -150,31 +155,12 @@ fn main() -> ExitCode {
         // A read of stdin may still be blocked; do not wait for it.
         runtime.shutdown_background();
     }
-    outcome.unwrap_or_else(|e| {
-        eprintln!("oms-v2: {e}");
-        ExitCode::FAILURE
-    })
+    outcome.unwrap_or_else(|e| fail(&e))
 }
 
-/// Becomes Pi, so it returns only when that fails.
-fn open_pi() -> Failure {
-    // Off a terminal Pi would take its input as a prompt and call a model.
-    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
-        return Failure::invalid(Cli::command().render_help().to_string());
-    }
-    let extension = match Paths::from_env() {
-        Ok(paths) => paths.data.join("pi"),
-        Err(e) => return e,
-    };
-    if !extension.is_dir() {
-        return Failure::invalid("the Pi extension is not installed; run scripts/install.sh");
-    }
-    // Pi loads a path once, also when `pi install` registered it.
-    let e = std::process::Command::new("pi")
-        .arg("-e")
-        .arg(extension)
-        .exec();
-    Failure::invalid(format!("cannot start pi: {e}"))
+fn fail(e: &Failure) -> ExitCode {
+    eprintln!("oms-v2: {e}");
+    ExitCode::FAILURE
 }
 
 async fn stop_signal() {
@@ -201,10 +187,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
     manager.recover().await?;
     let show = |value: serde_json::Value| say!("{value:#}");
     match command {
-        Command::Serve => unreachable!("handled above"),
+        Command::Serve | Command::Cli { .. } => unreachable!("handled above"),
         Command::Status | Command::Doctor => {
             let full = matches!(command, Command::Doctor);
-            let providers = manager.statuses(&Kind::ALL, true).await;
+            let providers = manager.statuses(&manager.ids(), true).await;
             let mut live = manager.list(None, usize::MAX)?;
             live.retain(|r| r.status.is_live());
             let paths = Paths::from_env()?;
@@ -213,8 +199,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                     "config": paths.config_file(), "state": paths.state}));
                 return Ok(ExitCode::SUCCESS);
             }
+            let wide = providers.iter().map(|p| p.id.len()).max().unwrap_or(0);
             for p in &providers {
-                say!("{}", provider_line(p));
+                say!("{}", provider_line(p, wide.max(8)));
                 if full {
                     if let Some(path) = &p.program {
                         say!(
@@ -223,10 +210,15 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                             p.version.as_deref().unwrap_or("?")
                         );
                     }
-                    let home = manager.cfg.provider(&p.id).home;
+                    let home = manager.cfg.login(&p.id)?.account.home;
                     let home = home.map(|h| format!(" from {}", h.display()));
-                    if let Some(account) = &p.account {
-                        say!("         account #{account}{}", home.unwrap_or_default());
+                    if p.account.is_some() || home.is_some() {
+                        let account = p.account.as_deref().map(|a| format!(" #{a}"));
+                        say!(
+                            "         account{}{}",
+                            account.unwrap_or_default(),
+                            home.unwrap_or_default()
+                        );
                     }
                     p.notes.iter().for_each(|n| say!("         note: {n}"));
                 }
@@ -261,11 +253,12 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             }
         }
         Command::Models { provider } => {
-            let wanted = match provider {
+            let wanted = match &provider {
                 Some(id) => {
-                    vec![Kind::parse(&id).ok_or_else(|| Failure::invalid("unknown provider"))?]
+                    manager.cfg.login(id)?;
+                    vec![id.as_str()]
                 }
-                None => Kind::ALL.to_vec(),
+                None => manager.ids(),
             };
             let providers = manager.statuses(&wanted, false).await;
             if json {
@@ -361,6 +354,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         timeout_secs: args.timeout,
         continue_run: args.continue_run,
         base: args.base,
+        accounts: Vec::new(),
         main_provider: None,
         session: Some("cli".into()),
     };
@@ -440,9 +434,9 @@ fn views(runs: &[RunRecord]) -> Vec<serde_json::Value> {
     runs.iter().map(rpc::view).collect()
 }
 
-fn provider_line(p: &Status) -> String {
+fn provider_line(p: &Status, wide: usize) -> String {
     if !p.installed() {
-        return format!("{:<8} not installed", p.id);
+        return format!("{:<wide$} not installed", p.id);
     }
     let auth = match p.auth {
         Auth::Ok => "logged in",
@@ -480,7 +474,7 @@ fn provider_line(p: &Status) -> String {
         .as_deref()
         .map(|p| format!(" ({p})"))
         .unwrap_or_default();
-    format!("{:<8} {auth}, {billing}{plan}, {quota}{state}", p.id)
+    format!("{:<wide$} {auth}, {billing}{plan}, {quota}{state}", p.id)
 }
 
 fn run_line(r: &RunRecord) -> String {

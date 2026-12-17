@@ -21,6 +21,11 @@ oms-v2 doctor                  # logins, billing source, limits; calls no model
 oms-v2                         # opens Pi with OMS in it
 ```
 
+With tmux installed, Pi and its agents go on when the terminal closes: run
+`oms-v2` in the same directory to return, or leave yourself with `Ctrl-b d`. A
+reboot still ends them. `tmux = false` in the [settings](docs/providers.md#settings)
+turns this off; inside your own tmux Pi opens directly.
+
 `scripts/install.sh --uninstall` removes the command and the extension.
 
 ## In Pi
@@ -33,6 +38,7 @@ planned, reviewed or delegated automatically.
 |---|---|
 | `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, cancel |
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
+| `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms usage off` | hide the usage panel above the input (on by default) |
 | `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
 
@@ -44,6 +50,7 @@ oms-v2 run --action review "Check the retry logic"  # gets the uncommitted diff
 oms-v2 run --action review --base main "Ready to merge?"  # all changes since main
 oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
 oms-v2 run --dry-run --action review x              # who would run, and why
+oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms-v2 agents | watch | result ID [--patch] | cancel ID
 ```
 
@@ -52,8 +59,10 @@ for you.
 
 ## Costs
 
-Only subscription logins are used. API keys in your environment never reach a
-worker, and a metered or unknown billing source is refused. A run stops near the
+Only subscription logins are used, [several per provider](docs/providers.md#several-accounts)
+if you like. API keys in your environment never reach a worker, and a metered or
+unknown billing source is refused, unless you set up a key as an account of its
+own and a request names it. A run stops near the
 end of the plan if the account could pay beyond it. That is a safety margin, not
 a guarantee: [Providers](docs/providers.md) says what each CLI allows, and how to
 be stricter.

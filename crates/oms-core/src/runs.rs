@@ -2,7 +2,7 @@
 //! recovery. Pi and the CLI are both thin callers of [`Manager`].
 use crate::{
     billing,
-    config::{Config, OnExhausted, Paths, Project},
+    config::{Config, Login, OnExhausted, Paths, Project},
     process::{self, End, Spec},
     provider::{Billing, Event, Job, Kind, Status, classify},
     quota::Overage,
@@ -21,6 +21,7 @@ use std::{
         Arc, LazyLock, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -45,6 +46,9 @@ struct Live {
     done: watch::Receiver<bool>,
 }
 
+/// The last reading of a login.
+type Cached = tokio::sync::Mutex<Option<Status>>;
+
 pub struct Manager {
     pub cfg: Config,
     pub store: Store,
@@ -53,9 +57,9 @@ pub struct Manager {
     depth: u32,
     slots: Semaphore,
     live: Mutex<HashMap<String, Live>>,
-    /// One lock per provider, so that a slow probe holds up only its own.
-    statuses: [tokio::sync::Mutex<Option<Status>>; Kind::ALL.len()],
-    /// Consecutive failures and time of the last one, per provider.
+    /// One lock per login, so that a slow probe holds up only its own.
+    logins: Vec<(Login, Cached)>,
+    /// Consecutive failures and time of the last one, per login.
     health: Mutex<HashMap<String, (u32, i64)>>,
     /// How often an identical request already failed in this process.
     repeats: Mutex<HashMap<String, u32>>,
@@ -70,6 +74,25 @@ pub struct Started {
     pub duplicate: bool,
 }
 
+/// Runs any number of futures side by side.
+async fn together<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+    let mut all: Vec<_> = futures.map(|f| (Box::pin(f), None)).collect();
+    std::future::poll_fn(|cx| {
+        let mut open = false;
+        for (future, out) in &mut all {
+            if out.is_none() {
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(value) => *out = Some(value),
+                    Poll::Pending => open = true,
+                }
+            }
+        }
+        if open { Poll::Pending } else { Poll::Ready(()) }
+    })
+    .await;
+    all.into_iter().filter_map(|(_, out)| out).collect()
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // State behind these locks is valid between statements, so a panic
     // elsewhere does not make it unusable.
@@ -81,6 +104,8 @@ impl Manager {
         let paths = Paths::from_env()?;
         let cfg = Config::load(&paths)?;
         let store = Store::open(&paths.state)?;
+        let names = cfg.accounts.values().filter_map(|a| a.key_env.as_ref());
+        scrub::hide(names.filter_map(|name| std::env::var(name).ok()));
         let depth = std::env::var(DEPTH_ENV)
             .ok()
             .and_then(|d| d.parse().ok())
@@ -88,12 +113,16 @@ impl Manager {
         Ok(Arc::new(Self {
             slots: Semaphore::new(cfg.limits.max_parallel_workers.clamp(1, 64)),
             me: process::identify(std::process::id() as i32),
+            logins: cfg
+                .logins()
+                .into_iter()
+                .map(|l| (l, Default::default()))
+                .collect(),
             cfg,
             store,
             paths,
             depth,
             live: Mutex::default(),
-            statuses: Default::default(),
             health: Mutex::default(),
             repeats: Mutex::default(),
             notices,
@@ -151,24 +180,36 @@ impl Manager {
         Ok(orphans.len())
     }
 
-    /// States of the wanted providers, probed in parallel and reused while
-    /// fresh. A provider nobody asks about is never started.
-    pub async fn statuses(&self, wanted: &[Kind], refresh: bool) -> Vec<Status> {
+    /// Every login by its id, the CLIs' own ones first.
+    pub fn ids(&self) -> Vec<&str> {
+        self.logins.iter().map(|(l, _)| l.id.as_str()).collect()
+    }
+
+    fn login(&self, id: &str) -> Option<&(Login, Cached)> {
+        self.logins.iter().find(|(l, _)| l.id == id)
+    }
+
+    /// States of the wanted logins in that order, probed in parallel and reused
+    /// while fresh. A provider nobody asks about is never started.
+    pub async fn statuses(&self, wanted: &[&str], refresh: bool) -> Vec<Status> {
         let asked = crate::now();
-        let look = |kind: Kind| async move {
-            if !wanted.contains(&kind) {
-                return None;
-            }
-            let mut slot = self.statuses[kind as usize].lock().await;
-            let fresh = slot.as_ref().is_some_and(|s| {
-                // An inconclusive probe is worth repeating soon.
-                let unsure = s.installed() && s.billing == Billing::Unknown;
-                asked - s.checked_at <= if unsure { 15 } else { STATUS_TTL }
-                    // Callers that waited for the same probe share it.
-                    && (!refresh || s.checked_at > asked)
-            });
-            if !fresh {
-                let mut status = kind.probe(&self.cfg, &self.paths).await;
+        let known = wanted.iter().filter_map(|id| self.login(id));
+        together(known.map(|(login, cached)| self.look(login, cached, asked, refresh))).await
+    }
+
+    async fn look(&self, login: &Login, cached: &Cached, asked: i64, refresh: bool) -> Status {
+        let mut slot = cached.lock().await;
+        let fresh = |s: &Status| {
+            // An inconclusive probe is worth repeating soon.
+            let unsure = s.installed() && s.billing == Billing::Unknown;
+            asked - s.checked_at <= if unsure { 15 } else { STATUS_TTL }
+                // Callers that waited for the same probe share it.
+                && (!refresh || s.checked_at > asked)
+        };
+        let mut status = match slot.take().filter(fresh) {
+            Some(status) => status,
+            None => {
+                let mut status = Kind::probe(login, &self.cfg, &self.paths).await;
                 let said = [
                     &mut status.version,
                     &mut status.plan,
@@ -177,30 +218,19 @@ impl Manager {
                 for text in said.into_iter().flatten().chain(&mut status.notes) {
                     *text = scrub::redact(text).into_owned();
                 }
-                *slot = Some(status);
+                status
             }
-            let mut status = slot.clone()?;
-            status.state = billing::state(&self.cfg, &status);
-            Some(status)
         };
-        let (a, b, c, d, e) = tokio::join!(
-            look(Kind::Codex),
-            look(Kind::Claude),
-            look(Kind::Agy),
-            look(Kind::Kiro),
-            look(Kind::Pi)
-        );
-        let mut found: Vec<_> = [a, b, c, d, e].into_iter().flatten().collect();
-        let place = |s: &Status| wanted.iter().position(|k| k.id() == s.id);
-        found.sort_by_key(place);
-        found
+        status.state = billing::state(&self.cfg, &status);
+        *slot = Some(status.clone());
+        status
     }
 
     /// Answers when the plan has run out during a run, for providers that do not
     /// say so themselves. A reading that fails is tried again, not taken as full.
     async fn out_of_plan(&self, call: &Call<'_>) -> Failure {
         let every = self.cfg.billing.recheck_secs.max(1);
-        let cached = &self.statuses[call.kind as usize];
+        let cached = call.cached;
         loop {
             tokio::time::sleep(Duration::from_secs(every)).await;
             let Some(mut status) = cached.lock().await.clone() else {
@@ -212,7 +242,7 @@ impl Manager {
             }
             // Runs side by side share a reading.
             if crate::now() - last.observed_at >= every as i64 {
-                let limits = call.kind.limits(&self.cfg, &self.paths, call.program);
+                let limits = Kind::limits(call.login, &self.cfg, &self.paths, call.program);
                 let Some(quota) = limits.await else { continue };
                 status.quota = Some(quota);
                 if let Some(kept) = &mut *cached.lock().await {
@@ -240,23 +270,24 @@ impl Manager {
             Some(id) => std::slice::from_ref(id),
             None => &self.cfg.order,
         };
-        let mut wanted = Vec::new();
+        let mut wanted: Vec<&str> = Vec::new();
         for id in ids {
-            let kind = Kind::parse(id).ok_or_else(|| {
-                let known = Kind::ALL.map(Kind::id).join(", ");
-                Failure::invalid(format!(
-                    "unknown provider `{id}`; use one of {known}. A login inside Pi is provider \
-                     `pi` with a model like `openai-codex/gpt-6-sol`"
-                ))
-            })?;
-            wanted.push(kind);
+            // A follow-up stays with the account that holds its session.
+            let id = match req.continue_run {
+                Some(_) => id,
+                None => self.switched(id, &req.accounts)?,
+            };
+            self.cfg.login(id)?;
+            if !wanted.contains(&id) {
+                wanted.push(id);
+            }
         }
         let statuses = self.statuses(&wanted, false).await;
         let want = Want {
             action: req.action,
             mode: req.mode(),
             profile: req.profile(),
-            provider: req.provider.as_deref(),
+            provider: req.provider.as_ref().map(|_| wanted[0]),
             model: req.model.as_deref(),
             effort: req.effort.as_deref(),
             main_provider: req.main_provider.as_deref(),
@@ -269,8 +300,26 @@ impl Manager {
                 .get(id)
                 .is_some_and(|(count, last)| *count >= 2 && now - last < 600)
         };
-        let plan = routing::plan(&want, &statuses, &self.cfg, &project, &shaky)?;
+        let plan = routing::plan(&want, &wanted, &statuses, &self.cfg, &project, &shaky)?;
         Ok((plan, statuses))
+    }
+
+    /// The account the user switched this provider to, or the provider itself.
+    fn switched<'a>(&self, id: &'a str, accounts: &'a [String]) -> Result<&'a str> {
+        for account in accounts {
+            let login = self.cfg.login(account)?;
+            if login.kind.id() != id {
+                continue;
+            }
+            if login.account.metered {
+                return Err(Failure::new(
+                    FailureKind::BillingBlocked,
+                    format!("{account} is a paid account; name it in the request instead"),
+                ));
+            }
+            return Ok(account);
+        }
+        Ok(id)
     }
 
     pub async fn start(self: &Arc<Self>, mut req: RunRequest) -> Result<Started> {
@@ -317,7 +366,8 @@ impl Manager {
             req.model,
             req.effort,
             req.continue_run,
-            req.base
+            req.base,
+            req.accounts
         ])
         .to_string();
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
@@ -513,21 +563,22 @@ impl Manager {
         let total = plan.choices.len();
         let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
         for (at, choice) in plan.choices.iter().enumerate() {
-            let kind = Kind::parse(&choice.provider).expect("routing returns known providers");
+            let name = choice.provider.as_str();
+            let (login, cached) = self.login(name).expect("routing returns known logins");
             if self.store.cancel_requested(id) {
                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
             }
             // Every session of this user draws on the same plans.
             let mut waited = false;
             let _slots = loop {
-                match self.take_slots(kind) {
+                match self.take_slots(name) {
                     Ok(Some(slots)) => break slots,
                     Ok(None) => {}
                     Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
                 }
                 if !waited {
                     waited = true;
-                    let text = format!("waiting: all places for {} are taken", kind.id());
+                    let text = format!("waiting: all places for {name} are taken");
                     self.update(id, |run| run.activity = Some(text.clone()));
                     let _ = self.store.save(&snapshot());
                     if let Some(tx) = &self.notices {
@@ -545,7 +596,7 @@ impl Manager {
             };
             if at > 0 || waited {
                 // The plan may have filled up since it was looked at.
-                let fresh = self.statuses(&[kind], true).await;
+                let fresh = self.statuses(&[name], true).await;
                 let admitted = fresh
                     .first()
                     .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0));
@@ -563,7 +614,7 @@ impl Manager {
                     continue;
                 }
             }
-            let program = statuses.iter().find(|s| s.id == kind.id());
+            let program = statuses.iter().find(|s| s.id == name);
             let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
             let began = self.update(id, |run| {
                 run.status = RunStatus::Running;
@@ -595,7 +646,8 @@ impl Manager {
             }
             let call = Call {
                 id,
-                kind,
+                login,
+                cached,
                 program: &program,
                 choice,
                 prompt: &prompt,
@@ -609,9 +661,9 @@ impl Manager {
                 Some(FailureKind::Timeout) => RunStatus::TimedOut,
                 Some(_) => RunStatus::Failed,
             };
-            self.note_health(kind, failure.as_ref());
+            self.note_health(name, failure.as_ref());
             // The run changed this provider's quota; look again before routing.
-            if let Some(status) = &mut *self.statuses[kind as usize].lock().await {
+            if let Some(status) = &mut *cached.lock().await {
                 status.checked_at = 0;
             }
             let run = snapshot();
@@ -635,11 +687,11 @@ impl Manager {
         unreachable!("a plan has at least one choice")
     }
 
-    fn note_health(&self, kind: Kind, failure: Option<&Failure>) {
+    fn note_health(&self, name: &str, failure: Option<&Failure>) {
         let mut health = lock(&self.health);
         match failure.map(|f| f.kind) {
             None => {
-                health.remove(kind.id());
+                health.remove(name);
             }
             Some(
                 FailureKind::ProviderCrashed
@@ -647,20 +699,20 @@ impl Manager {
                 | FailureKind::RateLimited
                 | FailureKind::MalformedOutput,
             ) => {
-                let entry = health.entry(kind.id().into()).or_default();
+                let entry = health.entry(name.into()).or_default();
                 *entry = (entry.0 + 1, crate::now());
             }
             Some(_) => {}
         }
     }
 
-    /// A place for one worker, among all and for its provider.
-    fn take_slots(&self, kind: Kind) -> Result<Option<[std::fs::File; 2]>> {
+    /// A place for one worker, among all and for its login.
+    fn take_slots(&self, name: &str) -> Result<Option<[std::fs::File; 2]>> {
         let limits = &self.cfg.limits;
         let Some(any) = self.store.slot("all", limits.max_global_workers)? else {
             return Ok(None);
         };
-        let own = self.store.slot(kind.id(), limits.max_provider_workers)?;
+        let own = self.store.slot(name, limits.max_provider_workers)?;
         Ok(own.map(|own| [any, own]))
     }
 
@@ -720,7 +772,7 @@ impl Manager {
                 prompt.push_str(&format!(" Also left out: {names}."));
             }
         }
-        if call.kind == Kind::Agy && mode == Mode::ReadOnly {
+        if call.login.kind == Kind::Agy && mode == Mode::ReadOnly {
             // Not every model of agy has a tool that lists files, and the shell
             // is refused. One then reported that a file did not exist.
             let files = workspace::files(Path::new(&call.req.cwd)).await;
@@ -729,7 +781,7 @@ impl Manager {
             );
             prompt.push_str(&files.map_or(".".into(), |list| format!("; these exist:\n{list}")));
         }
-        let command = call.kind.command(&Job {
+        let command = call.login.kind.command(&Job {
             program: call.program,
             prompt: &prompt,
             model: &call.choice.model,
@@ -738,7 +790,7 @@ impl Manager {
             resume: call.resume,
             cfg: &self.cfg,
         });
-        let mut env = billing::worker_env(&self.cfg, call.kind, std::env::vars());
+        let mut env = billing::worker_env(&self.cfg, call.login, std::env::vars());
         env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
         env.push((process::RUN_ENV.into(), call.id.into()));
         let limit = call
@@ -768,7 +820,7 @@ impl Manager {
             told: None,
         };
         seen.log
-            .line(&format!("# {} {}", call.kind.id(), call.choice.model.id));
+            .line(&format!("# {} {}", call.login.id, call.choice.model.id));
         let (halt, halted) = watch::channel(false);
         let mut spent = None;
         let run = process::run(
@@ -936,7 +988,8 @@ impl Manager {
 
 struct Call<'a> {
     id: &'a str,
-    kind: Kind,
+    login: &'a Login,
+    cached: &'a Cached,
     program: &'a Path,
     choice: &'a Choice,
     prompt: &'a str,
@@ -967,7 +1020,7 @@ impl Collector<'_> {
             }
             return true;
         };
-        for event in self.call.kind.events(&row) {
+        for event in self.call.login.kind.events(&row) {
             self.events += 1;
             if !self.event(event) {
                 return false;

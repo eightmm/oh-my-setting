@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { report } from "../src/format.ts";
@@ -133,6 +133,30 @@ run("asking for a background run that still works costs one short answer", async
 	assert.match(early, /Still working.*will arrive as a message; do not ask again/s);
 	writeFileSync(join(r.home, "open"), "");
 	await until("the result", () => r.messages.length === 1);
+});
+
+run("a switch to another account holds for every agent until it is taken back", async (r) => {
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(
+		join(r.home, ".config/oms-v2/config.toml"),
+		'[accounts.codex-work]\nprovider = "codex"\n[accounts.codex-api]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n',
+	);
+	process.env.HOME_KEY = "x";
+	try {
+		const who = async () => (await r.tool("oms_delegate", { action: "ask", task: "x", provider: "codex" })).details.run.provider;
+		for (const [wanted, said, used] of [
+			["codex-work", /codex now use codex-work/, "codex-work"],
+			["codex-api", /paid per use/, "codex-work"],
+			["nobody", /Unknown account nobody.*codex-work/, "codex-work"],
+			["codex", /codex now use its own login/, "codex"],
+		] as const) {
+			await r.command(`use ${wanted}`);
+			assert.match(r.notes.at(-1) ?? "", said);
+			assert.equal(await who(), used);
+		}
+	} finally {
+		delete process.env.HOME_KEY;
+	}
 });
 
 run("the advisor looks at what a turn changed, however it was changed", async (r) => {

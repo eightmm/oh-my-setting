@@ -136,6 +136,39 @@ impl Provider {
     }
 }
 
+/// Another login of a provider: a second subscription, or an API key.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Account {
+    pub provider: String,
+    /// Where the CLI keeps this login; one that OMS makes when left out.
+    pub home: Option<PathBuf>,
+    /// The variable that holds the key, never the key itself.
+    pub key_env: Option<String>,
+    /// The name Pi knows the key by, when `key_env` is another one.
+    pub key_as: Option<String>,
+    /// The one provider inside Pi that this account stands for.
+    pub pi_provider: Option<String>,
+    /// Allows paid use of this account, and only when it is named.
+    pub metered: bool,
+}
+
+/// One login OMS can start a worker with. Its id is what requests name; for the
+/// login a CLI has by itself that is the provider's own id.
+#[derive(Clone, Debug)]
+pub struct Login {
+    pub id: String,
+    pub kind: Kind,
+    pub account: Account,
+}
+
+impl Login {
+    /// Whether it comes from `[accounts]`.
+    pub fn own(&self) -> bool {
+        self.id != self.kind.id()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -145,7 +178,10 @@ pub struct Config {
     pub order: Vec<String>,
     /// Extra environment variables workers may see, with an optional `*` suffix.
     pub pass_env: Vec<String>,
+    /// Open Pi inside tmux, so that it outlives its terminal.
+    pub tmux: bool,
     pub providers: BTreeMap<String, Provider>,
+    pub accounts: BTreeMap<String, Account>,
 }
 
 impl Default for Config {
@@ -155,7 +191,9 @@ impl Default for Config {
             limits: Limits::default(),
             order: ["codex", "claude", "agy"].map(String::from).to_vec(),
             pass_env: Vec::new(),
+            tmux: true,
             providers: BTreeMap::new(),
+            accounts: BTreeMap::new(),
         }
     }
 }
@@ -166,14 +204,18 @@ impl Config {
         match std::fs::read_to_string(&file) {
             Ok(text) => toml::from_str::<Self>(&text)
                 .map_err(|e| e.to_string())
-                .and_then(Self::checked)
-                .map_err(|e| Failure::invalid(format!("{}: {e}", file.display()))),
+                .and_then(|cfg| cfg.checked(&paths.state))
+                // The message quotes the file, where a key may have been pasted.
+                .map_err(|e| {
+                    let text = format!("{}: {e}", file.display());
+                    Failure::invalid(crate::scrub::redact(&text))
+                }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(Failure::invalid(format!("{}: {e}", file.display()))),
         }
     }
 
-    fn checked(mut self) -> std::result::Result<Self, String> {
+    fn checked(mut self, state: &Path) -> std::result::Result<Self, String> {
         if self.billing.strict_no_overage && self.billing.allow_credit_overage {
             return Err("strict_no_overage and allow_credit_overage exclude each other".into());
         }
@@ -181,24 +223,94 @@ impl Config {
             if Kind::parse(id).is_none() {
                 return Err(format!("providers.{id}: unknown provider"));
             }
-            let Some(home) = &mut provider.home else {
-                continue;
+            if let Some(home) = &mut provider.home {
+                settle(home).map_err(|e| format!("providers.{id}.home: {e}"))?;
+            }
+        }
+        for (id, account) in &mut self.accounts {
+            let wrong = |e: &str| Err(format!("accounts.{id}: {e}"));
+            // It names files, and a provider's own id must keep its meaning.
+            let taken = Kind::parse(id).is_some() || id == "all";
+            if taken || !is_word(id, |c| c.is_ascii_lowercase() || c == '-') {
+                return wrong(
+                    "use lower-case letters, digits and `-`, and no provider's name or `all`",
+                );
+            }
+            let Some(kind) = Kind::parse(&account.provider) else {
+                return wrong("set `provider` to codex, claude, agy, kiro or pi");
             };
-            if Kind::parse(id).and_then(Kind::home_env).is_none() {
-                return Err(format!(
-                    "providers.{id}: this CLI has no setting for `home`"
-                ));
+            for name in [&account.key_env, &account.key_as].into_iter().flatten() {
+                // Not repeated: it may be the key itself.
+                if !is_word(name, |c| c.is_ascii_uppercase() || c == '_') {
+                    return wrong("key_env and key_as take the name of a variable, not a key");
+                }
             }
-            if let (Ok(rest), Some(user)) = (home.strip_prefix("~"), std::env::var_os("HOME")) {
-                *home = Path::new(&user).join(rest);
+            match (kind, &account.key_env) {
+                (Kind::Agy, Some(_)) => {
+                    return wrong(
+                        "agy has no key login; use provider = \"pi\" with pi_provider = \"google\"",
+                    );
+                }
+                (Kind::Pi, Some(_)) if account.pi_provider.is_none() => {
+                    return wrong("set pi_provider to the provider in Pi that the key is for");
+                }
+                (Kind::Pi, _) => {}
+                _ if account.pi_provider.is_some() || account.key_as.is_some() => {
+                    return wrong("pi_provider and key_as belong to provider = \"pi\"");
+                }
+                _ => {}
             }
-            // A missing one would be created and look like a fresh, empty login.
-            if !home.is_absolute() || !home.is_dir() {
-                let at = home.display();
-                return Err(format!("providers.{id}.home: no directory at {at}"));
+            match &mut account.home {
+                Some(home) => settle(home).map_err(|e| format!("accounts.{id}.home: {e}"))?,
+                None => {
+                    let home = state.join("accounts").join(id);
+                    crate::store::private_dir(&home).map_err(|e| format!("accounts.{id}: {e}"))?;
+                    account.home = Some(home);
+                }
             }
         }
         Ok(self)
+    }
+
+    /// Every login, the CLIs' own ones first.
+    pub fn logins(&self) -> Vec<Login> {
+        let own = Kind::ALL.into_iter().map(|kind| Login {
+            id: kind.id().into(),
+            kind,
+            account: Account {
+                provider: kind.id().into(),
+                home: self.provider(kind.id()).home,
+                ..Account::default()
+            },
+        });
+        let more = self.accounts.iter().filter_map(|(id, account)| {
+            Some(Login {
+                id: id.clone(),
+                kind: Kind::parse(&account.provider)?,
+                account: account.clone(),
+            })
+        });
+        own.chain(more).collect()
+    }
+
+    pub fn login(&self, id: &str) -> Result<Login> {
+        let mut all = self.logins();
+        match all.iter().position(|l| l.id == id) {
+            Some(at) => Ok(all.swap_remove(at)),
+            None => {
+                let known: Vec<_> = all.iter().map(|l| l.id.as_str()).collect();
+                Err(Failure::invalid(format!(
+                    "unknown provider `{id}`; use one of {}. A login inside Pi is provider `pi` \
+                     with a model like `openai-codex/gpt-6-sol`",
+                    known.join(", ")
+                )))
+            }
+        }
+    }
+
+    /// Whether runs of this login may be paid per use.
+    pub fn may_pay(&self, id: &str) -> bool {
+        self.metered_allowed() || self.accounts.get(id).is_some_and(|a| a.metered)
     }
 
     /// User settings over the built-in preference table.
@@ -239,6 +351,23 @@ impl Config {
 
     pub fn metered_allowed(&self) -> bool {
         !self.billing.subscription_only && self.billing.allow_metered_api
+    }
+}
+
+fn is_word(text: &str, also: impl Fn(char) -> bool) -> bool {
+    !text.is_empty() && text.len() <= 64 && text.chars().all(|c| c.is_ascii_digit() || also(c))
+}
+
+/// Resolves `~`. A missing directory would be created by the CLI and look like a
+/// fresh, empty login.
+fn settle(home: &mut PathBuf) -> std::result::Result<(), String> {
+    if let (Ok(rest), Some(user)) = (home.strip_prefix("~"), std::env::var_os("HOME")) {
+        *home = Path::new(&user).join(rest);
+    }
+    if home.is_absolute() && home.is_dir() {
+        Ok(())
+    } else {
+        Err(format!("no directory at {}", home.display()))
     }
 }
 
@@ -283,7 +412,7 @@ impl Project {
         Ok(all)
     }
 
-    /// Whether the code may not go to this model. Pi reaches some vendors whose
+    /// Whether the code may not go to this model, whatever the account. Pi reaches some vendors whose
     /// own CLI may be denied; that counts as well.
     pub fn denies(&self, provider: &str, model: &str) -> bool {
         let inner = model.split('/').next().unwrap_or_default();
@@ -293,7 +422,9 @@ impl Project {
                     && (name.strip_prefix("pi/") == Some(inner)
                         || matches!(
                             (name.as_str(), inner),
-                            ("codex", "openai-codex") | ("agy", "google-ai-ultra")
+                            ("codex", "openai-codex" | "openai")
+                                | ("claude", "anthropic")
+                                | ("agy", "google-ai-ultra" | "google" | "google-vertex")
                         ))
         })
     }
@@ -316,8 +447,13 @@ mod tests {
     #[test]
     fn the_documented_defaults_are_the_real_ones() {
         let docs = include_str!("../../../docs/providers.md");
-        let block = docs.split("```toml\n").nth(1).unwrap();
-        let shown: Config = toml::from_str(block.split("```").next().unwrap()).unwrap();
+        let block = |after: &str| -> Config {
+            let rest = docs.split(after).nth(1).unwrap();
+            let block = rest.split("```toml\n").nth(1).unwrap();
+            toml::from_str(block.split("```").next().unwrap()).unwrap()
+        };
+        assert_eq!(block("### Several accounts\n").accounts.len(), 3);
+        let shown = block("## Settings\n");
         let mut real = Config::default();
         let agy = Provider {
             enabled: None,
@@ -326,6 +462,52 @@ mod tests {
         real.providers.insert("agy".into(), agy);
         let json = |c: &Config| serde_json::to_value(c).unwrap();
         assert_eq!(json(&shown), json(&real));
+    }
+
+    #[test]
+    fn an_account_that_cannot_work_is_refused_without_repeating_a_key() {
+        let state = std::env::temp_dir().join(format!("oms-v2-accounts-{}", std::process::id()));
+        let load = |text: &str| toml::from_str::<Config>(text).unwrap().checked(&state);
+        for (text, said) in [
+            (
+                "[accounts.codex]\nprovider = \"codex\"",
+                "no provider's name",
+            ),
+            ("[accounts.all]\nprovider = \"codex\"", "or `all`"),
+            ("[accounts.\"../x\"]\nprovider = \"codex\"", "lower-case"),
+            ("[accounts.a]\nhome = \"/\"", "set `provider`"),
+            (
+                "[accounts.a]\nprovider = \"codex\"\nhome = \"/none\"",
+                "no directory",
+            ),
+            (
+                "[accounts.a]\nprovider = \"claude\"\nkey_env = \"sk-12\"",
+                "not a key",
+            ),
+            (
+                "[accounts.a]\nprovider = \"agy\"\nkey_env = \"K\"",
+                "pi_provider",
+            ),
+            (
+                "[accounts.a]\nprovider = \"pi\"\nkey_env = \"K\"",
+                "set pi_provider",
+            ),
+            (
+                "[accounts.a]\nprovider = \"kiro\"\npi_provider = \"x\"",
+                "belong to",
+            ),
+        ] {
+            let error = load(text).unwrap_err();
+            assert!(error.contains(said) && !error.contains("sk-12"), "{error}");
+        }
+        // Left out, the directory is made, for this user only.
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = load("[accounts.work]\nprovider = \"codex\"").unwrap();
+        let home = cfg.login("work").unwrap().account.home.unwrap();
+        assert_eq!(home, state.join("accounts/work"));
+        let mode = home.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::remove_dir_all(state).unwrap();
     }
 
     #[test]

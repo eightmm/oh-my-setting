@@ -10,7 +10,7 @@ const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t } as Co
 type Row = [id: string, group: string | null, used: number, resets: number | null];
 
 const provider = (id: string, rows?: Row[], extra: Partial<Provider> = {}, at = now): Provider => ({
-	id, vendor: id, transport: "cli", program: `/bin/${id}`, version: "1", auth: "ok", auth_method: null, plan: null, account: null, state: "available",
+	id, provider: id, vendor: id, transport: "cli", program: `/bin/${id}`, version: "1", auth: "ok", auth_method: null, plan: null, account: null, state: "available",
 	billing: "subscription", models: [], models_source: "", notes: [], checked_at: now,
 	quota: rows
 		? {
@@ -35,7 +35,9 @@ test("a cell shows each plan window, or the fullest of each model group", () => 
 test("what is not known is said, not guessed", () => {
 	assert.match(cell(provider("claude"), theme), /usage unknown$/);
 	assert.match(cell(provider("kiro", undefined, { auth: "required" }), theme), /login required$/);
-	assert.match(cell(provider("pi"), theme), /reports no usage$/);
+	assert.match(cell(provider("pi-work", undefined, { provider: "pi" }), theme), /reports no usage$/);
+	assert.match(cell(provider("claude-api", undefined, { billing: "metered" }), theme), /paid API$/);
+	assert.match(cell(provider("codex-work"), theme, now, true), /^codex-work in use /);
 });
 
 test("cells share lines, fit any width and skip what is not installed", () => {

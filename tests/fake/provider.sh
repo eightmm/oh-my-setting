@@ -26,6 +26,10 @@ case "$me $*" in
     cat >/dev/null
     exit ;;
 "claude auth status")
+    if [ -n "${ANTHROPIC_API_KEY-}" ]; then
+        echo '{"loggedIn":true,"authMethod":"api_key","apiProvider":"firstParty"}'
+        exit
+    fi
     answer claude.auth '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
     exit ;;
 "claude --input-format stream-json "*)
@@ -46,10 +50,14 @@ case "$me $*" in
     exit ;;
 "pi auth check --provider openai-codex"*) echo '{"status":"ready","authType":"oauth"}'; exit ;;
 "pi auth check --provider openai "*) answer pi.openai '{"status":"not_ready"}'; exit ;;
+"pi auth check --provider openrouter"*)
+    [ -z "${OPENROUTER_API_KEY-}" ] || { echo '{"status":"ready","authType":"api_key"}'; exit; }
+    echo '{"status":"not_ready"}'
+    exit 1 ;;
 "pi auth check"*) echo '{"status":"not_ready"}'; exit 1 ;;
 "pi --mode rpc"*)
     read -r _
-    answer pi.models '{"id":"1","data":{"models":[{"provider":"openai-codex","id":"gpt-9-luna","baseUrl":"https://chatgpt.com/backend-api","reasoning":true,"thinkingLevelMap":{"off":null,"minimal":"low"},"contextWindow":272000},{"provider":"xai","id":"paid","baseUrl":"https://api.x.ai"}]}}'
+    answer pi.models '{"id":"1","data":{"models":[{"provider":"openai-codex","id":"gpt-9-luna","baseUrl":"https://chatgpt.com/backend-api","reasoning":true,"thinkingLevelMap":{"off":null,"minimal":"low"},"contextWindow":272000},{"provider":"xai","id":"paid","baseUrl":"https://api.x.ai"},{"provider":"openrouter","id":"any/model","baseUrl":"https://openrouter.ai"}]}}'
     cat >/dev/null
     exit ;;
 esac
