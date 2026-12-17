@@ -61,8 +61,9 @@ when there is other work to do meanwhile. The tool text says so.
 | Cancel | 0.06 s, nothing left |
 | Advisor `smart` | noticed a file made through `bash` and found a wrong sign in it; the main model checked and fixed it |
 
-OMS adds 422 tokens to each request of the main model (1,190 to 1,612, one pair of
-runs).
+OMS added 422 tokens to each request of the main model then. With the six tools and
+background commands of today it is 1,105 (1,353 to 2,458, one pair of runs), 0.4% of
+a window of 272,000. The HUD adds none.
 
 They also showed faults that tests had not, now fixed. The worst: codex starts the
 user's plugins and ChatGPT apps even without the user's config, so a read-only
