@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Hub, type HubHost } from "../src/hub.ts";
+import { facts } from "../src/format.ts";
 import type { Run } from "../src/protocol.ts";
 
 const base: Run = {
@@ -54,6 +55,22 @@ function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false) 
 }
 
 const [UP, DOWN, ENTER, ESC, TAB, END] = ["\u001b[A", "\u001b[B", "\r", "\u001b", "\t", "\u001b[F"];
+
+test("run reports distinguish selected, reported and unknown models", () => {
+	const selected = { ...base, model: "openai/gpt-9" };
+	const reported = facts({ ...selected, served_model: "gpt-9-mini" });
+	assert.match(reported, /Selected model: openai\/gpt-9\nProvider-reported model: gpt-9-mini/);
+	assert.match(facts(selected), /Provider-reported model: not reported/);
+	const rejected = facts({
+		...selected, status: "failed", error: { kind: "unsupported_model", message: "not available on this account" },
+		attempts: [
+			{ provider: "codex", model: "gpt-9", error: { kind: "unsupported_model", message: "not offered" } },
+			{ provider: "agy", model: null, error: { kind: "timeout", message: "not ready" } },
+		],
+	});
+	assert.match(rejected, /Attempt 1: codex gpt-9 .*not offered[^]*Attempt 2: agy .*not ready[^]*not available on this account/);
+	assert.doesNotMatch(facts({ ...selected, status: "running" }), /Provider-reported model: not reported/);
+});
 
 test("selection, report and escape", async () => {
 	const failed: Run = { ...base, id: "r2", cwd: "/x/other", status: "failed", error: { kind: "timeout", message: "no result" }, summary: "" };
