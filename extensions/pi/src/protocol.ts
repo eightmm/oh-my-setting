@@ -103,6 +103,24 @@ export interface Changes {
 	files: { path: string; added: number | null; deleted: number | null }[];
 }
 
+/** What a status line shows of a repository; `name` is null outside one. */
+export interface GitState {
+	name: string | null;
+	linked: boolean;
+	branch: string | null;
+	commit: string | null;
+	ahead: number | null;
+	behind: number | null;
+	changed: number;
+	staged: number;
+	untracked: number;
+	conflicts: number;
+	added: number;
+	deleted: number;
+}
+
+export const HUDS = ["auto", "compact", "minimal", "sidebar", "off"] as const;
+
 /** What the main model may use; workers are checked by the core itself. */
 export interface MainPolicy {
 	subscription_only: boolean;
@@ -119,6 +137,7 @@ export interface Methods {
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"workspace.changes": [{ cwd: string; since?: string }, Changes];
+	"workspace.status": [{ cwd: string }, GitState];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 }
 

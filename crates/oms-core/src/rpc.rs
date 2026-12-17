@@ -5,10 +5,11 @@ use crate::{
     process::Lines,
     runs::{Manager, Notice},
     types::{Failure, FailureKind, Result, RunRecord, RunRequest, Verdict},
+    workspace,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::{Semaphore, mpsc},
@@ -27,6 +28,7 @@ pub const METHODS: &[&str] = &[
     "agent.cancel",
     "agent.verdict",
     "workspace.changes",
+    "workspace.status",
     "shutdown",
 ];
 
@@ -56,6 +58,12 @@ struct Providers {
 struct Since {
     cwd: String,
     since: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Place {
+    cwd: String,
 }
 
 #[derive(Default, Deserialize)]
@@ -280,6 +288,7 @@ impl Server {
                 "allow_main_providers": manager.cfg.billing.allow_main_providers,
             },
             "recovered": recovered,
+            "hud": manager.cfg.hud,
         }))
     }
 
@@ -333,6 +342,10 @@ impl Server {
             "workspace.changes" => {
                 let p: Since = parse(params)?;
                 json!(manager.changes(&p.cwd, p.since.as_deref()).await?)
+            }
+            "workspace.status" => {
+                let p: Place = parse(params)?;
+                json!(workspace::overview(Path::new(&p.cwd)).await?)
             }
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })

@@ -96,11 +96,10 @@ pub fn plan(
                     let reset = w.resets_at.map_or(String::new(), |t| {
                         format!(", resets in {}", billing::span(t - now))
                     });
-                    let left = 100.0 - used;
-                    choice.reasons.push(format!(
-                        "subscription with {left:.0}% of {} left{reset}",
-                        w.id
-                    ));
+                    let left = billing::left(used);
+                    choice
+                        .reasons
+                        .push(format!("subscription with {left} of {} left{reset}", w.id));
                 }
                 let shaky = shaky(id);
                 for (flag, text) in [

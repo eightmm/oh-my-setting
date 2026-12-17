@@ -1,7 +1,7 @@
 {
   "protocol_version": 1,
   "methods": {
-    "initialize": ["limits", "main_policy", "methods", "protocol_version", "providers", "recovered", "version"],
+    "initialize": ["hud", "limits", "main_policy", "methods", "protocol_version", "providers", "recovered", "version"],
     "providers.list": ["providers"],
     "route.resolve": ["choices", "excluded"],
     "agent.run": ["duplicate", "run"],
@@ -13,6 +13,9 @@
     "agent.cancel": ["run"],
     "agent.verdict": ["run"],
     "workspace.changes": ["files", "tree"],
+    "workspace.status": [
+      "added", "ahead", "behind", "branch", "changed", "commit", "conflicts", "deleted", "linked", "name", "staged", "untracked"
+    ],
     "shutdown": []
   },
   "notifications": {
