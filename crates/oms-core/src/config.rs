@@ -85,6 +85,10 @@ impl Default for Billing {
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
     pub max_parallel_workers: usize,
+    /// Over all sessions of this user.
+    pub max_global_workers: usize,
+    /// Over all sessions, for one provider.
+    pub max_provider_workers: usize,
     pub max_nested_depth: u32,
     pub max_fallbacks: usize,
     pub timeout_secs: u64,
@@ -95,6 +99,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_parallel_workers: 3,
+            max_global_workers: 6,
+            max_provider_workers: 3,
             max_nested_depth: 1,
             max_fallbacks: 2,
             timeout_secs: 1800,
@@ -215,7 +221,7 @@ impl Config {
                 words(&["hydrogen"]),
                 words(&["neon"]),
                 words(&["neon"]),
-                words(&["argon"]),
+                words(&["argon", "orchestrator"]),
             ),
             _ => (None, None, None, None),
         };
@@ -304,7 +310,7 @@ mod tests {
         let agy = cfg.provider("agy");
         assert_eq!(agy.fragments(Profile::Fast), ["carbon"]);
         assert_eq!(agy.fragments(Profile::Deep), ["neon"]);
-        assert_eq!(agy.exclude.unwrap(), ["argon"]);
+        assert_eq!(agy.exclude.unwrap(), ["argon", "orchestrator"]);
     }
 
     #[test]

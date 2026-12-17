@@ -46,7 +46,11 @@ case "$me $*" in
     exit ;;
 "pi auth check --provider openai-codex"*) echo '{"status":"ready","authType":"oauth"}'; exit ;;
 "pi auth check"*) echo '{"status":"not_ready"}'; exit 1 ;;
-"pi --list-models") printf 'provider model\nopenai-codex gpt-9-luna\nopenai gpt-9-paid\n'; exit ;;
+"pi --mode rpc"*)
+    read -r _
+    answer pi.models '{"id":"1","data":{"models":[{"provider":"openai-codex","id":"gpt-9-luna","baseUrl":"https://chatgpt.com/backend-api","reasoning":true,"thinkingLevelMap":{"off":null,"minimal":"low"},"contextWindow":272000},{"provider":"xai","id":"paid","baseUrl":"https://api.x.ai"}]}}'
+    cat >/dev/null
+    exit ;;
 esac
 
 env >"$HOME/env.$me"
@@ -118,6 +122,7 @@ hang)
     echo $! >"$HOME/detached"
     wait ;;
 gate) begin; while [ ! -e "$HOME/open" ]; do sleep 0.05; done; say "let through"; end "let through" ;;
+gatequota) begin; while [ ! -e "$HOME/open" ]; do sleep 0.05; done; fail "You have hit your usage limit." ;;
 slow) begin; sleep 1; say "slow answer"; end "slow answer" ;;
 huge)
     begin

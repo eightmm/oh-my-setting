@@ -646,6 +646,39 @@ fn cancelling_while_the_copy_is_made_leaves_nothing_behind() {
 }
 
 #[test]
+fn sessions_share_their_places_and_a_dead_one_gives_them_back() {
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_global_workers = 2\nmax_provider_workers = 1\n");
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    a.run("FAKE=hang", json!({"provider": "codex"}));
+    eventually("a works", || rig.read("detached").ends_with('\n'));
+    let state = |id: &str| {
+        let runs = rig.json(&["agents"]);
+        let run = runs.as_array().unwrap().iter().find(|r| r["id"] == id);
+        run.unwrap().clone()
+    };
+    // Codex has one place, and another provider still finds one.
+    let waiting = b.run("x", json!({"provider": "codex"}));
+    eventually("b waits", || state(&waiting)["activity"].is_string());
+    assert_eq!(state(&waiting)["status"], "queued");
+    let other = b.run("y FAKE=gate", json!({"provider": "claude"}));
+    eventually("claude works", || rig.model_calls().len() == 2);
+    // Now both places are taken, whoever asks.
+    let third = b.run("z", json!({"provider": "agy"}));
+    eventually("agy waits", || state(&third)["activity"].is_string());
+    b.call("agent.cancel", json!({"id": third})).unwrap();
+    assert_eq!(b.wait(&third)["status"], "cancelled");
+
+    a.child.kill().unwrap();
+    a.child.wait().unwrap();
+    assert_eq!(b.wait(&waiting)["status"], "succeeded");
+    rig.put("open", "");
+    assert_eq!(b.wait(&other)["status"], "succeeded");
+    rig.json(&["agents"]);
+}
+
+#[test]
 fn another_process_can_see_and_cancel_a_run() {
     let rig = Rig::new();
     let mut c = rig.serve();

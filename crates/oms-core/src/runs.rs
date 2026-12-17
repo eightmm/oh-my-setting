@@ -50,7 +50,8 @@ pub struct Manager {
     depth: u32,
     slots: Semaphore,
     live: Mutex<HashMap<String, Live>>,
-    statuses: tokio::sync::Mutex<HashMap<&'static str, Status>>,
+    /// One lock per provider, so that a slow probe holds up only its own.
+    statuses: [tokio::sync::Mutex<Option<Status>>; Kind::ALL.len()],
     /// Consecutive failures and time of the last one, per provider.
     health: Mutex<HashMap<String, (u32, i64)>>,
     /// How often an identical request already failed in this process.
@@ -88,7 +89,7 @@ impl Manager {
             paths,
             depth,
             live: Mutex::default(),
-            statuses: tokio::sync::Mutex::default(),
+            statuses: Default::default(),
             health: Mutex::default(),
             repeats: Mutex::default(),
             notices,
@@ -148,63 +149,56 @@ impl Manager {
     /// States of the wanted providers, probed in parallel and reused while
     /// fresh. A provider nobody asks about is never started.
     pub async fn statuses(&self, wanted: &[Kind], refresh: bool) -> Vec<Status> {
-        let mut cache = self.statuses.lock().await;
-        let now = crate::now();
-        let stale = |kind: Kind| {
-            let fresh = cache.get(kind.id()).is_some_and(|s| {
+        let asked = crate::now();
+        let look = |kind: Kind| async move {
+            if !wanted.contains(&kind) {
+                return None;
+            }
+            let mut slot = self.statuses[kind as usize].lock().await;
+            let fresh = slot.as_ref().is_some_and(|s| {
                 // An inconclusive probe is worth repeating soon.
                 let unsure = s.installed() && s.billing == Billing::Unknown;
-                now - s.checked_at <= if unsure { 15 } else { STATUS_TTL }
+                asked - s.checked_at <= if unsure { 15 } else { STATUS_TTL }
+                    // Callers that waited for the same probe share it.
+                    && (!refresh || s.checked_at > asked)
             });
-            wanted.contains(&kind) && (refresh || !fresh)
-        };
-        let probe = |kind: Kind| {
-            let due = stale(kind);
-            async move {
-                if due {
-                    Some(kind.probe(&self.cfg, &self.paths).await)
-                } else {
-                    None
+            if !fresh {
+                let mut status = kind.probe(&self.cfg, &self.paths).await;
+                let said = [
+                    &mut status.version,
+                    &mut status.plan,
+                    &mut status.auth_method,
+                ];
+                for text in said.into_iter().flatten().chain(&mut status.notes) {
+                    *text = scrub::redact(text).into_owned();
                 }
+                *slot = Some(status);
             }
+            let mut status = slot.clone()?;
+            status.state = billing::state(&self.cfg, &status);
+            Some(status)
         };
         let (a, b, c, d, e) = tokio::join!(
-            probe(Kind::Codex),
-            probe(Kind::Claude),
-            probe(Kind::Agy),
-            probe(Kind::Kiro),
-            probe(Kind::Pi)
+            look(Kind::Codex),
+            look(Kind::Claude),
+            look(Kind::Agy),
+            look(Kind::Kiro),
+            look(Kind::Pi)
         );
-        for mut status in [a, b, c, d, e].into_iter().flatten() {
-            let kind = Kind::parse(&status.id).expect("probes keep their id");
-            let said = [
-                &mut status.version,
-                &mut status.plan,
-                &mut status.auth_method,
-            ];
-            for text in said.into_iter().flatten().chain(&mut status.notes) {
-                *text = scrub::redact(text).into_owned();
-            }
-            cache.insert(kind.id(), status);
-        }
-        let state = |s: &Status| Status {
-            state: billing::state(&self.cfg, s),
-            ..s.clone()
-        };
-        wanted
-            .iter()
-            .filter_map(|kind| cache.get(kind.id()).map(state))
-            .collect()
+        let mut found: Vec<_> = [a, b, c, d, e].into_iter().flatten().collect();
+        let place = |s: &Status| wanted.iter().position(|k| k.id() == s.id);
+        found.sort_by_key(place);
+        found
     }
 
     /// Answers when the plan has run out during a run, for providers that do not
     /// say so themselves. A reading that fails is tried again, not taken as full.
     async fn out_of_plan(&self, call: &Call<'_>) -> Failure {
         let every = self.cfg.billing.recheck_secs.max(1);
-        let id = call.kind.id();
+        let cached = &self.statuses[call.kind as usize];
         loop {
             tokio::time::sleep(Duration::from_secs(every)).await;
-            let Some(mut status) = self.statuses.lock().await.get(id).cloned() else {
+            let Some(mut status) = cached.lock().await.clone() else {
                 continue;
             };
             let Some(last) = &status.quota else { continue };
@@ -216,7 +210,7 @@ impl Manager {
                 let limits = call.kind.limits(&self.cfg, &self.paths, call.program);
                 let Some(quota) = limits.await else { continue };
                 status.quota = Some(quota);
-                if let Some(kept) = self.statuses.lock().await.get_mut(id) {
+                if let Some(kept) = &mut *cached.lock().await {
                     kept.quota.clone_from(&status.quota);
                 }
             }
@@ -503,20 +497,56 @@ impl Manager {
         };
         let prompt = prompt(&req, diff.as_deref(), resume.is_some());
         let total = plan.choices.len();
+        let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
         for (at, choice) in plan.choices.iter().enumerate() {
             let kind = Kind::parse(&choice.provider).expect("routing returns known providers");
             if self.store.cancel_requested(id) {
                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
             }
-            if at > 0 {
-                // The attempt before this one may have taken long enough for
-                // the plan to fill up.
+            // Every session of this user draws on the same plans.
+            let mut waited = false;
+            let _slots = loop {
+                match self.take_slots(kind) {
+                    Ok(Some(slots)) => break slots,
+                    Ok(None) => {}
+                    Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
+                }
+                if !waited {
+                    waited = true;
+                    let text = format!("waiting: all places for {} are taken", kind.id());
+                    self.update(id, |run| run.activity = Some(text.clone()));
+                    let _ = self.store.save(&snapshot());
+                    if let Some(tx) = &self.notices {
+                        let id = id.into();
+                        let _ = tx.send(Notice::Progress { id, activity: text }).await;
+                    }
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    _ = cancelled.wait_for(|c| *c) => {}
+                }
+                if *cancelled.borrow() || self.store.cancel_requested(id) {
+                    return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+                }
+            };
+            if at > 0 || waited {
+                // The plan may have filled up since it was looked at.
                 let fresh = self.statuses(&[kind], true).await;
                 let admitted = fresh
                     .first()
-                    .map(|s| billing::admit(&self.cfg, s, &choice.model, true));
+                    .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0));
                 if let Some(Err(e)) = admitted {
-                    return finish(snapshot(), RunStatus::Failed, Some(e));
+                    if at + 1 == total || stay && e.kind == FailureKind::QuotaExhausted {
+                        return finish(snapshot(), RunStatus::Failed, Some(e));
+                    }
+                    self.update(id, |run| {
+                        run.attempts.push(Attempt {
+                            provider: choice.provider.clone(),
+                            model: Some(choice.model.id.clone()),
+                            error: e,
+                        });
+                    });
+                    continue;
                 }
             }
             let program = statuses.iter().find(|s| s.id == kind.id());
@@ -528,6 +558,9 @@ impl Manager {
                 run.model = Some(choice.model.id.clone());
                 run.effort = choice.effort.clone();
                 run.route = choice.reasons.clone();
+                let skipped = plan.excluded.iter();
+                run.route
+                    .extend(skipped.map(|e| format!("skipped {}: {}", e.provider, e.reason)));
                 if review && diff.is_none() {
                     run.route
                         .push("no diff attached: nothing has changed".into());
@@ -564,11 +597,10 @@ impl Manager {
             };
             self.note_health(kind, failure.as_ref());
             // The run changed this provider's quota; look again before routing.
-            if let Some(status) = self.statuses.lock().await.get_mut(kind.id()) {
+            if let Some(status) = &mut *self.statuses[kind as usize].lock().await {
                 status.checked_at = 0;
             }
             let run = snapshot();
-            let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
             let next = failure.as_ref().is_some_and(|f| {
                 f.kind.allows_fallback() && !(stay && f.kind == FailureKind::QuotaExhausted)
             }) && req.provider.is_none()
@@ -606,6 +638,16 @@ impl Manager {
             }
             Some(_) => {}
         }
+    }
+
+    /// A place for one worker, among all and for its provider.
+    fn take_slots(&self, kind: Kind) -> Result<Option<[std::fs::File; 2]>> {
+        let limits = &self.cfg.limits;
+        let Some(any) = self.store.slot("all", limits.max_global_workers)? else {
+            return Ok(None);
+        };
+        let own = self.store.slot(kind.id(), limits.max_provider_workers)?;
+        Ok(own.map(|own| [any, own]))
     }
 
     async fn execute(&self, call: Call<'_>, cancelled: watch::Receiver<bool>) -> Result<()> {

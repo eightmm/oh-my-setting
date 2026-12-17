@@ -2,16 +2,18 @@
 //! ids are `<pi provider>/<model>`, for example `openai-codex/gpt-6-luna`.
 use super::*;
 
-/// Account sign-ins that Pi documents as subscription plans. Anthropic is left
-/// out on purpose: its terms keep plan logins inside its own client.
-const PLANS: &[&str] = &[
-    "openai-codex",
-    "google-ai-ultra",
-    "github-copilot",
-    "kimi-coding",
-    "xai",
+/// Account sign-ins that Pi documents as subscription plans, with the endpoint
+/// each belongs to. Anthropic is left out on purpose: its terms keep plan logins
+/// inside its own client.
+const PLANS: &[(&str, &str)] = &[
+    ("openai-codex", "chatgpt.com"),
+    ("openai", "api.openai.com"),
+    ("google-ai-ultra", "generativelanguage.googleapis.com"),
+    ("github-copilot", "githubcopilot.com"),
+    ("kimi-coding", "api.kimi.com"),
+    ("meta", "api.meta.ai"),
+    ("xai", "api.x.ai"),
 ];
-const EFFORTS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 pub fn command(job: &Job<'_>) -> Command {
     let mut args: Vec<OsString> = [
@@ -94,14 +96,14 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         ..Supports::default()
     };
     let mut plans = Vec::new();
-    for id in PLANS {
+    for (id, host) in PLANS {
         // Only the kind of credential is read, never its value.
         let args = ["auth", "check", "--provider", id, "--json", "--no-refresh"];
         if let Ok(row) = p.json(&args).await
             && text(&row, "status") == "ready"
             && text(&row, "authType") == "oauth"
         {
-            plans.push(*id);
+            plans.push((*id, *host));
         }
     }
     if plans.is_empty() {
@@ -113,23 +115,115 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     // Another tool's reading could be of another account.
     s.notes
         .push("Pi does not report accounts or plan limits".into());
-    s.auth_method = Some(plans.join(", "));
-    s.models_source = "pi --list-models".into();
-    match p.text(&["--list-models"]).await {
-        Ok(list) => {
-            s.models = list
-                .lines()
-                .filter_map(|l| {
-                    let mut words = l.split_whitespace();
-                    let (provider, model) = (words.next()?, words.next()?);
-                    plans.contains(&provider).then(|| ModelInfo {
-                        efforts: EFFORTS.iter().map(|e| e.to_string()).collect(),
-                        quota_group: Some(provider.into()),
-                        ..ModelInfo::named(format!("{provider}/{model}"))
-                    })
-                })
-                .collect();
+    s.auth_method = Some(
+        plans
+            .iter()
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    s.models_source = "pi get_available_models".into();
+    // Pi lowers an effort that a model lacks without a word, so it must be known.
+    let args = [
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--offline",
+        "--no-extensions",
+        "--no-skills",
+        "--no-mcp",
+        "--no-approve",
+    ];
+    let ask = "{\"id\":\"1\",\"type\":\"get_available_models\"}\n";
+    let reply = p.ask::<1>(&args, ask, |row| {
+        (text(row, "id") == "1").then(|| (0, row.get("data").cloned().unwrap_or_default()))
+    });
+    match reply.await {
+        Ok([data]) => {
+            let rows = data.get("models").and_then(Value::as_array);
+            for row in rows.into_iter().flatten() {
+                let provider = text(row, "provider");
+                let Some((_, host)) = plans.iter().find(|(id, _)| *id == provider) else {
+                    continue;
+                };
+                if !is_at(text(row, "baseUrl"), host) {
+                    let note = format!("{provider} points to another endpoint, so it is not used");
+                    if !s.notes.contains(&note) {
+                        s.notes.push(note);
+                    }
+                    continue;
+                }
+                s.models.push(ModelInfo {
+                    efforts: efforts(row),
+                    quota_group: Some(provider.into()),
+                    context_window: row.get("contextWindow").and_then(Value::as_u64),
+                    ..ModelInfo::named(format!("{provider}/{}", text(row, "id")))
+                });
+            }
         }
         Err(e) => s.notes.push(format!("model catalog: {e}")),
+    }
+}
+
+/// Whether a URL is on `host` or below it, over TLS.
+fn is_at(url: &str, host: &str) -> bool {
+    let rest = url.strip_prefix("https://").unwrap_or_default();
+    let name = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    name.strip_suffix(host)
+        .is_some_and(|sub| sub.is_empty() || sub.ends_with('.') && !sub.contains(['@', ':']))
+}
+
+/// The levels a model really has. In Pi's map null means unsupported, a missing
+/// entry means supported below `xhigh`, and another level's name means an alias.
+fn efforts(row: &Value) -> Vec<String> {
+    if row.get("reasoning") != Some(&Value::Bool(true)) {
+        return vec![];
+    }
+    let map = row.get("thinkingLevelMap");
+    let real = |level: &str| match map.and_then(|m| m.get(level)) {
+        None => !matches!(level, "xhigh" | "max"),
+        Some(Value::String(to)) => to == level || level == "off" && to == "none",
+        Some(_) => false,
+    };
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .filter(|level| real(level))
+        .map(Into::into)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn efforts_follow_the_map_of_each_model() {
+        let of = |map: Value| efforts(&json!({"reasoning": true, "thinkingLevelMap": map}));
+        assert_eq!(of(Value::Null), ["off", "minimal", "low", "medium", "high"]);
+        // Taken from Pi 1.10.0: gpt-6.3-astra of openai-codex, and k-exaone.
+        let astra = json!({"off": null, "minimal": "low", "low": "low", "medium": "medium",
+            "high": "high", "xhigh": "xhigh", "max": "max"});
+        assert_eq!(of(astra), ["low", "medium", "high", "xhigh", "max"]);
+        let exaone =
+            json!({"low": "low", "medium": null, "high": "high", "xhigh": null, "max": "max"});
+        assert_eq!(of(exaone), ["off", "minimal", "low", "high", "max"]);
+        assert!(efforts(&json!({"reasoning": false})).is_empty());
+    }
+
+    #[test]
+    fn a_login_sent_to_another_endpoint_is_not_a_plan() {
+        assert!(is_at("https://chatgpt.com/backend-api", "chatgpt.com"));
+        assert!(is_at("https://api.githubcopilot.com", "githubcopilot.com"));
+        for url in [
+            "http://chatgpt.com/",
+            "https://evilchatgpt.com/",
+            "https://chatgpt.com.evil.test/",
+            "https://evil.test/chatgpt.com",
+            "https://x@evil.test:1/.chatgpt.com",
+            "",
+        ] {
+            assert!(!is_at(url, "chatgpt.com"), "{url}");
+        }
     }
 }
