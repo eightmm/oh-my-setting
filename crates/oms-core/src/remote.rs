@@ -149,8 +149,8 @@ pub enum Event<'a> {
 }
 
 /// Copies of a project keep to one place per machine, whatever worktree they
-/// come from.
-fn place(name: &str, objects: &Path) -> String {
+/// come from; so do its benchmark records.
+pub fn place(name: &str, objects: &Path) -> String {
     let mut hash = std::hash::DefaultHasher::new();
     hash.write(objects.as_os_str().as_encoded_bytes());
     let plain = |c: char| {

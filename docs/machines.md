@@ -100,6 +100,31 @@ Where something runs decides how long it lives:
 | `on` | the machine's restart |
 | `on --submit` | Slurm |
 
+## Comparing runs
+
+`bench` ties a number to the code that gave it and sets it beside the earlier ones:
+
+```bash
+oms-v2 bench throughput --metric ligands_per_second -- make bench   # runs here, records, compares
+oms-v2 bench loss --metric loss --lower --from m6b1f…                # a command or job that ended elsewhere
+oms-v2 bench throughput        # the records, newest last; --json too
+oms-v2 bench                   # every benchmark of this project, with its latest value
+```
+
+The output goes through as it is, and the exit code is the command's. The number is the last one
+after the name, as in `name: 12.5`, `name = 12.5`, `name 12.5` or `"name": 12.5`. Without one, or
+with `nan` or `inf`, nothing is compared and the exit code is 1. A failed command is recorded
+without a value. Each record holds the command, the machine and computer, the commit with the
+number of files that differ from it, and the tree of the files as they were. `--from` reads the end
+of the output as `attach` does; a job that left no output file says so.
+
+A number is compared with the last and the best earlier one that has the same name, metric, direction,
+command, machine, computer and number of GPUs; of a job, which Slurm places, not the computer.
+Otherwise OMS says what differs and gives no verdict. It says
+better or worse and nothing about whether that is more than chance: one run each cannot tell.
+Data, split, seed and the kind of hardware must be equal too for a comparison to mean anything, and
+OMS cannot see them. Put them in the command or in the benchmark's name.
+
 ## States
 
 | | |
