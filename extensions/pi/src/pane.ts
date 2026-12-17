@@ -2,7 +2,7 @@
 // would cover the conversation. `oms-v2 pane` shows the frames sent to it over a
 // private socket, so the pane reads nothing, polls nothing and ends with Pi.
 import { execFile } from "node:child_process";
-import { mkdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { homedir } from "node:os";
 import { basename, join } from "node:path";
@@ -28,6 +28,8 @@ export class Pane {
 	draw: (width: number, height: number) => string[];
 	/** Told once, whether the user closed the pane or it never came up. */
 	ended: (byUser: boolean) => void;
+	/** Closed, by whomever; it does not open again. */
+	gone = false;
 	private server: Server | undefined;
 	private socket: Socket | undefined;
 	private id = "";
@@ -42,18 +44,22 @@ export class Pane {
 	async open(): Promise<void> {
 		const dir = join(process.env.XDG_RUNTIME_DIR ?? join(homedir(), ".local/state"), "oms-v2");
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
+		// It can be older than this, and whoever may connect sees the frames.
+		chmodSync(dir, 0o700);
 		const path = join(dir, `pane-${process.pid}.sock`);
 		rmSync(path, { force: true });
 		const server = createServer((socket) => this.attach(socket));
 		this.server = server;
 		server.unref();
-		await new Promise<void>((resolve, reject) => server.once("error", reject).listen(path, resolve));
+		// Closed before it listens, it only says `close`.
+		await new Promise<void>((resolve, reject) => server.once("error", reject).once("close", resolve).listen(path, resolve));
+		if (this.gone) return;
 		const beside = ["split-window", "-d", "-h", "-l", String(PANE), "-t", process.env.TMUX_PANE ?? ""];
 		this.id = await tmux(...beside, "-P", "-F", "#{pane_id}", `exec ${quoted(findCore())} pane ${quoted(path)}`);
 		// Keys typed there by mistake go nowhere.
 		await tmux("select-pane", "-d", "-t", this.id);
 		setTimeout(() => {
-			if (this.server === server && !this.socket) this.close(false);
+			if (!this.socket) this.close(false);
 		}, 5000).unref();
 	}
 
@@ -90,11 +96,10 @@ export class Pane {
 
 	/** The program in the pane ends with its socket, and the pane with it. */
 	close(byUser?: boolean): void {
-		const { server, socket } = this;
-		if (!server) return;
-		this.server = this.socket = undefined;
-		socket?.destroy();
-		server.close();
+		if (this.gone) return;
+		this.gone = true;
+		this.socket?.destroy();
+		this.server?.close();
 		if (byUser !== undefined) this.ended(byUser);
 	}
 }

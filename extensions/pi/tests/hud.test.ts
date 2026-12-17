@@ -143,11 +143,11 @@ test("a repository is shown as it is", () => {
 	assert.match(side(git({ ahead: 2, behind: 3 })), /↑2[^]*↓3/);
 	assert.match(side(git({ ahead: null, behind: null })), /main/);
 	// A repository that is even with its upstream and clean says nothing of work.
-	assert.equal(work(git(), theme), "");
-	assert.equal(work(undefined, theme), "");
-	assert.equal(work(git({ name: null }), theme), "");
-	assert.equal(work(git({ changed: 1 }), theme), "±1 file");
-	assert.equal(work(git({ changed: 2, untracked: 1, staged: 2, ahead: 1, behind: 4, added: 5, deleted: 6 }), theme), "±3 files +5 −6 2 staged ↑1 ↓4");
+	assert.deepEqual(work(git(), theme), []);
+	assert.deepEqual(work(undefined, theme), []);
+	assert.deepEqual(work(git({ name: null }), theme), []);
+	assert.deepEqual(work(git({ changed: 1 }), theme), ["±1 file"]);
+	assert.equal(work(git({ changed: 2, untracked: 1, staged: 2, ahead: 1, behind: 4, added: 5, deleted: 6 }), theme).join(" "), "±2 files +5 −6 1 untracked 2 staged ↑1 ↓4");
 	assert.match(compact({ ...heavy(), attention: [] }, theme, 120, now).join("\n"), /✗ 1 in conflict/);
 });
 
@@ -191,6 +191,17 @@ test("a line holds no line break, however many lines the text has", () => {
 		const view = { ...heavy(), ...change };
 		for (const line of [...compact(view, theme, 200, now), ...compact(view, theme, 60, now, true), ...column(view, theme, 38, 60, now)]) {
 			assert.doesNotMatch(line, /[\r\n]/, `${name}: ${JSON.stringify(line)}`);
+		}
+	}
+});
+
+test("no name carries an escape sequence to the terminal", () => {
+	const evil = "app\x1b]52;c;aGk=\x07\x1b[2J";
+	const view = { ...heavy(), git: git({ name: evil, branch: evil }), model: evil, providers: [provider(evil, [[evil, null, 5, null]])], cwd: `/x/${evil}` };
+	for (const seen of [view, { ...view, git: undefined }]) {
+		for (const line of [...compact(seen, theme, 200, now), ...column(seen, theme, 60, 60, now)]) {
+			// Pi's own cut ends with a colour reset.
+			assert.doesNotMatch(line.replaceAll("\x1b[0m", ""), /[\x1b\x07]/);
 		}
 	}
 });

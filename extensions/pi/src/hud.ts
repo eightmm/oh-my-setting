@@ -42,7 +42,7 @@ export class Hud {
 	private readonly view: View;
 	private timers: NodeJS.Timeout[] = [];
 	private tick: NodeJS.Timeout | undefined;
-	private git: { timer?: NodeJS.Timeout; busy?: boolean; again?: boolean; next: number } = { next: 0 };
+	private git: { timer?: NodeJS.Timeout; busy: boolean; again: boolean; next: number } = { busy: false, again: false, next: 0 };
 	/** Failures from before this time were there when the user last spoke. */
 	private asked = 0;
 	private readonly resized = () => this.fit();
@@ -87,7 +87,7 @@ export class Hud {
 		for (const timer of this.timers.splice(0)) clearInterval(timer);
 		clearInterval(this.tick);
 		clearTimeout(this.git.timer);
-		this.tick = undefined;
+		this.tick = this.git.timer = undefined;
 		process.stdout.off("resize", this.resized);
 		this.ctx?.ui.setWidget("oms-hud", undefined);
 		this.ctx = undefined;
@@ -111,6 +111,11 @@ export class Hud {
 		if (!this.ctx) return;
 		this.pane ??= shelf[PANES];
 		delete shelf[PANES];
+		// Closed while no session looked after it.
+		if (this.pane?.gone) {
+			this.pane = undefined;
+			this.shut = true;
+		}
 		const width = (process.stdout.columns ?? 0) + (this.pane ? PANE + 1 : 0);
 		const place = inTmux();
 		const wanted = this.mode === "sidebar" ? place && width >= 100 : this.mode === "auto" && place === "ours" && width >= WIDE;
@@ -203,6 +208,10 @@ export class Hud {
 	/** Something may have changed a file or a ref. */
 	touched(): void {
 		if (!this.shown || this.git.timer) return;
+		if (this.git.busy) {
+			this.git.again = true;
+			return;
+		}
 		const wait = Math.max(SETTLE_MS, this.git.next - Date.now());
 		this.git.timer = setTimeout(() => {
 			this.git.timer = undefined;
@@ -213,14 +222,18 @@ export class Hud {
 	private async look(): Promise<void> {
 		const { ctx } = this;
 		if (!ctx) return;
+		this.git.busy = true;
+		this.git.again = false;
 		const began = Date.now();
 		try {
 			this.view.git = await this.host.core.call("workspace.status", { cwd: ctx.cwd });
 		} catch {
-			this.view.git = undefined;
+			this.view.git = null;
 		}
+		this.git.busy = false;
 		// Where this is slow it takes a tenth of the time at most.
 		this.git.next = Date.now() + 10 * (Date.now() - began);
+		if (this.git.again) this.touched();
 		this.paint();
 	}
 
@@ -267,7 +280,20 @@ export class Hud {
 			this.view.attention = this.view.attention.filter((text) => text !== waiting);
 			this.paint();
 		});
-		pi.on("model_select", () => void this.main());
+		const expired = "Pi's login for ";
+		const login = (provider?: string) => {
+			this.view.attention = this.view.attention.filter((text) => !text.startsWith(expired));
+			if (provider) this.view.attention.push(`${expired}${provider} has expired: /login ${provider}, or /model for another`);
+		};
+		pi.on("message_end", ({ message }) => {
+			if (message.role !== "assistant") return;
+			login(/^OAuth refresh failed for ([\w-]+)/.exec(message.errorMessage ?? "")?.[1]);
+			this.paint();
+		});
+		pi.on("model_select", () => {
+			login();
+			void this.main();
+		});
 		pi.on("thinking_level_select", () => void this.main());
 	}
 }

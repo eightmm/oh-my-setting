@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -88,5 +88,22 @@ test("a pane that cannot start says so once and leaves no socket", { skip: !hasT
 		assert.deepEqual(ended, [false]);
 		assert.deepEqual(panes(tmux), [main]);
 		assert.equal(existsSync(join(dir, "oms-v2", `pane-${process.pid}.sock`)), false);
+	});
+});
+
+test("a pane without a place for its socket says so, and one closed early opens nothing", { skip: !hasTmux && "no tmux here" }, async () => {
+	await inside(async (tmux, main, dir) => {
+		const ended: boolean[] = [];
+		const early = new Pane(() => ["x"], (byUser) => ended.push(byUser));
+		const opening = early.open();
+		early.close();
+		await opening;
+		assert.deepEqual([panes(tmux), ended], [[main], []]);
+		writeFileSync(join(dir, "file"), "");
+		process.env.XDG_RUNTIME_DIR = join(dir, "file");
+		const pane = new Pane(() => ["x"], (byUser) => ended.push(byUser));
+		await assert.rejects(pane.open());
+		pane.close(false);
+		assert.deepEqual([pane.gone, ended], [true, [false]]);
 	});
 });

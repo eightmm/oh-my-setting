@@ -345,6 +345,28 @@ run("the HUD waits for a question and says so", async (r) => {
 	assert.doesNotMatch(text(), /a question waits/);
 });
 
+run("an expired login of Pi is shown with what to do, until an answer arrives", async (r) => {
+	const { text, up } = tui(r);
+	await r.emit("session_start");
+	await until("the widget", up);
+	const answer = (errorMessage?: string) => r.emit("message_end", { message: { role: "assistant", errorMessage } });
+	await answer('OAuth refresh failed for openai: OpenAI OAuth token request failed (400): { "error": "invalid_grant" }');
+	assert.match(text(), /^! Pi's login for openai has expired: \/login openai, or \/model for another/m);
+	await answer();
+	assert.doesNotMatch(text(), /has expired/);
+});
+
+run("Git counts go on after a change of mode while a reading was due", async (r) => {
+	const { text, up } = tui(r);
+	await r.emit("session_start");
+	await until("the widget", up);
+	await r.emit("tool_execution_end", { toolCallId: "t", toolName: "bash" });
+	await r.command("hud compact");
+	writeFileSync(join(r.repo, "a.txt"), "changed\n");
+	await r.emit("tool_execution_end", { toolCallId: "t", toolName: "bash" });
+	await until("the change", () => /±1 file/.test(text()));
+});
+
 for (const mode of ["print", "json"]) {
 	run(`in ${mode} mode the HUD registers no widget and starts no core`, async (r) => {
 		const widgets: string[] = [];

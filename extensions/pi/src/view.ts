@@ -10,7 +10,8 @@ type Window = NonNullable<Provider["quota"]>["windows"][number];
 
 export interface View {
 	cwd: string;
-	git?: GitState;
+	/** null when Git gave no answer. */
+	git?: GitState | null;
 	model?: string;
 	effort?: string;
 	/** Who pays for Pi's own model. */
@@ -80,17 +81,17 @@ function shown(windows: Window[]): Window[] {
 
 function meter(w: Window, theme: Paint, now: number, bar: boolean): string {
 	// After its reset a window says nothing until the next reading.
-	if (w.resets_at && w.resets_at <= now) return theme.fg("muted", `${w.id} was reset`);
+	if (w.resets_at && w.resets_at <= now) return theme.fg("muted", `${flat(w.id)} was reset`);
 	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
 	const color = rest <= 10 ? "error" : rest <= 30 ? "warning" : "success";
 	const full = Math.min(BAR, Math.max(rest > 0 ? 1 : 0, Math.round((rest / 100) * BAR)));
 	const blocks = bar ? `${theme.fg(color, "█".repeat(full))}${theme.fg("dim", "░".repeat(BAR - full))} ` : "";
-	return `${blocks}${theme.fg(color, `${rest <= 10 ? "!" : ""}${left(w.used_percent)}`)} ${theme.fg("muted", `${w.id}${until(w.resets_at, now)}`)}`;
+	return `${blocks}${theme.fg(color, `${rest <= 10 ? "!" : ""}${left(w.used_percent)}`)} ${theme.fg("muted", `${flat(w.id)}${until(w.resets_at, now)}`)}`;
 }
 
 /** What is left of one account's plan, in parts that may go on lines of their own; `one` gives the tightest window. */
 export function quota(p: Provider, theme: Paint, now: number, bar = true, used = false, one = false): string[] {
-	const name = theme.bold(p.id) + (used ? theme.fg("accent", " in use") : "");
+	const name = theme.bold(flat(p.id)) + (used ? theme.fg("accent", " in use") : "");
 	const only = (color: "warning" | "muted", text: string) => [name, theme.fg(color, text)];
 	if (p.auth === "required") return only("warning", "login required");
 	if (p.billing === "metered") return only("warning", "paid API");
@@ -103,20 +104,20 @@ export function quota(p: Provider, theme: Paint, now: number, bar = true, used =
 }
 
 /** Uncommitted work and the distance to the upstream; nothing when all is even. */
-export function work(git: GitState | undefined, theme: Paint): string {
-	if (!git?.name) return "";
-	const out = [];
+export function work(git: GitState | null | undefined, theme: Paint): string[] {
+	const out: string[] = [];
+	if (!git?.name) return out;
 	if (git.conflicts) out.push(theme.fg("error", `✗ ${git.conflicts} in conflict`));
-	const files = git.changed + git.untracked;
-	if (files) out.push(theme.fg("warning", `±${files} ${files === 1 ? "file" : "files"}`));
+	if (git.changed) out.push(theme.fg("warning", `±${git.changed} ${git.changed === 1 ? "file" : "files"}`));
 	if (git.added || git.deleted) out.push(`${theme.fg("success", `+${git.added}`)} ${theme.fg("error", `−${git.deleted}`)}`);
+	if (git.untracked) out.push(theme.fg("muted", `${git.untracked} untracked`));
 	if (git.staged) out.push(theme.fg("muted", `${git.staged} staged`));
 	if (git.ahead) out.push(theme.fg("accent", `↑${git.ahead}`));
 	if (git.behind) out.push(theme.fg("warning", `↓${git.behind}`));
-	return out.join(" ");
+	return out;
 }
 
-const branch = (git: GitState) => git.branch ?? `detached ${git.commit ?? ""}`;
+const branch = (git: GitState) => flat(git.branch ?? `detached ${git.commit ?? ""}`);
 
 function context(view: View): string {
 	if (!view.context) return "";
@@ -170,7 +171,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	let limits = sorted.map(name);
 	if (!view.providers) limits = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];
 	else if (limits.length) limits[0] = `${theme.fg("muted", "left")} ${limits[0]}`;
-	const changes = work(view.git, theme);
+	const changes = work(view.git, theme).join(" ");
 	let lines: string[];
 	if (minimal || narrow) {
 		const live = view.runs.filter(isLive).length;
@@ -197,12 +198,12 @@ export function column(view: View, theme: Paint, width: number, height: number, 
 	};
 
 	const { git } = view;
-	out.push(theme.bold(middle(git?.name ?? flat(view.cwd.split("/").pop() || "/"), inner)));
+	out.push(theme.bold(middle(flat(git?.name ?? (view.cwd.split("/").pop() || "/")), inner)));
 	if (git?.name) {
 		out.push(`${theme.fg("accent", middle(branch(git), inner - 11))} ${theme.fg("muted", git.branch ? (git.commit ?? "no commit") : "")}`);
 		if (git.linked) out.push(theme.fg("muted", "linked worktree"));
-		for (const line of flow(work(git, theme).split(/ (?=\D*[±↑↓]|\S*\d+ staged)/), inner)) out.push(line);
-	} else out.push(theme.fg("muted", git ? "not a Git repository" : "…"));
+		out.push(...flow(work(git, theme), inner));
+	} else out.push(theme.fg("muted", git ? "not a Git repository" : git === null ? "Git state unknown" : "…"));
 
 	if (view.attention.length) {
 		title("needs you");
@@ -210,7 +211,7 @@ export function column(view: View, theme: Paint, width: number, height: number, 
 	}
 
 	title("main", ` ${span(now - view.since)}`);
-	if (view.model) out.push(`${middle(view.model, inner - 8)}${view.effort ? theme.fg("muted", ` ${view.effort}`) : ""}`);
+	if (view.model) out.push(`${middle(flat(view.model), inner - 8)}${view.effort ? theme.fg("muted", ` ${view.effort}`) : ""}`);
 	if (view.billing) wrap(theme.fg(view.billing.ok ? "muted" : "error", view.billing.text), 2);
 	if (view.context) out.push(context(view));
 
