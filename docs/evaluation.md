@@ -71,6 +71,27 @@ about 1,500 to 170 MB and a request from 17,800 to 11,900 tokens. Then: the main
 asking for a result that was still being made (four calls, two after the fix); a read-only agy, refused a `find`,
 said the files did not exist; and `/new` switched the advisor off silently.
 
+## Plain requests
+
+The user of OMS should not need its commands. Eight requests, in Korean and
+without a slash command, went to the real Pi on a ChatGPT plan (gpt-6.3-astra) in
+throwaway repositories, each once.
+
+| Request | What the model did | Time | Model calls |
+|---|---|---|---|
+| A. Start the tests and go on implementing | a 36 s test in the background, the open task and its test meanwhile, then one report of both | 64 s | 9 |
+| B. Is this mathematically right? | ran it against the standard library and found the planted error in Welford's update; no worker | 32 s | 5 |
+| C. What does another model think? | a claude worker on its plan, then checked the claim by running the code | 31 s | 4 |
+| D. Undo only the earlier change | found the change, undid it; a later change and the user's edit in the same file stayed | 10 s | 4 |
+| E. Go on with another model | a brief and gpt-6-luna; a second try, because two logins offer that model. The login in use now wins | 18 s | 3 |
+| F. Find the cause in the long test log | one failure in 12,003 lines found, fixed and tested again | 29 s | 6 |
+| G. How is this project doing? | Git state, runs, tests and open tasks, no question back | 37 s | 5 |
+| H. Rename a variable | one edit, nothing else | 10 s | 3 |
+
+No one had to type a command or answer a question, and nothing was paid for. In A the
+model slept 15 s beside the running test although the result comes by itself; the
+tool text now says so.
+
 ## Without a model
 
 Fake provider CLIs, release build, n = 10 unless noted.

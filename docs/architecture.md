@@ -15,7 +15,7 @@ you ── oms-v2 run / agents / … ──────────────�
 |---|---|
 | `crates/oms-core` | providers, billing guard, routing, processes, worktrees, run records |
 | `crates/oms-cli` | the `oms-v2` command, including the `serve` endpoint |
-| `extensions/pi` | five tools, `/oms`, the Agent Hub. No policy |
+| `extensions/pi` | the `oms_` tools, `background` for `bash`, `/oms`, the HUD, the Agent Hub. No policy |
 
 Pi keeps the conversation, the model loop, its own logins, themes and sessions.
 Pi starts one core per Pi process, on first use. It outlives `/new`, `/resume`,

@@ -70,7 +70,7 @@ export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (
 			promptGuidelines: [
 				...(bash.promptGuidelines ?? []),
 				"Use bash with background: true for long builds, tests or training while other useful work remains; keep short commands in the foreground.",
-				"Do not poll a background command: its end arrives as a message.",
+				"Do not poll or sleep for a background command: its end arrives as a message. With nothing else to do, end your turn.",
 			],
 			parameters: Type.Object({
 				...bash.parameters.properties,
