@@ -1,0 +1,237 @@
+// Continues the work in a new session, on another model, or both. The model
+// writes the brief itself, OMS adds the facts it knows, and Pi keeps both
+// sessions. Pi lets only commands replace a session, so the tool stores the
+// brief and the `/oms handoff` command takes it when the agent has settled.
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import type { Core } from "./core.ts";
+import * as format from "./format.ts";
+import { allowed, describe, inspect } from "./main.ts";
+import type { MainPolicy, Run } from "./protocol.ts";
+import { repository } from "./status.ts";
+
+type Model = NonNullable<ExtensionContext["model"]>;
+
+/** Characters of one part of a brief. */
+const PART = 2000;
+const PARTS = ["goal", "constraints", "done", "verified", "remaining", "decisions", "rejected", "files", "next"] as const;
+
+export interface HandoffHost {
+	core: Pick<Core, "call" | "policy">;
+	live: Map<string, Run>;
+	background: Map<string, "result" | "advice">;
+	owner(run: Run): string | null;
+	/** Makes the results of a run arrive in another session. */
+	give(run: string, session: string): void;
+	/** Keeps news of the agents back until `release`, which may come twice. */
+	hold(): void;
+	release(): void;
+}
+
+/** What the old session leaves to the new one. Pi builds the extension anew for it. */
+interface Handed {
+	model: Pick<Model, "provider" | "id">;
+	thinking: ExtensionContext["thinkingLevel"];
+	runs: string[];
+	release?: () => void;
+}
+const HANDED = Symbol.for("oms-v2.handed");
+const shelf = globalThis as { [HANDED]?: Handed };
+
+const name = (m: Pick<Model, "provider" | "id">): string => `${m.provider}/${m.id}`;
+
+/** The one model that is meant and allowed. Nothing has changed when this throws. */
+function pick({ modelRegistry }: ExtensionContext, wanted: string, policy: MainPolicy): Model {
+	const models = modelRegistry.getAvailable();
+	const want = wanted.trim().toLowerCase();
+	const meant = [
+		(m: Model) => name(m).toLowerCase() === want,
+		(m: Model) => m.id.toLowerCase() === want,
+		(m: Model) => name(m).toLowerCase().includes(want),
+	];
+	const found = meant.map((test) => models.filter(test)).find((some) => some.length) ?? [];
+	const payer = (model: Model) => {
+		const main = inspect({ model, modelRegistry });
+		return { ok: main !== undefined && allowed(main, policy), text: main ? describe(main) : name(model) };
+	};
+	const [model] = found;
+	if (model && found.length === 1) {
+		const { ok, text } = payer(model);
+		if (!ok) throw new Error(`${text}. OMS is set to subscriptions only, so nothing was changed.`);
+		return model;
+	}
+	const usable = (found.length ? found : models).map((m) => ({ model: m, ...payer(m) })).filter((m) => m.ok);
+	const names = usable.slice(0, 15).map((m) => format.clean(name(m.model)));
+	if (usable.length > names.length) names.push(`${usable.length - names.length} more`);
+	throw new Error(
+		`${found.length ? `"${wanted}" fits ${found.length} models` : `No model with a login fits "${wanted}"`}; nothing was changed. ` +
+			`Allowed here: ${names.join(", ") || "none"}.`,
+	);
+}
+
+export function handoff(pi: ExtensionAPI, host: HandoffHost) {
+	const { core, live, background } = host;
+	let pending: { brief: string; model: Model } | undefined;
+	let landing = false;
+
+	/** Facts come from Git and the core, not from the model's memory. */
+	async function facts(ctx: ExtensionContext): Promise<string[]> {
+		const unknown = (error: Error) => `unknown (${error.message.slice(0, 200)})`;
+		const changed = ({ files }: { files: { path: string }[] }) => {
+			const more = files.length > 20 ? ` and ${files.length - 20} more` : "";
+			return files.length ? `${files.slice(0, 20).map((f) => f.path).join(", ")}${more}` : "none";
+		};
+		const [repo, files] = await Promise.all([
+			core.call("workspace.status", { cwd: ctx.cwd }).then(repository, unknown),
+			core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(changed, unknown),
+		]);
+		return [`Directory: ${ctx.cwd}`, `Repository: ${repo}`, `Files not committed: ${files}`].map(format.clean);
+	}
+
+	pi.registerTool({
+		name: "oms_handoff",
+		label: "OMS handoff",
+		description:
+			"Continue in a new session that starts from a short brief you write, on this or another model; fresh=false only switches the model and keeps the conversation. " +
+			"Use it only when the user asked for it or agreed; propose it when the context is nearly full. " +
+			"The brief must stand alone. OMS adds repository, changed files and running agents. Call it last and alone. The old session is kept.",
+		parameters: Type.Object({
+			goal: Type.String(),
+			constraints: Type.Optional(Type.String({ description: "What the user asked to keep or avoid" })),
+			done: Type.Optional(Type.String()),
+			verified: Type.Optional(Type.String({ description: "What was checked, how, and what failed" })),
+			remaining: Type.Optional(Type.String()),
+			decisions: Type.Optional(Type.String()),
+			rejected: Type.Optional(Type.String({ description: "Approaches not to try again, and why" })),
+			files: Type.Optional(Type.String()),
+			next: Type.String({ description: "The next useful step" }),
+			model: Type.Optional(Type.String({ description: "provider/id or a unique part of it" })),
+			fresh: Type.Optional(Type.Boolean()),
+		}),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			if (ctx.mode !== "tui" && ctx.mode !== "rpc") {
+				throw new Error(`A handoff needs a running Pi session; this one ends after its answer (${ctx.mode} mode).`);
+			}
+			const long = PARTS.filter((part) => (params[part]?.length ?? 0) > PART);
+			if (long.length) throw new Error(`Too long: ${long.join(", ")}. Keep each part below ${PART} characters.`);
+			const wanted = params.model?.trim();
+			const model = wanted ? pick(ctx, wanted, await core.policy()) : ctx.model;
+			if (!model) throw new Error("No model is selected.");
+			if (params.fresh === false) {
+				if (!wanted) throw new Error("Name a model, or leave out fresh=false for a new session.");
+				const tokens = ctx.getContextUsage()?.tokens ?? 0;
+				if (tokens > model.contextWindow) {
+					throw new Error(`This conversation of ${tokens} tokens does not fit ${name(model)} (${model.contextWindow}). Use a new session.`);
+				}
+				if (!(await pi.setModel(model))) throw new Error(`${name(model)} has no login.`);
+				ctx.ui.notify(`This session goes on with ${name(model)}.`, "info");
+				return { content: [{ type: "text", text: `${name(model)} goes on from here. Next: ${params.next}` }], details: {} };
+			}
+			const brief = [
+				"Go on with this work. An earlier session handed it over with this brief; its conversation is not here.",
+				...PARTS.flatMap((part) => (params[part]?.trim() ? [`${part[0]?.toUpperCase()}${part.slice(1)}: ${params[part]?.trim()}`] : [])),
+				["Known to OMS at the handover:", ...(await facts(ctx))].join("\n"),
+			].join("\n\n");
+			// From here on results wait for the new session; the old one would lose them.
+			host.hold();
+			pending = { brief, model };
+			return {
+				content: [{ type: "text", text: `The new session with ${name(model)} starts when this turn ends. Stop here.` }],
+				details: {},
+				terminate: true,
+			};
+		},
+	});
+
+	pi.on("agent_start", () => {
+		if (!landing) return;
+		landing = false;
+		host.release();
+	});
+
+	return {
+		get waiting(): boolean {
+			return pending !== undefined;
+		},
+
+		/** The agent has ended its turn: time to go, unless the user stopped it. */
+		settled(aborted: boolean, ctx: ExtensionContext): void {
+			if (!pending) return;
+			// Pi runs it as a command once every listener of this event is done.
+			if (!aborted) return pi.sendUserMessage("/oms handoff", { expandPromptTemplates: true });
+			pending = undefined;
+			host.release();
+			ctx.ui.notify("The handoff was stopped; this session goes on.", "info");
+		},
+
+		/** The `/oms handoff` command. After the switch only plain data and `next` are valid. */
+		async go(ctx: ExtensionCommandContext): Promise<void> {
+			if (!pending) return ctx.ui.notify("Ask for it in your own words, such as: continue this in a new session.", "info");
+			const { brief, model } = pending;
+			pending = undefined;
+			const here = ctx.sessionManager.getSessionId();
+			const file = ctx.sessionManager.getSessionFile();
+			const runs = [...live.values()].filter((r) => background.has(r.id) && host.owner(r) === here);
+			const working = runs.filter((r) => background.get(r.id) === "result");
+			// Only words of OMS and of the main model: a worker's text must not pass for the user's.
+			const rows = working.map((r) => `- ${r.id} ${r.action} ${format.who(r)}: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`);
+			const message = [
+				brief,
+				...(rows.length ? ["Still working; their results will arrive here as messages:", ...rows.map(format.clean)] : []),
+				file ? `Earlier session, only if something is missing: ${file}` : "The earlier session was not saved.",
+			].join("\n");
+			const same = ctx.model && name(ctx.model) === name(model);
+			const handed: Handed = { model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id) };
+			shelf[HANDED] = handed;
+			try {
+				const { cancelled } = await ctx.newSession({
+					...(file ? { parentSession: file } : {}),
+					// An error that leaves this callback would end Pi.
+					withSession: async (next) => {
+						try {
+							if (!next.model || name(next.model) !== name(model)) {
+								next.ui.setEditorText(message);
+								return next.ui.notify(`Pi could not switch to ${name(model)}, so nothing was sent. The brief is in the editor.`, "error");
+							}
+							const back = file ? "The earlier session is kept; /resume goes back to it." : "The earlier session was not saved.";
+							next.ui.notify(`New session with ${name(model)}. ${back}`, "info");
+							await next.sendUserMessage(message);
+						} catch (error) {
+							try {
+								next.ui.notify(`Handoff: ${(error as Error).message}`, "error");
+							} catch {
+								// This session was replaced too.
+							}
+						} finally {
+							handed.release?.();
+						}
+					},
+				});
+				if (cancelled) ctx.ui.notify("Another extension refused the new session; this one goes on.", "warning");
+			} finally {
+				delete shelf[HANDED];
+				host.release();
+			}
+		},
+
+		/** In the new session, before anything is sent: its model and the agents it takes over. */
+		async arrive(ctx: ExtensionContext): Promise<boolean> {
+			const handed = shelf[HANDED];
+			delete shelf[HANDED];
+			if (!handed) return false;
+			const here = ctx.sessionManager.getSessionId();
+			for (const run of handed.runs) host.give(run, here);
+			handed.release = host.release;
+			landing = true;
+			const model = ctx.modelRegistry.find(handed.model.provider, handed.model.id);
+			try {
+				// A new session starts with the default model, whatever the last one used.
+				if (model && (!ctx.model || name(ctx.model) !== name(model))) await pi.setModel(model);
+				if (handed.thinking) pi.setThinkingLevel(handed.thinking);
+			} catch (error) {
+				ctx.ui.notify((error as Error).message, "error");
+			}
+			return true;
+		},
+	};
+}

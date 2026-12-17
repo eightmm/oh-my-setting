@@ -2,7 +2,7 @@
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -13,7 +13,8 @@ const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules
 const entry = join(import.meta.dirname, "../src/oms.ts");
 
 function start(cwd: string, ...args: string[]) {
-	const all = ["--mode", "rpc", "--no-session", "--offline", "--no-extensions", "-e", entry, ...args];
+	const keep = args.includes("--session-dir") ? [] : ["--no-session"];
+	const all = ["--mode", "rpc", ...keep, "--offline", "--no-extensions", "-e", entry, ...args];
 	const child = spawn(process.execPath, [pi, ...all], { cwd });
 	const closed = new Promise((r) => child.once("close", r));
 	const seen = { out: "", err: "" };
@@ -108,7 +109,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		await session.until(/slow answer/);
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
-		const ours = ["oms_delegate", "oms_agents", "oms_result", "oms_cancel"];
+		const ours = ["oms_delegate", "oms_status", "oms_result", "oms_cancel", "oms_handoff"];
 		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ours);
 		const answers = requests[1].messages.filter((m: { role: string }) => m.role === "tool");
 		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+[^]*user declined to pay for codex-api/);
@@ -117,6 +118,104 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		delete process.env.HOME_KEY;
 		await session.stop();
 		server.close();
+		await r.close();
+	}
+});
+
+test("a handoff opens a new session on the chosen model and its agents follow", async () => {
+	const r = rig();
+	// biome-ignore lint: request bodies are only inspected here.
+	const requests: any[] = [];
+	/** What the model calls when the last message says so. */
+	const calls: Record<string, [string, object]> = {
+		"OLD-TALK start": ["oms_delegate", { action: "ask", task: "look FAKE=gate", background: true }],
+		"to the paid one": ["oms_handoff", { goal: "g", next: "n", model: "paid" }],
+		"to any": ["oms_handoff", { goal: "g", next: "n", model: "local" }],
+		"to the second": ["oms_handoff", { goal: "GOAL-1", constraints: "no new files", next: "NEXT-1", model: "two" }],
+		"once more": ["oms_handoff", { goal: "GOAL-2", next: "NEXT-2" }],
+		"what fills it": ["oms_status", { about: "context" }],
+		"only the model": ["oms_handoff", { goal: "g", next: "n", model: "local/one", fresh: false }],
+	};
+	const words = (m: { content: unknown }) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content));
+	const answer = async (request: IncomingMessage, response: ServerResponse) => {
+		let body = "";
+		for await (const chunk of request) body += chunk;
+		const sent = JSON.parse(body);
+		requests.push(sent);
+		const last = sent.messages.at(-1);
+		const [, call] = (last.role === "user" && Object.entries(calls).find(([said]) => words(last).includes(said))) || [];
+		const fn = call && { name: call[0], arguments: JSON.stringify(call[1]) };
+		const delta = fn ? { tool_calls: [{ index: 0, id: `c${requests.length}`, type: "function", function: fn }] } : { content: "fine" };
+		const row = { id: "c", object: "chat.completion.chunk", created: 1, model: sent.model };
+		response.writeHead(200, { "content-type": "text/event-stream" });
+		for (const choice of [{ delta: { role: "assistant", ...delta } }, { delta: {}, finish_reason: fn ? "tool_calls" : "stop" }]) {
+			response.write(`data: ${JSON.stringify({ ...row, choices: [{ index: 0, ...choice }] })}\n\n`);
+		}
+		response.end("data: [DONE]\n\n");
+	};
+	const servers = ["127.0.0.1", "127.0.0.2"].map((host) => ({ host, server: createServer(answer) }));
+	const [local, paid] = await Promise.all(
+		servers.map(async ({ host, server }, i) => {
+			await new Promise<void>((done) => server.listen(0, host, done));
+			const baseUrl = `http://${host}:${(server.address() as AddressInfo).port}/v1`;
+			return { baseUrl, api: "openai-completions", apiKey: "none", models: (i ? ["paid"] : ["one", "two"]).map((id) => ({ id })) };
+		}),
+	);
+	mkdirSync(join(r.home, ".pi/agent"), { recursive: true });
+	writeFileSync(join(r.home, ".pi/agent/models.json"), JSON.stringify({ providers: { local, paid } }));
+	writeFileSync(join(r.repo, "a.txt"), "edited\n");
+
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/one");
+	const settled = () => session.seen.out.split('"type":"agent_settled"').length - 1;
+	/** A handoff settles twice: the old session, then the new one after the brief. */
+	const say = async (message: string, sessions = 1) => {
+		const [before, ends] = [requests.length, settled() + sessions];
+		session.send({ type: "prompt", message });
+		await until(`the end of ${message}`, () => settled() >= ends);
+		return requests.slice(before);
+	};
+	const users = (sent: { messages: { role: string; content: unknown }[] }) => sent.messages.filter((m) => m.role === "user").map(words);
+	try {
+		await say("OLD-TALK start");
+		const run = /Started: (r\w+)/.exec(session.seen.out)?.[1] as string;
+		for (const [said, refusal] of [
+			["to the paid one", /paid\/paid: verified metered, API key[^]*nothing was changed/],
+			["to any", /fits 2 models; nothing was changed\. Allowed here: local\/one, local\/two/],
+		] as const) {
+			const [, after] = await say(said);
+			assert.match(words(after.messages.at(-1)), refusal);
+		}
+
+		const [asked, first, ...rest] = await say("to the second", 2);
+		assert.deepEqual([asked.model, first.model, rest.length], ["one", "two", 0], "no request in between");
+		const [brief, ...others] = users(first);
+		assert.equal(others.length, 0);
+		assert.match(brief ?? "", /GOAL-1[^]*Constraints: no new files[^]*NEXT-1/);
+		assert.match(brief ?? "", new RegExp(`Files not committed: a\\.txt[^]*- ${run} ask [^]*Earlier session[^]*sessions/`));
+		assert.doesNotMatch(JSON.stringify(first.messages), /OLD-TALK/);
+		const old = /Earlier session[^/]*(\/[^"\\]+\.jsonl)/.exec(brief ?? "")?.[1] as string;
+		assert.match(readFileSync(old, "utf8"), /OLD-TALK/);
+
+		// Nobody asks for it: the agent of the first session reports here.
+		const ends = settled() + 1;
+		writeFileSync(join(r.home, "open"), "");
+		await until("the turn the result starts", () => settled() >= ends);
+		assert.match(JSON.stringify(requests.at(-1).messages), /Text of another agent/);
+		assert.equal(requests.at(-1).model, "two");
+
+		// The model in use goes along, not the one Pi was started with.
+		const [, second] = await say("once more", 2);
+		assert.equal(second.model, "two");
+		assert.match(users(second).join(), /GOAL-2/);
+		const [, filled] = await say("what fills it");
+		assert.match(words(filled.messages.at(-1)), /^local\/two: context [^]*system prompt: [1-9][^]*schemas of \d+ tools: [1-9][^]*user: Go on with this work/);
+		const [, kept] = await say("only the model");
+		assert.equal(kept.model, "one");
+		assert.match(users(kept).join(), /GOAL-2[^]*only the model/);
+		assert.equal(requests.some((sent) => sent.model === "paid"), false);
+	} finally {
+		await session.stop();
+		for (const { server } of servers) server.close();
 		await r.close();
 	}
 });
