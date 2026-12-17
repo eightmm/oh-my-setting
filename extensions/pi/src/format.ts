@@ -34,6 +34,9 @@ export function report(run: Run): string {
 			`Changed in an isolated copy: ${run.changed_files.join(", ").replaceAll("\t", " ")}`,
 			`Nothing is applied yet. Patch: ${run.patch}`,
 		);
+	} else if (run.mode === "write" && run.status === "succeeded") {
+		// Small models sometimes report an edit they never made.
+		out.push("No file was changed, whatever the report says.");
 	}
 	return clean(out.join("\n"));
 }

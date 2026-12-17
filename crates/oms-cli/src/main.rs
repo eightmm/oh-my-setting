@@ -477,5 +477,8 @@ fn report(run: &RunRecord, text: &str) {
             "\nchanged: {}\npatch:   {patch}",
             run.changed_files.join(", ")
         );
+    } else if run.mode == Mode::Write && run.status == RunStatus::Succeeded {
+        // Small models sometimes report an edit they never made.
+        println!("\nNo file was changed, whatever the report says.");
     }
 }

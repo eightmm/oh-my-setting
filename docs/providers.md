@@ -2,6 +2,8 @@
 
 Checked on 2026-12-17 with codex 0.178.0, claude 2.1.351, agy 1.5.32,
 kiro-cli 3.11.1 and pi 1.10.0. "Live" means a real model call was made.
+A write check also tried to write outside the copy, and a cancel check stopped
+the run while its shell tool was working and looked for survivors.
 
 | | codex | claude | agy | kiro | pi |
 |---|---|---|---|---|---|
@@ -13,6 +15,7 @@ kiro-cli 3.11.1 and pi 1.10.0. "Live" means a real model call was made.
 | Limits from | app server | last run's stream | `usage` | `/usage` | Codex limits, same account assumed |
 | Live: read-only | yes | yes | yes | yes | no, its saved login had expired |
 | Live: write, escape blocked | yes | yes | yes | – | – |
+| Live: cancel, nothing left | yes | yes | yes | no | – |
 | Live: follow-up | yes | yes | yes | yes | – |
 
 **Kiro** is used only when you name it. Its
@@ -50,7 +53,7 @@ subscription_only = true
 allow_metered_api = false           # needs subscription_only = false as well
 allow_paid_fallback = false
 allow_credit_overage = false
-on_quota_exhausted = "switch"       # or "stop"
+on_quota_exhausted = "switch_or_stop" # to another subscription; or "stop"
 overage_margin_percent = 2.0
 
 [limits]

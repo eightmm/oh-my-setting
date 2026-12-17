@@ -86,6 +86,8 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	const result = await r.tool("oms_delegate", { action: "delegate", task: "FAKE=edit", write: true });
 	assert.match(body(result), /Nothing is applied yet\. Patch: .*change\.patch/);
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+	const idle = await r.tool("oms_delegate", { action: "delegate", task: "claim it", write: true });
+	assert.match(body(idle), /No file was changed/);
 });
 
 run("a lost core interrupts its runs once and the next call starts another", async (r) => {
