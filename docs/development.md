@@ -15,6 +15,10 @@ A fake CLI behaves as the task says: `FAKE=crash`, or `FAKE=quota@codex` for one
 provider only. `tests/fixtures/streams` holds real captured streams with ids and
 paths removed; the Pi one is written after Pi's documentation.
 
+**One Node:** `.node-version` names the only version that is tested, the newest
+LTS. The gate and CI refuse any other. It matters only for the extension; the
+core does not use Node.
+
 **Add a provider:** one file in `provider/` with `command`, `events` and `probe`,
 one variant in `provider::Kind`, a captured stream, and a branch in the fake.
 Measure read-only enforcement with a live attempt to write before you claim it.

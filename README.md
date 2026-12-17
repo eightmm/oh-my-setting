@@ -12,6 +12,7 @@ can be installed side by side ([migration](docs/migration.md)).
 
 Needs Rust (the version in `rust-toolchain.toml`), Git, and any of the
 `codex`, `claude`, `agy`, `kiro-cli` and `pi` commands, already logged in.
+Pi also needs Node (the version in `.node-version`).
 
 ```bash
 git clone -b v2 https://github.com/eightmm/oh-my-setting && cd oh-my-setting

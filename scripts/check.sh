@@ -5,6 +5,12 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # A hook exports these, and they would point test repositories at this one.
 unset "${!GIT_@}"
 
+want=v$(<.node-version) have=$(node --version || true)
+if [ "$have" != "$want" ]; then
+    echo "check: Node $want is required, found ${have:-none} ($(command -v node || true))" >&2
+    exit 1
+fi
+
 bash -n scripts/*.sh tests/*.sh
 sh -n tests/fake/provider.sh
 cargo fmt --check
