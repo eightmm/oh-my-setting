@@ -1,0 +1,444 @@
+//! Picks provider, model and effort with a few explainable rules. Explicit
+//! requests are honoured or refused, never silently replaced.
+use crate::{
+    billing,
+    config::{Config, OnExhausted, Project},
+    provider::{Auth, ModelInfo, Status},
+    types::{Action, Failure, FailureKind, Mode, Profile, Result},
+};
+use serde::Serialize;
+
+#[derive(Clone, Debug)]
+pub struct Want<'a> {
+    pub action: Action,
+    pub mode: Mode,
+    pub profile: Profile,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub main_provider: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Choice {
+    pub provider: String,
+    pub model: ModelInfo,
+    pub effort: Option<String>,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Plan {
+    /// First entry runs; the rest are fallbacks in order.
+    pub choices: Vec<Choice>,
+    pub excluded: Vec<Excluded>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Excluded {
+    pub provider: String,
+    pub reason: Failure,
+}
+
+/// Vendor behind a harness, provider or model id, to tell opinions apart.
+fn vendor(id: &str) -> Option<&'static str> {
+    let id = id.to_ascii_lowercase();
+    let named = |words: &[&str]| words.iter().any(|w| id.contains(w));
+    match () {
+        () if named(&["openai", "codex", "gpt"]) => Some("openai"),
+        () if named(&["anthropic", "claude"]) => Some("anthropic"),
+        () if named(&["google", "agy", "gemini"]) => Some("google"),
+        () => None,
+    }
+}
+
+pub fn plan(
+    want: &Want<'_>,
+    statuses: &[Status],
+    cfg: &Config,
+    project: &Project,
+    shaky: &dyn Fn(&str) -> bool,
+) -> Result<Plan> {
+    let ids: Vec<&str> = match want.provider {
+        Some(id) => vec![id],
+        None => cfg.order.iter().map(String::as_str).collect(),
+    };
+    let main = want.main_provider.and_then(vendor);
+    let mut excluded = Vec::new();
+    let mut ranked = Vec::new();
+    for (order, id) in ids.into_iter().enumerate() {
+        let status = statuses
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| Failure::invalid(format!("unknown provider `{id}`")))?;
+        match candidate(want, status, cfg, project, order > 0) {
+            Ok(mut choice) => {
+                // An independent view is worth more from another vendor.
+                let same = matches!(want.action, Action::Ask | Action::Review | Action::Verify)
+                    && main.is_some()
+                    && main == vendor(&choice.model.id).or(vendor(&status.vendor));
+                let low = status
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.fullest(choice.model.quota_group.as_deref(), crate::now()))
+                    .is_some_and(|w| w.used_percent >= 90.0);
+                let shaky = shaky(id);
+                for (flag, text) in [
+                    (shaky, "failed recently, so it ranks last"),
+                    (same, "same vendor as the main model, so it ranks lower"),
+                    (low, "less than 10% of its quota is left, so it ranks lower"),
+                ] {
+                    if flag && want.provider.is_none() {
+                        choice.reasons.push(text.into());
+                    }
+                }
+                ranked.push(((shaky, same, low, order), choice));
+            }
+            Err(reason) => excluded.push(Excluded {
+                provider: id.into(),
+                reason,
+            }),
+        }
+    }
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let mut choices: Vec<_> = ranked.into_iter().map(|(_, c)| c).collect();
+    let spent = excluded
+        .iter()
+        .find(|e| e.reason.kind == FailureKind::QuotaExhausted);
+    if let (OnExhausted::Stop, Some(e)) = (cfg.billing.on_quota_exhausted, spent) {
+        return Err(e.reason.clone());
+    }
+    if choices.is_empty() {
+        // One candidate: its own reason is the answer. Several: list them.
+        return Err(match excluded.as_slice() {
+            [only] => only.reason.clone(),
+            [] => Failure::invalid("no provider is configured in `order`"),
+            many => Failure::new(
+                many[0].reason.kind,
+                many.iter()
+                    .map(|e| format!("{} ({})", e.provider, e.reason))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+        });
+    }
+    choices.truncate(1 + cfg.limits.max_fallbacks);
+    Ok(Plan { choices, excluded })
+}
+
+fn candidate(
+    want: &Want<'_>,
+    status: &Status,
+    cfg: &Config,
+    project: &Project,
+    fallback: bool,
+) -> Result<Choice> {
+    let id = status.id.as_str();
+    let settings = cfg.provider(id);
+    let refuse = |kind, text: String| Err(Failure::new(kind, text));
+    if project.deny_providers.iter().any(|p| p == id) {
+        return refuse(
+            FailureKind::PermissionDenied,
+            format!("this project denies {id}"),
+        );
+    }
+    if settings.enabled == Some(false) {
+        return refuse(
+            FailureKind::PermissionDenied,
+            format!("{id} is disabled in the config"),
+        );
+    }
+    if !status.installed() {
+        return refuse(FailureKind::NotInstalled, format!("{id} is not installed"));
+    }
+    if status.auth == Auth::Required {
+        return refuse(
+            FailureKind::AuthRequired,
+            format!("{id} needs a login in its own CLI"),
+        );
+    }
+    if want.mode == Mode::Write && !status.supports.write {
+        return refuse(
+            FailureKind::PermissionDenied,
+            format!("{id} runs read-only here"),
+        );
+    }
+    let (model, mut reasons) = pick_model(want, status, &settings)?;
+    billing::admit(cfg, status, &model, fallback)?;
+    let effort = pick_effort(want, &model, &mut reasons)?;
+    if status.quota.is_none() {
+        reasons.push("quota unknown".into());
+    }
+    Ok(Choice {
+        provider: id.into(),
+        model,
+        effort,
+        reasons,
+    })
+}
+
+fn pick_model(
+    want: &Want<'_>,
+    status: &Status,
+    settings: &crate::config::Provider,
+) -> Result<(ModelInfo, Vec<String>)> {
+    let find = |name: &str| status.models.iter().find(|m| m.id == name);
+    if let Some(name) = want.model {
+        if let Some(model) = find(name) {
+            return Ok((model.clone(), vec!["model requested".into()]));
+        }
+        // Claude lists aliases only; a full name is checked by the CLI itself.
+        if status.id == "claude" && name.starts_with("claude-") {
+            let efforts = status.models.first().map(|m| m.efforts.clone());
+            let model = ModelInfo {
+                efforts: efforts.unwrap_or_default(),
+                ..ModelInfo::named(name)
+            };
+            return Ok((model, vec!["model requested by full name".into()]));
+        }
+        let known: Vec<_> = status.models.iter().map(|m| m.id.as_str()).collect();
+        return Err(Failure::new(
+            FailureKind::UnsupportedModel,
+            format!(
+                "{} has no model `{name}`; available: {}",
+                status.id,
+                known.join(", ")
+            ),
+        ));
+    }
+    let excluded = settings.exclude.clone().unwrap_or_default();
+    let usable = |m: &&ModelInfo| !excluded.iter().any(|x| m.id.contains(x.as_str()));
+    for fragment in settings.fragments(want.profile) {
+        let hit = status
+            .models
+            .iter()
+            .filter(usable)
+            .find(|m| m.id.contains(fragment.as_str()));
+        if let Some(model) = hit {
+            let why = format!("{:?} profile matches `{fragment}`", want.profile).to_lowercase();
+            return Ok((model.clone(), vec![why]));
+        }
+    }
+    Err(Failure::new(
+        FailureKind::UnsupportedModel,
+        format!(
+            "{} has no default model for this profile; name one explicitly",
+            status.id
+        ),
+    ))
+}
+
+fn pick_effort(
+    want: &Want<'_>,
+    model: &ModelInfo,
+    reasons: &mut Vec<String>,
+) -> Result<Option<String>> {
+    let supported = |e: &str| model.efforts.iter().any(|x| x == e);
+    if let Some(effort) = want.effort {
+        if model.efforts.is_empty() || !supported(effort) {
+            let list = if model.efforts.is_empty() {
+                "no selectable effort".to_string()
+            } else {
+                model.efforts.join(", ")
+            };
+            return Err(Failure::new(
+                FailureKind::UnsupportedEffort,
+                format!(
+                    "{} does not support effort `{effort}`; it has: {list}",
+                    model.id
+                ),
+            ));
+        }
+        return Ok(Some(effort.into()));
+    }
+    let wanted = want.profile.effort();
+    if supported(wanted) {
+        return Ok(Some(wanted.into()));
+    }
+    if let Some(default) = &model.default_effort {
+        reasons.push(format!("effort {wanted} is unavailable; using {default}"));
+    }
+    Ok(model.default_effort.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        provider::{Billing, Supports},
+        quota::{Quota, Window},
+    };
+
+    fn status(id: &str, vendor: &str, models: &[&str]) -> Status {
+        Status {
+            program: Some(id.into()),
+            auth: Auth::Ok,
+            billing: Billing::Subscription,
+            supports: Supports {
+                write: id != "pi",
+                ..Supports::default()
+            },
+            models: models
+                .iter()
+                .map(|m| ModelInfo {
+                    efforts: ["low", "medium", "high"].map(String::from).to_vec(),
+                    default_effort: Some("medium".into()),
+                    ..ModelInfo::named(*m)
+                })
+                .collect(),
+            ..Status::new(id, vendor)
+        }
+    }
+    fn used(mut s: Status, percent: f64) -> Status {
+        s.quota = Some(Quota {
+            windows: vec![Window {
+                id: "weekly".into(),
+                group: None,
+                used_percent: percent,
+                resets_at: None,
+            }],
+            credits_possible: false,
+            observed_at: crate::now(),
+            source: "test".into(),
+        });
+        s
+    }
+    fn all() -> Vec<Status> {
+        vec![
+            status(
+                "codex",
+                "openai",
+                &["gpt-6.3-astra", "gpt-6-sol", "gpt-6-luna"],
+            ),
+            status("claude", "anthropic", &["haiku", "sonnet", "opus"]),
+            status(
+                "agy",
+                "google",
+                &["gemini-argon", "gemini-neon", "gemini-hydrogen"],
+            ),
+        ]
+    }
+    fn want(action: Action) -> Want<'static> {
+        Want {
+            action,
+            mode: action.default_mode(),
+            profile: action.default_profile(),
+            provider: None,
+            model: None,
+            effort: None,
+            main_provider: None,
+        }
+    }
+    fn go(w: &Want<'_>, s: &[Status]) -> Result<Plan> {
+        plan(w, s, &Config::default(), &Project::default(), &|_| false)
+    }
+    fn ids(p: &Plan) -> Vec<&str> {
+        p.choices.iter().map(|c| c.provider.as_str()).collect()
+    }
+
+    #[test]
+    fn a_review_prefers_another_vendor_than_the_main_model() {
+        let w = Want {
+            main_provider: Some("openai-codex"),
+            ..want(Action::Review)
+        };
+        let p = go(&w, &all()).unwrap();
+        assert_eq!(ids(&p), ["claude", "agy", "codex"]);
+        assert_eq!(p.choices[0].model.id, "opus");
+        assert_eq!(p.choices[0].effort.as_deref(), Some("high"));
+        // Delegated work has no such preference.
+        let w = Want {
+            main_provider: Some("openai-codex"),
+            ..want(Action::Delegate)
+        };
+        assert_eq!(ids(&go(&w, &all()).unwrap())[0], "codex");
+    }
+
+    #[test]
+    fn exhausted_and_missing_providers_are_left_out_with_a_reason() {
+        let mut s = all();
+        s[0] = used(s[0].clone(), 100.0);
+        s[1].program = None;
+        let p = go(&want(Action::Ask), &s).unwrap();
+        assert_eq!(ids(&p), ["agy"]);
+        let kinds: Vec<_> = p.excluded.iter().map(|e| e.reason.kind).collect();
+        assert_eq!(
+            kinds,
+            [FailureKind::QuotaExhausted, FailureKind::NotInstalled]
+        );
+
+        let mut cfg = Config::default();
+        cfg.billing.on_quota_exhausted = OnExhausted::Stop;
+        let stop = plan(&want(Action::Ask), &s, &cfg, &Project::default(), &|_| {
+            false
+        });
+        assert_eq!(stop.unwrap_err().kind, FailureKind::QuotaExhausted);
+    }
+
+    #[test]
+    fn explicit_requests_are_met_or_refused() {
+        let s = all();
+        let ask = want(Action::Ask);
+        let kind = |w: Want<'_>| go(&w, &s).unwrap_err().kind;
+        assert_eq!(
+            kind(Want {
+                provider: Some("codex"),
+                model: Some("nope"),
+                ..ask.clone()
+            }),
+            FailureKind::UnsupportedModel
+        );
+        assert_eq!(
+            kind(Want {
+                provider: Some("codex"),
+                effort: Some("ultra"),
+                ..ask.clone()
+            }),
+            FailureKind::UnsupportedEffort
+        );
+        assert_eq!(
+            kind(Want {
+                provider: Some("x"),
+                ..ask.clone()
+            }),
+            FailureKind::InvalidRequest
+        );
+        // Argon is out of automatic routing but can still be asked for by name.
+        let w = Want {
+            provider: Some("agy"),
+            model: Some("gemini-argon"),
+            ..ask
+        };
+        assert_eq!(go(&w, &s).unwrap().choices[0].model.id, "gemini-argon");
+    }
+
+    #[test]
+    fn low_quota_and_recent_failures_lower_the_rank() {
+        let mut s = all();
+        s[0] = used(s[0].clone(), 95.0);
+        let p = plan(
+            &want(Action::Ask),
+            &s,
+            &Config::default(),
+            &Project::default(),
+            &|id| id == "claude",
+        );
+        assert_eq!(ids(&p.unwrap()), ["agy", "codex", "claude"]);
+    }
+
+    #[test]
+    fn a_project_can_only_narrow_the_choice() {
+        let deny = Project {
+            deny_providers: vec!["agy".into(), "claude".into()],
+        };
+        let p = plan(
+            &want(Action::Ask),
+            &all(),
+            &Config::default(),
+            &deny,
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(ids(&p), ["codex"]);
+    }
+}

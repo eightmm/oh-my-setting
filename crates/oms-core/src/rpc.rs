@@ -1,0 +1,330 @@
+//! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
+//! methods; `tests/fixtures/protocol.json` is the contract both sides test.
+use crate::{
+    PROTOCOL_VERSION, VERSION,
+    process::Lines,
+    provider::Kind,
+    runs::{Manager, Notice},
+    types::{Failure, Result, RunRecord, RunRequest, Verdict},
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{Semaphore, mpsc},
+};
+
+pub const METHODS: &[&str] = &[
+    "initialize",
+    "providers.list",
+    "route.resolve",
+    "agent.run",
+    "agent.wait",
+    "agent.list",
+    "agent.get",
+    "agent.result",
+    "agent.output",
+    "agent.cancel",
+    "agent.verdict",
+    "shutdown",
+];
+
+/// Messages waiting for a slow reader. Progress is dropped beyond this;
+/// replies and results wait.
+const OUTBOX: usize = 256;
+/// Requests answered at once; further input waits in the pipe.
+const CONCURRENT: usize = 64;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Initialize {
+    protocol_version: u32,
+    #[allow(dead_code)] // Accepted so that a client can name itself in captures.
+    client: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Providers {
+    refresh: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct List {
+    session: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Id {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Output {
+    id: String,
+    offset: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Judge {
+    id: String,
+    verdict: Verdict,
+}
+
+enum Fault {
+    Params(String),
+    Failed(Failure),
+}
+
+impl From<Failure> for Fault {
+    fn from(failure: Failure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+/// A run as clients see it: process identities stay inside the core.
+pub fn view(run: &RunRecord) -> Value {
+    let mut row = serde_json::to_value(run).unwrap_or_default();
+    if let Some(map) = row.as_object_mut() {
+        map.remove("owner");
+        map.remove("child");
+        map.insert("task".into(), crate::scrub::head(&run.task, 400).into());
+    }
+    row
+}
+
+fn notification(notice: Notice) -> Value {
+    let (method, params) = match notice {
+        Notice::Started { run } => ("agent.started", json!({"run": view(&run)})),
+        Notice::Progress { id, activity } => {
+            ("agent.progress", json!({"id": id, "activity": activity}))
+        }
+        Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
+    };
+    json!({"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+/// Serves one client until it disconnects, asks for shutdown or `stop` fires,
+/// then cancels what is still running.
+pub async fn serve(
+    mut input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin + Send + 'static,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
+    let (out, mut outbox) = mpsc::channel::<Value>(OUTBOX);
+    let (notify, mut notices) = mpsc::channel::<Notice>(OUTBOX);
+    let writer = tokio::spawn(async move {
+        loop {
+            let row = tokio::select! {
+                row = outbox.recv() => match row {
+                    Some(row) => row,
+                    None => break,
+                },
+                Some(notice) = notices.recv() => notification(notice),
+            };
+            let mut line = row.to_string();
+            line.push('\n');
+            if output.write_all(line.as_bytes()).await.is_err() || output.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let server = Arc::new(Server {
+        // A broken config is reported to the client by `initialize`.
+        manager: Manager::open(Some(notify)),
+        out,
+        slots: Arc::new(Semaphore::new(CONCURRENT)),
+    });
+    let mut lines = Lines::default();
+    let mut chunk = vec![0u8; 32 * 1024];
+    let mut ready = false;
+    tokio::pin!(stop);
+    'serve: loop {
+        let n = tokio::select! {
+            n = input.read(&mut chunk) => n.unwrap_or(0),
+            () = &mut stop => break,
+            () = server.out.closed() => break,
+        };
+        if n == 0 {
+            break;
+        }
+        let mut rows = Vec::new();
+        let dropped = lines.dropped;
+        lines.push(&chunk[..n], &mut |line| {
+            rows.push(line.to_string());
+            true
+        });
+        if lines.dropped > dropped {
+            server
+                .reply(Value::Null, error(-32700, "message too large", None))
+                .await;
+        }
+        for row in rows.iter().filter(|r| !r.trim().is_empty()) {
+            let Ok(row) = serde_json::from_str::<Value>(row) else {
+                server
+                    .reply(Value::Null, error(-32700, "parse error", None))
+                    .await;
+                continue;
+            };
+            let id = row.get("id").cloned().unwrap_or_default();
+            let method = row.get("method").and_then(Value::as_str).map(String::from);
+            let params = row.get("params").cloned().unwrap_or_else(|| json!({}));
+            let body = match method.as_deref() {
+                _ if row.get("jsonrpc") != Some(&json!("2.0")) => {
+                    error(-32600, "expected jsonrpc 2.0", None)
+                }
+                None => error(-32600, "missing method", None),
+                Some("initialize") => match server.initialize(params).await {
+                    Ok(value) => {
+                        ready = true;
+                        json!({"result": value})
+                    }
+                    Err(fault) => fault.body(),
+                },
+                Some(name) if !METHODS.contains(&name) => {
+                    error(-32601, &format!("unknown method `{name}`"), None)
+                }
+                Some("shutdown") => {
+                    server.reply(id, json!({"result": {}})).await;
+                    break 'serve;
+                }
+                Some(_) if !ready => error(-32600, "call initialize first", None),
+                Some(name) => {
+                    let (server, name) = (server.clone(), name.to_string());
+                    let permit = server.slots.clone().acquire_owned().await;
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let body = match server.call(&name, params).await {
+                            Ok(value) => json!({"result": value}),
+                            Err(fault) => fault.body(),
+                        };
+                        server.reply(id, body).await;
+                    });
+                    continue;
+                }
+            };
+            server.reply(id, body).await;
+        }
+    }
+    if let Ok(manager) = &server.manager {
+        manager.shutdown().await;
+    }
+    drop(server);
+    // Pending replies get a moment; a client that stopped reading gets none.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), writer).await;
+    Ok(())
+}
+
+struct Server {
+    manager: Result<Arc<Manager>>,
+    out: mpsc::Sender<Value>,
+    slots: Arc<Semaphore>,
+}
+
+impl Server {
+    async fn reply(&self, id: Value, body: Value) {
+        let mut row = json!({"jsonrpc": "2.0", "id": id});
+        if let (Some(row), Value::Object(body)) = (row.as_object_mut(), body) {
+            row.extend(body);
+        }
+        let _ = self.out.send(row).await;
+    }
+
+    async fn initialize(&self, params: Value) -> std::result::Result<Value, Fault> {
+        let asked: Initialize = parse(params)?;
+        if asked.protocol_version != PROTOCOL_VERSION {
+            return Err(Fault::Failed(Failure::invalid(format!(
+                "protocol {} is not supported; this core ({VERSION}) speaks {PROTOCOL_VERSION}",
+                asked.protocol_version
+            ))));
+        }
+        let manager = self.manager.as_ref().map_err(Clone::clone)?;
+        let recovered = manager.recover().await?;
+        Ok(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "version": VERSION,
+            "methods": METHODS,
+            "providers": Kind::ALL.map(Kind::id),
+            "limits": manager.cfg.limits,
+            "recovered": recovered,
+        }))
+    }
+
+    async fn call(&self, method: &str, params: Value) -> std::result::Result<Value, Fault> {
+        let manager = self.manager.as_ref().map_err(Clone::clone)?;
+        Ok(match method {
+            "providers.list" => {
+                let p: Providers = parse(params)?;
+                json!({"providers": manager.statuses(&Kind::ALL, p.refresh).await})
+            }
+            "route.resolve" => {
+                let req: RunRequest = parse(params)?;
+                json!(manager.route(&req).await?.0)
+            }
+            "agent.run" => {
+                let req: RunRequest = parse(params)?;
+                let started = manager.start(req).await?;
+                json!({"run": view(&started.run), "duplicate": started.duplicate})
+            }
+            "agent.wait" => {
+                let p: Id = parse(params)?;
+                json!({"run": view(&manager.wait(&p.id).await?)})
+            }
+            "agent.list" => {
+                let p: List = parse(params)?;
+                let runs = manager.list(p.session.as_deref(), p.limit.unwrap_or(50))?;
+                json!({"runs": runs.iter().map(view).collect::<Vec<_>>()})
+            }
+            "agent.get" => {
+                let p: Id = parse(params)?;
+                json!({"run": view(&manager.get(&p.id)?)})
+            }
+            "agent.result" => {
+                let p: Id = parse(params)?;
+                let text = manager.store.result(&p.id)?;
+                json!({"run": view(&manager.get(&p.id)?), "text": text})
+            }
+            "agent.output" => {
+                let p: Output = parse(params)?;
+                let (text, next) = manager.store.transcript(&p.id, p.offset)?;
+                json!({"text": text, "next": next})
+            }
+            "agent.cancel" => {
+                let p: Id = parse(params)?;
+                json!({"run": view(&manager.cancel(&p.id)?)})
+            }
+            "agent.verdict" => {
+                let p: Judge = parse(params)?;
+                json!({"run": view(&manager.judge(&p.id, p.verdict)?)})
+            }
+            other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
+        })
+    }
+}
+
+impl Fault {
+    fn body(self) -> Value {
+        match self {
+            Self::Params(message) => error(-32602, &message, None),
+            Self::Failed(f) => error(-32000, &f.message, Some(json!({"kind": f.kind}))),
+        }
+    }
+}
+
+fn parse<T: DeserializeOwned>(params: Value) -> std::result::Result<T, Fault> {
+    serde_json::from_value(params).map_err(|e| Fault::Params(e.to_string()))
+}
+
+fn error(code: i32, message: &str, data: Option<Value>) -> Value {
+    let mut body = json!({"code": code, "message": message});
+    if let Some(data) = data {
+        body["data"] = data;
+    }
+    json!({"error": body})
+}

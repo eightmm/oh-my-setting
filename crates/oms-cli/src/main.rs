@@ -1,0 +1,449 @@
+//! `oms-v2`: the core without Pi. `serve` is what a harness adapter starts.
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use oms_core::{
+    config::Paths,
+    provider::{Auth, Billing, Kind, Status},
+    rpc,
+    runs::Manager,
+    types::{Action, Failure, Mode, Profile, Result, RunRecord, RunRequest, RunStatus, Verdict},
+};
+use serde_json::json;
+use std::{io::Read, process::ExitCode, time::Duration};
+use tokio::signal::unix::{SignalKind, signal};
+
+#[derive(Parser)]
+#[command(
+    name = "oms-v2",
+    version,
+    about = "Run other coding agents as supervised workers"
+)]
+struct Cli {
+    /// Print machine-readable JSON.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Providers, limits and running agents at a glance.
+    Status,
+    /// Status plus paths and every probe note, for troubleshooting.
+    Doctor,
+    /// Models and efforts each provider offers now.
+    Models {
+        provider: Option<String>,
+    },
+    /// Run one agent and print its result.
+    Run(Run),
+    /// Recent runs, newest first.
+    Agents {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Follow a run, or every running one, until it ends.
+    Watch {
+        id: Option<String>,
+    },
+    /// Print a finished run's full report.
+    Result {
+        id: String,
+        /// Print the patch of a write run instead.
+        #[arg(long)]
+        patch: bool,
+    },
+    Cancel {
+        id: String,
+    },
+    /// Record what became of a result.
+    Verdict {
+        id: String,
+        verdict: Judgement,
+    },
+    /// Serve JSON-RPC on stdin and stdout for a harness extension.
+    Serve,
+}
+
+#[derive(Args)]
+struct Run {
+    /// The task, or `-` to read it from stdin.
+    task: String,
+    #[arg(long, value_enum, default_value_t = What::Ask)]
+    action: What,
+    #[arg(long)]
+    provider: Option<String>,
+    #[arg(long, requires = "provider")]
+    model: Option<String>,
+    #[arg(long)]
+    effort: Option<String>,
+    #[arg(long, value_enum)]
+    profile: Option<Depth>,
+    /// Let the agent change files in a disposable copy; returns a patch.
+    #[arg(long)]
+    write: bool,
+    #[arg(long, value_name = "SECONDS")]
+    timeout: Option<u64>,
+    /// Follow up on an earlier read-only run.
+    #[arg(long = "continue", value_name = "RUN")]
+    continue_run: Option<String>,
+    /// Only show which provider, model and effort would be used.
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum What {
+    Ask,
+    Delegate,
+    Review,
+    Verify,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Depth {
+    Fast,
+    Balanced,
+    Deep,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Judgement {
+    Accepted,
+    PartiallyAccepted,
+    Rejected,
+    Superseded,
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build();
+    let outcome = match &runtime {
+        Ok(runtime) => runtime.block_on(run(cli)),
+        Err(e) => Err(Failure::invalid(e.to_string())),
+    };
+    if let Ok(runtime) = runtime {
+        // A read of stdin may still be blocked; do not wait for it.
+        runtime.shutdown_background();
+    }
+    outcome.unwrap_or_else(|e| {
+        eprintln!("oms-v2: {e}");
+        ExitCode::FAILURE
+    })
+}
+
+async fn stop_signal() {
+    let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+        _ = hup.recv() => {}
+    }
+}
+
+async fn run(cli: Cli) -> Result<ExitCode> {
+    if let Command::Serve = cli.command {
+        rpc::serve(tokio::io::stdin(), tokio::io::stdout(), stop_signal()).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let manager = Manager::open(None)?;
+    manager.recover().await?;
+    let show = |value: serde_json::Value| println!("{value:#}");
+    match cli.command {
+        Command::Serve => unreachable!("handled above"),
+        Command::Status | Command::Doctor => {
+            let full = matches!(cli.command, Command::Doctor);
+            let providers = manager.statuses(&Kind::ALL, true).await;
+            let mut live = manager.list(None, usize::MAX)?;
+            live.retain(|r| r.status.is_live());
+            let paths = Paths::from_env()?;
+            if cli.json {
+                show(json!({"providers": providers, "running": views(&live),
+                    "config": paths.config_file(), "state": paths.state}));
+                return Ok(ExitCode::SUCCESS);
+            }
+            for p in &providers {
+                println!("{}", provider_line(p));
+                if full {
+                    if let Some(path) = &p.program {
+                        println!(
+                            "         {} ({})",
+                            path.display(),
+                            p.version.as_deref().unwrap_or("?")
+                        );
+                    }
+                    p.notes.iter().for_each(|n| println!("         note: {n}"));
+                }
+            }
+            println!("\n{} running", live.len());
+            live.iter().for_each(|r| println!("{}", run_line(r)));
+            if full {
+                let file = paths.config_file();
+                let state = if file.exists() {
+                    ""
+                } else {
+                    " (absent, defaults apply)"
+                };
+                println!(
+                    "\nconfig  {}{state}\nstate   {}",
+                    file.display(),
+                    paths.state.display()
+                );
+                let b = &manager.cfg.billing;
+                println!(
+                    "billing metered_api={} credit_overage={} paid_fallback={}",
+                    manager.cfg.metered_allowed(),
+                    b.allow_credit_overage,
+                    b.allow_paid_fallback
+                );
+            }
+        }
+        Command::Models { provider } => {
+            let wanted = match provider {
+                Some(id) => {
+                    vec![Kind::parse(&id).ok_or_else(|| Failure::invalid("unknown provider"))?]
+                }
+                None => Kind::ALL.to_vec(),
+            };
+            let providers = manager.statuses(&wanted, false).await;
+            if cli.json {
+                show(json!(
+                    providers
+                        .iter()
+                        .map(|p| json!({"provider": p.id,
+                    "source": p.models_source, "models": p.models}))
+                        .collect::<Vec<_>>()
+                ));
+                return Ok(ExitCode::SUCCESS);
+            }
+            for p in &providers {
+                println!("{} ({})", p.id, p.models_source);
+                for m in &p.models {
+                    println!("  {:<44} {}", m.id, m.efforts.join(" "));
+                }
+            }
+        }
+        Command::Run(args) => return start(&manager, args, cli.json).await,
+        Command::Agents { limit } => {
+            let runs = manager.list(None, limit)?;
+            if cli.json {
+                show(json!(views(&runs)));
+            } else {
+                runs.iter().for_each(|r| println!("{}", run_line(r)));
+            }
+        }
+        Command::Watch { id } => watch(&manager, id).await?,
+        Command::Result { id, patch } => {
+            let run = manager.get(&id)?;
+            let text = manager.store.result(&id)?;
+            match &run.patch {
+                _ if cli.json => show(json!({"run": rpc::view(&run), "text": text})),
+                Some(path) if patch => print!("{}", std::fs::read_to_string(path)?),
+                None if patch => return Err(Failure::invalid("this run has no patch")),
+                _ => report(&run, &text),
+            }
+        }
+        Command::Cancel { id } => {
+            let run = manager.cancel(&id)?;
+            println!(
+                "{}",
+                if run.status.is_live() {
+                    "cancelling"
+                } else {
+                    "already finished"
+                }
+            );
+        }
+        Command::Verdict { id, verdict } => {
+            let verdict = match verdict {
+                Judgement::Accepted => Verdict::Accepted,
+                Judgement::PartiallyAccepted => Verdict::PartiallyAccepted,
+                Judgement::Rejected => Verdict::Rejected,
+                Judgement::Superseded => Verdict::Superseded,
+            };
+            manager.judge(&id, verdict)?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Result<ExitCode> {
+    let task = if args.task == "-" {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        text
+    } else {
+        args.task
+    };
+    let req = RunRequest {
+        action: match args.action {
+            What::Ask => Action::Ask,
+            What::Delegate => Action::Delegate,
+            What::Review => Action::Review,
+            What::Verify => Action::Verify,
+        },
+        task,
+        cwd: std::env::current_dir()?.display().to_string(),
+        provider: args.provider,
+        model: args.model,
+        effort: args.effort,
+        profile: args.profile.map(|d| match d {
+            Depth::Fast => Profile::Fast,
+            Depth::Balanced => Profile::Balanced,
+            Depth::Deep => Profile::Deep,
+        }),
+        mode: args.write.then_some(Mode::Write),
+        timeout_secs: args.timeout,
+        continue_run: args.continue_run,
+        main_provider: None,
+        session: Some("cli".into()),
+    };
+    if args.dry_run {
+        let (plan, _) = manager.route(&req).await?;
+        if json {
+            println!("{:#}", json!(plan));
+            return Ok(ExitCode::SUCCESS);
+        }
+        for (at, c) in plan.choices.iter().enumerate() {
+            let role = if at == 0 { "use" } else { "then" };
+            let effort = c.effort.as_deref().unwrap_or("default");
+            println!(
+                "{role:<5}{} {} effort={effort}: {}",
+                c.provider,
+                c.model.id,
+                c.reasons.join("; ")
+            );
+        }
+        plan.excluded
+            .iter()
+            .for_each(|e| println!("skip {}: {}", e.provider, e.reason));
+        return Ok(ExitCode::SUCCESS);
+    }
+    let id = manager.start(req).await?.run.id;
+    eprintln!("run {id}");
+    let run = tokio::select! {
+        run = manager.wait(&id) => run?,
+        () = stop_signal() => {
+            manager.shutdown().await;
+            manager.get(&id)?
+        }
+    };
+    let text = manager.store.result(&id)?;
+    if json {
+        println!("{:#}", json!({"run": rpc::view(&run), "text": text}));
+    } else {
+        report(&run, &text);
+    }
+    Ok(match run.status {
+        RunStatus::Succeeded => ExitCode::SUCCESS,
+        RunStatus::Cancelled => ExitCode::from(130),
+        _ => ExitCode::FAILURE,
+    })
+}
+
+async fn watch(manager: &Manager, id: Option<String>) -> Result<()> {
+    let mut offsets = std::collections::BTreeMap::new();
+    loop {
+        let runs: Vec<RunRecord> = match &id {
+            Some(id) => vec![manager.get(id)?],
+            None => manager.list(None, 50)?,
+        };
+        let mut live = false;
+        for run in &runs {
+            live |= run.status.is_live();
+            if !run.status.is_live() && !offsets.contains_key(&run.id) && id.is_none() {
+                continue;
+            }
+            let offset = offsets.entry(run.id.clone()).or_insert(0);
+            let (text, next) = manager.store.transcript(&run.id, Some(*offset))?;
+            *offset = next;
+            text.lines()
+                .for_each(|l| println!("{} {l}", &run.id[run.id.len() - 6..]));
+        }
+        if !live {
+            return Ok(());
+        }
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            () = stop_signal() => return Ok(()),
+        }
+    }
+}
+
+fn views(runs: &[RunRecord]) -> Vec<serde_json::Value> {
+    runs.iter().map(rpc::view).collect()
+}
+
+fn provider_line(p: &Status) -> String {
+    if !p.installed() {
+        return format!("{:<8} not installed", p.id);
+    }
+    let auth = match p.auth {
+        Auth::Ok => "logged in",
+        Auth::Required => "login required",
+        Auth::Unknown => "login unknown",
+    };
+    let billing = match p.billing {
+        Billing::Subscription => "subscription",
+        Billing::Metered => "METERED API",
+        Billing::Unknown => "billing unknown",
+    };
+    let quota = match &p.quota {
+        None => "quota unknown".into(),
+        Some(q) => {
+            let windows: Vec<_> = q
+                .windows
+                .iter()
+                .map(|w| format!("{} {:.0}%", w.id, w.used_percent))
+                .collect();
+            let credits = if q.credits_possible {
+                ", credits guarded"
+            } else {
+                ""
+            };
+            format!("used: {}{credits}", windows.join(" "))
+        }
+    };
+    let plan = p
+        .plan
+        .as_deref()
+        .map(|p| format!(" ({p})"))
+        .unwrap_or_default();
+    format!("{:<8} {auth}, {billing}{plan}, {quota}", p.id)
+}
+
+fn run_line(r: &RunRecord) -> String {
+    let until = r.finished_at.unwrap_or_else(oms_core::now);
+    let name = |v: serde_json::Value| v.as_str().unwrap_or("?").to_string();
+    format!(
+        "{} {:<11} {:<8} {} {} {}s  {}",
+        r.id,
+        name(json!(r.status)),
+        name(json!(r.action)),
+        r.provider.as_deref().unwrap_or("-"),
+        r.model.as_deref().unwrap_or("-"),
+        until - r.started_at.unwrap_or(r.created_at),
+        r.error
+            .as_ref()
+            .map(ToString::to_string)
+            .or(r.activity.clone())
+            .unwrap_or_default()
+    )
+}
+
+fn report(run: &RunRecord, text: &str) {
+    println!("{}\n", run_line(run));
+    println!("{}", if text.is_empty() { &run.summary } else { text });
+    if let Some(patch) = &run.patch {
+        println!(
+            "\nchanged: {}\npatch:   {patch}",
+            run.changed_files.join(", ")
+        );
+    }
+}

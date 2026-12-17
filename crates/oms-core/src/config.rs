@@ -1,0 +1,243 @@
+use crate::types::{Failure, Profile, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+/// Every V2 path lives under its own `oms-v2` namespace; V1 state is never read.
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub config: PathBuf,
+    pub state: PathBuf,
+}
+
+impl Paths {
+    pub fn from_env() -> Result<Self> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let base = |var: &str, fallback: &str| -> Result<PathBuf> {
+            // XDG requires absolute paths; a relative value is ignored.
+            std::env::var_os(var)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| home.as_ref().map(|h| h.join(fallback)))
+                .map(|p| p.join("oms-v2"))
+                .ok_or_else(|| Failure::invalid(format!("set HOME or {var}")))
+        };
+        Ok(Self {
+            config: base("XDG_CONFIG_HOME", ".config")?,
+            state: base("XDG_STATE_HOME", ".local/state")?,
+        })
+    }
+    pub fn config_file(&self) -> PathBuf {
+        self.config.join("config.toml")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnExhausted {
+    Switch,
+    Stop,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Billing {
+    pub subscription_only: bool,
+    pub allow_metered_api: bool,
+    pub allow_paid_fallback: bool,
+    pub allow_credit_overage: bool,
+    pub on_quota_exhausted: OnExhausted,
+    /// Stop this many percent early when a provider would spend credits next.
+    pub overage_margin_percent: f64,
+}
+
+impl Default for Billing {
+    fn default() -> Self {
+        Self {
+            subscription_only: true,
+            allow_metered_api: false,
+            allow_paid_fallback: false,
+            allow_credit_overage: false,
+            on_quota_exhausted: OnExhausted::Switch,
+            overage_margin_percent: 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub max_parallel_workers: usize,
+    pub max_nested_depth: u32,
+    pub max_fallbacks: usize,
+    pub timeout_secs: u64,
+    pub keep_runs: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_parallel_workers: 3,
+            max_nested_depth: 1,
+            max_fallbacks: 2,
+            timeout_secs: 1800,
+            keep_runs: 200,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Provider {
+    pub enabled: Option<bool>,
+    pub program: Option<PathBuf>,
+    /// Model name fragments, best first, matched against the live catalog.
+    pub fast: Option<Vec<String>>,
+    pub balanced: Option<Vec<String>>,
+    pub deep: Option<Vec<String>>,
+    /// Fragments that automatic routing never picks; explicit requests still may.
+    pub exclude: Option<Vec<String>>,
+}
+
+impl Provider {
+    pub fn fragments(&self, profile: Profile) -> &[String] {
+        match profile {
+            Profile::Fast => &self.fast,
+            Profile::Balanced => &self.balanced,
+            Profile::Deep => &self.deep,
+        }
+        .as_deref()
+        .unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub billing: Billing,
+    pub limits: Limits,
+    /// Automatic routing order. A provider left out is used only when named.
+    pub order: Vec<String>,
+    /// Extra environment variables workers may see, with an optional `*` suffix.
+    pub pass_env: Vec<String>,
+    pub providers: BTreeMap<String, Provider>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            billing: Billing::default(),
+            limits: Limits::default(),
+            order: ["codex", "claude", "agy"].map(String::from).to_vec(),
+            pass_env: Vec::new(),
+            providers: BTreeMap::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load(paths: &Paths) -> Result<Self> {
+        let file = paths.config_file();
+        match std::fs::read_to_string(&file) {
+            Ok(text) => toml::from_str(&text)
+                .map_err(|e| Failure::invalid(format!("{}: {e}", file.display()))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(Failure::invalid(format!("{}: {e}", file.display()))),
+        }
+    }
+
+    /// User settings over the built-in preference table.
+    pub fn provider(&self, id: &str) -> Provider {
+        let words = |list: &[&str]| Some(list.iter().map(|s| s.to_string()).collect());
+        let (fast, balanced, deep, exclude) = match id {
+            "codex" => (
+                words(&["luna"]),
+                words(&["sol", "terra"]),
+                words(&["astra"]),
+                None,
+            ),
+            "claude" | "kiro" => (
+                words(&["haiku"]),
+                words(&["sonnet"]),
+                words(&["opus"]),
+                None,
+            ),
+            "agy" => (
+                words(&["hydrogen"]),
+                words(&["neon"]),
+                words(&["neon"]),
+                words(&["argon"]),
+            ),
+            _ => (None, None, None, None),
+        };
+        let user = self.providers.get(id).cloned().unwrap_or_default();
+        Provider {
+            enabled: user.enabled.or(Some(true)),
+            program: user.program,
+            fast: user.fast.or(fast),
+            balanced: user.balanced.or(balanced),
+            deep: user.deep.or(deep),
+            exclude: user.exclude.or(exclude),
+        }
+    }
+
+    pub fn metered_allowed(&self) -> bool {
+        !self.billing.subscription_only && self.billing.allow_metered_api
+    }
+}
+
+/// `.oms-v2.toml` in a repository. It comes with the code, so it may only narrow
+/// what the user allowed, for example to keep a sensitive project off a provider.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Project {
+    pub deny_providers: Vec<String>,
+}
+
+impl Project {
+    pub fn load(cwd: &Path) -> Result<Self> {
+        for dir in cwd.ancestors() {
+            let file = dir.join(".oms-v2.toml");
+            if let Ok(text) = std::fs::read_to_string(&file) {
+                return toml::from_str(&text)
+                    .map_err(|e| Failure::invalid(format!("{}: {e}", file.display())));
+            }
+            if dir.join(".git").exists() {
+                break;
+            }
+        }
+        Ok(Self::default())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_subscription_only_and_user_values_override_one_field() {
+        let cfg: Config = toml::from_str("[providers.agy]\nfast = [\"carbon\"]").unwrap();
+        assert!(cfg.billing.subscription_only && !cfg.metered_allowed());
+        let agy = cfg.provider("agy");
+        assert_eq!(agy.fragments(Profile::Fast), ["carbon"]);
+        assert_eq!(agy.fragments(Profile::Deep), ["neon"]);
+        assert_eq!(agy.exclude.unwrap(), ["argon"]);
+    }
+
+    #[test]
+    fn metered_use_needs_both_switches() {
+        let cfg: Config = toml::from_str("[billing]\nallow_metered_api = true").unwrap();
+        assert!(!cfg.metered_allowed());
+        let cfg: Config =
+            toml::from_str("[billing]\nallow_metered_api = true\nsubscription_only = false")
+                .unwrap();
+        assert!(cfg.metered_allowed());
+    }
+
+    #[test]
+    fn a_misspelled_key_is_an_error_not_a_silent_default() {
+        assert!(toml::from_str::<Config>("[billing]\nsubscripton_only = false").is_err());
+    }
+}

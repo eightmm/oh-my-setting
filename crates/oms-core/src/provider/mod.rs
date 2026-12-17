@@ -1,0 +1,478 @@
+//! One file per official agent CLI: how to probe it, how to start a worker and
+//! how to read its event stream. Adding a provider touches only this directory.
+use crate::{
+    billing,
+    config::{Config, Paths},
+    process::{self, Spec},
+    quota::Quota,
+    types::{Failure, FailureKind, Mode, Result, Usage},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+mod agy;
+mod claude;
+mod codex;
+mod kiro;
+mod pi;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Codex,
+    Claude,
+    Agy,
+    Kiro,
+    Pi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    Subscription,
+    Metered,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Auth {
+    Ok,
+    Required,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    /// Empty when the provider does not say.
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+    pub quota_group: Option<String>,
+}
+
+impl ModelInfo {
+    pub fn named(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            efforts: Vec::new(),
+            default_effort: None,
+            quota_group: None,
+        }
+    }
+}
+
+/// What the adapter really enforces or parses, not what a CLI advertises.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Supports {
+    pub streaming: bool,
+    pub resume: bool,
+    pub read_only: bool,
+    pub write: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Status {
+    pub id: String,
+    pub vendor: String,
+    pub transport: String,
+    pub program: Option<PathBuf>,
+    pub version: Option<String>,
+    pub auth: Auth,
+    pub auth_method: Option<String>,
+    pub plan: Option<String>,
+    pub billing: Billing,
+    pub models: Vec<ModelInfo>,
+    pub models_source: String,
+    pub quota: Option<Quota>,
+    pub supports: Supports,
+    pub notes: Vec<String>,
+    pub checked_at: i64,
+}
+
+impl Status {
+    pub fn new(id: &str, vendor: &str) -> Self {
+        Self {
+            id: id.into(),
+            vendor: vendor.into(),
+            transport: "official_cli".into(),
+            program: None,
+            version: None,
+            auth: Auth::Unknown,
+            auth_method: None,
+            plan: None,
+            billing: Billing::Unknown,
+            models: Vec::new(),
+            models_source: "unknown".into(),
+            quota: None,
+            supports: Supports::default(),
+            notes: Vec::new(),
+            checked_at: crate::now(),
+        }
+    }
+    pub fn installed(&self) -> bool {
+        self.program.is_some()
+    }
+}
+
+/// A run after routing: everything an adapter needs to build its command.
+pub struct Job<'a> {
+    pub program: &'a Path,
+    pub prompt: &'a str,
+    pub model: &'a ModelInfo,
+    pub effort: Option<&'a str>,
+    pub mode: Mode,
+    pub resume: Option<&'a str>,
+    pub cfg: &'a Config,
+}
+
+pub struct Command {
+    pub args: Vec<OsString>,
+    pub stdin: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Session(String),
+    Served(String),
+    /// Assistant text so far; the last one stands in when a run is cut short.
+    Text(String),
+    /// A streamed fragment of the current text.
+    Delta(String),
+    Tool {
+        name: String,
+        detail: String,
+        failed: bool,
+    },
+    Usage(Usage),
+    Quota(Quota),
+    /// The account is now paying beyond its plan.
+    Overage,
+    /// The provider's own end marker, with the final text when it carries one.
+    Done(Option<String>),
+    Error(Failure),
+}
+
+impl Kind {
+    pub const ALL: [Kind; 5] = [Kind::Codex, Kind::Claude, Kind::Agy, Kind::Kiro, Kind::Pi];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+            Self::Kiro => "kiro",
+            Self::Pi => "pi",
+        }
+    }
+    fn program(self) -> &'static str {
+        match self {
+            Self::Kiro => "kiro-cli",
+            other => other.id(),
+        }
+    }
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+    /// Kiro and Pi serve many vendors; there the model id tells which.
+    pub fn vendor(self) -> &'static str {
+        match self {
+            Self::Codex => "openai",
+            Self::Claude => "anthropic",
+            Self::Agy => "google",
+            Self::Kiro | Self::Pi => "multiple",
+        }
+    }
+
+    pub fn command(self, job: &Job<'_>) -> Command {
+        match self {
+            Self::Codex => codex::command(job),
+            Self::Claude => claude::command(job),
+            Self::Agy => agy::command(job),
+            Self::Kiro => kiro::command(job),
+            Self::Pi => pi::command(job),
+        }
+    }
+
+    /// Events of one stdout line. Unknown shapes yield nothing, so a newer CLI
+    /// that adds event types keeps working.
+    pub fn events(self, row: &Value) -> Vec<Event> {
+        match self {
+            Self::Codex => codex::events(row),
+            Self::Claude => claude::events(row),
+            Self::Agy => agy::events(row),
+            Self::Kiro => kiro::events(row),
+            Self::Pi => pi::events(row),
+        }
+    }
+
+    /// Reads installation, login, catalog and quota. Never calls a model.
+    pub async fn probe(self, cfg: &Config, paths: &Paths) -> Status {
+        let mut status = Status::new(self.id(), self.vendor());
+        let Some(program) = find_program(cfg.provider(self.id()).program, self.program()) else {
+            status.notes.push("not installed".into());
+            return status;
+        };
+        status.program = Some(program.clone());
+        let probe = Probe {
+            cfg,
+            paths,
+            program,
+        };
+        status.version = probe
+            .text(&["--version"])
+            .await
+            .ok()
+            .and_then(|t| t.lines().next().map(|l| l.trim().to_string()));
+        match self {
+            Self::Codex => codex::probe(&probe, &mut status).await,
+            Self::Claude => claude::probe(&probe, &mut status).await,
+            Self::Agy => agy::probe(&probe, &mut status).await,
+            Self::Kiro => kiro::probe(&probe, &mut status).await,
+            Self::Pi => pi::probe(&probe, &mut status).await,
+        }
+        status.checked_at = crate::now();
+        status
+    }
+}
+
+fn find_program(configured: Option<PathBuf>, name: &str) -> Option<PathBuf> {
+    if let Some(path) = configured {
+        return is_executable(&path).then_some(path);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|path| is_executable(path))
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+pub struct Probe<'a> {
+    pub cfg: &'a Config,
+    pub paths: &'a Paths,
+    pub program: PathBuf,
+}
+
+impl Probe<'_> {
+    pub fn spec(&self, args: &[&str]) -> Spec {
+        Spec {
+            program: self.program.clone(),
+            args: args.iter().map(OsString::from).collect(),
+            env: billing::worker_env(self.cfg, std::env::vars()),
+            // A neutral directory, so no project settings apply.
+            cwd: self.paths.state.clone(),
+            stdin: Vec::new(),
+            hold_stdin: false,
+            timeout: Duration::from_secs(25),
+        }
+    }
+    pub async fn text(&self, args: &[&str]) -> Result<String> {
+        let (code, out, err) = process::capture(self.spec(args)).await?;
+        if code == 0 {
+            Ok(out)
+        } else {
+            let why = if err.trim().is_empty() { &out } else { &err };
+            Err(classify(why, code))
+        }
+    }
+    pub async fn json(&self, args: &[&str]) -> Result<Value> {
+        let text = self.text(args).await?;
+        serde_json::from_str(&text)
+            .map_err(|e| Failure::new(FailureKind::MalformedOutput, e.to_string()))
+    }
+}
+
+/// Sorts a provider's diagnostic text. The text itself is always kept, so a
+/// wrong or missing class still leaves the reader the real message.
+pub fn classify(text: &str, code: i32) -> Failure {
+    use FailureKind::*;
+    const RULES: &[(FailureKind, &[&str])] = &[
+        (
+            UnsupportedModel,
+            &[
+                "invalid model",
+                "unknown model",
+                "model_not_found",
+                "not recognized as a known model",
+                "model is not supported",
+                "issue with the selected model",
+            ],
+        ),
+        (
+            QuotaExhausted,
+            &[
+                "usage limit",
+                "quota",
+                "resource_exhausted",
+                "limit reached",
+                "hit your limit",
+                "credits_required",
+                "out of credits",
+            ],
+        ),
+        (
+            RateLimited,
+            &[
+                "rate limit",
+                "rate_limit",
+                "too many requests",
+                "status 429",
+                "overloaded",
+            ],
+        ),
+        (
+            AuthRequired,
+            &[
+                "not logged in",
+                "please run /login",
+                "log in",
+                "sign in",
+                "unauthorized",
+                "authentication",
+                "invalid api key",
+                "token expired",
+                "status 401",
+            ],
+        ),
+        (
+            PermissionDenied,
+            &[
+                "permission denied",
+                "not permitted",
+                "forbidden",
+                "status 403",
+            ],
+        ),
+        (
+            TransportError,
+            &[
+                "stream disconnected",
+                "connection",
+                "network",
+                "econnre",
+                "enotfound",
+                "etimedout",
+                "bad gateway",
+                "service unavailable",
+                "internal server error",
+            ],
+        ),
+    ];
+    let lower = text.to_lowercase();
+    let kind = RULES
+        .iter()
+        .find(|(_, words)| words.iter().any(|w| lower.contains(w)))
+        .map_or(
+            if code == 0 { Unknown } else { ProviderCrashed },
+            |(k, _)| *k,
+        );
+    let text = crate::scrub::redact(crate::scrub::tail(text.trim(), 1200)).into_owned();
+    let message = if text.is_empty() {
+        format!("exit code {code} without a message")
+    } else {
+        text
+    };
+    Failure::new(kind, message)
+}
+
+fn text<'a>(row: &'a Value, key: &str) -> &'a str {
+    row.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn count(row: &Value, key: &str) -> u64 {
+    row.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// The most telling argument of a tool call, for one-line activity display.
+fn brief(input: &Value) -> String {
+    const KEYS: &[&str] = &[
+        "command",
+        "CommandLine",
+        "file_path",
+        "path",
+        "Path",
+        "pattern",
+        "query",
+        "url",
+    ];
+    let value = KEYS
+        .iter()
+        .find_map(|k| input.get(k).and_then(Value::as_str))
+        .unwrap_or_default();
+    let line = value.lines().next().unwrap_or_default();
+    crate::scrub::head(line, 160).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diagnostics_are_classified_and_kept() {
+        for (text, kind) in [
+            (
+                "model no-such-model is not recognized as a known model",
+                FailureKind::UnsupportedModel,
+            ),
+            ("You've hit your usage limit.", FailureKind::QuotaExhausted),
+            (
+                "HTTP status 429 Too Many Requests",
+                FailureKind::RateLimited,
+            ),
+            (
+                "Not logged in · Please run /login",
+                FailureKind::AuthRequired,
+            ),
+            (
+                "stream disconnected before completion",
+                FailureKind::TransportError,
+            ),
+            ("segfault", FailureKind::ProviderCrashed),
+        ] {
+            let failure = classify(text, 1);
+            assert_eq!((failure.kind, failure.message.as_str()), (kind, text));
+        }
+    }
+
+    /// Every captured live stream must decode to a session, text and an end.
+    #[test]
+    fn captured_streams_decode() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/streams");
+        for kind in Kind::ALL {
+            let file = dir.join(format!("{}.jsonl", kind.id()));
+            let raw = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+            let events: Vec<_> = raw
+                .lines()
+                .flat_map(|l| kind.events(&serde_json::from_str(l).unwrap()))
+                .collect();
+            let has = |f: fn(&Event) -> bool| events.iter().any(f);
+            assert!(has(|e| matches!(e, Event::Session(_))), "{kind:?} session");
+            assert!(has(|e| matches!(e, Event::Tool { .. })), "{kind:?} tool");
+            assert!(
+                has(|e| matches!(e, Event::Usage(u) if u.output_tokens > 0 || u.credits.is_some())),
+                "{kind:?} usage"
+            );
+            assert!(
+                !has(|e| matches!(e, Event::Error(_) | Event::Overage)),
+                "{kind:?} error"
+            );
+            assert!(
+                matches!(events.last(), Some(Event::Done(_))),
+                "{kind:?} end"
+            );
+            let last = events.iter().rev().find_map(|e| match e {
+                Event::Done(Some(t)) | Event::Text(t) => Some(t),
+                _ => None,
+            });
+            assert!(last.unwrap().contains("a.txt: hello"), "{kind:?} text");
+        }
+    }
+}

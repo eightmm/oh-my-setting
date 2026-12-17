@@ -1,0 +1,261 @@
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureKind {
+    NotInstalled,
+    AuthRequired,
+    QuotaExhausted,
+    RateLimited,
+    UnsupportedModel,
+    UnsupportedEffort,
+    PermissionDenied,
+    BillingBlocked,
+    Timeout,
+    Cancelled,
+    Interrupted,
+    ProviderCrashed,
+    MalformedOutput,
+    TransportError,
+    InvalidRequest,
+    LimitReached,
+    Unknown,
+}
+
+impl FailureKind {
+    /// Failures that say nothing about the task itself, so another provider may
+    /// be tried. Everything else is returned to the caller.
+    pub fn allows_fallback(self) -> bool {
+        matches!(
+            self,
+            Self::NotInstalled
+                | Self::AuthRequired
+                | Self::QuotaExhausted
+                | Self::RateLimited
+                | Self::UnsupportedModel
+                | Self::TransportError
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Failure {
+    pub kind: FailureKind,
+    pub message: String,
+}
+
+impl Failure {
+    pub fn new(kind: FailureKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+    pub fn invalid(message: impl Into<String>) -> Self {
+        Self::new(FailureKind::InvalidRequest, message)
+    }
+}
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = serde_json::to_value(self.kind).unwrap_or_default();
+        write!(
+            f,
+            "{}: {}",
+            kind.as_str().unwrap_or("unknown"),
+            self.message
+        )
+    }
+}
+
+impl std::error::Error for Failure {}
+
+impl From<std::io::Error> for Failure {
+    fn from(error: std::io::Error) -> Self {
+        Self::new(FailureKind::Unknown, error.to_string())
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Action {
+    Ask,
+    Delegate,
+    Review,
+    Verify,
+}
+
+impl Action {
+    /// Verification has to build and run things, so it gets a disposable copy.
+    pub fn default_mode(self) -> Mode {
+        match self {
+            Self::Verify => Mode::Write,
+            _ => Mode::ReadOnly,
+        }
+    }
+    pub fn default_profile(self) -> Profile {
+        match self {
+            Self::Review => Profile::Deep,
+            _ => Profile::Balanced,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    ReadOnly,
+    Write,
+}
+
+/// A hint for picking a model and effort; never a standing agent identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    Fast,
+    Balanced,
+    Deep,
+}
+
+impl Profile {
+    pub fn effort(self) -> &'static str {
+        match self {
+            Self::Fast => "low",
+            Self::Balanced => "medium",
+            Self::Deep => "high",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    TimedOut,
+    Cancelled,
+    Interrupted,
+}
+
+impl RunStatus {
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRequest {
+    pub action: Action,
+    pub task: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Continue the provider session of an earlier run with a follow-up task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_run: Option<String>,
+    /// Provider id of the calling model, so a second opinion can differ from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_provider: Option<String>,
+    /// Opaque caller label that links a run to the session that asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+impl RunRequest {
+    pub fn mode(&self) -> Mode {
+        self.mode.unwrap_or_else(|| self.action.default_mode())
+    }
+    pub fn profile(&self) -> Profile {
+        self.profile
+            .unwrap_or_else(|| self.action.default_profile())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    /// Plan credits, for providers that report those instead of tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credits: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Finding {
+    pub severity: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub provider: String,
+    pub model: Option<String>,
+    pub error: Failure,
+}
+
+/// Identity of a process: a bare PID can be reused, PID plus start time cannot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessId {
+    pub pid: i32,
+    pub started: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Accepted,
+    PartiallyAccepted,
+    Rejected,
+    Superseded,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub id: String,
+    pub action: Action,
+    pub mode: Mode,
+    pub task: String,
+    pub cwd: String,
+    pub session: Option<String>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    /// What the provider says it served; it can differ from the request.
+    pub served_model: Option<String>,
+    pub effort: Option<String>,
+    pub status: RunStatus,
+    pub created_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub activity: Option<String>,
+    pub summary: String,
+    pub findings: Vec<Finding>,
+    pub evidence: Vec<String>,
+    pub changed_files: Vec<String>,
+    /// Path of the patch a write run produced; nothing is applied for the caller.
+    pub patch: Option<String>,
+    pub error: Option<Failure>,
+    pub usage: Option<Usage>,
+    pub route: Vec<String>,
+    pub attempts: Vec<Attempt>,
+    pub provider_session: Option<String>,
+    pub verdict: Option<Verdict>,
+    pub owner: Option<ProcessId>,
+    pub child: Option<ProcessId>,
+}

@@ -1,0 +1,949 @@
+//! Worker lifecycle: admission, routing, execution, fallback, cancellation and
+//! recovery. Pi and the CLI are both thin callers of [`Manager`].
+use crate::{
+    billing,
+    config::{Config, Paths, Project},
+    process::{self, End, Spec},
+    provider::{Billing, Event, Job, Kind, Status, classify},
+    routing::{self, Choice, Plan, Want},
+    scrub,
+    store::{Store, Transcript},
+    types::*,
+    workspace::{self, Checkout},
+};
+use regex::Regex;
+use serde::Serialize;
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, LazyLock, Mutex, MutexGuard},
+    time::{Duration, Instant},
+};
+use tokio::sync::{Semaphore, mpsc, watch};
+
+pub const DEPTH_ENV: &str = "OMS_V2_DEPTH";
+const STATUS_TTL: i64 = 300;
+const MAX_TASK: usize = 256 * 1024;
+const MAX_SUMMARY: usize = 6000;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Notice {
+    Started { run: Box<RunRecord> },
+    Progress { id: String, activity: String },
+    Finished { run: Box<RunRecord> },
+}
+
+struct Live {
+    run: RunRecord,
+    key: String,
+    cancel: watch::Sender<bool>,
+    done: watch::Receiver<bool>,
+}
+
+pub struct Manager {
+    pub cfg: Config,
+    pub store: Store,
+    paths: Paths,
+    me: Option<ProcessId>,
+    depth: u32,
+    slots: Semaphore,
+    live: Mutex<HashMap<String, Live>>,
+    statuses: tokio::sync::Mutex<HashMap<&'static str, Status>>,
+    /// Consecutive failures and time of the last one, per provider.
+    health: Mutex<HashMap<String, (u32, i64)>>,
+    /// How often an identical request already failed in this process.
+    repeats: Mutex<HashMap<String, u32>>,
+    notices: Option<mpsc::Sender<Notice>>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Started {
+    pub run: RunRecord,
+    /// True when an identical request was already running and is returned as is.
+    pub duplicate: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // State behind these locks is valid between statements, so a panic
+    // elsewhere does not make it unusable.
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Manager {
+    pub fn open(notices: Option<mpsc::Sender<Notice>>) -> Result<Arc<Self>> {
+        let paths = Paths::from_env()?;
+        let cfg = Config::load(&paths)?;
+        let store = Store::open(&paths.state)?;
+        let depth = std::env::var(DEPTH_ENV)
+            .ok()
+            .and_then(|d| d.parse().ok())
+            .unwrap_or(0);
+        Ok(Arc::new(Self {
+            slots: Semaphore::new(cfg.limits.max_parallel_workers.clamp(1, 64)),
+            me: process::identify(std::process::id() as i32),
+            cfg,
+            store,
+            paths,
+            depth,
+            live: Mutex::default(),
+            statuses: tokio::sync::Mutex::default(),
+            health: Mutex::default(),
+            repeats: Mutex::default(),
+            notices,
+        }))
+    }
+
+    /// Settles runs whose owner died: stops a worker that outlived it and keeps
+    /// the text and file changes it had produced so far.
+    pub async fn recover(&self) -> Result<usize> {
+        let orphans = self.store.orphans()?;
+        for mut run in orphans.iter().cloned() {
+            if let Some(child) = &run.child {
+                process::stop_orphan(child);
+            }
+            let copy = self.store.worktree(&run.id);
+            if copy.exists() {
+                match Checkout::reopen(Path::new(&run.cwd), &copy).await {
+                    Some(checkout) => self.keep_change(&mut run, checkout).await,
+                    None => std::fs::remove_dir_all(&copy)?,
+                }
+            }
+            run.status = RunStatus::Interrupted;
+            run.finished_at = Some(crate::now());
+            run.error = Some(Failure::new(
+                FailureKind::Interrupted,
+                "the process that ran this worker ended before it finished",
+            ));
+            if run.summary.is_empty() {
+                let (text, _) = self.store.transcript(&run.id, None)?;
+                run.summary = scrub::tail(&text, 1500).to_string();
+            }
+            self.store.save(&run)?;
+        }
+        self.store.prune(self.cfg.limits.keep_runs)?;
+        Ok(orphans.len())
+    }
+
+    /// States of the wanted providers, probed in parallel and reused while
+    /// fresh. A provider nobody asks about is never started.
+    pub async fn statuses(&self, wanted: &[Kind], refresh: bool) -> Vec<Status> {
+        let mut cache = self.statuses.lock().await;
+        let now = crate::now();
+        let stale = |kind: Kind| {
+            let fresh = cache.get(kind.id()).is_some_and(|s| {
+                // An inconclusive probe is worth repeating soon.
+                let unsure = s.installed() && s.billing == Billing::Unknown;
+                now - s.checked_at <= if unsure { 15 } else { STATUS_TTL }
+            });
+            // Pi shares the plan limits that only the Codex CLI reports.
+            let needed =
+                wanted.contains(&kind) || (kind == Kind::Codex && wanted.contains(&Kind::Pi));
+            needed && (refresh || !fresh)
+        };
+        let probe = |kind: Kind| {
+            let due = stale(kind);
+            async move {
+                if due {
+                    Some(kind.probe(&self.cfg, &self.paths).await)
+                } else {
+                    None
+                }
+            }
+        };
+        let (a, b, c, d, e) = tokio::join!(
+            probe(Kind::Codex),
+            probe(Kind::Claude),
+            probe(Kind::Agy),
+            probe(Kind::Kiro),
+            probe(Kind::Pi)
+        );
+        for status in [a, b, c, d, e].into_iter().flatten() {
+            let kind = Kind::parse(&status.id).expect("probes keep their id");
+            cache.insert(kind.id(), status);
+        }
+        let codex_quota = cache.get("codex").and_then(|s| s.quota.clone());
+        wanted
+            .iter()
+            .filter_map(|kind| cache.get(kind.id()).cloned())
+            .map(|mut s| {
+                if s.id == "claude" && s.installed() {
+                    s.quota = self.store.quota("claude");
+                }
+                // Pi's Codex login draws on the same plan limits. The account
+                // is assumed, not verified, to be the one of the Codex CLI.
+                if s.id == "pi"
+                    && let Some(mut quota) = codex_quota.clone()
+                {
+                    for window in &mut quota.windows {
+                        window.group = Some("openai-codex".into());
+                    }
+                    quota.source = "codex app-server, same account assumed".into();
+                    s.quota = Some(quota);
+                }
+                s
+            })
+            .collect()
+    }
+
+    pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
+        if req.model.is_some() && req.provider.is_none() {
+            return Err(Failure::invalid("name the provider together with a model"));
+        }
+        let ids = match &req.provider {
+            Some(id) => std::slice::from_ref(id),
+            None => &self.cfg.order,
+        };
+        let mut wanted = Vec::new();
+        for id in ids {
+            let kind = Kind::parse(id).ok_or_else(|| {
+                let known = Kind::ALL.map(Kind::id).join(", ");
+                Failure::invalid(format!("unknown provider `{id}`; use one of {known}"))
+            })?;
+            wanted.push(kind);
+        }
+        let statuses = self.statuses(&wanted, false).await;
+        let want = Want {
+            action: req.action,
+            mode: req.mode(),
+            profile: req.profile(),
+            provider: req.provider.as_deref(),
+            model: req.model.as_deref(),
+            effort: req.effort.as_deref(),
+            main_provider: req.main_provider.as_deref(),
+        };
+        let project = Project::load(Path::new(&req.cwd))?;
+        let now = crate::now();
+        let shaky = |id: &str| {
+            lock(&self.health)
+                .get(id)
+                .is_some_and(|(count, last)| *count >= 2 && now - last < 600)
+        };
+        let plan = routing::plan(&want, &statuses, &self.cfg, &project, &shaky)?;
+        Ok((plan, statuses))
+    }
+
+    pub async fn start(self: &Arc<Self>, mut req: RunRequest) -> Result<Started> {
+        if self.depth >= self.cfg.limits.max_nested_depth {
+            return Err(Failure::new(
+                FailureKind::LimitReached,
+                "workers may not start further workers (max_nested_depth)",
+            ));
+        }
+        if req.task.trim().is_empty() || req.task.len() > MAX_TASK {
+            return Err(Failure::invalid(format!(
+                "task must be 1 to {MAX_TASK} bytes"
+            )));
+        }
+        let cwd = std::fs::canonicalize(&req.cwd)
+            .ok()
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| Failure::invalid(format!("not a directory: {}", req.cwd)))?;
+        req.cwd = cwd.display().to_string();
+        let resume = match &req.continue_run {
+            Some(id) => Some(self.resumable(id, &mut req.provider, &mut req.model)?),
+            None => None,
+        };
+        if resume.is_some() && req.mode() == Mode::Write {
+            return Err(Failure::invalid(
+                "a follow-up continues a read-only run only",
+            ));
+        }
+        // Refuse an impossible request now instead of through a failed run.
+        self.route(&req).await?;
+
+        let key = serde_json::json!([
+            req.action,
+            req.mode(),
+            req.cwd,
+            req.task.trim(),
+            req.provider,
+            req.model,
+            req.effort,
+            req.continue_run
+        ])
+        .to_string();
+        if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
+            return Err(Failure::new(
+                FailureKind::LimitReached,
+                "this exact request already failed twice; change the task or the provider",
+            ));
+        }
+        let (cancel, cancelled) = watch::channel(false);
+        let (finished, done) = watch::channel(false);
+        let run = {
+            // No await between the duplicate check and the insert.
+            let mut live = lock(&self.live);
+            if let Some(same) = live.values().find(|l| l.key == key) {
+                return Ok(Started {
+                    run: same.run.clone(),
+                    duplicate: true,
+                });
+            }
+            let run = self.record(&req)?;
+            live.insert(
+                run.id.clone(),
+                Live {
+                    run: run.clone(),
+                    key: key.clone(),
+                    cancel,
+                    done,
+                },
+            );
+            run
+        };
+        self.store.save(&run)?;
+        let (me, id) = (self.clone(), run.id.clone());
+        tokio::spawn(async move {
+            let run = me.drive(&id, req, resume, cancelled).await;
+            {
+                use FailureKind::*;
+                let mut repeats = lock(&me.repeats);
+                // A login or limit can change; these are about the request.
+                match run.error.as_ref().map(|e| e.kind) {
+                    Some(Timeout | ProviderCrashed | MalformedOutput | Unknown) => {
+                        *repeats.entry(key).or_default() += 1;
+                    }
+                    None => {
+                        repeats.remove(&key);
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Err(e) = me.store.save(&run) {
+                eprintln!("oms-v2: cannot save run {}: {e}", run.id);
+            }
+            // Waiters read the store, so it is written before they wake.
+            lock(&me.live).remove(&id);
+            let _ = finished.send(true);
+            if let Some(tx) = &me.notices {
+                let _ = tx.send(Notice::Finished { run: Box::new(run) }).await;
+            }
+        });
+        Ok(Started {
+            run,
+            duplicate: false,
+        })
+    }
+
+    fn resumable(
+        &self,
+        id: &str,
+        provider: &mut Option<String>,
+        model: &mut Option<String>,
+    ) -> Result<String> {
+        let old = self.get(id)?;
+        let (Some(used), Some(session)) = (&old.provider, &old.provider_session) else {
+            return Err(Failure::invalid(format!(
+                "run {id} has no provider session"
+            )));
+        };
+        if old.status.is_live() {
+            return Err(Failure::invalid(format!("run {id} is still working")));
+        }
+        if old.mode == Mode::Write {
+            return Err(Failure::invalid(
+                "the worktree of a write run is gone; start a new run",
+            ));
+        }
+        if provider.as_ref().is_some_and(|p| p != used) {
+            return Err(Failure::invalid(format!("run {id} belongs to {used}")));
+        }
+        *provider = Some(used.clone());
+        *model = model.take().or(old.model.clone());
+        Ok(session.clone())
+    }
+
+    fn record(&self, req: &RunRequest) -> Result<RunRecord> {
+        Ok(RunRecord {
+            id: self.store.new_id()?,
+            action: req.action,
+            mode: req.mode(),
+            task: scrub::redact(&req.task).into_owned(),
+            cwd: req.cwd.clone(),
+            session: req.session.clone(),
+            provider: None,
+            model: None,
+            served_model: None,
+            effort: None,
+            status: RunStatus::Queued,
+            created_at: crate::now(),
+            started_at: None,
+            finished_at: None,
+            activity: None,
+            summary: String::new(),
+            findings: vec![],
+            evidence: vec![],
+            changed_files: vec![],
+            patch: None,
+            error: None,
+            usage: None,
+            route: vec![],
+            attempts: vec![],
+            provider_session: None,
+            verdict: None,
+            owner: self.me.clone(),
+            child: None,
+        })
+    }
+
+    /// Applies a change to the live copy and returns it.
+    fn update(&self, id: &str, change: impl FnOnce(&mut RunRecord)) -> Option<RunRecord> {
+        let mut live = lock(&self.live);
+        let run = &mut live.get_mut(id)?.run;
+        change(run);
+        Some(run.clone())
+    }
+
+    async fn drive(
+        &self,
+        id: &str,
+        req: RunRequest,
+        resume: Option<String>,
+        mut cancelled: watch::Receiver<bool>,
+    ) -> RunRecord {
+        let snapshot = || {
+            self.update(id, |_| {})
+                .expect("run is live until drive returns")
+        };
+        let finish = |mut run: RunRecord, status, error| {
+            run.status = status;
+            run.error = error;
+            run.finished_at = Some(crate::now());
+            run.activity = None;
+            run
+        };
+        let stop = Failure::new(FailureKind::Cancelled, "cancelled on request");
+        let permit = tokio::select! {
+            permit = self.slots.acquire() => permit,
+            _ = cancelled.wait_for(|c| *c) => {
+                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+            }
+        };
+        if permit.is_err() || self.store.cancel_requested(id) {
+            return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+        }
+        // Routed again here because limits can change while a run is queued.
+        let (plan, statuses) = match self.route(&req).await {
+            Ok(found) => found,
+            Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
+        };
+        let diff = match req.action {
+            Action::Review => workspace::diff(Path::new(&req.cwd)).await,
+            _ => None,
+        };
+        let prompt = prompt(&req, diff.as_deref(), resume.is_some());
+        let total = plan.choices.len();
+        for (at, choice) in plan.choices.iter().enumerate() {
+            let kind = Kind::parse(&choice.provider).expect("routing returns known providers");
+            let program = statuses.iter().find(|s| s.id == kind.id());
+            let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
+            let began = self.update(id, |run| {
+                run.status = RunStatus::Running;
+                run.started_at = run.started_at.or(Some(crate::now()));
+                run.provider = Some(choice.provider.clone());
+                run.model = Some(choice.model.id.clone());
+                run.effort = choice.effort.clone();
+                run.route = choice.reasons.clone();
+                run.served_model = None;
+                run.provider_session = None;
+            });
+            let began = began.expect("run is live until drive returns");
+            let _ = self.store.save(&began);
+            if let Some(tx) = &self.notices {
+                let _ = tx
+                    .send(Notice::Started {
+                        run: Box::new(began),
+                    })
+                    .await;
+            }
+            let call = Call {
+                id,
+                kind,
+                program: &program,
+                choice,
+                prompt: &prompt,
+                resume: resume.as_deref(),
+                req: &req,
+            };
+            let failure = self.execute(call, cancelled.clone()).await.err();
+            let status = match failure.as_ref().map(|f| f.kind) {
+                None => RunStatus::Succeeded,
+                Some(FailureKind::Cancelled) => RunStatus::Cancelled,
+                Some(FailureKind::Timeout) => RunStatus::TimedOut,
+                Some(_) => RunStatus::Failed,
+            };
+            self.note_health(kind, failure.as_ref());
+            // The run changed this provider's quota; look again before routing.
+            if let Some(status) = self.statuses.lock().await.get_mut(kind.id()) {
+                status.checked_at = 0;
+            }
+            let run = snapshot();
+            let next = failure.as_ref().is_some_and(|f| f.kind.allows_fallback())
+                && req.provider.is_none()
+                && run.changed_files.is_empty()
+                && at + 1 < total;
+            if !next {
+                return finish(run, status, failure);
+            }
+            self.update(id, |run| {
+                run.attempts.push(Attempt {
+                    provider: choice.provider.clone(),
+                    model: Some(choice.model.id.clone()),
+                    error: failure.expect("checked above"),
+                });
+            });
+        }
+        unreachable!("a plan has at least one choice")
+    }
+
+    fn note_health(&self, kind: Kind, failure: Option<&Failure>) {
+        let mut health = lock(&self.health);
+        match failure.map(|f| f.kind) {
+            None => {
+                health.remove(kind.id());
+            }
+            Some(
+                FailureKind::ProviderCrashed
+                | FailureKind::TransportError
+                | FailureKind::RateLimited
+                | FailureKind::MalformedOutput,
+            ) => {
+                let entry = health.entry(kind.id().into()).or_default();
+                *entry = (entry.0 + 1, crate::now());
+            }
+            Some(_) => {}
+        }
+    }
+
+    async fn execute(&self, call: Call<'_>, cancelled: watch::Receiver<bool>) -> Result<()> {
+        let mode = call.req.mode();
+        let checkout = match mode {
+            Mode::Write => {
+                let at = self.store.worktree(call.id);
+                Some(Checkout::create(Path::new(&call.req.cwd), &at).await?)
+            }
+            Mode::ReadOnly => None,
+        };
+        let cwd = match &checkout {
+            Some(copy) => copy.cwd.clone(),
+            None => call.req.cwd.clone().into(),
+        };
+        let command = call.kind.command(&Job {
+            program: call.program,
+            prompt: call.prompt,
+            model: &call.choice.model,
+            effort: call.choice.effort.as_deref(),
+            mode,
+            resume: call.resume,
+            cfg: &self.cfg,
+        });
+        let mut env = billing::worker_env(&self.cfg, std::env::vars());
+        env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
+        let limit = call
+            .req
+            .timeout_secs
+            .unwrap_or(self.cfg.limits.timeout_secs);
+        let spec = Spec {
+            program: call.program.into(),
+            args: command.args,
+            env,
+            cwd,
+            stdin: command.stdin,
+            hold_stdin: false,
+            timeout: Duration::from_secs(limit.clamp(1, 7 * 24 * 3600)),
+        };
+        let mut seen = Collector {
+            manager: self,
+            call: &call,
+            log: self.store.open_transcript(call.id)?,
+            text: String::new(),
+            delta: String::new(),
+            usage: None,
+            error: None,
+            done: false,
+            overage: false,
+            events: 0,
+            told: None,
+        };
+        seen.log
+            .line(&format!("# {} {}", call.kind.id(), call.choice.model.id));
+        let exit = process::run(
+            spec,
+            cancelled,
+            |child| {
+                if let Some(run) = self.update(call.id, |run| run.child = Some(child)) {
+                    let _ = self.store.save(&run);
+                }
+            },
+            |line| seen.line(line),
+        )
+        .await;
+        let text = seen.finish();
+        let outcome = exit.and_then(|exit| seen.outcome(&exit, &text, limit));
+        let usage = seen.usage.clone();
+        let mut run = self.update(call.id, |_| {}).expect("run is live");
+        run.usage = usage;
+        run.child = None;
+        describe(&mut run, &text);
+        if !text.is_empty() {
+            self.store.put(call.id, "result.md", &text)?;
+        }
+        if let Some(copy) = checkout {
+            self.keep_change(&mut run, copy).await;
+        }
+        self.update(call.id, |live| *live = run);
+        outcome
+    }
+
+    /// Stores what a write worker changed, finished or not, then drops its copy.
+    async fn keep_change(&self, run: &mut RunRecord, copy: Checkout) {
+        match copy.change().await {
+            Ok(change) if !change.files.is_empty() => {
+                run.changed_files = change.files;
+                match self.store.put(&run.id, "change.patch", &change.patch) {
+                    Ok(()) => run.patch = Some(self.store.patch(&run.id).display().to_string()),
+                    Err(e) => run.route.push(format!("patch not saved: {e}")),
+                }
+            }
+            Ok(_) => {}
+            Err(e) => run.route.push(format!("changes not collected: {e}")),
+        }
+        copy.remove().await;
+    }
+
+    pub fn get(&self, id: &str) -> Result<RunRecord> {
+        if let Some(run) = self.update(id, |_| {}) {
+            return Ok(run);
+        }
+        self.store.load(id)
+    }
+
+    pub async fn wait(&self, id: &str) -> Result<RunRecord> {
+        let done = lock(&self.live).get(id).map(|l| l.done.clone());
+        if let Some(mut done) = done {
+            let _ = done.wait_for(|d| *d).await;
+        }
+        self.get(id)
+    }
+
+    /// Newest first: this process from memory, everything else from disk.
+    pub fn list(&self, session: Option<&str>, limit: usize) -> Result<Vec<RunRecord>> {
+        let mut runs = self.store.list()?;
+        runs.retain(|r| session.is_none() || r.session.as_deref() == session);
+        runs.truncate(limit);
+        for run in &mut runs {
+            if let Some(live) = self.update(&run.id, |_| {}) {
+                *run = live;
+            }
+        }
+        Ok(runs)
+    }
+
+    /// Stops one run. Cancelling a finished run changes nothing.
+    pub fn cancel(&self, id: &str) -> Result<RunRecord> {
+        if let Some(live) = lock(&self.live).get(id) {
+            live.cancel.send_replace(true);
+            return Ok(live.run.clone());
+        }
+        let run = self.store.load(id)?;
+        if run.status.is_live() {
+            // Another process owns it: leave a marker, then stop its worker.
+            self.store.request_cancel(id)?;
+            if let Some(child) = &run.child {
+                process::stop_orphan(child);
+            }
+        }
+        Ok(run)
+    }
+
+    pub fn judge(&self, id: &str, verdict: Verdict) -> Result<RunRecord> {
+        let mut run = self.store.load(id)?;
+        if run.status.is_live() {
+            return Err(Failure::invalid("the run has no result to judge yet"));
+        }
+        run.verdict = Some(verdict);
+        self.store.save(&run)?;
+        Ok(run)
+    }
+
+    /// Stops every run of this process and waits until they are settled.
+    pub async fn shutdown(&self) {
+        let pending: Vec<_> = lock(&self.live)
+            .values()
+            .map(|l| {
+                l.cancel.send_replace(true);
+                l.done.clone()
+            })
+            .collect();
+        let settle = async {
+            for mut done in pending {
+                let _ = done.wait_for(|d| *d).await;
+            }
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(10), settle).await;
+    }
+}
+
+struct Call<'a> {
+    id: &'a str,
+    kind: Kind,
+    program: &'a Path,
+    choice: &'a Choice,
+    prompt: &'a str,
+    resume: Option<&'a str>,
+    req: &'a RunRequest,
+}
+
+/// Folds the event stream of one attempt.
+struct Collector<'a> {
+    manager: &'a Manager,
+    call: &'a Call<'a>,
+    log: Transcript,
+    text: String,
+    delta: String,
+    usage: Option<Usage>,
+    error: Option<Failure>,
+    done: bool,
+    overage: bool,
+    events: usize,
+    told: Option<Instant>,
+}
+
+impl Collector<'_> {
+    fn line(&mut self, line: &str) -> bool {
+        let Ok(row) = serde_json::from_str(line) else {
+            if !line.trim().is_empty() {
+                self.log.line(&format!("? {}", scrub::head(line, 500)));
+            }
+            return true;
+        };
+        for event in self.call.kind.events(&row) {
+            self.events += 1;
+            if !self.event(event) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn event(&mut self, event: Event) -> bool {
+        let (manager, id) = (self.manager, self.call.id);
+        match event {
+            Event::Session(session) if !session.is_empty() => {
+                manager.update(id, |run| run.provider_session = Some(session));
+            }
+            Event::Served(model) if !model.is_empty() => {
+                manager.update(id, |run| run.served_model = Some(model));
+            }
+            Event::Session(_) | Event::Served(_) => {}
+            Event::Text(text) => {
+                if !text.trim().is_empty() {
+                    // A later answer means an earlier error was retried.
+                    self.error = None;
+                    self.log.line(&text);
+                    self.tell(scrub::head(text.trim(), 120).replace('\n', " "), true);
+                    self.text = text;
+                }
+            }
+            Event::Delta(delta) => {
+                self.delta.push_str(&delta);
+                while let Some(end) = self.delta.find('\n') {
+                    let line: String = self.delta.drain(..=end).collect();
+                    self.log.line(line.trim_end());
+                    self.text.push_str(&line);
+                }
+                self.tell("writing".into(), false);
+            }
+            Event::Tool {
+                name,
+                detail,
+                failed,
+            } => {
+                let mark = if failed { "✗" } else { "→" };
+                let line = scrub::redact(&format!("{mark} {name} {detail}")).into_owned();
+                self.log.line(&line);
+                self.tell(line, true);
+            }
+            Event::Usage(usage) => {
+                let sum = self.usage.get_or_insert_default();
+                sum.input_tokens += usage.input_tokens;
+                sum.output_tokens += usage.output_tokens;
+                sum.cached_tokens += usage.cached_tokens;
+                if let Some(credits) = usage.credits {
+                    *sum.credits.get_or_insert(0.0) += credits;
+                }
+            }
+            Event::Quota(quota) => {
+                let _ = manager.store.save_quota(self.call.kind.id(), &quota);
+            }
+            Event::Overage => {
+                self.overage = true;
+                return manager.cfg.billing.allow_credit_overage;
+            }
+            Event::Done(text) => {
+                self.done = true;
+                if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+                    self.text = text;
+                    self.delta.clear();
+                }
+            }
+            Event::Error(failure) => {
+                self.log.line(&format!("! {failure}"));
+                self.error = Some(failure);
+            }
+        }
+        true
+    }
+
+    /// Progress is a hint: throttled, and dropped when the client is behind.
+    fn tell(&mut self, activity: String, always: bool) {
+        self.manager
+            .update(self.call.id, |run| run.activity = Some(activity.clone()));
+        let due = self
+            .told
+            .is_none_or(|t| t.elapsed() > Duration::from_millis(250));
+        if (always || due)
+            && let Some(tx) = &self.manager.notices
+        {
+            self.told = Some(Instant::now());
+            let _ = tx.try_send(Notice::Progress {
+                id: self.call.id.into(),
+                activity,
+            });
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        if !self.delta.is_empty() {
+            let rest = std::mem::take(&mut self.delta);
+            self.log.line(&rest);
+            self.text.push_str(&rest);
+        }
+        scrub::redact(self.text.trim()).into_owned()
+    }
+
+    fn outcome(&mut self, exit: &process::Exit, text: &str, limit: u64) -> Result<()> {
+        let fail = |kind, message: String| Err(Failure::new(kind, message));
+        if exit.dropped_lines > 0 {
+            self.log
+                .line(&format!("! {} oversized lines dropped", exit.dropped_lines));
+        }
+        let code = match exit.end {
+            End::Cancelled => return fail(FailureKind::Cancelled, "cancelled on request".into()),
+            End::TimedOut => {
+                return fail(FailureKind::Timeout, format!("no result within {limit} s"));
+            }
+            End::Stopped if self.overage => {
+                return fail(
+                    FailureKind::QuotaExhausted,
+                    "stopped: the account began to spend beyond its plan".into(),
+                );
+            }
+            End::Stopped => return fail(FailureKind::Unknown, "stopped".into()),
+            End::Exited(code) => code,
+        };
+        if self.manager.store.cancel_requested(self.call.id) {
+            return fail(
+                FailureKind::Cancelled,
+                "cancelled from another session".into(),
+            );
+        }
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        if code != 0 {
+            return Err(classify(&exit.stderr, code));
+        }
+        match (self.done, self.events, text.is_empty()) {
+            (true, _, false) => Ok(()),
+            (true, _, true) => fail(
+                FailureKind::MalformedOutput,
+                "finished without an answer".into(),
+            ),
+            (false, 0, _) => fail(
+                FailureKind::MalformedOutput,
+                "no readable events in the output".into(),
+            ),
+            (false, ..) => fail(
+                FailureKind::ProviderCrashed,
+                "ended before its final event".into(),
+            ),
+        }
+    }
+}
+
+fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
+    let role = match req.action {
+        Action::Ask => "Give an independent opinion on the question below.",
+        Action::Delegate => "Do the subtask below.",
+        Action::Review => "Review the work described below. Look for real defects first.",
+        Action::Verify => {
+            "Check independently whether the claim below holds. Run the relevant tests or \
+             reproduce it; do not fix anything."
+        }
+    };
+    let access = match req.mode() {
+        Mode::ReadOnly => "You have read access only; do not try to change files.",
+        Mode::Write => {
+            "You work in a disposable copy of the repository; your changes come back as a patch. \
+             Change only what the task needs, and do not commit."
+        }
+    };
+    // The lead also keeps a CLI from reading a task as one of its slash commands.
+    let mut out = String::from("Follow-up from the calling agent:\n\n");
+    if !follow_up {
+        out = format!(
+            "You are a worker for another coding agent. {role} {access}\n\
+             Work alone, ask no questions, and do not start other agents.\n\
+             Report: start with the conclusion in a short paragraph. List findings one per line as \
+             `- [high|medium|low] path:line what is wrong and why`. End with what you could not \
+             check.\n\n"
+        );
+    }
+    out.push_str(&scrub::redact(req.task.trim()));
+    if let Some(diff) = diff {
+        out.push_str("\n\nUncommitted changes under review:\n\n");
+        out.push_str(&scrub::redact(diff));
+    }
+    out
+}
+
+static FINDING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?mi)^\s*[-*]\s+\**\[?(critical|high|medium|low)\]?\**[:\s]+(.+)$")
+        .expect("static pattern")
+});
+static PLACE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\w./+-]*\w\.\w+:\d+").expect("static pattern"));
+
+/// Derives the short fields from the report. The full text stays available.
+fn describe(run: &mut RunRecord, text: &str) {
+    run.summary = if text.len() <= MAX_SUMMARY {
+        text.into()
+    } else {
+        // Conclusions sit at either end, so keep both.
+        let (head, tail) = (scrub::head(text, 4000), scrub::tail(text, 1500));
+        let cut = text.len() - head.len() - tail.len();
+        format!("{head}\n[… {cut} bytes omitted; read the full result …]\n{tail}")
+    };
+    run.findings = FINDING
+        .captures_iter(text)
+        .take(50)
+        .map(|c| Finding {
+            severity: c[1].to_lowercase(),
+            text: c[2].trim().into(),
+        })
+        .collect();
+    let cwd = Path::new(&run.cwd);
+    run.evidence.clear();
+    for place in PLACE.find_iter(text).map(|m| m.as_str()) {
+        let (path, _) = place.rsplit_once(':').unwrap_or((place, ""));
+        // Only places that exist count as evidence.
+        if run.evidence.len() < 20
+            && !run.evidence.iter().any(|e| e == place)
+            && cwd.join(path).is_file()
+        {
+            run.evidence.push(place.into());
+        }
+    }
+}
