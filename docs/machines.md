@@ -74,7 +74,9 @@ that. It never starts it again, here or on another machine.
 
 ## Slurm
 
-This needs Slurm 20.02 or newer. A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its options
+OMS was tried with Slurm 21.08, 23.11 and 24.11; before 20.02 `squeue` lacks a field it needs.
+
+A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its options
 (`#SBATCH` lines too), compares it with `[machines.NAME.submit]`, and then releases it. One
 over a limit is cancelled before it starts, with the reason. That, and a job that
 `--clusters` sent to another cluster, is all OMS cancels without being asked; a job that

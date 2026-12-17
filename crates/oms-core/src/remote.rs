@@ -801,8 +801,10 @@ async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading<Found>> {
     let name = cache::name("machine", &[link.name]);
     let reading = cache::shared(link.store, &name, now, |_, old| old < age, read).await?;
     if let Some(found) = reading.value.as_ref().filter(|_| reading.error.is_none()) {
-        // Only records older than the reading learn from it.
-        for mut record in live().filter(|r| r.seen_at < reading.observed_at) {
+        // Only records older than the reading learn from it. One that was asked for just
+        // now began after the record was written, also within the same second.
+        let until = reading.observed_at + i64::from(now);
+        for mut record in live().filter(|r| r.seen_at < until) {
             if learn(&mut record, found) {
                 record.seen_at = reading.observed_at;
                 save(link.store, &record)?;
@@ -969,6 +971,19 @@ async fn outlast(
     };
     let _ = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await;
     Ok(())
+}
+
+/// The record as it stands now: one look if it may still run.
+pub async fn now(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
+    let record = load(store, id)?;
+    if record.live() {
+        let machine = machines::known(cfg, &record.machine)?;
+        let reading = look(&Link::new(store, &record.machine, machine), true, 0).await?;
+        if let Some(error) = reading.error {
+            return Err(error);
+        }
+    }
+    load(store, id)
 }
 
 /// Follows a command that was started before, from the first byte of its output. Of

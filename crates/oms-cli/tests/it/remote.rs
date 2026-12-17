@@ -640,6 +640,43 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         "{done:?}"
     );
     assert_eq!(rig.json(&["machines"])["running"], serde_json::json!([]));
+
+    // A number from a job that went well, with the code it ran on. The queue's login
+    // node and waiting time are no part of it.
+    let sent = rig.cli(&[
+        "on",
+        "lab",
+        "--submit",
+        "--",
+        "--gpus=2",
+        "--time=1:00:00",
+        "b.sh",
+    ]);
+    let text = out(&sent);
+    let id = text.split("attach ").nth(1).unwrap();
+    let id = id.split('`').next().unwrap();
+    let file = rig.home.join("far/slurm/102");
+    let tree = fs::read_to_string(file).unwrap();
+    let log = Path::new(tree.lines().last().unwrap()).join("slurm-102.out");
+    fs::write(log, "throughput: 12.5\n").unwrap();
+    set(&rig, "102", 1, "COMPLETED");
+    let bench = ["bench", "speed", "--metric", "throughput", "--from", id];
+    let read = rig.cli(&bench);
+    assert!(
+        read.status.success() && err(&read).contains("speed 12.5 at"),
+        "{read:?}"
+    );
+    let kept = rig.json(&["bench", "speed"]);
+    let kept = &kept[0];
+    let of_job = (
+        &kept["job"],
+        &kept["gpus"],
+        &kept["secs"],
+        &kept["computer"],
+    );
+    let want = (json!("102"), json!(2), json!(5), Value::Null);
+    assert_eq!(of_job, (&want.0, &want.1, &want.2, &want.3), "{kept}");
+
     let look = rig.cli(&["machines", "lab"]);
     assert!(
         out(&look).contains("gpu: 2 nodes, 3 of 8 a100 GPUs not in use, limit 1-00:00:00"),

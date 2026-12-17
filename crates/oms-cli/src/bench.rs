@@ -180,12 +180,12 @@ async fn elsewhere(
             before.project
         )));
     }
-    if before.live() {
+    let cfg = Config::load(paths)?;
+    if remote::now(store, &cfg, id).await?.live() {
         return Err(Failure::invalid(format!(
             "{id} has not ended; `oms-v2 attach {id}` waits for it"
         )));
     }
-    let cfg = Config::load(paths)?;
     let mut tail = Tail::default();
     let mut on = |event: Event| match event {
         Event::Output(bytes) => tail.push(bytes),
