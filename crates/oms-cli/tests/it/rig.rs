@@ -258,7 +258,7 @@ impl Drop for Client {
     }
 }
 
-pub fn eventually(what: &str, test: impl Fn() -> bool) {
+pub fn eventually(what: &str, mut test: impl FnMut() -> bool) {
     let until = Instant::now() + Duration::from_secs(15);
     while !test() {
         assert!(Instant::now() < until, "timed out: {what}");

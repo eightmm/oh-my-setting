@@ -113,9 +113,11 @@ run("commands go on over /new, and an end in between reaches the session that as
 	assert.equal(r.messages[0]?.message.details.run.exit_code, 4);
 
 	// A session that is left before its message is due still gets it, but no turn.
+	const before = r.status.length;
 	const last = await start(r, "echo over; exit 3");
-	await until("its start", () => r.status.at(-1)?.startsWith("oms echo") === true);
-	await until("its end", () => r.status.at(-1) === undefined);
+	// Start and end can both pass between two looks.
+	const shown = () => r.status.slice(before).some((s) => s?.startsWith("oms echo"));
+	await until("its start and end", () => shown() && r.status.at(-1) === undefined);
 	await r.replace("new", "session-2");
 	assert.equal(r.messages[1]?.message.details.run.id, last);
 	assert.deepEqual(r.messages[1]?.options, { triggerTurn: false });
