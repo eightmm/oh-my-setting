@@ -211,8 +211,12 @@ impl Manager {
             if run.action == Action::Job {
                 self.conclude(&mut run);
             } else if run.summary.is_empty() {
-                let (text, _) = self.store.transcript(&run.id, None, store::PAGE)?;
-                run.summary = scrub::tail(&text, 1500).to_string();
+                match self.store.transcript(&run.id, None, store::PAGE) {
+                    Ok((text, _)) => run.summary = scrub::tail(&text, 1500).to_string(),
+                    Err(e) => run
+                        .route
+                        .push(format!("could not read the recovery transcript: {e}")),
+                }
             }
             self.store.save(&run)?;
         }
