@@ -59,6 +59,11 @@ impl Job {
             _ => Phase::Unknown,
         }
     }
+    /// Whether it still waits for whoever submitted it on hold.
+    pub fn held(&self) -> bool {
+        let held = self.reason.as_ref().is_none_or(|r| r.contains("Held"));
+        self.state == "PENDING" && held
+    }
     pub fn live(&self) -> bool {
         matches!(self.phase(), Phase::Running | Phase::Waiting)
     }

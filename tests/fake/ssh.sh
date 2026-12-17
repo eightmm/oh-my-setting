@@ -28,5 +28,7 @@ if [ -f "$home/far.cut" ]; then
 	echo "client_loop: send disconnect: Broken pipe" >&2
 	exit 255
 fi
+# A login file there that reads its input.
+[ ! -f "$home/far.eats" ] || head -c "$(cat "$home/far.eats")" >/dev/null
 case $* in git-receive-pack*) ;; *) echo "Welcome to far" ;; esac
 exec sh -c "$*"

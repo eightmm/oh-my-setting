@@ -33,21 +33,28 @@ prepare() {
 		cd "$tree" 2>/dev/null || no "there is no directory $tree"
 		tree=$PWD changed=0
 		rev=$(git rev-parse HEAD 2>/dev/null) || rev=-
-		[ "$rev" = - ] || changed=$(git status --porcelain 2>/dev/null | wc -l)
+		[ "$rev" = - ] || changed=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain 2>/dev/null | wc -l)
 		return
 	fi
 	command -v git >/dev/null || no "git is not installed there"
 	repo=$home/repo.git
 	(umask 077 && mkdir -p "$home/trees") && exec 9>"$home/lock" || no "cannot write to $home"
-	# Two starts at once would make the same repository and the same directory.
-	! command -v flock >/dev/null || flock -w 900 9 || no "another start is still preparing its copy"
+	# Two starts at once would make the same repository and the same directory. Some
+	# file systems have no locks (Lustre by default); only 1 says that another has it.
+	if command -v flock >/dev/null; then
+		flock -w 5 9 2>/dev/null
+		[ $? != 1 ] || {
+			say note "waits for another start that prepares its copy"
+			flock -w 900 9
+			[ $? != 1 ] || no "another start is still preparing its copy"
+		}
+	fi
 	if ! git -C "$repo" cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
 		words=$(git init -q --bare "$repo" 2>&1 && git -C "$repo" config receive.shallowUpdate true 2>&1) ||
 			no "cannot make $repo: $words"
 		say need "$repo"
 		exit 0
 	fi
-	export GIT_LFS_SKIP_SMUDGE=1
 	at=1
 	tree=$home/trees/${COMMIT:0:12}
 	while [ -e "$tree" ] && ! clean "$tree"; do
@@ -55,7 +62,7 @@ prepare() {
 		tree=$home/trees/${COMMIT:0:12}-$at
 	done
 	# -f: whoever deleted a copy by hand did not tell Git.
-	[ -e "$tree" ] || words=$(git -C "$repo" worktree add -f -q --detach "$tree" "$COMMIT" 2>&1) ||
+	[ -e "$tree" ] || words=$(GIT_LFS_SKIP_SMUDGE=1 git -C "$repo" worktree add -f -q --detach "$tree" "$COMMIT" 2>&1) ||
 		no "cannot make a working copy in $home/trees: $(printf '%s' "$words" | tail -n 3 | tr '\n' ' ')"
 	exec 9>&-
 	rev=$COMMIT changed=0
@@ -123,10 +130,11 @@ end() { kill "-$1" $(members) 2>/dev/null; }
 # Nothing of it is alive and it left no exit code. On another login node of the
 # same cluster nobody can tell.
 elsewhere() { [ "$(cat "$run/host" 2>/dev/null)" != "$me" ]; }
+# The same machine, started anew.
+anew() { elsewhere && [ "$(cut -d' ' -f1 "$run/host" 2>/dev/null)" = "${me%% *}" ]; }
 lost() {
 	if elsewhere; then
-		# The same machine, started anew.
-		[ "$(cut -d' ' -f1 "$run/host" 2>/dev/null)" = "${me%% *}" ] || return 1
+		anew || return 1
 	elif ! group; then
 		[ $((SECONDS - began)) -gt 20 ] || return 1
 	elif alive; then
@@ -173,12 +181,25 @@ refuse() {
 	say refused "$*"
 }
 
-# One answer of Slurm: rows of fields that end with the byte 0x1f, and the words of
-# a program that failed. Settings of the login that filter or reformat stay out.
+# One answer of Slurm: rows of fields that end with the byte 0x1f, or the words of
+# a program that failed. It is found as `sbatch` is, by the login files and `setup`.
+# What those print, and their settings that filter or reformat, stay out.
 quiet() {
-	unset SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
-	export SLURM_TIME_FORMAT=%s
-	timeout 40 "$@" 2>&1
+	local all code
+	all=$(timeout 60 bash -lc "$SETUP"'
+		unset SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
+		export SLURM_TIME_FORMAT=%s
+		printf "\036"
+		exec "$@"' oms "$@" 2>&1)
+	code=$?
+	case $all in
+	*$'\036'*) printf '%s' "${all#*$'\036'}" ;;
+	*)
+		printf '%s' "${all:-$unreached}"
+		code=1
+		;;
+	esac
+	return $code
 }
 fields() {
 	local all='' name
@@ -199,9 +220,14 @@ queue() {
 		case $'\n'$rows in *$'\n'"$id"$'\x1f'*) ;; *) gone=$gone,$id ;; esac
 	done
 	[ -n "$gone" ] || return 0
-	rows=$(quiet sacct -X -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
-		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,ExitCode,WorkDir,JobName)
-	say history
+	if rows=$(quiet sacct -X -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
+		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,ExitCode,WorkDir,JobName); then
+		say history
+	else
+		# Out of reach, it cannot say that a job is forgotten. Switched off, it never will.
+		case $rows in *"storage is disabled"*) return 0 ;; esac
+		say blind
+	fi
 	printf '%s\n' "$rows"
 	return 0
 }
@@ -225,16 +251,28 @@ submit)
 	echo $$ >"$run/trying" && [ -s "$run/trying" ] || no "cannot write to $run"
 	answer=$(timeout 60 bash -l "$run/job" 2>"$run/out")
 	code=$?
-	id=$(printf '%s\n' "$answer" | sed -n '/^[0-9][0-9]*\(;.*\)\{0,1\}$/p' | tail -n 1)
+	# Before that byte come the login files and `setup`, which may print numbers too.
+	case $code$answer in
+	0*$'\036'* | 124*$'\036'*) id=${answer##*$'\036'} ;;
+	*) id= ;;
+	esac
+	answer=${answer//$'\036'/}
+	id=$(printf '%s\n' "$id" | sed -n '/^[0-9][0-9]*\(;.*\)\{0,1\}$/p' | tail -n 1)
 	words=$(printf '%s\n' "$answer" | cat - "$run/out" | tail -n 5 | tr '\n' ' ')
 	[ -e "$run/began" ] || {
 		refuse "$unreached"
 		exit 0
 	}
+	# In a federation every answer names the cluster, also this one.
+	case $id in *\;*)
+		own=$(quiet scontrol show config | sed -n 's/^ClusterName *= *//p')
+		[ "${id#*;}" != "$own" ] || id=${id%%;*}
+		;;
+	esac
 	case $id in
 	*\;*)
 		# Its number means nothing to the cluster that is asked about it from now on.
-		scancel -M "${id#*;}" "${id%%;*}" >"$run/out" 2>&1 && words= || words="; scancel failed: $(cat "$run/out")"
+		quiet scancel -M "${id#*;}" "${id%%;*}" >"$run/out" && words= || words="; scancel failed: $(cat "$run/out")"
 		refuse "job ${id%%;*} went to another cluster, ${id#*;}, and was cancelled there$words"
 		;;
 	'')
@@ -257,7 +295,7 @@ submitted)
 		say job "$(cat "$run/slurm")"
 	elif [ -s "$run/refused" ]; then
 		say refused "$(cat "$run/refused")"
-	elif elsewhere || [ ! -s "$run/trying" ] || kill -0 "$(cat "$run/trying")" 2>/dev/null; then
+	elif ! anew && { elsewhere || [ ! -s "$run/trying" ] || kill -0 "$(cat "$run/trying")" 2>/dev/null; }; then
 		no "it is only just being submitted"
 	else
 		say lost

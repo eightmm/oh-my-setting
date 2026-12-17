@@ -222,6 +222,11 @@ impl Marked {
 }
 
 /// How one connection ended.
+/// What the login shell there is told. A login file that reads its input would take the
+/// start of the script, and the rest might still mean something: then nothing runs.
+const SHELL: &str = "exec bash --norc -c 'read -r l; [ \"$l\" = oms ] && exec bash --norc -s; \
+                     echo \"a login file there reads what is meant for OMS\" >&2'";
+
 #[derive(Debug, PartialEq)]
 enum Contact {
     /// The script said its last word.
@@ -275,7 +280,9 @@ impl<'a> Link<'a> {
         bytes: &mut (dyn FnMut(&[u8]) -> bool + Send),
     ) -> Result<Contact> {
         let mark = format!("oms-v2-{:016x}", fresh());
-        let mut text = format!("MARK={mark}\nROOT={}\n", sh(&self.machine.root));
+        let root = sh(&self.machine.root);
+        let setup = sh(self.machine.setup.as_deref().unwrap_or_default());
+        let mut text = format!("MARK={mark}\nROOT={root}\nSETUP={setup}\n");
         for (name, value) in vars {
             text += &format!("{name}={}\n", sh(value));
         }
@@ -284,10 +291,10 @@ impl<'a> Link<'a> {
         // Any login shell reads the one word of this. The script itself comes as input: on
         // a command line every user there could read it. It is a function so that nothing
         // of it runs before all of it has arrived, and nothing in it can read the rest.
-        let text = format!("main() {{\n{text}\n}}\nmain </dev/null\nexit\n");
+        let text = format!("oms\nmain() {{\n{text}\n}}\nmain </dev/null\nexit\n");
         let host = self.machine.host(self.name);
         let args = OPTIONS.iter().copied();
-        let args = args.chain(["--", host, "exec bash -s"]);
+        let args = args.chain(["--", host, SHELL]);
         let spec = Spec {
             program: "ssh".into(),
             args: args.map(OsString::from).collect(),
@@ -591,7 +598,10 @@ pub async fn start(
             let account = limits.account.as_ref();
             let account = account.map(|a| format!("--account={} ", sh(a)));
             let account = account.unwrap_or_default();
-            format!("sbatch --parsable --hold {account}{}", asked.command)
+            format!(
+                "printf '\\036'; sbatch --parsable --hold {account}{}",
+                asked.command
+            )
         }
         _ => asked.command.into(),
     };
@@ -657,8 +667,25 @@ async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -> Result<()
     let ours: Vec<_> = ours
         .filter_map(|r| r.slurm.as_ref()?.job.as_ref())
         .collect();
+    // With what that look found out about this one.
+    *record = load(link.store, &record.id)?;
     let slurm = record.slurm.get_or_insert_default();
     let job = slurm.job.clone().unwrap_or_default();
+    let mut rows = seen.jobs.iter().filter(|j| j.id == job).peekable();
+    if rows.peek().is_none() {
+        return Err(Failure::new(
+            FailureKind::TransportError,
+            format!(
+                "{} is on hold: Slurm does not show job {job}, so nobody could check it",
+                record.id
+            ),
+        ));
+    }
+    // Somebody let it go, or the answer to that was lost: it may run, and is left alone.
+    if rows.any(|row| !row.held()) {
+        slurm.held = false;
+        return save(link.store, record);
+    }
     let jobs = seen
         .jobs
         .iter()
@@ -713,6 +740,8 @@ struct Found {
     jobs: Vec<Job>,
     /// Lines of the queue that nobody can read.
     odd: usize,
+    /// The accounting did not answer, so a job that is missing may well have ended.
+    blind: bool,
 }
 
 /// One connection for all that lives on a machine, shared by every session. A
@@ -743,6 +772,7 @@ async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading<Found>> {
         let texts = Mutex::new(vec![Vec::new()]);
         let mut said = |line: &str| match word(line) {
             Word::Run(id, code) => found.runs.push((id, code)),
+            Word::Other if line == "blind" => found.blind = true,
             Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
             other => ended = Some(other),
         };
@@ -793,6 +823,10 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     };
     let Some(job) = &slurm.job else { return false };
     let rows: Vec<_> = found.jobs.iter().filter(|j| j.id == *job).collect();
+    if rows.is_empty() && found.blind {
+        slurm.state = "out of the queue; the accounting does not answer".into();
+        return true;
+    }
     let mut states = std::collections::BTreeMap::new();
     for row in &rows {
         *states.entry((row.phase(), &*row.state)).or_insert(0u64) += row.tasks();
@@ -1067,6 +1101,8 @@ enum Word {
     No(String),
     /// Slurm did not take the job.
     Not(String),
+    /// For whoever waits.
+    Note(String),
     /// The number Slurm gave.
     Job(String),
     /// How a command ended that nobody follows.
@@ -1089,6 +1125,7 @@ fn word(line: &str) -> Word {
         "never" => Word::Never,
         "no" => Word::No(rest.into()),
         "refused" => Word::Not(rest.into()),
+        "note" => Word::Note(rest.into()),
         "job" => Word::Job(rest.trim().into()),
         "run" => {
             let (id, code) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -1129,6 +1166,7 @@ async fn follow(
     let (mut start, mut from, mut sent) = (first.is_some(), 0u64, false);
     let (mut pause, mut quiet) = (Duration::from_secs(2), None::<Instant>);
     let (mut tries, mut unsent) = (0, None);
+    let mut known = first.is_none();
     loop {
         let at = from.to_string();
         let mut vars = vec![
@@ -1169,6 +1207,7 @@ async fn follow(
                         met = Some(known);
                     }
                     Word::Other => {}
+                    Word::Note(text) => (events.lock().unwrap())(Event::Note(text)),
                     other => last = Some(other),
                 },
                 &mut |bytes| {
@@ -1178,8 +1217,9 @@ async fn follow(
                 },
             )
             .await?;
-        if let Some(known) = met {
-            *record = known;
+        if let Some(now) = met {
+            *record = now;
+            known = true;
             (start, quiet, tries, pause) = (false, None, 0, Duration::from_secs(2));
         }
         record.seen_at = crate::now();
@@ -1237,7 +1277,12 @@ async fn follow(
                 record.progress = Progress::Never;
                 return Err(Failure::new(FailureKind::TransportError, why));
             }
-            (Contact::Refused(State::LoginRequired, why) | Contact::Broke(why, false), _) => {
+            // Of a command that is known to run, a machine that restarts is waited for.
+            (Contact::Broke(why, false), _) if !known => {
+                tries += 1;
+                why
+            }
+            (Contact::Refused(State::LoginRequired, why), _) => {
                 tries += 1;
                 why
             }

@@ -263,6 +263,21 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
     other.kill().unwrap();
     other.wait().unwrap();
 
+    // A file system without locks, and a login file that eats the start of the script.
+    let flock = rig.home.join("far/bin/flock");
+    rig.put("far/bin/flock", "#!/bin/sh\nexit 69\n");
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(&flock, mode).unwrap();
+    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    rig.put("far.eats", "30");
+    let eaten = rig.cli(&["on", "lab", "--", "echo x >> ~/eaten"]);
+    assert!(
+        err(&eaten).contains("reads what is meant for OMS"),
+        "{eaten:?}"
+    );
+    assert_eq!(rig.read("far/eaten"), "");
+    fs::remove_file(rig.home.join("far.eats")).unwrap();
+
     // Login files that end the shell, or start another one, are no success.
     rig.put("far/.bash_profile", "exit 0\n");
     let unreached = rig.cli(&["on", "lab", "--", "echo hi"]);
@@ -363,10 +378,13 @@ fn only_machines_that_may_be_used_are_reached() {
 fn cluster(rig: &Rig) {
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/slurm.sh");
     let fake = fs::canonicalize(fake).unwrap();
-    fs::create_dir_all(rig.home.join("far/bin")).unwrap();
+    // Only a login shell finds them, and its files say things too.
+    let profile = "PATH=$HOME/modules:$PATH\nexport SQUEUE_FORMAT=%i\necho 101\n";
+    rig.put("far/.bash_profile", profile);
+    fs::create_dir_all(rig.home.join("far/modules")).unwrap();
     fs::create_dir_all(rig.home.join("far/slurm")).unwrap();
     for name in ["sbatch", "squeue", "sacct", "scancel", "scontrol", "sinfo"] {
-        symlink(&fake, rig.home.join("far/bin").join(name)).unwrap();
+        symlink(&fake, rig.home.join("far/modules").join(name)).unwrap();
     }
     rig.config(
         "[machines.lab]\nscheduler = \"slurm\"\n[machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n\
@@ -438,6 +456,8 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
         text.contains("no such partition") && !text.contains("looking again"),
         "{text}"
     );
+    // The number that the login files print is the first job, which nobody touched.
+    assert!(!rig.read("far/slurm/calls").contains("scancel 101"));
     let slow = submit(&["--", "--slow", "job.sh"]);
     assert!(
         err(&slow).contains("see with squeue whether it is there"),
@@ -496,6 +516,26 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
     });
     wait.kill().unwrap();
     wait.wait().unwrap();
+
+    // Released meanwhile by the user, it runs. A check that comes late ends nothing.
+    rig.put("far/slurm/fail.squeue", "no answer\n");
+    let held = submit(&["--", "--time=3:59:00", "late.sh"]);
+    assert!(err(&held).contains("is on hold"), "{held:?}");
+    fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    let records = rig.json(&["machines"])["running"].clone();
+    let mut records = records.as_array().unwrap().iter();
+    let record = records.find(|r| r["slurm"]["held"] == true).unwrap();
+    let job = record["slurm"]["job"].as_str().unwrap();
+    set(&rig, job, 1, "COMPLETED");
+    let (text, strict) = (rig.read(".config/oms-v2/config.toml"), "max_hours = 1");
+    rig.config(&text.replace("max_hours = 4", strict));
+    rig.put(&format!("far/slurm/{job}.gone"), "");
+    let late = rig.cli(&["attach", record["id"].as_str().unwrap()]);
+    assert_eq!(late.status.code(), Some(0), "{late:?}");
+    assert!(
+        !rig.read("far/slurm/calls")
+            .contains(&format!("scancel {job}"))
+    );
 
     // Another way to Slurm, another account, and a machine whose time is over.
     let words = ["on", "lab", "--", "cd x && sbatch job.sh"];
@@ -580,8 +620,18 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     set(&rig, "101", 5, "3:0");
     rig.put("far/slurm/101.gone", "");
     fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    // Gone from the queue while the accounting is down: nobody knows how it ended.
+    rig.put("far/slurm/fail.sacct", "sacct: error: Connection refused\n");
     first.kill().unwrap();
     first.wait().unwrap();
+    let mut blind = wait();
+    let before = looks();
+    eventually("it looks often", || looks() > before + 4);
+    blind.kill().unwrap();
+    blind.wait().unwrap();
+    let state = job()["state"].clone();
+    assert!(state.as_str().unwrap().contains("accounting"), "{state}");
+    fs::remove_file(rig.home.join("far/slurm/fail.sacct")).unwrap();
     let done = wait().wait_with_output().unwrap();
     assert_eq!(done.status.code(), Some(3), "{done:?}");
     assert!(

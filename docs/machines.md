@@ -16,7 +16,7 @@ scheduler = "slurm"
 root = "~"                        # OMS keeps its copies in ROOT/.oms-v2
 data = "~/data"                   # becomes $OMS_DATA of every command
 scratch = "/scratch/me"           # becomes $OMS_SCRATCH
-setup = "module load cuda"        # runs before every command
+setup = "module load cuda"        # runs before every command, also Slurm's
 tailscale = "lab"                 # its name there, to show whether it is online
 notes = "A100s; long queue on weekdays"
 until = "2027-03-31"              # nothing new is started after this day
@@ -76,10 +76,12 @@ that. It never starts it again, here or on another machine.
 
 A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its options
 (`#SBATCH` lines too), compares it with `[machines.NAME.submit]`, and then releases it. One
-over a limit is cancelled before it starts, with the reason; together with a job that `--clusters`
-sent to another cluster, that is the only thing OMS cancels without being asked. If nobody can check, it stays on hold and `attach`
-checks again. The same command on the same code is not submitted twice while the first one
-waits or runs, unless you add `--again`.
+over a limit is cancelled before it starts, with the reason. That, and a job that
+`--clusters` sent to another cluster, is all OMS cancels without being asked; a job that
+somebody has released meanwhile is left alone. If nobody can check it, a job stays on hold
+and `attach` checks again. The same command on the same code is not submitted twice while
+the first one waits or runs, unless you add `--again`. Of a heterogeneous job (`:` between
+its parts) only the first part is compared, so do not submit those this way.
 
 These limits stop mistakes. They are no wall: whoever may run commands as you can run
 `sbatch` as well. `on` without `--submit` refuses commands that name `sbatch`, `srun` or
@@ -88,7 +90,7 @@ These limits stop mistakes. They are no wall: whoever may run commands as you ca
 OMS looks at its jobs with one connection and one `squeue` per cluster, at most every two minutes
 while any of them lives, once for all sessions, and not at all otherwise. A job `squeue`
 has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
-failed. Whether a waiting job starts soon is up to Slurm: OMS shows its reason and no guess.
+failed, and while the accounting is out of reach it stays open. Whether a waiting job starts soon is up to Slurm: OMS shows its reason and no guess.
 
 Where something runs decides how long it lives:
 
