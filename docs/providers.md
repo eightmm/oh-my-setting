@@ -155,3 +155,20 @@ deny_providers = ["agy", "kiro"]    # or one login of Pi: "pi/xai"
 Files in nested directories add to it and cannot take anything back. `codex` and
 `agy` also cover the same vendor's login in Pi. An unknown name or a file that
 cannot be read refuses every run there, so a typo does not open the project.
+
+## Advisor
+
+`/oms advisor MODE` applies to the Pi session. The files before and after a turn
+are compared, so edits by a shell command, a formatter, a generator or Git count,
+and work that was already there does not.
+
+- `off`: the default.
+- `manual`: says when a change is worth a review. `/oms advisor now` asks for one.
+- `smart`: reviews code when a check failed on the way, the request mentions a
+  review, at least 3 code files or 30 lines changed. Prose, lock files and layout
+  do not count. It cannot tell that a short change is numerically delicate; use
+  `now` for that.
+- `always`: reviews every turn that changed a file.
+
+The same change is reviewed once. Advice waits for your next prompt and starts no
+turn of its own, so it cannot trigger another review.

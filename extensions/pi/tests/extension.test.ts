@@ -126,27 +126,55 @@ run("commands answer without a TUI", async (r) => {
 	assert.deepEqual(r.calls(), []);
 });
 
-run("the advisor is off until asked for and speaks only about real findings", async (r) => {
-	const turn = async (prompt: string) => {
+run("the advisor looks at what a turn changed, however it was changed", async (r) => {
+	const file = (name: string, lines: number, text = "x = 1\n") => writeFileSync(join(r.repo, name), text.repeat(lines));
+	const turn = async (prompt: string, work: () => void) => {
 		await r.emit("before_agent_start", { prompt, messageType: "user" });
-		await r.emit("tool_result", { toolName: "edit", isError: false });
+		work();
 		await r.emit("agent_settled");
 	};
-	await turn("change it");
-	assert.deepEqual(r.calls(), []);
-	await r.command("advisor on");
-	await r.emit("agent_settled");
-	assert.deepEqual(r.calls(), [], "no edit, no review");
-	await turn("change it");
+	const sent = () => readFileSync(join(r.home, "task.claude"), "utf8");
+	file("mine.py", 50, "before = 1\n");
+	await turn("change it", () => file("big.py", 40));
+	assert.deepEqual(r.calls(), [], "off by default");
+
+	await r.command("advisor smart");
+	await turn("nothing", () => {});
+	await turn("docs", () => file("README.md", 90));
+	await turn("typo", () => file("small.py", 2));
+	await turn("format", () => file("big.py", 40, "x  =  1\n\n"));
+	assert.deepEqual(r.calls(), [], "small, prose or layout only");
+	await turn("write the solver", () => file("solver.py", 40, "solve = 2\n"));
 	await until("advice", () => r.messages.length > 0);
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
-	assert.match(readFileSync(join(r.home, "task.claude"), "utf8"), /Review the uncommitted changes[^]*change it/);
-	await turn("again FAKE=clean");
-	await until("second review", () => r.status.at(-1) === undefined && r.calls().length === 2);
-	assert.equal(r.messages.length, 1, "nothing to say, nothing said");
-	await turn("third FAKE=crash");
+	assert.match(sent(), /write the solver[^]*\+solve = 2/);
+	assert.doesNotMatch(sent(), /before = 1/, "earlier work is not part of it");
+
+	// Back and forth again: the same change is not paid for twice.
+	await turn("undo", () => rmSync(join(r.repo, "solver.py")));
+	await until("second review", () => r.messages.length === 2);
+	await turn("redo", () => file("solver.py", 40, "solve = 2\n"));
+	assert.equal(r.calls().length, 2);
+
+	await r.emit("before_agent_start", { prompt: "fix it", messageType: "user" });
+	await r.emit("tool_result", { toolName: "bash", input: { command: "cargo test" }, isError: true });
+	file("small.py", 3);
+	await r.emit("agent_settled");
+	await until("a review after a failed check", () => r.messages.length === 3);
+
+	await r.command("advisor manual");
+	await turn("more FAKE=clean", () => file("other.py", 31));
+	assert.match(r.notes.at(-1) ?? "", /Worth a review: 31 lines.*advisor now/);
+	assert.equal(r.calls().length, 3);
+	await r.command("advisor now");
+	await until("the end of it", () => r.status.at(-1) === undefined && r.calls().length === 4);
+	assert.match(sent(), /more FAKE=clean/);
+	assert.equal(r.messages.length, 3, "nothing to say, nothing said");
+
+	await r.command("advisor always");
+	await turn("third FAKE=crash", () => file("small.py", 4));
 	await until("a word about the failure", () => r.notes.some((n) => /Advisor: no review/.test(n)));
-	assert.equal(r.messages.length, 1);
+	assert.equal(r.messages.length, 3);
 });
 
 run("a worker cannot pass its text off as the user's or as OMS's", async (r) => {

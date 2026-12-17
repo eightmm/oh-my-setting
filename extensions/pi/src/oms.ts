@@ -3,6 +3,7 @@
 import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { Advisor, MODES, type Mode } from "./advisor.ts";
 import { Core, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
@@ -33,6 +34,13 @@ interface Kept {
 const KEPT = Symbol.for("oms-v2.kept");
 const shelf = globalThis as { [KEPT]?: Kept };
 
+const ADVISOR: Record<Mode, string> = {
+	off: "no reviews.",
+	manual: "says when a change is worth a review; /oms advisor now asks for one.",
+	smart: "another model reviews larger code changes, on its subscription.",
+	always: "another model reviews every turn that changes files, on its subscription.",
+};
+
 const text = (body: string, run?: Run): AgentToolResult<{ run?: Run }> => ({
 	content: [{ type: "text", text: body }],
 	details: run ? { run } : {},
@@ -52,7 +60,7 @@ export default function oms(pi: ExtensionAPI): void {
 	let usage: Usage | undefined;
 	let usageTimer: NodeJS.Timeout | undefined;
 	let redraw = () => {};
-	let advisor = { on: false, edited: false, prompt: "" };
+	const advisor = new Advisor();
 
 	const listener: CoreOptions = {
 		onNotice: receive,
@@ -214,7 +222,7 @@ export default function oms(pi: ExtensionAPI): void {
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy and return a patch" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now; the result arrives as a message" })),
 			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on" })),
-			base: Type.Optional(Type.String({ description: "review: commit or branch to compare with" })),
+			base: Type.Optional(Type.String({ description: "review: commit or branch to compare with, or A..B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 		}),
 		executionMode: "parallel",
@@ -340,9 +348,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, usage on|off, advisor on|off",
+		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, usage on|off, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "usage on", "usage off", "advisor on", "advisor off"]
+			["agents", "quota", "models", "doctor", "cancel", "usage on", "usage off", "advisor now", ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -352,18 +360,16 @@ export default function oms(pi: ExtensionAPI): void {
 					await core.call("agent.cancel", { id: value });
 				} else if (verb === "usage" && (value === "on" || value === "off")) {
 					if (ctx.mode === "tui") showUsage(ctx, value === "on");
-				} else if (verb === "advisor" && (value === "on" || value === "off")) {
-					advisor = { on: value === "on", edited: false, prompt: "" };
-					ctx.ui.notify(
-						advisor.on
-							? "Advisor on: after each turn that edits files, another model reviews the diff on its subscription."
-							: "Advisor off.",
-						"info",
-					);
+				} else if (verb === "advisor" && value === "now") {
+					context = ctx;
+					await advise(ctx, advisor.last);
+				} else if (verb === "advisor" && MODES.includes(value as Mode)) {
+					advisor.set(value as Mode);
+					ctx.ui.notify(`Advisor ${value}: ${ADVISOR[value as Mode]}`, "info");
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
 					if (TABS.includes(tab as Tab)) await open(ctx, tab as Tab);
-					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, usage on|off, advisor on|off`, "warning");
+					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, usage on|off, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -387,22 +393,30 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.on("model_select", () => {
 		if (usage) void loadUsage();
 	});
-	pi.on("before_agent_start", (event) => {
-		if (advisor.on && event.messageType !== "custom") advisor.prompt = event.prompt;
-	});
-	pi.on("tool_result", (event) => {
-		if (advisor.on && !event.isError && (event.toolName === "edit" || event.toolName === "write")) advisor.edited = true;
-	});
+	const look = (ctx: ExtensionContext) => (since?: string) =>
+		core.call("workspace.changes", { cwd: ctx.cwd, ...(since ? { since } : {}) });
+
+	/** Asks for a review whose result waits for the next prompt. It starts no turn, so it cannot repeat itself. */
+	async function advise(ctx: ExtensionContext, range?: string): Promise<void> {
+		const what = range ? "the changes attached below, made" : "the uncommitted changes, made";
+		const task = `Review ${what} for this request. Report only defects that matter; if there are none, answer NO FINDINGS.\n\n${advisor.prompt}`;
+		const { run, duplicate } = await start({ ...base(ctx), action: "review", task, ...(range ? { base: range } : {}) });
+		if (!duplicate) announce(run.id, "advice");
+	}
+
+	const troubled = (ctx: ExtensionContext) => (error: Error) => ctx.ui.notify(`Advisor: ${error.message}`, "warning");
+	pi.on("before_agent_start", (event, ctx) =>
+		advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx)),
+	);
+	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError));
 	pi.on("agent_settled", async (_event, ctx) => {
 		if (usage) void loadUsage();
-		if (!advisor.on || !advisor.edited) return;
-		advisor.edited = false;
 		try {
-			const task = `Review the uncommitted changes made for this request. Report only defects that matter; if there are none, answer NO FINDINGS.\n\n${advisor.prompt}`;
-			const { run, duplicate } = await start({ ...base(ctx), action: "review", task });
-			if (!duplicate) announce(run.id, "advice");
+			const found = await advisor.settle(look(ctx));
+			if (found?.run) await advise(ctx, found.base);
+			else if (found) ctx.ui.notify(`Worth a review: ${found.why}. /oms advisor now asks another model.`, "info");
 		} catch (error) {
-			ctx.ui.notify(`Advisor: ${(error as Error).message}`, "warning");
+			troubled(ctx)(error as Error);
 		}
 	});
 	pi.on("session_shutdown", async (event) => {

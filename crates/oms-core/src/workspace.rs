@@ -4,6 +4,7 @@ use crate::{
     process::{self, Spec},
     types::{Failure, FailureKind, Result},
 };
+use serde::Serialize;
 use std::{
     ffi::OsString,
     os::unix::ffi::OsStringExt,
@@ -85,7 +86,8 @@ pub async fn root(cwd: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(out.trim_end()))
 }
 
-/// The uncommitted change of a repository, for a reviewer that has no shell.
+/// The change under review, for a reviewer that has no shell: what is not
+/// committed, everything since a commit or branch, or `A..B`.
 pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
     let Some(root) = root(cwd).await else {
         return match base {
@@ -93,7 +95,14 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
             None => Ok(None),
         };
     };
+    let mut upto = None;
     let from = match base {
+        // Two fixed states, such as before and after a turn.
+        Some(range) if range.contains("..") => {
+            let (a, b) = range.split_once("..").unwrap_or_default();
+            upto = Some(tree(&root, b).await?);
+            tree(&root, a).await?
+        }
         Some(base) => {
             let commit = format!("{base}^{{commit}}");
             let args = ["rev-parse", "--verify", "-q", "--end-of-options", &commit];
@@ -110,15 +119,19 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
             if head.is_ok() { "HEAD" } else { "--cached" }.to_string()
         }
     };
-    let args = [
+    let mut args = vec![
         "diff",
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
         &from,
     ];
+    args.extend(upto.as_deref());
     let mut text = git(&root, &args, &[]).await?;
-    let new = git(&root, &["ls-files", "--others", "--exclude-standard"], &[]).await?;
+    let new = match upto {
+        Some(_) => String::new(),
+        None => git(&root, &["ls-files", "--others", "--exclude-standard"], &[]).await?,
+    };
     if text.len() > MAX_DIFF {
         let cut = crate::scrub::head(&text, MAX_DIFF).len();
         let rest = text.len() - cut;
@@ -132,6 +145,98 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
         text.push_str(crate::scrub::head(&new, 8 * 1024));
     }
     Ok((!text.trim().is_empty()).then_some(text))
+}
+
+async fn tree(root: &Path, name: &str) -> Result<String> {
+    let wanted = format!("{name}^{{tree}}");
+    let args = ["rev-parse", "--verify", "-q", "--end-of-options", &wanted];
+    let found = git(root, &args, &[]).await;
+    found
+        .map(|id| id.trim().to_string())
+        .map_err(|_| Failure::invalid(format!("`{name}` is not a commit, branch or tree here")))
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Changes {
+    /// The files as they are now; None outside a repository.
+    pub tree: Option<String>,
+    /// What differs from `since`, apart from white space.
+    pub files: Vec<Changed>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Changed {
+    pub path: String,
+    /// None for a binary file.
+    pub added: Option<u64>,
+    pub deleted: Option<u64>,
+}
+
+/// The state of the files, tracked or not, and how it differs from an earlier
+/// one. `index` is a path for a temporary file; the caller's index stays as it is.
+pub async fn changes(cwd: &Path, since: Option<&str>, index: &Path) -> Result<Changes> {
+    let Some(root) = root(cwd).await else {
+        return Ok(Changes::default());
+    };
+    let now = snapshot(&root, index).await;
+    let _ = std::fs::remove_file(index);
+    let (now, _) = now?;
+    let mut files = Vec::new();
+    if let Some(since) = since {
+        let since = tree(&root, since).await?;
+        let args = [
+            "diff",
+            "--numstat",
+            "--no-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "-w",
+            "--ignore-blank-lines",
+            &since,
+            &now,
+        ];
+        for line in git(&root, &args, &[]).await?.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let mut count = || parts.next().and_then(|n| n.parse().ok());
+            let (added, deleted) = (count(), count());
+            if (added, deleted) != (Some(0), Some(0)) {
+                let path = unquote(parts.next().unwrap_or_default());
+                files.push(Changed {
+                    path: path.to_string_lossy().into_owned(),
+                    added,
+                    deleted,
+                });
+            }
+        }
+    }
+    Ok(Changes {
+        tree: Some(now),
+        files,
+    })
+}
+
+/// Writes the files as they are now into the object store and returns the tree,
+/// with the paths that were left out.
+async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
+    let env = [("GIT_INDEX_FILE", index)];
+    // A copy of the real index knows which files did not change.
+    let own = git(root, &["rev-parse", "--git-path", "index"], &[]).await?;
+    if std::fs::copy(root.join(own.trim_end()), index).is_err()
+        && git(root, &["rev-parse", "--verify", "-q", "HEAD"], &[])
+            .await
+            .is_ok()
+    {
+        git(root, &["read-tree", "HEAD"], &env).await?;
+    }
+    git(root, &["add", "--update", "."], &env).await?;
+    let (take, skipped) = untracked(root, &env).await?;
+    if !take.is_empty() {
+        let args = ["add", "--pathspec-from-file=-"];
+        let literal = ("GIT_LITERAL_PATHSPECS", Path::new("1"));
+        git_with(root, &args, &[env[0], literal], take).await?;
+    }
+    let tree = git(root, &["write-tree"], &env).await?;
+    Ok((tree.trim().to_string(), skipped))
 }
 
 /// A path as Git prints it: plain, or quoted with C escapes.
@@ -226,18 +331,9 @@ impl Checkout {
             Failure::invalid("write and verify runs need a git repository to isolate changes in")
         })?;
         let index = at.with_extension("index");
-        let env = [("GIT_INDEX_FILE", index.as_path())];
         let snapshot = async {
             let head = git(&repo, &["rev-parse", "--verify", "HEAD"], &[]).await?;
-            git(&repo, &["read-tree", "HEAD"], &env).await?;
-            git(&repo, &["add", "--update", "."], &env).await?;
-            let (take, skipped) = untracked(&repo, &env).await?;
-            if !take.is_empty() {
-                let args = ["add", "--pathspec-from-file=-"];
-                let literal = ("GIT_LITERAL_PATHSPECS", Path::new("1"));
-                git_with(&repo, &args, &[env[0], literal], take).await?;
-            }
-            let tree = git(&repo, &["write-tree"], &env).await?;
+            let (tree, skipped) = snapshot(&repo, &index).await?;
             let args = [
                 "-c",
                 "user.name=oms-v2",
@@ -246,7 +342,7 @@ impl Checkout {
                 "-c",
                 "commit.gpgSign=false",
                 "commit-tree",
-                tree.trim(),
+                &tree,
                 "-p",
                 head.trim(),
                 "-m",
@@ -474,6 +570,56 @@ mod tests {
         assert_eq!(bytes("latin1"), b"caf\xe9 \xe8\n");
         assert_eq!(bytes("long").len(), 5 << 20);
         assert!(diff(&repo, None).await.unwrap().unwrap().contains("three"));
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_turn_is_compared_with_the_files_before_it() {
+        let tmp = std::env::temp_dir().join(format!("oms-v2-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let (repo, index) = (tmp.join("repo"), tmp.join("index"));
+        std::fs::create_dir(&repo).unwrap();
+        // No commit yet, and work in progress from before.
+        sh(
+            &repo,
+            "git init -q; git config user.name t; git config user.email t@example.invalid
+            printf 'a\\nb\\n' > old; echo staged > staged; git add staged; echo mine > mine",
+        );
+        let look = async |since: Option<&str>| changes(&repo, since, &index).await.unwrap();
+        let before = look(None).await.tree.unwrap();
+        let status = "git status --porcelain > ../status";
+        sh(&repo, status);
+        let same = look(Some(&before)).await;
+        assert_eq!(same.tree.as_ref(), Some(&before));
+        sh(&repo, "git status --porcelain | cmp - ../status");
+        // Made by a shell, staged, committed, or only spaced: all are seen.
+        sh(
+            &repo,
+            "printf ' a\\n\\nb\\n' > old; echo x > new; git add new; git commit -qm c; rm mine
+            printf '\\0' > bin",
+        );
+        let after = look(Some(&before)).await;
+        let names: Vec<_> = after.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(names, ["bin", "mine", "new"]);
+        assert_eq!(after.files[0].added, None);
+        let range = format!("{before}..{}", after.tree.unwrap());
+        std::fs::write(repo.join("later"), "not part of it").unwrap();
+        let text = diff(&repo, Some(&range)).await.unwrap().unwrap();
+        assert!(text.contains("+x") && text.contains("-mine"), "{text}");
+        assert!(
+            !text.contains("staged") && !text.contains("later"),
+            "{text}"
+        );
+        assert!(diff(&repo, Some("HEAD..nothing")).await.is_err());
+        assert!(
+            changes(Path::new("/"), None, &index)
+                .await
+                .unwrap()
+                .tree
+                .is_none()
+        );
+        assert!(!index.exists());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

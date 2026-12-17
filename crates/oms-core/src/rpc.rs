@@ -27,6 +27,7 @@ pub const METHODS: &[&str] = &[
     "agent.output",
     "agent.cancel",
     "agent.verdict",
+    "workspace.changes",
     "shutdown",
 ];
 
@@ -49,6 +50,13 @@ struct Initialize {
 #[serde(default, deny_unknown_fields)]
 struct Providers {
     refresh: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Since {
+    cwd: String,
+    since: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -322,6 +330,10 @@ impl Server {
             "agent.verdict" => {
                 let p: Judge = parse(params)?;
                 json!({"run": view(&manager.judge(&p.id, p.verdict)?)})
+            }
+            "workspace.changes" => {
+                let p: Since = parse(params)?;
+                json!(manager.changes(&p.cwd, p.since.as_deref()).await?)
             }
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })

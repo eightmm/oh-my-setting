@@ -169,8 +169,8 @@ pub struct RunRequest {
     /// Continue the provider session of an earlier run with a follow-up task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_run: Option<String>,
-    /// For a review: the commit or branch to compare with, instead of only the
-    /// uncommitted changes.
+    /// For a review: the commit or branch to compare with, or two states as
+    /// `A..B`, instead of only the uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     /// Provider id of the calling model, so a second opinion can differ from it.
