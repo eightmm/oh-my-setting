@@ -384,6 +384,14 @@ fn files_outside_a_sparse_checkout_and_vanishing_ones_are_no_trouble() {
     assert_eq!(names(&turn["files"]), ["in/f", "out/new"]);
     r.undo(&turn["id"], json!({}));
     assert_eq!(r.sh("cat in/f; ls"), "1\na.txt\nin\n");
+    // A tracked file there counts as well, whoever wrote it.
+    let turn = r.turn("y", &["out/f"], "mkdir out; echo 2 > out/f");
+    assert_eq!(names(&turn["files"]), ["out/f"]);
+    r.sh("echo 3 > out/f");
+    let turn = r.turn("z", &[], "echo 4 > out/f");
+    assert_eq!(names(&turn["files"]), ["out/f"]);
+    r.undo(&turn["id"], json!({}));
+    assert_eq!(r.sh("cat out/f"), "3\n");
     // Listed as untracked, and gone before Git reads it.
     r.rig.put(
         "bin/git",
@@ -546,6 +554,118 @@ fn a_workers_patch_goes_in_and_out_again() {
         let error = r.try_undo(id, json!({})).unwrap_err();
         assert!(error["message"].as_str().unwrap().contains(why), "{error}");
     }
+}
+
+#[test]
+fn a_worker_outside_the_sparse_checkout_loses_nothing() {
+    let mut r = Repo::new(
+        "mkdir in; echo 1 > in/f; git add .; git commit -qm c
+        git sparse-checkout set --no-cone /in/; ls | grep -qx in",
+    );
+    let run = r
+        .core
+        .finish("FAKE=edit", json!({"action": "delegate", "mode": "write"}));
+    assert_eq!(run["status"], "succeeded", "{run}");
+    let changed = run["changed_files"].as_array().unwrap();
+    assert_eq!((changed.len(), &changed[0]), (2, &json!("M\ta.txt")));
+    let patch = fs::read_to_string(run["patch"].as_str().unwrap()).unwrap();
+    assert!(
+        patch.contains("+changed") && patch.contains("made-by"),
+        "{patch}"
+    );
+}
+
+#[test]
+fn names_that_are_not_utf8_are_told_apart_whatever_the_settings() {
+    let mut r = Repo::new(
+        "git config core.quotePath false
+        echo mine > \"$(printf 'new\\351.txt')\"; mkdir d; echo mine > \"$(printf 'd/\\351')\"",
+    );
+    let turn = r.turn(
+        "x",
+        &[],
+        "git add .; echo k >> a.txt; echo m > \"$(printf 'made\\351')\"; echo m > 한글",
+    );
+    let listed = ["a.txt", r#""made\351""#, "한글"];
+    assert_eq!(names(&turn["files"]), listed);
+    let shown = json!({"id": turn["id"], "files": listed});
+    let shown = r.call("history.show", shown).unwrap();
+    assert_eq!(names(&shown["files"]), listed);
+    assert!(shown["text"].as_str().unwrap().contains("+++ b/한글"));
+    r.undo(&turn["id"], json!({}));
+    let left = r.sh("cat new*.txt d/*; ls | wc -l");
+    assert_eq!(left, "mine\nmine\n3\n");
+}
+
+#[test]
+fn permissions_git_does_not_know_are_kept_or_named() {
+    let mut r = Repo::new(
+        "echo z > z; git add .; git commit -qm c; mkdir -m 700 sec; echo k > sec/key; chmod 600 sec/key",
+    );
+    let turn = r.turn("x", &[], "rm -r sec; echo n > new");
+    let done = r.undo(&turn["id"], json!({}));
+    assert_eq!(names(&done["new_modes"]), ["sec/key"]);
+    let turn = r.turn(
+        "y",
+        &[],
+        "mkdir -m 700 d; mkdir -m 750 d/e; echo 1 > d/e/x; rm z; mkdir -p z/tmp",
+    );
+    let tried = r.undo(&turn["id"], json!({}));
+    assert_eq!(names(&tried["conflicts"]), ["z"]);
+    assert_eq!(r.sh("stat -c %a d d/e; cat d/e/x"), "700\n750\n1\n");
+}
+
+#[test]
+fn what_git_converts_away_is_named() {
+    let mut r =
+        Repo::new("for f in a b c; do printf '1\\n2\\n' > $f; done; git add .; git commit -qm c");
+    let crlf = "sed -i 's/$/\\r/' a b";
+    let script = format!("echo '* text=auto eol=crlf' > .gitattributes; {crlf}; touch c");
+    let turn = r.turn("crlf", &["a"], &format!("{script}; git status"));
+    assert_eq!(names(&turn["files"]), [".gitattributes"]);
+    let mut left = names(&turn["left_out"]);
+    left.sort_unstable();
+    assert_eq!(left, ["a", "b"]);
+    assert_eq!(r.undo(&turn["id"], json!({}))["left_out"], turn["left_out"]);
+    // Without any change Git sees, the turn is still in the list.
+    r.sh("git config core.autocrlf input; git checkout -q -f .");
+    let turn = r.turn("again", &[], crlf);
+    let left = names(&turn["left_out"]);
+    assert_eq!((turn["total"].as_u64(), left.len()), (Some(0), 2));
+    assert_eq!(r.turn("idle", &["c"], "touch c"), Value::Null);
+}
+
+#[test]
+fn a_name_with_two_meanings_is_refused() {
+    let mut r = Repo::new("mkdir sub; echo 1 > p; echo 1 > sub/p; git add .; git commit -qm c");
+    let turn = r.turn("x", &[], "echo 2 > p; echo 2 > sub/p; echo 2 > sub/q");
+    let sub = r.rig.repo.join("sub");
+    let ask = |file: &str| json!({"cwd": sub, "files": [file]});
+    let error = r.try_undo(&turn["id"], ask("p")).unwrap_err();
+    let text = error["message"].as_str().unwrap();
+    let full = sub.join("p").display().to_string();
+    assert!(
+        text.contains(&full) && text.contains("give the full path"),
+        "{text}"
+    );
+    for (name, meant, now) in [
+        ("./p", "sub/p", "2\n1\n"),
+        ("../sub/../p", "p", "1\n1\n"),
+        ("q", "sub/q", "1\n1\n"),
+    ] {
+        let done = r.undo(&turn["id"], ask(name));
+        assert_eq!(names(&done["files"]), [meant]);
+        assert_eq!(r.sh("cat p sub/p"), now);
+    }
+    r.undo(&turn["id"], json!({"forward": true}));
+    assert_eq!(names(&r.undo(&turn["id"], ask(&full))["files"]), ["sub/p"]);
+    let error = r.try_undo(&turn["id"], ask("../../p")).unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("not among the files")
+    );
 }
 
 #[test]

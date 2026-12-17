@@ -136,6 +136,17 @@ never written. Git drops such trees after about two weeks. Ignored files,
 untracked files over 20 MB, files marked skip-worktree or assume-unchanged and
 submodules are not covered; an entry names those a turn touched. A file whose
 content a Git filter drops or replaces counts as a conflict once it was edited.
+
+A change holds what Git would store, not every byte on disk:
+
+- Where Git converts line endings or filters content, a restored file gets what
+  Git would check out, so its line endings can differ from before. A file written
+  without a change that Git sees is named in `left_out` and stays as it is.
+- Git knows no permissions except the right to run. A deleted file that comes
+  back, and its directory, get those of a new one; `new_modes` names the files.
+- Equal blocks look the same to a merge. If a turn changed one of several and the
+  user deleted that one later, an undo can change the block next to it.
+
 Pi takes the first snapshot before the first tool call that could change a file.
 One that fails costs that turn; one that takes over 1.5 seconds ends recording
 for the session.
@@ -165,7 +176,7 @@ field changes meaning.
 | `history.list` | `cwd` | `root`, `entries`, newest first |
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
-| `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry`, or `conflicts` and no change |
+| `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
 | `shutdown` | | cancels what runs, then exits |
 
 An error carries `kind`. If only the user's consent to pay is missing it also has

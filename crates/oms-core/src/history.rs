@@ -5,7 +5,7 @@ use crate::{
     scrub,
     store::{self, Store},
     types::{Failure, FailureKind, Result},
-    workspace::{self, Changed, PATCH, git, git_with, snapshot, tree, unquote},
+    workspace::{self, Changed, PATCH, PLAIN_NAMES, git, git_with, snapshot, tree, unquote},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,7 +16,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const KEEP: usize = 50;
@@ -62,7 +62,8 @@ pub struct Entry {
     /// The first ones; `total` counts all.
     pub files: Vec<File>,
     pub total: usize,
-    /// Paths the history cannot give back: ignored, large, or not of this repository.
+    /// Paths the history cannot give back, or not in full: ignored, large, not of
+    /// this repository, or written in a way Git does not see.
     pub left_out: Vec<String>,
     /// Git has dropped its files. Looked up for each list.
     #[serde(default)]
@@ -105,6 +106,16 @@ pub struct Outcome {
     pub conflicts: Vec<String>,
     /// The files already are as asked.
     pub already: bool,
+    /// Files that came back with the permissions of a new one; Git knows no others.
+    pub new_modes: Vec<String>,
+}
+
+/// What a look at the start of a turn knows besides the tree.
+#[derive(Clone, Debug)]
+pub struct Start {
+    pub at: SystemTime,
+    /// What was there but is not in the tree.
+    pub unseen: Vec<String>,
 }
 
 /// What a client says about the turn it wants recorded.
@@ -367,9 +378,9 @@ impl History {
         })
     }
 
-    /// Records what changed since the tree `turn.since`. `unseen` names what was
-    /// there at that time but not in the tree.
-    pub async fn record(&self, turn: &Turn, unseen: &[String]) -> Result<Recorded> {
+    /// Records what changed since the tree `turn.since`, which `start` goes with.
+    pub async fn record(&self, turn: &Turn, start: &Start) -> Result<Recorded> {
+        let unseen = &start.unseen;
         let since = tree(&self.root, &turn.since).await?;
         let index = Temp::new(&self.dir);
         let (now, _) = snapshot(&self.root, &index.0).await?;
@@ -389,7 +400,8 @@ impl History {
             !foreign
         });
         let edited = self.edited(&turn.by_tool, &mut left_out);
-        self.untracked(&index, &rows, &edited, &mut left_out).await;
+        self.uncovered(&index, &rows, &edited, start.at, &mut left_out)
+            .await?;
         let gone = |name: &&String| self.seen(&unquote(name)) == Seen::Absent;
         left_out.extend(unseen.iter().filter(gone).map(|name| shown(name)));
         let mut recorded = Recorded {
@@ -443,42 +455,60 @@ impl History {
         edited
     }
 
-    /// Names edited files that Git does not look at: ignored, or marked so.
-    async fn untracked(
+    /// Names files that were written although the trees show no change: those Git
+    /// does not look at, and those where it converts or drops what was written.
+    async fn uncovered(
         &self,
         index: &Temp,
         rows: &[Row],
         edited: &HashSet<PathBuf>,
+        start: SystemTime,
         left_out: &mut Vec<String>,
-    ) {
+    ) -> Result<()> {
+        let start = start.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let env = [("GIT_INDEX_FILE", &*index.0)];
+        let list = git(&self.root, &["ls-files", "-v", "--stage"], &env).await?;
         let rows: HashSet<_> = rows.iter().map(Row::path).collect();
-        let rest = edited
-            .iter()
-            .filter(|p| !rows.contains(*p) && self.root.join(p).exists());
-        let rest: Vec<&str> = rest.filter_map(|p| p.to_str()).collect();
-        if rest.is_empty() {
-            return;
-        }
-        let env = [
-            ("GIT_INDEX_FILE", &*index.0),
-            ("GIT_LITERAL_PATHSPECS", Path::new("1")),
-        ];
-        let args = [&["ls-files", "-v", "--"], &rest[..]].concat();
-        let known = git(&self.root, &args, &env).await.unwrap_or_default();
-        // Another letter than H means skip-worktree or assume-unchanged.
-        let known = known.lines().filter_map(|line| line.strip_prefix("H "));
-        let known: HashSet<_> = known.map(unquote).collect();
-        for path in rest.into_iter().filter(|p| !known.contains(Path::new(p))) {
-            if !left_out.iter().any(|l| l == path) {
-                left_out.push(path.into());
+        let named: HashSet<_> = left_out.iter().map(|name| unquote(name)).collect();
+        let mut rest: HashSet<_> = edited.iter().collect();
+        let (mut names, mut ids) = (String::new(), Vec::new());
+        for line in list.lines() {
+            let (about, name) = line.split_once('\t').unwrap_or_default();
+            let path = unquote(name);
+            let by_tool = rest.remove(&path);
+            let meta = fs::symlink_metadata(self.root.join(&path));
+            let Some(meta) = meta.ok().filter(|meta| meta.is_file()) else {
+                continue;
+            };
+            let changed = Duration::new(meta.ctime() as u64, meta.ctime_nsec() as u32);
+            if !(by_tool || changed >= start) || rows.contains(&path) || named.contains(&path) {
+                continue;
+            }
+            match about.strip_prefix("H ").and_then(|a| a.split(' ').nth(1)) {
+                Some(id) => {
+                    names.push_str(&format!("{name}\n"));
+                    ids.push((name, id));
+                }
+                // Skip-worktree or assume-unchanged.
+                None => left_out.push(shown(name)),
             }
         }
+        rest.retain(|p| !rows.contains(*p) && !named.contains(*p) && self.root.join(p).exists());
+        left_out.extend(rest.into_iter().map(|p| p.display().to_string()));
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let args = ["hash-object", "--no-filters", "--stdin-paths"];
+        let raw = git_with(&self.root, &args, &[], names.into_bytes()).await;
+        let raw = raw.unwrap_or_default();
+        let raw = raw.lines().chain(std::iter::repeat(""));
+        let differ = ids.iter().zip(raw).filter(|((_, id), raw)| id != raw);
+        left_out.extend(differ.map(|((name, _), _)| shown(name)));
+        Ok(())
     }
 
     async fn rows(&self, from: &str, to: &str) -> Result<Vec<Row>> {
         let args = [
-            "-c",
-            "core.quotePath=true",
             "diff-tree",
             "-r",
             "--raw",
@@ -591,12 +621,7 @@ impl History {
         })?;
         let index = Temp::new(&self.dir);
         let env = [("GIT_INDEX_FILE", &*index.0)];
-        git(&self.root, &["read-tree", &before], &env).await?;
-        // On exactly the files it was made from, so every hunk is in its place.
-        let patch = patch.display().to_string();
-        let args = ["apply", "--cached", "--whitespace=nowarn"];
-        let args = [&args[..], &["--no-ignore-whitespace", &patch]].concat();
-        git(&self.root, &args, &env).await?;
+        workspace::patched(&self.root, &before, patch, &env).await?;
         let after = git(&self.root, &["write-tree"], &env).await?;
         Ok(Step {
             label,
@@ -613,15 +638,31 @@ impl History {
         let mut rows = rows.map_err(|_| Failure::invalid(GONE))?;
         let mut wanted = Vec::new();
         for file in files {
-            let inner = self.cwd.join(file);
-            let tried = [Some(Path::new(file)), inner.strip_prefix(&self.root).ok()];
-            let found = |p: &&Path| {
+            // As listed, from the root; or as seen from where the caller is.
+            let listed = rows.iter().find(|r| shown(&r.name) == *file);
+            let first = Path::new(file).components().next();
+            let from_root = match first {
+                Some(Component::Normal(_)) => lexical(Path::new(file)),
+                _ => None,
+            };
+            let inner = lexical(&self.cwd.join(file));
+            let inner = inner.and_then(|p| Some(p.strip_prefix(&self.root).ok()?.to_path_buf()));
+            let found = |p: &PathBuf| {
                 !p.as_os_str().is_empty() && rows.iter().any(|r| r.path().starts_with(p))
             };
-            let hit = tried.into_iter().flatten().find(found).ok_or_else(|| {
-                Failure::invalid(format!("`{file}` is not among the files of this change"))
-            })?;
-            wanted.push(hit.to_path_buf());
+            let root = listed.map(Row::path).or(from_root).filter(found);
+            match (root, inner.filter(found)) {
+                (Some(a), Some(b)) if a != b => {
+                    let [a, b] = [a, b].map(|p| self.root.join(p).display().to_string());
+                    let text = format!("`{file}` can be {a} or {b}; give the full path");
+                    return Err(Failure::invalid(text));
+                }
+                (Some(hit), _) | (None, Some(hit)) => wanted.push(hit),
+                (None, None) => {
+                    let text = format!("`{file}` is not among the files of this change");
+                    return Err(Failure::invalid(text));
+                }
+            }
         }
         rows.retain(|row| {
             if row.submodule() {
@@ -648,6 +689,7 @@ impl History {
         let patch = Temp::new(&self.dir);
         let output = format!("--output={}", patch.0.display());
         let args = [
+            &PLAIN_NAMES[..],
             &["diff", "--no-renames", &output],
             &PATCH[..],
             &[&before, &after],
@@ -723,8 +765,9 @@ impl History {
         })?;
         // Removals first: a file can take the place of a directory.
         jobs.sort_by_key(|job| job.new != Seen::Absent);
+        let mut modes = HashMap::new();
         for (done, job) in jobs.iter().enumerate() {
-            let failed = match self.put(&work.0, job, false) {
+            let failed = match self.put(&work.0, job, false, &mut modes) {
                 Ok(true) => continue,
                 Ok(false) => None,
                 Err(e) => Some(format!(
@@ -733,7 +776,7 @@ impl History {
                 )),
             };
             // Only what still is as it was written just now goes back.
-            let back = |job: &&Job| !matches!(self.put(&work.0, job, true), Ok(true));
+            let back = |job: &&Job| !matches!(self.put(&work.0, job, true, &mut modes), Ok(true));
             let rest = jobs[..done].iter().rev().filter(back);
             let rest: Vec<_> = rest.map(|job| shown(&job.row.name)).collect();
             if !rest.is_empty() {
@@ -753,6 +796,11 @@ impl History {
             }
             outcome.conflicts.push(shown(&job.row.name));
             return Ok(outcome);
+        }
+        if !request.forward {
+            let back = jobs.iter();
+            let back = back.filter(|j| j.old == Seen::Absent && matches!(j.new, Seen::File(_)));
+            outcome.new_modes = back.take(NAMED).map(|job| shown(&job.row.name)).collect();
         }
         outcome.entry = Some(entry);
         Ok(outcome)
@@ -937,7 +985,14 @@ impl History {
     }
 
     /// Does one job, or takes it back. False when the file is not as expected.
-    fn put(&self, work: &Path, job: &Job, back: bool) -> std::io::Result<bool> {
+    /// `modes` keeps those of removed directories, for when they come back.
+    fn put(
+        &self,
+        work: &Path,
+        job: &Job,
+        back: bool,
+        modes: &mut HashMap<PathBuf, fs::Permissions>,
+    ) -> std::io::Result<bool> {
         let text = |kind| work.join(format!("{kind}{}", job.at));
         let (mut old, mut new) = ((&job.old, text("old")), (&job.new, text("new")));
         if back {
@@ -955,13 +1010,21 @@ impl History {
             // As Git does, but not from under the one who works there.
             let above = dir.ancestors().take_while(|d| !self.cwd.starts_with(d));
             for dir in above.take_while(|d| d.starts_with(&self.root)) {
+                let mode = fs::metadata(dir);
                 if fs::remove_dir(dir).is_err() {
                     break;
                 }
+                modes.extend(mode.map(|mode| (dir.to_path_buf(), mode.permissions())));
             }
             return Ok(true);
         }
-        fs::create_dir_all(dir)?;
+        let missing: Vec<_> = dir.ancestors().take_while(|d| !d.exists()).collect();
+        for dir in missing.into_iter().rev() {
+            fs::create_dir(dir)?;
+            if let Some(mode) = modes.remove(dir) {
+                fs::set_permissions(dir, mode)?;
+            }
+        }
         let temp = Temp(dir.join(format!(".oms-{}", serial())));
         if let Seen::Link(to) = new.0 {
             symlink(to, &temp.0)?;
@@ -987,6 +1050,20 @@ impl Seen {
             _ => self == other,
         }
     }
+}
+
+/// A path without `.` and `..`, by its text alone; None when it leads above its start.
+fn lexical(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir if !out.pop() => return None,
+            Component::ParentDir => {}
+            part => out.push(part),
+        }
+    }
+    Some(out)
 }
 
 fn stat(path: &Path) -> Seen {

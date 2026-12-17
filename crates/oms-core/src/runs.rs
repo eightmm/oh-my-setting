@@ -23,7 +23,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::Poll,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{Semaphore, mpsc, watch};
 
@@ -78,7 +78,7 @@ pub struct Manager {
     notices: Option<mpsc::Sender<Notice>>,
     closing: AtomicBool,
     /// What the latest snapshots did not hold, by tree.
-    looks: Mutex<VecDeque<(String, Vec<String>)>>,
+    looks: Mutex<VecDeque<(String, history::Start)>>,
     writing: tokio::sync::Mutex<()>,
 }
 
@@ -1038,10 +1038,12 @@ impl Manager {
     }
 
     pub async fn changes(&self, cwd: &str, since: Option<&str>) -> Result<workspace::Changes> {
+        let at = SystemTime::now();
         let mut seen = history::look(&self.store, Path::new(cwd), since).await?;
         if let (None, Some(tree)) = (since, &seen.tree) {
             let mut looks = lock(&self.looks);
-            looks.push_front((tree.clone(), std::mem::take(&mut seen.left_out)));
+            let unseen = std::mem::take(&mut seen.left_out);
+            looks.push_front((tree.clone(), history::Start { at, unseen }));
             looks.truncate(16);
         }
         Ok(seen)
@@ -1061,11 +1063,11 @@ impl Manager {
 
     pub async fn record_turn(&self, turn: &history::Turn) -> Result<history::Recorded> {
         let looks = lock(&self.looks).clone();
-        let unseen = looks.into_iter().find(|(tree, _)| *tree == turn.since);
+        let start = looks.into_iter().find(|(tree, _)| *tree == turn.since);
         // Without it a file that was only ignored would pass for a new one.
-        let (_, unseen) = unseen
-            .ok_or_else(|| Failure::invalid("the OMS core was restarted during this turn"))?;
-        self.history(&turn.cwd).await?.record(turn, &unseen).await
+        let (_, start) =
+            start.ok_or_else(|| Failure::invalid("the OMS core was restarted during this turn"))?;
+        self.history(&turn.cwd).await?.record(turn, &start).await
     }
 
     /// The step behind a change, or behind what a write run produced.
