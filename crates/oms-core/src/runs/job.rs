@@ -231,6 +231,7 @@ impl Output<'_> {
             bytes = &bytes[end + 1..];
         }
         self.extend(bytes);
+        self.log.flush();
         self.tell();
     }
 

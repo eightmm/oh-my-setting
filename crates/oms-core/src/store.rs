@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
@@ -318,18 +318,27 @@ impl Transcript {
     }
 }
 
+impl Transcript {
+    /// Shows readers the end of a long log, which is not written line by line.
+    pub fn flush(&mut self) {
+        if let Some(file) = self.tail.as_mut().and_then(|tail| tail.file.as_mut()) {
+            let _ = file.flush();
+        }
+    }
+}
+
 /// The last part of a long log: when the newer file is full it replaces the older.
 struct Tail {
     dir: PathBuf,
-    file: Option<fs::File>,
+    file: Option<BufWriter<fs::File>>,
     size: u64,
     cut: bool,
 }
 
 impl Tail {
     fn push(&mut self, text: &str, head: &mut fs::File) -> std::io::Result<()> {
-        let [old, new] = [PARTS[1], PARTS[2]].map(|name| self.dir.join(name));
         if self.size > 0 && self.size + text.len() as u64 > JOB_TAIL {
+            let [old, new] = [PARTS[1], PARTS[2]].map(|name| self.dir.join(name));
             if !self.cut && old.exists() {
                 self.cut = true;
                 head.write_all("[… the middle of this output was not kept …]\n".as_bytes())?;
@@ -339,13 +348,13 @@ impl Tail {
         }
         let file = match &mut self.file {
             Some(file) => file,
-            None => self.file.insert(
+            None => self.file.insert(BufWriter::new(
                 fs::OpenOptions::new()
                     .append(true)
                     .create(true)
                     .mode(0o600)
-                    .open(new)?,
-            ),
+                    .open(self.dir.join(PARTS[2]))?,
+            )),
         };
         self.size += text.len() as u64;
         file.write_all(text.as_bytes())

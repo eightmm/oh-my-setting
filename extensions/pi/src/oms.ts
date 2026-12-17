@@ -129,7 +129,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** Runs of this session; others can be live after /new. */
 	function ours(run: Run): boolean {
-		return isLive(run) || run.session === context?.sessionManager.getSessionId();
+		return isLive(run) || owner(run) === context?.sessionManager.getSessionId();
 	}
 
 	/** The line about Pi's own model for the Hub. */
