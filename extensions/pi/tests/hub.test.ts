@@ -179,7 +179,7 @@ test("a patch is read file by file, whatever its text tries", async () => {
 	const h = open([written, base], { "agent.patch": patch });
 	await h.settle();
 	assert.match(h.text(), /tokens in, 7 out · verdict: not judged yet\n +\+2 -2 +a\.ts\n +\+0 -0 +new\.ts\n +binary +logo\.png/);
-	assert.match(h.text(), /Not in a patch .*data\/\. Kept in/);
+	assert.match(h.text(), /Not in a patch as written .*data\/\. Kept in/);
 	assert.doesNotMatch(h.text(), /git -C|No file was changed/);
 	await h.hub.load();
 	await h.press("d");
