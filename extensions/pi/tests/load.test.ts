@@ -10,7 +10,7 @@ const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules
 
 test("the real Pi loads the extension, runs its command and needs no core to start", async () => {
 	const home = mkdtempSync(join(tmpdir(), "oms-v2-load-"));
-	const entry = join(import.meta.dirname, "../src/index.ts");
+	const entry = join(import.meta.dirname, "../src/oms.ts");
 	const child = spawn(pi, ["--mode", "rpc", "--no-session", "--offline", "--no-extensions", "-e", entry], {
 		cwd: home,
 		env: { PATH: process.env.PATH, HOME: home, OMS_V2_BIN: join(home, "missing") },

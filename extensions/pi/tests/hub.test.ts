@@ -23,7 +23,7 @@ function open(runs: Run[], replies: Record<string, unknown> = {}) {
 				return replies[method] ?? { runs };
 			}) as HubHost["core"]["call"],
 		},
-		session: "s",
+		cwd: "/w",
 		theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t } as HubHost["theme"],
 		rows: () => rows,
 		redraw: () => {},
@@ -52,13 +52,13 @@ function open(runs: Run[], replies: Record<string, unknown> = {}) {
 const [UP, DOWN, ENTER, ESC, TAB, END] = ["\u001b[A", "\u001b[B", "\r", "\u001b", "\t", "\u001b[F"];
 
 test("selection, report and escape", async () => {
-	const failed: Run = { ...base, id: "r2", status: "failed", error: { kind: "timeout", message: "no result" }, summary: "" };
+	const failed: Run = { ...base, id: "r2", cwd: "/x/other", status: "failed", error: { kind: "timeout", message: "no result" }, summary: "" };
 	const report = { "agent.result": { run: base, text: "Full report text" } };
 	const h = open([base, failed], report);
 	await h.settle();
 	assert.match(h.text(), /› ✓ review {3}codex gpt-9-sol high 12s {2}check this/);
 	await h.press(DOWN as string);
-	assert.match(h.text(), /› ✗[^]*Error: timeout: no result/);
+	assert.match(h.text(), /› ✗ .*\[other\] check this[^]*Error: timeout: no result/);
 	await h.press(UP as string, ENTER as string);
 	assert.match(h.text(), /deep profile matches[^]*Full report text/);
 	await h.press(ESC as string);
@@ -116,7 +116,7 @@ test("limits and models are fetched once, on demand", async () => {
 	};
 	const h = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [provider] } });
 	await h.settle();
-	assert.match(h.text(), /No agents in this session yet/);
+	assert.match(h.text(), /No agents yet/);
 	await h.press(TAB as string);
 	assert.match(h.text(), /kiro: logged in, subscription \(kiro pro\), used monthly 3%[^]*a note/);
 	await h.press(TAB as string);

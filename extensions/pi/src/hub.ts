@@ -1,4 +1,5 @@
-// The Agent Hub: a list of this session's runs, provider limits and models.
+// The Agent Hub: recent runs from every session, provider limits and models.
+import { basename } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
@@ -10,7 +11,7 @@ export type Tab = (typeof TABS)[number];
 
 export interface HubHost {
 	core: Pick<Core, "call">;
-	session: string;
+	cwd: string;
 	theme: Pick<Theme, "fg" | "bold">;
 	rows(): number;
 	redraw(): void;
@@ -48,15 +49,15 @@ export class Hub implements Component {
 		void this.load();
 	}
 
-	/** Called on every core notification; a clock runs only while work does. */
+	/** Runs started elsewhere send no notification here, so an open list is polled. */
 	async load(): Promise<void> {
 		if (this.busy || this.closed) return;
 		this.busy = true;
 		try {
 			if (this.reader) await this.read();
 			if (this.tab === "agents") {
-				this.runs = (await this.host.core.call("agent.list", { session: this.host.session, limit: 50 })).runs;
-				this.message = "No agents in this session yet.";
+				this.runs = (await this.host.core.call("agent.list", { limit: 50 })).runs;
+				this.message = "No agents yet.";
 			} else if (!this.pages[this.tab]) {
 				const { providers } = await this.host.core.call("providers.list", {});
 				this.pages.providers = providers.map((p) => format.provider(p, true)).join("\n");
@@ -70,7 +71,7 @@ export class Hub implements Component {
 		// It may have been closed while the core answered.
 		if (this.closed) return;
 		clearTimeout(this.timer);
-		if (this.runs.some(isLive)) this.timer = setTimeout(() => void this.load(), 1000).unref();
+		if (this.tab === "agents") this.timer = setTimeout(() => void this.load(), 1000).unref();
 		this.host.redraw();
 	}
 
@@ -182,8 +183,9 @@ export class Hub implements Component {
 		const rows = this.runs.slice(start, start + size).map((run) => {
 			const [icon, color] = ICONS[run.status];
 			const mark = run === current ? theme.fg("accent", "›") : " ";
+			const place = run.cwd === this.host.cwd ? "" : `${theme.fg("dim", `[${format.clean(basename(run.cwd))}]`)} `;
 			const task = theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
-			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s  ${task}`;
+			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s  ${place}${task}`;
 		});
 		const note = isLive(current) ? (current.activity ?? current.status) : format.report(current);
 		const detail = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));

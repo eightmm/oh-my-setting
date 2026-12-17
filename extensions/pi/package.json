@@ -7,7 +7,7 @@
   "type": "module",
   "keywords": ["pi-package"],
   "pi": {
-    "extensions": ["./src/index.ts"]
+    "extensions": ["./src/oms.ts"]
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

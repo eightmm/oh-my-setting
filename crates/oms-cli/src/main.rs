@@ -1,5 +1,5 @@
 //! `oms-v2`: the core without Pi. `serve` is what a harness adapter starts.
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use oms_core::{
     config::Paths,
     provider::{Auth, Billing, Kind, Status},
@@ -8,21 +8,27 @@ use oms_core::{
     types::{Action, Failure, Mode, Profile, Result, RunRecord, RunRequest, RunStatus, Verdict},
 };
 use serde_json::json;
-use std::{io::Read, process::ExitCode, time::Duration};
+use std::{
+    io::{IsTerminal, Read},
+    os::unix::process::CommandExt,
+    process::ExitCode,
+    time::Duration,
+};
 use tokio::signal::unix::{SignalKind, signal};
 
 #[derive(Parser)]
 #[command(
     name = "oms-v2",
     version,
-    about = "Run other coding agents as supervised workers"
+    about = "Run other coding agents as supervised workers",
+    after_help = "Without a command, oms-v2 opens Pi with the OMS extension."
 )]
 struct Cli {
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -115,11 +121,16 @@ enum Judgement {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        let e = open_pi();
+        eprintln!("oms-v2: {e}");
+        return ExitCode::FAILURE;
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build();
     let outcome = match &runtime {
-        Ok(runtime) => runtime.block_on(run(cli)),
+        Ok(runtime) => runtime.block_on(run(command, cli.json)),
         Err(e) => Err(Failure::invalid(e.to_string())),
     };
     if let Ok(runtime) = runtime {
@@ -130,6 +141,27 @@ fn main() -> ExitCode {
         eprintln!("oms-v2: {e}");
         ExitCode::FAILURE
     })
+}
+
+/// Becomes Pi, so it returns only when that fails.
+fn open_pi() -> Failure {
+    // Off a terminal Pi would take its input as a prompt and call a model.
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        return Failure::invalid(Cli::command().render_help().to_string());
+    }
+    let extension = match Paths::from_env() {
+        Ok(paths) => paths.data.join("pi"),
+        Err(e) => return e,
+    };
+    if !extension.is_dir() {
+        return Failure::invalid("the Pi extension is not installed; run scripts/install.sh");
+    }
+    // Pi loads a path once, also when `pi install` registered it.
+    let e = std::process::Command::new("pi")
+        .arg("-e")
+        .arg(extension)
+        .exec();
+    Failure::invalid(format!("cannot start pi: {e}"))
 }
 
 async fn stop_signal() {
@@ -147,23 +179,23 @@ async fn stop_signal() {
     }
 }
 
-async fn run(cli: Cli) -> Result<ExitCode> {
-    if let Command::Serve = cli.command {
+async fn run(command: Command, json: bool) -> Result<ExitCode> {
+    if let Command::Serve = command {
         rpc::serve(tokio::io::stdin(), tokio::io::stdout(), stop_signal()).await?;
         return Ok(ExitCode::SUCCESS);
     }
     let manager = Manager::open(None)?;
     manager.recover().await?;
     let show = |value: serde_json::Value| println!("{value:#}");
-    match cli.command {
+    match command {
         Command::Serve => unreachable!("handled above"),
         Command::Status | Command::Doctor => {
-            let full = matches!(cli.command, Command::Doctor);
+            let full = matches!(command, Command::Doctor);
             let providers = manager.statuses(&Kind::ALL, true).await;
             let mut live = manager.list(None, usize::MAX)?;
             live.retain(|r| r.status.is_live());
             let paths = Paths::from_env()?;
-            if cli.json {
+            if json {
                 show(json!({"providers": providers, "running": views(&live),
                     "config": paths.config_file(), "state": paths.state}));
                 return Ok(ExitCode::SUCCESS);
@@ -212,7 +244,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 None => Kind::ALL.to_vec(),
             };
             let providers = manager.statuses(&wanted, false).await;
-            if cli.json {
+            if json {
                 show(json!(
                     providers
                         .iter()
@@ -229,10 +261,10 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 }
             }
         }
-        Command::Run(args) => return start(&manager, args, cli.json).await,
+        Command::Run(args) => return start(&manager, args, json).await,
         Command::Agents { limit } => {
             let runs = manager.list(None, limit)?;
-            if cli.json {
+            if json {
                 show(json!(views(&runs)));
             } else {
                 runs.iter().for_each(|r| println!("{}", run_line(r)));
@@ -243,7 +275,7 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             let run = manager.get(&id)?;
             let text = manager.store.result(&id)?;
             match &run.patch {
-                _ if cli.json => show(json!({"run": rpc::view(&run), "text": text})),
+                _ if json => show(json!({"run": rpc::view(&run), "text": text})),
                 Some(path) if patch => print!("{}", std::fs::read_to_string(path)?),
                 None if patch => return Err(Failure::invalid("this run has no patch")),
                 _ => report(&run, &text),

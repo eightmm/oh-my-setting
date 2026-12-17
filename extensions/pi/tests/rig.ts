@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import oms from "../src/index.ts";
+import oms from "../src/oms.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
 export const binary = process.env.OMS_V2_TEST_BIN ?? join(root, "target/debug/oms-v2");

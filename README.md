@@ -17,6 +17,7 @@ Needs Rust (the version in `rust-toolchain.toml`), Git, and any of the
 git clone -b v2 https://github.com/eightmm/oh-my-setting && cd oh-my-setting
 scripts/install.sh --pi        # drop --pi to use only the command line
 oms-v2 doctor                  # logins, billing source, limits; calls no model
+oms-v2                         # opens Pi with OMS in it
 ```
 
 `scripts/install.sh --uninstall` removes the command and the extension.
@@ -29,7 +30,7 @@ planned, reviewed or delegated automatically.
 
 | | |
 |---|---|
-| `/oms`, `alt+a` | Agent Hub: runs, reports, live transcripts, cancel |
+| `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, cancel |
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
 | `/oms advisor on` | after a turn that edits files, another model reviews the diff (off by default) |
 

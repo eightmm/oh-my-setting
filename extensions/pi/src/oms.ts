@@ -213,14 +213,13 @@ export default function oms(pi: ExtensionAPI): void {
 	async function open(ctx: ExtensionContext, tab: Tab): Promise<void> {
 		context = ctx;
 		if (ctx.mode !== "tui") {
-			const { session } = base(ctx);
 			const body =
 				tab === "agents"
-					? (await core.call("agent.list", { session, limit: 30 })).runs.map(format.line)
+					? (await core.call("agent.list", { limit: 30 })).runs.map(format.line)
 					: (await core.call("providers.list", {})).providers.map((p) =>
 							tab === "models" ? format.models(p) : format.provider(p, true),
 						);
-			ctx.ui.notify(body.join("\n") || "No agents in this session yet.", "info");
+			ctx.ui.notify(body.join("\n") || "No agents yet.", "info");
 			return;
 		}
 		await ctx.ui.custom<void>(
@@ -229,7 +228,7 @@ export default function oms(pi: ExtensionAPI): void {
 					{
 						core,
 						theme,
-						session: ctx.sessionManager.getSessionId(),
+						cwd: ctx.cwd,
 						rows: () => tui.terminal.rows,
 						redraw: () => tui.requestRender(),
 						done: () => done(),

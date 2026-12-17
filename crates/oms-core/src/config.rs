@@ -10,6 +10,8 @@ use std::{
 pub struct Paths {
     pub config: PathBuf,
     pub state: PathBuf,
+    /// Where the installer puts the Pi extension.
+    pub data: PathBuf,
 }
 
 impl Paths {
@@ -27,6 +29,7 @@ impl Paths {
         Ok(Self {
             config: base("XDG_CONFIG_HOME", ".config")?,
             state: base("XDG_STATE_HOME", ".local/state")?,
+            data: base("XDG_DATA_HOME", ".local/share")?,
         })
     }
     pub fn config_file(&self) -> PathBuf {
