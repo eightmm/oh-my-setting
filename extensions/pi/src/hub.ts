@@ -1,7 +1,7 @@
 // The Agent Hub: recent runs from every session, provider limits and models.
 import { basename } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { type Component, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { isLive, type Patch, type Run } from "./protocol.ts";
@@ -187,9 +187,14 @@ export class Hub implements Component {
 		reader.text = (reader.text + format.clean(text)).slice(-200_000);
 	}
 
-	private question({ run, apply }: NonNullable<Hub["asking"]>): string {
-		if (!apply) return `Verdict on ${run.id}: y accepted · n rejected · any other key: none`;
-		return `Apply patch ${run.id} to ${format.clean(run.cwd)}? y apply · any other key: no`;
+	private question({ run, apply }: NonNullable<Hub["asking"]>, width: number): string[] {
+		const target = apply ? `Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
+		const help = apply ? "y apply · any other key: no" : "y accepted · n rejected · any other key: none";
+		const full = `${target} ${help}`;
+		if (visibleWidth(full) <= width) return [full];
+		// Never lose the decision keys to a long working directory or a narrow pane.
+		const short = apply ? "y apply · n no" : "y accept · n reject";
+		return [target, ...wrapTextWithAnsi(short, Math.max(1, width))];
 	}
 
 	/** All of the patch or nothing; the history records it, so it can be undone. */
@@ -306,13 +311,13 @@ export class Hub implements Component {
 			...tabs,
 		].filter(Boolean).join("  ");
 		const foot = this.problem
-			? theme.fg("error", format.clean(this.problem))
+			? [theme.fg("error", format.clean(this.problem))]
 			: this.asking
-				? theme.fg("accent", this.question(this.asking))
+				? this.question(this.asking, width - 1).map((line) => theme.fg("accent", line))
 				: this.said
-					? theme.fg("success", format.clean(this.said))
-					: theme.fg("dim", keys);
-		return [rule, ` OMS  ${title}`, "", ...body, "", ` ${foot}`, rule].map((l) =>
+					? [theme.fg("success", format.clean(this.said))]
+					: [theme.fg("dim", keys)];
+		return [rule, ` OMS  ${title}`, "", ...body, "", ...foot.map((line) => ` ${line}`), rule].map((l) =>
 			truncateToWidth(l, width),
 		);
 	}

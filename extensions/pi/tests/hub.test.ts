@@ -335,6 +335,23 @@ test("a patch is applied after a second key only, and says when it does not fit"
 	late.hub.dispose();
 });
 
+test("a narrow confirmation keeps the action keys visible", async (t) => {
+	const deep = { ...written, cwd: "/workspace/long-project-name/very-deep-checkout" };
+	const h = open([deep], { "agent.patch": patch });
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	h.resize(24);
+	await h.press("a");
+	let rows = h.hub.render(27);
+	assert.match(rows.join("\n"), /Apply patch w1[^]*y apply/);
+	assert.ok(rows.length <= 24);
+	assert.ok(rows.every((row) => visibleWidth(row) <= 27));
+	await h.press(ESC as string, "v");
+	rows = h.hub.render(24);
+	assert.match(rows.join("\n"), /Verdict on w1[^]*y accept[^]*n reject/);
+	assert.ok(!h.calls.some(([m]) => m === "history.undo" || m === "agent.verdict"));
+});
+
 test("a verdict takes a second key, and two patches show what they share", async () => {
 	const other: Run = { ...written, id: "w2", changed_files: ["M\told.ts", "A\tb.ts"] };
 	const live: Run = { ...base, id: "l1", status: "running", finished_at: null, route: ["overlap: w1 (not judged yet) has changed a.ts"] };
