@@ -1,7 +1,12 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
 use crate::rig::{Rig, alive, eventually};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, process::Command, time::Duration};
+use std::{
+    collections::BTreeSet,
+    fs,
+    process::{Command, Stdio},
+    time::Duration,
+};
 
 fn kind(run: &Value) -> &str {
     run["error"]["kind"].as_str().unwrap_or("none")
@@ -544,6 +549,46 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     assert!(!copy.exists());
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
     assert_eq!(c.finish("go on", json!({}))["status"], "succeeded");
+}
+
+#[test]
+fn several_processes_settle_a_dead_run_once_and_keep_committed_work() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=hang", json!({"provider": "codex", "mode": "write"}));
+    eventually("worker is up", || rig.read("detached").ends_with('\n'));
+    let copy = rig.home.join(".local/state/oms-v2/worktrees").join(&id);
+    let script = "echo done > kept.txt; git add .; git -c user.name=w -c user.email=w@example.invalid commit -qm w; echo more > loose.txt";
+    let shell = Command::new("sh")
+        .args(["-ec", script])
+        .current_dir(&copy)
+        .status();
+    assert!(shell.unwrap().success());
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+
+    let all: Vec<_> = (0..6)
+        .map(|_| {
+            rig.command()
+                .args(["--json", "agents"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for mut child in all {
+        assert!(child.wait().unwrap().success());
+    }
+    let run = &rig.json(&["agents"])[0];
+    assert_eq!(run["status"], "interrupted");
+    assert_eq!(
+        run["changed_files"],
+        json!(["A\tkept.txt", "A\tloose.txt"]),
+        "{run}"
+    );
+    let patch = fs::read_to_string(run["patch"].as_str().unwrap()).unwrap();
+    assert!(patch.contains("+done") && patch.contains("+more"));
+    assert!(!copy.exists());
 }
 
 #[test]

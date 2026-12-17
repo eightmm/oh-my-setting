@@ -140,18 +140,36 @@ impl Store {
         Ok(runs)
     }
 
-    pub fn prune(&self, keep: usize) -> Result<()> {
-        for run in self
-            .list()?
-            .iter()
-            .skip(keep)
-            .filter(|r| !r.status.is_live())
-        {
-            fs::remove_dir_all(self.dir(&run.id))?;
+    /// Held until the returned file is dropped; None when another process
+    /// holds it. The kernel releases it if that process dies.
+    pub fn claim_recovery(&self) -> Result<Option<fs::File>> {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.root.join("recovery.lock"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// The snapshot a run's copy started from, saved once the copy is complete.
+    pub fn base(&self, id: &str) -> Option<String> {
+        fs::read_to_string(self.dir(id).join("base")).ok()
+    }
+
+    /// Best effort: two processes may do this at once, and an old record that
+    /// cannot be removed must not stop anything else.
+    pub fn prune(&self, keep: usize) {
+        let runs = self.list().unwrap_or_default();
+        for run in runs.iter().skip(keep).filter(|r| !r.status.is_live()) {
+            let _ = fs::remove_dir_all(self.dir(&run.id));
             // Present only if its changes could not be collected.
             let _ = fs::remove_dir_all(self.worktree(&run.id));
         }
-        Ok(())
     }
 
     pub fn open_transcript(&self, id: &str) -> Result<Transcript> {
@@ -161,8 +179,8 @@ impl Store {
             .mode(0o600)
             .open(self.dir(id).join("transcript.txt"))?;
         Ok(Transcript {
+            size: file.metadata()?.len(),
             file,
-            size: 0,
             in_key: false,
         })
     }

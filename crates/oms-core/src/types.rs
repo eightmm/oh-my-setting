@@ -197,6 +197,17 @@ pub struct Usage {
     pub credits: Option<f64>,
 }
 
+impl Usage {
+    pub fn add(&mut self, more: &Usage) {
+        self.input_tokens += more.input_tokens;
+        self.output_tokens += more.output_tokens;
+        self.cached_tokens += more.cached_tokens;
+        if let Some(credits) = more.credits {
+            *self.credits.get_or_insert(0.0) += credits;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub severity: String,

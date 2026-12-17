@@ -21,7 +21,7 @@ async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String>
         env.iter()
             .map(|(k, v)| (k.to_string(), v.display().to_string())),
     );
-    // Repository hooks and filters of an untrusted tree have no say here.
+    // Hooks of the repository have no say here.
     let mut full: Vec<OsString> = [
         "-c",
         "core.hooksPath=/dev/null",
@@ -84,8 +84,7 @@ pub async fn diff(cwd: &Path) -> Option<String> {
 }
 
 pub struct Checkout {
-    repo: PathBuf,
-    base: String,
+    pub base: String,
     pub path: PathBuf,
     /// Same place inside the copy as the caller's directory in the repository.
     pub cwd: PathBuf,
@@ -135,24 +134,23 @@ impl Checkout {
             .ok()
             .and_then(|c| c.strip_prefix(&repo).map(Path::to_path_buf).ok())
             .unwrap_or_default();
+        let cwd = at.join(inner);
+        // Git does not keep a directory that holds only ignored files.
+        std::fs::create_dir_all(&cwd)?;
         Ok(Self {
-            cwd: at.join(inner),
-            repo,
+            cwd,
             base,
             path: at.into(),
         })
     }
 
-    /// Takes over a copy left by a dead owner; its HEAD is still the snapshot.
-    pub async fn reopen(cwd: &Path, at: &Path) -> Option<Self> {
-        let repo = root(cwd).await?;
-        let base = git(at, &["rev-parse", "HEAD"], &[]).await.ok()?;
-        Some(Self {
-            repo,
-            base: base.trim().into(),
+    /// Takes over a complete copy left by a dead owner.
+    pub fn reopen(at: &Path, base: String) -> Self {
+        Self {
+            base,
             path: at.into(),
             cwd: at.into(),
-        })
+        }
     }
 
     /// Lists the changed files and, if there are any, has Git itself write the
@@ -187,9 +185,9 @@ impl Checkout {
     pub async fn remove(self) {
         let path = self.path.display().to_string();
         let args = ["worktree", "remove", "--force", &path];
-        if git(&self.repo, &args, &[]).await.is_err() {
+        if git(&self.path, &args, &[]).await.is_err() {
+            // Git drops the leftover entry of a missing worktree by itself.
             let _ = std::fs::remove_dir_all(&self.path);
-            let _ = git(&self.repo, &["worktree", "prune"], &[]).await;
         }
     }
 }

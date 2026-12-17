@@ -21,12 +21,13 @@ pub struct Quota {
 
 impl Quota {
     /// The most used window that applies to `group` and has not reset since it
-    /// was observed. A window past its reset time says nothing about now.
+    /// was observed. A window past its reset time says nothing about now, and
+    /// one without a reset time counts for an hour.
     pub fn fullest(&self, group: Option<&str>, now: i64) -> Option<&Window> {
         self.windows
             .iter()
             .filter(|w| w.group.is_none() || group.is_none() || w.group.as_deref() == group)
-            .filter(|w| w.resets_at.is_none_or(|at| at > now))
+            .filter(|w| w.resets_at.unwrap_or(self.observed_at + 3600) > now)
             .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
     }
 }
@@ -222,5 +223,10 @@ mod tests {
         assert!(!quota.credits_possible);
         assert_eq!(quota.fullest(None, 99).unwrap().used_percent, 100.0);
         assert!(quota.fullest(None, 101).is_none());
+        let mut quota = quota;
+        quota.windows[0].resets_at = None;
+        let seen = quota.observed_at;
+        assert!(quota.fullest(None, seen + 60).is_some());
+        assert!(quota.fullest(None, seen + 3601).is_none());
     }
 }

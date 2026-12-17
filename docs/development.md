@@ -8,7 +8,7 @@ hook run the same script. It calls no model.
 |---|---|
 | `crates/oms-core/src` | parsers, routing, billing, processes, worktrees |
 | `crates/oms-cli/tests/it` | the real binary with fake CLIs (`tests/fake/provider.sh`) |
-| `extensions/pi/tests` | the extension with the real binary, the Hub, a load in real Pi |
+| `extensions/pi/tests` | the extension with the real binary, the Hub, and real Pi driven by a local model |
 | `tests/install.sh` | install, reinstall, uninstall in a private HOME |
 
 A fake CLI behaves as the task says: `FAKE=crash`, or `FAKE=quota@codex` for one

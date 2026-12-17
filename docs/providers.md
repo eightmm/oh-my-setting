@@ -11,9 +11,9 @@ kiro-cli 3.11.1 and pi 1.10.0. "Live" means a real model call was made.
 | Write run | yes | yes | yes | no | no |
 | Models from | `debug models` | aliases | `models` | `--list-models` | `--list-models` |
 | Limits from | app server | last run's stream | `usage` | `/usage` | Codex limits, same account assumed |
-| Live: read-only | yes | yes | yes | yes | no, mock only |
+| Live: read-only | yes | yes | yes | yes | no, its saved login had expired |
 | Live: write, escape blocked | yes | yes | yes | – | – |
-| Live: follow-up | no | no | no | yes | – |
+| Live: follow-up | yes | yes | yes | yes | – |
 
 **Kiro** is used only when you name it. Its
 [FAQ](https://kiro.dev/faq/) allows Kiro CLI and software development
@@ -31,7 +31,8 @@ CLI; Pi's Anthropic login is not used as a worker.
 - A worker inherits a short allowlist of variables; API keys are not on it.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
 - If an account holds credits, a run is refused from 98% of the plan, because
-  some CLIs switch to credits silently. agy also gets `useG1Credits: false`.
+  some CLIs switch to credits silently. Codex is also refused while its limits
+  cannot be read. agy also gets `useG1Credits: false`.
 - If Claude reports overage during a run, the run is stopped.
 - A long run can still cross a limit after it started. OMS sees that only if the
   provider reports it in the stream.

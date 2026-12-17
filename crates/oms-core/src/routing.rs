@@ -111,7 +111,7 @@ pub fn plan(
     ranked.sort_by_key(|(rank, _)| *rank);
     // `stop` forbids moving past a spent provider, not having one further down.
     if let (OnExhausted::Stop, Some((at, reason))) = (cfg.billing.on_quota_exhausted, spent)
-        && ranked.first().is_none_or(|((.., order), _)| at < *order)
+        && ranked.iter().all(|((.., order), _)| at < *order)
     {
         return Err(reason);
     }

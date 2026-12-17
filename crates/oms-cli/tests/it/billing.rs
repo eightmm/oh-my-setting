@@ -80,6 +80,10 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
     let out = rig.cli(&["run", "w"]);
     assert!(!out.status.success());
     assert_eq!(rig.model_calls().len(), 3);
+    // Limits that cannot be read are no proof of a covered run.
+    rig.put("codex.limits", r#"{"id":3,"result":{}}"#);
+    let out = rig.cli(&["run", "--provider", "codex", "v"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("billing_blocked"));
     // The same holds when the limit is only met during the run.
     rig.put("codex.limits", &limits(10, false));
     let run = rig.json(&["run", "FAKE=quota@codex"]);

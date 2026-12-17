@@ -95,8 +95,12 @@ impl Manager {
     }
 
     /// Settles runs whose owner died: stops a worker that outlived it and keeps
-    /// the text and file changes it had produced so far.
+    /// the text and file changes it had produced so far. One process at a time
+    /// does this; the others go on without waiting.
     pub async fn recover(&self) -> Result<usize> {
+        let Some(_claim) = self.store.claim_recovery()? else {
+            return Ok(0);
+        };
         let orphans = self.store.orphans()?;
         for mut run in orphans.iter().cloned() {
             if let Some(child) = &run.child {
@@ -104,13 +108,16 @@ impl Manager {
             }
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
-                match Checkout::reopen(Path::new(&run.cwd), &copy).await {
-                    Some(checkout) => {
-                        if let Err(e) = self.keep_change(&mut run, checkout).await {
-                            run.route.push(e.to_string());
-                        }
+                let kept = match self.store.base(&run.id) {
+                    Some(base) => {
+                        self.keep_change(&mut run, Checkout::reopen(&copy, base))
+                            .await
                     }
-                    None => std::fs::remove_dir_all(&copy)?,
+                    // The copy was never finished, so no worker ran in it.
+                    None => std::fs::remove_dir_all(&copy).map_err(Into::into),
+                };
+                if let Err(e) = kept {
+                    run.route.push(e.to_string());
                 }
             }
             run.status = RunStatus::Interrupted;
@@ -125,7 +132,7 @@ impl Manager {
             }
             self.store.save(&run)?;
         }
-        self.store.prune(self.cfg.limits.keep_runs)?;
+        self.store.prune(self.cfg.limits.keep_runs);
         Ok(orphans.len())
     }
 
@@ -305,7 +312,10 @@ impl Manager {
             );
             run
         };
-        self.store.save(&run)?;
+        if let Err(e) = self.store.save(&run) {
+            lock(&self.live).remove(&run.id);
+            return Err(e);
+        }
         let (me, id) = (self.clone(), run.id.clone());
         tokio::spawn(async move {
             let run = me.drive(&id, req, resume, cancelled).await;
@@ -329,6 +339,7 @@ impl Manager {
             // Waiters read the store, so it is written before they wake.
             lock(&me.live).remove(&id);
             let _ = finished.send(true);
+            me.store.prune(me.cfg.limits.keep_runs);
             if let Some(tx) = &me.notices {
                 let _ = tx.send(Notice::Finished { run: Box::new(run) }).await;
             }
@@ -449,6 +460,20 @@ impl Manager {
         let total = plan.choices.len();
         for (at, choice) in plan.choices.iter().enumerate() {
             let kind = Kind::parse(&choice.provider).expect("routing returns known providers");
+            if self.store.cancel_requested(id) {
+                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+            }
+            if at > 0 {
+                // The attempt before this one may have taken long enough for
+                // the plan to fill up.
+                let fresh = self.statuses(&[kind], true).await;
+                let admitted = fresh
+                    .first()
+                    .map(|s| billing::admit(&self.cfg, s, &choice.model, true));
+                if let Some(Err(e)) = admitted {
+                    return finish(snapshot(), RunStatus::Failed, Some(e));
+                }
+            }
             let program = statuses.iter().find(|s| s.id == kind.id());
             let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
             let began = self.update(id, |run| {
@@ -537,7 +562,9 @@ impl Manager {
         let checkout = match mode {
             Mode::Write => {
                 let at = self.store.worktree(call.id);
-                Some(Checkout::create(Path::new(&call.req.cwd), &at).await?)
+                let copy = Checkout::create(Path::new(&call.req.cwd), &at).await?;
+                self.store.put(call.id, "base", &copy.base)?;
+                Some(copy)
             }
             Mode::ReadOnly => None,
         };
@@ -589,8 +616,13 @@ impl Manager {
             spec,
             cancelled,
             |child| {
-                if let Some(run) = self.update(call.id, |run| run.child = Some(child)) {
+                if let Some(run) = self.update(call.id, |run| run.child = Some(child.clone())) {
                     let _ = self.store.save(&run);
+                }
+                // Saved first, then checked; a canceller marks first, then looks
+                // for the child. So one of the two always sees the other.
+                if self.store.cancel_requested(call.id) {
+                    process::stop_orphan(&child, call.id);
                 }
             },
             |line| seen.line(line),
@@ -600,7 +632,9 @@ impl Manager {
         let outcome = exit.and_then(|exit| seen.outcome(&exit, &text, limit));
         let usage = seen.usage.clone();
         let mut run = self.update(call.id, |_| {}).expect("run is live");
-        run.usage = usage;
+        if let Some(usage) = usage {
+            run.usage.get_or_insert_default().add(&usage);
+        }
         run.child = None;
         describe(&mut run, &text);
         let kept = match checkout {
@@ -608,9 +642,8 @@ impl Manager {
             None => Ok(()),
         };
         self.update(call.id, |live| *live = run);
-        if !text.is_empty() {
-            self.store.put(call.id, "result.md", &text)?;
-        }
+        // Also when empty: the text of an earlier attempt is not this result.
+        self.store.put(call.id, "result.md", &text)?;
         // Lost changes outrank how the worker ended, and forbid a fallback.
         kept.and(outcome)
     }
@@ -702,7 +735,9 @@ impl Manager {
                 let _ = done.wait_for(|d| *d).await;
             }
         };
-        let _ = tokio::time::timeout(Duration::from_secs(10), settle).await;
+        // Time for the grace period and for collecting a large change. Beyond
+        // it the next core settles the run.
+        let _ = tokio::time::timeout(Duration::from_secs(60), settle).await;
     }
 }
 
@@ -789,13 +824,7 @@ impl Collector<'_> {
                 self.tell(line, true);
             }
             Event::Usage(usage) => {
-                let sum = self.usage.get_or_insert_default();
-                sum.input_tokens += usage.input_tokens;
-                sum.output_tokens += usage.output_tokens;
-                sum.cached_tokens += usage.cached_tokens;
-                if let Some(credits) = usage.credits {
-                    *sum.credits.get_or_insert(0.0) += credits;
-                }
+                self.usage.get_or_insert_default().add(&usage);
             }
             Event::Quota(quota) => {
                 let _ = manager.store.save_quota(self.call.kind.id(), &quota);

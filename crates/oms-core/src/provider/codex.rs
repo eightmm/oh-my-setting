@@ -127,6 +127,11 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     };
     s.plan = row.get("planType").and_then(Value::as_str).map(Into::into);
     s.quota = quota::codex(&limits);
+    if s.quota.is_none() && s.billing == Billing::Subscription {
+        // Codex moves on to credits by itself, so a full plan must be visible.
+        s.billing = Billing::Unknown;
+        s.notes.push("plan limits could not be read".into());
+    }
 }
 
 /// Login and limits from the CLI's own app server; credentials stay inside it.

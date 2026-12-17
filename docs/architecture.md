@@ -34,12 +34,18 @@ and the tools return an error that says what is missing.
 4. **Outcome.** Success needs the provider's end marker, an answer and exit
    code 0. Anything else is a named failure with the partial text kept.
 5. **Fallback.** Only for an unnamed provider, only on login, limit, model or
-   transport trouble, and only if no file changed.
+   transport trouble, and only if no file changed. Billing is checked again
+   before each one.
 
 Cancel and timeout send TERM to the group, then KILL after three seconds. The
-leader is reaped last, so its group id cannot have been reused. A core that
-was killed leaves records with its PID and start time; the next core stops any
-surviving worker and marks the run `interrupted`.
+leader is reaped last, so its group id cannot have been reused. Agent CLIs start
+tools in sessions of their own; on Linux those are found by the run id in their
+environment and killed too. On macOS such a tool can outlive its run.
+
+A core that was killed leaves records with its PID and start time. The next
+core, and only one at a time, stops any surviving worker, collects its patch and
+marks the run `interrupted`. Changes that cannot be collected stay in their
+worktree, and the record says where.
 
 ## State
 
@@ -65,7 +71,9 @@ field changes meaning.
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `shutdown` | | cancels what runs, then exits |
 
-Notifications: `agent.started`, `agent.progress`, `agent.finished` (exactly one
-per run, whatever its status). Progress is dropped when the client is slow;
+Notifications: `agent.started` (one per attempt), `agent.progress` and
+`agent.finished` (exactly one per run the core settles; a run settled by a later
+core is only in the list). At most 64 requests are open at once; more are
+refused, but a cancel always gets through. Progress is dropped when the client is slow;
 replies and results are not. `tests/fixtures/protocol.json` is the contract that
 Rust and TypeScript tests both check.
