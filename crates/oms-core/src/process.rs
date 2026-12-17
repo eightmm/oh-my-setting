@@ -315,10 +315,12 @@ pub fn is_alive(id: &ProcessId) -> bool {
     !id.started.is_empty() && identify(id.pid).as_ref() == Some(id)
 }
 
-/// Stops a worker left by a dead owner. Only an exact identity match counts; a
-/// reused PID is left alone.
-pub fn stop_orphan(id: &ProcessId, run: &str) {
-    if let Some(pid) = Pid::from_raw(id.pid).filter(|_| is_alive(id)) {
+/// Stops a worker this process does not supervise. Only an exact identity match
+/// counts; a reused PID is left alone. The owner may have died before it could
+/// record an identity, so the marker is looked for in any case.
+pub fn stop_orphan(id: Option<&ProcessId>, run: &str) {
+    let leader = id.filter(|id| is_alive(id));
+    if let Some(pid) = leader.and_then(|id| Pid::from_raw(id.pid)) {
         let _ = kill_process_group(pid, Signal::KILL);
     }
     sweep(run);

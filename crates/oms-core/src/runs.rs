@@ -103,9 +103,7 @@ impl Manager {
         };
         let orphans = self.store.orphans()?;
         for mut run in orphans.iter().cloned() {
-            if let Some(child) = &run.child {
-                process::stop_orphan(child, &run.id);
-            }
+            process::stop_orphan(run.child.as_ref(), &run.id);
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
                 let kept = match self.store.base(&run.id) {
@@ -622,7 +620,7 @@ impl Manager {
                 // Saved first, then checked; a canceller marks first, then looks
                 // for the child. So one of the two always sees the other.
                 if self.store.cancel_requested(call.id) {
-                    process::stop_orphan(&child, call.id);
+                    process::stop_orphan(Some(&child), call.id);
                 }
             },
             |line| seen.line(line),
@@ -704,9 +702,7 @@ impl Manager {
         if run.status.is_live() {
             // Another process owns it: leave a marker, then stop its worker.
             self.store.request_cancel(id)?;
-            if let Some(child) = &run.child {
-                process::stop_orphan(child, id);
-            }
+            process::stop_orphan(run.child.as_ref(), id);
         }
         Ok(run)
     }

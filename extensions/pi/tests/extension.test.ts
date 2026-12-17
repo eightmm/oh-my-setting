@@ -87,12 +87,13 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 
 run("a lost core interrupts its runs once and the next call starts another", async (r) => {
 	await r.tool("oms_delegate", { action: "ask", task: "FAKE=hang", background: true });
-	await until("worker", () => r.calls().length > 0);
+	const pid = join(r.home, "detached");
+	await until("worker", () => existsSync(pid) && readFileSync(pid, "utf8").endsWith("\n"));
 	execFileSync("pkill", ["-KILL", "-P", String(process.pid), "-x", "oms-v2"]);
 	await until("message", () => r.messages.length > 0);
 	assert.match(r.messages[0]?.message.content, /interrupted/);
 	assert.match(r.notes[0] ?? "", /core stopped \(SIGKILL\)/);
-	const worker = readFileSync(join(r.home, "detached"), "utf8").trim();
+	const worker = readFileSync(pid, "utf8").trim();
 	await until("the orphan's end without another call", () => !existsSync(`/proc/${worker}`));
 	assert.match(body(await r.tool("oms_delegate", { action: "ask", task: "go on" })), /succeeded/);
 	assert.match(body(await r.tool("oms_agents", {})), /interrupted/);
