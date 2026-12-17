@@ -757,7 +757,7 @@ run("one turn is undone by itself, found by its request, and brought back", asyn
 	const numbers = Array.from({ length: 30 }, (_, i) => `${i}`);
 	writeFileSync(path, numbers.join("\n"));
 	const edit = (from: string, to: string) => () => writeFileSync(path, readFileSync(path, "utf8").replace(`\n${from}\n`, `\n${to}\n`));
-	await turn(r, "just a question", [["read", { path: "a.txt" }, () => {}]]);
+	await turn(r, "just a question", [["read", { path: "a.txt" }, () => {}], ["lsp_goto_definition", { path: "a.txt" }, () => {}]]);
 	assert.equal(existsSync(join(r.home, ".local/state/oms-v2")), false, "no core was started");
 
 	await turn(r, "make it faster", [["edit", { path: "a.txt" }, edit("5", "five")], ["bash", { command: "x" }, () => writeFileSync(join(r.repo, "lock"), "x\n")]]);
