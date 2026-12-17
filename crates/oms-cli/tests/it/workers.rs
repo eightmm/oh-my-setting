@@ -1085,3 +1085,30 @@ fn another_process_can_see_and_cancel_a_run() {
         ("cancelled", &json!("cancelled"))
     );
 }
+
+#[test]
+fn a_bad_transcript_does_not_block_run_recovery() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let good = c.run("FAKE=hang", json!({"provider": "codex"}));
+    eventually("first worker is up", || {
+        rig.read("detached").ends_with('\n')
+    });
+    let bad = c.run("FAKE=hang", json!({"provider": "claude"}));
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+
+    // A transcript can be unreadable even though its run record is intact.
+    let path = rig.home.join(".local/state/oms-v2/runs").join(&bad);
+    fs::create_dir(path.join("transcript.txt")).unwrap();
+    let mut c = rig.serve();
+    let get =
+        |c: &mut Client, id: &str| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+    let recovered = get(&mut c, &bad);
+    assert_eq!(recovered["status"], "interrupted");
+    assert!(recovered["route"].as_array().unwrap().iter().any(|step| {
+        step.as_str()
+            .is_some_and(|text| text.contains("could not read the recovery transcript"))
+    }));
+    assert_eq!(get(&mut c, &good)["status"], "interrupted");
+}
