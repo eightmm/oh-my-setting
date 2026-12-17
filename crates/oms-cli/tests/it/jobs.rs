@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{fs, time::Duration};
 
 fn start(c: &mut Client, rig: &Rig, command: &str, extra: Value) -> Result<Value, Value> {
-    let mut params = json!({"command": command, "cwd": rig.repo.display().to_string()});
+    let mut params = json!({"command": command, "cwd": rig.repo.display().to_string(), "env": {"PATH": "/usr/bin:/bin"}});
     for (key, value) in extra.as_object().unwrap() {
         params[key] = value.clone();
     }
@@ -21,20 +21,21 @@ fn log(run: &Value) -> String {
 #[test]
 fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
     let mut rig = Rig::new();
-    rig.env.push(("MY_SETTING".into(), "from the user".into()));
-    // As in a job that runs a core of its own.
-    rig.env.push(("OMS_V2_RUN".into(), "outer".into()));
+    rig.env
+        .push(("GONE".into(), "since the core started".into()));
     let mut c = rig.serve();
-    let command = "echo one; echo two >&2; echo three; echo \"$MY_SETTING in $PWD\"\n\
+    // An exported function, and the mark of a run that Pi itself works in.
+    let env = json!({"MY_SETTING": "from the user", "BASH_FUNC_module%%": "() { echo \"loaded $1\"; }", "OMS_V2_RUN": "outer"});
+    let command = "echo one; echo two >&2; echo three; echo \"$MY_SETTING$GONE in $PWD\"; module cuda\n\
                    read -r x || echo no input; printf 'four'; exit 3";
-    let run = start(&mut c, &rig, command, json!({"session": "s1"})).unwrap();
+    let run = start(&mut c, &rig, command, json!({"session": "s1", "env": env})).unwrap();
     assert_eq!(
         (&run["status"], &run["action"], &run["task"]),
         (&json!("running"), &json!("job"), &json!(command))
     );
     let run = c.wait(run["id"].as_str().unwrap());
     let said = format!(
-        "one\ntwo\nthree\nfrom the user in {}\nno input\nfour",
+        "one\ntwo\nthree\nfrom the user in {}\nloaded cuda\nno input\nfour",
         rig.repo.display()
     );
     assert_eq!(run["summary"], said);
@@ -137,6 +138,27 @@ fn the_end_of_a_long_log_survives_and_any_part_can_be_read() {
 }
 
 #[test]
+fn what_a_long_command_said_outlives_many_short_ones() {
+    let rig = Rig::new();
+    rig.config("[limits]\nkeep_runs = 2\n");
+    let mut c = rig.serve();
+    let command = "echo building; while [ ! -e ../open ]; do sleep 0.02; done; echo built";
+    let long = start(&mut c, &rig, command, json!({})).unwrap();
+    let short: Vec<_> = (0..4)
+        .map(|_| finish(&mut c, &rig, "true", json!({})))
+        .collect();
+    rig.put("open", "");
+    let long = c.wait(long["id"].as_str().unwrap());
+    finish(&mut c, &rig, "true", json!({}));
+    assert_eq!(log(&long), "building\nbuilt\n");
+    eventually("the others are gone", || {
+        short
+            .iter()
+            .all(|run| !std::path::Path::new(run["log"].as_str().unwrap()).exists())
+    });
+}
+
+#[test]
 fn progress_shows_as_activity_and_only_its_last_state_is_kept() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -149,7 +171,7 @@ fn progress_shows_as_activity_and_only_its_last_state_is_kept() {
     let id = json!({"id": run["id"]});
     eventually("the first lines", || {
         rig.read(&format!(
-            ".local/state/oms-v2/runs/{}/transcript.txt",
+            ".local/state/oms-v2/runs/{}/log-0",
             run["id"].as_str().unwrap()
         )) == "3/3 steps\ndos\n"
     });
@@ -249,8 +271,9 @@ fn secrets_stay_out_of_every_record_of_a_job() {
         &mut c,
         &rig,
         &command,
-        json!({"name": format!("with {secret}")}),
+        json!({"name": format!("with {secret}"), "env": {"PATH": "/usr/bin:/bin", "X": "only-the-command-knows"}}),
     );
+    assert!(!run.to_string().contains("only-the-command-knows"));
     assert_eq!(
         run["status"], "succeeded",
         "the command itself is untouched"
@@ -261,9 +284,9 @@ fn secrets_stay_out_of_every_record_of_a_job() {
         .unwrap();
     for file in fs::read_dir(dir).unwrap() {
         let path = file.unwrap().path();
-        assert!(
-            !fs::read_to_string(&path).unwrap().contains(&secret),
-            "{path:?}"
-        );
+        let text = fs::read_to_string(&path).unwrap();
+        for hidden in [&secret, "only-the-command-knows"] {
+            assert!(!text.contains(hidden), "{path:?}");
+        }
     }
 }

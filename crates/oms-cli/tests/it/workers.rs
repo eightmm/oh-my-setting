@@ -94,7 +94,7 @@ fn every_method_and_notification_keeps_its_contract() {
         let notice = c.until(|n| n["method"] == **method);
         assert_eq!(keys(&notice["params"]), names(fields), "{method}");
     }
-    let job = json!({"command": "true", "cwd": cwd});
+    let job = json!({"command": "true", "cwd": cwd, "env": {}});
     let job = c.call("job.start", job).unwrap();
     assert_eq!(keys(&job), names(&contract["methods"]["job.start"]));
     assert_eq!(keys(&job["run"]), names(&contract["run"]));

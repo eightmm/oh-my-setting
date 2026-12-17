@@ -92,9 +92,13 @@ export function rig(options: { bin?: string } = {}): Rig {
 				return [];
 			}
 		},
-		tool: (name, params, signal, onUpdate) => self.tools[name].execute("call", params, signal, onUpdate, self.ctx),
+		tool: async (name, params, signal, onUpdate) => {
+			await ready;
+			return self.tools[name].execute("call", params, signal, onUpdate, self.ctx);
+		},
 		command: (args) => commands.oms.handler(args, self.ctx),
 		emit: async (event, data = {}) => {
+			if (event !== "session_start" && event !== "resources_discover") await ready;
 			let answer: Any;
 			for (const handler of handlers[event] ?? []) answer = (await handler(data, self.ctx)) ?? answer;
 			return answer;
@@ -135,7 +139,8 @@ export function rig(options: { bin?: string } = {}): Rig {
 	} as unknown as ExtensionAPI;
 	oms(api);
 	void self.emit("session_start");
-	void self.emit("resources_discover");
+	// Pi waits for it. Later, so that a test can write its settings first.
+	const ready = new Promise((r) => setImmediate(r)).then(() => self.emit("resources_discover"));
 	return self;
 }
 

@@ -10,6 +10,8 @@ import { type MainPolicy, type Methods, type Notice, type Paid, PROTOCOL_VERSION
 
 const MAX_BUFFER = 32 * 1024 * 1024;
 const HELLO_TIMEOUT = 15_000;
+/** The core drops a longer line, and cannot say whose it was. */
+const MAX_LINE = 4 * 1024 * 1024;
 
 export class CoreError extends Error {
 	readonly kind: string;
@@ -32,6 +34,7 @@ interface Connection {
 	ended: Promise<void>;
 	policy: MainPolicy;
 	hud: HudMode;
+	bash: boolean;
 }
 
 /** What applies while no core has answered. */
@@ -80,22 +83,18 @@ export class Core {
 		return (await this.send(connection, method, params)) as Methods[M][1];
 	}
 
-	async policy(): Promise<MainPolicy> {
-		try {
-			this.connecting ??= this.connect();
-			return (await this.connecting).policy;
-		} catch {
-			return STRICT;
-		}
-	}
+	policy = (): Promise<MainPolicy> => this.setting("policy", STRICT);
+	/** How the user wants the HUD. */
+	hud = (): Promise<HudMode> => this.setting("hud", "auto");
+	/** Whether Pi's `bash` may be extended. Not while that is unknown. */
+	bash = (): Promise<boolean> => this.setting("bash", false);
 
-	/** How the user wants the HUD, from the settings. */
-	async hud(): Promise<HudMode> {
+	private async setting<K extends "policy" | "hud" | "bash">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
 		try {
 			this.connecting ??= this.connect();
-			return (await this.connecting).hud;
+			return (await this.connecting)[key];
 		} catch {
-			return "auto";
+			return unknown;
 		}
 	}
 
@@ -112,15 +111,19 @@ export class Core {
 
 	private send(connection: Connection, method: string, params: unknown): Promise<unknown> {
 		const id = this.next++;
+		const line = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
+		if (Buffer.byteLength(line) > MAX_LINE) return Promise.reject(new CoreError("too long for the OMS core", "invalid_request"));
 		return new Promise((resolve, reject) => {
 			connection.pending.set(id, { resolve, reject });
-			connection.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+			connection.child.stdin.write(line);
 		});
 	}
 
 	private async connect(): Promise<Connection> {
 		const command = this.options.command ?? findCore();
-		const child = spawn(command, ["serve"], { stdio: ["pipe", "pipe", "pipe"] });
+		// In a session of its own, as Pi starts commands: without a terminal what
+		// asks for a password fails at once, with one it would stop and wait.
+		const child = spawn(command, ["serve"], { stdio: ["pipe", "pipe", "pipe"], detached: true });
 		const pending = new Map<number, Pending>();
 		let stderr = "";
 		let ready = false;
@@ -149,7 +152,7 @@ export class Core {
 		);
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
-		const connection: Connection = { child, pending, ended, policy: STRICT, hud: "auto" };
+		const connection: Connection = { child, pending, ended, policy: STRICT, hud: "auto", bash: false };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
 			client: "oms-v2-pi",
@@ -162,15 +165,17 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered, hud, protocol_version } = reply as {
+			const { main_policy, recovered, hud, bash, protocol_version } = reply as {
 				main_policy?: MainPolicy;
 				recovered?: number;
 				hud?: HudMode;
+				bash?: boolean;
 				protocol_version?: number;
 			};
 			this.protocol = protocol_version;
 			connection.policy = main_policy ?? STRICT;
 			connection.hud = hud ?? "auto";
+			connection.bash = bash ?? false;
 			if (recovered) this.options.onRecovered(recovered);
 		} catch (error) {
 			end("the OMS core was not usable");

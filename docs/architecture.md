@@ -62,16 +62,43 @@ worktree, and the record says where.
 ## A background command
 
 The extension gives Pi's own `bash` two more parameters, `background` and
-`wake`, instead of adding a tool, so a permission extension that watches `bash`
-sees these commands too. It leaves a `bash` of another extension alone. A
-command is a run with the action `job`: same records, cancel and recovery, but
-no routing, no duplicate check and, unless one is given, no time limit below a
-week. It gets the environment of Pi. What it leaves running when its shell exits
-is stopped.
+`wake`, instead of adding a tool. A command is a run with the action `job`: same
+records, cancel and recovery, but no routing, no duplicate check and, unless one
+is given, no time limit below a week. A script that calls tools cannot start
+one, and with `-p` the parameters are missing, since Pi exits after its answer.
+
+Command, directory and environment are those Pi's own tool would use at that
+moment. The environment goes to the core over its private input and from there
+only to the command. Like the foreground it has no terminal, so a password
+prompt fails at once. When its shell exits, or the run is stopped, the rest of
+its process group and every process that still carries `OMS_V2_RUN` is stopped
+too. One that has left the group and dropped its environment, as with
+`env -i setsid …` or a service started through `sudo`, goes on; on macOS leaving
+the group is enough.
+
+Other extensions and `bash`:
+
+- A `tool_call` handler for `bash` sees and can block a background command. A
+  `tool_result` handler for `bash` sees only that it started. Its output reaches
+  the model as a message with the `customType` `oms-result`, which the `context`
+  event shows, or as the result of `oms_result`.
+- OMS does not touch a `bash` that another extension has registered by the end of
+  `session_start`. Of one registered later Pi tells nobody, and it uses the one
+  of the extension it loaded first. Such a `bash` therefore works only if its
+  extension is loaded before OMS.
+- Where Pi cut a long output, the shortened one is made from the file Pi saved,
+  but only if the text is still exactly Pi's; if a `tool_result` handler has
+  changed it, from the changed text. Lines from before the cut can appear that a
+  handler loaded before OMS never saw; one loaded after OMS sees them.
+
+`bash = false` in the [settings](providers.md#settings) turns all of this off:
+Pi's `bash` and its output stay as they are. A project cannot turn it on again,
+and while the settings cannot be read it is off.
 
 Ends that fall within 400 ms share one message. A failure starts a model turn; a
 success does so only with `wake`. Of the output the first 3 MiB and at least the
-last 512 KiB are kept.
+last 512 KiB are kept. An offset counts from the beginning of the whole output,
+so it stays right when the middle is dropped.
 
 `output.digest` leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
@@ -97,7 +124,7 @@ Automatic panes open only in the tmux server `oms-v2` made, never in yours.
 ## State
 
 `~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `result.md`,
-`transcript.txt` and `change.patch`. The newest 200 runs stay. There is no
+`transcript.txt` and `change.patch`. The 200 runs that ended last stay. There is no
 database and no other copy of this data; V1 files are never read.
 
 `history/` lists the last 50 changes per repository: what each turn, undo or
@@ -131,7 +158,7 @@ field changes meaning.
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text` | `run`; refused where the CLI takes no instruction now |
 | `agent.verdict` | `id`, `verdict` | `run` |
-| `job.start` | `command`, `cwd`, `name`, `timeout_secs`, `session`, `shell` | `run`; returns at once |
+| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell` | `run`; returns at once |
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since` | `tree` of the files now, `files` that differ from `since` |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |

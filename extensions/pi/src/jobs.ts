@@ -1,16 +1,20 @@
 // Shell commands in the background, as one more parameter of Pi's own `bash`.
-// Whatever watches or blocks `bash` therefore sees these commands too. Long
-// output of any bash call is shortened by the core before it enters the context.
+// Whatever watches or blocks the call of `bash` therefore sees these commands
+// too, but not their output. Long output of any bash call is shortened by the
+// core before it enters the context.
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+	type BashOperations,
+	type BashToolDetails,
 	createBashToolDefinition,
 	DEFAULT_MAX_BYTES,
 	type ExtensionAPI,
 	getShellConfig,
 	isBashToolResult,
+	isToolCallEventType,
 	type ToolResultEvent,
 	type ToolResultEventResult,
 } from "@earendil-works/pi-coding-agent";
@@ -20,8 +24,8 @@ import type { Run } from "./protocol.ts";
 
 /** Shorter output is not worth a second look. */
 const LONG = 8_000;
-/** Well below what the core takes in one message. */
-const MAX_REQUEST = 3_500_000;
+/** Bytes of a saved output that are still read, below what the core takes in one message. */
+const MAX_SAVED = 3_500_000;
 const PATIENCE = 5_000;
 /** Files with the original output; the oldest ones go first. */
 const MAX_FILES = 50;
@@ -50,20 +54,23 @@ function keep(text: string): string {
  * new job and whether its success should go on by itself.
  */
 export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (run: Run, wake: boolean) => void): void {
-	let ours = false;
+	let [builtin, ours] = [false, false];
+	const ask = () => pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo.source === "builtin" && pi.getActiveTools().includes("bash");
 
 	// Not in session_start: of two extensions that register a name the one loaded
 	// first wins, so a sandbox that brings its own bash there would lose to us.
-	pi.on("resources_discover", (_event, ctx) => {
-		const current = pi.getAllTools().find((tool) => tool.name === "bash");
-		if (current?.sourceInfo.source !== "builtin" || !pi.getActiveTools().includes("bash")) return;
+	// Pi tells nobody of one that comes later.
+	pi.on("resources_discover", async (_event, ctx) => {
+		builtin = ask();
+		// In these modes Pi exits after its answer, and so would the command.
+		if (!builtin || ctx.mode === "print" || ctx.mode === "json" || !(await core.bash())) return;
+		builtin = ask(); // One may have come meanwhile.
+		if (!builtin) return;
 		const { shellPath: path, shellCommandPrefix: commandPrefix } = pi.getSettings();
 		const shellPath = path?.replace(/^~(?=\/|$)/, homedir());
+		const options = { ...(shellPath ? { shellPath } : {}), ...(commandPrefix ? { commandPrefix } : {}) };
 		// Without renderers of its own the tool keeps Pi's.
-		const { renderCall: _call, renderResult: _result, ...bash } = createBashToolDefinition(ctx.cwd, {
-			...(shellPath ? { shellPath } : {}),
-			...(commandPrefix ? { commandPrefix } : {}),
-		});
+		const { renderCall: _call, renderResult: _result, ...bash } = createBashToolDefinition(ctx.cwd, options);
 		ours = true;
 		pi.registerTool({
 			...bash,
@@ -78,35 +85,45 @@ export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (
 				wake: Type.Optional(Type.Boolean({ description: "With background: let you continue also when it succeeds, for work that depends on it" })),
 			}),
 			async execute(id, { background, wake, ...params }, signal, onUpdate, ctx) {
-				if (!background || ctx.mode === "print" || ctx.mode === "json") {
-					const result = await bash.execute(id, params, signal, onUpdate, ctx);
-					if (background) result.content.push({ type: "text", text: "[Ran in the foreground: Pi exits after this answer.]" });
-					return result;
-				}
+				if (!background) return bash.execute(id, params, signal, onUpdate, ctx);
 				signal?.throwIfAborted();
-				const { command, timeout } = params;
+				const { timeout } = params;
 				if (timeout !== undefined && !(timeout > 0)) throw new Error("Invalid timeout: must be a positive number of seconds");
 				fresh();
-				const { run } = await core.call("job.start", {
-					command: commandPrefix ? `${commandPrefix}\n${command}` : command,
-					// Not the user's prefix, which would be the first line of each.
-					name: command.trim().split("\n", 1)[0] ?? "",
-					cwd: ctx.cwd,
-					session: ctx.sessionManager.getSessionId(),
-					shell: getShellConfig(shellPath).shell,
-					...(timeout ? { timeout_secs: Math.ceil(timeout) } : {}),
-				});
-				started(run, wake ?? false);
-				const then = wake ? "you go on then" : "only a failure starts a new turn";
-				const text = `Started in the background: ${run.id}. Do not poll; its end arrives as a message (${then}).`;
+				let text = "";
+				// Pi's own tool decides what runs, where and with which environment.
+				const exec: BashOperations["exec"] = async (command, cwd, { env = process.env }) => {
+					const { run } = await core.call("job.start", {
+						command,
+						cwd,
+						env,
+						// Not the user's prefix, which would be the first line of each.
+						name: params.command.trim().split("\n", 1)[0] ?? "",
+						session: ctx.sessionManager.getSessionId(),
+						shell: getShellConfig(shellPath).shell,
+						...(timeout ? { timeout_secs: Math.ceil(timeout) } : {}),
+					});
+					started(run, wake ?? false);
+					const then = wake ? "you go on then" : "only a failure starts a new turn";
+					text = `Started in the background: ${run.id}. Do not poll; its end arrives as a message (${then}).`;
+					return { exitCode: 0 };
+				};
+				await createBashToolDefinition(ctx.cwd, { ...options, operations: { exec } }).execute(id, params, signal, undefined, ctx);
 				return { content: [{ type: "text", text }], details: undefined };
 			},
 		});
 	});
 
+	pi.on("tool_call", (event) => {
+		if (!ours || !event.parentToolCallId || !isToolCallEventType("bash", event)) return undefined;
+		// It would get no exit code and no output where it expects both.
+		const reason = "A script cannot start a background command; leave `background` out, or call bash directly";
+		return (event.input as { background?: boolean }).background ? { block: true, reason } : undefined;
+	});
+
 	pi.on("tool_result", async (event) => {
 		// A script that calls bash decides itself what the model sees.
-		if (!ours || event.parentToolCallId) return undefined;
+		if (!builtin || event.parentToolCallId) return undefined;
 		let timer: NodeJS.Timeout | undefined;
 		const patience = new Promise<undefined>((resolve) => {
 			timer = setTimeout(resolve, PATIENCE, undefined);
@@ -131,26 +148,34 @@ async function shorten(event: ToolResultEvent, core: Core): Promise<ToolResultEv
 	if (!isBashToolResult(event) || event.input.background || READS.test(String(event.input.command))) return undefined;
 	const [part] = event.content;
 	if (event.content.length !== 1 || part?.type !== "text" || Buffer.byteLength(part.text) < LONG) return undefined;
+	if (!(await core.bash())) return undefined;
 	// Where Pi cut the output it saved the whole, and an early error may be only there.
-	const cut = part.text.lastIndexOf("\n\n[Showing ");
-	const saved = event.details?.fullOutputPath;
-	let [whole, end] = [part.text, ""];
-	if (cut >= 0) {
-		const close = saved ? part.text.indexOf(`${saved}]`, cut) : -1;
-		if (!saved || close < 0) return undefined;
-		whole = await readFile(saved, "utf8");
-		end = part.text.slice(close + saved.length + 1);
-	}
-	if (JSON.stringify(whole).length > MAX_REQUEST) return undefined;
+	const { whole, end, saved } = (await original(part.text, event.details)) ?? { whole: part.text, end: "", saved: undefined };
 	const { text, dropped } = await core.call("output.digest", { text: whole });
 	const size = Buffer.byteLength(text);
 	if (!dropped || size > DEFAULT_MAX_BYTES || size >= Buffer.byteLength(part.text)) return undefined;
 	const fullOutputPath = saved ?? keep(whole);
-	const note = `[${dropped} routine lines are left out. Full output with the same line numbers: ${fullOutputPath}]`;
+	const what = saved || !event.details?.fullOutputPath ? "Full output" : "This part";
+	const note = `[${dropped} routine lines are left out. ${what} with the same line numbers: ${fullOutputPath}]`;
 	return {
 		content: [{ type: "text", text: `${text.trimEnd()}${end}\n\n${note}` }],
-		details: { fullOutputPath },
+		...(saved || !event.details ? { details: { fullOutputPath } } : {}),
 		// Pi drops this with the old text otherwise.
 		...(event.structuredContent === undefined ? {} : { structuredContent: event.structuredContent }),
 	};
+}
+
+/**
+ * The saved output behind a text that Pi cut, or nothing if the text is not just
+ * as Pi made it: what another extension took out of it would come back.
+ */
+async function original(text: string, details: BashToolDetails | undefined) {
+	const { fullOutputPath: saved, truncation } = details ?? {};
+	if (!saved || !truncation?.truncated || !text.startsWith(`${truncation.content}\n\n[Showing `)) return undefined;
+	const footer = `Full output: ${saved}]`;
+	const close = text.indexOf(footer, truncation.content.length);
+	if (close < 0 || (await stat(saved)).size > MAX_SAVED) return undefined;
+	const whole = await readFile(saved, "utf8");
+	const same = [truncation.content, `${truncation.content}\n`].some((shown) => whole.endsWith(shown));
+	return same ? { whole, end: text.slice(close + footer.length), saved } : undefined;
 }

@@ -196,6 +196,8 @@ pub struct Config {
     pub tmux: bool,
     /// How Pi shows the workspace when it starts.
     pub hud: Hud,
+    /// Let Pi's `bash` run commands in the background and shorten long output.
+    pub bash: bool,
     pub providers: BTreeMap<String, Provider>,
     pub accounts: BTreeMap<String, Account>,
 }
@@ -209,6 +211,7 @@ impl Default for Config {
             pass_env: Vec::new(),
             tmux: true,
             hud: Hud::Auto,
+            bash: true,
             providers: BTreeMap::new(),
             accounts: BTreeMap::new(),
         }
