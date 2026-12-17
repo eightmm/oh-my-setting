@@ -249,7 +249,8 @@ impl Manager {
                     kept.quota.clone_from(&status.quota);
                 }
             }
-            if let Err(e) = billing::admit(&self.cfg, &status, &call.choice.model, false)
+            let paid = call.req.paid.as_deref();
+            if let Err(e) = billing::admit(&self.cfg, &status, &call.choice.model, false, paid)
                 && e.kind == FailureKind::QuotaExhausted
             {
                 let text = format!(
@@ -292,6 +293,7 @@ impl Manager {
             effort: req.effort.as_deref(),
             main_provider: req.main_provider.as_deref(),
             resume: req.continue_run.is_some(),
+            paid: req.paid.as_deref(),
         };
         let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
@@ -314,7 +316,7 @@ impl Manager {
             if login.account.metered {
                 return Err(Failure::new(
                     FailureKind::BillingBlocked,
-                    format!("{account} is a paid account; name it in the request instead"),
+                    format!("{account} is a paid account, which runs only when it is named"),
                 ));
             }
             return Ok(account);
@@ -597,9 +599,10 @@ impl Manager {
             if at > 0 || waited {
                 // The plan may have filled up since it was looked at.
                 let fresh = self.statuses(&[name], true).await;
+                let paid = req.paid.as_deref();
                 let admitted = fresh
                     .first()
-                    .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0));
+                    .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0, paid));
                 if let Some(Err(e)) = admitted {
                     if at + 1 == total || stay && e.kind == FailureKind::QuotaExhausted {
                         return finish(snapshot(), RunStatus::Failed, Some(e));

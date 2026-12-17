@@ -356,7 +356,13 @@ impl Fault {
     fn body(self) -> Value {
         match self {
             Self::Params(message) => error(-32602, &message, None),
-            Self::Failed(f) => error(-32000, &f.message, Some(json!({"kind": f.kind}))),
+            Self::Failed(f) => {
+                let mut data = json!({"kind": f.kind});
+                if let Some(paid) = &f.paid {
+                    data["paid"] = json!(paid);
+                }
+                error(-32000, &f.message, Some(data))
+            }
         }
     }
 }

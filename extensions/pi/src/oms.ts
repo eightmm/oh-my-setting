@@ -4,6 +4,7 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
+import { Consent } from "./consent.ts";
 import { Core, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
@@ -34,7 +35,7 @@ interface Kept {
 const KEPT = Symbol.for("oms-v2.kept");
 /** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
 const CHOSEN = Symbol.for("oms-v2.chosen");
-const shelf = globalThis as { [KEPT]?: Kept; [CHOSEN]?: { advisor: Mode; usage: boolean; accounts?: Record<string, string> } };
+const shelf = globalThis as { [KEPT]?: Kept; [CHOSEN]?: { advisor: Mode; usage: boolean; accounts?: Record<string, string>; paid?: Set<string> } };
 
 const ADVISOR: Record<Mode, string> = {
 	off: "no reviews.",
@@ -65,6 +66,10 @@ export default function oms(pi: ExtensionAPI): void {
 	const chosen = (shelf[CHOSEN] ??= { advisor: "off", usage: true });
 	/** The account to use instead of a provider's own login. */
 	const accounts = (chosen.accounts ??= {});
+	const consent = new Consent((chosen.paid ??= new Set()));
+	pi.on("input", (event) => {
+		if (event.source !== "extension") consent.heard();
+	});
 	const advisor = new Advisor();
 	advisor.set(chosen.advisor);
 
@@ -224,7 +229,7 @@ export default function oms(pi: ExtensionAPI): void {
 			action: choice(ACTIONS),
 			task: Type.String({ description: "Goal, relevant paths, constraints and what to report" }),
 			provider: Type.Optional(
-				Type.String({ description: "Or an account from oms_agents, a metered one only if the user asks for it. Omit to let OMS choose" }),
+				Type.String({ description: "Or an account from oms_agents; a metered one only if the user wants it, who is then asked to confirm. Omit to let OMS choose" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
@@ -237,14 +242,24 @@ export default function oms(pi: ExtensionAPI): void {
 		}),
 		executionMode: "parallel",
 		async execute(_id, params, signal, onUpdate, ctx) {
-			const { write, background: detached, timeout_minutes, ...request } = params;
+			// Field by field: Pi lets arguments pass that the schema does not offer.
+			const { action, task, provider, model, effort, profile, continue_run, base: since } = params;
+			const { write, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
-			const { run, duplicate } = await start({
+			const request = {
 				...base(ctx),
-				...request,
+				action,
+				task,
+				provider,
+				model,
+				effort,
+				profile,
+				continue_run,
+				base: since,
 				...(write ? { mode: "write" as const } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
-			});
+			};
+			const { run, duplicate } = await consent.start(ctx, request, start, signal);
 			if (detached) {
 				if (!duplicate) announce(run.id, "result");
 				const note = duplicate ? "An identical run is already working" : "Started";
@@ -332,7 +347,7 @@ export default function oms(pi: ExtensionAPI): void {
 		const account = providers.find((p) => p.id === id);
 		if (!account) return ctx.ui.notify(`Unknown account ${id}. There are: ${providers.map((p) => p.id).join(", ")}`, "warning");
 		if (account.billing === "metered") {
-			return ctx.ui.notify(`${id} is paid per use, so it runs only when a request names it.`, "warning");
+			return ctx.ui.notify(`${id} is paid per use, so it runs only when a request names it and you agree.`, "warning");
 		}
 		if (id === account.provider) delete accounts[account.provider];
 		else accounts[account.provider] = id;

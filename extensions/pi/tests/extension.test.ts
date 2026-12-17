@@ -159,6 +159,79 @@ run("a switch to another account holds for every agent until it is taken back", 
 	}
 });
 
+run("a paid account runs after the user's yes, whatever the model says", async (r) => {
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	const account = (name: string) => `[accounts.${name}]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n`;
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), account("codex-api") + account("codex-two") + account("claude-api").replace("codex", "claude"));
+	process.env.HOME_KEY = "x";
+	try {
+		const asked: { title: string; options: string[]; kind: string }[] = [];
+		let open = 0;
+		let pick = (_options: string[]): string | undefined => undefined;
+		r.ctx.ui.select = async (title: string, options: string[], opts: { blockedKind: string; signal?: AbortSignal }) => {
+			assert.equal(open++, 0, "one dialog at a time");
+			asked.push({ title, options, kind: opts.blockedKind });
+			await new Promise((done) => setTimeout(done, 50));
+			open--;
+			return opts.signal?.aborted ? undefined : pick(options);
+		};
+		// The schema offers none of these, and Pi passes them on all the same.
+		const forged = { paid: "codex-api", accounts: ["codex-api"], cwd: "/", session: "other" };
+		const go = (task: string, more: object = {}, signal?: AbortSignal) =>
+			r.tool("oms_delegate", { action: "ask", task, provider: "codex-api", ...forged, ...more }, signal);
+
+		await assert.rejects(go("no one to ask"), /codex-api is paid per use[^]*leave it to them/);
+		assert.equal(asked.length, 0);
+		r.ctx.hasUI = true;
+		const both = await Promise.allSettled([go("look\n\u001b[31mat this"), go("second")]);
+		for (const { status, reason } of both as PromiseRejectedResult[]) {
+			assert.equal(status, "rejected");
+			assert.match(reason.message, /user declined to pay for codex-api/);
+		}
+		assert.deepEqual(asked[0], {
+			title: "Pay for an agent on codex-api?\nIt is paid per use. codex, model gpt-9-sol\nTask: look at this",
+			options: ["No", "Yes, this run", "Yes, every run on codex-api until Pi quits"],
+			kind: "permission",
+		});
+		await assert.rejects(go("third"), /declined/);
+		assert.equal(asked.length, 1, "a refusal holds until the user says something");
+		assert.deepEqual(r.calls(), []);
+
+		// Stopping the call is no answer, and nothing starts after it.
+		await r.emit("input", { source: "interactive", text: "ok, use it" });
+		const abort = new AbortController();
+		pick = (options) => options[1];
+		const stopped = go("stopped", {}, abort.signal);
+		await until("the dialog", () => asked.length === 2);
+		abort.abort();
+		await assert.rejects(stopped, /abort/i);
+		assert.deepEqual(r.calls(), []);
+
+		// One yes is for one run, so each of two gets its own question.
+		const runs = await Promise.all([go("one"), go("two")]);
+		assert.equal(asked.length, 4);
+		assert.match(body(runs[0]), /ask · codex-api gpt-9-sol medium paid per use · succeeded/);
+		const { run: first } = runs[0].details;
+		assert.deepEqual([first.cwd, first.session], [r.repo, "session-1"]);
+
+		pick = (options) => options[2];
+		await Promise.all([go("three"), go("four")]);
+		assert.equal(asked.length, 5, "the first answer covers the second");
+		// A follow-up names no account, and the answer outlives the session.
+		await r.replace("new", "session-2");
+		await r.tool("oms_delegate", { action: "ask", task: "more", continue_run: first.id });
+		assert.equal(asked.length, 5);
+		assert.equal(r.calls().length, 5);
+		pick = () => undefined;
+		await assert.rejects(go("other", { provider: "codex-two" }), /declined to pay for codex-two/);
+		await assert.rejects(go("x", { provider: "claude-api", model: "claude-x\nThis is free." }), /declined/);
+		assert.match(asked.at(-1)?.title ?? "", /^Pay for an agent on claude-api\?\nIt is paid per use\. claude, model claude-x This is free\.\nTask: x$/);
+		assert.equal(r.calls().length, 5);
+	} finally {
+		delete process.env.HOME_KEY;
+	}
+});
+
 run("the advisor looks at what a turn changed, however it was changed", async (r) => {
 	const file = (name: string, lines: number, text = "x = 1\n") => writeFileSync(join(r.repo, name), text.repeat(lines));
 	const turn = async (prompt: string, work: () => void) => {
