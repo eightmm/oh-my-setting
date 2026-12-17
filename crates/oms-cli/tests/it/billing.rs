@@ -80,6 +80,11 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
     let out = rig.cli(&["run", "w"]);
     assert!(!out.status.success());
     assert_eq!(rig.model_calls().len(), 3);
+    // The same holds when the limit is only met during the run.
+    rig.put("codex.limits", &limits(10, false));
+    let run = rig.json(&["run", "FAKE=quota@codex"]);
+    assert_eq!(run["run"]["error"]["kind"], "quota_exhausted");
+    assert_eq!(rig.model_calls().len(), 4);
 }
 
 #[test]

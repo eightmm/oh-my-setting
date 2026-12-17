@@ -109,6 +109,8 @@ hang)
     say "partial finding"
     sleep 300 &
     echo $! >"$HOME/grandchild"
+    setsid sleep 300 &
+    echo $! >"$HOME/detached"
     wait ;;
 slow) begin; sleep 1; say "slow answer"; end "slow answer" ;;
 huge)

@@ -295,6 +295,8 @@ impl Probe<'_> {
 pub fn classify(text: &str, code: i32) -> Failure {
     use FailureKind::*;
     const RULES: &[(FailureKind, &[&str])] = &[
+        // The provider declined the content; asking another one is not our call.
+        (PermissionDenied, &["flagged for", "usage polic"]),
         (
             UnsupportedModel,
             &[
@@ -335,6 +337,8 @@ pub fn classify(text: &str, code: i32) -> Failure {
                 "please run /login",
                 "log in",
                 "sign in",
+                "signing in",
+                "refresh token",
                 "unauthorized",
                 "authentication",
                 "invalid api key",
@@ -434,6 +438,14 @@ mod tests {
             (
                 "stream disconnected before completion",
                 FailureKind::TransportError,
+            ),
+            (
+                "OAuth refresh failed (401): Could not validate your refresh token.",
+                FailureKind::AuthRequired,
+            ),
+            (
+                "This content was flagged for possible risk.",
+                FailureKind::PermissionDenied,
             ),
             ("segfault", FailureKind::ProviderCrashed),
         ] {

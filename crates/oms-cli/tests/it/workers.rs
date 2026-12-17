@@ -276,11 +276,11 @@ fn timeout_and_cancel_keep_partial_text_and_kill_the_whole_group() {
         ("timeout", &json!("timed_out"))
     );
     assert_eq!(run["summary"], "partial finding");
-    assert!(!alive(&rig.read("grandchild")));
+    assert!(!alive(&rig.read("grandchild")) && !alive(&rig.read("detached")));
 
-    fs::remove_file(rig.home.join("grandchild")).unwrap();
+    fs::remove_file(rig.home.join("detached")).unwrap();
     let id = c.run("other FAKE=hang", json!({"provider": "claude"}));
-    eventually("worker is up", || rig.read("grandchild").ends_with('\n'));
+    eventually("worker is up", || rig.read("detached").ends_with('\n'));
     c.call("agent.cancel", json!({"id": id})).unwrap();
     let run = c.wait(&id);
     assert_eq!(
@@ -289,6 +289,7 @@ fn timeout_and_cancel_keep_partial_text_and_kill_the_whole_group() {
     );
     assert_eq!(run["summary"], "partial finding");
     eventually("group is gone", || !alive(&rig.read("grandchild")));
+    eventually("detached is gone", || !alive(&rig.read("detached")));
     // A second cancel finds a settled run and leaves it alone.
     assert_eq!(
         c.call("agent.cancel", json!({"id": id})).unwrap()["run"]["status"],
@@ -431,9 +432,9 @@ fn closing_the_client_stops_its_workers() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex"}));
-    eventually("worker is up", || rig.read("grandchild").ends_with('\n'));
+    eventually("worker is up", || rig.read("detached").ends_with('\n'));
     drop(c);
-    assert!(!alive(&rig.read("grandchild")));
+    assert!(!alive(&rig.read("grandchild")) && !alive(&rig.read("detached")));
     let runs = rig.json(&["agents"]);
     assert_eq!(
         (&runs[0]["id"], &runs[0]["status"]),
@@ -446,7 +447,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex", "mode": "write"}));
-    eventually("worker is up", || rig.read("grandchild").ends_with('\n'));
+    eventually("worker is up", || rig.read("detached").ends_with('\n'));
     let copy = rig.home.join(".local/state/oms-v2/worktrees").join(&id);
     fs::write(copy.join("half.txt"), "half\n").unwrap();
     c.child.kill().unwrap();
@@ -458,6 +459,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
         .unwrap();
     assert_eq!(hello["recovered"], 1);
     eventually("orphan is gone", || !alive(&rig.read("grandchild")));
+    assert!(!alive(&rig.read("detached")));
     let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
     assert_eq!(
         (kind(&run), &run["status"]),
@@ -475,7 +477,7 @@ fn another_process_can_see_and_cancel_a_run() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex"}));
-    eventually("worker is up", || rig.read("grandchild").ends_with('\n'));
+    eventually("worker is up", || rig.read("detached").ends_with('\n'));
     assert_eq!(rig.json(&["agents"])[0]["status"], "running");
     assert!(rig.cli(&["cancel", &id]).status.success());
     let run = c.wait(&id);

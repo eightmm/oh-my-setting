@@ -148,6 +148,8 @@ impl Store {
             .filter(|r| !r.status.is_live())
         {
             fs::remove_dir_all(self.dir(&run.id))?;
+            // Present only if its changes could not be collected.
+            let _ = fs::remove_dir_all(self.worktree(&run.id));
         }
         Ok(())
     }

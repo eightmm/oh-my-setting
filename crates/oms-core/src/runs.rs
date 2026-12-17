@@ -2,7 +2,7 @@
 //! recovery. Pi and the CLI are both thin callers of [`Manager`].
 use crate::{
     billing,
-    config::{Config, Paths, Project},
+    config::{Config, OnExhausted, Paths, Project},
     process::{self, End, Spec},
     provider::{Billing, Event, Job, Kind, Status, classify},
     routing::{self, Choice, Plan, Want},
@@ -100,12 +100,16 @@ impl Manager {
         let orphans = self.store.orphans()?;
         for mut run in orphans.iter().cloned() {
             if let Some(child) = &run.child {
-                process::stop_orphan(child);
+                process::stop_orphan(child, &run.id);
             }
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
                 match Checkout::reopen(Path::new(&run.cwd), &copy).await {
-                    Some(checkout) => self.keep_change(&mut run, checkout).await,
+                    Some(checkout) => {
+                        if let Err(e) = self.keep_change(&mut run, checkout).await {
+                            run.route.push(e.to_string());
+                        }
+                    }
                     None => std::fs::remove_dir_all(&copy)?,
                 }
             }
@@ -479,8 +483,10 @@ impl Manager {
                 status.checked_at = 0;
             }
             let run = snapshot();
-            let next = failure.as_ref().is_some_and(|f| f.kind.allows_fallback())
-                && req.provider.is_none()
+            let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
+            let next = failure.as_ref().is_some_and(|f| {
+                f.kind.allows_fallback() && !(stay && f.kind == FailureKind::QuotaExhausted)
+            }) && req.provider.is_none()
                 && run.changed_files.is_empty()
                 && at + 1 < total;
             if !next {
@@ -540,6 +546,7 @@ impl Manager {
         });
         let mut env = billing::worker_env(&self.cfg, std::env::vars());
         env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
+        env.push((process::RUN_ENV.into(), call.id.into()));
         let limit = call
             .req
             .timeout_secs
@@ -586,30 +593,34 @@ impl Manager {
         run.usage = usage;
         run.child = None;
         describe(&mut run, &text);
+        let kept = match checkout {
+            Some(copy) => self.keep_change(&mut run, copy).await,
+            None => Ok(()),
+        };
+        self.update(call.id, |live| *live = run);
         if !text.is_empty() {
             self.store.put(call.id, "result.md", &text)?;
         }
-        if let Some(copy) = checkout {
-            self.keep_change(&mut run, copy).await;
-        }
-        self.update(call.id, |live| *live = run);
-        outcome
+        // Lost changes outrank how the worker ended, and forbid a fallback.
+        kept.and(outcome)
     }
 
     /// Stores what a write worker changed, finished or not, then drops its copy.
-    async fn keep_change(&self, run: &mut RunRecord, copy: Checkout) {
-        match copy.change().await {
-            Ok(change) if !change.files.is_empty() => {
-                run.changed_files = change.files;
-                match self.store.put(&run.id, "change.patch", &change.patch) {
-                    Ok(()) => run.patch = Some(self.store.patch(&run.id).display().to_string()),
-                    Err(e) => run.route.push(format!("patch not saved: {e}")),
-                }
-            }
-            Ok(_) => {}
-            Err(e) => run.route.push(format!("changes not collected: {e}")),
+    /// A copy whose changes cannot be read stays where it is.
+    async fn keep_change(&self, run: &mut RunRecord, copy: Checkout) -> Result<()> {
+        let patch = self.store.patch(&run.id);
+        run.changed_files = copy.change(&patch).await.map_err(|e| {
+            let at = copy.path.display();
+            Failure::new(
+                FailureKind::Unknown,
+                format!("the changes could not be collected and are still in {at}: {e}"),
+            )
+        })?;
+        if !run.changed_files.is_empty() {
+            run.patch = Some(patch.display().to_string());
         }
         copy.remove().await;
+        Ok(())
     }
 
     pub fn get(&self, id: &str) -> Result<RunRecord> {
@@ -651,7 +662,7 @@ impl Manager {
             // Another process owns it: leave a marker, then stop its worker.
             self.store.request_cancel(id)?;
             if let Some(child) = &run.child {
-                process::stop_orphan(child);
+                process::stop_orphan(child, id);
             }
         }
         Ok(run)
