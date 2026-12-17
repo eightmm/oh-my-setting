@@ -36,12 +36,15 @@ mod session;
     version,
     about = "Run other coding agents as supervised workers",
     after_help = "Without a command, oms-v2 opens Pi with the OMS extension, inside tmux if there is one. \
-                  It then goes on when the terminal closes; run oms-v2 in the same directory to return."
+                  It then goes on when the terminal closes; run oms-v2 in the same directory, on any \
+                  terminal or device, to return."
 )]
 struct Cli {
     /// Print machine-readable JSON.
     #[arg(long, global = true)]
     json: bool,
+    #[command(flatten)]
+    open: session::Open,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -95,8 +98,12 @@ enum Command {
         #[arg(long, value_name = "SECONDS", default_value_t = 30, hide = true)]
         every: u64,
     },
+    /// The sessions that go on here, the last used first.
+    Sessions,
     /// Open a provider's own CLI as one of your accounts, for example to log in.
     Cli {
+        #[command(flatten)]
+        open: session::Open,
         /// An account from the config, or a provider.
         account: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -168,10 +175,18 @@ enum Judgement {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if cli.command.is_some() && cli.open.given() {
+        let text = "these options open a session and go with no command but cli, after its name";
+        return fail(&Failure::invalid(text));
+    }
     let command = match cli.command {
-        Some(Command::Cli { account, args }) => return fail(&session::account(&account, &args)),
+        Some(Command::Cli {
+            open,
+            account,
+            args,
+        }) => return fail(&session::account(&account, &open, &args)),
         Some(command) => command,
-        None => return fail(&session::pi()),
+        None => return fail(&session::pi(&cli.open)),
     };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -233,12 +248,20 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         )
         .await;
     }
+    if let Command::Sessions = command {
+        sessions(json);
+        return Ok(ExitCode::SUCCESS);
+    }
     let manager = Manager::open(None)?;
     let (_, settled) = manager.recover()?;
     settled.await.map_err(std::io::Error::from)??;
     let show = |value: serde_json::Value| say!("{value:#}");
     match command {
-        Command::Serve | Command::Pane { .. } | Command::Cli { .. } | Command::Ci { .. } => {
+        Command::Serve
+        | Command::Pane { .. }
+        | Command::Cli { .. }
+        | Command::Ci { .. }
+        | Command::Sessions => {
             unreachable!("handled above")
         }
         Command::Status | Command::Doctor => {
@@ -625,5 +648,27 @@ fn report(run: &RunRecord, text: &str) {
     {
         // Small models sometimes report an edit they never made.
         say!("\nNo file was changed, whatever the report says.");
+    }
+}
+
+fn sessions(json: bool) {
+    let all = session::sessions();
+    if json {
+        let row = |s: &session::Session| json!({"name": s.name, "directory": s.directory, "terminals": s.terminals, "used_at": s.used_at});
+        say!("{}", json!(all.iter().map(row).collect::<Vec<_>>()));
+        return;
+    }
+    if all.is_empty() {
+        say!("no session; oms-v2 starts one");
+    }
+    for s in &all {
+        let shown = match s.terminals {
+            0 => "not shown".into(),
+            1 => "on 1 terminal".into(),
+            n => format!("on {n} terminals"),
+        };
+        let idle = (oms_core::now() - s.used_at).max(0) / 60;
+        let (name, directory) = (s.name.escape_debug(), s.directory.escape_debug());
+        say!("{name}  {shown}, used {idle}m ago, {directory}");
     }
 }

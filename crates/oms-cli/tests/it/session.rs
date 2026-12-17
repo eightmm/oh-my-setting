@@ -2,11 +2,12 @@
 use crate::rig::{Rig, alive, eventually};
 use std::{
     fs,
+    io::Write,
     process::{Child, Command, Stdio},
 };
 
 #[test]
-fn closing_the_terminal_ends_nothing_and_the_next_start_returns() {
+fn every_terminal_reaches_the_one_session_of_its_directory() {
     // Without tmux everything opens directly, which tests/install.sh covers.
     if !Command::new("tmux")
         .arg("-V")
@@ -19,7 +20,7 @@ fn closing_the_terminal_ends_nothing_and_the_next_start_returns() {
     let mut rig = Rig::new();
     rig.config("[accounts.codex-work]\nprovider = \"codex\"\n");
     fs::create_dir_all(rig.home.join(".local/share/oms-v2/pi")).unwrap();
-    let shim = "#!/bin/sh\necho \"$$ $MARK ${0##*/} ${CODEX_HOME##*/}\" >>\"$HOME/opened\"\nexec sleep 60\n";
+    let shim = "#!/bin/sh\necho \"$$ $MARK ${0##*/} ${CODEX_HOME##*/}\" >>\"$HOME/opened\"\nexec cat >>\"$HOME/keys\"\n";
     for name in ["pi", "codex"] {
         rig.uninstall(name);
         rig.put(&format!("bin/{name}"), shim);
@@ -35,12 +36,16 @@ fn closing_the_terminal_ends_nothing_and_the_next_start_returns() {
     ] {
         rig.env.push((name.into(), value.into()));
     }
-    let open = |mark: &str, args: &str| -> Child {
+    let sized = |mark: &str, args: &str, size: &str| -> Child {
         let binary = env!("CARGO_BIN_EXE_oms-v2");
         let plain = rig.command();
         let mut terminal = Command::new("script");
         terminal
-            .args(["-qec", &format!("exec {binary} {args}"), "/dev/null"])
+            .args([
+                "-qec",
+                &format!("stty {size}; exec {binary} {args}"),
+                "/dev/null",
+            ])
             .env_clear()
             .envs(plain.get_envs().filter_map(|(k, v)| Some((k, v?))))
             .env("MARK", mark)
@@ -49,6 +54,7 @@ fn closing_the_terminal_ends_nothing_and_the_next_start_returns() {
             .stdout(Stdio::null());
         terminal.spawn().unwrap()
     };
+    let open = |mark: &str, args: &str| sized(mark, args, "cols 100 rows 30");
     let tmux = |args: &[&str]| {
         let out = Command::new("tmux")
             .args(["-L", "oms-v2"])
@@ -74,12 +80,49 @@ fn closing_the_terminal_ends_nothing_and_the_next_start_returns() {
     eventually("the terminal is gone", || shown() == "repo 0\n");
     assert!(alive(&pid));
 
-    let again = open("two", "");
+    let mut again = open("two", "");
     eventually("the same session is back", || shown() == "repo 1\n");
+    // While that shows it, a phone joins: one program, the size of whoever typed last.
+    let window = || tmux(&["display-message", "-p", "-t", "repo", "#{window_width}"]);
+    let type_in = |terminal: &mut Child, text: &str| {
+        terminal
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    };
+    let mut phone = sized("phone", "", "cols 50 rows 20");
+    eventually("both show it", || shown() == "repo 2\n");
+    type_in(&mut phone, "from the phone\r");
+    eventually("the phone's size", || window() == "50\n");
+    type_in(&mut again, "from the desk\r");
+    eventually("the desk's size", || window() == "100\n");
+    eventually("all keys, in order", || {
+        rig.read("keys") == "from the phone\nfrom the desk\n"
+    });
     assert_eq!(opened().lines().count(), 1, "{}", opened());
-    // While it is shown, another terminal gets a session of its own, with the
-    // environment of that terminal and not the one the server began with.
-    let beside = open("three", "");
+
+    // One that only looks is no third hand, wherever it was started.
+    let mut looks = sized("looks", "--session repo --view", "cols 40 rows 10");
+    eventually("it looks", || shown() == "repo 3\n");
+    type_in(&mut looks, "not this\r");
+    type_in(&mut again, "done\r");
+    eventually("the next keys", || rig.read("keys").ends_with("done\n"));
+    assert!(!rig.read("keys").contains("not this"));
+    assert_eq!(window(), "100\n");
+
+    let mut taken = open("taken", "--takeover");
+    for other in [&mut again, &mut phone, &mut looks] {
+        other.wait().unwrap();
+    }
+    assert_eq!(shown(), "repo 1\n");
+    assert!(alive(&pid));
+    assert_eq!(opened().lines().count(), 1, "{}", opened());
+
+    // Another one only on request, with the environment of its terminal and not the
+    // one the server began with.
+    let beside = open("three", "--new");
     eventually("a second pi", || opened().contains(" three pi"));
     let account = open("four", "cli codex-work");
     eventually("the account", || {
@@ -88,9 +131,29 @@ fn closing_the_terminal_ends_nothing_and_the_next_start_returns() {
     eventually("all are shown", || {
         shown() == "repo 1\nrepo+2 1\nrepo@codex-work 1\n"
     });
-    [again, beside, account].into_iter().for_each(close);
+    let listed = rig.json(&["sessions"]);
+    assert_eq!(listed.as_array().unwrap().len(), 3);
+    assert_eq!(listed[0]["directory"], rig.repo.display().to_string());
+    type_in(&mut taken, "\r");
+    [taken, beside, account].into_iter().for_each(close);
     tmux(&["kill-server"]);
     eventually("pi ends with its session", || !alive(&pid));
+
+    // Nothing to look at: that is said, and nothing starts.
+    let before = opened();
+    assert!(!open("none", "--view").wait().unwrap().success());
+    assert_eq!(opened(), before);
+    // Two devices at the same moment get one program.
+    let pair = [open("five", ""), open("six", "")];
+    eventually("both are in", || shown() == "repo 2\n");
+    assert_eq!(
+        opened().lines().count(),
+        before.lines().count() + 1,
+        "{}",
+        opened()
+    );
+    pair.into_iter().for_each(close);
+    tmux(&["kill-server"]);
 }
 
 /// A tmux server of this test only, gone with it.
@@ -119,7 +182,7 @@ impl Drop for Tmux {
 
 #[test]
 fn the_pane_reports_its_size_shows_what_it_gets_and_ends_with_the_socket() {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
     if !Command::new("tmux")
         .arg("-V")

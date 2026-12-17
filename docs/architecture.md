@@ -124,6 +124,15 @@ size of the whole window whether it stands beside Pi or above it; a new window s
 the running pane, a size the user gave it stays until then. Closing it changes nothing for Pi.
 Automatic panes open only in the tmux server `oms-v2` made, never in yours.
 
+## Sessions
+
+`oms-v2` keeps Pi in a tmux server of its own, so options it sets do not reach yours.
+tmux already does what several devices need: it keeps the program when a connection
+drops, hands the keys of all terminals to one program in order, and sizes the window for
+the last one used. So there is no server, port or database of OMS for this. A session
+is found by directory and account; only `--takeover` detaches a terminal. Opened inside your own tmux
+it nests there rather than start a second Pi on the same files.
+
 ## GitHub
 
 `github.rs` asks one question through your own `gh`, which keeps login and host to
