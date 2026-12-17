@@ -74,7 +74,8 @@ success does so only with `wake`. Of the output the first 3 MiB and at least the
 last 512 KiB are kept.
 
 `output.digest` leaves out lines that say a step went well: passed tests,
-compile and download progress, training steps, long repeats. It decides by fixed
+compile and download progress, plain training steps, long repeats. Evaluation
+rows, errors, warnings, non-finite numbers and JSON data stay. It decides by fixed
 patterns, keeps everything else word for word and leaves diffs alone. Long
 foreground output goes through it before it first enters the context, so no
 prompt cache is lost, and the result names the file with the whole.
