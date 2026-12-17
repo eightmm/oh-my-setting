@@ -279,6 +279,22 @@ test("an evicted open run never redirects patch actions to another run", async (
 	assert.ok(!h.calls.some(([m]) => m === "history.undo" || m === "agent.verdict"));
 });
 
+test("a slow diff does not replace a report opened later", async (t) => {
+	const delayed = Promise.withResolvers<typeof patch>();
+	const h = open([written, base], {
+		"agent.patch": delayed.promise,
+		"agent.result": { run: base, text: "Later report" },
+	});
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	await h.press("d", DOWN as string, ENTER as string);
+	assert.match(h.text(), /Later report/);
+	delayed.resolve(patch);
+	await h.settle();
+	assert.match(h.text(), /Later report/);
+	assert.doesNotMatch(h.text(), /file 1\/4/);
+});
+
 test("a diff fits every size, drops no character and has only our colours", async () => {
 	const h = open([written], { "agent.patch": { ...patch, cut: 5 } }, true);
 	await h.settle();

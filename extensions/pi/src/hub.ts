@@ -126,8 +126,18 @@ export class Hub implements Component {
 	}
 
 	private async review(run: Run): Promise<void> {
+		const reader = this.reader;
+		const stillHere = () => !this.closed && this.tab === "agents" && this.reader === reader
+			&& (reader ? this.runs.some((r) => r.id === run.id) : this.current?.id === run.id);
 		if (!this.patch?.found) this.patch = undefined;
-		const patch = await this.look(run);
+		let patch: Patch | undefined;
+		try {
+			patch = await this.look(run);
+		} catch (error) {
+			if (stillHere()) throw error;
+			return;
+		}
+		if (!stillHere()) return;
 		if (!patch) throw new Error(`${run.id} has no patch.`);
 		this.selected = run.id;
 		this.top = 0;
