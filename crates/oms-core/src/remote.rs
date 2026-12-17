@@ -51,14 +51,16 @@ const OPTIONS: [&str; 13] = [
 const ANSWER: Duration = Duration::from_secs(90);
 const LONGEST: Duration = Duration::from_secs(14 * 24 * 3600);
 const PUSH: Duration = Duration::from_secs(1800);
-/// How long a broken connection is tried again while nothing answers.
 /// The words that end a connection as it should.
 const LAST: [&str; 7] = ["end", "need", "no", "never", "lost", "job", "refused"];
+/// How long a broken connection is tried again while nothing answers.
 const PATIENCE: Duration = Duration::from_secs(600);
 const MOST_BYTES: u64 = 200 << 20;
 const MOST_RECORDS: usize = 200;
 const MOST_ROWS: usize = 20;
 const MOST_TEXT: usize = 4 << 20;
+/// Logins in a row that lead nowhere. More of them can lock an address out.
+const TRIES: u32 = 3;
 /// Seconds between two looks at what lives on a machine.
 const PACE: i64 = 120;
 /// How long a display waits for an answer.
@@ -172,20 +174,6 @@ pub fn sh(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
-fn base64(bytes: &[u8]) -> String {
-    const LETTERS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for three in bytes.chunks(3) {
-        let at = |i: usize| u32::from(three.get(i).copied().unwrap_or(0));
-        let all = at(0) << 16 | at(1) << 8 | at(2);
-        for i in 0..4 {
-            let letter = LETTERS[(all >> (18 - 6 * i) & 63) as usize] as char;
-            out.push(if i > three.len() { '=' } else { letter });
-        }
-    }
-    out
-}
-
 /// Takes what the script says out of what it passes on.
 struct Marked {
     mark: Vec<u8>,
@@ -240,15 +228,18 @@ enum Contact {
     Said,
     /// `ssh` never got in, so nothing can have run there.
     Refused(State, String),
-    /// It broke, or it never became clear what happened.
-    Broke(String),
+    /// It broke, or it never became clear what happened. False when the script was
+    /// never heard.
+    Broke(String, bool),
 }
 
 /// The last words before the remote shell had a say are `ssh`'s own.
-fn refused(stderr: &str, host: &str) -> Option<State> {
+fn refused(stderr: &str) -> Option<State> {
     let line = stderr.lines().rfind(|l| !l.trim().is_empty())?.trim();
-    let after_host = line.split_once(": ").filter(|(who, _)| who.ends_with(host));
+    // `user@host: Permission denied (publickey).`, with the name the server goes by.
+    let after_host = line.split_once(": ").filter(|(who, _)| who.contains('@'));
     let denied = after_host.is_some_and(|(_, said)| said.starts_with("Permission denied ("));
+    let denied = denied || line.ends_with("Too many authentication failures");
     if denied || line == "Host key verification failed." {
         Some(State::LoginRequired)
     } else if line.starts_with("ssh: connect to host ")
@@ -290,19 +281,20 @@ impl<'a> Link<'a> {
         }
         let paths: Vec<_> = paths.iter().map(|p| sh(p)).collect();
         text += &format!("PATHS=({})\n{SCRIPT}", paths.join(" "));
-        // Any login shell reads this. The shell behind the pipe hands over at once,
-        // so that nothing in the script can read the script as its input.
-        let text = format!("exec bash -c {} </dev/null\n", sh(&text));
-        let far = format!("echo {} | base64 -d | sh", base64(text.as_bytes()));
+        // Any login shell reads the one word of this. The script itself comes as input: on
+        // a command line every user there could read it. It is a function so that nothing
+        // of it runs before all of it has arrived, and nothing in it can read the rest.
+        let text = format!("main() {{\n{text}\n}}\nmain </dev/null\nexit\n");
         let host = self.machine.host(self.name);
-        let args = OPTIONS.iter().copied().chain(["--", host, &far]);
+        let args = OPTIONS.iter().copied();
+        let args = args.chain(["--", host, "exec bash -s"]);
         let spec = Spec {
             program: "ssh".into(),
             args: args.map(OsString::from).collect(),
-            env: process::helper_env(&[("LC_ALL", "C")]),
+            env: process::helper_env(&[]),
             merged: false,
             cwd: "/".into(),
-            stdin: Vec::new(),
+            stdin: text.into_bytes(),
             hold_stdin: false,
             timeout: LONGEST,
         };
@@ -349,9 +341,8 @@ impl<'a> Link<'a> {
             machines::met(self.store, self.name, State::Available, None);
             return Ok(Contact::Said);
         }
-        if !heard.load(Relaxed)
-            && let Some(state) = refused(&words, host)
-        {
+        let heard = heard.load(Relaxed);
+        if !heard && let Some(state) = refused(&words) {
             let line = words.lines().last().unwrap_or_default().to_string();
             machines::met(self.store, self.name, state, Some(line.clone()));
             return Ok(Contact::Refused(state, line));
@@ -362,7 +353,7 @@ impl<'a> Link<'a> {
             _ => scrub::tail(&words, 300).to_string(),
         };
         machines::met(self.store, self.name, State::Unknown, Some(why.clone()));
-        Ok(Contact::Broke(why))
+        Ok(Contact::Broke(why, heard))
     }
 
     /// Brings a commit over, straight from here: no hosting service sees it.
@@ -372,15 +363,21 @@ impl<'a> Link<'a> {
             ("GIT_SSH_COMMAND", ssh.as_str()),
             ("GIT_SSH_VARIANT", "ssh"),
             ("GIT_TERMINAL_PROMPT", "0"),
-            ("LC_ALL", "C"),
         ];
         let to = format!("{}:{repo}", self.machine.host(self.name));
         let what = format!("{}:refs/oms/{}", code.commit, code.commit);
         let args = [
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "push.pushOption=",
             "push",
             "--quiet",
+            // The user may have set these for pushes to a hosting service. Submodules
+            // would even go there.
+            "--no-recurse-submodules",
+            "--no-follow-tags",
+            "--no-signed",
             &to,
             &what,
         ];
@@ -395,11 +392,19 @@ impl<'a> Link<'a> {
             timeout: PUSH,
         })
         .await?;
+        let hint = match err.contains("bad line length character") {
+            true => "; a login file there prints something, also without a terminal",
+            false => "",
+        };
         match status {
             0 => Ok(()),
             _ => Err(Failure::new(
                 FailureKind::TransportError,
-                format!("could not send the code: {}", scrub::redact(err.trim())),
+                format!(
+                    "could not send the code: {}{}",
+                    scrub::redact(err.trim()),
+                    hint
+                ),
             )),
         }
     }
@@ -470,8 +475,29 @@ pub fn records(store: &Store) -> Vec<Record> {
 fn prune(store: &Store) {
     let old = records(store).into_iter().skip(MOST_RECORDS);
     for old in old.filter(|r| !r.live()) {
-        let _ = std::fs::remove_file(store.remote().join(format!("{}.json", old.id)));
+        let _ = forget(store, &old.id);
     }
+    // What an interrupted start or fetch has left.
+    let day = Duration::from_secs(86_400);
+    for file in std::fs::read_dir(store.remote()).into_iter().flatten() {
+        let Ok(file) = file else { continue };
+        let name = file.file_name().to_string_lossy().into_owned();
+        let old = file.metadata().and_then(|m| m.modified()).ok();
+        let old = old
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > day);
+        if old && (name.contains(".index") || name.ends_with(".tar")) {
+            let _ = std::fs::remove_file(file.path());
+        }
+    }
+}
+
+/// Drops the record. What runs there goes on, and nothing there is deleted.
+pub fn forget(store: &Store, id: &str) -> Result<()> {
+    load(store, id)?;
+    Ok(std::fs::remove_file(
+        store.remote().join(format!("{id}.json")),
+    )?)
 }
 
 /// Starts a command there and follows it to its end.
@@ -513,6 +539,10 @@ pub async fn start(
             if !code.left_out.is_empty() {
                 let names = code.left_out[..code.left_out.len().min(10)].join(", ");
                 on(Event::Note(format!("stays here: {names}")));
+            }
+            if !code.submodules.is_empty() {
+                let names = code.submodules.join(", ");
+                on(Event::Note(format!("submodules arrive empty: {names}")));
             }
             Some(code)
         }
@@ -1073,10 +1103,11 @@ fn settled(contact: Contact, heard: Option<Word>) -> Result<Progress> {
     let trouble = |why: String| Err(Failure::new(FailureKind::TransportError, why));
     match (contact, heard) {
         (Contact::Said, Some(Word::End(code))) => Ok(Progress::Ended(code)),
+        (Contact::Said, Some(Word::Lost)) => Ok(Progress::Lost),
         (Contact::Said, Some(Word::Never)) => Err(Failure::invalid("it never started there")),
         (Contact::Said, Some(Word::No(why))) => Err(Failure::invalid(why)),
         (Contact::Said, _) => trouble("no clear answer".into()),
-        (Contact::Refused(_, why) | Contact::Broke(why), _) => trouble(why),
+        (Contact::Refused(_, why) | Contact::Broke(why, _), _) => trouble(why),
     }
 }
 
@@ -1097,6 +1128,7 @@ async fn follow(
     let (id, place) = (record.id.clone(), record.place.clone());
     let (mut start, mut from, mut sent) = (first.is_some(), 0u64, false);
     let (mut pause, mut quiet) = (Duration::from_secs(2), None::<Instant>);
+    let (mut tries, mut unsent) = (0, None);
     loop {
         let at = from.to_string();
         let mut vars = vec![
@@ -1136,6 +1168,7 @@ async fn follow(
                         (events.lock().unwrap())(Event::About(&known));
                         met = Some(known);
                     }
+                    Word::Other => {}
                     other => last = Some(other),
                 },
                 &mut |bytes| {
@@ -1147,7 +1180,7 @@ async fn follow(
             .await?;
         if let Some(known) = met {
             *record = known;
-            (start, quiet, pause) = (false, None, Duration::from_secs(2));
+            (start, quiet, tries, pause) = (false, None, 0, Duration::from_secs(2));
         }
         record.seen_at = crate::now();
         let no = |why: String| Err(Failure::new(FailureKind::CommandFailed, why));
@@ -1156,13 +1189,15 @@ async fn follow(
                 let code = first.and_then(|f| f.code).filter(|_| start && !sent);
                 let Some(code) = code else {
                     record.progress = Progress::Never;
-                    return no("the code was sent and is not there".into());
+                    return match unsent.take() {
+                        Some(e) => Err(e),
+                        None => no("the code was sent and is not there".into()),
+                    };
                 };
                 sent = true;
-                if let Err(e) = link.push(code, &repo).await {
-                    record.progress = Progress::Never;
-                    return Err(e);
-                }
+                // Another start may have sent the same at the same time, and one of the
+                // two fails. Whether the code is there decides.
+                unsent = link.push(code, &repo).await.err();
                 continue;
             }
             (Contact::Said, Some(Word::End(code))) => {
@@ -1202,13 +1237,17 @@ async fn follow(
                 record.progress = Progress::Never;
                 return Err(Failure::new(FailureKind::TransportError, why));
             }
-            (Contact::Refused(_, why) | Contact::Broke(why), _) => why,
+            (Contact::Refused(State::LoginRequired, why) | Contact::Broke(why, false), _) => {
+                tries += 1;
+                why
+            }
+            (Contact::Refused(_, why) | Contact::Broke(why, _), _) => why,
         };
         // It may run or not. From here on only look; the script settles which it is.
         start = false;
         save(link.store, record)?;
         let since = *quiet.get_or_insert_with(Instant::now);
-        if since.elapsed() > PATIENCE {
+        if since.elapsed() > PATIENCE || tries >= TRIES {
             return Err(Failure::new(
                 FailureKind::TransportError,
                 format!("nobody can tell whether it runs: {why}"),

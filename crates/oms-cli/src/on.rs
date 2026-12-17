@@ -73,6 +73,12 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             say!("{}", to.display());
             return Ok(ExitCode::SUCCESS);
         }
+        Command::Attach {
+            id, forget: true, ..
+        } => {
+            remote::forget(&store, &id)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Attach { id, stop: true, .. } => remote::stop(&store, &cfg, &id).await?,
         Command::Attach { id, every, .. } => {
             remote::attach(&store, &cfg, &id, every.max(1), &mut tell).await?

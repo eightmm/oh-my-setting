@@ -1,8 +1,12 @@
 # The other machine's side of one connection, run by its bash. `remote.rs` puts the
 # values in front: MARK DO ROOT PROJECT ID and, by what is asked, more. Whatever
 # comes before the first marked line is a login message of that machine.
-say() { printf '\n%s %s\n' "$MARK" "$*"; }
+say() {
+	local IFS=' '
+	printf '\n%s %s\n' "$MARK" "$*"
+}
 no() {
+	local IFS=' '
 	say no "$*"
 	exit 0
 }
@@ -10,7 +14,7 @@ place() { case $1 in "~" | "~/"*) printf '%s' "$HOME${1#\~}" ;; *) printf '%s' "
 base=$(place "$ROOT")/.oms-v2
 home=$base/$PROJECT
 run=$home/runs/$ID
-me="$(hostname) $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+me="${HOSTNAME:-$(hostname)} $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
 
 # Made by whoever comes first, the one that starts the command or the one that
 # looks for it. So a start that is still on its way cannot happen after "never".
@@ -34,23 +38,25 @@ prepare() {
 	fi
 	command -v git >/dev/null || no "git is not installed there"
 	repo=$home/repo.git
+	(umask 077 && mkdir -p "$home/trees") && exec 9>"$home/lock" || no "cannot write to $home"
+	# Two starts at once would make the same repository and the same directory.
+	! command -v flock >/dev/null || flock -w 900 9 || no "another start is still preparing its copy"
 	if ! git -C "$repo" cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
-		(umask 077 && mkdir -p "$home") && git init -q --bare "$repo" || no "cannot write to $home"
+		words=$(git init -q --bare "$repo" 2>&1 && git -C "$repo" config receive.shallowUpdate true 2>&1) ||
+			no "cannot make $repo: $words"
 		say need "$repo"
 		exit 0
 	fi
-	(umask 077 && mkdir -p "$home/trees") || no "cannot write to $home"
-	# Two starts at once would make the same directory.
-	exec 9>"$home/lock"
-	flock -w 120 9 2>/dev/null
+	export GIT_LFS_SKIP_SMUDGE=1
 	at=1
 	tree=$home/trees/${COMMIT:0:12}
 	while [ -e "$tree" ] && ! clean "$tree"; do
 		at=$((at + 1))
 		tree=$home/trees/${COMMIT:0:12}-$at
 	done
-	[ -e "$tree" ] || git -C "$repo" worktree add -q --detach "$tree" "$COMMIT" >&2 ||
-		no "cannot make a working copy in $home/trees"
+	# -f: whoever deleted a copy by hand did not tell Git.
+	[ -e "$tree" ] || words=$(git -C "$repo" worktree add -f -q --detach "$tree" "$COMMIT" 2>&1) ||
+		no "cannot make a working copy in $home/trees: $(printf '%s' "$words" | tail -n 3 | tr '\n' ' ')"
 	exec 9>&-
 	rev=$COMMIT changed=0
 }
@@ -59,30 +65,60 @@ prepare() {
 enter() {
 	prepare
 	claim || no "this run was given up before it started"
-	printf '%s\n' "$me" >"$run/host"
-	printf '%s' "$tree" >"$run/tree"
-	printf '%s' "$rev $changed" >"$run/code"
-	printf '%s\n' "$JOB" >"$run/job"
+	# The job says first that it was reached: login files can end the shell before it.
+	printf '%s\n' "$me" >"$run/host" &&
+		printf '%s' "$tree" >"$run/tree" &&
+		printf '%s' "$rev $changed" >"$run/code" &&
+		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || no "cannot write to $run"
 	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || no "cannot enter $tree/$SUB"
 	export OMS_RUN=$ID
 	[ -z "$DATA" ] || export OMS_DATA=$(place "$DATA")
 	[ -z "$SCRATCH" ] || export OMS_SCRATCH=$(place "$SCRATCH")
 }
 
+unreached="the login files of this machine ended the shell before the command; \$OMS_RUN is set when OMS asks, so they can let it pass"
+
 start() {
+	command -v setsid >/dev/null && [ -r "/proc/$$/stat" ] || no "only Linux with setsid can run commands"
 	enter
-	# Its own session, so it outlives this connection.
-	setsid bash -c 'echo $$ >"$0/pid"
+	# Its own session, so it outlives this connection. It begins only if it can be found again.
+	setsid bash -c 'why=$1
+		read -r line <"/proc/$$/stat"
+		set -- ${line##*) }
+		echo "$$ ${20}" >"$0/pid" && [ -s "$0/pid" ] || exit
 		bash -l "$0/job" >"$0/out" 2>&1
-		echo $? >"$0/exit.new"
-		mv "$0/exit.new" "$0/exit"' "$run" </dev/null >/dev/null 2>&1 &
+		code=$?
+		[ -e "$0/began" ] || { echo "oms-v2: $why" >>"$0/out"; code=126; }
+		echo "$code" >"$0/exit.new"
+		mv "$0/exit.new" "$0/exit"' "$run" "$unreached" </dev/null >/dev/null 2>&1 &
 }
 
-# The process group of the command; nothing else may ever get a signal.
+# The session of the command, which has the number of its first process, and when
+# that one started: numbers are used again. Nothing else may ever get a signal.
 group() {
-	group=$(cat "$run/pid" 2>/dev/null)
-	[[ $group =~ ^[0-9]+$ ]] && [ "$group" -gt 1 ]
+	group='' since=''
+	read -r group since 2>/dev/null <"$run/pid"
+	[[ $group =~ ^[0-9]+$ && $since =~ ^[0-9]+$ ]] && [ "$group" -gt 1 ]
 }
+# Every process of it, also those that made a group of their own, as `timeout` does.
+members() {
+	local stat line
+	for stat in /proc/[0-9]*/stat; do
+		{ read -r line <"$stat"; } 2>/dev/null || continue
+		set -- ${line##*) }
+		[ "$4" = "$group" ] && [ "$1" != Z ] && stat=${stat#/proc/} && echo "${stat%/stat}"
+	done
+}
+alive() {
+	local line
+	if { read -r line <"/proc/$group/stat"; } 2>/dev/null; then
+		set -- ${line##*) }
+		[ "${20}" = "$since" ] || return 1
+		[ "$1" = Z ] || return 0
+	fi
+	[ -n "$(members)" ]
+}
+end() { kill "-$1" $(members) 2>/dev/null; }
 
 # Nothing of it is alive and it left no exit code. On another login node of the
 # same cluster nobody can tell.
@@ -93,7 +129,7 @@ lost() {
 		[ "$(cut -d' ' -f1 "$run/host" 2>/dev/null)" = "${me%% *}" ] || return 1
 	elif ! group; then
 		[ $((SECONDS - began)) -gt 20 ] || return 1
-	elif kill -0 -- "-$group" 2>/dev/null; then
+	elif alive; then
 		return 1
 	fi
 	# Whoever ended it may not have come to say so.
@@ -105,6 +141,7 @@ report() { say at "$(cat "$run/code")" "$(cut -d' ' -f1 "$run/host")" "$tree"; }
 follow() {
 	began=$SECONDS
 	at=$FROM
+	turn=0
 	while :; do
 		ended=
 		[ ! -e "$run/exit" ] || ended=1
@@ -120,6 +157,8 @@ follow() {
 			say lost
 			return
 		else
+			# A word now and then: without a listener it ends this script.
+			[ $((turn = (turn + 1) % 60)) != 0 ] || say still
 			sleep 0.5
 		fi
 	done
@@ -176,16 +215,22 @@ found() {
 	tree=$(cat "$run/tree" 2>/dev/null) || no "it is only just starting"
 }
 
+# The login is over and this runs; what follows may take long.
+say hello
 case $DO in
 submit)
 	enter
 	finish
 	report
-	echo $$ >"$run/trying"
+	echo $$ >"$run/trying" && [ -s "$run/trying" ] || no "cannot write to $run"
 	answer=$(timeout 60 bash -l "$run/job" 2>"$run/out")
 	code=$?
 	id=$(printf '%s\n' "$answer" | sed -n '/^[0-9][0-9]*\(;.*\)\{0,1\}$/p' | tail -n 1)
 	words=$(printf '%s\n' "$answer" | cat - "$run/out" | tail -n 5 | tr '\n' ' ')
+	[ -e "$run/began" ] || {
+		refuse "$unreached"
+		exit 0
+	}
 	case $id in
 	*\;*)
 		# Its number means nothing to the cluster that is asked about it from now on.
@@ -261,15 +306,25 @@ stop)
 		say end "$(cat "$run/exit")"
 		exit 0
 	}
+	began=$SECONDS
+	if lost; then
+		say lost
+		exit 0
+	fi
 	! elsewhere || no "it runs on $(cut -d' ' -f1 "$run/host"), and this is ${me%% *}"
 	group || no "it is only just starting"
 	: >"$run/stopped"
-	kill -TERM -- "-$group" 2>/dev/null
+	end TERM
 	for _ in 1 2 3 4 5 6 7 8 9 10; do
-		kill -0 -- "-$group" 2>/dev/null || break
+		alive || break
 		sleep 0.5
 	done
-	kill -KILL -- "-$group" 2>/dev/null
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		alive || break
+		end KILL
+		sleep 0.1
+	done
+	! alive || no "some of it cannot be ended: $(members | tr '\n' ' ')"
 	[ -e "$run/exit" ] || echo 143 >"$run/exit"
 	say end "$(cat "$run/exit")"
 	;;
@@ -279,12 +334,14 @@ get)
 	# Patterns, with no splitting at spaces.
 	IFS=
 	shopt -s nullglob globstar
-	files=()
-	for pattern in "${PATHS[@]}"; do files+=($pattern); done
-	unset IFS
 	kept=()
-	for file in "${files[@]}"; do [ ! -e "$file" ] || kept+=("$file"); done
-	[ ${#kept[@]} -gt 0 ] || no "nothing there matches"
+	for pattern in "${PATHS[@]}"; do
+		files=("$pattern")
+		[ -e "$pattern" ] || files=($pattern)
+		[ -e "${files[0]}" ] || no "nothing there matches $pattern"
+		kept+=("${files[@]}")
+	done
+	unset IFS
 	size=$(du -cbL -- "${kept[@]}" 2>/dev/null | tail -n 1 | cut -f1)
 	[ "${size:-0}" -le "$MOST" ] || no "that is $((size >> 20)) MB, and $((MOST >> 20)) MB is the most"
 	say files

@@ -100,13 +100,78 @@ fn a_command_runs_on_the_files_as_they_are_here_and_leaves_them_alone() {
 }
 
 #[test]
+fn the_code_goes_to_that_machine_only() {
+    let rig = rig();
+    // A submodule with a commit that its own origin does not have.
+    let origin = rig.home.join("origin.git").display().to_string();
+    rig.git(&["init", "-q", "--bare", &origin]);
+    rig.git(&["clone", "-q", &origin, "sub"]);
+    let inner = [
+        "-C",
+        "sub",
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+    ];
+    rig.git(
+        &[
+            &inner[..],
+            &["commit", "-q", "--allow-empty", "-m", "private"],
+        ]
+        .concat(),
+    );
+    let url = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        &origin,
+        "sub",
+    ];
+    rig.git(&url);
+    rig.git(&["config", "push.recurseSubmodules", "on-demand"]);
+    rig.git(&["config", "push.gpgSign", "true"]);
+    rig.git(&["config", "push.pushOption", "x"]);
+    rig.put("repo/prod.env", "KEY=1");
+    // Three starts at once need the same commit, and one sends it.
+    let starts: Vec<_> = (0..3)
+        .map(|_| {
+            let mut on = rig.command();
+            on.args(["on", "lab", "--", "ls"]);
+            on.stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            on.spawn().unwrap()
+        })
+        .collect();
+    for start in starts {
+        let done = start.wait_with_output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+        assert!(!out(&done).contains("prod.env"), "{done:?}");
+        assert!(
+            err(&done).contains("submodules arrive empty: sub"),
+            "{done:?}"
+        );
+    }
+    assert_eq!(rig.git(&["-C", &origin, "for-each-ref"]), "");
+}
+
+#[test]
 fn a_broken_connection_is_taken_up_again_and_nothing_runs_twice() {
     let rig = rig();
     rig.cli(&["on", "lab", "--", "true"]);
     let script =
         "echo x >> ~/times; for i in $(seq 1 400); do echo line $i; done; sleep 1; echo last";
     let want: String = (1..=400).map(|i| format!("line {i}\n")).collect();
-    for cut in ["0", "90", "1500"] {
+    // Cut before the first word, it may have started or not. It says which is true.
+    rig.put("far.cut", "0");
+    let maybe = rig.cli(&["on", "lab", "--", "echo x >> ~/times"]);
+    let never = err(&maybe).contains("it never started there");
+    assert_eq!(rig.read("far/times"), if never { "" } else { "x\n" });
+    assert_ne!(maybe.status.success(), never, "{maybe:?}");
+    // Before the first word about it, in the middle of one, and of the output.
+    for cut in ["40", "90", "1500"] {
         let _ = fs::remove_file(rig.home.join("far/times"));
         rig.put("far.cut", cut);
         let got = rig.cli(&["on", "lab", "--", script]);
@@ -162,17 +227,48 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
     assert_eq!(read("out/deep/c.json").unwrap(), "2\n");
     assert!(read("out/no.txt").is_err());
     let none = rig.cli(&["attach", id, "--get", "nothing*"]);
-    assert!(err(&none).contains("nothing there matches"), "{none:?}");
+    assert!(
+        err(&none).contains("nothing there matches nothing*"),
+        "{none:?}"
+    );
 
     let mut waits = rig.command();
-    waits.args(["on", "lab", "--", "echo $$ > ~/pid; sleep 600"]);
+    // `timeout` takes its command into a process group of its own.
+    let script = "echo $$ > ~/pid; timeout 600 sh -c 'echo $$ > ~/inner; sleep 600; true'";
+    waits.args(["on", "lab", "--", script]);
     let mut waits = waits.spawn().unwrap();
-    eventually("it runs", || !rig.read("far/pid").is_empty());
-    let id = rig.json(&["machines"])["running"][0]["id"].clone();
-    let ended = rig.cli(&["attach", id.as_str().unwrap(), "--stop"]);
+    eventually("it runs", || !rig.read("far/inner").is_empty());
+    let record = rig.json(&["machines"])["running"][0].clone();
+    let id = record["id"].as_str().unwrap();
+    let ended = rig.cli(&["attach", id, "--stop"]);
     assert_eq!(ended.status.code(), Some(143), "{ended:?}");
     assert_eq!(waits.wait().unwrap().code(), Some(143));
-    assert!(!alive(rig.read("far/pid").trim()));
+    for pid in ["far/pid", "far/inner"] {
+        assert!(!alive(rig.read(pid).trim()), "{pid}");
+    }
+
+    // A number that now belongs to somebody else gets no signal.
+    let mut other = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let place = record["place"].as_str().unwrap();
+    let run = format!("far/.oms-v2/{place}/runs/{id}");
+    fs::remove_file(rig.home.join(&run).join("exit")).unwrap();
+    fs::remove_file(rig.home.join(&run).join("stopped")).unwrap();
+    rig.put(&format!("{run}/pid"), &format!("{} 1\n", other.id()));
+    let gone = rig.cli(&["attach", id, "--stop"]);
+    assert!(err(&gone).contains("left no exit code"), "{gone:?}");
+    assert!(alive(&other.id().to_string()));
+    other.kill().unwrap();
+    other.wait().unwrap();
+
+    // Login files that end the shell, or start another one, are no success.
+    rig.put("far/.bash_profile", "exit 0\n");
+    let unreached = rig.cli(&["on", "lab", "--", "echo hi"]);
+    assert_eq!(unreached.status.code(), Some(126));
+    assert!(out(&unreached).contains("login files"), "{unreached:?}");
+    fs::remove_file(rig.home.join("far/.bash_profile")).unwrap();
 
     // Killed from outside, it leaves no exit code, and nobody calls that a success.
     let gone = rig.cli(&[
@@ -227,6 +323,21 @@ fn only_machines_that_may_be_used_are_reached() {
         assert!(!no.status.success() && err(&no).contains(said), "{no:?}");
         assert_eq!(state("lab"), kind);
     }
+    // Whatever keeps it from getting in is not tried for long.
+    rig.put("far.fail", "Bad configuration option: foo");
+    let before = connections(&rig);
+    let no = rig.cli(&["on", "lab", "--", "true"]);
+    assert!(
+        err(&no).contains("nobody can tell whether it runs"),
+        "{no:?}"
+    );
+    assert_eq!(connections(&rig) - before, 3);
+    let id = rig.json(&["machines"])["running"][0]["id"].clone();
+    assert!(
+        rig.cli(&["attach", id.as_str().unwrap(), "--forget"])
+            .status
+            .success()
+    );
     assert_eq!(rig.json(&["machines"])["running"], serde_json::json!([]));
     rig.put("far.fail", "");
     let look = rig.cli(&["machines", "lab"]);

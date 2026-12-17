@@ -127,6 +127,9 @@ enum Command {
         /// End it instead.
         #[arg(long)]
         stop: bool,
+        /// Drop its record here. There nothing changes: it goes on if it runs.
+        #[arg(long, conflicts_with_all = ["get", "stop"])]
+        forget: bool,
         /// Seconds between two looks at a job.
         #[arg(long, value_name = "SECONDS", default_value_t = 60, hide = true)]
         every: i64,

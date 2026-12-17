@@ -1,7 +1,7 @@
 # Your other computers
 
 OMS, the project and every login stay on your workstation. A server or cluster needs only
-`ssh`, `bash` and Git; nothing of OMS is installed there. (From a laptop or phone you log in
+Linux, `ssh`, `bash` and Git; nothing of OMS is installed there. (From a laptop or phone you log in
 to the workstation instead: [README](../README.md#from-your-other-devices).)
 
 ## Registering one
@@ -52,6 +52,7 @@ oms-v2 on lab --submit -- --gpus=2 --time=4:00:00 train.sh     # what follows go
 oms-v2 attach m6b1f…                   # waits for it, also after the connection broke
 oms-v2 attach m6b1f… --get results     # fetches files into a new directory here
 oms-v2 attach m6b1f… --stop            # ends exactly this command or job
+oms-v2 attach m6b1f… --forget          # drops only the record here
 ```
 
 In Pi you just say so; the agent finds the machines, limits and commands in `oms_status`.
@@ -61,7 +62,11 @@ their own, which no branch sees, and sent straight to the machine with Git. It r
 that commit, so nobody's working tree there is touched and the record says which code ran.
 New files Git does not ignore go along; those that look private, such as `.env`, stay and are
 named. Data, environments and everything ignored stay where they are: use `$OMS_DATA`.
-Code over SSH goes to your machine only, never through a hosting service.
+Submodules arrive empty and Git LFS files as pointers. The code goes over SSH to your machine only,
+never through a hosting service.
+
+Nothing there is ever deleted by itself, since your results may lie beside the code. Copies of
+a project are in `ROOT/.oms-v2/NAME-…/trees` and may be deleted by hand.
 
 **A broken connection is not a failure.** A command goes on there without the connection, and
 `on` and `attach` take up the output where it stopped. If nobody can tell how something stands, OMS says

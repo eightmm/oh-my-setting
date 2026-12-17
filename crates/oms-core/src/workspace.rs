@@ -540,6 +540,8 @@ pub struct Sendable {
     pub changed: usize,
     /// Files that stay here.
     pub left_out: Vec<String>,
+    /// Repositories inside it, which arrive as empty directories.
+    pub submodules: Vec<String>,
     /// Where in the repository the caller is.
     pub inside: PathBuf,
 }
@@ -556,6 +558,13 @@ fn is_private(name: &str) -> bool {
         ".keystore",
         ".netrc",
         ".pgpass",
+        ".jks",
+        ".kdbx",
+        ".tfvars",
+        ".env",
+        ".envrc",
+        ".pypirc",
+        ".git-credentials",
     ];
     let start = [
         "id_rsa",
@@ -563,10 +572,12 @@ fn is_private(name: &str) -> bool {
         "id_ecdsa",
         "id_ed25519",
         "credentials",
+        "service-account",
+        "service_account",
         "secrets",
         ".npmrc",
     ];
-    let env = file == ".env" || file.starts_with(".env.") && !file.ends_with(".example");
+    let env = file.starts_with(".env.") && !file.ends_with(".example");
     env || ending.iter().any(|e| file.ends_with(e)) || start.iter().any(|s| file.starts_with(s))
 }
 
@@ -603,6 +614,9 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
         };
         left_out.extend(private.into_iter().map(Into::into));
     }
+    let links = git(&repo, &["ls-tree", "-r", &sent], &[]).await?;
+    let links = links.lines().filter(|l| l.starts_with("160000 "));
+    let links = links.filter_map(|l| Some(readable(l.split_once('\t')?.1)));
     let inside = std::fs::canonicalize(cwd)?;
     let inside = inside.strip_prefix(&repo).unwrap_or(Path::new(""));
     Ok(Sendable {
@@ -610,6 +624,7 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
         commit: sent,
         changed,
         left_out: left_out.iter().map(|name| readable(name)).collect(),
+        submodules: links.collect(),
         inside: inside.into(),
         repo,
     })
