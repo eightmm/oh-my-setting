@@ -20,7 +20,22 @@ fn every_terminal_reaches_the_one_session_of_its_directory() {
     let mut rig = Rig::new();
     rig.config("[accounts.codex-work]\nprovider = \"codex\"\n");
     fs::create_dir_all(rig.home.join(".local/share/oms-v2/pi")).unwrap();
-    let shim = "#!/bin/sh\necho \"$$ $MARK ${0##*/} ${CODEX_HOME##*/}\" >>\"$HOME/opened\"\nexec cat >>\"$HOME/keys\"\n";
+    // The scopes of this user are out of reach for a program without this.
+    if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
+        rig.env.push(("XDG_RUNTIME_DIR".into(), dir));
+    }
+    let scopes = Command::new("systemd-run")
+        .args([
+            "--user",
+            "--scope",
+            "-q",
+            "-p",
+            "OOMPolicy=continue",
+            "true",
+        ])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let shim = "#!/bin/sh\ncat /proc/self/cgroup >\"$HOME/cgroup\"\necho \"$$ $MARK ${0##*/} ${CODEX_HOME##*/}\" >>\"$HOME/opened\"\nexec cat >>\"$HOME/keys\"\n";
     for name in ["pi", "codex"] {
         rig.uninstall(name);
         rig.put(&format!("bin/{name}"), shim);
@@ -76,6 +91,24 @@ fn every_terminal_reaches_the_one_session_of_its_directory() {
     eventually("pi opens", || opened().contains(" one pi"));
     eventually("a terminal shows it", || shown() == "repo 1\n");
     let pid = opened().split(' ').next().unwrap().to_string();
+    if scopes {
+        // Not tmux's scope, which ends as a whole with its greediest program, nor ours.
+        let cgroup = rig.read("cgroup");
+        let unit = cgroup.trim().rsplit('/').next().unwrap();
+        let ours = fs::read_to_string("/proc/self/cgroup").unwrap();
+        assert!(
+            cgroup != ours && !unit.starts_with("tmux-"),
+            "{unit} is shared"
+        );
+        let shown = Command::new("systemctl")
+            .args(["--user", "show", "-p", "OOMPolicy", "--value", unit])
+            .output()
+            .unwrap();
+        let policy = String::from_utf8(shown.stdout).unwrap();
+        assert_eq!(policy, "continue\n", "{unit}");
+    } else {
+        eprintln!("not checked: no scopes of this user here");
+    }
     close(first);
     eventually("the terminal is gone", || shown() == "repo 0\n");
     assert!(alive(&pid));
@@ -146,12 +179,9 @@ fn every_terminal_reaches_the_one_session_of_its_directory() {
     // Two devices at the same moment get one program.
     let pair = [open("five", ""), open("six", "")];
     eventually("both are in", || shown() == "repo 2\n");
-    assert_eq!(
-        opened().lines().count(),
-        before.lines().count() + 1,
-        "{}",
-        opened()
-    );
+    eventually("one pi for both", || {
+        opened().lines().count() == before.lines().count() + 1
+    });
     pair.into_iter().for_each(close);
     tmux(&["kill-server"]);
 }

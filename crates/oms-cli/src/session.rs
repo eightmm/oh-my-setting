@@ -132,8 +132,9 @@ fn failed(command: &mut Command) -> Failure {
 }
 
 /// Becomes `direct`, or a tmux session in which this binary, started with
-/// `args`, does the same; `--new` keeps that from finding the session it is in. One per directory and account: a second program on the
-/// same files is never what opening it again means.
+/// `args`, does the same; `--new` keeps that from finding the session it is in. One
+/// per directory and account: a second program on the same files is never what
+/// opening it again means.
 fn become_kept(
     wanted: bool,
     open: &Open,
@@ -165,11 +166,8 @@ fn become_kept(
         let what = open.session.as_deref().unwrap_or("for this directory");
         return Failure::invalid(format!("no session {what}; `oms-v2 sessions` lists them"));
     }
-    if in_our_tmux() {
-        return failed(&mut apart(direct));
-    }
     if std::env::var_os("TMUX").is_some() {
-        return failed(&mut direct);
+        return failed(&mut apart(direct));
     }
     let name = (1..)
         .map(|n| {

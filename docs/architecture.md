@@ -130,8 +130,14 @@ Automatic panes open only in the tmux server `oms-v2` made, never in yours.
 tmux already does what several devices need: it keeps the program when a connection
 drops, hands the keys of all terminals to one program in order, and sizes the window for
 the last one used. So there is no server, port or database of OMS for this. A session
-is found by directory and account; only `--takeover` detaches a terminal. Opened inside your own tmux
-it nests there rather than start a second Pi on the same files.
+is found by directory and account; only `--takeover` detaches a terminal. Opened inside
+your own tmux it nests there rather than start a second Pi on the same files.
+
+tmux gives every pane a systemd scope, and systemd by default ends a whole scope when the
+kernel kills one process in it for lack of memory. So inside tmux Pi starts in a scope of
+its own with `OOMPolicy=continue`: a build or training that takes too much ends alone, and
+the agent sees it fail. Nothing changes outside tmux (`tmux = false`), without systemd, or
+where a limit of your own ends Pi itself.
 
 ## GitHub
 
