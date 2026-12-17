@@ -17,6 +17,7 @@ sh -n tests/fake/gh.sh
 sh -n tests/fake/ssh.sh
 sh -n tests/fake/slurm.sh
 bash -n crates/oms-core/src/remote.sh
+sh -n tests/fake/npm.sh
 cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked

@@ -17,7 +17,7 @@ Pi also needs Node (the version in `.node-version`).
 ```bash
 git clone -b v2 https://github.com/eightmm/oh-my-setting && cd oh-my-setting
 scripts/install.sh --pi        # drop --pi to use only the command line
-oms-v2 doctor                  # logins, billing source, limits; calls no model
+oms-v2 doctor                  # logins, billing source, limits, tools; calls no model
 oms-v2                         # opens Pi with OMS in it
 ```
 
@@ -39,11 +39,40 @@ oms-v2 --takeover       # detach the other terminals from it
 oms-v2 --new            # another session beside it
 ```
 
-Several terminals can show one session at once. There is one Pi behind them, so nothing
-runs twice; its window has the size of the terminal you typed in last. Another Git
-worktree is another directory and so has a session of its own.
+Several terminals can show one session at once, also from inside another tmux. There is
+one Pi behind them, and OMS starts a second one in a directory only when you say `--new`.
+Its window has the size of the terminal you typed in last; with tmux 3.0, as in Ubuntu
+20.04, that of the smallest one, a viewer's included. Every directory is a place of its
+own: another Git worktree, and also a subdirectory of the project, has its own session.
+So does each account you open with `oms-v2 cli ACCOUNT`.
 
 `scripts/install.sh --uninstall` removes the command and the extension.
+
+### Optional Pi packages
+
+Two packages that were tried with this version can be installed, each at one exact
+version, with Pi's own `pi install`:
+
+```bash
+scripts/install.sh --with lsp      # language servers; add --pi on a first install
+scripts/install.sh --with mobile   # Pi on the phone and voice, for a machine with one user
+scripts/install.sh --without lsp   # remove one again
+```
+
+Alone, `--with` and `--without` only handle packages and never rebuild. A package you
+installed yourself, in any version, is left as it is and said so; `--without` and
+`--uninstall` remove only what this script added and recorded in
+`~/.local/state/oms-v2/packages`, and only while the entry in Pi's settings is still
+the same. A package that Pi cannot load is removed again, or goes back to the version
+before, and the others go on. Each needs a network and npm; a run that was interrupted
+can be repeated or taken back with `--without`. `mobile` does nothing until you use it:
+`/remote` opens a local port and starts `tailscale serve`, then and in every later
+session; before you remove the package, run `/remote off` and end the serve yourself
+(`tailscale serve status` shows it). `/dictate` and `/voice` use your ChatGPT login or
+`OPENAI_API_KEY`. `oms-v2 doctor` lists them
+and the other tools that OMS can use (`gh`, `tailscale`, `ssh`, `tmux`, Slurm, language
+servers); a missing one is not an error. Others that were looked at are in
+[extensions](docs/extensions.md).
 
 ## In Pi
 

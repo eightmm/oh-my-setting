@@ -1,7 +1,7 @@
 // Plain text for the model, the footer and non-TUI modes.
 import { randomBytes } from "node:crypto";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { isLive, type Provider, type Run } from "./protocol.ts";
+import { isLive, type Methods, type Provider, type Run } from "./protocol.ts";
 
 /** Worker text is untrusted: no escape sequence of it may reach the terminal. */
 export const clean = (text: string): string =>
@@ -24,6 +24,16 @@ export function line(run: Run): string {
 	const note = run.error ? `${run.error.kind}: ${run.error.message}` : isLive(run) ? run.activity : run.summary;
 	const first = clean(note ?? "").split("\n", 1)[0] ?? "";
 	return `${run.id} ${run.status} ${run.action} ${who(run)} ${seconds(run)}s ${first.slice(0, 160)}`.trimEnd();
+}
+
+export function workspaceComparison(value: Methods["agent.result"][1]["workspace_comparison"]): string | undefined {
+	return value && {
+		matches_snapshot: "Current recorded Git content matches the job snapshots; this does not cover omitted files.",
+		changed_during: "The recorded Git content changed while the job ran.",
+		changed_since: "Current recorded Git content differs from the job snapshots; rerun before relying on this result.",
+		unknown: "Comparison to the job's workspace is unknown.",
+		not_recorded: "This job did not record workspace snapshots.",
+	}[value];
 }
 
 /** What OMS itself knows about a finished run. */

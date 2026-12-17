@@ -300,3 +300,36 @@ test("a verdict takes a second key, and two patches show what they share", async
 	assert.match(h.text(), /No file was changed, whatever the report says/);
 	h.hub.dispose();
 });
+
+test("opening a completed verification report checks Git once without polling", async (t) => {
+	const point = { tree: "abc123", omitted: 1 };
+	const job: Run = {
+		...base, action: "job", route: [], provider: null, model: null,
+		exit_code: 0, workspace_observation: { before: point, after: point },
+	};
+	const h = open([job], { "agent.result": { run: job, text: "Tests passed", workspace_comparison: "changed_since" } });
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	assert.ok(!h.calls.some(([m]) => m === "agent.result"));
+	await h.press(ENTER as string);
+	assert.match(h.text(), /exit code 0/);
+	assert.match(h.text(), /differs from the job snapshots/);
+	assert.match(h.text(), /Tests passed/);
+	await h.hub.load();
+	assert.deepEqual(h.calls.filter(([m]) => m === "agent.result"), [["agent.result", { id: job.id, check_workspace: true }]]);
+});
+
+test("ordinary and live reports do not check the workspace", async (t) => {
+	const jobs: Run[] = [
+		{ ...base, action: "job", exit_code: 0 },
+		{ ...base, action: "job", status: "running", finished_at: null, workspace_observation: { before: null, after: null } },
+		base,
+	];
+	for (const run of jobs) {
+		const h = open([run], { "agent.result": { run, text: "Output" } });
+		t.after(() => h.hub.dispose());
+		await h.settle();
+		await h.press(ENTER as string);
+		assert.deepEqual(h.calls.find(([m]) => m === "agent.result"), ["agent.result", { id: run.id }]);
+	}
+});

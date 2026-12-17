@@ -139,9 +139,18 @@ Automatic panes open only in the tmux server `oms-v2` made, never in yours.
 `oms-v2` keeps Pi in a tmux server of its own, so options it sets do not reach yours.
 tmux already does what several devices need: it keeps the program when a connection
 drops, hands the keys of all terminals to one program in order, and sizes the window for
-the last one used. So there is no server, port or database of OMS for this. A session
-is found by directory and account; only `--takeover` detaches a terminal. Opened inside
-your own tmux it nests there rather than start a second Pi on the same files.
+the last one used. So there is no server, port or database of OMS for this.
+
+A session is made detached and then entered: attached, nested when you are in a tmux of
+your own, or switched to inside ours. So none runs where the next device cannot find it.
+tmux itself stores what it belongs to, as options of the session: the device and inode of
+the directory, the account, and the pane of the program. A renamed session or directory is
+therefore still found, and a directory that was deleted and made again is a new place. The
+session names are unique, and that settles who was first when two terminals start one at
+the same moment. Where Pi ended and only a shell of yours is left, the next start makes a
+new session beside it. Sessions of earlier versions are found by name and path,
+which tmux 3.0 does not tell.
+Only `--takeover` detaches a terminal.
 
 tmux gives every pane a systemd scope, and systemd by default ends a whole scope when the
 kernel kills one process in it for lack of memory. So inside tmux Pi starts in a scope of
@@ -229,6 +238,26 @@ A change holds what Git would store, not every byte on disk:
 Pi takes the first snapshot before the first tool call that could change a file.
 One that fails costs that turn; one that takes over 1.5 seconds ends recording
 for the session.
+
+## Tools and packages
+
+`scripts/install.sh --with NAME` installs a Pi package from one small table of exact,
+tested versions (`lsp`, `mobile`) with `pi install`, npm scripts off. It reads Pi's
+`settings.json` first and leaves any package of that name that it did not add. What it
+added is recorded in `~/.local/state/oms-v2/packages`, which outlives the data
+directory. After each install it runs `pi --help --offline`, which loads every
+extension without a model; an extension that newly fails to load (or registers a tool
+twice) would stop all of Pi, so that package is removed again. The record is written
+before Pi installs, so what an interrupted run left is still known as ours.
+
+`oms-v2 doctor` ends with one line per tool: ready, available, not installed, not
+configured, unsupported version, login required, disabled or conflict. It runs local
+probes in parallel, each with a few seconds' limit, and calls no model and no network.
+`gh` login is only whether `gh auth token` succeeds, its output going to `/dev/null`; from
+`tailscale status` only `BackendState` is kept. The pins in `doctor.rs` and in
+`install.sh` are kept equal by a test. `/oms doctor` adds a note when `bash`, `read`,
+`edit` or `write` comes from another extension; another `bash` turns off background
+commands and short output.
 
 ## Protocol
 

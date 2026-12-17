@@ -1,5 +1,6 @@
 //! The real binary against fake provider CLIs.
 mod billing;
+mod doctor;
 mod github;
 mod history;
 mod jobs;

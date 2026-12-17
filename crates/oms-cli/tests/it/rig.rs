@@ -35,6 +35,8 @@ impl Rig {
         for name in ["codex", "claude", "agy", "kiro-cli", "pi"] {
             symlink(&fake, home.join("bin").join(name)).unwrap();
         }
+        // `doctor` asks this one's daemon: no test may find the real one.
+        symlink("/usr/bin/false", home.join("bin/tailscale")).unwrap();
         fs::write(home.join("oms"), env!("CARGO_BIN_EXE_oms-v2")).unwrap();
         fs::write(repo.join("a.txt"), "hello\n").unwrap();
         let rig = Self {
@@ -99,6 +101,8 @@ impl Rig {
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.home.join("bin").display()),
             )
+            // Never the sessions of whoever runs this.
+            .env("TMUX_TMPDIR", &self.home)
             .envs(self.env.iter().cloned())
             .current_dir(&self.repo);
         cmd

@@ -28,6 +28,7 @@ macro_rules! say {
 
 mod ci;
 mod on;
+mod doctor;
 mod pane;
 mod session;
 
@@ -148,6 +149,7 @@ enum Command {
         /// An account from the config, or a provider.
         account: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        #[arg(conflicts_with_all = ["new", "session", "view", "takeover"])]
         args: Vec<OsString>,
     },
     /// Show what Pi draws in a side pane; the extension starts this itself.
@@ -217,7 +219,8 @@ enum Judgement {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.command.is_some() && cli.open.given() {
-        let text = "these options open a session and go with no command but cli, after its name";
+        let text = "--new, --session, --view and --takeover open a session: `oms-v2 --view`, \
+                    or `oms-v2 cli --view ACCOUNT`";
         return fail(&Failure::invalid(text));
     }
     let command = match cli.command {
@@ -323,9 +326,18 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             let mut live = manager.list(None, usize::MAX)?;
             live.retain(|r| r.status.is_live());
             let paths = Paths::from_env()?;
+            let tools = if full {
+                doctor::tools(&paths).await
+            } else {
+                Vec::new()
+            };
             if json {
-                show(json!({"providers": providers, "running": views(&live),
-                    "config": paths.config_file(), "state": paths.state}));
+                let mut all = json!({"providers": providers, "running": views(&live),
+                    "config": paths.config_file(), "state": paths.state});
+                if full {
+                    all["tools"] = tools.iter().map(doctor::Tool::json).collect();
+                }
+                show(all);
                 return Ok(ExitCode::SUCCESS);
             }
             let wide = providers.iter().map(|p| p.id.len()).max().unwrap_or(0);
@@ -381,6 +393,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 if !keys.is_empty() && !manager.cfg.metered_allowed() {
                     say!("kept from workers: {}", keys.join(", "));
                 }
+                say!("\nTools");
+                tools.iter().for_each(|t| say!("{}", t.line()));
             }
         }
         Command::Models { provider } => {

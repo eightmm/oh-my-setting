@@ -391,13 +391,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const body = format.clean(full || run.summary);
 			const rest = body.length - from - PAGE;
 			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${from + PAGE}]` : "";
-			const comparison = workspace_comparison && {
-				matches_snapshot: "Current recorded Git content matches the job snapshots; this does not cover omitted files.",
-				changed_during: "The recorded Git content changed while the job ran.",
-				changed_since: "Current recorded Git content differs from the job snapshots; rerun before relying on this result.",
-				unknown: "Comparison to the job's workspace is unknown.",
-				not_recorded: "This job did not record workspace snapshots.",
-			}[workspace_comparison];
+			const comparison = format.workspaceComparison(workspace_comparison);
 			return text(`${format.facts(run)}${comparison ? `\n${comparison}` : ""}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run);
 		},
 	});
@@ -473,6 +467,15 @@ export default function oms(pi: ExtensionAPI): void {
 		hub = undefined;
 	}
 
+	// Another extension may own a tool OMS relies on; the core cannot see that.
+	function foreignTools(ctx: ExtensionContext): void {
+		const others = pi.getAllTools().filter((tool) => ["bash", "read", "edit", "write"].includes(tool.name) && tool.sourceInfo.source !== "builtin");
+		if (!others.length) return;
+		const lines = others.map((tool) => `${tool.name} comes from ${tool.sourceInfo.source}, not from Pi.`);
+		if (others.some((tool) => tool.name === "bash")) lines.push("Background commands and shortened command output are off while bash is not Pi's own.");
+		ctx.ui.notify(lines.join("\n"), "warning");
+	}
+
 	pi.registerCommand("oms", {
 		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, hud auto|compact|minimal|sidebar|off, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
@@ -499,8 +502,10 @@ export default function oms(pi: ExtensionAPI): void {
 					ctx.ui.notify(`Advisor ${value}: ${ADVISOR[value as Mode]}`, "info");
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
-					if (TABS.includes(tab as Tab)) await open(ctx, tab as Tab);
-					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
+					if (TABS.includes(tab as Tab)) {
+						await open(ctx, tab as Tab);
+						if (verb === "doctor") foreignTools(ctx);
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
