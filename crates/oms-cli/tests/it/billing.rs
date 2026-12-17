@@ -237,8 +237,14 @@ fn a_project_can_keep_a_provider_out() {
 #[test]
 fn quota_seen_in_a_run_is_kept_for_the_next_process() {
     let rig = Rig::new();
-    rig.json(&["run", "--provider", "claude", "FAKE=overage"]);
     let quota = |rig: &Rig| rig.json(&["status"])["providers"][1]["quota"].clone();
+    assert_eq!(quota(&rig)["windows"][0]["used_percent"], 20.0);
+    // Without that answer, only the stream of a run tells the limits.
+    rig.put(
+        "claude.usage",
+        r#"{"type":"control_response","response":{"request_id":"1","response":{}}}"#,
+    );
+    rig.json(&["run", "--provider", "claude", "FAKE=overage"]);
     assert_eq!(quota(&rig), Value::Null, "no window was reported");
     let window = r#"{"windows":[{"id":"five_hour","group":null,"used_percent":100.0,"resets_at":RESET}],
         "credits_possible":false,"observed_at":1,"source":"claude stream"}"#;

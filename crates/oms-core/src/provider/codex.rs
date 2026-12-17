@@ -111,7 +111,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         Err(e) => s.notes.push(format!("model catalog: {e}")),
     }
     let (account, limits) = match account {
-        Ok(pair) => pair,
+        Ok([account, limits]) => (account, limits),
         Err(e) => {
             s.notes.push(format!("account: {e}"));
             return;
@@ -135,10 +135,8 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
 }
 
 /// Login and limits from the CLI's own app server; credentials stay inside it.
-async fn account(p: &Probe<'_>) -> Result<(Value, Value)> {
-    let mut spec = p.spec(&["app-server"]);
-    spec.hold_stdin = true;
-    spec.stdin = concat!(
+async fn account(p: &Probe<'_>) -> Result<[Value; 2]> {
+    let input = concat!(
         r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"oms_v2","version":"2"}}}"#,
         "\n",
         r#"{"method":"initialized"}"#,
@@ -147,30 +145,11 @@ async fn account(p: &Probe<'_>) -> Result<(Value, Value)> {
         "\n",
         r#"{"id":3,"method":"account/rateLimits/read"}"#,
         "\n",
-    )
-    .into();
-    let (_keep, cancel) = tokio::sync::watch::channel(false);
-    let (mut account, mut limits) = (None, None);
-    let exit = process::run(
-        spec,
-        cancel,
-        |_| {},
-        |line| {
-            if let Ok(row) = serde_json::from_str::<Value>(line) {
-                // An error reply counts as an answer, so a logged-out CLI ends fast.
-                let body = row.get("result").cloned().unwrap_or_default();
-                match row.get("id").and_then(Value::as_i64) {
-                    Some(2) => account = Some(body),
-                    Some(3) => limits = Some(body),
-                    _ => {}
-                }
-            }
-            account.is_none() || limits.is_none()
-        },
-    )
-    .await?;
-    match (account, limits) {
-        (Some(a), Some(l)) => Ok((a, l)),
-        _ => Err(classify(&exit.stderr, 1)),
-    }
+    );
+    p.ask(&["app-server"], input, |row| {
+        // An error reply counts as an answer, so a logged-out CLI ends fast.
+        let at = row.get("id")?.as_u64()?.checked_sub(2)?;
+        Some((at as usize, row.get("result").cloned().unwrap_or_default()))
+    })
+    .await
 }

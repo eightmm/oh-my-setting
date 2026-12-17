@@ -101,6 +101,42 @@ pub fn agy(usage: &Value) -> Option<Quota> {
     })
 }
 
+/// The `get_usage` reply of Claude Code.
+pub fn claude_usage(reply: &Value) -> Option<Quota> {
+    let limits = reply.get("rate_limits")?;
+    let windows: Vec<_> = limits
+        .get("limits")?
+        .as_array()?
+        .iter()
+        .filter_map(|row| {
+            let name = row.pointer("/scope/model/display_name");
+            let group = name.and_then(Value::as_str).map(str::to_lowercase);
+            let span = match row.get("kind")?.as_str()? {
+                "session" => "5h",
+                kind if kind.starts_with("weekly") => "weekly",
+                other => other,
+            };
+            let percent = row.get("percent_precise").or_else(|| row.get("percent"));
+            Some(Window {
+                id: group
+                    .as_ref()
+                    .map_or(span.into(), |g| format!("{g}-{span}")),
+                group,
+                used_percent: percent?.as_f64()?,
+                resets_at: row.get("resets_at").and_then(Value::as_str).and_then(epoch),
+            })
+        })
+        .collect();
+    let extra = |key: &str| limits.pointer(&format!("/extra_usage/{key}"));
+    (!windows.is_empty()).then(|| Quota {
+        windows,
+        credits_possible: extra("is_enabled") != Some(&Value::Bool(false))
+            || extra("credits_can_pay").and_then(Value::as_str) != Some("no"),
+        observed_at: crate::now(),
+        source: "claude get_usage".into(),
+    })
+}
+
 /// `rate_limit_info` of a Claude Code stream event.
 pub fn claude(info: &Value) -> Option<Quota> {
     let mut windows: Vec<_> = info
@@ -110,7 +146,7 @@ pub fn claude(info: &Value) -> Option<Quota> {
         .flatten()
         .filter_map(|(id, row)| {
             Some(Window {
-                id: id.clone(),
+                id: claude_window(id).into(),
                 group: None,
                 used_percent: 100.0 * row.get("utilization")?.as_f64()?,
                 resets_at: row.get("resetsAt").and_then(Value::as_i64),
@@ -120,7 +156,7 @@ pub fn claude(info: &Value) -> Option<Quota> {
     let text = |key: &str| info.get(key).and_then(Value::as_str);
     if text("status") == Some("rejected") {
         windows.push(Window {
-            id: text("rateLimitType").unwrap_or("plan").into(),
+            id: text("rateLimitType").map_or("plan", claude_window).into(),
             group: None,
             used_percent: 100.0,
             resets_at: info.get("resetsAt").and_then(Value::as_i64),
@@ -132,6 +168,14 @@ pub fn claude(info: &Value) -> Option<Quota> {
         observed_at: crate::now(),
         source: "claude stream".into(),
     })
+}
+
+fn claude_window(id: &str) -> &str {
+    match id {
+        "five_hour" => "5h",
+        "seven_day" => "weekly",
+        other => other,
+    }
 }
 
 /// Plan and credits from the text of Kiro's `/usage`:
@@ -202,6 +246,30 @@ mod tests {
         };
         assert_eq!((used("gemini"), used("3p")), (100.0, 10.0));
         assert!(quota.credits_possible);
+    }
+
+    #[test]
+    fn claude_usage_keeps_a_model_limit_apart_and_credits_visible() {
+        let row = |extra: Value| {
+            json!({"rate_limits": {"extra_usage": extra, "limits": [
+                {"kind": "weekly_all", "percent": 61, "percent_precise": 60.2,
+                 "resets_at": "2099-01-01T00:00:00+00:00", "scope": null},
+                {"kind": "weekly_scoped", "percent": 100, "resets_at": "2099-01-01T00:00:00+00:00",
+                 "scope": {"model": {"display_name": "Fable"}}}]}})
+        };
+        let off =
+            claude_usage(&row(json!({"is_enabled": false, "credits_can_pay": "no"}))).unwrap();
+        let used = |g| off.fullest(Some(g), crate::now()).unwrap().used_percent;
+        assert_eq!((used("plan"), used("fable")), (60.2, 100.0));
+        assert_eq!(off.windows[1].id, "fable-weekly");
+        assert!(!off.credits_possible);
+        assert!(
+            claude_usage(&row(json!({"is_enabled": true})))
+                .unwrap()
+                .credits_possible
+        );
+        assert!(claude_usage(&row(Value::Null)).unwrap().credits_possible);
+        assert!(claude_usage(&json!({"rate_limits": null})).is_none());
     }
 
     #[test]

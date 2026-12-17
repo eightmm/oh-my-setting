@@ -184,8 +184,15 @@ impl Manager {
             .iter()
             .filter_map(|kind| cache.get(kind.id()).cloned())
             .map(|mut s| {
-                if s.id == "claude" && s.installed() {
-                    s.quota = self.store.quota("claude");
+                // A run since the last probe knows the limits better.
+                if s.id == "claude"
+                    && s.installed()
+                    && let Some(seen) = self.store.quota("claude")
+                    && s.quota
+                        .as_ref()
+                        .is_none_or(|q| q.observed_at <= seen.observed_at)
+                {
+                    s.quota = Some(seen);
                 }
                 // Pi's Codex login draws on the same plan limits. The account
                 // is assumed, not verified, to be the one of the Codex CLI.

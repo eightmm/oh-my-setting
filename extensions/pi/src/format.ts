@@ -53,9 +53,16 @@ export function provider(p: Provider, notes = false): string {
 }
 
 function reset(at: number | null): string {
+	const left = until(at, Date.now() / 1000);
+	return left && ` (resets in${left})`;
+}
+
+/** The time left until `at` with a leading space, or nothing when unknown. */
+export function until(at: number | null, now: number): string {
 	if (!at) return "";
-	const hours = Math.max(0, Math.round((at - Date.now() / 1000) / 3600));
-	return hours > 48 ? ` (resets in ${Math.round(hours / 24)}d)` : ` (resets in ${hours}h)`;
+	const minutes = Math.max(0, Math.round((at - now) / 60));
+	if (minutes < 60) return ` ${minutes}m`;
+	return minutes > 48 * 60 ? ` ${Math.round(minutes / 1440)}d` : ` ${Math.round(minutes / 60)}h`;
 }
 
 export const models = (p: Provider): string =>

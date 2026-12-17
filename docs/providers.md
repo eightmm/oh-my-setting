@@ -11,9 +11,9 @@ the run while its shell tool was working and looked for survivors.
 | Picked automatically | yes | yes | yes | no | no |
 | Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only |
 | Write run | yes | yes | yes | no | no |
-| Models from | `debug models` | aliases | `models` | `--list-models` | `--list-models` |
-| Limits from | app server | last run's stream | `usage` | `/usage` | Codex limits, same account assumed |
-| Live: read-only | yes | yes | yes | yes | no, its saved login had expired |
+| Models from | `debug models` | control stream | `models` | `--list-models` | `--list-models` |
+| Limits from | app server | control stream, no prompt; else the last run | `usage` | `/usage` | Codex limits, same account assumed |
+| Live: read-only | yes | yes | yes | yes | yes |
 | Live: write, escape blocked | yes | yes | yes | – | – |
 | Live: cancel, nothing left | yes | yes | yes | no | – |
 | Live: follow-up | yes | yes | yes | yes | – |

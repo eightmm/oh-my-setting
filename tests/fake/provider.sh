@@ -28,6 +28,11 @@ case "$me $*" in
 "claude auth status")
     answer claude.auth '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
     exit ;;
+"claude --input-format stream-json "*)
+    echo '{"type":"control_response","response":{"request_id":"0","response":{"models":[{"value":"default"},{"value":"opus","supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"sonnet","supportedEffortLevels":["low","medium","high"]},{"value":"haiku","supportedEffortLevels":["low","medium","high"]}]}}}'
+    answer claude.usage '{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"extra_usage":{"is_enabled":false,"credits_can_pay":"no"},"limits":[{"kind":"weekly_all","percent":20,"resets_at":"2099-01-01T00:00:00Z"}]}}}}'
+    cat >/dev/null
+    exit ;;
 "agy models")
     printf 'gemini-9-neon-low\tNeon\ngemini-9-neon-medium\tNeon\ngemini-9-argon-medium\tArgon\n'
     exit ;;

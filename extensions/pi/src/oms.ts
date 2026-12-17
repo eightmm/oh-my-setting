@@ -7,9 +7,13 @@ import { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
 import { ACTIONS, isLive, type Notice, PROFILES, type Run, VERDICTS } from "./protocol.ts";
+import { Usage } from "./usage.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
+
+/** How often the usage panel asks for new limits; the core caches them too. */
+const USAGE_MS = 5 * 60_000;
 
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
@@ -28,6 +32,9 @@ export default function oms(pi: ExtensionAPI): void {
 	const progress = new Map<string, (activity: string) => void>();
 	let context: ExtensionContext | undefined;
 	let hub: Hub | undefined;
+	let usage: Usage | undefined;
+	let usageTimer: NodeJS.Timeout | undefined;
+	let redraw = () => {};
 	let advisor = { on: false, edited: false, prompt: "" };
 
 	const core = new Core({ onNotice: receive, onLost: lost });
@@ -35,6 +42,36 @@ export default function oms(pi: ExtensionAPI): void {
 	function refresh(): void {
 		context?.ui.setStatus("oms", format.footer([...live.values()]));
 		void hub?.load();
+	}
+
+	function showUsage(ctx: ExtensionContext, on: boolean): void {
+		clearInterval(usageTimer);
+		usage = usageTimer = undefined;
+		ctx.ui.setWidget(
+			"oms-usage",
+			on
+				? (tui, theme) => {
+						usage ??= new Usage(theme);
+						redraw = () => tui.requestRender();
+						return usage;
+					}
+				: undefined,
+		);
+		if (!on) return;
+		usageTimer = setInterval(() => void loadUsage(), USAGE_MS);
+		usageTimer.unref();
+		void loadUsage();
+	}
+
+	async function loadUsage(): Promise<void> {
+		if (!usageTimer) return;
+		try {
+			const { providers } = await core.call("providers.list", {});
+			if (usage) usage.providers = providers;
+		} catch (error) {
+			if (usage) usage.problem = `usage: ${(error as Error).message}`;
+		}
+		redraw();
 	}
 
 	function receive(notice: Notice): void {
@@ -55,6 +92,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const [oldest] = ended.keys();
 			if (ended.size > 50 && oldest) ended.delete(oldest);
 			deliver(run);
+			if (usage) void loadUsage();
 		}
 		refresh();
 	}
@@ -245,9 +283,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, advisor on|off",
+		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, usage on|off, advisor on|off",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "advisor on", "advisor off"]
+			["agents", "quota", "models", "doctor", "cancel", "usage on", "usage off", "advisor on", "advisor off"]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -255,6 +293,8 @@ export default function oms(pi: ExtensionAPI): void {
 			try {
 				if (verb === "cancel" && value) {
 					await core.call("agent.cancel", { id: value });
+				} else if (verb === "usage" && (value === "on" || value === "off")) {
+					if (ctx.mode === "tui") showUsage(ctx, value === "on");
 				} else if (verb === "advisor" && (value === "on" || value === "off")) {
 					advisor = { on: value === "on", edited: false, prompt: "" };
 					ctx.ui.notify(
@@ -266,7 +306,7 @@ export default function oms(pi: ExtensionAPI): void {
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
 					if (TABS.includes(tab as Tab)) await open(ctx, tab as Tab);
-					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, advisor on|off`, "warning");
+					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, usage on|off, advisor on|off`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -281,6 +321,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		context = ctx;
+		if (ctx.mode === "tui") showUsage(ctx, true);
 	});
 	pi.on("before_agent_start", (event) => {
 		if (advisor.on && event.messageType !== "custom") advisor.prompt = event.prompt;
@@ -289,6 +330,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (advisor.on && !event.isError && (event.toolName === "edit" || event.toolName === "write")) advisor.edited = true;
 	});
 	pi.on("agent_settled", async (_event, ctx) => {
+		if (usage) void loadUsage();
 		if (!advisor.on || !advisor.edited) return;
 		advisor.edited = false;
 		try {
@@ -301,6 +343,8 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	pi.on("session_shutdown", async () => {
 		context = undefined;
+		clearInterval(usageTimer);
+		usage = usageTimer = undefined;
 		await core.close();
 	});
 }

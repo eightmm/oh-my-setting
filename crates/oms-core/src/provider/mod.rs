@@ -288,6 +288,38 @@ impl Probe<'_> {
         serde_json::from_str(&text)
             .map_err(|e| Failure::new(FailureKind::MalformedOutput, e.to_string()))
     }
+    /// Sends `input` to a CLI that keeps talking and collects `N` replies.
+    /// `pick` turns an output row into the reply's position and body.
+    pub async fn ask<const N: usize>(
+        &self,
+        args: &[&str],
+        input: &str,
+        pick: impl Fn(&Value) -> Option<(usize, Value)>,
+    ) -> Result<[Value; N]> {
+        let mut spec = self.spec(args);
+        (spec.hold_stdin, spec.stdin) = (true, input.into());
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        let mut replies = [const { None::<Value> }; N];
+        let exit = process::run(
+            spec,
+            cancel,
+            |_| {},
+            |line| {
+                if let Ok(row) = serde_json::from_str::<Value>(line)
+                    && let Some((at, body)) = pick(&row)
+                    && let Some(slot) = replies.get_mut(at)
+                {
+                    *slot = Some(body);
+                }
+                replies.iter().any(Option::is_none)
+            },
+        )
+        .await?;
+        if replies.iter().any(Option::is_none) {
+            return Err(classify(&exit.stderr, 1));
+        }
+        Ok(replies.map(Option::unwrap_or_default))
+    }
 }
 
 /// Sorts a provider's diagnostic text. The text itself is always kept, so a
