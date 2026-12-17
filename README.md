@@ -50,9 +50,11 @@ The model decides when help is worth it; nothing is planned, reviewed or
 delegated automatically.
 
 What you need to know stays in view: uncommitted work, what is **left** of each
-plan, running agents and whatever waits for you. `auto` shows it in a side pane when
-`oms-v2` runs in tmux and the window has 140 columns, else in one to four lines
-above the input. Close the pane like any tmux pane; Pi goes on.
+plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
+it in a pane that follows the shape of the window: beside Pi in a wide one (from 140
+columns), below it in a tall one (from 80 by 50). A smaller window gets one to four
+lines above the input. Drag the pane's border for another size, or close it like any
+tmux pane; Pi goes on.
 
 | | |
 |---|---|

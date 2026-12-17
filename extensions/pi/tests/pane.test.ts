@@ -4,9 +4,10 @@ import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { PANE, Pane } from "../src/pane.ts";
+import { Pane, place } from "../src/pane.ts";
 import { binary, until } from "./rig.ts";
 
+const BESIDE = { at: "beside", size: 38 } as const;
 const hasTmux = spawnSync("tmux", ["-V"]).status === 0;
 
 /** A tmux server of this test only, and an environment as if Pi ran in it. */
@@ -39,13 +40,13 @@ test("a pane opens beside Pi, is painted, ends once when the user kills it and l
 		const ended: boolean[] = [];
 		const asked: [number, number][] = [];
 		const pane = new Pane((width, height) => (asked.push([width, height]), ["hello from pi", "한글 🚀"]), (byUser) => ended.push(byUser));
-		await pane.open();
+		await pane.open(BESIDE);
 		await until("the second pane", () => panes(tmux).length === 2);
 		const side = panes(tmux).find((id) => id !== main) as string;
 		await until("a frame", () => tmux("capture-pane", "-p", "-t", side).includes("hello from pi"));
 		assert.match(tmux("capture-pane", "-p", "-t", side), /한글 🚀/);
-		assert.deepEqual(asked[0], [PANE, 50], "it draws for the size the pane reports");
-		assert.equal(tmux("display", "-p", "-t", side, "#{pane_width}"), String(PANE));
+		assert.deepEqual(asked[0], [38, 50], "it draws for the size the pane reports");
+		assert.equal(tmux("display", "-p", "-t", side, "#{pane_width}"), "38");
 		assert.equal(tmux("display", "-p", "-t", side, "#{pane_input_off}"), "1", "keys typed there go nowhere");
 		assert.equal(programs(dir).length, 1);
 
@@ -61,11 +62,50 @@ test("a pane opens beside Pi, is painted, ends once when the user kills it and l
 	});
 });
 
+test("the pane moves with the shape of the window without a new program", { skip: !hasTmux && "no tmux here" }, async () => {
+	await inside(async (tmux, main, dir) => {
+		const pane = new Pane((width, height) => [`${width}x${height}`], () => {});
+		await pane.open(BESIDE);
+		await until("the first size", () => pane.size[1] > 0);
+		const [side, before] = [panes(tmux).find((id) => id !== main) as string, programs(dir)];
+		const at = () => tmux("display", "-p", "-t", side, "#{pane_width}x#{pane_height} #{pane_left},#{pane_top} #{pane_input_off}");
+		await pane.move({ at: "below", size: 12 });
+		await until("its place below", () => tmux("capture-pane", "-p", "-t", side).startsWith("200x12"));
+		assert.equal(at(), "200x12 0,38 1");
+		await pane.move({ at: "below", size: 9 });
+		await until("a lower one", () => tmux("capture-pane", "-p", "-t", side).startsWith("200x9"));
+		await pane.move({ at: "beside", size: 50 });
+		await until("its place beside", () => tmux("capture-pane", "-p", "-t", side).startsWith("50x50"));
+		assert.equal(at(), "50x50 150,0 1");
+		assert.deepEqual(programs(dir), before);
+		assert.equal(tmux("display", "-p", "-t", "s", "#{pane_id}"), main, "Pi keeps the keyboard");
+		pane.close();
+	});
+});
+
+test("a wide window gets the pane beside Pi, a tall one below, a small one none", () => {
+	const at = (width: number, height: number, asked?: boolean) => {
+		const to = place(width, height, asked);
+		return to && `${to.at} ${to.size}`;
+	};
+	assert.deepEqual([at(140, 40), at(204, 46), at(240, 60), at(400, 100)], ["beside 38", "beside 40", "beside 48", "beside 60"]);
+	assert.deepEqual([at(140, 130), at(110, 60), at(80, 50), at(200, 200)], ["below 16", "below 9", "below 9", "below 16"]);
+	assert.deepEqual([at(139, 49), at(79, 200), at(200, 19), at(0, 0)], [undefined, undefined, undefined, undefined]);
+	assert.deepEqual([at(100, 40, true), at(99, 40, true), at(100, 90, true)], ["beside 38", undefined, "below 11"]);
+	for (let width = 0; width < 420; width += 7) {
+		for (let height = 0; height < 220; height += 3) {
+			const to = place(width, height);
+			if (to?.at === "beside") assert.ok(width - to.size - 1 >= 100, `${width}x${height}`);
+			if (to?.at === "below") assert.ok(height - to.size - 1 >= 40, `${width}x${height}`);
+		}
+	}
+});
+
 test("closing the pane from Pi's side removes it and tells nobody", { skip: !hasTmux && "no tmux here" }, async () => {
 	await inside(async (tmux, main, dir) => {
 		const ended: boolean[] = [];
 		const pane = new Pane(() => ["x"], (byUser) => ended.push(byUser));
-		await pane.open();
+		await pane.open(BESIDE);
 		await until("the second pane", () => panes(tmux).length === 2);
 		await until("the program", () => programs(dir).length === 1);
 		pane.close();
@@ -82,7 +122,7 @@ test("a pane that cannot start says so once and leaves no socket", { skip: !hasT
 		process.env.TMUX_PANE = "%9999";
 		const ended: boolean[] = [];
 		const pane = new Pane(() => ["x"], (byUser) => ended.push(byUser));
-		await assert.rejects(pane.open());
+		await assert.rejects(pane.open(BESIDE));
 		pane.close(false);
 		pane.close(false);
 		assert.deepEqual(ended, [false]);
@@ -95,14 +135,14 @@ test("a pane without a place for its socket says so, and one closed early opens 
 	await inside(async (tmux, main, dir) => {
 		const ended: boolean[] = [];
 		const early = new Pane(() => ["x"], (byUser) => ended.push(byUser));
-		const opening = early.open();
+		const opening = early.open(BESIDE);
 		early.close();
 		await opening;
 		assert.deepEqual([panes(tmux), ended], [[main], []]);
 		writeFileSync(join(dir, "file"), "");
 		process.env.XDG_RUNTIME_DIR = join(dir, "file");
 		const pane = new Pane(() => ["x"], (byUser) => ended.push(byUser));
-		await assert.rejects(pane.open());
+		await assert.rejects(pane.open(BESIDE));
 		pane.close(false);
 		assert.deepEqual([pane.gone, ended], [true, [false]]);
 	});
