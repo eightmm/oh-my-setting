@@ -57,7 +57,8 @@ environment and killed too. On macOS such a tool can outlive its run.
 A core that was killed leaves records with its PID and start time. The next
 core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their
-worktree, and the record says where.
+worktree, and the record says where. `initialize` waits 2 s for this at most; until
+it is done such a run still counts as `running`.
 
 ## A background command
 
@@ -72,7 +73,7 @@ moment. The environment goes to the core over its private input and from there
 only to the command. Like the foreground it has no terminal, so a password
 prompt fails at once. When its shell exits, or the run is stopped, the rest of
 its process group and every process that still carries `OMS_V2_RUN` is stopped
-too. One that has left the group and dropped its environment, as with
+too. A stopped run has 3 s to clean up, and what outlives its shell 2 s more. One that has left the group and dropped its environment, as with
 `env -i setsid …` or a service started through `sudo`, goes on; on macOS leaving
 the group is enough.
 
@@ -110,7 +111,7 @@ prompt cache is lost, and the result names the file with the whole.
 ## The HUD
 
 `hud.ts` collects, `view.ts` turns the same state into the lines above the input
-or the side pane. It costs no model call and no extra provider call: limits come from the
+or the pane. It costs no model call and no extra provider call: limits come from the
 core's cache, Git is read after a tool, a turn or a run may have changed files
 and once a minute, and only running work redraws each second. Nothing of it
 enters the conversation.
@@ -118,7 +119,9 @@ enters the conversation.
 Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
 header scrolls away with it. So the pane is tmux's own. `oms-v2 pane` copies
 frames from a private socket to its terminal and reports its size; it reads no
-state and no credential, and it ends with Pi. Closing it changes nothing for Pi.
+state and no credential, and it ends with Pi. `place` in `pane.ts` decides from the
+size of the whole window whether it stands beside Pi or below; a new window size moves
+the running pane, a size the user gave it stays until then. Closing it changes nothing for Pi.
 Automatic panes open only in the tmux server `oms-v2` made, never in yours.
 
 ## State
@@ -141,7 +144,9 @@ A change holds what Git would store, not every byte on disk:
 
 - Where Git converts line endings or filters content, a restored file gets what
   Git would check out, so its line endings can differ from before. A file written
-  without a change that Git sees is named in `left_out` and stays as it is.
+  without a change that Git sees is named in `left_out` and stays as it is. A
+  write run names every file that is not as Git would check it out with the
+  patch, and keeps its copy for them.
 - Git knows no permissions except the right to run. A deleted file that comes
   back, and its directory, get those of a new one; `new_modes` names the files.
 - Equal blocks look the same to a merge. If a turn changed one of several and the

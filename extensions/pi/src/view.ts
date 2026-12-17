@@ -152,6 +152,9 @@ function flow(parts: string[], width: number, max = Number.POSITIVE_INFINITY): s
 	return lines;
 }
 
+/** A column of the pane below Pi needs this much. */
+const NARROWEST = 38;
+
 /** The share left of an account's tightest window; unknown sorts last. */
 const tightest = (p: Provider) => 100 - Math.max(-1, ...(p.quota?.windows ?? []).map((w) => w.used_percent));
 
@@ -187,11 +190,11 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	return lines.map((line) => truncateToWidth(line, width));
 }
 
-/** The side pane, most important first, because a low terminal cuts off its end. */
-export function column(view: View, theme: Paint, width: number, height: number, now: number): string[] {
-	const inner = width - 2;
-	const out: string[] = [];
-	const title = (text: string, extra = "") => out.push("", `${theme.fg("accent", theme.bold(text))}${theme.fg("muted", extra)}`);
+/** The parts of the pane, by name; one with nothing to say is empty. */
+function sections(view: View, theme: Paint, inner: number, now: number) {
+	const all = { where: [] as string[], needs: [] as string[], main: [] as string[], plans: [] as string[], now: [] as string[], agents: [] as string[] };
+	let out = all.where;
+	const title = (text: string, extra = "") => out.push(`${theme.fg("accent", theme.bold(text))}${theme.fg("muted", extra)}`);
 	const wrap = (text: string, max: number) => {
 		const all = wrapTextWithAnsi(text, inner);
 		const some = all.slice(0, max);
@@ -207,16 +210,19 @@ export function column(view: View, theme: Paint, width: number, height: number, 
 		out.push(...flow(work(git, theme), inner));
 	} else out.push(theme.fg("muted", git ? "not a Git repository" : git === null ? "Git state unknown" : "…"));
 
+	out = all.needs;
 	if (view.attention.length) {
 		title("needs you");
 		for (const text of view.attention.slice(0, 3)) wrap(theme.fg("error", `! ${flat(text)}`), 3);
 	}
 
+	out = all.main;
 	title("main", ` ${span(now - view.since)}`);
 	if (view.model) out.push(`${middle(flat(view.model), inner - 8)}${view.effort ? theme.fg("muted", ` ${view.effort}`) : ""}`);
 	if (view.billing) wrap(theme.fg(view.billing.ok ? "muted" : "error", view.billing.text), 2);
 	if (view.context) out.push(context(view));
 
+	out = all.plans;
 	title("left of each plan");
 	if (!view.providers) wrap(theme.fg("muted", flat(view.problem ?? "loading…")), 2);
 	for (const p of view.providers ?? []) {
@@ -232,12 +238,14 @@ export function column(view: View, theme: Paint, width: number, height: number, 
 		});
 	}
 
+	out = all.now;
 	if (view.objective || view.doing) {
 		title("now", view.doing ? ` ${span(now - view.doing.at)}` : "");
 		if (view.objective) wrap(flat(view.objective), 3);
 		if (view.doing) wrap(theme.fg("muted", flat(view.doing.text)), 2);
 	}
 
+	out = all.agents;
 	if (view.runs.length) {
 		const live = view.runs.filter(isLive).length;
 		title(view.runs.some((r) => r.action === "job") ? "agents and jobs" : "agents", live ? ` ${live} running` : "");
@@ -247,6 +255,33 @@ export function column(view: View, theme: Paint, width: number, height: number, 
 			if (about) out.push(theme.fg("dim", `  ${flat(about)}`));
 		}
 	}
+	return all;
+}
+
+/** Parts below each other, cut where the pane ends. */
+function stack(parts: string[][], theme: Paint, height: number): string[] {
+	const out = parts.filter((part) => part.length).flatMap((part, at) => (at ? ["", ...part] : part));
 	if (out.length > height) out.splice(height - 1, Number.POSITIVE_INFINITY, theme.fg("muted", "… /oms shows the rest"));
-	return out.map((line) => ` ${truncateToWidth(line, inner)}`);
+	return out;
+}
+
+/** The pane beside Pi, most important first, because a low terminal cuts off its end. */
+export function column(view: View, theme: Paint, width: number, height: number, now: number): string[] {
+	const inner = width - 2;
+	const all = sections(view, theme, inner, now);
+	return stack(Object.values(all), theme, height).map((line) => ` ${truncateToWidth(line, inner)}`);
+}
+
+/** The pane below Pi: the same parts side by side. Each has its place, so that none jumps. */
+export function band(view: View, theme: Paint, width: number, height: number, now: number): string[] {
+	const count = Math.min(4, Math.floor(width / NARROWEST));
+	if (count < 2) return column(view, theme, width, height, now);
+	const inner = Math.floor(width / count) - 2;
+	const { where, needs, main, plans, now: doing, agents } = sections(view, theme, inner, now);
+	const first = [where, needs, main];
+	const groups = count === 2 ? [[...first, doing], [agents, plans]] : count === 3 ? [first, [plans], [doing, agents]] : [first, [plans], [doing], [agents]];
+	const columns = groups.map((parts) => stack(parts, theme, height));
+	return Array.from({ length: Math.max(...columns.map((lines) => lines.length)) }, (_, row) =>
+		columns.map((lines) => ` ${truncateToWidth(lines[row] ?? "", inner, "…", true)} `).join("").trimEnd(),
+	);
 }

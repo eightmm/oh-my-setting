@@ -9,7 +9,7 @@ use crate::{
     quota::Overage,
     routing::{self, Choice, Plan, Want},
     scrub,
-    store::{Store, Transcript},
+    store::{self, Store, Transcript},
     types::*,
     workspace::{self, Checkout},
 };
@@ -25,7 +25,10 @@ use std::{
     task::Poll,
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::{
+    sync::{Semaphore, mpsc, watch},
+    task::JoinHandle,
+};
 
 mod job;
 
@@ -80,6 +83,8 @@ pub struct Manager {
     /// What the latest snapshots did not hold, by tree.
     looks: Mutex<VecDeque<(String, history::Start)>>,
     writing: tokio::sync::Mutex<()>,
+    /// Held while the work of a dead core is collected.
+    recovering: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -144,18 +149,34 @@ impl Manager {
             closing: AtomicBool::new(false),
             looks: Mutex::default(),
             writing: Default::default(),
+            recovering: Default::default(),
         }))
     }
 
     /// Settles runs whose owner died: stops a worker that outlived it and keeps
     /// the text and file changes it had produced so far. One process at a time
-    /// does this; the others go on without waiting.
-    pub async fn recover(&self) -> Result<usize> {
-        let Some(_claim) = self.store.claim_recovery()? else {
-            return Ok(0);
+    /// does this; the others go on without waiting. Returns how many there are
+    /// and the work, which goes on without its caller.
+    pub fn recover(self: &Arc<Self>) -> Result<(usize, JoinHandle<Result<()>>)> {
+        let Some(claim) = self.store.claim_recovery()? else {
+            return Ok((0, tokio::spawn(async { Ok(()) })));
         };
-        let orphans = self.store.orphans()?;
-        for stale in &orphans {
+        let (orphans, manager) = (self.store.orphans()?, self.clone());
+        // All of them before the first is collected, which can take long.
+        for run in &orphans {
+            process::stop_orphan(run.child.as_ref(), &run.id);
+        }
+        let count = orphans.len();
+        let busy = self.recovering.clone().try_lock_owned();
+        let work = async move {
+            let (_claim, _busy) = (claim, busy);
+            manager.settle_orphans(&orphans).await
+        };
+        Ok((count, tokio::spawn(work)))
+    }
+
+    async fn settle_orphans(&self, orphans: &[RunRecord]) -> Result<()> {
+        for stale in orphans {
             // Its owner may have finished it between the listing and its exit.
             let Ok(mut run) = self.store.load(&stale.id) else {
                 continue;
@@ -163,15 +184,15 @@ impl Manager {
             if !run.status.is_live() {
                 continue;
             }
-            process::stop_orphan(run.child.as_ref(), &run.id);
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
-                let kept = match self.store.base(&run.id) {
+                let base = self.store.base(&run.id);
+                let kept = match base.filter(|_| !self.store.is_collected(&run.id)) {
                     Some(base) => {
                         self.keep_change(&mut run, Checkout::reopen(&copy, base))
                             .await
                     }
-                    // The copy was never finished, so no worker ran in it.
+                    // No worker ran in it yet, or its change is already kept.
                     None => {
                         Checkout::discard(Path::new(&run.cwd), &copy).await;
                         Ok(())
@@ -190,13 +211,13 @@ impl Manager {
             if run.action == Action::Job {
                 self.conclude(&mut run);
             } else if run.summary.is_empty() {
-                let (text, _) = self.store.transcript(&run.id, None)?;
+                let (text, _) = self.store.transcript(&run.id, None, store::PAGE)?;
                 run.summary = scrub::tail(&text, 1500).to_string();
             }
             self.store.save(&run)?;
         }
         self.store.prune(self.cfg.limits.keep_runs);
-        Ok(orphans.len())
+        Ok(())
     }
 
     /// Every login by its id, the CLIs' own ones first.
@@ -846,7 +867,7 @@ impl Manager {
                     let text = "cancelled on request";
                     return Err(Failure::new(FailureKind::Cancelled, text));
                 };
-                self.store.put(call.id, "base", &copy.base)?;
+                self.store.copied(call.id, &copy.base)?;
                 let skipped = copy.skipped.join(", ");
                 self.update(call.id, |run| {
                     run.root = copy.repo.as_ref().map(|r| r.display().to_string());
@@ -1029,6 +1050,8 @@ impl Manager {
         }
         // What a verifier writes is a by-product, but work must not vanish.
         if run.action == Action::Verify || change.left_out.is_empty() {
+            // A core that dies while it removes the copy leaves half of it.
+            self.store.collected(run)?;
             copy.remove().await;
         } else {
             run.left_out = change.left_out;
@@ -1235,6 +1258,7 @@ impl Manager {
                 let _ = done.wait_for(|d| *d).await;
             }
             let _ = self.writing.lock().await;
+            let _ = self.recovering.lock().await;
         };
         // Time for the grace period and for collecting a large change. Beyond
         // it the next core settles the run.

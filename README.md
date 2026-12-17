@@ -40,7 +40,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
   brief and takes its running agents along. `/resume` goes back.
 
 Long builds and tests can run in the background: Pi's own `bash` gets a parameter
-for it. If another extension replaces `bash` later than at the start, for example
+for it. They stop when Pi quits, so a training of days belongs in a process of its
+own or on the cluster. If another extension replaces `bash` later than at the start, for example
 a sandbox with a command of its own, it must be loaded before OMS, or OMS's `bash`
 stays in use outside the sandbox. `bash = false` in the [settings](docs/providers.md#settings)
 leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
@@ -49,9 +50,11 @@ The model decides when help is worth it; nothing is planned, reviewed or
 delegated automatically.
 
 What you need to know stays in view: uncommitted work, what is **left** of each
-plan, running agents and whatever waits for you. `auto` shows it in a side pane when
-`oms-v2` runs in tmux and the window has 140 columns, else in one to four lines
-above the input. Close the pane like any tmux pane; Pi goes on.
+plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
+it in a pane that follows the shape of the window: beside Pi in a wide one (from 140
+columns), below it in a tall one (from 80 by 50). A smaller window gets one to four
+lines above the input. Drag the pane's border for another size, or close it like any
+tmux pane; Pi goes on.
 
 | | |
 |---|---|

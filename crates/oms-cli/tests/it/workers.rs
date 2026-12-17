@@ -113,7 +113,16 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
     let old = c
         .call("initialize", json!({"protocol_version": 99}))
         .unwrap_err();
-    assert!(old["message"].as_str().unwrap().contains("not supported"));
+    assert!(
+        old["message"]
+            .as_str()
+            .unwrap()
+            .contains("install OMS again")
+    );
+    let old = c
+        .call("initialize", json!({"protocol_version": 1}))
+        .unwrap_err();
+    assert!(old["message"].as_str().unwrap().contains("/reload"));
     c.call("initialize", json!({"protocol_version": 2}))
         .unwrap();
     c.send_line("{not json");
@@ -861,6 +870,23 @@ fn closing_the_client_stops_its_workers() {
 }
 
 #[test]
+fn a_killed_core_keeps_the_work_of_a_second_attempt() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run(
+        "FAKE=quota@codex FAKE=editgate@claude",
+        json!({"mode": "write"}),
+    );
+    eventually("claude changed a file", || rig.read("edited") == "claude\n");
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let mut c = rig.serve();
+    let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+    assert_eq!(run["status"], "interrupted");
+    assert_eq!(run["changed_files"], json!(["M\ta.txt"]));
+}
+
+#[test]
 fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -871,11 +897,42 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     c.child.kill().unwrap();
     c.child.wait().unwrap();
 
+    // Collecting the change can take long; the answer does not wait for all of it.
+    // This core dies too: before it, git with its lock; then while it cleans up.
+    let gates = "#!/bin/sh\ncase \"$*\" in *\"worktree remove\"*) gate=remove;; *) gate=collect;; esac\n\
+                 while [ ! -e ~/$gate ]; do sleep 0.05; done\nexec /usr/bin/git \"$@\"\n";
+    let git = rig.home.join("bin/git");
+    rig.put("bin/git", gates);
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(rig.repo.join(format!(".git/worktrees/{id}/index.lock")), "").unwrap();
     let mut c = rig.serve_raw();
     let hello = c
         .call("initialize", json!({"protocol_version": 2}))
         .unwrap();
     assert_eq!(hello["recovered"], 1);
+    let get = |c: &mut Client| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+    assert_eq!(get(&mut c)["status"], "running");
+    assert!(!alive(&rig.read("grandchild")));
+    rig.put("collect", "");
+    eventually("the change is kept", || {
+        get(&mut c)["changed_files"] != json!([])
+    });
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    fs::remove_file(copy.join(".git")).unwrap();
+    fs::remove_file(copy.join("half.txt")).unwrap();
+
+    // The next one is told to end while it works, and finishes first.
+    let mut c = rig.serve_raw();
+    c.call("initialize", json!({"protocol_version": 2}))
+        .unwrap();
+    drop(c.stdin.take());
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(c.child.try_wait().unwrap().is_none());
+    rig.put("remove", "");
+    assert!(c.child.wait().unwrap().success());
+    fs::remove_file(git).unwrap();
+    let mut c = rig.serve();
     eventually("orphan is gone", || !alive(&rig.read("grandchild")));
     assert!(!alive(&rig.read("detached")));
     let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();

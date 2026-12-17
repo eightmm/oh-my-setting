@@ -124,7 +124,7 @@ fn the_end_of_a_long_log_survives_and_any_part_can_be_read() {
         first["text"].as_str().unwrap(),
         next["text"].as_str().unwrap()
     );
-    assert!(text.starts_with(&joined) && joined.len() > 100_000);
+    assert!(text.starts_with(&joined) && joined.len() > 40_000);
     let files = fs::read_dir(
         std::path::Path::new(run["log"].as_str().unwrap())
             .parent()
@@ -221,6 +221,25 @@ fn timeout_and_cancel_end_the_whole_tree() {
             !alive(&rig.read("grandchild")) && !alive(&rig.read("detached"))
         });
     }
+
+    // A program in a session of its own, like the core of a nested Pi, can still
+    // clean up although the shell is gone at once.
+    let tree = "setsid sh -c 'trap \"sleep 0.5; echo clean >../said; exit\" TERM; echo up >../up; \
+                while :; do sleep 0.1; done' & wait";
+    let run = start(&mut c, &rig, tree, json!({})).unwrap();
+    eventually("it runs", || rig.read("up") == "up\n");
+    c.call("agent.cancel", json!({"id": run["id"]})).unwrap();
+    assert_eq!(c.wait(run["id"].as_str().unwrap())["status"], "cancelled");
+    assert_eq!(rig.read("said"), "clean\n");
+
+    // Pi takes a second signal for an order to stop at once.
+    let tree = "sh -c 'trap \"echo term >>../terms\" TERM; echo up >../second; \
+                until [ -s ../terms ]; do sleep 0.1; done; sleep 0.5; echo end >>../terms'; echo done";
+    let run = start(&mut c, &rig, tree, json!({})).unwrap();
+    eventually("it runs", || rig.read("second") == "up\n");
+    c.call("agent.cancel", json!({"id": run["id"]})).unwrap();
+    assert_eq!(c.wait(run["id"].as_str().unwrap())["status"], "cancelled");
+    assert_eq!(rig.read("terms"), "term\nend\n");
 }
 
 #[test]

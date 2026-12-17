@@ -4,6 +4,7 @@ use crate::{
     PROTOCOL_VERSION, VERSION, digest,
     process::Lines,
     runs::{Manager, Notice},
+    store::{PAGE, PART},
     types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
     workspace,
 };
@@ -46,6 +47,8 @@ const OUTBOX: usize = 256;
 /// Requests answered at once. More are refused, so that input is always read
 /// and a cancel always gets through.
 const CONCURRENT: usize = 64;
+/// How long the first answer waits for the work of a lost core.
+const RECOVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -289,13 +292,23 @@ impl Server {
     async fn initialize(&self, params: Value) -> std::result::Result<Value, Fault> {
         let asked: Initialize = parse(params)?;
         if asked.protocol_version != PROTOCOL_VERSION {
+            let what = if asked.protocol_version < PROTOCOL_VERSION {
+                "OMS was updated: run /reload in Pi"
+            } else {
+                "the oms-v2 command is older than its Pi extension: install OMS again"
+            };
             return Err(Fault::Failed(Failure::invalid(format!(
-                "protocol {} is not supported; this core ({VERSION}) speaks {PROTOCOL_VERSION}",
+                "{what} (protocol {} is not supported, this core speaks {PROTOCOL_VERSION})",
                 asked.protocol_version
             ))));
         }
         let manager = self.manager.as_ref().map_err(Clone::clone)?;
-        let recovered = manager.recover().await?;
+        let (recovered, settled) = manager.recover()?;
+        // A large copy of a lost worker must not keep Pi waiting.
+        if let Ok(done) = tokio::time::timeout(RECOVERY, settled).await {
+            done.map_err(std::io::Error::from)
+                .map_err(Failure::from)??;
+        }
         Ok(json!({
             "protocol_version": PROTOCOL_VERSION,
             "version": VERSION,
@@ -350,7 +363,9 @@ impl Server {
             }
             "agent.output" => {
                 let p: Output = parse(params)?;
-                let (text, next) = manager.store.transcript(&p.id, p.offset)?;
+                // Whoever reads on shows all of it, or `next` would be wrong.
+                let limit = if p.offset.is_some() { PART } else { PAGE };
+                let (text, next) = manager.store.transcript(&p.id, p.offset, limit)?;
                 json!({"text": text, "next": next})
             }
             "agent.patch" => {

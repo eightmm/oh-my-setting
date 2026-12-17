@@ -1,4 +1,4 @@
-// A pane beside Pi in tmux. Pi has no layout slot for a sidebar and an overlay
+// A pane beside or below Pi in tmux. Pi has no layout slot for a sidebar and an overlay
 // would cover the conversation. `oms-v2 pane` shows the frames sent to it over a
 // private socket, so the pane reads nothing, polls nothing and ends with Pi.
 import { execFile } from "node:child_process";
@@ -8,7 +8,26 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { findCore } from "./core.ts";
 
-export const PANE = 38;
+/** Where the pane goes, and its width there or its height. */
+export interface Place {
+	at: "beside" | "below";
+	size: number;
+}
+
+/**
+ * The place in an area of this size. A wide window has
+ * columns to spare, a tall one lines. Pi keeps at least 100 columns or 40 lines;
+ * `asked` is for a user who wants the pane rather than that.
+ */
+export function place(width: number, height: number, asked = false): Place | undefined {
+	const part = (total: number, least: number, most: number) => Math.min(most, Math.max(least, Math.floor(total)));
+	const beside: Place = { at: "beside", size: part(width / 5, 38, 60) };
+	const roomy = width >= (asked ? 100 : 140) && height >= 20;
+	// A cell is about twice as high as it is wide.
+	if (roomy && width >= 1.4 * height) return beside;
+	if (width >= 80 && height >= 50) return { at: "below", size: part(height / 8, 9, 16) };
+	return roomy ? beside : undefined;
+}
 
 /** tmux runs here: in a session that `oms-v2` made, or in one of the user's own. */
 export function inTmux(): "ours" | "theirs" | undefined {
@@ -21,19 +40,46 @@ const tmux = (...args: string[]): Promise<string> =>
 		execFile("tmux", args, { timeout: 5000 }, (error, out) => (error ? reject(error) : resolve(out.trim())));
 	});
 
+const SPLIT = { beside: "-h", below: "-v" } as const;
+/**
+ * The area Pi and the pane `id` share, or Pi's own without one, and where that
+ * pane is. Nothing while a pane is zoomed or the user keeps ours elsewhere.
+ */
+export async function area(id?: string): Promise<{ width: number; height: number; at?: Place["at"] } | undefined> {
+	const main = process.env.TMUX_PANE ?? "";
+	const list = await tmux("list-panes", "-t", main, "-F", "#{pane_id} #{window_zoomed_flag} #{pane_left} #{pane_top} #{pane_width} #{pane_height}");
+	const rows = list.split("\n").map((line) => line.split(" "));
+	const find = (id: string) => {
+		const [, zoomed, left = 0, top = 0, width = 0, height = 0] = rows.find(([name]) => name === id)?.map(Number) ?? [];
+		return zoomed === 0 ? { left, top, width, height } : undefined;
+	};
+	const pi = find(main);
+	if (!pi || !id) return pi;
+	const ours = find(id);
+	if (ours?.top === pi.top && ours.left === pi.left + pi.width + 1) {
+		return { at: "beside", width: pi.width + 1 + ours.width, height: Math.max(pi.height, ours.height) };
+	}
+	if (ours?.left === pi.left && ours.top === pi.top + pi.height + 1) {
+		return { at: "below", width: Math.max(pi.width, ours.width), height: pi.height + 1 + ours.height };
+	}
+	return undefined;
+}
+
 const quoted = (word: string) => `'${word.replaceAll("'", "'\\''")}'`;
 
 export class Pane {
-	/** Draws the column for this size. */
+	/** Draws the pane for this size. */
 	draw: (width: number, height: number) => string[];
+	/** The area it was last placed in. */
+	area = "";
+	id = "";
 	/** Told once, whether the user closed the pane or it never came up. */
 	ended: (byUser: boolean) => void;
 	/** Closed, by whomever; it does not open again. */
 	gone = false;
 	private server: Server | undefined;
 	private socket: Socket | undefined;
-	private id = "";
-	private size: [number, number] = [PANE, 0];
+	private size: [number, number] = [0, 0];
 	private last = "";
 
 	constructor(draw: Pane["draw"], ended: Pane["ended"]) {
@@ -41,7 +87,7 @@ export class Pane {
 		this.ended = ended;
 	}
 
-	async open(): Promise<void> {
+	async open({ at, size }: Place): Promise<void> {
 		const dir = join(process.env.XDG_RUNTIME_DIR ?? join(homedir(), ".local/state"), "oms-v2");
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		// It can be older than this, and whoever may connect sees the frames.
@@ -54,8 +100,8 @@ export class Pane {
 		// Closed before it listens, it only says `close`.
 		await new Promise<void>((resolve, reject) => server.once("error", reject).once("close", resolve).listen(path, resolve));
 		if (this.gone) return;
-		const beside = ["split-window", "-d", "-h", "-l", String(PANE), "-t", process.env.TMUX_PANE ?? ""];
-		this.id = await tmux(...beside, "-P", "-F", "#{pane_id}", `exec ${quoted(findCore())} pane ${quoted(path)}`);
+		const split = ["split-window", "-d", SPLIT[at], "-l", String(size), "-t", process.env.TMUX_PANE ?? ""];
+		this.id = await tmux(...split, "-P", "-F", "#{pane_id}", `exec ${quoted(findCore())} pane ${quoted(path)}`);
 		// Keys typed there by mistake go nowhere.
 		await tmux("select-pane", "-d", "-t", this.id);
 		setTimeout(() => {
@@ -77,10 +123,17 @@ export class Pane {
 			if (!found) return;
 			this.size = [Number(found[1]), Number(found[2])];
 			this.last = "";
-			// tmux shares a new window width out among the panes.
-			if (this.size[0] !== PANE) void tmux("resize-pane", "-t", this.id, "-x", String(PANE)).catch(() => {});
 			this.paint();
 		});
+	}
+
+	/** Moves the running pane, or gives it another size where it is. */
+	async move(from: Place["at"], { at, size }: Place): Promise<void> {
+		if (at === from) {
+			await tmux("resize-pane", "-t", this.id, at === "beside" ? "-x" : "-y", String(size));
+			return;
+		}
+		await tmux("move-pane", "-d", SPLIT[at], "-l", String(size), "-s", this.id, "-t", process.env.TMUX_PANE ?? "");
 	}
 
 	paint(): void {

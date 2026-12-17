@@ -120,7 +120,7 @@ export default function oms(pi: ExtensionAPI): void {
 		for (const tell of missed.splice(0)) tell(listener);
 	}
 
-	guard(pi, () => core.policy());
+	guard(pi, core);
 	const hud = new Hud(
 		{ core, runs: () => [...ended.values(), ...live.values()].filter(ours), accounts: () => Object.values(accounts) },
 		chosen.hud ?? "auto",
@@ -192,7 +192,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!live.has(run.id) && !ended.has(run.id)) live.set(run.id, run);
 	}
 
-	jobs(pi, core, fresh, (run, wake) => {
+	jobs(pi, stale ? undefined : core, (run, wake) => {
 		track(run);
 		announce(run.id, wake ? "result" : "quiet");
 	});
@@ -399,10 +399,7 @@ export default function oms(pi: ExtensionAPI): void {
 		const { text: page, next } = await core.call("agent.output", { id: run.id, ...(offset === undefined ? {} : { offset }) });
 		if (offset === undefined) return `${format.quote(page.slice(-PAGE), run)}\n[the end so far; offset 0 is the beginning]`;
 		if (!page) return "[nothing after this offset]";
-		const cut = page.length > PAGE ? page.lastIndexOf("\n", PAGE) + 1 || PAGE : page.length;
-		const shown = page.slice(0, cut);
-		const then = cut < page.length ? offset + Buffer.byteLength(shown) : next;
-		return `${format.quote(shown, run)}\n[continue with offset ${then}]`;
+		return `${format.quote(page, run)}\n[continue with offset ${next}]`;
 	}
 
 	pi.registerTool({
@@ -482,7 +479,7 @@ export default function oms(pi: ExtensionAPI): void {
 				} else if (verb === "use" && value) {
 					await use(ctx, value);
 				} else if (verb === "hud" && HUDS.includes(value as HudMode)) {
-					const note = hud.set(ctx, (chosen.hud = value as HudMode));
+					const note = await hud.set(ctx, (chosen.hud = value as HudMode));
 					if (note) ctx.ui.notify(note, "info");
 				} else if (verb === "handoff") {
 					await passing.go(ctx);

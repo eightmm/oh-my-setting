@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Provider, Run } from "../src/protocol.ts";
-import { column, compact, middle, NARROW, type Paint, quota, span, type View, work } from "../src/view.ts";
+import { band, column, compact, middle, NARROW, type Paint, quota, span, type View, work } from "../src/view.ts";
 
 const now = 1_800_000_000;
 const theme: Paint = { fg: (_c, t) => t, bold: (t) => t };
@@ -236,6 +236,23 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	// Not more than eight agents, and without a repository or runs the column is short.
 	assert.equal(column({ ...view, runs: Array.from({ length: 12 }, (_, i) => run(i)) }, theme, 38, 200, now).join("\n").match(/● /g)?.length, 8);
 	assert.doesNotMatch(column({ ...view, runs: [], objective: undefined, doing: undefined }, theme, 38, 200, now).join("\n"), /agents|now/);
+});
+
+test("below Pi the parts stand side by side, each in its place and within the size", () => {
+	const view = heavy();
+	for (const width of [10, 60, 80, 114, 140, 200]) {
+		for (const height of [1, 6, 9, 20]) {
+			const lines = band(view, theme, width, height, now);
+			assert.ok(lines.length >= 1 && lines.length <= height, `${width}x${height}: ${lines.length}`);
+			for (const line of lines) assert.ok(visibleWidth(line) <= width, `${width}x${height}: ${JSON.stringify(line)}`);
+		}
+	}
+	const at = (v: View, width: number, title: string) => Math.max(-1, ...band(v, theme, width, 20, now).map((line) => (line.includes(title) ? visibleWidth(line.slice(0, line.indexOf(title))) : -1)));
+	assert.equal(at(view, 140, "left of each plan"), 47);
+	assert.equal(at({ ...view, runs: [], objective: undefined, doing: undefined, attention: [] }, 140, "left of each plan"), 47, "nothing jumps when work ends");
+	assert.match(band(view, theme, 140, 20, now)[0] ?? "", /left of each plan +now/);
+	assert.match(band(view, theme, 80, 9, now)[0] ?? "", /agents/);
+	assert.deepEqual(band(view, theme, 60, 20, now), column(view, theme, 60, 20, now));
 });
 
 test("middle cuts the middle and keeps both ends within the width", () => {

@@ -44,6 +44,11 @@ run("a missing core is a clear tool error, not a crash", async (r) => {
 	await assert.rejects(r.tool("oms_status", {}), /OMS core not found .* Pi works without it/);
 	await r.command("agents");
 	assert.match(r.notes[0] ?? "", /not found/);
+	// The settings are not to blame for what the core could not say.
+	Object.assign(r.ctx, { model: { provider: "paid", id: "m", baseUrl: "https://example.invalid" } });
+	r.ctx.modelRegistry.isUsingOAuth = () => false;
+	assert.deepEqual(await r.emit("input", { text: "hi", source: "rpc" }), { action: "handled" });
+	assert.match(r.notes.at(-1) ?? "", /did not send this: paid\/m[^]*cannot read whether you allow that: OMS core not found/);
 }, { bin: "/no/such/oms-v2" });
 
 run("a review goes to another vendor and reports progress", async (r) => {
@@ -178,13 +183,17 @@ run("an account marked as paid is not switched to, whatever its login says", asy
 });
 
 run("a core of an older version only finishes its agents", async (r) => {
+	r.ctx.mode = "rpc";
 	await r.tool("oms_delegate", { action: "ask", task: "x FAKE=gate", provider: "claude", background: true });
 	await until("claude works", () => r.calls().length === 1);
 	// What a core kept by an older extension looks like: it never said its protocol.
 	const kept = Symbol.for("oms-v2.kept");
 	await r.replace("new", "session-2", () => {
-		delete (globalThis as { [kept]?: { protocol?: number } })[kept]?.protocol;
+		const old = (globalThis as { [kept]?: { protocol?: number; core: object } })[kept];
+		delete old?.protocol;
+		delete (old?.core as { bash?: unknown }).bash;
 	});
+	await r.emit("tool_result", { toolName: "bash", input: { command: "x" }, content: [{ type: "text", text: "x\n".repeat(9000) }] });
 	for (let i = 0; i < 2; i++) {
 		await assert.rejects(r.tool("oms_delegate", { action: "ask", task: "y", provider: "codex" }), /OMS was updated/);
 	}

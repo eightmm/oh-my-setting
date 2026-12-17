@@ -12,6 +12,7 @@ import {
 	createBashToolDefinition,
 	DEFAULT_MAX_BYTES,
 	type ExtensionAPI,
+	type ExtensionContext,
 	getShellConfig,
 	isBashToolResult,
 	isToolCallEventType,
@@ -50,17 +51,21 @@ function keep(text: string): string {
 }
 
 /**
- * `fresh` throws if the core is too old for new work; `started` hears of each
- * new job and whether its success should go on by itself.
+ * Without a core Pi's `bash` stays as it is. `started` hears of each new job and
+ * whether its success should go on by itself.
  */
-export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (run: Run, wake: boolean) => void): void {
+export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Run, wake: boolean) => void): void {
+	pi.on("session_shutdown", (event) => {
+		if (event.reason !== "quit" || !shelf[OUTPUTS]) return;
+		rmSync(shelf[OUTPUTS].dir, { recursive: true, force: true });
+		delete shelf[OUTPUTS];
+	});
+	if (!core) return;
+
 	let [builtin, ours] = [false, false];
 	const ask = () => pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo.source === "builtin" && pi.getActiveTools().includes("bash");
 
-	// Not in session_start: of two extensions that register a name the one loaded
-	// first wins, so a sandbox that brings its own bash there would lose to us.
-	// Pi tells nobody of one that comes later.
-	pi.on("resources_discover", async (_event, ctx) => {
+	const extend = async (ctx: ExtensionContext): Promise<void> => {
 		builtin = ask();
 		// In these modes Pi exits after its answer, and so would the command.
 		if (!builtin || ctx.mode === "print" || ctx.mode === "json" || !(await core.bash())) return;
@@ -76,7 +81,7 @@ export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (
 			...bash,
 			promptGuidelines: [
 				...(bash.promptGuidelines ?? []),
-				"Use bash with background: true for long builds, tests or training while other useful work remains; keep short commands in the foreground.",
+				"Use bash with background: true for long builds, tests or short training while other useful work remains; keep short commands in the foreground. It stops when Pi quits: start what must outlast Pi as a detached process or a cluster job.",
 				"Do not poll or sleep for a background command: its end arrives as a message. With nothing else to do, end your turn.",
 			],
 			parameters: Type.Object({
@@ -89,7 +94,6 @@ export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (
 				signal?.throwIfAborted();
 				const { timeout } = params;
 				if (timeout !== undefined && !(timeout > 0)) throw new Error("Invalid timeout: must be a positive number of seconds");
-				fresh();
 				let text = "";
 				// Pi's own tool decides what runs, where and with which environment.
 				const exec: BashOperations["exec"] = async (command, cwd, { env = process.env }) => {
@@ -112,7 +116,13 @@ export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (
 				return { content: [{ type: "text", text }], details: undefined };
 			},
 		});
-	});
+	};
+
+	// Not in session_start: of two extensions that register a name the one loaded
+	// first wins, so a sandbox that brings its own bash there would lose to us.
+	// Pi tells nobody of one that comes later. Pi takes no prompt before this is
+	// done; with a slow core the parameters come later.
+	pi.on("resources_discover", (_event, ctx) => Promise.race([extend(ctx), new Promise<void>((resolve) => setTimeout(resolve, 1000).unref())]));
 
 	pi.on("tool_call", (event) => {
 		if (!ours || !event.parentToolCallId || !isToolCallEventType("bash", event)) return undefined;
@@ -137,11 +147,6 @@ export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (
 		}
 	});
 
-	pi.on("session_shutdown", (event) => {
-		if (event.reason !== "quit" || !shelf[OUTPUTS]) return;
-		rmSync(shelf[OUTPUTS].dir, { recursive: true, force: true });
-		delete shelf[OUTPUTS];
-	});
 }
 
 async function shorten(event: ToolResultEvent, core: Core): Promise<ToolResultEventResult | undefined> {

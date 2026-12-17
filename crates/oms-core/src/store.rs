@@ -17,6 +17,10 @@ const MAX_TRANSCRIPT: u64 = 4 * 1024 * 1024;
 /// then two files that take turns as the last part.
 const JOB_HEAD: u64 = 3 * 1024 * 1024;
 const JOB_TAIL: u64 = 512 * 1024;
+/// The most bytes of output in one answer.
+pub const PAGE: u64 = 64 * 1024;
+/// As much as a model gets at once.
+pub const PART: u64 = 24_000;
 const CUT: &str = "[… the middle of this output was not kept …]\n";
 
 #[derive(Clone)]
@@ -185,6 +189,25 @@ impl Store {
         fs::read_to_string(self.dir(id).join("base")).ok()
     }
 
+    /// Notes what a run's new copy started from. An earlier attempt may have had
+    /// a copy of its own that is dealt with.
+    pub fn copied(&self, id: &str, base: &str) -> Result<()> {
+        self.put(id, "base", base)?;
+        match fs::remove_file(self.dir(id).join("collected")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Notes that nothing more is to be taken from a run's copy.
+    pub fn collected(&self, run: &RunRecord) -> Result<()> {
+        self.save(run)?;
+        self.put(&run.id, "collected", "")
+    }
+    pub fn is_collected(&self, id: &str) -> bool {
+        self.dir(id).join("collected").exists()
+    }
+
     /// Keeps the runs that ended last: what a long one says at its end names its
     /// files. Best effort: two processes may do this at once, and an old record
     /// that cannot be removed must not stop anything else.
@@ -268,8 +291,7 @@ impl Store {
     /// Text from `offset`, or the last part when none is given or there is less,
     /// and the next offset to read from. Where the output is no longer kept the
     /// text says so and goes on behind the gap.
-    pub fn transcript(&self, id: &str, offset: Option<u64>) -> Result<(String, u64)> {
-        const PAGE: u64 = 64 * 1024;
+    pub fn transcript(&self, id: &str, offset: Option<u64>, limit: u64) -> Result<(String, u64)> {
         let dir = self.checked(id)?;
         let mut parts = sealed_parts(&dir)?;
         if parts.is_empty() {
@@ -283,8 +305,8 @@ impl Store {
         let end = parts.last().map_or(0, |p| p.at + p.size);
         let mut next = offset
             .filter(|at| *at <= end)
-            .unwrap_or(end.saturating_sub(PAGE));
-        let (mut text, mut room) = (Vec::new(), PAGE);
+            .unwrap_or(end.saturating_sub(limit));
+        let (mut text, mut room) = (Vec::new(), limit);
         for mut part in parts {
             if room == 0 {
                 break;
@@ -305,6 +327,11 @@ impl Store {
         if let Some(end) = text.iter().rposition(|b| *b == b'\n') {
             next -= (text.len() - end - 1) as u64;
             text.truncate(end + 1);
+        } else if let Err(e) = std::str::from_utf8(&text)
+            && let (None, whole @ 1..) = (e.error_len(), e.valid_up_to())
+        {
+            next -= (text.len() - whole) as u64;
+            text.truncate(whole);
         }
         Ok((String::from_utf8_lossy(&text).into_owned(), next))
     }
@@ -490,7 +517,7 @@ mod tests {
         let id = store.new_id().unwrap();
         let mut log = store.open_log(&id).unwrap();
         let first = |offset: u64| {
-            let (text, next) = store.transcript(&id, Some(offset)).unwrap();
+            let (text, next) = store.transcript(&id, Some(offset), PAGE).unwrap();
             let gap = text.starts_with(CUT);
             let text = text.strip_prefix(CUT).unwrap_or(&text);
             let at = |line: Option<&str>| line.unwrap().trim().parse::<u64>().unwrap() * LINE;

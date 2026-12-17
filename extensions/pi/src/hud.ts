@@ -4,9 +4,9 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import type { Component } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import { allowed, describe, inspect } from "./main.ts";
-import { inTmux, PANE, Pane } from "./pane.ts";
+import { area, inTmux, Pane, place } from "./pane.ts";
 import { HUDS, isLive, type Run } from "./protocol.ts";
-import { column, compact, type View } from "./view.ts";
+import { band, compact, type View } from "./view.ts";
 
 export type HudMode = (typeof HUDS)[number];
 
@@ -16,8 +16,8 @@ const LIMITS_MS = 5 * 60_000;
 const SETTLE_MS = 400;
 /** A finished agent stays visible this many seconds, a failed one until the next prompt. */
 const RECENT = 60;
-/** From here on a pane leaves the conversation at least 100 columns. */
-const WIDE = 140;
+/** New sizes often come in rows. */
+const RESIZE_MS = 100;
 
 /** The pane outlives /new and /reload, for which Pi builds the extension anew. */
 const PANES = Symbol.for("oms-v2.pane");
@@ -45,7 +45,14 @@ export class Hud {
 	private git: { timer?: NodeJS.Timeout; busy: boolean; again: boolean; next: number } = { busy: false, again: false, next: 0 };
 	/** Failures from before this time were there when the user last spoke. */
 	private asked = 0;
-	private readonly resized = () => this.fit();
+	private resizing: NodeJS.Timeout | undefined;
+	/** Counts calls of `fit`; only the latest one acts. */
+	private turn = 0;
+	private placed: Promise<void> | undefined;
+	private readonly resized = () => {
+		clearTimeout(this.resizing);
+		this.resizing = setTimeout(() => void this.fit(), RESIZE_MS).unref();
+	};
 
 	constructor(host: HudHost, mode: HudMode) {
 		this.host = host;
@@ -76,7 +83,7 @@ export class Hud {
 		every(LIMITS_MS, () => void this.limits());
 		// Countdowns move by the minute, and files can change outside Pi.
 		every(60_000, () => this.touched());
-		this.fit();
+		this.placed = this.fit();
 		void this.main();
 		void this.limits();
 		this.touched();
@@ -87,6 +94,7 @@ export class Hud {
 		for (const timer of this.timers.splice(0)) clearInterval(timer);
 		clearInterval(this.tick);
 		clearTimeout(this.git.timer);
+		clearTimeout(this.resizing);
 		this.tick = this.git.timer = undefined;
 		process.stdout.off("resize", this.resized);
 		this.ctx?.ui.setWidget("oms-hud", undefined);
@@ -96,18 +104,19 @@ export class Hud {
 		this.pane = undefined;
 	}
 
-	set(ctx: ExtensionContext, mode: HudMode): string | undefined {
+	async set(ctx: ExtensionContext, mode: HudMode): Promise<string | undefined> {
 		this.mode = mode;
 		this.shut = false;
 		if (mode !== "auto" && mode !== "sidebar") this.drop();
 		this.start(ctx);
 		if (mode !== "sidebar") return undefined;
-		if (!inTmux()) return "A side pane needs tmux: start Pi with oms-v2. Until then the lines above the input stay.";
-		return this.pane ? undefined : "This window is too narrow for a side pane; it opens when there is room.";
+		if (!inTmux()) return "A pane needs tmux: start Pi with oms-v2. Until then the lines above the input stay.";
+		await this.placed;
+		return this.pane ? undefined : "This window is too small for a pane; it opens when there is room.";
 	}
 
-	/** Opens or closes the pane for the size of the whole window. */
-	private fit(): void {
+	/** Opens, moves or closes the pane for the size and shape of the room it has. */
+	private async fit(): Promise<void> {
 		if (!this.ctx) return;
 		this.pane ??= shelf[PANES];
 		delete shelf[PANES];
@@ -116,18 +125,36 @@ export class Hud {
 			this.pane = undefined;
 			this.shut = true;
 		}
-		const width = (process.stdout.columns ?? 0) + (this.pane ? PANE + 1 : 0);
-		const place = inTmux();
-		const wanted = this.mode === "sidebar" ? place && width >= 100 : this.mode === "auto" && place === "ours" && width >= WIDE;
-		if (!wanted || this.shut || (process.stdout.rows ?? 0) < 20) {
-			this.drop();
-		} else if (this.pane) {
+		// One of an older version, kept over /reload.
+		if (this.pane && !this.pane.move) this.drop();
+		if (this.pane) {
 			this.pane.draw = this.side;
 			this.pane.ended = this.closed;
-		} else {
-			const pane = new Pane(this.side, this.closed);
-			this.pane = pane;
-			pane.open().catch(() => pane.close(false));
+		}
+		this.paint();
+		const turn = ++this.turn;
+		const asked = this.mode === "sidebar";
+		if (this.shut || !(asked ? inTmux() : this.mode === "auto" && inTmux() === "ours")) {
+			this.drop();
+			return this.paint();
+		}
+		// While it opens it has no name yet; `fit` follows.
+		if (this.pane && !this.pane.id) return;
+		const found = await area(this.pane?.id).catch(() => undefined);
+		if (!found || turn !== this.turn || !this.ctx || this.shut) return;
+		const to = place(found.width, found.height, asked);
+		const now = `${found.width} ${found.height}`;
+		const { pane } = this;
+		if (!to) this.drop();
+		else if (!pane) {
+			const opening = new Pane(this.side, this.closed);
+			opening.area = now;
+			this.pane = opening;
+			opening.open(to).then(this.resized, () => opening.close(false));
+		} else if (pane.area !== now && found.at) {
+			// In the same area another size or side is the user's choice.
+			pane.area = now;
+			await pane.move(found.at, to).catch(() => {});
 		}
 		this.paint();
 	}
@@ -140,12 +167,12 @@ export class Hud {
 	private readonly closed = (byUser: boolean): void => {
 		this.pane = undefined;
 		this.shut = true;
-		if (!byUser) this.ctx?.ui.notify("The side pane did not open; the lines above the input take its place.", "warning");
+		if (!byUser) this.ctx?.ui.notify("The pane did not open; the lines above the input take its place.", "warning");
 		this.paint();
 	};
 
 	private readonly side = (width: number, height: number): string[] =>
-		this.theme ? column(this.now(), this.theme, width, height, Date.now() / 1000) : [];
+		this.theme ? band(this.now(), this.theme, width, height, Date.now() / 1000) : [];
 
 	private lines(width: number): string[] {
 		if (!this.theme) return [];
