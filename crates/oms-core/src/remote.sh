@@ -186,8 +186,9 @@ refuse() {
 # What those print, and their settings that filter or reformat, stay out.
 quiet() {
 	local all code
-	all=$(timeout 60 bash -lc "$SETUP"'
-		unset SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
+	# Every user can read a command line there, and only its owner the environment.
+	all=$(OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
+		unset SETUP SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
 		export SLURM_TIME_FORMAT=%s
 		printf "\036"
 		exec "$@"' oms "$@" 2>&1)
@@ -195,7 +196,7 @@ quiet() {
 	case $all in
 	*$'\036'*) printf '%s' "${all#*$'\036'}" ;;
 	*)
-		printf '%s' "${all:-$unreached}"
+		printf '%s' "$unreached${all:+ ($all)}"
 		code=1
 		;;
 	esac
@@ -390,9 +391,12 @@ get)
 look)
 	mkdir -p "$base" 2>/dev/null && [ -w "$base" ] && room=$(df -Pk "$base" | awk 'NR == 2 { print $4 }')
 	tools=
-	for tool in git flock sbatch squeue sacct nvidia-smi; do
+	for tool in git flock nvidia-smi; do
 		! command -v "$tool" >/dev/null || tools="$tools $tool"
 	done
+	[ -z "$SLURM" ] || tools=$tools$(quiet bash -c 'for tool in sbatch squeue sacct; do
+		! command -v "$tool" >/dev/null || printf " %s" "$tool"
+	done')
 	say here "${me%% *}" "${room:--}" "$tools"
 	if [ -n "$SLURM" ]; then
 		say nodes

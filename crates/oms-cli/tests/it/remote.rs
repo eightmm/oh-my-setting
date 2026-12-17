@@ -276,6 +276,7 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
         "{eaten:?}"
     );
     assert_eq!(rig.read("far/eaten"), "");
+    assert!(!err(&eaten).contains("nobody can tell"), "{eaten:?}");
     fs::remove_file(rig.home.join("far.eats")).unwrap();
 
     // Login files that end the shell, or start another one, are no success.
@@ -379,7 +380,7 @@ fn cluster(rig: &Rig) {
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/slurm.sh");
     let fake = fs::canonicalize(fake).unwrap();
     // Only a login shell finds them, and its files say things too.
-    let profile = "PATH=$HOME/modules:$PATH\nexport SQUEUE_FORMAT=%i\necho 101\n";
+    let profile = "PATH=$HOME/modules:$PATH\nexport SQUEUE_FORMAT=%i\necho 101\n[ -n \"$OMS_RUN\" ] || exit\n";
     rig.put("far/.bash_profile", profile);
     fs::create_dir_all(rig.home.join("far/modules")).unwrap();
     fs::create_dir_all(rig.home.join("far/slurm")).unwrap();

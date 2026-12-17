@@ -221,12 +221,13 @@ impl Marked {
     }
 }
 
-/// How one connection ended.
 /// What the login shell there is told. A login file that reads its input would take the
 /// start of the script, and the rest might still mean something: then nothing runs.
 const SHELL: &str = "exec bash --norc -c 'read -r l; [ \"$l\" = oms ] && exec bash --norc -s; \
                      echo \"a login file there reads what is meant for OMS\" >&2'";
+const EATEN: &str = "a login file there reads what is meant for OMS";
 
+/// How one connection ended.
 #[derive(Debug, PartialEq)]
 enum Contact {
     /// The script said its last word.
@@ -251,6 +252,8 @@ fn refused(stderr: &str) -> Option<State> {
         || line.starts_with("ssh: Could not resolve hostname ")
     {
         Some(State::Unreachable)
+    } else if line == EATEN {
+        Some(State::Unknown)
     } else {
         None
     }
@@ -1005,7 +1008,7 @@ pub async fn attach(
         save(store, &record)?;
         done?;
     }
-    if record.slurm.as_ref().is_some_and(|s| s.held) {
+    if record.live() && record.slurm.as_ref().is_some_and(|s| s.held) {
         let limits = machine.submit.as_ref();
         let limits = limits.ok_or_else(|| Failure::invalid("submitting is not allowed there"))?;
         let _turn = turn(store)?;
