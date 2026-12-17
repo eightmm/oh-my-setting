@@ -19,8 +19,8 @@ pub struct Patch {
     pub files: Vec<Changed>,
     /// Not redacted: it has to show what would be applied.
     pub text: String,
-    /// Bytes of the whole patch; `text` ends early when it has fewer.
-    pub size: u64,
+    /// Bytes at the end that are not in `text`.
+    pub cut: u64,
 }
 
 async fn read(patch: &Path) -> Result<Patch> {
@@ -35,10 +35,11 @@ async fn read(patch: &Path) -> Result<Patch> {
             .map_or(0, |at| at + 1);
         bytes.truncate(end);
     }
+    let cut = size - bytes.len() as u64;
     Ok(Patch {
         files: workspace::counts(patch).await?,
         text: String::from_utf8_lossy(&bytes).into_owned(),
-        size,
+        cut,
     })
 }
 

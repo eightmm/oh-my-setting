@@ -4,7 +4,8 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
-import { isLive, type Run } from "./protocol.ts";
+import { isLive, type Patch, type Run } from "./protocol.ts";
+import { Diff, detail } from "./review.ts";
 import { ICONS } from "./view.ts";
 
 export const TABS = ["agents", "providers", "models"] as const;
@@ -30,8 +31,14 @@ export class Hub implements Component {
 	private message = "Loading…";
 	/** The last error, shown until the next key. */
 	private problem: string | undefined;
-	/** An opened report or transcript; `offset` is set while it follows a run. */
-	private reader: { run: string; title: string; text: string; offset?: number } | undefined;
+	/** An opened report, transcript or diff; `offset` is set while it follows a run. */
+	private reader: { run: string; title: string; text: string; offset?: number; diff?: Diff } | undefined;
+	/** The patch of the selected run, read once. */
+	private patch: { run: string; found?: Patch } | undefined;
+	/** The run to compare the selected one with. */
+	private marked: string | undefined;
+	/** The run whose verdict the next key gives. */
+	private judging: string | undefined;
 	private top = 0;
 	private follow = true;
 	private timer: NodeJS.Timeout | undefined;
@@ -57,6 +64,7 @@ export class Hub implements Component {
 				this.message = "No agents yet.";
 				// Pinned, so a run that starts later does not move the selection.
 				this.selected ??= this.runs[0]?.id;
+				await this.look().catch(() => {}); // Counts only; opening the diff says why.
 			} else if (!this.pages[this.tab]) {
 				const { providers } = await this.host.core.call("providers.list", {});
 				const main = await this.host.main();
@@ -88,6 +96,31 @@ export class Hub implements Component {
 
 	private get current(): Run | undefined {
 		return this.runs.find((r) => r.id === this.selected) ?? this.runs[0];
+	}
+
+	private async look(): Promise<Patch | undefined> {
+		const run = this.current;
+		if (!run?.patch) return undefined;
+		if (this.patch?.run !== run.id) {
+			const patch: Hub["patch"] = { run: run.id };
+			this.patch = patch;
+			patch.found = await this.host.core.call("agent.patch", { id: run.id });
+		}
+		return this.patch?.found;
+	}
+
+	private async review(): Promise<void> {
+		const run = this.current;
+		if (!run) return;
+		if (!this.patch?.found) this.patch = undefined;
+		const patch = await this.look();
+		if (!patch) throw new Error(`${run.id} has no patch.`);
+		this.selected = run.id;
+		this.top = 0;
+		this.follow = false;
+		const cut = patch.cut ? " · incomplete" : "";
+		this.reader = { run: run.id, title: `diff · ${format.who(run)}${cut}`, text: "", diff: new Diff(patch, this.host.theme) };
+		this.host.redraw();
 	}
 
 	private async open(kind: "report" | "transcript"): Promise<void> {
@@ -129,6 +162,13 @@ export class Hub implements Component {
 	handleInput(data: string): void {
 		this.problem = undefined;
 		const key = (...ids: Parameters<typeof matchesKey>[1][]) => ids.some((id) => matchesKey(data, id));
+		if (this.judging) {
+			const id = this.judging;
+			this.judging = undefined;
+			const verdict = key("y") ? "accepted" : key("n") ? "rejected" : undefined;
+			if (verdict) this.act(this.host.core.call("agent.verdict", { id, verdict }));
+			return this.host.redraw();
+		}
 		const step = key("up", "k") ? -1 : key("down", "j") ? 1 : key("pageUp") ? -this.page : key("pageDown") ? this.page : 0;
 		if (key("escape", "q", "ctrl+c")) {
 			if (!this.reader) return this.host.done();
@@ -140,6 +180,7 @@ export class Hub implements Component {
 		} else if (step) {
 			const at = this.runs.findIndex((r) => r.id === this.current?.id);
 			this.selected = this.runs[Math.min(this.runs.length - 1, Math.max(0, at + step))]?.id;
+			if (this.current?.patch) void this.load();
 		} else if (key("end", "shift+g")) {
 			this.follow = true;
 		} else if (key("tab") && !this.reader) {
@@ -154,6 +195,15 @@ export class Hub implements Component {
 		} else if (key("x") && this.tab === "agents") {
 			const id = this.reader?.run ?? this.current?.id;
 			if (id) this.act(this.host.core.call("agent.cancel", { id }));
+		} else if (this.reader?.diff && key("n", "p")) {
+			this.top = this.reader.diff.jump(this.top, key("n") ? 1 : -1);
+		} else if (this.tab === "agents" && this.current) {
+			// Keys for the work of one run; `a` is free for applying its patch.
+			const run = this.current;
+			if (key("d")) this.act(this.review());
+			else if (key("m")) this.marked = this.marked === run.id ? undefined : run.id;
+			else if (key("v") && isLive(run)) this.problem = "There is no result to judge yet.";
+			else if (key("v")) this.judging = run.id;
 		}
 		this.host.redraw();
 	}
@@ -166,14 +216,23 @@ export class Hub implements Component {
 		const { theme } = this.host;
 		const rule = theme.fg("borderMuted", "─".repeat(width));
 		const tabs = TABS.map((t) => (t === this.tab ? theme.bold(theme.fg("accent", t)) : theme.fg("dim", t)));
-		const title = this.reader ? theme.fg("accent", this.reader.title) : tabs.join("  ");
-		const keys = this.reader
-			? "↑↓ scroll · end follow · x cancel · esc back"
-			: this.tab === "agents"
-				? "↑↓ · enter report · t transcript · x cancel · tab limits · esc close"
-				: "↑↓ scroll · tab next · esc close";
+		const run = this.current;
+		const keys = this.reader?.diff
+			? "↑↓ scroll · n/p file · v verdict · esc back"
+			: this.reader
+				? "↑↓ scroll · end follow · x cancel · esc back"
+				: this.tab === "agents"
+					? `↑↓ · ${run?.patch ? "d diff · v verdict · m compare · " : ""}enter report · t transcript · x cancel · tab limits · esc close`
+					: "↑↓ scroll · tab next · esc close";
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : this.main(width);
-		const foot = this.problem ? theme.fg("error", format.clean(this.problem)) : theme.fg("dim", keys);
+		// After the body, which knows where a diff is scrolled to.
+		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
+		const title = this.reader ? theme.fg("accent", place + this.reader.title) : tabs.join("  ");
+		const foot = this.problem
+			? theme.fg("error", format.clean(this.problem))
+			: this.judging
+				? theme.fg("accent", `Verdict on ${this.judging}: y accepted · n rejected · any other key: none`)
+				: theme.fg("dim", keys);
 		return [rule, ` OMS  ${title}`, "", ...body, "", ` ${foot}`, rule].map((l) =>
 			truncateToWidth(l, width),
 		);
@@ -190,19 +249,24 @@ export class Hub implements Component {
 		const start = Math.min(Math.max(0, at - size + 1), this.runs.length - size);
 		const rows = this.runs.slice(start, start + size).map((run) => {
 			const [icon, color] = ICONS[run.status];
-			const mark = run === current ? theme.fg("accent", "›") : " ";
+			const mark = run === current ? theme.fg("accent", "›") : run.id === this.marked ? theme.fg("accent", "*") : " ";
 			const place = run.cwd === this.host.cwd ? "" : `${theme.fg("dim", `[${format.clean(basename(run.cwd))}]`)} `;
 			const task = theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
 			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s  ${place}${task}`;
 		});
-		const note = isLive(current) ? (current.activity ?? current.status) : `${format.facts(current)}\n${current.summary}`;
-		const detail = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
-		return [...rows, "", ...detail.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
+		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
+		const marked = this.runs.find((r) => r.id === this.marked);
+		const note = isLive(current) ? (current.activity ?? current.status) : detail(current, patch, marked);
+		const below = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
+		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}
 
 	private scroll(text: string, width: number): string[] {
-		const lines = text.trimEnd().split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 2)));
-		const last = Math.max(0, lines.length - this.page);
+		const diff = this.reader?.diff;
+		const size = Math.max(10, width - 2);
+		const lines = diff ? diff.render(size) : text.trimEnd().split("\n").flatMap((l) => wrapTextWithAnsi(l, size));
+		// A short last file can still be brought to the top.
+		const last = Math.max(0, lines.length - this.page, diff?.files.at(-1) ?? 0);
 		this.top = this.follow ? last : Math.min(last, Math.max(0, this.top));
 		if (this.reader?.offset !== undefined && this.top === last) this.follow = true;
 		return lines.slice(this.top, this.top + this.page).map((l) => ` ${l}`);

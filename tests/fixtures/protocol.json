@@ -10,7 +10,7 @@
     "agent.get": ["run"],
     "agent.result": ["run", "text"],
     "agent.output": ["next", "text"],
-    "agent.patch": ["files", "size", "text"],
+    "agent.patch": ["cut", "files", "text"],
     "agent.steer": ["run"],
     "agent.cancel": ["run"],
     "agent.verdict": ["run"],

@@ -52,7 +52,7 @@ export function facts(run: Run): string {
 		out.push("No file was changed, whatever the report says.");
 	}
 	if (run.status === "succeeded" && !run.tools) out.push("It used no tool: it read no file and ran nothing.");
-	for (const note of run.route.filter((r) => r.startsWith("no diff"))) out.push(note);
+	for (const note of run.route.filter((r) => /^(no diff|overlap: )/.test(r))) out.push(note);
 	return clean(out.join("\n"));
 }
 

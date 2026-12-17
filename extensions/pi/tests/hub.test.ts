@@ -12,7 +12,7 @@ const base: Run = {
 	route: ["deep profile matches `sol`"], attempts: [], provider_session: null, verdict: null,
 };
 
-function open(runs: Run[], replies: Record<string, unknown> = {}) {
+function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false) {
 	const calls: [string, unknown][] = [];
 	let rows = 40;
 	let closed = false;
@@ -27,7 +27,7 @@ function open(runs: Run[], replies: Record<string, unknown> = {}) {
 		},
 		cwd: "/w",
 		main: async () => "main m: local",
-		theme: { fg: (_c: string, t: string) => t, bold: (t: string) => t } as HubHost["theme"],
+		theme: { fg: (c: string, t: string) => (tint ? `\u001b[3${c.length % 8}m${t}\u001b[39m` : t), bold: (t: string) => t } as HubHost["theme"],
 		rows: () => rows,
 		redraw: () => {},
 		done: () => {
@@ -141,5 +141,91 @@ test("limits and models are fetched once, on demand", async () => {
 	await h.press(TAB as string);
 	assert.match(h.text(), /\[low\] 272k: m1/);
 	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);
+	h.hub.dispose();
+});
+
+const written: Run = {
+	...base, id: "w1", action: "delegate", mode: "write", patch: "/s/w1/change.patch", root: "/w", usage: { input_tokens: 90, output_tokens: 7, cached_tokens: 0 },
+	changed_files: ["M\ta.ts", "R090\told.ts\tnew.ts"], left_out: ["data/"], kept: "/s/copy",
+};
+const hunk = (...lines: string[]) => lines.join("\n");
+const patch = {
+	files: [{ path: "a.ts", added: 2, deleted: 2 }, { path: "new.ts", added: 0, deleted: 0 }, { path: "logo.png", added: null, deleted: null }, { path: "z.ts", added: 1, deleted: 0 }],
+	text: hunk(
+		"diff --git a/a.ts b/a.ts", "index 1..2 100644", "--- a/a.ts", "+++ b/a.ts", "@@ -1,3 +1,3 @@ head",
+		" same", "--- gone", "-diff --git a/fake b/fake", `+++ \u001b]0;evil\u0007 x\u001b[2J\u202Eend\r`, `+${"long ".repeat(60)}`, "\\ No newline at end of file",
+		"diff --git a/old.ts b/new.ts", "similarity index 90%", "rename from old.ts", "rename to new.ts",
+		"diff --git a/logo.png b/logo.png", "index 1..2 100644", "GIT binary patch", "literal 9", "zcmZ3base85rubbish",
+		"diff --git a/z.ts b/z.ts", "new file mode 100755", "--- /dev/null", "+++ b/z.ts", "@@ -0,0 +1 @@", "+한글 text", "",
+	),
+	cut: 0,
+};
+
+test("a patch is read file by file, whatever its text tries", async () => {
+	const h = open([written, base], { "agent.patch": patch });
+	await h.settle();
+	assert.match(h.text(), /tokens in, 7 out · verdict: not judged yet\n +\+2 -2 +a\.ts\n +\+0 -0 +new\.ts\n +binary +logo\.png/);
+	assert.match(h.text(), /Not in a patch .*data\/\. Kept in/);
+	assert.doesNotMatch(h.text(), /git -C|No file was changed/);
+	await h.hub.load();
+	await h.press("d");
+	const seen = h.text();
+	assert.match(seen, /file 1\/4 · diff · codex gpt-9-sol high/);
+	assert.match(seen, /a\.ts {2}\+2 -2\n @@ -1,3 \+1,3 @@ head\n {3}same\n - -- gone\n - diff --git a\/fake b\/fake\n \+ \+\+ \^\[\]0;evil\^G x\^\[\[2J<U\+202E>end\^M/);
+	assert.match(seen, /logo\.png {2}binary\n binary content\n/);
+	assert.doesNotMatch(seen, /rubbish|index 1/);
+	await h.press("n");
+	assert.match(h.text(), /file 2\/4[^\n]*\n\n new\.ts {2}\+0 -0\n similarity index 90%\n rename from old\.ts/);
+	await h.press("n", "n", "n");
+	assert.match(h.text(), /file 4\/4[^\n]*\n\n z\.ts {2}\+1 -0\n new file mode 100755\n @@ -0,0 \+1 @@\n \+ 한글 text/);
+	await h.press("p", "p", "p");
+	assert.match(h.text(), /file 1\/4/);
+	assert.equal(h.calls.filter(([m]) => m === "agent.patch").length, 1, "read once");
+	h.hub.dispose();
+
+	const refused = open([base], { "agent.patch": new Error("unreachable") });
+	await refused.settle();
+	await refused.press("d");
+	assert.match(refused.text(), /r1 has no patch/);
+	refused.hub.dispose();
+});
+
+test("a diff fits every size, drops no character and has only our colours", async () => {
+	const h = open([written], { "agent.patch": { ...patch, cut: 5 } }, true);
+	await h.settle();
+	await h.press("d");
+	const plain = (lines: string[]) => lines.map((l) => l.replace(/\u001b\[\d+m/g, ""));
+	for (const width of [20, 60, 119, 200]) {
+		h.resize(400);
+		const lines = h.hub.render(width);
+		for (const line of lines) assert.ok(visibleWidth(line) <= width, `${visibleWidth(line)} > ${width}`);
+		const all = plain(lines);
+		assert.doesNotMatch(all.join(""), /[\u0000-\u001f\u007f-\u009f\u202e]/);
+		const from = all.findIndex((l) => l.startsWith(" + long"));
+		const row = all.slice(from, all.findIndex((l) => l.startsWith(" \\ ")));
+		assert.equal(row.map((l, n) => (n ? l.slice(3).padEnd(width - 4) : l.slice(3))).join("").trimEnd(), "long ".repeat(60).trimEnd());
+		assert.ok(row.slice(1).every((l) => l.startsWith("   ")), "a wrapped line has one sign");
+		assert.match(all.join(" "), /5 more bytes/);
+		h.resize(12);
+		assert.ok(h.hub.render(width).length <= 13);
+	}
+	h.hub.dispose();
+});
+
+test("a verdict takes a second key, and two patches show what they share", async () => {
+	const other: Run = { ...written, id: "w2", changed_files: ["M\told.ts", "A\tb.ts"] };
+	const live: Run = { ...base, id: "l1", status: "running", finished_at: null };
+	const h = open([written, other, live], { "agent.patch": patch, "agent.verdict": { run: written } });
+	await h.settle();
+	await h.press("v");
+	assert.match(h.text(), /Verdict on w1: y accepted · n rejected/);
+	await h.press(ESC as string);
+	assert.equal(h.closed(), false);
+	await h.press("v", "y", "m", DOWN as string, "d", "v", "n");
+	assert.deepEqual(h.calls.filter(([m]) => m === "agent.verdict").map(([, p]) => p), [{ id: "w1", verdict: "accepted" }, { id: "w2", verdict: "rejected" }]);
+	await h.press(ESC as string);
+	assert.match(h.text(), /Also changed by w1: old\.ts/);
+	await h.press(DOWN as string, "v");
+	assert.match(h.text(), /no result to judge yet/);
 	h.hub.dispose();
 });

@@ -676,7 +676,7 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     );
     let text = reply["text"].as_str().unwrap();
     assert!(text.contains("-hello\n+changed\n"));
-    assert_eq!(reply["size"], text.len());
+    assert_eq!(reply["cut"], 0);
     let none = c.finish("look", json!({}));
     assert!(c.call("agent.patch", json!({"id": none["id"]})).is_err());
 

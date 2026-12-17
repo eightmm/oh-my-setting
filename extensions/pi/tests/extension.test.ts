@@ -262,6 +262,30 @@ run("a review can cover commits and says when there is nothing to see", async (r
 	await assert.rejects(r.tool("oms_delegate", { action: "ask", task: "x", base: main }), /belongs to a review/);
 });
 
+run("a follow-up reaches a working claude at once and waits for another one", async (r) => {
+	const ask = { action: "ask", background: true };
+	const start = async (task: string, provider: string) => {
+		const begun = await r.tool("oms_delegate", { ...ask, task, provider });
+		await until(`${provider} works`, () => r.status.some((s) => s?.includes(provider)) && existsSync(join(r.home, `task.${provider}`)));
+		return begun.details.run.id as string;
+	};
+	const claude = await start("FAKE=steer", "claude");
+	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
+	const told = await r.tool("oms_delegate", { ...ask, task: "and b.txt", continue_run: claude });
+	assert.match(body(told), new RegExp(`^${claude} is still working and takes this along`));
+	await until("one result", () => r.messages.length === 1);
+	assert.match(r.messages[0]?.message.content, /heard it/);
+	assert.match(readFileSync(join(r.home, "more.claude"), "utf8"), /and b\.txt/);
+
+	const codex = await start("FAKE=gate", "codex");
+	const queued = await r.tool("oms_delegate", { ...ask, task: "and why?", continue_run: codex });
+	assert.match(body(queued), new RegExp(`^Started: r\\w+, waiting for ${codex}\\.`));
+	assert.match(body(await r.tool("oms_agents", {})), new RegExp(`queued ask .*waiting for ${codex}`));
+	writeFileSync(join(r.home, "open"), "");
+	await until("both results", () => r.messages.length === 3);
+	assert.equal(r.calls().length, 3);
+});
+
 /** What Pi gives a TUI: a widget slot, a theme and the context share. */
 function tui(r: Rig) {
 	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };

@@ -4,7 +4,7 @@ import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
-import { Core, type CoreOptions } from "./core.ts";
+import { Core, type CoreError, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
 import { ACTIONS, HUDS, isLive, type Notice, PROFILES, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
@@ -129,6 +129,17 @@ export default function oms(pi: ExtensionAPI): void {
 		return reply;
 	}
 
+	/** Hands a follow-up to its run if that still works and takes instructions; it starts as a run of its own otherwise. */
+	async function tell({ continue_run: id, task, provider, model, effort, profile, base }: Partial<RunRequest>): Promise<Run | undefined> {
+		if (!id || !task || !live.has(id) || provider || model || effort || profile || base) return undefined;
+		try {
+			return (await core.call("agent.steer", { id, text: task })).run;
+		} catch (error) {
+			if ((error as CoreError).kind === "invalid_request") return undefined;
+			throw error;
+		}
+	}
+
 	function announce(id: string, kind: "result" | "advice"): void {
 		background.set(id, kind);
 		const run = ended.get(id);
@@ -207,7 +218,7 @@ export default function oms(pi: ExtensionAPI): void {
 			profile: Type.Optional(choice(PROFILES)),
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy and return a patch" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now; the result arrives as a message" })),
-			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on" })),
+			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on. If it still works, it gets the task now where its CLI can take it, else when it ends" })),
 			base: Type.Optional(Type.String({ description: "review: commit or branch to compare with, or A..B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 		}),
@@ -215,6 +226,8 @@ export default function oms(pi: ExtensionAPI): void {
 		async execute(_id, params, signal, onUpdate, ctx) {
 			const { write, background: detached, timeout_minutes, ...request } = params;
 			signal?.throwIfAborted();
+			const told = !write && (await tell(request));
+			if (told) return text(`${told.id} is still working and takes this along; its result will cover it.`, told);
 			const { run, duplicate } = await start({
 				...base(ctx),
 				...request,
@@ -224,7 +237,8 @@ export default function oms(pi: ExtensionAPI): void {
 			if (detached) {
 				if (!duplicate) announce(run.id, "result");
 				const note = duplicate ? "An identical run is already working" : "Started";
-				return text(`${note}: ${run.id}. Go on with other work; its result will arrive as a message.`, run);
+				const wait = run.activity ? `, ${run.activity}` : "";
+				return text(`${note}: ${run.id}${wait}. Go on with other work; its result will arrive as a message.`, run);
 			}
 			const cancel = () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
 			signal?.addEventListener("abort", cancel, { once: true });
