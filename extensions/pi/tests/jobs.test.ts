@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
-import { type Rig, rig, until } from "./rig.ts";
+import { binary, type Rig, rig, until } from "./rig.ts";
 
 const body = (result: { content: { text: string }[] }) => result.content.map((part) => part.text).join("\n");
 
@@ -95,6 +96,56 @@ run("any part of a log can be read by its offset", async (r) => {
 		offset = Number(next);
 	}
 	assert.equal(seen, Array.from({ length: 9000 }, (_, n) => `line ${n + 1} of the log\n`).join(""));
+});
+
+run("reading on gets past the part that was not kept", async (r) => {
+	const id = await start(r, "seq -f 'row %.0f 0123456789012345678901234567890123456789' 1 200000", { wake: true });
+	await until("the end", () => r.messages.length > 0);
+	let [offset, seen] = [3 * 1024 * 1024 - 60_000, ""];
+	for (let page = 0; page < 60; page++) {
+		const shown = body(await r.tool("oms_result", { id, transcript: true, offset }));
+		seen += shown;
+		const next = Number(/continue with offset (\d+)\]$/.exec(shown)?.[1]);
+		if (!next) break;
+		assert.ok(next > offset, `${next} after ${offset}`);
+		offset = next;
+	}
+	assert.equal(seen.match(/the middle of this output was not kept/g)?.length, 1);
+	const rows = [...seen.matchAll(/^row (\d+) /gm)].map((m) => Number(m[1]));
+	assert.equal(rows.at(-1), 200_000);
+	assert.equal(rows.filter((n, i) => i > 0 && n !== (rows[i - 1] ?? 0) + 1).length, 1, "only the gap is missing");
+});
+
+run("half a character in a command is an answer, not silence", async (r) => {
+	await start(r, "printf '\ud83d'", { wake: true });
+	await until("the end", () => r.messages.length > 0);
+	assert.match(r.messages[0]?.message.content, /succeeded[^]*\ufffd/);
+});
+
+test("a core that is slow to answer holds up neither the start nor the end", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "oms-v2-slow-"));
+	const slow = join(dir, "core");
+	writeFileSync(slow, `#!/bin/sh\nwhile [ ! -e ${dir}/go ]; do sleep 0.05; done\nexec ${binary} "$@"\n`, { mode: 0o755 });
+	for (const answers of [true, false]) {
+		rmSync(join(dir, "go"), { force: true });
+		const r = rig({ bin: slow });
+		try {
+			r.ctx.mode = "rpc";
+			const began = Date.now();
+			await r.emit("agent_settled"); // Waits for the start.
+			assert.ok(Date.now() - began < 5000, "the start waits a second");
+			assert.equal(r.tools.bash, undefined);
+			if (!answers) continue;
+			writeFileSync(join(dir, "go"), "");
+			await until("the tool", () => r.tools.bash !== undefined);
+			await start(r, "true");
+		} finally {
+			const began = Date.now();
+			await r.close();
+			assert.ok(Date.now() - began < 5000, "the end does not wait for an answer");
+		}
+	}
+	rmSync(dir, { recursive: true });
 });
 
 run("commands go on over /new, and an end in between reaches the session that asked", async (r) => {

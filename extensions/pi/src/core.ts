@@ -58,6 +58,8 @@ export function findCore(): string {
 export class Core {
 	private options: CoreOptions;
 	private connecting: Promise<Connection> | undefined;
+	/** A child that has not answered yet. */
+	private opening: ChildProcessWithoutNullStreams | undefined;
 	private next = 1;
 	private closed = false;
 	/** The protocol the core answered with; unknown before it has. */
@@ -83,6 +85,8 @@ export class Core {
 		return (await this.send(connection, method, params)) as Methods[M][1];
 	}
 
+	/** Why no core answers, if that is so. */
+	problem: string | undefined;
 	policy = (): Promise<MainPolicy> => this.setting("policy", STRICT);
 	/** How the user wants the HUD. */
 	hud = (): Promise<HudMode> => this.setting("hud", "auto");
@@ -101,17 +105,25 @@ export class Core {
 	/** Ends the child, which cancels its workers. It finishes that on its own. */
 	async close(): Promise<void> {
 		this.closed = true;
-		const connection = await this.connecting?.catch(() => undefined);
-		if (!connection) return;
-		connection.child.stdin.end();
-		const patience = new Promise<void>((resolve) => setTimeout(resolve, 1500).unref());
-		await Promise.race([connection.ended, patience]);
-		connection.child.unref();
+		if (!this.connecting) return;
+		// One that has not answered yet has no work to finish.
+		this.opening?.kill();
+		const ended = this.connecting.then(
+			({ child, ended }) => {
+				child.stdin.end();
+				child.unref();
+				return ended;
+			},
+			() => {},
+		);
+		await Promise.race([ended, new Promise<void>((resolve) => setTimeout(resolve, 1500).unref())]);
 	}
 
 	private send(connection: Connection, method: string, params: unknown): Promise<unknown> {
 		const id = this.next++;
-		const line = `${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`;
+		// Half of a surrogate pair is no JSON for the core, which could not say whose it was.
+		const whole = (_key: string, value: unknown) => (typeof value === "string" ? value.toWellFormed() : value);
+		const line = `${JSON.stringify({ jsonrpc: "2.0", id, method, params }, whole)}\n`;
 		if (Buffer.byteLength(line) > MAX_LINE) return Promise.reject(new CoreError("too long for the OMS core", "invalid_request"));
 		return new Promise((resolve, reject) => {
 			connection.pending.set(id, { resolve, reject });
@@ -124,6 +136,7 @@ export class Core {
 		// In a session of its own, as Pi starts commands: without a terminal what
 		// asks for a password fails at once, with one it would stop and wait.
 		const child = spawn(command, ["serve"], { stdio: ["pipe", "pipe", "pipe"], detached: true });
+		this.opening = child;
 		const pending = new Map<number, Pending>();
 		let stderr = "";
 		let ready = false;
@@ -176,13 +189,16 @@ export class Core {
 			connection.policy = main_policy ?? STRICT;
 			connection.hud = hud ?? "auto";
 			connection.bash = bash ?? false;
+			this.problem = undefined;
 			if (recovered) this.options.onRecovered(recovered);
 		} catch (error) {
+			this.problem = (error as Error).message;
 			end("the OMS core was not usable");
 			child.kill();
 			throw error;
 		} finally {
 			clearTimeout(timer);
+			this.opening = undefined;
 		}
 		ready = true;
 		return connection;

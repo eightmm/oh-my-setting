@@ -9,7 +9,7 @@ use crate::{
     quota::Overage,
     routing::{self, Choice, Plan, Want},
     scrub,
-    store::{Store, Transcript},
+    store::{self, Store, Transcript},
     types::*,
     workspace::{self, Checkout},
 };
@@ -25,7 +25,10 @@ use std::{
     task::Poll,
     time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::{
+    sync::{Semaphore, mpsc, watch},
+    task::JoinHandle,
+};
 
 mod job;
 
@@ -149,13 +152,23 @@ impl Manager {
 
     /// Settles runs whose owner died: stops a worker that outlived it and keeps
     /// the text and file changes it had produced so far. One process at a time
-    /// does this; the others go on without waiting.
-    pub async fn recover(&self) -> Result<usize> {
-        let Some(_claim) = self.store.claim_recovery()? else {
-            return Ok(0);
+    /// does this; the others go on without waiting. Returns how many there are
+    /// and the work, which goes on without its caller.
+    pub fn recover(self: &Arc<Self>) -> Result<(usize, JoinHandle<Result<()>>)> {
+        let Some(claim) = self.store.claim_recovery()? else {
+            return Ok((0, tokio::spawn(async { Ok(()) })));
         };
-        let orphans = self.store.orphans()?;
-        for stale in &orphans {
+        let (orphans, manager) = (self.store.orphans()?, self.clone());
+        let count = orphans.len();
+        let work = async move {
+            let _claim = claim;
+            manager.settle_orphans(&orphans).await
+        };
+        Ok((count, tokio::spawn(work)))
+    }
+
+    async fn settle_orphans(&self, orphans: &[RunRecord]) -> Result<()> {
+        for stale in orphans {
             // Its owner may have finished it between the listing and its exit.
             let Ok(mut run) = self.store.load(&stale.id) else {
                 continue;
@@ -190,13 +203,13 @@ impl Manager {
             if run.action == Action::Job {
                 self.conclude(&mut run);
             } else if run.summary.is_empty() {
-                let (text, _) = self.store.transcript(&run.id, None)?;
+                let (text, _) = self.store.transcript(&run.id, None, store::PAGE)?;
                 run.summary = scrub::tail(&text, 1500).to_string();
             }
             self.store.save(&run)?;
         }
         self.store.prune(self.cfg.limits.keep_runs);
-        Ok(orphans.len())
+        Ok(())
     }
 
     /// Every login by its id, the CLIs' own ones first.

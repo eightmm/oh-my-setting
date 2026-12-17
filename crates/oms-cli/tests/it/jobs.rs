@@ -221,6 +221,16 @@ fn timeout_and_cancel_end_the_whole_tree() {
             !alive(&rig.read("grandchild")) && !alive(&rig.read("detached"))
         });
     }
+
+    // A program in a session of its own, like the core of a nested Pi, can still
+    // clean up although the shell is gone at once.
+    let tree = "setsid sh -c 'trap \"sleep 0.5; echo clean >../said; exit\" TERM; echo up >../up; \
+                while :; do sleep 0.1; done' & wait";
+    let run = start(&mut c, &rig, tree, json!({})).unwrap();
+    eventually("it runs", || rig.read("up") == "up\n");
+    c.call("agent.cancel", json!({"id": run["id"]})).unwrap();
+    assert_eq!(c.wait(run["id"].as_str().unwrap())["status"], "cancelled");
+    assert_eq!(rig.read("said"), "clean\n");
 }
 
 #[test]

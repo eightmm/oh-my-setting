@@ -185,7 +185,16 @@ pub async fn stream(
     if end.is_some() {
         group.signal(Signal::TERM);
         let until = Instant::now() + GRACE;
-        while Instant::now() < until && !exited(pid)? {
+        let mut ask = Some(Signal::TERM);
+        while Instant::now() < until {
+            // What outlives the leader may be a core that stops workers of its own.
+            if exited(pid)?
+                && !marker
+                    .as_ref()
+                    .is_some_and(|(_, run)| marked(run, ask.take()))
+            {
+                break;
+            }
             sleep(Duration::from_millis(25)).await;
         }
     }
@@ -382,36 +391,43 @@ pub fn stop_orphan(id: Option<&ProcessId>, run: &str) {
 }
 
 /// Kills every process that carries the run's marker, until none is left.
-#[cfg(target_os = "linux")]
 fn sweep(run: &str) {
-    use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
-    let marker = format!("{RUN_ENV}={run}");
     for _ in 0..50 {
-        let mut found = false;
-        for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let pid = name.to_str().and_then(|n| n.parse().ok());
-            let Some(pid) = pid.and_then(Pid::from_raw) else {
-                continue;
-            };
-            // Opened before the check, so a reused PID cannot be hit.
-            let Ok(handle) = pidfd_open(pid, PidfdFlags::empty()) else {
-                continue;
-            };
-            let env = std::fs::read(entry.path().join("environ")).unwrap_or_default();
-            if env.split(|b| *b == 0).any(|var| var == marker.as_bytes()) {
-                found |= pidfd_send_signal(&handle, Signal::KILL).is_ok();
-            }
-        }
-        if !found {
+        if !marked(run, Some(Signal::KILL)) {
             return;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
 }
 
+/// Whether a process carries the run's marker. Each one gets the signal.
+#[cfg(target_os = "linux")]
+fn marked(run: &str, signal: Option<Signal>) -> bool {
+    use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
+    let marker = format!("{RUN_ENV}={run}");
+    let mut found = false;
+    for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let pid = name.to_str().and_then(|n| n.parse().ok());
+        let Some(pid) = pid.and_then(Pid::from_raw) else {
+            continue;
+        };
+        // Opened before the check, so a reused PID cannot be hit.
+        let Ok(handle) = pidfd_open(pid, PidfdFlags::empty()) else {
+            continue;
+        };
+        let env = std::fs::read(entry.path().join("environ")).unwrap_or_default();
+        if env.split(|b| *b == 0).any(|var| var == marker.as_bytes()) {
+            found |= signal.is_none_or(|signal| pidfd_send_signal(&handle, signal).is_ok());
+        }
+    }
+    found
+}
+
 #[cfg(not(target_os = "linux"))]
-fn sweep(_run: &str) {}
+fn marked(_run: &str, _signal: Option<Signal>) -> bool {
+    false
+}
 
 #[cfg(test)]
 mod tests {

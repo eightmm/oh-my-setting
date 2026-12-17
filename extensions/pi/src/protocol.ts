@@ -173,7 +173,7 @@ export interface Methods {
 	"agent.wait": [{ id: string }, { run: Run }];
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
 	"agent.result": [{ id: string }, { run: Run; text: string }];
-	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
+	"agent.output": [{ id: string; offset?: number; limit?: number }, { text: string; next: number }];
 	"agent.patch": [{ id: string }, Patch];
 	"agent.steer": [{ id: string; text: string }, { run: Run }];
 	"agent.cancel": [{ id: string }, { run: Run }];

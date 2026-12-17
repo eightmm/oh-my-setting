@@ -8,6 +8,7 @@ use oms_core::{
     rpc,
     runs::Manager,
     scrub,
+    store::PAGE,
     types::{
         Action, Failure, FailureKind, Mode, Profile, Result, RunRecord, RunRequest, RunStatus,
         Verdict,
@@ -202,7 +203,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     let manager = Manager::open(None)?;
-    manager.recover().await?;
+    let (_, settled) = manager.recover()?;
+    settled.await.map_err(std::io::Error::from)??;
     let show = |value: serde_json::Value| say!("{value:#}");
     match command {
         Command::Serve | Command::Pane { .. } | Command::Cli { .. } => {
@@ -476,7 +478,7 @@ async fn watch(manager: &Manager, id: Option<String>) -> Result<()> {
                 continue;
             }
             let offset = offsets.entry(run.id.clone()).or_insert(0);
-            let (text, next) = manager.store.transcript(&run.id, Some(*offset))?;
+            let (text, next) = manager.store.transcript(&run.id, Some(*offset), PAGE)?;
             *offset = next;
             text.lines()
                 .for_each(|l| say!("{} {l}", &run.id[run.id.len() - 6..]));

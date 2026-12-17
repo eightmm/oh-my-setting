@@ -3,6 +3,7 @@
 // request that is not covered is therefore stopped just before it is sent.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { clean } from "./format.ts";
+import type { Core } from "./core.ts";
 import type { MainPolicy } from "./protocol.ts";
 
 export interface Main {
@@ -72,17 +73,19 @@ function covered(ctx: ExtensionContext): string {
 	return names.length ? `a model of ${names.slice(0, 5).join(", ")}` : "another model";
 }
 
-/** Stops every request Pi announces to an extension. `policy` starts the core. */
-export function guard(pi: ExtensionAPI, policy: () => Promise<MainPolicy>): void {
+/** Stops every request Pi announces to an extension. Asking for the policy starts the core. */
+export function guard(pi: ExtensionAPI, core: Pick<Core, "policy" | "problem">): void {
 	const stopped = async (ctx: ExtensionContext): Promise<Main | undefined> => {
 		const main = inspect(ctx);
 		if (!main || main.billing === "verified_subscription" || main.billing === "local") return undefined;
-		return allowed(main, await policy()) ? undefined : main;
+		return allowed(main, await core.policy()) ? undefined : main;
 	};
 	const explain = (ctx: ExtensionContext, main: Main) =>
 		ctx.ui.notify(
-			`OMS did not send this: ${describe(main)}. OMS is set to subscriptions only. Pick ${covered(ctx)} with /model, ` +
-				`or add "${main.provider}" to allow_main_providers under [billing] in ~/.config/oms-v2/config.toml.`,
+			core.problem
+				? `OMS did not send this: ${describe(main)}. It cannot read whether you allow that: ${core.problem}`
+				: `OMS did not send this: ${describe(main)}. OMS is set to subscriptions only. Pick ${covered(ctx)} with /model, ` +
+						`or add "${main.provider}" to allow_main_providers under [billing] in ~/.config/oms-v2/config.toml.`,
 			"error",
 		);
 

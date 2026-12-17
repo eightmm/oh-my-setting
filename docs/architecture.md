@@ -57,7 +57,8 @@ environment and killed too. On macOS such a tool can outlive its run.
 A core that was killed leaves records with its PID and start time. The next
 core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their
-worktree, and the record says where.
+worktree, and the record says where. `initialize` waits 2 s for this at most; until
+it is done such a run still counts as `running`.
 
 ## A background command
 
@@ -72,7 +73,7 @@ moment. The environment goes to the core over its private input and from there
 only to the command. Like the foreground it has no terminal, so a password
 prompt fails at once. When its shell exits, or the run is stopped, the rest of
 its process group and every process that still carries `OMS_V2_RUN` is stopped
-too. One that has left the group and dropped its environment, as with
+too; a stopped run has 3 s to clean up. One that has left the group and dropped its environment, as with
 `env -i setsid …` or a service started through `sudo`, goes on; on macOS leaving
 the group is enough.
 
@@ -165,7 +166,7 @@ field changes meaning.
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.list` | `session`, `limit` | `runs`, newest first |
 | `agent.result` | `id` | `run`, full `text` |
-| `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
+| `agent.output` | `id`, `offset`, `limit` | transcript `text`, `next` offset |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text` | `run`; refused where the CLI takes no instruction now |
 | `agent.verdict` | `id`, `verdict` | `run` |

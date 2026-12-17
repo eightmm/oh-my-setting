@@ -113,7 +113,16 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
     let old = c
         .call("initialize", json!({"protocol_version": 99}))
         .unwrap_err();
-    assert!(old["message"].as_str().unwrap().contains("not supported"));
+    assert!(
+        old["message"]
+            .as_str()
+            .unwrap()
+            .contains("install OMS again")
+    );
+    let old = c
+        .call("initialize", json!({"protocol_version": 1}))
+        .unwrap_err();
+    assert!(old["message"].as_str().unwrap().contains("/reload"));
     c.call("initialize", json!({"protocol_version": 2}))
         .unwrap();
     c.send_line("{not json");
@@ -871,11 +880,23 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     c.child.kill().unwrap();
     c.child.wait().unwrap();
 
+    // Collecting the change can take long; the answer does not wait for all of it.
+    let slow =
+        "#!/bin/sh\nwhile [ ! -e ~/collect ]; do sleep 0.05; done\nexec /usr/bin/git \"$@\"\n";
+    rig.put("bin/git", slow);
+    let git = rig.home.join("bin/git");
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
     let mut c = rig.serve_raw();
     let hello = c
         .call("initialize", json!({"protocol_version": 2}))
         .unwrap();
     assert_eq!(hello["recovered"], 1);
+    let state =
+        |c: &mut Client| c.call("agent.get", json!({"id": id})).unwrap()["run"]["status"].take();
+    assert_eq!(state(&mut c), "running");
+    rig.put("collect", "");
+    eventually("the run is settled", || state(&mut c) == "interrupted");
+    fs::remove_file(git).unwrap();
     eventually("orphan is gone", || !alive(&rig.read("grandchild")));
     assert!(!alive(&rig.read("detached")));
     let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();

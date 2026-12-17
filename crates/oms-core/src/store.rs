@@ -17,6 +17,8 @@ const MAX_TRANSCRIPT: u64 = 4 * 1024 * 1024;
 /// then two files that take turns as the last part.
 const JOB_HEAD: u64 = 3 * 1024 * 1024;
 const JOB_TAIL: u64 = 512 * 1024;
+/// The most bytes of output in one answer.
+pub const PAGE: u64 = 64 * 1024;
 const CUT: &str = "[… the middle of this output was not kept …]\n";
 
 #[derive(Clone)]
@@ -268,8 +270,7 @@ impl Store {
     /// Text from `offset`, or the last part when none is given or there is less,
     /// and the next offset to read from. Where the output is no longer kept the
     /// text says so and goes on behind the gap.
-    pub fn transcript(&self, id: &str, offset: Option<u64>) -> Result<(String, u64)> {
-        const PAGE: u64 = 64 * 1024;
+    pub fn transcript(&self, id: &str, offset: Option<u64>, limit: u64) -> Result<(String, u64)> {
         let dir = self.checked(id)?;
         let mut parts = sealed_parts(&dir)?;
         if parts.is_empty() {
@@ -283,8 +284,8 @@ impl Store {
         let end = parts.last().map_or(0, |p| p.at + p.size);
         let mut next = offset
             .filter(|at| *at <= end)
-            .unwrap_or(end.saturating_sub(PAGE));
-        let (mut text, mut room) = (Vec::new(), PAGE);
+            .unwrap_or(end.saturating_sub(limit));
+        let (mut text, mut room) = (Vec::new(), limit);
         for mut part in parts {
             if room == 0 {
                 break;
@@ -305,6 +306,11 @@ impl Store {
         if let Some(end) = text.iter().rposition(|b| *b == b'\n') {
             next -= (text.len() - end - 1) as u64;
             text.truncate(end + 1);
+        } else if let Err(e) = std::str::from_utf8(&text)
+            && let (None, whole @ 1..) = (e.error_len(), e.valid_up_to())
+        {
+            next -= (text.len() - whole) as u64;
+            text.truncate(whole);
         }
         Ok((String::from_utf8_lossy(&text).into_owned(), next))
     }
@@ -490,7 +496,7 @@ mod tests {
         let id = store.new_id().unwrap();
         let mut log = store.open_log(&id).unwrap();
         let first = |offset: u64| {
-            let (text, next) = store.transcript(&id, Some(offset)).unwrap();
+            let (text, next) = store.transcript(&id, Some(offset), PAGE).unwrap();
             let gap = text.starts_with(CUT);
             let text = text.strip_prefix(CUT).unwrap_or(&text);
             let at = |line: Option<&str>| line.unwrap().trim().parse::<u64>().unwrap() * LINE;
