@@ -124,13 +124,15 @@ pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
     Ok(reading)
 }
 
-/// Readings of commits and branches that are gone.
+/// Readings of commits and branches that are gone. The words beside them, which have
+/// no `.json`, are small and say what was told already.
 fn prune(dir: PathBuf) {
     let Ok(all) = std::fs::read_dir(dir) else {
         return;
     };
     let mut files: Vec<_> = all
         .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|e| e == "json"))
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     if files.len() > MOST_FILES {
