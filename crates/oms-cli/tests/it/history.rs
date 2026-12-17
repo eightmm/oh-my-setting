@@ -226,6 +226,17 @@ fn every_kind_of_file_comes_back_as_it_was() {
 }
 
 #[test]
+fn line_endings_git_converts_are_what_git_would_check_out() {
+    let mut r = Repo::new("git config core.autocrlf true");
+    let text = "1\r\n2\r\n3\r\n";
+    fs::write(r.rig.repo.join("f"), text).unwrap();
+    r.sh("git add f; git commit -qm c");
+    let turn = r.turn("x", &[], "sed -i s/2/two/ f");
+    r.undo(&turn["id"], json!({}));
+    assert_eq!(r.read("f"), text);
+}
+
+#[test]
 fn a_write_that_fails_midway_is_rolled_back() {
     if is_root() {
         return eprintln!("skipped: root writes everywhere");

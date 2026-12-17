@@ -12,6 +12,7 @@ import type { Change, Changes, Methods, Run } from "./protocol.ts";
 
 /** Longer than this a look may not hold up the agent. */
 const PATIENCE = 1500;
+const SLOW = "looking at the files takes too long here";
 /** Files named per change in a list, and in an answer about one. */
 const FEW = 6;
 const MANY = 40;
@@ -40,23 +41,31 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 		ctx.ui.notify(`Changes are not recorded for undo in this session: ${why}.`, "warning");
 	}
 
-	/** Never throws and never waits long: an error here would block the tool. */
-	async function patiently<T>(ctx: ExtensionContext, work: Promise<T>): Promise<T | undefined> {
+	/** Gives up after a moment; `late` then says so. Never throws: that would block the tool. */
+	async function patiently<T>(ctx: ExtensionContext, work: Promise<T>, late = () => stop(ctx, SLOW)): Promise<T | undefined> {
 		let timer: NodeJS.Timeout | undefined;
-		const late = new Promise<undefined>((done) => {
+		const given = new Promise<undefined>((done) => {
 			timer = setTimeout(() => {
-				stop(ctx, "looking at the files takes too long here");
+				late();
 				done(undefined);
 			}, PATIENCE);
 		});
 		try {
-			return await Promise.race([work, late]);
+			return await Promise.race([work, given]);
 		} catch (error) {
 			stop(ctx, (error as Error).message);
 			return undefined;
 		} finally {
 			clearTimeout(timer);
 		}
+	}
+
+	/** The state before the first change of a turn; null if there is none to compare with. */
+	async function start(ctx: ExtensionContext): Promise<string | null> {
+		// A core that has yet to start says nothing about this repository.
+		const late = () => ctx.ui.notify("This turn is not recorded for undo: the OMS core is still starting.", "warning");
+		if (!(await patiently(ctx, core.policy(), late))) return null;
+		return (await patiently(ctx, ask(ctx)))?.tree ?? null;
 	}
 
 	/** Records what changed since `before`, if anything could have. */
@@ -70,22 +79,21 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 		return seen && { since, seen };
 	}
 
-	pi.on("before_agent_start", (event) => {
+	pi.on("before_agent_start", async (event, ctx) => {
+		// Nothing is left here unless a turn ended without saying so.
+		await settle(ctx);
+		settled = undefined;
+		before = undefined;
+		edited.clear();
 		// A message of an extension, such as a worker's result, continues the request before it.
 		if (event.messageType !== "custom") label = event.prompt;
-		before = settled = undefined;
-		edited.clear();
 	});
 	pi.on("tool_call", async (event, ctx) => {
 		if (!applies(ctx) || HARMLESS.test(event.toolName)) return;
 		await settling;
-		// The first start of the core is not the repository's fault.
-		if (before === undefined) {
-			await core.policy();
-			before = (await patiently(ctx, ask(ctx)))?.tree ?? null;
-		}
-		const path = (event.input as { path?: unknown }).path;
-		if ((event.toolName === "edit" || event.toolName === "write") && typeof path === "string") {
+		if (before === undefined) before = await start(ctx);
+		const path = (event.input as { path?: unknown } | undefined)?.path;
+		if (before && (event.toolName === "edit" || event.toolName === "write") && typeof path === "string") {
 			edited.add(resolve(ctx.cwd, path.replace(/^@/, "").replace(/^~(?=\/)/, homedir())));
 		}
 	});
@@ -158,7 +166,7 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 			const seen = await ask(ctx, since);
 			if (!since && applies(ctx)) {
 				before = seen.tree;
-				if (Date.now() - started > PATIENCE) stop(ctx, "looking at the files takes too long here");
+				if (Date.now() - started > PATIENCE) stop(ctx, SLOW);
 			}
 			return seen;
 		},

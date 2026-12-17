@@ -60,7 +60,8 @@ applied patch did to the files, as two unreferenced Git trees. Taking one back
 applies the reverse patch to the working files, all of it or nothing, so later
 edits elsewhere stay; the index, commits and refs are never written. Git drops
 such trees after about two weeks. Ignored files, untracked files over 20 MB and
-submodules are not covered; an entry names those a turn touched. Pi takes the
+submodules are not covered; an entry names those a turn touched. Where Git
+converts line endings, a restored file gets those Git would check out. Pi takes the
 first snapshot before the first tool call that could change a file, and stops
 recording for the session if that takes over 1.5 seconds.
 

@@ -344,9 +344,8 @@ impl History {
             after = self.reset(&index, &foreign).await?;
             left_out.extend(foreign.iter().map(|row| shown(&row.name)));
         }
-        let mut edited = self.edited(&turn.by_tool, &mut left_out);
-        self.untracked(&index, &rows, &mut edited, &mut left_out)
-            .await;
+        let edited = self.edited(&turn.by_tool, &mut left_out);
+        self.untracked(&index, &rows, &edited, &mut left_out).await;
         let mut recorded = Recorded {
             files: workspace::differ(&self.root, &before, &after).await?,
             tree: Some(after.clone()),
@@ -402,7 +401,7 @@ impl History {
         &self,
         index: &Temp,
         rows: &[Row],
-        edited: &mut HashSet<PathBuf>,
+        edited: &HashSet<PathBuf>,
         left_out: &mut Vec<String>,
     ) {
         let rows: HashSet<_> = rows.iter().map(Row::path).collect();
