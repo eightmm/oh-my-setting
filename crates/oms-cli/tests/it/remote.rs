@@ -634,6 +634,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     fs::remove_file(rig.home.join("far/slurm/fail.sacct")).unwrap();
     let done = wait().wait_with_output().unwrap();
     assert_eq!(done.status.code(), Some(3), "{done:?}");
+    assert!(out(&done).contains("out of memory\n"), "{done:?}");
     assert!(
         out(&done).ends_with(&format!("[{id}: job 101 on lab: FAILED]\n")),
         "{done:?}"

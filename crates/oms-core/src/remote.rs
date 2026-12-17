@@ -861,7 +861,16 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     } else {
         slurm.unsure = 0;
     }
-    slurm.rows = rows.into_iter().take(MOST_ROWS).cloned().collect();
+    // Only the queue names the file of the output, and it forgets a job in minutes.
+    let before = std::mem::take(&mut slurm.rows);
+    let named = |row: &Job| before.iter().find(|b| b.task == row.task)?.output.clone();
+    let rows = rows.into_iter().take(MOST_ROWS);
+    slurm.rows = rows
+        .map(|row| Job {
+            output: row.output.clone().or_else(|| named(row)),
+            ..row.clone()
+        })
+        .collect();
     true
 }
 
