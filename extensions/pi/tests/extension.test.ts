@@ -47,7 +47,7 @@ run("a missing core is a clear tool error, not a crash", async (r) => {
 run("a review goes to another vendor and reports progress", async (r) => {
 	const seen: string[] = [];
 	const result = await r.tool("oms_delegate", { action: "review", task: "look" }, undefined, (u) => seen.push(body(u)));
-	assert.match(body(result), /^\[r\w+ · review · claude opus high · succeeded · \d+s\]\nIt used no tool[^]*\nText of another agent[^]*\nThe change is fine/);
+	assert.match(body(result), /^\[r\w+ · review · claude opus high · succeeded · \d+s\]\nAnswered by served, not by the model above\.\nIt used no tool[^]*\nText of another agent[^]*\nThe change is fine/);
 	assert.equal(result.details.run.findings[0].severity, "high");
 	assert.ok(seen.length > 0);
 	await until("an empty footer", () => r.status.at(-1) === undefined);
@@ -121,9 +121,18 @@ run("commands answer without a TUI", async (r) => {
 	for (const args of ["", "quota", "models", "doctor", "nonsense"]) await r.command(args);
 	assert.match(r.notes[0] ?? "", /No agents/);
 	assert.match(r.notes[1] ?? "", /codex: logged in, subscription \(pro\), used weekly 10%/);
-	assert.match(r.notes[2] ?? "", /gpt-9-sol \[low medium high\]/);
+	assert.match(r.notes[2] ?? "", /\[low medium high\]: gpt-9-astra, gpt-9-sol\n/);
 	assert.match(r.notes[4] ?? "", /Unknown: \/oms nonsense/);
 	assert.deepEqual(r.calls(), []);
+});
+
+run("asking for a background run that still works costs one short answer", async (r) => {
+	const started = await r.tool("oms_delegate", { action: "ask", task: "x FAKE=gate", provider: "claude", background: true });
+	const { id } = started.details.run;
+	const early = body(await r.tool("oms_result", { id }));
+	assert.match(early, /Still working.*will arrive as a message; do not ask again/s);
+	writeFileSync(join(r.home, "open"), "");
+	await until("the result", () => r.messages.length === 1);
 });
 
 run("the advisor looks at what a turn changed, however it was changed", async (r) => {
@@ -146,6 +155,7 @@ run("the advisor looks at what a turn changed, however it was changed", async (r
 	assert.deepEqual(r.calls(), [], "small, prose or layout only");
 	await turn("write the solver", () => file("solver.py", 40, "solve = 2\n"));
 	await until("advice", () => r.messages.length > 0);
+	assert.match(r.notes.at(-1) ?? "", /Advisor: claude opus high has remarks/);
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
 	assert.match(sent(), /write the solver[^]*\+solve = 2/);
 	assert.doesNotMatch(sent(), /before = 1/, "earlier work is not part of it");
@@ -167,11 +177,12 @@ run("the advisor looks at what a turn changed, however it was changed", async (r
 	assert.match(r.notes.at(-1) ?? "", /Worth a review: 31 lines.*advisor now/);
 	assert.equal(r.calls().length, 3);
 	await r.command("advisor now");
-	await until("the end of it", () => r.status.at(-1) === undefined && r.calls().length === 4);
-	assert.match(sent(), /more FAKE=clean/);
+	await until("the end of it", () => /more FAKE=clean/.test(sent()) && r.status.at(-1) === undefined);
+	assert.equal(r.calls().length, 4);
 	assert.equal(r.messages.length, 3, "nothing to say, nothing said");
 
 	await r.command("advisor always");
+	await r.replace("new", "session-2");
 	await turn("third FAKE=crash", () => file("small.py", 4));
 	await until("a word about the failure", () => r.notes.some((n) => /Advisor: no review/.test(n)));
 	assert.equal(r.messages.length, 3);

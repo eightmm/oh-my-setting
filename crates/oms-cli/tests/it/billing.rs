@@ -195,6 +195,19 @@ fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
     ];
     let out = rig.cli(&[&wanted[..], &["--effort", "max", "x"]].concat());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_effort"));
+    // `openai` serves both plans and paid keys from one address; the login decides.
+    rig.put(
+        "pi.models",
+        r#"{"id":"1","data":{"models":[{"provider":"openai","id":"gpt-9-sol","baseUrl":"https://api.openai.com/v1"}]}}"#,
+    );
+    for (kind, count) in [("api_key", 0), ("oauth", 1)] {
+        rig.put(
+            "pi.openai",
+            &format!(r#"{{"status":"ready","authType":"{kind}"}}"#),
+        );
+        let found = rig.json(&["models", "pi"])[0]["models"].clone();
+        assert_eq!(found.as_array().unwrap().len(), count, "{kind}: {found}");
+    }
     rig.put(
         "pi.models",
         r#"{"id":"1","data":{"models":[{"provider":"openai-codex","id":"gpt-9-luna","baseUrl":"https://proxy.test","reasoning":true}]}}"#,

@@ -86,6 +86,22 @@ pub async fn root(cwd: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(out.trim_end()))
 }
 
+/// The files below a directory that Git does not ignore, one per line, cut where
+/// the list gets long. None outside a repository.
+pub async fn files(cwd: &Path) -> Option<String> {
+    let args = ["ls-files", "--cached", "--others", "--exclude-standard"];
+    let all = git(cwd, &args, &[]).await.ok()?;
+    let gone = git(cwd, &["ls-files", "--deleted"], &[]).await.ok()?;
+    let gone: std::collections::HashSet<&str> = gone.lines().collect();
+    let all: Vec<&str> = all.lines().filter(|file| !gone.contains(file)).collect();
+    let shown = all[..all.len().min(300)].join("\n") + "\n";
+    let mut shown = crate::scrub::head(&shown, 8 * 1024).to_string();
+    if shown.lines().count() < all.len() {
+        shown.push_str("\n[more files are not listed]\n");
+    }
+    Some(shown)
+}
+
 /// The change under review, for a reviewer that has no shell: what is not
 /// committed, everything since a commit or branch, or `A..B`.
 pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
@@ -605,6 +621,8 @@ mod tests {
         assert_eq!(after.files[0].added, None);
         let range = format!("{before}..{}", after.tree.unwrap());
         std::fs::write(repo.join("later"), "not part of it").unwrap();
+        sh(&repo, "rm new");
+        assert_eq!(files(&repo).await.unwrap(), "bin\nlater\nold\nstaged\n");
         let text = diff(&repo, Some(&range)).await.unwrap().unwrap();
         assert!(text.contains("+x") && text.contains("-mine"), "{text}");
         assert!(

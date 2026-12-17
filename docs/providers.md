@@ -10,6 +10,7 @@ the run while its shell tool was working and looked for survivors.
 | Plan | ChatGPT | Claude | Google AI | Kiro | logins made in Pi |
 | Picked automatically | yes | yes | yes | no | no |
 | Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only |
+| Apps, plugins, MCP, hooks closed by | feature switches | tool list, empty settings | deny rule | untrusted workspace, denied approvals | start options |
 | Write run | yes | yes | yes | no | no |
 | Models from | `debug models` | control stream | `models` | `--list-models` | RPC `get_available_models` |
 | Limits from | app server | control stream, no prompt; else the last run | `usage` | `/usage` | nowhere |

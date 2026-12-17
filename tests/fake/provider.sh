@@ -45,6 +45,7 @@ case "$me $*" in
     printf '%s\n' '{"type":"runFinished","data":{"status":"success","finalText":"Estimated Usage | resets on 2099-01-01 | KIRO PRO\nCredits (10.00 of 1000 covered in plan), 1.0%"}}'
     exit ;;
 "pi auth check --provider openai-codex"*) echo '{"status":"ready","authType":"oauth"}'; exit ;;
+"pi auth check --provider openai "*) answer pi.openai '{"status":"not_ready"}'; exit ;;
 "pi auth check"*) echo '{"status":"not_ready"}'; exit 1 ;;
 "pi --mode rpc"*)
     read -r _

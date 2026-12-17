@@ -1,6 +1,22 @@
 use super::*;
 use crate::quota;
 
+/// On by default, also without the user's config. The sandbox holds files and
+/// commands only: through these a read-only worker could send mail as the user.
+/// A codex that does not know one of them refuses to start, which is safe.
+const CLOSED: &[&str] = &[
+    "apps",
+    "browser_use",
+    "browser_use_external",
+    "computer_use",
+    "hooks",
+    "image_generation",
+    "in_app_browser",
+    "multi_agent",
+    "plugins",
+    "remote_plugin",
+];
+
 pub fn command(job: &Job<'_>) -> Command {
     let mut args: Vec<OsString> = ["exec", "--json", "--skip-git-repo-check"]
         .map(Into::into)
@@ -14,6 +30,9 @@ pub fn command(job: &Job<'_>) -> Command {
     };
     args.extend(["--sandbox", sandbox, "--model", &job.model.id].map(OsString::from));
     args.extend(["-c", "approval_policy=\"never\""].map(OsString::from));
+    for feature in CLOSED {
+        args.extend(["-c".into(), format!("features.{feature}=false").into()]);
+    }
     if let Some(effort) = job.effort {
         args.extend([
             "-c".into(),
@@ -175,4 +194,21 @@ async fn account(p: &Probe<'_>) -> Result<[Value; 2]> {
         Some((at as usize, row.get("result").cloned().unwrap_or_default()))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_rerouted_model_is_the_one_that_served() {
+        let row = json!({"type": "item.completed", "item": {"type": "error",
+            "message": "model rerouted: gpt-9-astra -> gpt-9-sol (HighRiskCyberActivity)"}});
+        let found = events(&row);
+        assert!(
+            matches!(&found[..], [Event::Served(m)] if m == "gpt-9-sol"),
+            "{found:?}"
+        );
+    }
 }

@@ -29,6 +29,10 @@ export function facts(run: Run): string {
 	const brief = (e: { kind: string; message: string }) => `${e.kind}: ${e.message.replace(/\s+/g, " ").slice(0, 400)}`;
 	for (const attempt of run.attempts) out.push(`Tried ${attempt.provider} first: ${brief(attempt.error)}`);
 	if (run.error) out.push(`Error: ${brief(run.error)}`);
+	const asked = run.model?.split("/").pop();
+	if (asked && asked !== "auto" && run.served_model && !run.served_model.includes(asked)) {
+		out.push(`Answered by ${run.served_model}, not by the model above.`);
+	}
 	if (run.patch) {
 		out.push(
 			`Changed in an isolated copy: ${run.changed_files.join(", ").replaceAll("\t", " ")}`,
@@ -91,14 +95,16 @@ export function until(at: number | null, now: number): string {
 	return minutes > 48 * 60 ? ` ${Math.round(minutes / 1440)}d` : ` ${Math.round(minutes / 60)}h`;
 }
 
-export const models = (p: Provider): string =>
-	[
-		`${p.id}:`,
-		...p.models.map((m) => {
-			const size = m.context_window ? ` ${Math.round(m.context_window / 1000)}k` : "";
-			return `  ${m.id}${m.efforts.length ? ` [${m.efforts.join(" ")}]` : ""}${size}`;
-		}),
-	].join("\n");
+/** Models with the same efforts and context share a line; a catalog can be long. */
+export function models(p: Provider): string {
+	const groups = new Map<string, string[]>();
+	for (const m of p.models) {
+		const size = m.context_window ? ` ${Math.round(m.context_window / 1000)}k` : "";
+		const key = `${m.efforts.length ? `[${m.efforts.join(" ")}]` : "[no effort setting]"}${size}`;
+		groups.set(key, [...(groups.get(key) ?? []), m.id]);
+	}
+	return [`${p.id}:`, ...[...groups].map(([key, ids]) => `  ${key}: ${ids.join(", ")}`)].join("\n");
+}
 
 export function footer(live: Run[]): string | undefined {
 	const [run] = live;

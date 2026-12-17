@@ -32,7 +32,9 @@ interface Kept {
 	missed: ((listener: CoreOptions) => void)[];
 }
 const KEPT = Symbol.for("oms-v2.kept");
-const shelf = globalThis as { [KEPT]?: Kept };
+/** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
+const CHOSEN = Symbol.for("oms-v2.chosen");
+const shelf = globalThis as { [KEPT]?: Kept; [CHOSEN]?: { advisor: Mode; usage: boolean } };
 
 const ADVISOR: Record<Mode, string> = {
 	off: "no reviews.",
@@ -60,7 +62,9 @@ export default function oms(pi: ExtensionAPI): void {
 	let usage: Usage | undefined;
 	let usageTimer: NodeJS.Timeout | undefined;
 	let redraw = () => {};
+	const chosen = (shelf[CHOSEN] ??= { advisor: "off", usage: true });
 	const advisor = new Advisor();
+	advisor.set(chosen.advisor);
 
 	const listener: CoreOptions = {
 		onNotice: receive,
@@ -170,6 +174,7 @@ export default function oms(pi: ExtensionAPI): void {
 			// A report in another form may still hold something.
 			if (!matters && (run.findings.length || /\bno findings\b/i.test(run.summary))) return;
 			pi.sendMessage(message(run), { deliverAs: "nextTurn" });
+			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
 		} else if (run.status !== "cancelled") {
 			pi.sendMessage(message(run), { deliverAs: "steer", triggerTurn: true });
 		}
@@ -294,6 +299,10 @@ export default function oms(pi: ExtensionAPI): void {
 			if (verdict) await core.call("agent.verdict", { id, verdict });
 			if (transcript) return text(format.quote(format.clean((await core.call("agent.output", { id })).text).slice(-PAGE)));
 			const { run, text: full } = await core.call("agent.result", { id });
+			if (isLive(run)) {
+				const how = background.has(id) ? "Its result will arrive as a message; do not ask again." : "Ask again later.";
+				return text(`${format.line(run)}\nStill working. ${how}`, run);
+			}
 			const body = format.clean(full || run.summary);
 			const rest = body.length - offset - PAGE;
 			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${offset + PAGE}]` : "";
@@ -359,12 +368,13 @@ export default function oms(pi: ExtensionAPI): void {
 				if (verb === "cancel" && value) {
 					await core.call("agent.cancel", { id: value });
 				} else if (verb === "usage" && (value === "on" || value === "off")) {
-					if (ctx.mode === "tui") showUsage(ctx, value === "on");
+					chosen.usage = value === "on";
+					if (ctx.mode === "tui") showUsage(ctx, chosen.usage);
 				} else if (verb === "advisor" && value === "now") {
 					context = ctx;
 					await advise(ctx, advisor.last);
 				} else if (verb === "advisor" && MODES.includes(value as Mode)) {
-					advisor.set(value as Mode);
+					advisor.set((chosen.advisor = value as Mode));
 					ctx.ui.notify(`Advisor ${value}: ${ADVISOR[value as Mode]}`, "info");
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
@@ -384,7 +394,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		context = ctx;
-		if (ctx.mode === "tui") showUsage(ctx, true);
+		if (ctx.mode === "tui") showUsage(ctx, chosen.usage);
 		if (!kept) return;
 		core.attach(listener);
 		for (const tell of kept.missed) tell(listener);
@@ -413,7 +423,8 @@ export default function oms(pi: ExtensionAPI): void {
 		if (usage) void loadUsage();
 		try {
 			const found = await advisor.settle(look(ctx));
-			if (found?.run) await advise(ctx, found.base);
+			// Starting can take seconds of probing; Pi need not wait for it.
+			if (found?.run) void advise(ctx, found.base).catch(troubled(ctx));
 			else if (found) ctx.ui.notify(`Worth a review: ${found.why}. /oms advisor now asks another model.`, "info");
 		} catch (error) {
 			troubled(ctx)(error as Error);
@@ -423,6 +434,7 @@ export default function oms(pi: ExtensionAPI): void {
 		context = undefined;
 		clearInterval(usageTimer);
 		usage = usageTimer = undefined;
+		if (event.reason === "quit") delete shelf[CHOSEN];
 		// Without live agents a new core is as good, and it may be a newer one.
 		if (event.reason === "quit" || !live.size) return core.close();
 		const missed: Kept["missed"] = [];
