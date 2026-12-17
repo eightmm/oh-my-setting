@@ -1,0 +1,109 @@
+// The real core binary with the fake provider CLIs, and a stand-in for Pi's API.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import oms from "../src/index.ts";
+
+const root = resolve(import.meta.dirname, "../../..");
+export const binary = process.env.OMS_V2_TEST_BIN ?? join(root, "target/debug/oms-v2");
+
+// biome-ignore lint: the stand-in mirrors only what the extension touches.
+type Any = any;
+
+export interface Rig {
+	home: string;
+	repo: string;
+	tools: Record<string, Any>;
+	messages: { message: Any; options: Any }[];
+	notes: string[];
+	status: (string | undefined)[];
+	ctx: Any;
+	calls(): string[];
+	tool(name: string, params: object, signal?: AbortSignal, onUpdate?: (r: Any) => void): Promise<Any>;
+	command(args: string): Promise<void>;
+	emit(event: string, data?: object): Promise<void>;
+	close(): Promise<void>;
+}
+
+export function rig(options: { bin?: string } = {}): Rig {
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "oms-v2-pi-")));
+	const repo = join(home, "repo");
+	mkdirSync(join(home, "bin"));
+	mkdirSync(repo);
+	for (const name of ["codex", "claude", "agy", "kiro-cli", "pi"]) {
+		symlinkSync(join(root, "tests/fake/provider.sh"), join(home, "bin", name));
+	}
+	writeFileSync(join(repo, "a.txt"), "hello\n");
+	const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+	git("init", "-q");
+	git("add", ".");
+	git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "i");
+
+	const env = { ...process.env };
+	for (const key of Object.keys(env)) if (key.startsWith("XDG_") || key.startsWith("OMS_V2")) delete process.env[key];
+	process.env.HOME = home;
+	process.env.PATH = `${join(home, "bin")}:/usr/bin:/bin`;
+	process.env.OMS_V2_BIN = options.bin ?? binary;
+
+	const handlers: Record<string, Any> = {};
+	const commands: Record<string, Any> = {};
+	const self: Rig = {
+		home,
+		repo,
+		tools: {},
+		messages: [],
+		notes: [],
+		status: [],
+		ctx: {
+			mode: "print",
+			cwd: repo,
+			model: { provider: "openai-codex", id: "gpt-9-sol" },
+			sessionManager: { getSessionId: () => "session-1" },
+			ui: {
+				setStatus: (_key: string, value?: string) => self.status.push(value),
+				notify: (note: string) => self.notes.push(note),
+			},
+		},
+		calls() {
+			try {
+				const lines = readFileSync(join(home, "calls"), "utf8").split("\n");
+				return lines.filter((l) => /^(codex exec|claude -p|agy --input|kiro-cli chat --v3|pi --mode)/.test(l));
+			} catch {
+				return [];
+			}
+		},
+		tool: (name, params, signal, onUpdate) => self.tools[name].execute("call", params, signal, onUpdate, self.ctx),
+		command: (args) => commands.oms.handler(args, self.ctx),
+		emit: async (event, data = {}) => handlers[event]?.(data, self.ctx),
+		async close() {
+			await self.emit("session_shutdown");
+			process.env = env;
+			rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+		},
+	};
+	oms({
+		registerTool: (tool: Any) => {
+			self.tools[tool.name] = tool;
+		},
+		registerCommand: (name: string, command: Any) => {
+			commands[name] = command;
+		},
+		registerShortcut: () => {},
+		on: (event: string, handler: Any) => {
+			handlers[event] = handler;
+		},
+		sendMessage: (message: Any, options: Any) => self.messages.push({ message, options }),
+	} as unknown as ExtensionAPI);
+	void self.emit("session_start");
+	return self;
+}
+
+export async function until(what: string, test: () => boolean): Promise<void> {
+	const end = Date.now() + 15_000;
+	while (!test()) {
+		if (Date.now() > end) throw new Error(`timed out: ${what}`);
+		await new Promise((r) => setTimeout(r, 20));
+	}
+}

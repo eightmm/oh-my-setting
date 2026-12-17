@@ -1,0 +1,172 @@
+// One lazily started `oms-v2 serve` child. If it is missing or dies, calls fail
+// with a message and the next call starts a new one; Pi itself is unaffected.
+import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { type Methods, type Notice, PROTOCOL_VERSION } from "./protocol.ts";
+
+const MAX_BUFFER = 32 * 1024 * 1024;
+const HELLO_TIMEOUT = 15_000;
+
+export class CoreError extends Error {
+	readonly kind: string;
+	constructor(message: string, kind: string) {
+		super(message);
+		this.kind = kind;
+	}
+}
+
+interface Pending {
+	resolve(value: unknown): void;
+	reject(error: Error): void;
+}
+
+interface Connection {
+	child: ChildProcessWithoutNullStreams;
+	pending: Map<number, Pending>;
+	ended: Promise<void>;
+}
+
+export interface CoreOptions {
+	command?: string;
+	onNotice(notice: Notice): void;
+	/** The child ended although nobody closed it. */
+	onLost(reason: string): void;
+}
+
+export function findCore(): string {
+	if (process.env.OMS_V2_BIN) return process.env.OMS_V2_BIN;
+	const installed = join(homedir(), ".local", "bin", "oms-v2");
+	return existsSync(installed) ? installed : "oms-v2";
+}
+
+export class Core {
+	private readonly options: CoreOptions;
+	private connecting: Promise<Connection> | undefined;
+	private next = 1;
+	private closed = false;
+
+	constructor(options: CoreOptions) {
+		this.options = options;
+	}
+
+	get started(): boolean {
+		return this.connecting !== undefined;
+	}
+
+	async call<M extends keyof Methods>(method: M, params: Methods[M][0]): Promise<Methods[M][1]> {
+		if (this.closed) throw new CoreError("the session is closing", "cancelled");
+		this.connecting ??= this.connect();
+		const connection = await this.connecting;
+		return (await this.send(connection, method, params)) as Methods[M][1];
+	}
+
+	/** Ends the child, which cancels its workers. It finishes that on its own. */
+	async close(): Promise<void> {
+		this.closed = true;
+		const connection = await this.connecting?.catch(() => undefined);
+		if (!connection) return;
+		connection.child.stdin.end();
+		const patience = new Promise<void>((resolve) => setTimeout(resolve, 1500).unref());
+		await Promise.race([connection.ended, patience]);
+		connection.child.unref();
+	}
+
+	private send(connection: Connection, method: string, params: unknown): Promise<unknown> {
+		const id = this.next++;
+		return new Promise((resolve, reject) => {
+			connection.pending.set(id, { resolve, reject });
+			connection.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+		});
+	}
+
+	private async connect(): Promise<Connection> {
+		const command = this.options.command ?? findCore();
+		const child = spawn(command, ["serve"], { stdio: ["pipe", "pipe", "pipe"] });
+		const pending = new Map<number, Pending>();
+		let stderr = "";
+		let ready = false;
+		child.stderr.setEncoding("utf8").on("data", (text: string) => {
+			stderr = (stderr + text).slice(-2000);
+		});
+		child.stdin.on("error", () => {}); // `close` reports the reason.
+		let end = (_reason: string) => {};
+		const ended = new Promise<void>((resolve) => {
+			end = (reason) => {
+				end = () => {}; // `error` and `close` can both fire, the first one counts.
+				resolve();
+				this.connecting = undefined;
+				const detail = stderr.trim() ? `${reason}: ${stderr.trim()}` : reason;
+				for (const waiter of pending.values()) waiter.reject(new CoreError(detail, "core_lost"));
+				pending.clear();
+				if (ready && !this.closed) this.options.onLost(detail);
+			};
+		});
+		child.on("error", (error: NodeJS.ErrnoException) =>
+			end(
+				error.code === "ENOENT"
+					? `OMS core not found (${command}). Install oms-v2 or set OMS_V2_BIN; Pi works without it`
+					: error.message,
+			),
+		);
+		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
+		readLines(child, (line) => this.receive(line, pending));
+		const connection = { child, pending, ended };
+		const hello = this.send(connection, "initialize", {
+			protocol_version: PROTOCOL_VERSION,
+			client: "oms-v2-pi",
+		});
+		let timer: NodeJS.Timeout | undefined;
+		try {
+			await Promise.race([
+				hello,
+				new Promise((_, reject) => {
+					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
+				}),
+			]);
+		} catch (error) {
+			end("the OMS core was not usable");
+			child.kill();
+			throw error;
+		} finally {
+			clearTimeout(timer);
+		}
+		ready = true;
+		return connection;
+	}
+
+	private receive(line: string, pending: Map<number, Pending>): void {
+		let row: { id?: number; method?: string; result?: unknown; error?: { message: string; data?: { kind?: string } } };
+		try {
+			row = JSON.parse(line);
+		} catch {
+			return; // Not protocol; a later reply still resolves.
+		}
+		if (row.method) {
+			this.options.onNotice(row as Notice);
+			return;
+		}
+		const waiter = pending.get(row.id ?? -1);
+		if (!waiter) return;
+		pending.delete(row.id as number);
+		if (row.error) waiter.reject(new CoreError(row.error.message, row.error.data?.kind ?? "protocol"));
+		else waiter.resolve(row.result);
+	}
+}
+
+function readLines(child: ChildProcessWithoutNullStreams, onLine: (line: string) => void): void {
+	const decoder = new StringDecoder("utf8");
+	let buffer = "";
+	child.stdout.on("data", (chunk: Buffer) => {
+		buffer += decoder.write(chunk);
+		// `readline` would also split on Unicode separators inside JSON strings.
+		for (let end = buffer.indexOf("\n"); end >= 0; end = buffer.indexOf("\n")) {
+			const line = buffer.slice(0, end);
+			buffer = buffer.slice(end + 1);
+			if (line) onLine(line);
+		}
+		if (buffer.length > MAX_BUFFER) child.kill();
+	});
+}

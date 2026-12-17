@@ -1,0 +1,305 @@
+// Pi tools, commands and status for the OMS V2 core. Nothing runs until a tool
+// or command needs it, and no policy is decided here.
+import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import { Core } from "./core.ts";
+import * as format from "./format.ts";
+import { Hub, TABS, type Tab } from "./hub.ts";
+import { ACTIONS, isLive, type Notice, PROFILES, type Run, VERDICTS } from "./protocol.ts";
+
+/** A plain JSON Schema enum, which every model provider accepts. */
+const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
+
+/** One page of a report or transcript for the model. */
+const PAGE = 24_000;
+
+const text = (body: string, run?: Run): AgentToolResult<{ run?: Run }> => ({
+	content: [{ type: "text", text: body }],
+	details: run ? { run } : {},
+});
+
+export default function oms(pi: ExtensionAPI): void {
+	const live = new Map<string, Run>();
+	/** Runs whose end is reported by a message, removed when that is sent. */
+	const background = new Map<string, "result" | "advice">();
+	/** The latest ended runs: a quick one can end before its start is handled. */
+	const ended = new Map<string, Run>();
+	const progress = new Map<string, (activity: string) => void>();
+	let context: ExtensionContext | undefined;
+	let hub: Hub | undefined;
+	let advisor = { on: false, edited: false, prompt: "" };
+
+	const core = new Core({ onNotice: receive, onLost: lost });
+
+	function refresh(): void {
+		context?.ui.setStatus("oms", format.footer([...live.values()]));
+		void hub?.load();
+	}
+
+	function receive(notice: Notice): void {
+		if (notice.method === "agent.progress") {
+			const { id, activity } = notice.params;
+			const run = live.get(id);
+			if (run) run.activity = activity;
+			progress.get(id)?.(format.clean(activity));
+			// The hub has its own clock while something runs.
+			context?.ui.setStatus("oms", format.footer([...live.values()]));
+			return;
+		}
+		const { run } = notice.params;
+		if (isLive(run)) live.set(run.id, run);
+		else {
+			live.delete(run.id);
+			ended.set(run.id, run);
+			const [oldest] = ended.keys();
+			if (ended.size > 50 && oldest) ended.delete(oldest);
+			deliver(run);
+		}
+		refresh();
+	}
+
+	function announce(id: string, kind: "result" | "advice"): void {
+		background.set(id, kind);
+		const run = ended.get(id);
+		if (run) deliver(run);
+	}
+
+	function deliver(run: Run): void {
+		const kind = background.get(run.id);
+		if (!kind || !background.delete(run.id)) return;
+		if (kind === "advice") {
+			if (!run.findings.some((f) => f.severity !== "low")) return;
+			pi.sendMessage(message(run), { deliverAs: "nextTurn" });
+		} else if (run.status !== "cancelled") {
+			pi.sendMessage(message(run), { deliverAs: "steer", triggerTurn: true });
+		}
+	}
+
+	const message = (run: Run) => ({
+		customType: "oms-result",
+		content: format.report(run),
+		display: true,
+		details: { run },
+	});
+
+	function lost(reason: string): void {
+		context?.ui.notify(`${reason}. Running agents were stopped; the next call starts a new core.`, "warning");
+		for (const run of live.values()) {
+			const error = { kind: "interrupted", message: "the OMS core stopped" };
+			deliver({ ...run, status: "interrupted", error, finished_at: Date.now() / 1000 });
+		}
+		live.clear();
+		refresh();
+	}
+
+	const base = (ctx: ExtensionContext) => ({
+		cwd: ctx.cwd,
+		session: ctx.sessionManager.getSessionId(),
+		...(ctx.model ? { main_provider: `${ctx.model.provider}/${ctx.model.id}` } : {}),
+	});
+
+	pi.registerTool({
+		name: "oms_delegate",
+		label: "OMS agent",
+		description:
+			"Run another coding agent (codex, claude, agy, kiro, pi) on one bounded task and get its report. " +
+			"ask: second opinion. delegate: subtask. review: check the uncommitted diff. verify: test a claim. " +
+			"It sees only the task text and the working directory. Call it several times for parallel work.",
+		promptSnippet: "Get another model's review, opinion or parallel work",
+		promptGuidelines: [
+			"Use oms_delegate only when an independent view or parallel work is worth its cost; do small tasks yourself.",
+			"Treat oms_delegate reports as claims to check. A write run returns a patch; apply it only if you agree.",
+		],
+		parameters: Type.Object({
+			action: choice(ACTIONS),
+			task: Type.String({ description: "Goal, relevant paths, constraints and what to report" }),
+			provider: Type.Optional(Type.String({ description: "Omit to let OMS choose" })),
+			model: Type.Optional(Type.String({ description: "Needs provider" })),
+			effort: Type.Optional(Type.String()),
+			profile: Type.Optional(choice(PROFILES)),
+			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy and return a patch" })),
+			background: Type.Optional(Type.Boolean({ description: "Return now; the result arrives as a message" })),
+			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on" })),
+			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
+		}),
+		executionMode: "parallel",
+		async execute(_id, params, signal, onUpdate, ctx) {
+			const { write, background: detached, timeout_minutes, ...request } = params;
+			signal?.throwIfAborted();
+			const { run, duplicate } = await core.call("agent.run", {
+				...base(ctx),
+				...request,
+				...(write ? { mode: "write" as const } : {}),
+				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
+			});
+			if (detached) {
+				if (!duplicate) announce(run.id, "result");
+				const note = duplicate ? "An identical run is already working" : "Started";
+				return text(`${note}: ${run.id}. Go on with other work; its result will arrive as a message.`, run);
+			}
+			const cancel = () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
+			signal?.addEventListener("abort", cancel, { once: true });
+			if (signal?.aborted) cancel();
+			progress.set(run.id, (activity) => onUpdate?.(text(activity, run)));
+			try {
+				const { run: done } = await core.call("agent.wait", { id: run.id });
+				return text(format.report(done), done);
+			} finally {
+				progress.delete(run.id);
+				signal?.removeEventListener("abort", cancel);
+			}
+		},
+		renderCall: (args, theme) => {
+			const target = [args.provider, args.model, args.effort].filter(Boolean).join(" ") || "auto";
+			const task = format.clean(args.task ?? "").split("\n", 1)[0] ?? "";
+			return new Text(`${theme.bold(`oms ${args.action ?? ""}`)} ${target} ${theme.fg("muted", task)}`, 0, 0);
+		},
+		renderResult: (result, { expanded }) => {
+			const [part] = result.content;
+			const lines = (part?.type === "text" ? part.text : "").split("\n");
+			const shown = expanded ? lines : lines.slice(0, 6);
+			return new Text(shown.join("\n") + (lines.length > shown.length ? "\n…" : ""), 0, 0);
+		},
+	});
+
+	pi.registerTool({
+		name: "oms_agents",
+		label: "OMS agents",
+		description: "List this session's agent runs, or the available providers with models and remaining quota.",
+		parameters: Type.Object({ providers: Type.Optional(Type.Boolean()) }),
+		async execute(_id, params, _signal, _onUpdate, ctx) {
+			if (params.providers) {
+				const { providers } = await core.call("providers.list", {});
+				return text(providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n"));
+			}
+			const { runs } = await core.call("agent.list", { session: base(ctx).session, limit: 30 });
+			return text(runs.map(format.line).join("\n") || "No agent runs in this session.");
+		},
+	});
+
+	pi.registerTool({
+		name: "oms_result",
+		label: "OMS result",
+		description: "Read a run's full report, transcript or patch path, and optionally record what you decided about it.",
+		parameters: Type.Object({
+			id: Type.String(),
+			transcript: Type.Optional(Type.Boolean()),
+			offset: Type.Optional(Type.Number({ minimum: 0, description: "Characters of the report to skip" })),
+			verdict: Type.Optional(choice(VERDICTS)),
+		}),
+		async execute(_id, { id, transcript, offset = 0, verdict }) {
+			if (verdict) await core.call("agent.verdict", { id, verdict });
+			if (transcript) return text(format.clean((await core.call("agent.output", { id })).text).slice(-PAGE));
+			const { run, text: full } = await core.call("agent.result", { id });
+			const body = format.clean(full || run.summary);
+			const rest = body.length - offset - PAGE;
+			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${offset + PAGE}]` : "";
+			return text(`${format.report({ ...run, summary: "" })}\n${body.slice(offset, offset + PAGE)}${more}`, run);
+		},
+	});
+
+	pi.registerTool({
+		name: "oms_cancel",
+		label: "OMS cancel",
+		description: "Stop a running agent.",
+		parameters: Type.Object({ id: Type.String() }),
+		async execute(_id, { id }) {
+			const { run } = await core.call("agent.cancel", { id });
+			return text(isLive(run) ? `Cancelling ${id}.` : `${id} had already ended: ${run.status}.`);
+		},
+	});
+
+	async function open(ctx: ExtensionContext, tab: Tab): Promise<void> {
+		context = ctx;
+		if (ctx.mode !== "tui") {
+			const { session } = base(ctx);
+			const body =
+				tab === "agents"
+					? (await core.call("agent.list", { session, limit: 30 })).runs.map(format.line)
+					: (await core.call("providers.list", {})).providers.map((p) =>
+							tab === "models" ? format.models(p) : format.provider(p, true),
+						);
+			ctx.ui.notify(body.join("\n") || "No agents in this session yet.", "info");
+			return;
+		}
+		await ctx.ui.custom<void>(
+			(tui, theme, _keys, done) => {
+				hub = new Hub(
+					{
+						core,
+						theme,
+						session: ctx.sessionManager.getSessionId(),
+						rows: () => tui.terminal.rows,
+						redraw: () => tui.requestRender(),
+						done: () => done(),
+					},
+					tab,
+				);
+				return hub;
+			},
+			{ overlay: true, overlayOptions: { width: "90%", maxHeight: "90%", anchor: "center" } },
+		);
+		hub = undefined;
+	}
+
+	pi.registerCommand("oms", {
+		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, advisor on|off",
+		getArgumentCompletions: (prefix) =>
+			["agents", "quota", "models", "doctor", "cancel", "advisor on", "advisor off"]
+				.filter((value) => value.startsWith(prefix))
+				.map((value) => ({ value, label: value })),
+		async handler(args, ctx) {
+			const [verb = "agents", value] = args.trim().split(/\s+/).filter(Boolean);
+			try {
+				if (verb === "cancel" && value) {
+					await core.call("agent.cancel", { id: value });
+				} else if (verb === "advisor" && (value === "on" || value === "off")) {
+					advisor = { on: value === "on", edited: false, prompt: "" };
+					ctx.ui.notify(
+						advisor.on
+							? "Advisor on: after each turn that edits files, another model reviews the diff on its subscription."
+							: "Advisor off.",
+						"info",
+					);
+				} else {
+					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
+					if (TABS.includes(tab as Tab)) await open(ctx, tab as Tab);
+					else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, advisor on|off`, "warning");
+				}
+			} catch (error) {
+				ctx.ui.notify((error as Error).message, "error");
+			}
+		},
+	});
+
+	pi.registerShortcut("alt+a", {
+		description: "Open the OMS Agent Hub",
+		handler: (ctx) => open(ctx, "agents").catch((error: Error) => ctx.ui.notify(error.message, "error")),
+	});
+
+	pi.on("session_start", (_event, ctx) => {
+		context = ctx;
+	});
+	pi.on("before_agent_start", (event) => {
+		if (advisor.on && event.messageType !== "custom") advisor.prompt = event.prompt;
+	});
+	pi.on("tool_result", (event) => {
+		if (advisor.on && !event.isError && (event.toolName === "edit" || event.toolName === "write")) advisor.edited = true;
+	});
+	pi.on("agent_settled", async (_event, ctx) => {
+		if (!advisor.on || !advisor.edited) return;
+		advisor.edited = false;
+		try {
+			const task = `Review the uncommitted changes made for this request. Report only defects that matter.\n\n${advisor.prompt}`;
+			const { run, duplicate } = await core.call("agent.run", { ...base(ctx), action: "review", task });
+			if (!duplicate) announce(run.id, "advice");
+		} catch (error) {
+			ctx.ui.notify(`Advisor: ${(error as Error).message}`, "warning");
+		}
+	});
+	pi.on("session_shutdown", async () => {
+		context = undefined;
+		await core.close();
+	});
+}
