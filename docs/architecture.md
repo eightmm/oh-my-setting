@@ -134,6 +134,30 @@ size of the whole window whether it stands beside Pi or above it; a new window s
 the running pane, a size the user gave it stays until then. Closing it changes nothing for Pi.
 Automatic panes open only in the tmux server `oms-v2` made, never in yours.
 
+## Sessions
+
+`oms-v2` keeps Pi in a tmux server of its own, so options it sets do not reach yours.
+tmux already does what several devices need: it keeps the program when a connection
+drops, hands the keys of all terminals to one program in order, and sizes the window for
+the last one used. So there is no server, port or database of OMS for this.
+
+A session is made detached and then entered: attached, nested when you are in a tmux of
+your own, or switched to inside ours. So none runs where the next device cannot find it.
+tmux itself stores what it belongs to, as options of the session: the device and inode of
+the directory, the account, and the pane of the program. A renamed session or directory is
+therefore still found, and a directory that was deleted and made again is a new place. The
+session names are unique, and that settles who was first when two terminals start one at
+the same moment. Where Pi ended and only a shell of yours is left, the next start makes a
+new session beside it. Sessions of earlier versions are found by name and path,
+which tmux 3.0 does not tell.
+Only `--takeover` detaches a terminal.
+
+tmux gives every pane a systemd scope, and systemd by default ends a whole scope when the
+kernel kills one process in it for lack of memory. So inside tmux Pi starts in a scope of
+its own with `OOMPolicy=continue`: a build or training that takes too much ends alone, and
+the agent sees it fail. Nothing changes outside tmux (`tmux = false`), without systemd, or
+where a limit of your own ends Pi itself.
+
 ## GitHub
 
 `github.rs` asks one question through your own `gh`, which keeps the login to itself:

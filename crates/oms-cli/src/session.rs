@@ -1,6 +1,7 @@
 //! Programs for the user's own terminal: Pi with the extension, or a provider's
-//! CLI on one account. Inside tmux, so that closing the terminal ends nothing.
-use clap::CommandFactory;
+//! CLI on one account. Inside tmux, so that closing the terminal ends nothing and
+//! every device that logs in here reaches the same one.
+use clap::{Args, CommandFactory};
 use oms_core::{
     billing,
     config::{Config, Paths},
@@ -10,10 +11,42 @@ use oms_core::{
 use std::{
     ffi::{OsStr, OsString},
     io::IsTerminal,
-    os::unix::{ffi::OsStrExt, process::CommandExt},
+    os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
     path::Path,
     process::{Command, Stdio},
 };
+
+/// Which session to open. Without any of these: the one of this directory, also
+/// while another terminal shows it, or a new one if there is none.
+#[derive(Args, Default)]
+pub struct Open {
+    /// Start another session beside the one of this directory.
+    #[arg(long, conflicts_with_all = ["session", "view", "takeover"])]
+    new: bool,
+    /// Open this session, wherever you are; `oms-v2 sessions` lists them.
+    #[arg(long, value_name = "NAME")]
+    session: Option<String>,
+    /// Only look: keys do nothing there, and the size of this terminal changes nothing
+    /// (except with tmux 3.0).
+    #[arg(long, conflicts_with = "takeover")]
+    view: bool,
+    /// Detach every other terminal from it.
+    #[arg(long)]
+    takeover: bool,
+    /// How OMS starts itself in the session it made.
+    #[arg(long, hide = true)]
+    inside: bool,
+}
+
+impl Open {
+    /// Whether it has to exist already.
+    fn existing(&self) -> bool {
+        self.session.is_some() || self.view || self.takeover
+    }
+    pub fn given(&self) -> bool {
+        self.new || self.existing()
+    }
+}
 
 fn on_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
@@ -25,18 +58,20 @@ pub fn can_ask() -> bool {
 }
 
 /// Becomes Pi, so it returns only when that fails.
-pub fn pi() -> Failure {
+pub fn pi(open: &Open) -> Failure {
     // Off a terminal Pi would take its input as a prompt and call a model.
     if !on_terminal() {
         return Failure::invalid(crate::Cli::command().render_help().to_string());
     }
     let start = || {
         let paths = Paths::from_env()?;
-        let mut pi = Command::new("pi");
-        pi.arg("-e").arg(extension(&paths)?);
         // A broken config must not keep Pi closed; the first agent reports it.
         let wanted = Config::load(&paths).map_or(true, |cfg| cfg.tmux);
-        Ok(become_kept(wanted, "", &[], pi))
+        become_kept(wanted, open, "", &["--inside"], || {
+            let mut pi = Command::new("pi");
+            pi.arg("-e").arg(extension(&paths)?);
+            Ok(pi)
+        })
     };
     start().unwrap_or_else(|e| e)
 }
@@ -53,45 +88,49 @@ fn extension(paths: &Paths) -> Result<std::path::PathBuf> {
 }
 
 /// Becomes the CLI of an account, logged in as that account.
-pub fn account(id: &str, args: &[OsString]) -> Failure {
+pub fn account(id: &str, open: &Open, args: &[OsString]) -> Failure {
     let start = || {
         let paths = Paths::from_env()?;
         let cfg = Config::load(&paths)?;
         let login = cfg.login(id)?;
-        let program = login.kind.find(&cfg);
-        let program = program.ok_or_else(|| Failure::invalid(format!("{id} is not installed")))?;
-        let mut cli = Command::new(program);
-        for (name, _) in std::env::vars_os() {
-            if name
-                .to_str()
-                .is_some_and(|n| billing::overrides_login(&cfg, &login, n))
-            {
-                cli.env_remove(name);
+        let alone = args.is_empty() && on_terminal();
+        let cli = || {
+            let program = login.kind.find(&cfg);
+            let program =
+                program.ok_or_else(|| Failure::invalid(format!("{id} is not installed")))?;
+            let mut cli = Command::new(program);
+            for (name, _) in std::env::vars_os() {
+                if name
+                    .to_str()
+                    .is_some_and(|n| billing::overrides_login(&cfg, &login, n))
+                {
+                    cli.env_remove(name);
+                }
             }
-        }
-        if let Some(key) = &login.account.key_env
-            && std::env::var_os(key).is_none_or(|v| v.is_empty())
-        {
-            return Err(Failure::invalid(format!("{id}: {key} is not set")));
-        }
-        if (login.account.key_env.is_some() || login.account.metered)
-            && cfg.billing.require_paid_confirmation
-            && !can_ask()
-        {
-            return Err(Failure::new(
-                FailureKind::BillingBlocked,
-                format!("{id} is paid per use, so its CLI opens only on the user's own terminal"),
-            ));
-        }
-        cli.envs(billing::login_env(&login, |name| std::env::var(name).ok()));
-        cli.args(args);
-        if !args.is_empty() || !on_terminal() {
-            return Ok(failed(&mut cli));
-        }
-        if login.kind == Kind::Pi {
-            cli.arg("-e").arg(extension(&paths)?);
-        }
-        Ok(become_kept(cfg.tmux, id, &["cli", id], cli))
+            if let Some(key) = &login.account.key_env
+                && std::env::var_os(key).is_none_or(|v| v.is_empty())
+            {
+                return Err(Failure::invalid(format!("{id}: {key} is not set")));
+            }
+            if (login.account.key_env.is_some() || login.account.metered)
+                && cfg.billing.require_paid_confirmation
+                && !can_ask()
+            {
+                return Err(Failure::new(
+                    FailureKind::BillingBlocked,
+                    format!(
+                        "{id} is paid per use, so its CLI opens only on the user's own terminal"
+                    ),
+                ));
+            }
+            cli.envs(billing::login_env(&login, |name| std::env::var(name).ok()));
+            cli.args(args);
+            if alone && login.kind == Kind::Pi {
+                cli.arg("-e").arg(extension(&paths)?);
+            }
+            Ok(cli)
+        };
+        become_kept(cfg.tmux && alone, open, id, &["cli", "--inside", id], cli)
     };
     start().unwrap_or_else(|e| e)
 }
@@ -102,64 +141,70 @@ fn failed(command: &mut Command) -> Failure {
     Failure::invalid(format!("cannot start {name}: {e}"))
 }
 
-/// Becomes `direct`, or a tmux session in which this binary, started with
-/// `args`, does the same. One session per directory and account is picked up
-/// again if no terminal shows it.
-fn become_kept(wanted: bool, label: &str, args: &[&str], mut direct: Command) -> Failure {
-    let inside = std::env::var_os("TMUX").is_some();
-    let found = || {
-        let mut look = Command::new("tmux");
-        look.arg("-V").stdout(Stdio::null()).stderr(Stdio::null());
-        look.status().is_ok_and(|s| s.success())
-    };
-    let (Ok(cwd), Ok(me)) = (std::env::current_dir(), std::env::current_exe()) else {
-        return failed(&mut direct);
-    };
-    // Its error would vanish together with the session.
-    if !wanted || inside || !on_path(direct.get_program()) || !found() {
-        return failed(&mut direct);
+/// Becomes the program, or a terminal of the tmux session in which this binary, started
+/// with `args`, does that. One per directory and account: a second program on the same
+/// files is never what opening it again means. `program` also checks what only a start
+/// needs, and here, because inside its error would vanish together with the session.
+fn become_kept(
+    wanted: bool,
+    open: &Open,
+    label: &str,
+    args: &[&str],
+    program: impl Fn() -> Result<Command>,
+) -> Result<Failure> {
+    let refuse = |text: &str| Err(Failure::invalid(text));
+    if open.inside {
+        return Ok(failed(&mut apart(program()?)));
     }
-    let name = name(&cwd, label);
-    let sessions = tmux()
-        .args(["list-sessions", "-F"])
-        .arg("#{session_attached} #{session_name} #{session_path}")
-        .output();
-    let sessions = sessions.map(|o| o.stdout).unwrap_or_default();
-    let (free, taken) = pick(&String::from_utf8_lossy(&sessions), &name, &cwd);
-    if let Some(session) = free {
-        return failed(tmux().args(["attach-session", "-t", &format!("={session}")]));
+    if !wanted || !has_tmux() {
+        if open.existing() {
+            return refuse("sessions need a terminal and tmux, and `tmux = false` turns them off");
+        }
+        return Ok(failed(&mut program()?));
     }
-    let name = (1..)
-        .map(|n| {
-            if n == 1 {
-                name.clone()
-            } else {
-                format!("{name}+{n}")
-            }
-        })
-        .find(|n| !taken.contains(n))
-        .expect("a free number exists");
-    // A running server would hand out the environment it was started with. Only
-    // names are given here; tmux takes the values from this process.
-    let env: Vec<_> = std::env::vars_os()
-        .filter_map(|(name, _)| name.into_string().ok())
-        .filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        .filter(|n| !matches!(n.as_str(), "_" | "PWD" | "OLDPWD" | "SHLVL" | "TERM"))
-        .collect();
-    let shell: Vec<_> = std::iter::once(me.as_os_str())
-        .chain(args.iter().map(OsStr::new))
-        .map(quoted)
-        .collect();
-    let mut new = tmux();
-    new.args(["start-server", ";", "set-option", "-g"])
-        .args(["update-environment", &env.join(" "), ";"])
-        // For keys such as Shift+Enter; older versions do not know these.
-        .args(["set-option", "-gq", "extended-keys", "on", ";"])
-        .args(["set-option", "-gq", "extended-keys-format", "csi-u", ";"])
-        .args(["new-session", "-s", &name, "-c"])
-        .arg(&cwd)
-        .arg(shell.join(OsStr::new(" ")));
-    failed(&mut new)
+    if open.view && in_our_tmux() {
+        return refuse(
+            "--view would make this terminal read-only for every session; use it on one outside",
+        );
+    }
+    let here = Here::find(label);
+    if here.is_none() && open.session.is_none() {
+        return refuse(
+            "this directory does not exist any more; `oms-v2 --session NAME` needs none",
+        );
+    }
+    // Another terminal may be doing the same right now; the name decides who was first.
+    for _ in 0..10 {
+        let sessions = sessions();
+        let found = match (&open.session, &here) {
+            (Some(name), _) => sessions.iter().find(|s| s.name == *name),
+            (None, Some(here)) if !open.new => here.pick(&sessions, open.existing()),
+            _ => None,
+        };
+        if let Some(session) = found {
+            return Ok(failed(&mut enter(&session.id, open)));
+        }
+        let (Some(here), false) = (&here, open.existing()) else {
+            let what = open.session.as_deref().unwrap_or("for this directory");
+            return refuse(&format!("no session {what}; `oms-v2 sessions` lists them"));
+        };
+        let mut program = program()?;
+        if !on_path(program.get_program()) {
+            return Ok(failed(&mut program));
+        }
+        let taken = |name: &str| sessions.iter().any(|s| s.name == name);
+        let mut more = (2..).map(|n| format!("{}+{n}", here.name));
+        let mut name = here.name.clone();
+        while taken(&name) {
+            name = more.next().expect("a free number exists");
+        }
+        match here.create(&name, args) {
+            Ok(id) => return Ok(failed(&mut enter(&id, open))),
+            Err(_) if self::sessions().iter().any(|s| s.name == name) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    refuse("other terminals keep opening sessions of this name; try again")
 }
 
 /// A server of its own: options set here do not reach the user's sessions.
@@ -169,10 +214,161 @@ fn tmux() -> Command {
     tmux
 }
 
+/// What it answers. `-u` because it writes `_` for letters a plain locale does not know.
+fn ask(args: &[&str]) -> String {
+    let out = tmux().arg("-u").args(args).output();
+    out.map(|o| text(&o.stdout)).unwrap_or_default()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn in_our_tmux() -> bool {
+    std::env::var("TMUX").is_ok_and(|t| t.contains("/oms-v2,"))
+}
+
+/// tmux gives each pane a systemd scope, and systemd ends a whole scope when the
+/// kernel kills one process in it for lack of memory: one greedy build or training
+/// would take Pi and every agent along. In a scope that goes on only that one ends.
+/// Where systemd is missing, or too old to do that, this changes nothing.
+fn apart(direct: Command) -> Command {
+    let scope = || {
+        let mut scope = Command::new("systemd-run");
+        scope.args(["--user", "--scope", "--quiet", "--collect"]);
+        scope.args(["--property=OOMPolicy=continue", "--"]);
+        scope
+    };
+    // tmux starts a program first and moves it into that scope after, which would take it
+    // back out of this one. It answers nothing until it has done that.
+    ask(&["list-sessions"]);
+    let mut probe = scope();
+    probe.arg("true").stdin(Stdio::null());
+    probe.stdout(Stdio::null()).stderr(Stdio::null());
+    if !probe.status().is_ok_and(|s| s.success()) {
+        return direct;
+    }
+    let mut kept = scope();
+    kept.arg(direct.get_program()).args(direct.get_args());
+    for (name, value) in direct.get_envs() {
+        match value {
+            Some(value) => kept.env(name, value),
+            None => kept.env_remove(name),
+        };
+    }
+    kept
+}
+
+fn has_tmux() -> bool {
+    let mut look = Command::new("tmux");
+    look.arg("-V").stdout(Stdio::null()).stderr(Stdio::null());
+    look.status().is_ok_and(|s| s.success())
+}
+
 fn on_path(program: &OsStr) -> bool {
     let path = std::env::var_os("PATH").unwrap_or_default();
     Path::new(program).is_absolute()
         || std::env::split_paths(&path).any(|dir| dir.join(program).is_file())
+}
+
+/// Where a session belongs.
+struct Here {
+    cwd: std::path::PathBuf,
+    /// The directory itself and the account. Its number stays with it when it is renamed,
+    /// and no other gets that while a program works in it.
+    place: String,
+    name: String,
+}
+
+impl Here {
+    fn find(label: &str) -> Option<Self> {
+        let cwd = std::env::current_dir().ok()?;
+        let at = std::fs::metadata(&cwd).ok()?;
+        Some(Self {
+            place: format!("{}:{}:{label}", at.dev(), at.ino()),
+            name: name(&cwd, label),
+            cwd,
+        })
+    }
+
+    /// The last used session of this place, and one with nothing but the user's shells left
+    /// only if `ended`. Versions before this one stored no place: there name and path count.
+    fn pick<'a>(&self, sessions: &'a [Session], ended: bool) -> Option<&'a Session> {
+        let numbered = |rest: &str| rest.is_empty() || rest.starts_with('+');
+        let here = |s: &&Session| {
+            if s.place.is_empty() {
+                s.name.strip_prefix(&*self.name).is_some_and(numbered)
+                    && Path::new(&s.directory) == self.cwd
+            } else {
+                s.place == self.place
+            }
+        };
+        let mine = sessions.iter().filter(here);
+        mine.filter(|s| ended || !s.ended).min_by_key(|s| s.ended)
+    }
+
+    /// Starts this binary with `args` in a new session and returns tmux's id of it.
+    fn create(&self, name: &str, args: &[&str]) -> Result<String> {
+        let wrong = |e: String| Failure::invalid(format!("cannot start a session: {e}"));
+        let me = std::env::current_exe().map_err(|e| wrong(e.to_string()))?;
+        // Only for the list. A `;` at the end of an argument would end the command.
+        let mut directory = self.cwd.clone().into_os_string().into_encoded_bytes();
+        if directory.last() == Some(&b';') {
+            directory.insert(directory.len() - 1, b'\\');
+        }
+        let target = format!("={name}:");
+        let mut new = tmux();
+        new.args(["start-server", ";", "set-option", "-g"])
+            .args(["update-environment", &environment(), ";"])
+            // For keys such as Shift+Enter; older versions do not know these.
+            .args(["set-option", "-gq", "extended-keys", "on", ";"])
+            .args(["set-option", "-gq", "extended-keys-format", "csi-u", ";"])
+            // The directory is that of this process: `-c` would expand a `#` in it.
+            .args(["new-session", "-dP", "-F", "#{session_id}", "-s", name]);
+        // Some terminals do not tell it.
+        if let Ok(size) = rustix::termios::tcgetwinsize(std::io::stdout())
+            && size.ws_col > 0
+            && size.ws_row > 0
+        {
+            new.args(["-x", &size.ws_col.to_string()]);
+            new.args(["-y", &size.ws_row.to_string()]);
+        }
+        new.arg(me).args(args);
+        new.args([";", "set-option", "-t", &target, "@oms-place", &self.place]);
+        new.args([";", "set-option", "-t", &target, "@oms-dir"]);
+        new.arg(OsStr::from_bytes(&directory));
+        new.args([";", "set-option", "-Ft", &target, "@oms-pane", "#{pane_id}"]);
+        let out = new.output().map_err(|e| wrong(e.to_string()))?;
+        let (id, said) = (text(&out.stdout), text(&out.stderr));
+        // With an id the program runs, so it must be seen whatever went wrong after that.
+        if id.is_empty() {
+            Err(wrong(said.trim().into()))
+        } else {
+            Ok(id.trim().into())
+        }
+    }
+}
+
+/// The names tmux takes over from this process. The server would hand out those it was
+/// started with, so they are named too: what is not set here is then unset there.
+fn environment() -> String {
+    let server = ask(&["show-environment", "-g"]);
+    let server = server.lines().filter_map(|l| Some(l.split_once('=')?.0));
+    let mut names: Vec<_> = std::env::vars_os()
+        .filter_map(|(name, _)| name.into_string().ok())
+        .chain(server.map(Into::into))
+        .filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|n| !matches!(n.as_str(), "_" | "PWD" | "OLDPWD" | "SHLVL" | "TERM"))
+        .collect();
+    // tmux refuses a command of 16 KiB. The longest names are those that programs make up.
+    names.sort_by_key(|n| (n.len(), n.clone()));
+    names.dedup();
+    let mut size = 0;
+    names.retain(|n| {
+        size += n.len() + 1;
+        size < 10_000
+    });
+    names.join(" ")
 }
 
 /// tmux reads `.` and `:` in a target as separators.
@@ -192,39 +388,74 @@ fn name(cwd: &Path, label: &str) -> String {
     name
 }
 
-/// From tmux's list: a session of this name and directory that no terminal
-/// shows, and all names in use.
-fn pick(list: &str, name: &str, cwd: &Path) -> (Option<String>, Vec<String>) {
-    let (mut free, mut taken) = (None, Vec::new());
-    for line in list.lines() {
-        let mut parts = line.splitn(3, ' ');
-        let (Some(attached), Some(session), Some(path)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
-        taken.push(session.to_string());
-        let same = session == name
-            || session
-                .strip_prefix(name)
-                .is_some_and(|rest| rest.starts_with('+'));
-        if same && attached == "0" && Path::new(path) == cwd && free.is_none() {
-            free = Some(session.into());
-        }
-    }
-    (free, taken)
+pub struct Session {
+    /// tmux's own, which a new name does not change.
+    id: String,
+    place: String,
+    /// The program is gone, and only what the user opened beside it is left.
+    ended: bool,
+    pub name: String,
+    pub directory: String,
+    /// Terminals that show it now.
+    pub terminals: u32,
+    /// When somebody last typed there.
+    pub used_at: i64,
 }
 
-fn quoted(word: &OsStr) -> OsString {
-    let mut out = vec![b'\''];
-    for &b in word.as_bytes() {
-        match b {
-            b'\'' => out.extend(b"'\\''"),
-            b => out.push(b),
+/// All sessions of this user, the last used first.
+pub fn sessions() -> Vec<Session> {
+    // Free text comes last: a name may hold spaces, but no colon.
+    parse(&ask(&[
+        "list-sessions",
+        "-F",
+        "#{session_id} #{session_attached} #{session_activity} #{@oms-place} #{@oms-pane} \
+         #{W:#{P:[#{pane_id}]}} #{session_name}:#{?@oms-dir,#{@oms-dir},#{session_path}}",
+    ]))
+}
+
+fn parse(list: &str) -> Vec<Session> {
+    let row = |line: &str| {
+        let mut parts = line.splitn(7, ' ');
+        let mut next = || parts.next();
+        let (id, terminals, used_at) = (next()?, next()?, next()?);
+        let (place, pane, panes) = (next()?, next()?, next()?);
+        let (name, directory) = next()?.split_once(':')?;
+        Some(Session {
+            id: id.into(),
+            place: place.into(),
+            ended: !pane.is_empty() && !panes.contains(&format!("[{pane}]")),
+            name: name.into(),
+            directory: directory.into(),
+            terminals: terminals.parse().ok()?,
+            used_at: used_at.parse().ok()?,
+        })
+    };
+    let mut all: Vec<_> = list.lines().filter_map(row).collect();
+    all.sort_by_key(|s| std::cmp::Reverse(s.used_at));
+    all
+}
+
+/// tmux gives a window the size of the terminal that was typed in last, and hands
+/// the keys of all terminals to the one program, in order.
+fn enter(id: &str, open: &Open) -> Command {
+    let mut tmux = tmux();
+    if in_our_tmux() {
+        if open.takeover {
+            let this = ask(&["display-message", "-p", "#{client_name}"]);
+            let all = ask(&["list-clients", "-t", id, "-F", "#{client_name}"]);
+            for other in all.lines().filter(|c| *c != this.trim()) {
+                tmux.args(["detach-client", "-t", other, ";"]);
+            }
         }
+        tmux.args(["switch-client", "-t", id]);
+    } else {
+        // In the user's own tmux this is one inside the other, rather than a second Pi.
+        tmux.env_remove("TMUX");
+        tmux.args(["attach-session", "-t", id]);
+        tmux.args(open.takeover.then_some("-d"));
+        tmux.args(open.view.then_some("-r"));
     }
-    out.push(b'\'');
-    OsStr::from_bytes(&out).into()
+    tmux
 }
 
 #[cfg(test)]
@@ -232,18 +463,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_hidden_session_of_this_directory_and_account_is_picked_up() {
-        let list = "1 app /w/app\n0 app+2 /w/app\n0 app@codex-work /w/app\n0 app+3 /w/app\n";
-        let at = |name: &str, dir: &str| pick(list, name, Path::new(dir)).0;
-        assert_eq!(at("app", "/w/app").as_deref(), Some("app+2"));
-        assert_eq!(
-            at("app@codex-work", "/w/app").as_deref(),
-            Some("app@codex-work")
-        );
-        // Another project with the same name, and one nobody started.
-        assert_eq!(at("app", "/other/app"), None);
-        assert_eq!(at("ap", "/w/app"), None);
+    fn the_last_used_session_of_this_directory_and_account_is_the_one() {
+        // Two without a place, as the version before this one made them, one of which a
+        // directory of the same name has, and one where only a shell is left.
+        let list = "$0 1 50   [%0] app:/w/app\n$1 0 99   [%1] app:/other/app\n\
+                    $2 0 70 1:5: %2 [%2][%9] my own name:/w/a b: c\n$3 0 60 1:5: %3 [%3] x:/w\n\
+                    $4 0 90 1:5: %4 [%7] app+2:/w/app\n$5 0 80 1:5:work %5 [%5] app@work:/w/app\n\
+                    $6 0 95 1:6: %6 [%6] app+3:/w/app\nnonsense\n";
+        let all = parse(list);
+        let at = |cwd: &str, place: &str, label: &str| {
+            let cwd = Path::new(cwd);
+            let (place, name) = (place.into(), name(cwd, label));
+            let cwd = cwd.into();
+            let here = Here { cwd, place, name };
+            here.pick(&all, true).map(|s| &*s.id)
+        };
+        assert_eq!(at("/w/renamed", "1:5:", ""), Some("$2"));
+        assert_eq!(at("/w/app", "1:5:work", "work"), Some("$5"));
+        assert_eq!(at("/w/app", "1:7:", ""), Some("$0"));
+        assert_eq!(at("/other/app", "1:8:", ""), Some("$1"));
+        assert_eq!(at("/w/ap", "1:9:", ""), None);
         assert_eq!(name(Path::new("/w/my.app:1"), "x"), "my-app-1@x");
-        assert_eq!(quoted(OsStr::new("a 'b'")), "'a '\\''b'\\'''");
     }
 }

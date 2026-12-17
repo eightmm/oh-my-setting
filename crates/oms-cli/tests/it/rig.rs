@@ -99,6 +99,8 @@ impl Rig {
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.home.join("bin").display()),
             )
+            // Never the sessions of whoever runs this.
+            .env("TMUX_TMPDIR", &self.home)
             .envs(self.env.iter().cloned())
             .current_dir(&self.repo);
         cmd

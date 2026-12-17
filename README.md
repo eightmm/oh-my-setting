@@ -21,10 +21,30 @@ oms-v2 doctor                  # logins, billing source, limits; calls no model
 oms-v2                         # opens Pi with OMS in it
 ```
 
-With tmux installed, Pi and its agents go on when the terminal closes: run
-`oms-v2` in the same directory to return, or leave yourself with `Ctrl-b d`. A
-reboot still ends them. `tmux = false` in the [settings](docs/providers.md#settings)
-turns this off; inside your own tmux Pi opens directly.
+With tmux installed, Pi and its agents go on when the terminal closes. `Ctrl-b d`
+leaves them yourself; a reboot still ends them. `tmux = false` in the
+[settings](docs/providers.md#settings) turns this off.
+
+### From your other devices
+
+Projects, logins and agents stay on the machine where OMS runs. From a laptop or a phone
+log in there with `ssh`; they need nothing of OMS.
+
+```bash
+oms-v2                  # in the project: the session that is open there, or a new one
+oms-v2 sessions         # all that are open, the last used first
+oms-v2 --session NAME   # one of them, from any directory
+oms-v2 --view           # only look; also with --session
+oms-v2 --takeover       # detach the other terminals from it
+oms-v2 --new            # another session beside it
+```
+
+Several terminals can show one session at once, also from inside another tmux. There is
+one Pi behind them, and OMS starts a second one in a directory only when you say `--new`.
+Its window has the size of the terminal you typed in last; with tmux 3.0, as in Ubuntu
+20.04, that of the smallest one, a viewer's included. Every directory is a place of its
+own: another Git worktree, and also a subdirectory of the project, has its own session.
+So does each account you open with `oms-v2 cli ACCOUNT`.
 
 `scripts/install.sh --uninstall` removes the command and the extension.
 
