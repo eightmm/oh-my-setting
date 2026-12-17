@@ -27,6 +27,55 @@ chmod +x "$home/stub/pi"
 TMUX=inside PATH=$home/stub:$PATH script -qec oms-v2 /dev/null </dev/null | grep -q "opened -e $home/.local/share/oms-v2/pi"
 refute env PATH="$home/stub:$PATH" oms-v2 </dev/null >/dev/null 2>&1
 
+# Packages, with a stand-in npm: the user's own stay untouched, ours are recorded.
+ln -s "$root/tests/fake/npm.sh" "$home/.local/bin/npm"
+settings=$home/.pi/agent/settings.json owned=$home/.local/state/oms-v2/packages
+installs() { grep -c '^npm install' "$home/calls" || true; }
+pi install npm:mine@1.0.0 >/dev/null
+pi install npm:pi-mobile@0.3.0 >/dev/null
+node -e 'const f=process.argv[1],j=require(f);j.keep="me";require("fs").writeFileSync(f,JSON.stringify(j))' "$settings"
+out=$(scripts/install.sh --with lsp --with mobile)
+grep -q '^lsp: installed npm:@ian-pascoe/pi-lsp@0.15.6$' <<<"$out"
+grep -q '^mobile: you already have npm:pi-mobile@0.3.0; left alone$' <<<"$out"
+[ "$(cat "$owned")" = npm:@ian-pascoe/pi-lsp@0.15.6 ]
+grep -q '"keep": "me"' "$settings"
+n=$(installs)
+grep -q '^lsp: already installed' < <(scripts/install.sh --with lsp)
+[ "$(installs)" = "$n" ]
+grep -q 'not installed by this script' < <(scripts/install.sh --without mobile)
+grep -q pi-mobile@0.3.0 "$settings"
+# One package that Pi cannot load goes again; the other stays; the exit code tells.
+pi remove npm:pi-mobile >/dev/null
+scripts/install.sh --without lsp >/dev/null
+echo @ian-pascoe/pi-lsp >"$home/npm.broken"
+out=$(scripts/install.sh --with lsp --with mobile) && exit 1
+grep -q '^lsp: Pi could not load it, so it was removed again' <<<"$out"
+refute grep -q pi-lsp "$settings"
+[ "$(cat "$owned")" = npm:pi-mobile@0.4.0 ]
+[ -z "$(pi --help --offline 2>&1 >/dev/null | grep 'Failed to load')" ]
+rm "$home/npm.broken"
+scripts/install.sh --with lsp >/dev/null
+# No network: the failure is named and settings.json stays as it was.
+touch "$home/npm.fail"
+pi remove npm:pi-mobile >/dev/null
+cp "$settings" "$home/before"
+out=$(scripts/install.sh --with mobile) && exit 1
+grep -q '^mobile: not installed; settings unchanged' <<<"$out"
+cmp "$settings" "$home/before"
+rm "$home/npm.fail"
+# What the user changed is not ours to remove.
+scripts/install.sh --with mobile >/dev/null
+sed -i 's/pi-lsp@0.15.6/pi-lsp@0.15.5/' "$settings"
+grep -q 'you changed it to npm:@ian-pascoe/pi-lsp@0.15.5; left alone' < <(scripts/install.sh --without lsp)
+sed -i 's/pi-lsp@0.15.5/pi-lsp@0.15.6/' "$settings"
+grep -q '^lsp: removed' < <(scripts/install.sh --without lsp)
+refute grep -q pi-lsp "$settings"
+refute scripts/install.sh --with nonsense 2>/dev/null
+scripts/install.sh --uninstall >/dev/null
+grep -q 'npm:mine@1.0.0' "$settings"
+refute grep -q pi-mobile "$settings"
+refute test -e "$owned"
+
 scripts/install.sh --uninstall >/dev/null
 refute test -e "$home/.local/bin/oms-v2"
 refute test -e "$home/.local/share/oms-v2"

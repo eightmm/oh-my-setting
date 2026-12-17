@@ -17,7 +17,7 @@ Pi also needs Node (the version in `.node-version`).
 ```bash
 git clone -b v2 https://github.com/eightmm/oh-my-setting && cd oh-my-setting
 scripts/install.sh --pi        # drop --pi to use only the command line
-oms-v2 doctor                  # logins, billing source, limits; calls no model
+oms-v2 doctor                  # logins, billing source, limits, tools; calls no model
 oms-v2                         # opens Pi with OMS in it
 ```
 
@@ -44,6 +44,27 @@ runs twice; its window has the size of the terminal you typed in last. Another G
 worktree is another directory and so has a session of its own.
 
 `scripts/install.sh --uninstall` removes the command and the extension.
+
+### Optional Pi packages
+
+Two packages that were tried with this version can be installed, each at one exact
+version, with Pi's own `pi install`:
+
+```bash
+scripts/install.sh --with lsp      # language servers; add --pi on a first install
+scripts/install.sh --with mobile   # Pi on the phone, for a machine with one user
+scripts/install.sh --without lsp   # remove one again
+```
+
+Alone, `--with` and `--without` only handle packages and never rebuild. A package you
+installed yourself, in any version, is left as it is and said so; `--without` and
+`--uninstall` remove only what this script added and recorded in
+`~/.local/state/oms-v2/packages`, and only while the entry in Pi's settings is still
+the same. A package that Pi cannot load is removed again and the others go on. Each
+needs a network and npm; a failed install changes nothing. `oms-v2 doctor` lists them
+and the other tools that OMS can use (`gh`, `tailscale`, `ssh`, `tmux`, Slurm, language
+servers); a missing one is not an error. Others that were looked at are in
+[extensions](docs/extensions.md).
 
 ## In Pi
 

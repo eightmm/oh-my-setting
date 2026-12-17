@@ -369,7 +369,7 @@ impl Kind {
     }
 }
 
-fn find_program(configured: Option<PathBuf>, name: &str) -> Option<PathBuf> {
+pub fn find_program(configured: Option<PathBuf>, name: &str) -> Option<PathBuf> {
     if let Some(path) = configured {
         return is_executable(&path).then_some(path);
     }
