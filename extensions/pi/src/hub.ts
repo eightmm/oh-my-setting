@@ -14,6 +14,7 @@ export type Tab = (typeof TABS)[number];
 export interface HubHost {
 	core: Pick<Core, "call">;
 	cwd: string;
+	session?: string;
 	/** Pi's own model and who pays for it. */
 	main(): Promise<string | undefined>;
 	theme: Pick<Theme, "fg" | "bold">;
@@ -26,6 +27,7 @@ export class Hub implements Component {
 	private readonly host: HubHost;
 	private tab: Tab;
 	private runs: Run[] = [];
+	private sessionOnly = false;
 	/** Requests acknowledged by the core in this Hub, not terminal outcomes. */
 	private readonly cancelling = new Set<string>();
 	private selected: string | undefined;
@@ -64,14 +66,21 @@ export class Hub implements Component {
 		try {
 			if (this.reader) await this.read();
 			if (this.tab === "agents") {
-				this.runs = (await this.host.core.call("agent.list", { limit: 50 })).runs;
-				for (const id of this.cancelling) {
-					if (!this.runs.some((run) => run.id === id && isLive(run))) this.cancelling.delete(id);
+				const scoped = this.sessionOnly;
+				const { runs } = await this.host.core.call("agent.list", {
+					limit: 50, ...(scoped ? { session: this.host.session } : {}),
+				});
+				if (scoped === this.sessionOnly) {
+					this.runs = runs;
+					for (const id of this.cancelling) {
+						const shown = runs.find((run) => run.id === id);
+						if (shown ? !isLive(shown) : !scoped) this.cancelling.delete(id);
+					}
+					this.message = scoped ? "No recent runs started in this session." : "No agents yet.";
+					// Pinned, so a run that starts later does not move the selection.
+					this.selected ??= runs[0]?.id;
+					await this.look().catch(() => {}); // Counts only; opening the diff says why.
 				}
-				this.message = "No agents yet.";
-				// Pinned, so a run that starts later does not move the selection.
-				this.selected ??= this.runs[0]?.id;
-				await this.look().catch(() => {}); // Counts only; opening the diff says why.
 			} else if (!this.pages[this.tab]) {
 				const { providers } = await this.host.core.call("providers.list", {});
 				const main = await this.host.main();
@@ -233,6 +242,11 @@ export class Hub implements Component {
 			this.top = 0;
 			this.follow = false;
 			void this.load();
+		} else if (key("s") && this.tab === "agents" && !this.reader && this.host.session) {
+			this.sessionOnly = !this.sessionOnly;
+			this.runs = [];
+			this.message = "Loading…";
+			void this.load();
 		} else if (key("enter") && this.tab === "agents") {
 			this.act(this.open("report"));
 		} else if (key("t") && this.tab === "agents") {
@@ -277,7 +291,10 @@ export class Hub implements Component {
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : this.main(width);
 		// After the body, which knows where a diff is scrolled to.
 		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
-		const title = this.reader ? theme.fg("accent", place + this.reader.title) : tabs.join("  ");
+		const title = this.reader ? theme.fg("accent", place + this.reader.title) : [
+			this.tab === "agents" && this.host.session ? (this.sessionOnly ? "Started here (s)" : "All sessions (s)") : "",
+			...tabs,
+		].filter(Boolean).join("  ");
 		const foot = this.problem
 			? theme.fg("error", format.clean(this.problem))
 			: this.asking
