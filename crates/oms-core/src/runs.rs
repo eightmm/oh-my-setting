@@ -339,14 +339,24 @@ impl Manager {
             .filter(|p| p.is_dir())
             .ok_or_else(|| Failure::invalid(format!("not a directory: {}", req.cwd)))?;
         req.cwd = cwd.display().to_string();
-        let resume = match &req.continue_run {
-            Some(id) => Some(self.resumable(id, &mut req.provider, &mut req.model)?),
-            None => None,
-        };
-        if resume.is_some() && req.mode() == Mode::Write {
+        if req.continue_run.is_some() && req.mode() == Mode::Write {
             return Err(Failure::invalid(
                 "a follow-up continues a read-only run only",
             ));
+        }
+        // As the caller put it, before the run it follows fills in the rest.
+        let asked = req.clone();
+        let (mut resume, mut after) = (None, None);
+        if let Some(id) = &req.continue_run {
+            after = lock(&self.live).get(id).map(|l| l.done.clone());
+            resume = self.resumable(id, &mut req.provider, &mut req.model)?;
+            if resume.is_some() {
+                after = None;
+            } else if after.is_none() {
+                return Err(Failure::invalid(format!(
+                    "run {id} is still working in another OMS process; ask again when it has ended"
+                )));
+            }
         }
         // Refuse an impossible request now instead of through a failed run.
         if req.base.is_some() {
@@ -358,16 +368,16 @@ impl Manager {
         self.route(&req).await?;
 
         let key = serde_json::json!([
-            req.action,
-            req.mode(),
-            req.cwd,
-            req.task.trim(),
-            req.provider,
-            req.model,
-            req.effort,
-            req.continue_run,
-            req.base,
-            req.accounts
+            asked.action,
+            asked.mode(),
+            asked.cwd,
+            asked.task.trim(),
+            asked.provider,
+            asked.model,
+            asked.effort,
+            asked.continue_run,
+            asked.base,
+            asked.accounts
         ])
         .to_string();
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
@@ -387,7 +397,10 @@ impl Manager {
                     duplicate: true,
                 });
             }
-            let run = self.record(&req)?;
+            let mut run = self.record(&req)?;
+            if let (Some(id), Some(_)) = (&req.continue_run, &after) {
+                run.activity = Some(format!("waiting for {id}"));
+            }
             live.insert(
                 run.id.clone(),
                 Live {
@@ -404,8 +417,10 @@ impl Manager {
             return Err(e);
         }
         let (me, id) = (self.clone(), run.id.clone());
+        // The run it waits for can still end on another provider.
+        let req = if after.is_some() { asked } else { req };
         tokio::spawn(async move {
-            let run = me.drive(&id, req, resume, cancelled).await;
+            let run = me.drive(&id, req, resume, after, cancelled).await;
             {
                 use FailureKind::*;
                 let mut repeats = lock(&me.repeats);
@@ -437,32 +452,50 @@ impl Manager {
         })
     }
 
+    /// The provider session a follow-up continues, or None while the run that
+    /// holds it still works. Fills in the provider and model of that run.
     fn resumable(
         &self,
         id: &str,
         provider: &mut Option<String>,
         model: &mut Option<String>,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let old = self.get(id)?;
-        let (Some(used), Some(session)) = (&old.provider, &old.provider_session) else {
+        if old.mode == Mode::Write {
+            return Err(Failure::invalid(
+                "the worktree of a write run does not outlive it; start a new run",
+            ));
+        }
+        if let (Some(named), Some(used)) = (&provider, &old.provider)
+            && named != used
+        {
+            return Err(Failure::invalid(format!("run {id} belongs to {used}")));
+        }
+        if !old.status.is_live() && (old.provider.is_none() || old.provider_session.is_none()) {
             return Err(Failure::invalid(format!(
                 "run {id} has no provider session"
             )));
-        };
-        if old.status.is_live() {
-            return Err(Failure::invalid(format!("run {id} is still working")));
         }
-        if old.mode == Mode::Write {
-            return Err(Failure::invalid(
-                "the worktree of a write run is gone; start a new run",
-            ));
+        *provider = provider.take().or(old.provider);
+        *model = model.take().or(old.model);
+        Ok(old.provider_session.filter(|_| !old.status.is_live()))
+    }
+
+    /// The session for a follow-up that was sent while its run still worked. It
+    /// was written for a result, so without one it does not start.
+    fn follow(&self, id: &str, req: &mut RunRequest) -> Result<String> {
+        let first = self.get(id)?;
+        if first.status != RunStatus::Succeeded {
+            let kind = match first.status {
+                RunStatus::Cancelled => FailureKind::Cancelled,
+                _ => FailureKind::InvalidRequest,
+            };
+            let why = first.error.map_or("no result".into(), |e| e.to_string());
+            let text = format!("not started, because {id} ended without a result: {why}");
+            return Err(Failure::new(kind, text));
         }
-        if provider.as_ref().is_some_and(|p| p != used) {
-            return Err(Failure::invalid(format!("run {id} belongs to {used}")));
-        }
-        *provider = Some(used.clone());
-        *model = model.take().or(old.model.clone());
-        Ok(session.clone())
+        self.resumable(id, &mut req.provider, &mut req.model)?
+            .ok_or_else(|| Failure::invalid(format!("run {id} is still working")))
     }
 
     fn record(&self, req: &RunRequest) -> Result<RunRecord> {
@@ -513,8 +546,9 @@ impl Manager {
     async fn drive(
         &self,
         id: &str,
-        req: RunRequest,
-        resume: Option<String>,
+        mut req: RunRequest,
+        mut resume: Option<String>,
+        after: Option<watch::Receiver<bool>>,
         mut cancelled: watch::Receiver<bool>,
     ) -> RunRecord {
         let snapshot = || {
@@ -535,6 +569,24 @@ impl Manager {
             run
         };
         let stop = Failure::new(FailureKind::Cancelled, "cancelled on request");
+        // It takes no place while it waits: the run it waits for may need one.
+        if let (Some(mut done), Some(first)) = (after, req.continue_run.clone()) {
+            let ended = tokio::select! {
+                _ = done.wait_for(|d| *d) => true,
+                _ = cancelled.wait_for(|c| *c) => false,
+            };
+            if !ended {
+                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+            }
+            match self.follow(&first, &mut req) {
+                Ok(session) => resume = Some(session),
+                Err(e) if e.kind == FailureKind::Cancelled => {
+                    return finish(snapshot(), RunStatus::Cancelled, Some(e));
+                }
+                Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
+            }
+            self.update(id, |run| run.activity = None);
+        }
         let permit = tokio::select! {
             permit = self.slots.acquire() => permit,
             _ = cancelled.wait_for(|c| *c) => {

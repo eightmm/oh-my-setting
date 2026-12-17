@@ -478,6 +478,84 @@ fn a_follow_up_continues_the_provider_session() {
 }
 
 #[test]
+fn a_follow_up_waits_for_a_run_that_still_works() {
+    let rig = Rig::new();
+    // One place: a follow-up that held it would wait for itself.
+    rig.config("[limits]\nmax_parallel_workers = 1\n");
+    let mut c = rig.serve();
+    let first = c.run("look FAKE=gate", json!({"provider": "claude"}));
+    let second = c.try_run("and why?", json!({"continue_run": first}));
+    let second = second.unwrap()["run"].take();
+    assert_eq!(second["status"], "queued");
+    assert_eq!(second["activity"], format!("waiting for {first}"));
+    let third = c.run("go on", json!({"continue_run": second["id"]}));
+    let twin = c.try_run("and why?", json!({"continue_run": first}));
+    assert_eq!(twin.unwrap()["run"]["id"], second["id"]);
+    let moved = c.try_run("x", json!({"continue_run": first, "provider": "codex"}));
+    assert!(
+        moved.unwrap_err()["message"]
+            .to_string()
+            .contains("belongs to claude")
+    );
+    eventually("the first one is up", || rig.model_calls().len() == 1);
+    rig.put("open", "");
+    for id in [second["id"].as_str().unwrap(), &third] {
+        let run = c.wait(id);
+        assert_eq!(
+            (&run["status"], &run["provider"]),
+            (&json!("succeeded"), &json!("claude"))
+        );
+    }
+    let calls = rig.model_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1..].iter().all(|l| l.contains("--resume s-claude")));
+}
+
+#[test]
+fn a_waiting_follow_up_ends_with_a_run_that_has_no_result() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let claude = json!({"provider": "claude"});
+    let first = c.run("FAKE=hang", claude.clone());
+    let stopped = c.run("a", json!({"continue_run": first}));
+    let waiting = c.run("b", json!({"continue_run": first}));
+    c.call("agent.cancel", json!({"id": stopped})).unwrap();
+    assert_eq!(c.wait(&stopped)["error"]["message"], "cancelled on request");
+    assert_eq!(
+        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"],
+        "running"
+    );
+    c.call("agent.cancel", json!({"id": first})).unwrap();
+    let run = c.wait(&waiting);
+    assert_eq!(
+        (kind(&run), &run["status"]),
+        ("cancelled", &json!("cancelled"))
+    );
+
+    let first = c.run("FAKE=gatequota", claude);
+    let waiting = c.run("c", json!({"continue_run": first}));
+    rig.put("open", "");
+    let run = c.wait(&waiting);
+    assert_eq!(
+        (kind(&run), &run["status"]),
+        ("invalid_request", &json!("failed"))
+    );
+    let why = run["error"]["message"].as_str().unwrap();
+    assert!(
+        why.contains(&first) && why.contains("quota_exhausted"),
+        "{why}"
+    );
+    assert_eq!(rig.model_calls().len(), 2, "no follow-up reached a model");
+
+    let write = json!({"provider": "codex", "action": "delegate", "mode": "write"});
+    let writer = c.run("FAKE=hang", write);
+    let error = c
+        .try_run("more", json!({"continue_run": writer}))
+        .unwrap_err();
+    assert!(error["message"].to_string().contains("worktree"));
+}
+
+#[test]
 fn a_follow_up_is_refused_where_no_session_is_kept() {
     let rig = Rig::new();
     let mut c = rig.serve();
