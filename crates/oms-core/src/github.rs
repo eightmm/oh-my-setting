@@ -11,25 +11,37 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Seconds a reading counts while checks run, and while nothing is due.
 const BUSY: i64 = 25;
 const QUIET: i64 = 300;
-/// Checks of a new commit take a while to show up.
+/// Checks of a pushed commit take a while to show up.
 const NEW: i64 = 600;
+/// What is still pending after this long may never report.
+const STUCK: i64 = 7200;
 const MOST_NAMED: usize = 10;
 
-const QUERY: &str = "query($owner:String!,$name:String!,$branch:String!,$oid:GitObjectID!){
+/// GitHub itself links pull requests to a branch and to a commit, also those of a
+/// fork and those whose branch is gone; a name alone would fit other people's too.
+const QUERY: &str = "query($owner:String!,$name:String!,$ref:String!,$oid:GitObjectID!){
 viewer{login} repository(owner:$owner,name:$name){nameWithOwner
-pullRequests(headRefName:$branch,first:20,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{
-number title url state isDraft baseRefName headRefOid isCrossRepository reviewDecision mergeable mergeStateStatus
-mergeCommit{oid} reviewThreads(first:100){nodes{isResolved}} reviews(last:50){nodes{author{login}}}
-commits(last:1){nodes{commit{oid statusCheckRollup{state}}}}}}
-object(oid:$oid){...on Commit{
-checkSuites(first:50){nodes{status workflowRun{event workflow{name}}}} statusCheckRollup{contexts(first:100){totalCount nodes{__typename
-...on CheckRun{name status conclusion startedAt detailsUrl checkSuite{workflowRun{event workflow{name}}}}
-...on StatusContext{context state targetUrl}}}}}}}}";
+ref(qualifiedName:$ref){associatedPullRequests(first:5,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{...pull}}}
+object(oid:$oid){...on Commit{...checks associatedPullRequests(first:5){nodes{...pull}}}}}}
+fragment pull on PullRequest{
+number title url state isDraft baseRefName headRefOid reviewDecision mergeStateStatus
+repository{nameWithOwner} mergeCommit{oid} commits(last:1){nodes{commit{oid ...checks}}}
+reviewThreads(first:100){nodes{isResolved}}
+reviews(last:20){nodes{submittedAt author{login}}} comments(last:20){nodes{createdAt author{__typename login}}}}
+fragment checks on Commit{
+checkSuites(first:50){nodes{status conclusion createdAt workflowRun{event url workflow{name}}}}
+statusCheckRollup{state contexts(first:100){totalCount nodes{__typename
+...on CheckRun{name status conclusion startedAt detailsUrl checkSuite{app{slug} workflowRun{event workflow{name}}}}
+...on StatusContext{context state targetUrl}}}}}";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,6 +82,8 @@ pub struct Checks {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pull {
+    /// Where it is, which for work in a fork is not the repository pushed to.
+    pub repo: String,
     pub number: u64,
     pub title: String,
     pub url: String,
@@ -85,8 +99,8 @@ pub struct Pull {
     pub review: Option<String>,
     /// Review threads nobody has resolved, of the first hundred.
     pub unresolved: usize,
-    /// Reviews by others than the user, of the last fifty.
-    pub reviews: usize,
+    /// When somebody else last reviewed, or a person commented.
+    pub remarked_at: Option<String>,
     /// GitHub's word for it, such as `clean`, `blocked`, `behind` or `dirty`.
     pub merge: Option<String>,
     /// The commit it became in its base. Its checks are its own.
@@ -98,25 +112,34 @@ pub struct Hosted {
     pub repo: String,
     /// The commit checked out here, the one `checks` is about.
     pub commit: String,
-    /// False while GitHub does not know this commit.
-    pub pushed: bool,
+    /// When this commit was first seen on GitHub; none while it is not there.
+    pub pushed_at: Option<i64>,
     pub checks: Checks,
     pub pull: Option<Pull>,
-    pub committed_at: i64,
 }
 
 impl Hosted {
+    /// Seconds between two looks while something is due.
+    fn pace(&self, now: i64) -> Option<i64> {
+        let age = now - self.pushed_at?;
+        match self.checks.state {
+            CheckState::Pending => Some(if age < STUCK { BUSY } else { QUIET }),
+            CheckState::NoChecks if age < NEW => Some(BUSY),
+            _ => None,
+        }
+    }
     /// Seconds after which it is worth looking again without being asked, if at all.
     pub fn again(&self, now: i64) -> Option<i64> {
-        let open = self.pull.as_ref().is_none_or(|p| !over(p));
-        let new = self.pushed && self.checks.state == CheckState::NoChecks;
-        let due = self.checks.state == CheckState::Pending || new && now - self.committed_at < NEW;
-        (open && due).then_some(BUSY + 5)
+        Some(self.pace(now)? + 5)
     }
     fn fresh(&self, age: i64) -> bool {
+        let pace = self.pace(crate::now());
         // A push may come at any moment.
-        let soon = !self.pushed || self.again(crate::now()).is_some();
-        age < if soon { BUSY } else { QUIET }
+        age < pace.unwrap_or(if self.pushed_at.is_none() {
+            BUSY
+        } else {
+            QUIET
+        })
     }
 }
 
@@ -124,95 +147,141 @@ pub fn over(pull: &Pull) -> bool {
     matches!(pull.state.as_str(), "closed" | "merged")
 }
 
-/// What is checked out, as far as it matters to GitHub.
+/// What is checked out, and where Git would push it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Here {
-    pub root: String,
+    pub worktree: PathBuf,
     pub commit: String,
-    /// The branch under its name on the remote.
-    pub branch: Option<String>,
-    committed_at: i64,
+    pub host: String,
+    owner: String,
+    name: String,
+    /// The branch under its name there; empty when detached.
+    branch: String,
 }
 
-/// None without a commit, or without a remote on GitHub.
+/// None without a commit, or where Git would not push to GitHub.
 pub async fn here(cwd: &Path) -> Result<Option<Here>> {
-    let remotes = ["config", "--get-regexp", r"^remote\..*\.url$"];
-    let Ok(remotes) = git(cwd, &remotes, &[]).await else {
+    let Ok(found) = git(cwd, &["rev-parse", "--show-toplevel", "HEAD"], &[]).await else {
         return Ok(None);
     };
-    if !remotes.to_ascii_lowercase().contains("github") {
-        return Ok(None);
+    let (worktree, commit) = found.trim().rsplit_once('\n').unwrap_or_default();
+    let full = git(cwd, &["symbolic-ref", "-q", "HEAD"], &[]).await;
+    let full = full.unwrap_or_default();
+    let full = full.trim();
+    let mut remote = String::new();
+    let mut branch = full.strip_prefix("refs/heads/").unwrap_or_default();
+    let target;
+    if !branch.is_empty() {
+        // A branch made from `origin/main` has that as its upstream, but is not
+        // pushed there. Only Git knows all the settings that decide this.
+        let format = "--format=%(push:remotename)%09%(push)";
+        target = git(cwd, &["for-each-ref", format, full], &[]).await?;
+        let (name, there) = target
+            .trim_matches('\n')
+            .split_once('\t')
+            .unwrap_or_default();
+        remote = name.into();
+        let there = there.strip_prefix(&format!("refs/remotes/{name}/"));
+        branch = there.unwrap_or(branch);
     }
-    let Ok(head) = git(cwd, &["log", "-1", "--format=%H %ct"], &[]).await else {
-        return Ok(None);
-    };
-    let (commit, made) = head.trim().split_once(' ').unwrap_or_default();
-    let common = git(cwd, &["rev-parse", "--git-common-dir"], &[]).await?;
-    let root = cwd.join(common.trim()).canonicalize()?;
-    let own = git(cwd, &["symbolic-ref", "-q", "HEAD"], &[]).await.ok();
-    let own = own.as_deref().map(str::trim);
-    let mut branch = own
-        .and_then(|b| b.strip_prefix("refs/heads/"))
-        .map(String::from);
-    if let Some(name) = &branch {
-        let key = format!("branch.{name}.merge");
-        if let Ok(there) = git(cwd, &["config", "--get", &key], &[]).await {
-            branch = there.trim().strip_prefix("refs/heads/").map(String::from);
+    if remote.is_empty() {
+        let all = git(cwd, &["remote"], &[]).await?;
+        let all: Vec<_> = all.lines().collect();
+        match &all[..] {
+            [only] => remote = only.to_string(),
+            all if all.contains(&"origin") => remote = "origin".into(),
+            _ => return Ok(None),
         }
     }
-    Ok(Some(Here {
-        root: root.display().to_string(),
+    // Instead of a name there may be the address itself.
+    let url = git(cwd, &["remote", "get-url", "--push", "--", &remote], &[]).await;
+    let own = std::env::var("GH_HOST").ok();
+    let place = address(url.as_deref().unwrap_or(&remote).trim(), own.as_deref());
+    Ok(place.map(|(host, owner, name)| Here {
+        worktree: worktree.into(),
         commit: commit.into(),
-        branch,
-        committed_at: made.parse().unwrap_or(0),
+        host,
+        owner,
+        name,
+        branch: branch.into(),
     }))
 }
 
-/// None where GitHub has no part. Sessions share one reading per commit.
-pub async fn status(store: &Store, cwd: &Path, refresh: bool) -> Result<Option<Reading<Hosted>>> {
-    let Some(here) = here(cwd).await? else {
-        return Ok(None);
+/// Host, owner and name in the address of a remote, if the host is a GitHub.
+/// `own` is one that does not say so in its name.
+fn address(url: &str, own: Option<&str>) -> Option<(String, String, String)> {
+    let (place, path) = match url.split_once("://") {
+        Some(("https" | "http" | "ssh" | "git", rest)) => rest.split_once('/')?,
+        Some(_) => return None,
+        None => url
+            .split_once(':')
+            .filter(|(host, _)| !host.contains('/'))?,
     };
-    let branch = here.branch.as_deref().unwrap_or_default();
-    let name = cache::name("github", &[&here.root, &here.commit, branch]);
-    let read = async || ask(cwd, &here).await;
-    let reading = cache::shared(store, &name, refresh, Hosted::fresh, read).await?;
-    Ok(Some(reading))
+    let host = place.rsplit('@').next()?.split(':').next()?;
+    let host = host.to_ascii_lowercase();
+    let host = match host.as_str() {
+        "ssh.github.com" | "www.github.com" => "github.com".into(),
+        // An alias in the SSH configuration.
+        alias if !alias.contains('.') && alias.contains("github") => "github.com".into(),
+        _ => host,
+    };
+    if !host.contains("github") && !host.ends_with(".ghe.com") && own != Some(&*host) {
+        return None;
+    }
+    let path = path.trim_matches('/');
+    let (owner, name) = path.strip_suffix(".git").unwrap_or(path).split_once('/')?;
+    let plain = !owner.is_empty() && !name.is_empty() && !name.contains('/');
+    plain.then(|| (host, owner.into(), name.into()))
 }
 
-async fn ask(cwd: &Path, here: &Here) -> Result<Hosted> {
-    let branch = format!("branch={}", here.branch.as_deref().unwrap_or_default());
-    let (oid, query) = (format!("oid={}", here.commit), format!("query={QUERY}"));
-    let args = [
-        "api",
-        "graphql",
-        "-F",
-        "owner={owner}",
-        "-F",
-        "name={repo}",
-        "-f",
-        &branch,
-        "-f",
-        &oid,
-        "-f",
-        &query,
+/// Sessions share one reading per commit.
+pub async fn status(store: &Store, here: &Here, refresh: bool) -> Result<Reading<Hosted>> {
+    let parts = [
+        &here.host,
+        &here.owner,
+        &here.name,
+        &here.commit,
+        &here.branch,
     ];
-    let text = gh(cwd, &args).await?;
-    let reply = serde_json::from_str(&text)
-        .map_err(|e| Failure::new(FailureKind::MalformedOutput, format!("gh: {e}")))?;
-    parse(&reply, here).ok_or_else(|| {
-        Failure::new(
-            FailureKind::MalformedOutput,
-            "gh answered without a repository",
-        )
-    })
+    let name = cache::name("github", &parts.map(String::as_str));
+    let read = async |before: Option<Hosted>| {
+        let (branch, oid) = (
+            format!("ref=refs/heads/{}", here.branch),
+            format!("oid={}", here.commit),
+        );
+        let repo = [&*here.owner, &*here.name];
+        let reply = graphql(here, QUERY, repo, &["-f", &branch, "-f", &oid]).await?;
+        parse(&reply, here, before).ok_or_else(|| {
+            let text = "gh answered without a repository";
+            Failure::new(FailureKind::MalformedOutput, text)
+        })
+    };
+    cache::shared(store, &name, refresh, Hosted::fresh, read).await
+}
+
+/// One question to the host of `here`. Values go as `-f`: `gh` would take some for
+/// numbers, file names or placeholders otherwise.
+pub async fn graphql(here: &Here, query: &str, repo: [&str; 2], more: &[&str]) -> Result<Value> {
+    let [owner, name] = repo;
+    let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
+    let query = format!("query={query}");
+    let mut args = vec!["api", "graphql", "--hostname", &here.host];
+    args.extend(["-f", &owner, "-f", &name, "-f", &query]);
+    args.extend(more);
+    let text = gh(&here.worktree, &args).await?;
+    serde_json::from_str(&text)
+        .map_err(|e| Failure::new(FailureKind::MalformedOutput, format!("gh: {e}")))
 }
 
 /// Runs the user's own `gh`, which never asks anything here.
 pub async fn gh(cwd: &Path, args: &[&str]) -> Result<String> {
-    let mut env: Vec<_> = std::env::vars()
-        .filter(|(name, _)| name != process::RUN_ENV)
-        .collect();
+    let mut env = process::own_env();
+    // The mark itself would end the command that asks together with this one.
+    for (name, _) in &mut env {
+        if name == process::RUN_ENV {
+            *name = process::PART_ENV.into();
+        }
+    }
     for (name, value) in [
         ("GH_PROMPT_DISABLED", "1"),
         ("GH_NO_UPDATE_NOTIFIER", "1"),
@@ -261,54 +330,69 @@ fn words<'a>(row: &'a Value, path: &str) -> Option<&'a str> {
     row.pointer(path)?.as_str().filter(|s| !s.is_empty())
 }
 
-fn parse(reply: &Value, here: &Here) -> Option<Hosted> {
+fn rows<'a>(row: &'a Value, path: &str) -> impl Iterator<Item = &'a Value> {
+    let found = row.pointer(path).and_then(Value::as_array);
+    found.into_iter().flatten()
+}
+
+fn parse(reply: &Value, here: &Here, before: Option<Hosted>) -> Option<Hosted> {
     let repo = reply
         .pointer("/data/repository")
         .filter(|r| r.is_object())?;
     let object = repo.get("object").filter(|o| o.is_object());
-    let none = Vec::new();
-    let pulls = repo
-        .pointer("/pullRequests/nodes")
-        .and_then(Value::as_array);
     let me = words(reply, "/data/viewer/login");
-    let mut pulls: Vec<_> = pulls
-        .unwrap_or(&none)
-        .iter()
-        // Anyone can open one from a fork whose branch has the same name.
-        .filter(|p| {
-            let same = words(p, "/headRefOid") == Some(&here.commit);
-            let ours = p.get("isCrossRepository") == Some(&Value::Bool(false));
-            let open = words(p, "/state") == Some("OPEN");
-            same || ours && open
-        })
+    let linked = "associatedPullRequests/nodes";
+    // Other pull requests may contain this commit as well.
+    let this = |p: &&Value| words(p, "/headRefOid") == Some(&here.commit);
+    let mut pulls: Vec<_> = rows(repo, &format!("/object/{linked}"))
+        .filter(this)
+        .chain(rows(repo, &format!("/ref/{linked}")))
         .collect();
     pulls.sort_by_key(|p| words(p, "/state") != Some("OPEN"));
-    Some(Hosted {
-        repo: words(repo, "/nameWithOwner")?.into(),
+    let name = words(repo, "/nameWithOwner")?;
+    let theirs = |p| head(p).map(checks).unwrap_or_default();
+    let pull = pulls
+        .first()
+        .and_then(|p| Some((pull(p, here, me)?, theirs(p))));
+    let known = before.and_then(|b| b.pushed_at);
+    let mut out = Hosted {
+        repo: name.into(),
         commit: here.commit.clone(),
-        pushed: object.is_some(),
-        checks: match object {
-            Some(object) => checks(object),
-            None => Checks::default(),
-        },
-        pull: pulls.first().and_then(|p| pull(p, here, me)),
-        committed_at: here.committed_at,
-    })
+        pushed_at: object.map(|_| known.unwrap_or_else(crate::now)),
+        checks: object.map(checks).unwrap_or_default(),
+        pull: None,
+    };
+    if let Some((mut pull, checks)) = pull {
+        pull.checks = checks.state;
+        // Work in a fork is checked where its pull request is.
+        let none = matches!(checks.state, CheckState::NoChecks | CheckState::Unknown);
+        if pull.here && pull.repo != name && !none {
+            out.checks = checks;
+        }
+        out.pull = Some(pull);
+    }
+    Some(out)
+}
+
+/// The last commit of a pull request.
+fn head(pull: &Value) -> Option<&Value> {
+    let last = pull.pointer("/commits/nodes/0/commit")?;
+    (words(last, "/oid") == words(pull, "/headRefOid")).then_some(last)
 }
 
 fn pull(row: &Value, here: &Here, me: Option<&str>) -> Option<Pull> {
     let lower = |path: &str| words(row, path).map(str::to_lowercase);
     let commit = words(row, "/headRefOid")?;
-    let last = row.pointer("/commits/nodes/0/commit");
-    let rollup = last.filter(|c| words(c, "/oid") == Some(commit));
-    let rollup = rollup.map(|c| words(c, "/statusCheckRollup/state"));
-    let threads = row
-        .pointer("/reviewThreads/nodes")
-        .and_then(Value::as_array);
-    let reviews = row.pointer("/reviews/nodes").and_then(Value::as_array);
-    let others = |r: &&Value| words(r, "/author/login") != me;
     let open = |t: &&Value| t.get("isResolved") == Some(&Value::Bool(false));
+    let others = |r: &&Value| words(r, "/author/login") != me;
+    let person = |r: &&Value| words(r, "/author/__typename") != Some("Bot");
+    let comments = rows(row, "/comments/nodes").filter(person).filter(others);
+    // An answer in a thread counts as a review, too.
+    let reviews = rows(row, "/reviews/nodes").filter(others);
+    let said = comments.filter_map(|c| words(c, "/createdAt"));
+    let said = said.chain(reviews.filter_map(|r| words(r, "/submittedAt")));
     Some(Pull {
+        repo: words(row, "/repository/nameWithOwner")?.into(),
         number: row.get("number")?.as_u64()?,
         title: words(row, "/title").unwrap_or_default().into(),
         url: words(row, "/url").unwrap_or_default().into(),
@@ -319,47 +403,97 @@ fn pull(row: &Value, here: &Here, me: Option<&str>) -> Option<Pull> {
         base: words(row, "/baseRefName").unwrap_or_default().into(),
         commit: commit.into(),
         here: commit == here.commit,
-        checks: match rollup {
-            None => CheckState::Unknown,
-            Some(None) => CheckState::NoChecks,
-            Some(Some("SUCCESS")) => CheckState::Passed,
-            Some(Some("PENDING" | "EXPECTED")) => CheckState::Pending,
-            Some(Some(_)) => CheckState::Failed,
-        },
+        checks: CheckState::Unknown,
         review: lower("/reviewDecision"),
-        unresolved: threads.map_or(0, |t| t.iter().filter(open).count()),
-        reviews: reviews.map_or(0, |r| r.iter().filter(others).count()),
+        // One format and one time zone, so the order of the letters is that of time.
+        remarked_at: said.max().map(Into::into),
+        unresolved: rows(row, "/reviewThreads/nodes").filter(open).count(),
         merge: lower("/mergeStateStatus").filter(|m| m != "unknown"),
         merged_as: words(row, "/mergeCommit/oid").map(Into::into),
     })
 }
 
-fn checks(object: &Value) -> Checks {
+fn checks(commit: &Value) -> Checks {
     let none = Value::Null;
-    let all = object
-        .pointer("/statusCheckRollup/contexts")
-        .unwrap_or(&none);
+    let rollup = commit.get("statusCheckRollup").unwrap_or(&none);
+    let all: Vec<_> = rows(rollup, "/contexts/nodes").collect();
     // A workflow that ran again has several runs of one name; the newest counts.
     let mut newest = BTreeMap::new();
-    let rows = all.get("nodes").and_then(Value::as_array);
-    for row in rows.into_iter().flatten() {
+    for row in &all {
         let suite = "/checkSuite/workflowRun";
-        let name = words(row, "/name").or_else(|| words(row, "/context"));
-        let workflow = words(row, &format!("{suite}/workflow/name"));
-        let key = (workflow, name, words(row, &format!("{suite}/event")));
+        let key = (
+            words(row, "/__typename"),
+            words(row, "/checkSuite/app/slug"),
+            words(row, &format!("{suite}/workflow/name")),
+            words(row, &format!("{suite}/event")),
+            words(row, "/name").or_else(|| words(row, "/context")),
+        );
         // Not started yet: newer than any that has.
         let began = words(row, "/startedAt").unwrap_or("9");
-        let seen = newest.entry(key).or_insert((began, row));
+        let seen = newest.entry(key).or_insert((began, *row));
         if began > seen.0 {
-            *seen = (began, row);
+            *seen = (began, *row);
         }
     }
-    let mut out = Checks {
-        unseen: (all.get("totalCount").and_then(Value::as_u64).unwrap_or(0))
-            .saturating_sub(rows.map_or(0, Vec::len) as u64),
-        ..Checks::default()
+    let mut out = tally(newest.into_values().map(|(_, row)| row));
+    // Two jobs of one name look like two runs of one job. GitHub can tell.
+    let bad = matches!(words(rollup, "/state"), Some("FAILURE" | "ERROR"));
+    if bad && out.failed + out.cancelled == 0 {
+        out = tally(all.iter().copied());
+    }
+    let total = rollup.pointer("/contexts/totalCount");
+    let total = total.and_then(Value::as_u64).unwrap_or(0);
+    out.unseen = total.saturating_sub(all.len() as u64);
+    // A workflow that could not start has no check that would say so, and a job
+    // that waits for another has none yet. Suites of other apps may stay queued
+    // for ever and do not count.
+    let mut flows = BTreeMap::new();
+    for suite in rows(commit, "/checkSuites/nodes") {
+        let run = suite.get("workflowRun").filter(|r| r.is_object());
+        let Some(run) = run else { continue };
+        let key = (words(run, "/workflow/name"), words(run, "/event"));
+        let began = words(suite, "/createdAt");
+        let seen = flows.entry(key).or_insert((began, suite));
+        if began > seen.0 {
+            *seen = (began, suite);
+        }
+    }
+    let mut waits = false;
+    for ((name, _), (_, suite)) in flows {
+        waits |= words(suite, "/status") != Some("COMPLETED");
+        let what = match words(suite, "/conclusion") {
+            Some("STARTUP_FAILURE") => "could not start",
+            Some("ACTION_REQUIRED") => "waits for an approval",
+            _ => continue,
+        };
+        out.failed += 1;
+        out.bad.push(Check {
+            name: what.into(),
+            workflow: name.map(Into::into),
+            state: CheckState::Failed,
+            url: words(suite, "/workflowRun/url").map(Into::into),
+        });
+    }
+    if waits && out.pending == 0 {
+        out.pending = 1;
+    }
+    out.bad.sort_by_key(|c| c.state != CheckState::Failed);
+    out.bad.truncate(MOST_NAMED);
+    out.state = match &out {
+        c if c.failed > 0 => CheckState::Failed,
+        c if c.pending > 0 => CheckState::Pending,
+        c if c.cancelled > 0 => CheckState::Cancelled,
+        c if c.unseen > 0 || bad => CheckState::Unknown,
+        c if c.passed > 0 => CheckState::Passed,
+        c if c.skipped > 0 => CheckState::Skipped,
+        _ => CheckState::NoChecks,
     };
-    for ((workflow, name, _), (_, row)) in newest {
+    out
+}
+
+fn tally<'a>(rows: impl Iterator<Item = &'a Value>) -> Checks {
+    let mut out = Checks::default();
+    for row in rows {
         let state = match words(row, "/state") {
             Some(state) => match state {
                 "SUCCESS" => CheckState::Passed,
@@ -382,37 +516,48 @@ fn checks(object: &Value) -> Checks {
             _ => &mut out.failed,
         } += 1;
         if matches!(state, CheckState::Failed | CheckState::Cancelled) {
+            let name = words(row, "/name").or_else(|| words(row, "/context"));
             let url = words(row, "/detailsUrl").or_else(|| words(row, "/targetUrl"));
             out.bad.push(Check {
                 name: name.unwrap_or("unnamed").into(),
-                workflow: workflow.map(Into::into),
+                workflow: words(row, "/checkSuite/workflowRun/workflow/name").map(Into::into),
                 state,
                 url: url.map(Into::into),
             });
         }
     }
-    // A job that waits for another has no check yet, but its workflow still runs.
-    // Suites of other apps may stay queued for ever and do not count.
-    let suites = object
-        .pointer("/checkSuites/nodes")
-        .and_then(Value::as_array);
-    let more = suites.into_iter().flatten().any(|s| {
-        s.get("workflowRun").is_some_and(Value::is_object)
-            && words(s, "/status") != Some("COMPLETED")
-    });
-    if more && out.pending == 0 {
-        out.pending = 1;
-    }
-    out.bad.sort_by_key(|c| c.state != CheckState::Failed);
-    out.bad.truncate(MOST_NAMED);
-    out.state = match &out {
-        c if c.failed > 0 => CheckState::Failed,
-        c if c.pending > 0 => CheckState::Pending,
-        c if c.cancelled > 0 => CheckState::Cancelled,
-        c if c.unseen > 0 => CheckState::Unknown,
-        c if c.passed > 0 => CheckState::Passed,
-        c if c.skipped > 0 => CheckState::Skipped,
-        _ => CheckState::NoChecks,
-    };
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_addresses_on_a_github_count_and_each_keeps_its_host() {
+        let at = |url: &str| address(url, Some("code.example.invalid"));
+        let is = |host: &str| Some((host.into(), "me".into(), "it".into()));
+        for url in [
+            "https://github.com/me/it.git",
+            "https://someone@github.com/me/it/",
+            "git@github.com:me/it.git",
+            "ssh://git@ssh.github.com:443/me/it.git",
+            "github-work:me/it",
+        ] {
+            assert_eq!(at(url), is("github.com"), "{url}");
+        }
+        let own = "git@github.example.invalid:me/it.git";
+        assert_eq!(at(own), is("github.example.invalid"));
+        let named = "https://code.example.invalid/me/it";
+        assert_eq!(at(named), is("code.example.invalid"));
+        for url in [
+            "/data/github/it.git",
+            "file:///data/github/me/it.git",
+            "https://gitlab.com/me/it.git",
+            "https://github.com/me",
+            "../github:me/it",
+        ] {
+            assert_eq!(at(url), None, "{url}");
+        }
+    }
 }

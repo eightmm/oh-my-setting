@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Hub, type HubHost } from "../src/hub.ts";
+import { facts } from "../src/format.ts";
 import type { Run } from "../src/protocol.ts";
 
 const base: Run = {
@@ -21,7 +22,8 @@ function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false) 
 		core: {
 			call: (async (method: string, params: unknown) => {
 				calls.push([method, params]);
-				const reply = replies[method] ?? { runs };
+				const fallback = method === "agent.cancel" ? { run: runs.find((run) => run.id === (params as { id: string }).id) } : { runs };
+				const reply = replies[method] ?? fallback;
 				if (reply instanceof Error) throw reply;
 				return reply;
 			}) as HubHost["core"]["call"],
@@ -54,6 +56,22 @@ function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false) 
 }
 
 const [UP, DOWN, ENTER, ESC, TAB, END] = ["\u001b[A", "\u001b[B", "\r", "\u001b", "\t", "\u001b[F"];
+
+test("run reports distinguish selected, reported and unknown models", () => {
+	const selected = { ...base, model: "openai/gpt-9" };
+	const reported = facts({ ...selected, served_model: "gpt-9-mini" });
+	assert.match(reported, /Selected model: openai\/gpt-9\nProvider-reported model: gpt-9-mini/);
+	assert.match(facts(selected), /Provider-reported model: not reported/);
+	const rejected = facts({
+		...selected, status: "failed", error: { kind: "unsupported_model", message: "not available on this account" },
+		attempts: [
+			{ provider: "codex", model: "gpt-9", error: { kind: "unsupported_model", message: "not offered" } },
+			{ provider: "agy", model: null, error: { kind: "timeout", message: "not ready" } },
+		],
+	});
+	assert.match(rejected, /Attempt 1: codex gpt-9 .*not offered[^]*Attempt 2: agy .*not ready[^]*not available on this account/);
+	assert.doesNotMatch(facts({ ...selected, status: "running" }), /Provider-reported model: not reported/);
+});
 
 test("selection, report and escape", async () => {
 	const failed: Run = { ...base, id: "r2", cwd: "/x/other", status: "failed", error: { kind: "timeout", message: "no result" }, summary: "" };
@@ -125,7 +143,7 @@ test("a transcript follows its run and cancel names the selected one", async () 
 
 test("x stops the run on screen, not a newer one, and a refusal is shown", async () => {
 	const run = (id: string): Run => ({ ...base, id, status: "running", finished_at: null });
-	const replies: Record<string, unknown> = { "agent.list": { runs: [run("a")] }, "agent.output": { text: "of a", next: 1 } };
+	const replies: Record<string, unknown> = { "agent.list": { runs: [run("a")] }, "agent.output": { text: "of a", next: 1 }, "agent.cancel": { run: run("a") } };
 	const h = open([], replies);
 	await h.settle();
 	await h.press("t");
@@ -136,6 +154,24 @@ test("x stops the run on screen, not a newer one, and a refusal is shown", async
 	await h.press(ESC as string, "x");
 	assert.deepEqual(h.calls.filter(([m]) => m === "agent.cancel").map(([, p]) => p), [{ id: "a" }, { id: "a" }]);
 	assert.match(h.text(), /agent\.cancel failed/);
+	h.hub.dispose();
+});
+
+test("Hub distinguishes a cancel request from an ended run", async () => {
+	const running: Run = { ...base, status: "running", finished_at: null, activity: "working" };
+	const replies: Record<string, unknown> = {
+		"agent.list": { runs: [running] },
+		"agent.cancel": { run: running },
+	};
+	const h = open([], replies);
+	await h.settle();
+	await h.press("x");
+	assert.match(h.text(), /Cancel requested; waiting for the run to stop/);
+	assert.doesNotMatch(h.text(), /Already ended/);
+	replies["agent.list"] = { runs: [{ ...running, status: "cancelled", finished_at: 115, summary: "partial output" }] };
+	await h.hub.load();
+	assert.doesNotMatch(h.text(), /waiting for the run to stop/);
+	assert.match(h.text(), /partial output/);
 	h.hub.dispose();
 });
 

@@ -102,6 +102,14 @@ struct Id {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ResultRequest {
+    id: String,
+    #[serde(default)]
+    check_workspace: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Output {
     id: String,
     offset: Option<u64>,
@@ -367,9 +375,15 @@ impl Server {
                 json!({"run": view(&manager.get(&p.id)?)})
             }
             "agent.result" => {
-                let p: Id = parse(params)?;
+                let p: ResultRequest = parse(params)?;
                 let text = manager.store.result(&p.id)?;
-                json!({"run": view(&manager.get(&p.id)?), "text": text})
+                let run = manager.get(&p.id)?;
+                let mut result = json!({"run": view(&run), "text": text});
+                if p.check_workspace {
+                    result["workspace_comparison"] =
+                        json!(manager.compare_job_workspace(&run).await);
+                }
+                result
             }
             "agent.output" => {
                 let p: Output = parse(params)?;
@@ -415,15 +429,16 @@ impl Server {
             }
             "github.status" => {
                 let p: Hosted = parse(params)?;
-                let cwd = Path::new(&p.cwd);
-                let found = github::status(&manager.store, cwd, p.refresh).await?;
-                let again = found
-                    .as_ref()
-                    .and_then(|r| r.value.as_ref()?.again(crate::now()));
-                let found = found.map(
-                    |r| json!({"observed_at": r.observed_at, "value": r.value, "error": r.error}),
-                );
-                json!({"reading": found, "again_secs": again})
+                let Some(here) = github::here(Path::new(&p.cwd)).await? else {
+                    return Ok(json!({"reading": null, "again_secs": null}));
+                };
+                let r = github::status(&manager.store, &here, p.refresh).await?;
+                let again = r.retry_secs();
+                let again = again.or_else(|| r.value.as_ref()?.again(crate::now()));
+                json!({
+                    "reading": {"observed_at": r.observed_at, "value": r.value, "error": r.error},
+                    "again_secs": again
+                })
             }
             "history.list" => {
                 let p: Place = parse(params)?;

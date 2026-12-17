@@ -21,6 +21,17 @@ const REST: Duration = Duration::from_secs(2);
 /// Names the run in a worker's environment. Agent CLIs start their tools in new
 /// sessions, which a signal to the process group does not reach.
 pub const RUN_ENV: &str = "OMS_V2_RUN";
+/// The same for a helper of a command that has the mark: it ends with the run, but
+/// its own end does not end the run.
+pub const PART_ENV: &str = "OMS_V2_PART_OF";
+
+/// What this process got, as far as it is text.
+pub fn own_env() -> Vec<(String, String)> {
+    let text = |(name, value): (OsString, OsString)| {
+        Some((name.into_string().ok()?, value.into_string().ok()?))
+    };
+    std::env::vars_os().filter_map(text).collect()
+}
 
 pub struct Spec {
     pub program: PathBuf,
@@ -410,7 +421,7 @@ fn sweep(run: &str) {
 #[cfg(target_os = "linux")]
 fn marked(run: &str, signal: impl Fn(Pid) -> Option<Signal>) -> bool {
     use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
-    let marker = format!("{RUN_ENV}={run}");
+    let markers = [RUN_ENV, PART_ENV].map(|name| format!("{name}={run}"));
     let mut found = false;
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let name = entry.file_name();
@@ -423,7 +434,8 @@ fn marked(run: &str, signal: impl Fn(Pid) -> Option<Signal>) -> bool {
             continue;
         };
         let env = std::fs::read(entry.path().join("environ")).unwrap_or_default();
-        if env.split(|b| *b == 0).any(|var| var == marker.as_bytes()) {
+        let mine = |var: &[u8]| markers.iter().any(|m| var == m.as_bytes());
+        if env.split(|b| *b == 0).any(mine) {
             found |= signal(pid).is_none_or(|signal| pidfd_send_signal(&handle, signal).is_ok());
         }
     }

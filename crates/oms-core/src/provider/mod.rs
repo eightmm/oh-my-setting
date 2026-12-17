@@ -396,7 +396,7 @@ impl Probe<'_> {
         Spec {
             program: self.program.clone(),
             args: args.iter().map(OsString::from).collect(),
-            env: billing::worker_env(self.cfg, self.login, std::env::vars()),
+            env: billing::worker_env(self.cfg, self.login, process::own_env().into_iter()),
             merged: false,
             // A neutral directory, so no project settings apply.
             cwd: self.paths.state.clone(),

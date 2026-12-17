@@ -63,6 +63,10 @@ export interface Run {
 	name: string | null;
 	exit_code: number | null;
 	log: string | null;
+	workspace_observation?: {
+		before: { tree: string; omitted: number } | null;
+		after: { tree: string; omitted: number } | null;
+	};
 }
 
 export interface Provider {
@@ -170,11 +174,12 @@ export type CheckState = "passed" | "failed" | "pending" | "cancelled" | "skippe
 export interface Hosted {
 	repo: string;
 	commit: string;
-	committed_at: number;
-	/** False while GitHub does not know this commit. */
-	pushed: boolean;
+	/** When it was first seen on GitHub; null while it is not there. */
+	pushed_at: number | null;
 	checks: { state: CheckState; passed: number; failed: number; pending: number; cancelled: number; skipped: number; unseen: number; bad: Check[] };
 	pull: {
+		/** Work in a fork has its pull request elsewhere. */
+		repo: string;
 		number: number;
 		title: string;
 		url: string;
@@ -187,7 +192,8 @@ export interface Hosted {
 		checks: CheckState;
 		review: "approved" | "changes_requested" | "review_required" | null;
 		unresolved: number;
-		reviews: number;
+		/** When somebody else last reviewed, or a person commented. */
+		remarked_at: string | null;
 		merge: string | null;
 		merged_as: string | null;
 	} | null;
@@ -214,13 +220,16 @@ export interface Methods {
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string }, { run: Run }];
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
-	"agent.result": [{ id: string }, { run: Run; text: string }];
+	"agent.result": [
+		{ id: string; check_workspace?: boolean },
+		{ run: Run; text: string; workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded" },
+	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
 	"agent.patch": [{ id: string }, Patch];
 	"agent.steer": [{ id: string; text: string }, { run: Run }];
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"job.start": [
-		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string },
+		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean },
 		{ run: Run },
 	];
 	/** The text without routine lines, and how many of those there were. */

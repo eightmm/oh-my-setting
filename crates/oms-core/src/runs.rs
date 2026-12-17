@@ -595,6 +595,7 @@ impl Manager {
             verdict: None,
             name: None,
             exit_code: None,
+            workspace_observation: None,
             log: None,
             owner: self.me.clone(),
             child: None,
@@ -929,7 +930,7 @@ impl Manager {
             resume: call.resume,
             cfg: &self.cfg,
         });
-        let mut env = billing::worker_env(&self.cfg, call.login, std::env::vars());
+        let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
         env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
         env.push((process::RUN_ENV.into(), call.id.into()));
         let limit = call

@@ -45,10 +45,10 @@
   "change": [
     "after", "at", "before", "files", "gone", "id", "kind", "label", "left_out", "of", "session", "total"
   ],
-  "hosted": ["checks", "commit", "committed_at", "pull", "pushed", "repo"],
+  "hosted": ["checks", "commit", "pull", "pushed_at", "repo"],
   "checks": ["bad", "cancelled", "failed", "passed", "pending", "skipped", "state", "unseen"],
   "pull": [
-    "base", "checks", "commit", "here", "merge", "merged_as", "number", "review", "reviews", "state", "title",
+    "base", "checks", "commit", "here", "merge", "merged_as", "number", "remarked_at", "repo", "review", "state", "title",
     "unresolved", "url"
   ],
   "error": ["code", "data", "message"],

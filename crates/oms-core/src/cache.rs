@@ -7,8 +7,8 @@ use crate::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{hash::Hasher, path::PathBuf, time::Duration};
 
-/// How long to wait for another process that reads the same.
-const PATIENCE: Duration = Duration::from_secs(20);
+/// How long to wait for another process that reads the same; longer than a read takes.
+const PATIENCE: Duration = Duration::from_secs(35);
 /// Milliseconds.
 const FIRST_RETRY: i64 = 60_000;
 const LAST_RETRY: i64 = 900_000;
@@ -29,9 +29,17 @@ pub struct Reading<T> {
 
 impl<T> Reading<T> {
     /// Each failure in a row doubles the time to the next attempt.
-    fn waits(&self, now: i64) -> bool {
+    fn pause(&self, now: i64) -> i64 {
+        if self.failures == 0 {
+            return 0;
+        }
         let wait = FIRST_RETRY << self.failures.saturating_sub(1).min(6);
-        self.failures > 0 && now - self.tried_at < wait.min(LAST_RETRY)
+        wait.min(LAST_RETRY) - (now - self.tried_at)
+    }
+    /// Seconds until a failed read is worth another try.
+    pub fn retry_secs(&self) -> Option<i64> {
+        let failed = self.error.is_some() && self.failures > 0;
+        failed.then(|| self.pause(millis()).max(0) / 1000 + 1)
     }
 }
 
@@ -51,13 +59,14 @@ pub fn name(kind: &str, parts: &[&str]) -> String {
 }
 
 /// The kept reading if `fresh` accepts it, else a new one. `now_please` also
-/// ends the pause after failures; for a request the user made.
+/// ends the pause after failures; for a request the user made. `read` gets the last
+/// good value.
 pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
     store: &Store,
     name: &str,
     now_please: bool,
     fresh: impl Fn(&T, i64) -> bool,
-    read: impl AsyncFnOnce() -> Result<T>,
+    read: impl AsyncFnOnce(Option<T>) -> Result<T>,
 ) -> Result<Reading<T>> {
     let file = store.cache().join(format!("{name}.json"));
     let load =
@@ -68,7 +77,7 @@ pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
         // One that began after the question answers it.
         let ours = now_please && kept.tried_at < asked;
         let usable = kept.value.as_ref().is_some_and(|v| fresh(v, age));
-        !ours && (kept.waits(millis()) || kept.error.is_none() && usable)
+        !ours && (kept.pause(millis()) > 0 || kept.error.is_none() && usable)
     };
     let until = tokio::time::Instant::now() + PATIENCE;
     let _turn = loop {
@@ -80,10 +89,11 @@ pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
             break turn;
         }
         if tokio::time::Instant::now() > until {
-            return kept.ok_or_else(|| {
-                let text = "another session has been reading this for too long";
-                Failure::new(crate::types::FailureKind::Timeout, text)
-            });
+            let text = "another session has been reading this for too long";
+            let error = Failure::new(crate::types::FailureKind::Timeout, text);
+            let mut kept = kept.ok_or(error.clone())?;
+            kept.error = Some(error);
+            return Ok(kept);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
@@ -92,7 +102,7 @@ pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
         return Ok(kept.clone());
     }
     let tried_at = millis();
-    let reading = match read().await {
+    let reading = match read(kept.as_ref().and_then(|k| k.value.clone())).await {
         Ok(value) => Reading {
             observed_at: crate::now(),
             value: Some(value),

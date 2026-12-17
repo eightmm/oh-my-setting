@@ -26,6 +26,8 @@ export class Hub implements Component {
 	private readonly host: HubHost;
 	private tab: Tab;
 	private runs: Run[] = [];
+	/** Requests acknowledged by the core in this Hub, not terminal outcomes. */
+	private readonly cancelling = new Set<string>();
 	private selected: string | undefined;
 	private pages: Partial<Record<Tab, string>> = {};
 	private message = "Loading…";
@@ -63,6 +65,9 @@ export class Hub implements Component {
 			if (this.reader) await this.read();
 			if (this.tab === "agents") {
 				this.runs = (await this.host.core.call("agent.list", { limit: 50 })).runs;
+				for (const id of this.cancelling) {
+					if (!this.runs.some((run) => run.id === id && isLive(run))) this.cancelling.delete(id);
+				}
 				this.message = "No agents yet.";
 				// Pinned, so a run that starts later does not move the selection.
 				this.selected ??= this.runs[0]?.id;
@@ -164,6 +169,17 @@ export class Hub implements Component {
 		else throw new Error(`Nothing was changed: later edits are in the way in ${done.conflicts.join(", ")}.`);
 	}
 
+	private async cancel(id: string): Promise<void> {
+		const { run } = await this.host.core.call("agent.cancel", { id });
+		if (isLive(run)) {
+			this.cancelling.add(id);
+			this.said = `Cancel requested for ${id}; the run has not stopped yet.`;
+		} else {
+			this.cancelling.delete(id);
+			this.said = `${id} has already ended: ${run.status}.`;
+		}
+	}
+
 	private act(work: Promise<unknown>): void {
 		work.then(
 			() => this.load(),
@@ -211,7 +227,7 @@ export class Hub implements Component {
 			this.act(this.open("transcript"));
 		} else if (key("x") && this.tab === "agents") {
 			const id = this.reader?.run ?? this.current?.id;
-			if (id) this.act(this.host.core.call("agent.cancel", { id }));
+			if (id) this.act(this.cancel(id));
 		} else if (this.reader?.diff && key("n", "p")) {
 			this.top = this.reader.diff.jump(this.top, key("n") ? 1 : -1);
 		} else if (this.tab === "agents" && this.current) {
@@ -273,12 +289,14 @@ export class Hub implements Component {
 			// who() already shows the command of a job.
 			const task = run.action === "job" ? "" : theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
 			const code = run.exit_code ? theme.fg("error", ` exit ${run.exit_code}`) : "";
-			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s${code}  ${place}${task}`;
+			const stopping = this.cancelling.has(run.id) ? theme.fg("dim", " · cancel requested") : "";
+			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s${code}${stopping}  ${place}${task}`;
 		});
 		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
 		const marked = this.runs.find((r) => r.id === this.marked);
 		const known = current.route.filter((r) => r.startsWith("overlap: "));
-		const note = isLive(current) ? [current.activity ?? current.status, ...known].join("\n") : detail(current, patch, marked);
+		const activity = this.cancelling.has(current.id) ? "Cancel requested; waiting for the run to stop." : current.activity ?? current.status;
+		const note = isLive(current) ? [activity, ...known].join("\n") : detail(current, patch, marked);
 		const below = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}
