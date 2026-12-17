@@ -18,7 +18,7 @@ const FEW = 6;
 const MANY = 40;
 
 /** Tools that change no file of the user. Any other one may, a shell above all. */
-const HARMLESS = /^(read|grep|find|ls|tool_search|oms_(delegate|agents|result|cancel|changes))$/;
+const HARMLESS = /^(read|grep|find|ls|tool_search|oms_(delegate|status|result|cancel|changes|handoff))$/;
 
 export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionContext): Look } {
 	/** The state before the part of the turn that is not recorded yet; null when there is no repository. */

@@ -212,6 +212,24 @@ test("a diff fits every size, drops no character and has only our colours", asyn
 	h.hub.dispose();
 });
 
+test("a patch is applied after a second key only, and says when it does not fit", async () => {
+	const none = { files: [], total: 0, left_out: [] };
+	const h = open([written], { "agent.patch": patch, "history.undo": { ...none, entry: { id: "c1" }, conflicts: [], already: false } });
+	await h.settle();
+	await h.press("a", "n", "a");
+	assert.match(h.text(), /Apply this patch to \/w\? y apply/);
+	assert.equal(h.calls.some(([m]) => m === "history.undo"), false);
+	await h.press("y");
+	assert.deepEqual(h.calls.find(([m]) => m === "history.undo")?.[1], { cwd: "/w", id: "w1", forward: true });
+	assert.match(h.text(), /Applied as c1/);
+	h.hub.dispose();
+	const late = open([written], { "agent.patch": patch, "history.undo": { ...none, entry: null, conflicts: ["a.ts"], already: false } });
+	await late.settle();
+	await late.press("a", "y");
+	assert.match(late.text(), /Nothing was changed: later edits are in the way in a\.ts/);
+	late.hub.dispose();
+});
+
 test("a verdict takes a second key, and two patches show what they share", async () => {
 	const other: Run = { ...written, id: "w2", changed_files: ["M\told.ts", "A\tb.ts"] };
 	const live: Run = { ...base, id: "l1", status: "running", finished_at: null, route: ["overlap: w1 (not judged yet) has changed a.ts"] };

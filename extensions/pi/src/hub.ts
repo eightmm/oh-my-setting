@@ -37,8 +37,10 @@ export class Hub implements Component {
 	private patch: { run: string; found?: Patch } | undefined;
 	/** The run to compare the selected one with. */
 	private marked: string | undefined;
-	/** The run whose verdict the next key gives. */
-	private judging: string | undefined;
+	/** The run the next key decides about. */
+	private asking: { run: Run; apply: boolean } | undefined;
+	/** What an action did, shown until the next key. */
+	private said: string | undefined;
 	private top = 0;
 	private follow = true;
 	private timer: NodeJS.Timeout | undefined;
@@ -149,6 +151,19 @@ export class Hub implements Component {
 		reader.text = (reader.text + format.clean(text)).slice(-200_000);
 	}
 
+	private question({ run, apply }: NonNullable<Hub["asking"]>): string {
+		if (!apply) return `Verdict on ${run.id}: y accepted · n rejected · any other key: none`;
+		return `Apply this patch to ${format.clean(run.cwd)}? y apply · any other key: no`;
+	}
+
+	/** All of the patch or nothing; the history records it, so it can be undone. */
+	private async adopt({ id, cwd }: Run): Promise<void> {
+		const done = await this.host.core.call("history.undo", { cwd, id, forward: true });
+		if (done.entry) this.said = `Applied as ${done.entry.id}. To take it back, say so in the chat.`;
+		else if (done.already) this.said = "The files already have this change.";
+		else throw new Error(`Nothing was changed: later edits are in the way in ${done.conflicts.join(", ")}.`);
+	}
+
 	private act(work: Promise<unknown>): void {
 		work.then(
 			() => this.load(),
@@ -160,13 +175,15 @@ export class Hub implements Component {
 	}
 
 	handleInput(data: string): void {
-		this.problem = undefined;
+		this.problem = this.said = undefined;
 		const key = (...ids: Parameters<typeof matchesKey>[1][]) => ids.some((id) => matchesKey(data, id));
-		if (this.judging) {
-			const id = this.judging;
-			this.judging = undefined;
+		if (this.asking) {
+			const { run, apply } = this.asking;
+			const { id } = run;
+			this.asking = undefined;
 			const verdict = key("y") ? "accepted" : key("n") ? "rejected" : undefined;
-			if (verdict) this.act(this.host.core.call("agent.verdict", { id, verdict }));
+			if (apply && key("y")) this.act(this.adopt(run));
+			else if (!apply && verdict) this.act(this.host.core.call("agent.verdict", { id, verdict }));
 			return this.host.redraw();
 		}
 		const step = key("up", "k") ? -1 : key("down", "j") ? 1 : key("pageUp") ? -this.page : key("pageDown") ? this.page : 0;
@@ -198,12 +215,12 @@ export class Hub implements Component {
 		} else if (this.reader?.diff && key("n", "p")) {
 			this.top = this.reader.diff.jump(this.top, key("n") ? 1 : -1);
 		} else if (this.tab === "agents" && this.current) {
-			// Keys for the work of one run; `a` is free for applying its patch.
 			const run = this.runs.find((r) => r.id === this.reader?.run) ?? this.current;
 			if (key("d")) this.act(this.review());
 			else if (key("m")) this.marked = this.marked === run.id ? undefined : run.id;
 			else if (key("v") && isLive(run)) this.problem = "There is no result to judge yet.";
-			else if (key("v")) this.judging = run.id;
+			else if (key("v")) this.asking = { run, apply: false };
+			else if (key("a") && run.patch && !isLive(run)) this.asking = { run, apply: true };
 		}
 		this.host.redraw();
 	}
@@ -218,11 +235,11 @@ export class Hub implements Component {
 		const tabs = TABS.map((t) => (t === this.tab ? theme.bold(theme.fg("accent", t)) : theme.fg("dim", t)));
 		const run = this.current;
 		const keys = this.reader?.diff
-			? "↑↓ scroll · n/p file · v verdict · esc back"
+			? "↑↓ scroll · n/p file · a apply · v verdict · esc back"
 			: this.reader
 				? "↑↓ scroll · end follow · x cancel · esc back"
 				: this.tab === "agents"
-					? `↑↓ · ${run?.patch ? "d diff · v verdict · m compare · " : ""}enter report · t transcript · x cancel · tab limits · esc close`
+					? `↑↓ · ${run?.patch ? "d diff · a apply · v verdict · m compare · " : ""}enter report · t transcript · x cancel · tab limits · esc close`
 					: "↑↓ scroll · tab next · esc close";
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : this.main(width);
 		// After the body, which knows where a diff is scrolled to.
@@ -230,9 +247,11 @@ export class Hub implements Component {
 		const title = this.reader ? theme.fg("accent", place + this.reader.title) : tabs.join("  ");
 		const foot = this.problem
 			? theme.fg("error", format.clean(this.problem))
-			: this.judging
-				? theme.fg("accent", `Verdict on ${this.judging}: y accepted · n rejected · any other key: none`)
-				: theme.fg("dim", keys);
+			: this.asking
+				? theme.fg("accent", this.question(this.asking))
+				: this.said
+					? theme.fg("success", format.clean(this.said))
+					: theme.fg("dim", keys);
 		return [rule, ` OMS  ${title}`, "", ...body, "", ` ${foot}`, rule].map((l) =>
 			truncateToWidth(l, width),
 		);

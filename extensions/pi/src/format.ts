@@ -42,8 +42,8 @@ export function facts(run: Run): string {
 		);
 		if (run.root) {
 			out.push(
-				`To adopt it: git -C '${run.root}' apply '${run.patch}'`,
-				"If that fails, nothing was changed; merge by hand from the patch.",
+				`To adopt it: oms_changes with id ${run.id} and apply, from ${run.root}.`,
+				"If it does not fit, nothing is changed; merge by hand from the patch.",
 			);
 		}
 	}
