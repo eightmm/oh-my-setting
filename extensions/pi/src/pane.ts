@@ -1,4 +1,4 @@
-// A pane beside or below Pi in tmux. Pi has no layout slot for a sidebar and an overlay
+// A pane beside or above Pi in tmux. Pi has no layout slot for a sidebar and an overlay
 // would cover the conversation. `oms-v2 pane` shows the frames sent to it over a
 // private socket, so the pane reads nothing, polls nothing and ends with Pi.
 import { execFile } from "node:child_process";
@@ -10,14 +10,15 @@ import { findCore } from "./core.ts";
 
 /** Where the pane goes, and its width there or its height. */
 export interface Place {
-	at: "beside" | "below";
+	at: "beside" | "above";
 	size: number;
 }
 
 /**
  * The place in an area of this size. A wide window has
  * columns to spare, a tall one lines. Pi keeps at least 100 columns or 40 lines;
- * `asked` is for a user who wants the pane rather than that.
+ * `asked` is for a user who wants the pane rather than that. Above, not below: the
+ * input stays at the end of the window.
  */
 export function place(width: number, height: number, asked = false): Place | undefined {
 	const part = (total: number, least: number, most: number) => Math.min(most, Math.max(least, Math.floor(total)));
@@ -25,7 +26,7 @@ export function place(width: number, height: number, asked = false): Place | und
 	const roomy = width >= (asked ? 100 : 140) && height >= 20;
 	// A cell is about twice as high as it is wide.
 	if (roomy && width >= 1.4 * height) return beside;
-	if (width >= 80 && height >= 50) return { at: "below", size: part(height / 8, 9, 16) };
+	if (width >= 80 && height >= 50) return { at: "above", size: part(height / 10, 9, 12) };
 	return roomy ? beside : undefined;
 }
 
@@ -40,7 +41,7 @@ const tmux = (...args: string[]): Promise<string> =>
 		execFile("tmux", args, { timeout: 5000 }, (error, out) => (error ? reject(error) : resolve(out.trim())));
 	});
 
-const SPLIT = { beside: "-h", below: "-v" } as const;
+const SPLIT = { beside: ["-h"], above: ["-v", "-b"] };
 /**
  * The area Pi and the pane `id` share, or Pi's own without one, and where that
  * pane is. Nothing while a pane is zoomed or the user keeps ours elsewhere.
@@ -59,8 +60,8 @@ export async function area(id?: string): Promise<{ width: number; height: number
 	if (ours?.top === pi.top && ours.left === pi.left + pi.width + 1) {
 		return { at: "beside", width: pi.width + 1 + ours.width, height: Math.max(pi.height, ours.height) };
 	}
-	if (ours?.left === pi.left && ours.top === pi.top + pi.height + 1) {
-		return { at: "below", width: Math.max(pi.width, ours.width), height: pi.height + 1 + ours.height };
+	if (ours?.left === pi.left && pi.top === ours.top + ours.height + 1) {
+		return { at: "above", width: Math.max(pi.width, ours.width), height: pi.height + 1 + ours.height };
 	}
 	return undefined;
 }
@@ -100,7 +101,7 @@ export class Pane {
 		// Closed before it listens, it only says `close`.
 		await new Promise<void>((resolve, reject) => server.once("error", reject).once("close", resolve).listen(path, resolve));
 		if (this.gone) return;
-		const split = ["split-window", "-d", SPLIT[at], "-l", String(size), "-t", process.env.TMUX_PANE ?? ""];
+		const split = ["split-window", "-d", ...SPLIT[at], "-l", String(size), "-t", process.env.TMUX_PANE ?? ""];
 		this.id = await tmux(...split, "-P", "-F", "#{pane_id}", `exec ${quoted(findCore())} pane ${quoted(path)}`);
 		// Keys typed there by mistake go nowhere.
 		await tmux("select-pane", "-d", "-t", this.id);
@@ -128,12 +129,12 @@ export class Pane {
 	}
 
 	/** Moves the running pane, or gives it another size where it is. */
-	async move(from: Place["at"], { at, size }: Place): Promise<void> {
+	async moveTo(from: Place["at"], { at, size }: Place): Promise<void> {
 		if (at === from) {
 			await tmux("resize-pane", "-t", this.id, at === "beside" ? "-x" : "-y", String(size));
 			return;
 		}
-		await tmux("move-pane", "-d", SPLIT[at], "-l", String(size), "-s", this.id, "-t", process.env.TMUX_PANE ?? "");
+		await tmux("move-pane", "-d", ...SPLIT[at], "-l", String(size), "-s", this.id, "-t", process.env.TMUX_PANE ?? "");
 	}
 
 	paint(): void {
