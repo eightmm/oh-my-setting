@@ -14,7 +14,7 @@ const base: Run = {
 	name: null, exit_code: null, log: null,
 };
 
-function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false) {
+function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, session?: string) {
 	const calls: [string, unknown][] = [];
 	let rows = 40;
 	let closed = false;
@@ -29,6 +29,7 @@ function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false) 
 			}) as HubHost["core"]["call"],
 		},
 		cwd: "/w",
+		session,
 		main: async () => "main m: local",
 		theme: { fg: (c: string, t: string) => (tint ? `\u001b[3${c.length % 8}m${t}\u001b[39m` : t), bold: (t: string) => t } as HubHost["theme"],
 		rows: () => rows,
@@ -88,6 +89,25 @@ test("selection, report and escape", async () => {
 	await h.press(ESC as string);
 	assert.equal(h.closed(), true);
 	h.hub.dispose();
+});
+
+test("Hub can scope recent runs on the core to the session that started them", async (t) => {
+	const another = { ...base, id: "r2", session: "other", task: "Other session work" };
+	const replies: Record<string, unknown> = { "agent.list": { runs: [another, base] } };
+	const h = open([], replies, false, "s");
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	assert.match(h.text(), /All sessions/);
+	assert.match(h.text(), /Other session work/);
+	replies["agent.list"] = { runs: [base] };
+	await h.press("s");
+	assert.match(h.text(), /Started here/);
+	assert.doesNotMatch(h.text(), /Other session work/);
+	assert.deepEqual(h.calls.findLast(([m]) => m === "agent.list")?.[1], { limit: 50, session: "s" });
+	replies["agent.list"] = { runs: [another, base] };
+	await h.press("s");
+	assert.match(h.text(), /All sessions/);
+	assert.deepEqual(h.calls.findLast(([m]) => m === "agent.list")?.[1], { limit: 50 });
 });
 
 test("a command shows itself and its exit code", async () => {

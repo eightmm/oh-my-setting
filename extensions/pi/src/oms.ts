@@ -453,6 +453,7 @@ export default function oms(pi: ExtensionAPI): void {
 						core,
 						theme,
 						cwd: ctx.cwd,
+						session: ctx.sessionManager.getSessionId(),
 						main: async () => (await mainLine(ctx))?.text,
 						rows: () => tui.terminal.rows,
 						redraw: () => tui.requestRender(),
