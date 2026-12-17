@@ -148,14 +148,20 @@ test("a core that is slow to answer holds up neither the start nor the end", asy
 	rmSync(dir, { recursive: true });
 });
 
-run("a program with nothing else to do still comes back from closing the core", async () => {
+run("a program with nothing else to do still comes back from closing the core", async (r) => {
 	const core = join(import.meta.dirname, "../src/core.ts");
 	const script = `const { Core } = await import(${JSON.stringify(core)});
 		const core = new Core({ onNotice() {}, onLost() {}, onRecovered() {} });
 		await core.call("agent.list", {});
+		const { child } = core;
 		await core.close();
-		console.log("closed");`;
-	assert.equal(execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8" }), "closed\n");
+		console.log("closed", child.exitCode);`;
+	const told = (bin: string) => execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 10_000, env: { ...process.env, OMS_V2_BIN: bin } });
+	assert.equal(told(binary), "closed 0\n");
+	// One that does not stop keeps nobody waiting for its output.
+	const deaf = join(r.home, "deaf");
+	writeFileSync(deaf, `#!/bin/sh\ntrap '' TERM\n${binary} "$@"\nsleep 25\n`, { mode: 0o755 });
+	assert.equal(told(deaf), "closed null\n");
 });
 
 run("commands go on over /new, and an end in between reaches the session that asked", async (r) => {

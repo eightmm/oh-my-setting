@@ -867,7 +867,7 @@ impl Manager {
                     let text = "cancelled on request";
                     return Err(Failure::new(FailureKind::Cancelled, text));
                 };
-                self.store.put(call.id, "base", &copy.base)?;
+                self.store.copied(call.id, &copy.base)?;
                 let skipped = copy.skipped.join(", ");
                 self.update(call.id, |run| {
                     run.root = copy.repo.as_ref().map(|r| r.display().to_string());

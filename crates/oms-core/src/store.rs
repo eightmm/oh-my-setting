@@ -189,6 +189,16 @@ impl Store {
         fs::read_to_string(self.dir(id).join("base")).ok()
     }
 
+    /// Notes what a run's new copy started from. An earlier attempt may have had
+    /// a copy of its own that is dealt with.
+    pub fn copied(&self, id: &str, base: &str) -> Result<()> {
+        self.put(id, "base", base)?;
+        match fs::remove_file(self.dir(id).join("collected")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
+
     /// Notes that nothing more is to be taken from a run's copy.
     pub fn collected(&self, run: &RunRecord) -> Result<()> {
         self.save(run)?;

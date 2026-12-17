@@ -870,6 +870,23 @@ fn closing_the_client_stops_its_workers() {
 }
 
 #[test]
+fn a_killed_core_keeps_the_work_of_a_second_attempt() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run(
+        "FAKE=quota@codex FAKE=editgate@claude",
+        json!({"mode": "write"}),
+    );
+    eventually("claude changed a file", || rig.read("edited") == "claude\n");
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let mut c = rig.serve();
+    let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+    assert_eq!(run["status"], "interrupted");
+    assert_eq!(run["changed_files"], json!(["M\ta.txt"]));
+}
+
+#[test]
 fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     let rig = Rig::new();
     let mut c = rig.serve();

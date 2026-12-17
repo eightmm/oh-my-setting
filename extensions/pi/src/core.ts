@@ -1,6 +1,7 @@
 // One lazily started `oms-v2 serve` child. If it is missing or dies, calls fail
 // with a message and the next call starts a new one; Pi itself is unaffected.
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import type { Socket } from "node:net";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -112,7 +113,7 @@ export class Core {
 		if (!this.answered) this.child.kill();
 		await Promise.race([this.ended, new Promise<void>((resolve) => setTimeout(resolve, 1500).unref())]);
 		// Not earlier: with nothing else to wait for Node would end right here.
-		this.child.unref();
+		for (const part of [this.child, this.child.stdout as Socket, this.child.stderr as Socket]) part.unref();
 	}
 
 	private send(connection: Connection, method: string, params: unknown): Promise<unknown> {
@@ -141,7 +142,7 @@ export class Core {
 		});
 		child.stdin.on("error", () => {}); // `close` reports the reason.
 		let end = (_reason: string) => {};
-		const ended = new Promise<void>((resolve) => {
+		const ended = (this.ended = new Promise<void>((resolve) => {
 			end = (reason) => {
 				end = () => {}; // `error` and `close` can both fire, the first one counts.
 				resolve();
@@ -151,7 +152,7 @@ export class Core {
 				pending.clear();
 				if (ready && !this.closed) this.options.onLost(detail);
 			};
-		});
+		}));
 		child.on("error", (error: NodeJS.ErrnoException) =>
 			end(
 				error.code === "ENOENT"

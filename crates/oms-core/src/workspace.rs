@@ -746,15 +746,6 @@ impl Checkout {
 
     /// Takes over a complete copy left by a dead owner.
     pub fn reopen(at: &Path, base: String) -> Self {
-        // Git that was killed with its owner leaves its lock. The worker could
-        // have written the link, so only the place made for this copy counts.
-        let link = std::fs::read_to_string(at.join(".git")).unwrap_or_default();
-        let admin = Path::new(link.trim_end().strip_prefix("gitdir: ").unwrap_or_default());
-        if admin.parent().is_some_and(|dir| dir.ends_with("worktrees"))
-            && admin.file_name() == at.file_name()
-        {
-            let _ = std::fs::remove_file(admin.join("index.lock"));
-        }
         Self {
             repo: None,
             skipped: Vec::new(),
@@ -784,7 +775,9 @@ impl Checkout {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
             _ => {}
         }
-        let env = [("GIT_INDEX_FILE", &*index)];
+        // Git dies with the run if this core does, so the next one has it alone.
+        let run = Path::new(self.path.file_name().unwrap_or_default());
+        let env = [("GIT_INDEX_FILE", &*index), (process::RUN_ENV, run)];
         let mut left_out = stage(&self.path, &env, false).await?;
         let mut more = self.left_out(&env).await?;
         more.retain(|name| !left_out.contains(name));
@@ -929,6 +922,11 @@ impl Checkout {
 mod tests {
     use super::*;
 
+    /// A copy is named after its run, and one run's end stops what carries its name.
+    fn own(tmp: &Path) -> PathBuf {
+        tmp.join(tmp.file_name().unwrap())
+    }
+
     fn sh(dir: &Path, script: &str) -> String {
         let out = std::process::Command::new("sh")
             .args(["-ec", script])
@@ -962,7 +960,7 @@ mod tests {
             "git status --porcelain; git stash list; git for-each-ref",
         );
 
-        let copy = Checkout::create(&repo.join("sub"), &tmp.join("copy"))
+        let copy = Checkout::create(&repo.join("sub"), &own(&tmp))
             .await
             .unwrap();
         assert!(copy.cwd.ends_with("sub"));
@@ -1119,7 +1117,7 @@ mod tests {
         );
         let big = std::fs::File::create(repo.join("big")).unwrap();
         big.set_len(MAX_FILE + 1).unwrap();
-        let mut copy = Checkout::create(&repo, &tmp.join("copy")).await.unwrap();
+        let mut copy = Checkout::create(&repo, &own(&tmp)).await.unwrap();
         copy.skipped.sort();
         assert_eq!(copy.skipped, ["big", "nested/"]);
         for name in ["한글 *?.txt", "a\tb", "link"] {
@@ -1154,7 +1152,7 @@ mod tests {
             for f in big big2 big3 file kept edit.bat mode.bat run.bat seen.bat tree win win2 win3 win4; do
                 echo 1 > $f; done; git add .; git commit -qm i; git config filter.lfs.smudge false",
         );
-        let copy = Checkout::create(&repo, &tmp.join("copy")).await.unwrap();
+        let copy = Checkout::create(&repo, &own(&tmp)).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         // Git converted these itself.
         let change = copy.change(&tmp.join("p")).await.unwrap();
@@ -1248,7 +1246,7 @@ mod tests {
                 git -C {name} -c user.name=t -c user.email=t@example.invalid commit -qm q"
             )
         };
-        let copy = Checkout::create(&repo, &tmp.join("copy")).await.unwrap();
+        let copy = Checkout::create(&repo, &own(&tmp)).await.unwrap();
         for (script, files, left) in [
             (
                 "rm both; mkdir both; echo x > both/a".into(),
@@ -1303,7 +1301,7 @@ mod tests {
             at 'sub su\\b' 1; git commit -qm 4; git switch -qc left; at 'sub su\\b' 2; echo 4 > x; git add x
             git commit -qm 5; git switch -q ours; at sub 3; git rm -q --cached 'su\\b'; git commit -qm 6",
         );
-        let copy = Checkout::create(&repo, &tmp.join("copy")).await.unwrap();
+        let copy = Checkout::create(&repo, &own(&tmp)).await.unwrap();
         sh(
             &copy.path,
             "git merge left > /dev/null 2>&1 || true; git status --short | grep -q 'UU sub'",
