@@ -216,6 +216,8 @@ run("`bash = false` leaves Pi's bash alone", async (r) => {
 	await r.tool("oms_status", {});
 	assert.equal(r.tools.bash, undefined);
 	assert.equal(await r.emit("tool_result", result(passing)), undefined);
+	const call = { toolName: "bash", toolCallId: "c/1", parentToolCallId: "c", input: { command: "make", background: true } };
+	assert.equal(await r.emit("tool_call", call), undefined);
 });
 
 run("the foreground stays Pi's own, and print mode has nothing else", async (r) => {

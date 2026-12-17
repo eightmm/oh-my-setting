@@ -1,6 +1,7 @@
 // Shell commands in the background, as one more parameter of Pi's own `bash`.
-// Whatever watches or blocks `bash` therefore sees these commands too. Long
-// output of any bash call is shortened by the core before it enters the context.
+// Whatever watches or blocks the call of `bash` therefore sees these commands
+// too, but not their output. Long output of any bash call is shortened by the
+// core before it enters the context.
 import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -53,7 +54,7 @@ function keep(text: string): string {
  * new job and whether its success should go on by itself.
  */
 export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (run: Run, wake: boolean) => void): void {
-	let builtin = false;
+	let [builtin, ours] = [false, false];
 	const ask = () => pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo.source === "builtin" && pi.getActiveTools().includes("bash");
 
 	// Not in session_start: of two extensions that register a name the one loaded
@@ -70,6 +71,7 @@ export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (
 		const options = { ...(shellPath ? { shellPath } : {}), ...(commandPrefix ? { commandPrefix } : {}) };
 		// Without renderers of its own the tool keeps Pi's.
 		const { renderCall: _call, renderResult: _result, ...bash } = createBashToolDefinition(ctx.cwd, options);
+		ours = true;
 		pi.registerTool({
 			...bash,
 			promptGuidelines: [
@@ -113,7 +115,7 @@ export function jobs(pi: ExtensionAPI, core: Core, fresh: () => void, started: (
 	});
 
 	pi.on("tool_call", (event) => {
-		if (!builtin || !event.parentToolCallId || !isToolCallEventType("bash", event)) return undefined;
+		if (!ours || !event.parentToolCallId || !isToolCallEventType("bash", event)) return undefined;
 		// It would get no exit code and no output where it expects both.
 		const reason = "A script cannot start a background command; leave `background` out, or call bash directly";
 		return (event.input as { background?: boolean }).background ? { block: true, reason } : undefined;
