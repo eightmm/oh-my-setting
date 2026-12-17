@@ -165,6 +165,9 @@ fn become_kept(
         let what = open.session.as_deref().unwrap_or("for this directory");
         return Failure::invalid(format!("no session {what}; `oms-v2 sessions` lists them"));
     }
+    if in_our_tmux() {
+        return failed(&mut apart(direct));
+    }
     if std::env::var_os("TMUX").is_some() {
         return failed(&mut direct);
     }
@@ -208,6 +211,38 @@ fn tmux() -> Command {
     let mut tmux = Command::new("tmux");
     tmux.args(["-L", "oms-v2"]);
     tmux
+}
+
+fn in_our_tmux() -> bool {
+    std::env::var("TMUX").is_ok_and(|t| t.contains("/oms-v2,"))
+}
+
+/// tmux gives each pane a systemd scope, and systemd ends a whole scope when the
+/// kernel kills one process in it for lack of memory: one greedy build or training
+/// would take Pi and every agent along. In a scope that goes on only that one ends.
+/// Where systemd is missing, or too old to do that, this changes nothing.
+fn apart(direct: Command) -> Command {
+    let scope = || {
+        let mut scope = Command::new("systemd-run");
+        scope.args(["--user", "--scope", "--quiet", "--collect"]);
+        scope.args(["--property=OOMPolicy=continue", "--"]);
+        scope
+    };
+    let mut probe = scope();
+    probe.arg("true").stdin(Stdio::null());
+    probe.stdout(Stdio::null()).stderr(Stdio::null());
+    if !probe.status().is_ok_and(|s| s.success()) {
+        return direct;
+    }
+    let mut kept = scope();
+    kept.arg(direct.get_program()).args(direct.get_args());
+    for (name, value) in direct.get_envs() {
+        match value {
+            Some(value) => kept.env(name, value),
+            None => kept.env_remove(name),
+        };
+    }
+    kept
 }
 
 fn has_tmux() -> bool {
@@ -285,7 +320,7 @@ fn pick<'a>(sessions: &'a [Session], name: &str, cwd: &Path) -> Option<&'a Sessi
 fn enter(session: &Session, open: &Open) -> Command {
     let target = format!("={}", session.name);
     let mut tmux = tmux();
-    if std::env::var("TMUX").is_ok_and(|t| t.contains("/oms-v2,")) {
+    if in_our_tmux() {
         tmux.args(["switch-client", "-t", &target]);
     } else {
         // In the user's own tmux this is one inside the other, rather than a second Pi.
