@@ -428,6 +428,34 @@ fn lost_hidden_and_marked_files_are_named() {
         (vec!["a.txt"], vec!["same", "skip"])
     );
 
+    // Their content is in no commit, so a turn that takes it away says so.
+    let turn = r.turn("drop", &[], "rm skip; mv same same.bak");
+    assert_eq!(names(&turn["files"]), ["same.bak"]);
+    let mut left = names(&turn["left_out"]);
+    left.sort_unstable();
+    assert_eq!(left, ["same", "skip"]);
+    assert_eq!(r.turn("idle", &[], "true"), Value::Null);
+    r.sh(
+        "echo 3 > skip; mkdir d; echo 3 > d/f; git add d; git commit -qm d; echo 4 > d/f
+        git update-index --skip-worktree d/f; echo 3 > same",
+    );
+    let turn = r.turn(
+        "replace",
+        &[],
+        "rm skip; mkdir skip; echo n > skip/n; mv d e; ln -s e d; rm same; ln -s e same",
+    );
+    let mut left = names(&turn["left_out"]);
+    left.sort_unstable();
+    assert_eq!(left, ["d/f", "same", "skip", "skip/n"]);
+    r.sh("rm d; mv e d; rm same; echo 3 > same; echo 1 > a.txt");
+    // One that Git looks at again did not change by that.
+    let turn = r.turn("unmark", &[], "git update-index --no-skip-worktree d/f");
+    assert_eq!(
+        (turn["total"].as_u64(), names(&turn["left_out"])),
+        (Some(0), vec!["d/f"])
+    );
+    assert_eq!(r.entries().len(), 5);
+
     // A core that did not see the start cannot tell hidden files from new ones.
     let since = r.call("workspace.changes", json!({})).unwrap();
     r.core = r.rig.serve();
@@ -440,7 +468,7 @@ fn lost_hidden_and_marked_files_are_named() {
             .unwrap()
             .contains("restarted during this turn")
     );
-    assert_eq!(r.entries().len(), 2);
+    assert_eq!(r.entries().len(), 5);
 }
 
 #[test]
@@ -492,6 +520,18 @@ fn what_the_history_cannot_give_back_is_named_and_left_alone() {
             .contains("not covered: run.log"),
         "{error}"
     );
+    assert_eq!(r.turn("nothing", &[], "true"), Value::Null);
+    // A repository in the place of a file, a new one, and a name Git refuses.
+    let script = "rm a.txt; for d in a.txt made; do git init -q $d; echo 1 > $d/f; git -C $d add .
+        git -C $d -c user.name=t -c user.email=t@example.invalid commit -qm 1; done
+        ln -s notes .gitmodules; echo k > k";
+    let moved = r.turn("replace", &[], script);
+    assert_eq!(names(&moved["files"]), ["k"]);
+    let mut left = names(&moved["left_out"]);
+    left.sort_unstable();
+    assert_eq!(left, [".gitmodules", "a.txt/", "made/"]);
+    r.undo(&moved["id"], json!({}));
+    assert_eq!(r.sh("cat a.txt/f; ls k 2>&1 || true").lines().count(), 2);
     assert_eq!(r.turn("nothing", &[], "true"), Value::Null);
 
     for path in ["../home.txt", "/etc/passwd", "nested/n", "", "."] {

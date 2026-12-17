@@ -16,7 +16,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime},
 };
 
 const KEEP: usize = 50;
@@ -383,16 +383,20 @@ impl History {
         let unseen = &start.unseen;
         let since = tree(&self.root, &turn.since).await?;
         let index = Temp::new(&self.dir);
-        let (now, _) = snapshot(&self.root, &index.0).await?;
-        let (mut rows, mut left_out) = (self.rows(&since, &now).await?, Vec::new());
+        let (now, skipped) = snapshot(&self.root, &index.0).await?;
+        let mut rows = self.rows(&since, &now).await?;
         // Whatever a tree lacks for another reason than a change of this turn
         // must not look made or deleted: taking that back would do harm.
         let hidden: HashSet<_> = unseen.iter().map(|name| unquote(name)).collect();
+        let new = |name: &&String| !unquote(name).ancestors().any(|p| hidden.contains(p));
+        let mut left_out: Vec<_> = skipped.iter().filter(new).map(|n| shown(n)).collect();
+        let skipped: HashSet<_> = skipped.iter().map(|name| unquote(name)).collect();
         rows.retain(|row| {
             let path = row.path();
             let there = || matches!(self.seen(&path), Seen::File(_) | Seen::Link(_));
             let foreign = row.submodule()
-                || (row.to.0 == ABSENT && there())
+                || hidden.contains(&path)
+                || (row.to.0 == ABSENT && (skipped.contains(&path) || there()))
                 || (row.from.0 == ABSENT && path.ancestors().any(|p| hidden.contains(p)));
             if foreign {
                 left_out.push(shown(&row.name));
@@ -400,10 +404,24 @@ impl History {
             !foreign
         });
         let edited = self.edited(&turn.by_tool, &mut left_out);
-        self.uncovered(&index, &rows, &edited, start.at, &mut left_out)
-            .await?;
-        let gone = |name: &&String| self.seen(&unquote(name)) == Seen::Absent;
+        let known = rows.iter().map(Row::path);
+        let known: HashSet<_> = known.chain(left_out.iter().map(|n| unquote(n))).collect();
+        let mut rest = edited.clone();
+        let env = [("GIT_INDEX_FILE", &*index.0)];
+        // Written although the trees show no change.
+        let written = |path: &Path, later| (rest.remove(path) || later) && !known.contains(path);
+        let uncovered = workspace::uncovered(&self.root, &env, start.at, written).await?;
+        left_out.extend(uncovered.iter().map(|name| shown(name)));
+        rest.retain(|path| !known.contains(path) && self.root.join(path).exists());
+        left_out.extend(rest.into_iter().map(|path| path.display().to_string()));
+        // A file whose place something else has taken is gone as well.
+        let gone = |name: &&String| {
+            let meta = workspace::found(&self.root, &unquote(name));
+            meta.is_none_or(|meta| meta.is_dir() != name.trim_end_matches('"').ends_with('/'))
+        };
         left_out.extend(unseen.iter().filter(gone).map(|name| shown(name)));
+        let mut once = HashSet::new();
+        left_out.retain(|name| once.insert(unquote(name)));
         let mut recorded = Recorded {
             files: workspace::differ(&self.root, &since, &now).await?,
             tree: Some(now),
@@ -453,58 +471,6 @@ impl History {
             }
         }
         edited
-    }
-
-    /// Names files that were written although the trees show no change: those Git
-    /// does not look at, and those where it converts or drops what was written.
-    async fn uncovered(
-        &self,
-        index: &Temp,
-        rows: &[Row],
-        edited: &HashSet<PathBuf>,
-        start: SystemTime,
-        left_out: &mut Vec<String>,
-    ) -> Result<()> {
-        let start = start.duration_since(UNIX_EPOCH).unwrap_or_default();
-        let env = [("GIT_INDEX_FILE", &*index.0)];
-        let list = git(&self.root, &["ls-files", "-v", "--stage"], &env).await?;
-        let rows: HashSet<_> = rows.iter().map(Row::path).collect();
-        let named: HashSet<_> = left_out.iter().map(|name| unquote(name)).collect();
-        let mut rest: HashSet<_> = edited.iter().collect();
-        let (mut names, mut ids) = (String::new(), Vec::new());
-        for line in list.lines() {
-            let (about, name) = line.split_once('\t').unwrap_or_default();
-            let path = unquote(name);
-            let by_tool = rest.remove(&path);
-            let meta = fs::symlink_metadata(self.root.join(&path));
-            let Some(meta) = meta.ok().filter(|meta| meta.is_file()) else {
-                continue;
-            };
-            let changed = Duration::new(meta.ctime() as u64, meta.ctime_nsec() as u32);
-            if !(by_tool || changed >= start) || rows.contains(&path) || named.contains(&path) {
-                continue;
-            }
-            match about.strip_prefix("H ").and_then(|a| a.split(' ').nth(1)) {
-                Some(id) => {
-                    names.push_str(&format!("{name}\n"));
-                    ids.push((name, id));
-                }
-                // Skip-worktree or assume-unchanged.
-                None => left_out.push(shown(name)),
-            }
-        }
-        rest.retain(|p| !rows.contains(*p) && !named.contains(*p) && self.root.join(p).exists());
-        left_out.extend(rest.into_iter().map(|p| p.display().to_string()));
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let args = ["hash-object", "--no-filters", "--stdin-paths"];
-        let raw = git_with(&self.root, &args, &[], names.into_bytes()).await;
-        let raw = raw.unwrap_or_default();
-        let raw = raw.lines().chain(std::iter::repeat(""));
-        let differ = ids.iter().zip(raw).filter(|((_, id), raw)| id != raw);
-        left_out.extend(differ.map(|((name, _), _)| shown(name)));
-        Ok(())
     }
 
     async fn rows(&self, from: &str, to: &str) -> Result<Vec<Row>> {

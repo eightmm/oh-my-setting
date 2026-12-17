@@ -141,7 +141,8 @@ A change holds what Git would store, not every byte on disk:
 
 - Where Git converts line endings or filters content, a restored file gets what
   Git would check out, so its line endings can differ from before. A file written
-  without a change that Git sees is named in `left_out` and stays as it is.
+  without a change that Git sees is named in `left_out` and stays as it is. A
+  write run names such files too, and keeps its copy for them.
 - Git knows no permissions except the right to run. A deleted file that comes
   back, and its directory, get those of a new one; `new_modes` names the files.
 - Equal blocks look the same to a merge. If a turn changed one of several and the

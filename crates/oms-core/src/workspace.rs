@@ -6,10 +6,12 @@ use crate::{
 };
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     ffi::OsString,
-    os::unix::ffi::OsStringExt,
+    fs::Metadata,
+    os::unix::{ffi::OsStringExt, fs::MetadataExt},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const MAX_DIFF: usize = 200 * 1024;
@@ -55,6 +57,16 @@ pub(crate) async fn git_with(
     env: &[(&str, &Path)],
     stdin: Vec<u8>,
 ) -> Result<String> {
+    git_full(cwd, args, env, stdin).await.map(|(out, _)| out)
+}
+
+/// The output and what Git said on stderr although it succeeded.
+async fn git_full(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(&str, &Path)],
+    stdin: Vec<u8>,
+) -> Result<(String, String)> {
     let mut vars: Vec<(String, String)> = std::env::vars()
         .filter(|(k, _)| matches!(k.as_str(), "PATH" | "HOME" | "XDG_CONFIG_HOME" | "LANG"))
         .collect();
@@ -90,7 +102,7 @@ pub(crate) async fn git_with(
     })
     .await?;
     if code == 0 {
-        Ok(out)
+        Ok((out, err))
     } else {
         Err(Failure::new(
             FailureKind::InvalidRequest,
@@ -200,7 +212,8 @@ pub struct Changes {
     pub tree: Option<String>,
     /// What differs from `since`, apart from white space.
     pub files: Vec<Changed>,
-    /// Without `since`: what is there but not in `tree`, ignored files included.
+    /// Without `since`: what is there but not in `tree`, ignored files included,
+    /// and the files Git was told not to look at.
     #[serde(skip)]
     pub left_out: Vec<String>,
 }
@@ -331,6 +344,11 @@ pub async fn changes(cwd: &Path, since: Option<&str>, index: &Path) -> Result<Ch
                 all.lines()
                     .filter_map(|l| Some(l.strip_prefix("!! ")?.into())),
             );
+            let all = git(&root, &["ls-files", "-v"], &env).await?;
+            let marked = all.lines().filter(|l| !l.starts_with("H "));
+            let marked = marked.filter_map(|l| Some(l.split_once(' ')?.1));
+            let file = |name: &&str| found(&root, &unquote(name)).is_some_and(|m| !m.is_dir());
+            left_out.extend(marked.filter(file).map(Into::into));
         }
         Ok::<_, Failure>((now, left_out))
     }
@@ -462,22 +480,48 @@ fn readable(name: &str) -> String {
     }
 }
 
+/// What is at a path below `root`. Behind a link there is nothing for Git.
+pub(crate) fn found(root: &Path, path: &Path) -> Option<Metadata> {
+    let mut above = path.ancestors().skip(1).filter(|p| *p != Path::new(""));
+    let linked = above.any(|dir| root.join(dir).is_symlink());
+    (!linked).then(|| std::fs::symlink_metadata(root.join(path)).ok())?
+}
+
+/// When a file was last written, moved or given other permissions.
+fn touched(meta: &Metadata) -> SystemTime {
+    UNIX_EPOCH + Duration::new(meta.ctime().max(0) as u64, meta.ctime_nsec() as u32)
+}
+
 /// Brings the index `env` names to what is on disk and returns the names it
 /// leaves out. Unlike `git add` this also takes files outside a sparse checkout,
 /// and one that is gone again is no error.
 async fn stage(repo: &Path, env: &[(&str, &Path)], limited: bool) -> Result<Vec<String>> {
     let args = ["diff-files", "--name-status", "--ignore-submodules=dirty"];
     let changed = git(repo, &args, env).await?;
-    let (mut take, mut gone) = (Vec::new(), Vec::new());
+    let (mut take, mut gone) = (Vec::new(), HashSet::new());
     for (status, name) in changed.lines().filter_map(|line| line.split_once('\t')) {
-        let list = if status == "D" { &mut gone } else { &mut take };
-        list.extend_from_slice(name.as_bytes());
-        list.push(b'\n');
+        let path = unquote(name);
+        let at = || found(repo, &path);
+        // A directory in the place of a file is listed below, with what is in it.
+        // Only a submodule in conflict has to stay. One path can have two lines.
+        let away = match status {
+            "D" => true,
+            "T" => at().is_none_or(|meta| meta.is_dir()),
+            "U" => at().is_none_or(|meta| meta.is_dir() && !repo.join(&path).join(".git").exists()),
+            _ => false,
+        };
+        if away {
+            gone.insert(name);
+        } else {
+            take.push(name);
+        }
     }
+    take.retain(|name| !gone.contains(name));
+    let lines = |names: Vec<&str>| (names.join("\n") + "\n").into_bytes();
     if !gone.is_empty() {
         // `--remove` refuses a file whose directory is a link now.
         let args = ["update-index", "--force-remove", "--stdin"];
-        git_with(repo, &args, env, gone).await?;
+        git_with(repo, &args, env, lines(gone.into_iter().collect())).await?;
     }
     let list = git(repo, &["ls-files", "--others", "--exclude-standard"], env).await?;
     let (mut skip, mut total) = (Vec::new(), 0);
@@ -487,13 +531,13 @@ async fn stage(repo: &Path, env: &[(&str, &Path)], limited: bool) -> Result<Vec<
         let size = match std::fs::symlink_metadata(&path) {
             Ok(meta) if meta.is_file() => std::fs::File::open(&path).ok().map(|_| meta.len()),
             Ok(meta) if meta.is_symlink() => Some(0),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             _ => None,
         };
         match size {
             Some(size) if size <= MAX_FILE || !limited => {
                 total += size;
-                take.extend_from_slice(name.as_bytes());
-                take.push(b'\n');
+                take.push(name);
             }
             _ => skip.push(name.to_string()),
         }
@@ -507,9 +551,58 @@ async fn stage(repo: &Path, env: &[(&str, &Path)], limited: bool) -> Result<Vec<
     }
     if !take.is_empty() {
         let args = ["update-index", "--add", "--remove", "--replace", "--stdin"];
-        git_with(repo, &args, env, take).await?;
+        let (_, said) = git_full(repo, &args, env, lines(take)).await?;
+        if !said.trim().is_empty() {
+            // Git ignores a name it refuses, such as a link `.gitmodules`.
+            let args = ["ls-files", "--others", "--modified", "--exclude-standard"];
+            let rest = git(repo, &args, env).await?;
+            let there = |name: &&str| found(repo, &unquote(name)).is_some();
+            skip = rest.lines().filter(there).map(Into::into).collect();
+        }
     }
     Ok(skip)
+}
+
+/// Names the tracked files `written` holds for although the index `env` names
+/// does not show what is in them: those Git does not look at, and those where it
+/// converts or drops what was written.
+pub(crate) async fn uncovered(
+    root: &Path,
+    env: &[(&str, &Path)],
+    since: SystemTime,
+    mut written: impl FnMut(&Path, bool) -> bool,
+) -> Result<Vec<String>> {
+    let list = git(root, &["ls-files", "-v", "--stage"], env).await?;
+    let (mut out, mut names, mut ids) = (Vec::new(), String::new(), Vec::new());
+    for line in list.lines() {
+        let (about, name) = line.split_once('\t').unwrap_or_default();
+        let path = unquote(name);
+        let meta = std::fs::symlink_metadata(root.join(&path));
+        let Some(meta) = meta.ok().filter(|meta| !meta.is_dir()) else {
+            continue;
+        };
+        if !written(&path, touched(&meta) > since) {
+            continue;
+        }
+        match about.strip_prefix("H ").and_then(|a| a.split(' ').nth(1)) {
+            Some(id) if meta.is_file() => {
+                names.push_str(&format!("{name}\n"));
+                ids.push((name, id));
+            }
+            Some(_) => {}
+            // Skip-worktree or assume-unchanged.
+            None => out.push(name.to_string()),
+        }
+    }
+    if !ids.is_empty() {
+        let args = ["hash-object", "--no-filters", "--stdin-paths"];
+        let raw = git_with(root, &args, &[], names.into_bytes()).await;
+        let raw = raw.unwrap_or_default();
+        let raw = raw.lines().chain(std::iter::repeat(""));
+        let differ = ids.iter().zip(raw).filter(|((_, id), raw)| id != raw);
+        out.extend(differ.map(|((name, _), _)| name.to_string()));
+    }
+    Ok(out)
 }
 
 /// Puts a patch on exactly the files it was made from, so that every hunk is in
@@ -544,6 +637,13 @@ pub struct Checkout {
     pub path: PathBuf,
     /// Same place inside the copy as the caller's directory in the repository.
     pub cwd: PathBuf,
+    /// What was written later is the worker's. By the clock of the file system.
+    made: SystemTime,
+}
+
+/// The link to the repository is the last file written into a new copy.
+fn made(at: &Path) -> SystemTime {
+    std::fs::metadata(at.join(".git")).map_or(UNIX_EPOCH, |meta| touched(&meta))
 }
 
 impl Checkout {
@@ -585,6 +685,8 @@ impl Checkout {
             &[],
         )
         .await?;
+        let link = at.join(".git");
+        std::fs::write(&link, std::fs::read(&link)?)?;
         let inner = std::fs::canonicalize(cwd)
             .ok()
             .and_then(|c| c.strip_prefix(&repo).map(Path::to_path_buf).ok())
@@ -598,6 +700,7 @@ impl Checkout {
             cwd,
             base,
             path: at.into(),
+            made: made(at),
         })
     }
 
@@ -609,6 +712,7 @@ impl Checkout {
             base,
             path: at.into(),
             cwd: at.into(),
+            made: made(at),
         }
     }
 
@@ -619,6 +723,11 @@ impl Checkout {
         left_out.extend(self.left_out().await?);
         let names = ["diff", "--cached", "--name-status", &self.base];
         let files = git(&self.path, &names, &[]).await?;
+        let changed = files.lines().flat_map(|line| line.split('\t').skip(1));
+        let named = left_out.iter().map(String::as_str).chain(changed);
+        let named: HashSet<_> = named.map(unquote).collect();
+        let written = |path: &Path, later| later && !named.contains(path);
+        left_out.extend(uncovered(&self.path, &[], self.made, written).await?);
         if !files.is_empty() {
             let output = format!("--output={}", patch.display());
             let args = ["--cached", "--binary", &output, &self.base];
@@ -913,6 +1022,133 @@ mod tests {
         );
         let change = copy.change(&tmp.join("p")).await.unwrap();
         assert_eq!(change.left_out, ["tool/"]);
+        copy.remove().await;
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn what_a_patch_cannot_carry_is_named() {
+        let tmp = std::env::temp_dir().join(format!("oms-v2-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -q; git config user.name t; git config user.email t@example.invalid
+            printf '* text=auto\\nwin* eol=crlf\\n' > .gitattributes; ln -s win link
+            for f in file kept moved run.bat seen.bat tree win win2; do echo 1 > $f; done
+            echo moved > moved; git add .; git commit -qm i",
+        );
+        let copy = Checkout::create(&repo, &tmp.join("copy")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Git converted these itself.
+        let change = copy.change(&tmp.join("p")).await.unwrap();
+        assert!(change.files.is_empty() && change.left_out.is_empty());
+        // Repositories in the place of files, names Git refuses, and line
+        // endings it converts away, also after its index took note of them.
+        sh(
+            &copy.path,
+            "for f in file link; do rm $f; git init -q $f; echo 1 > $f/f; git -C $f add .
+                git -C $f -c user.name=t -c user.email=t@example.invalid commit -qm i; done
+            rm tree; git worktree add -q --detach tree; echo 2 > kept; mv moved new
+            ln -s kept .gitmodules; echo 1 > 'git~1'
+            printf '1\\r\\n' > run.bat; printf '1\\r\\n' > seen.bat; git status > /dev/null",
+        );
+        let again = Checkout::reopen(&copy.path, copy.base.clone());
+        for copy in [&copy, &again] {
+            let mut change = copy.change(&tmp.join("p")).await.unwrap();
+            change.files.sort();
+            let files = [
+                "D\tfile",
+                "D\tlink",
+                "D\ttree",
+                "M\tkept",
+                "R100\tmoved\tnew",
+            ];
+            assert_eq!(change.files, files);
+            change.left_out.sort();
+            let left = [
+                ".gitmodules",
+                "file/",
+                "git~1",
+                "link/",
+                "run.bat",
+                "seen.bat",
+                "tree/",
+            ];
+            assert_eq!(change.left_out, left);
+        }
+        // A tracked file that became something Git refuses to take.
+        sh(
+            &copy.path,
+            "rm .gitmodules; echo 1 > .gitmodules; git add .gitmodules",
+        );
+        sh(&copy.path, "rm .gitmodules; ln -s kept .gitmodules");
+        let change = copy.change(&tmp.join("p")).await.unwrap();
+        assert!(change.left_out.iter().any(|f| f == ".gitmodules"));
+        copy.remove().await;
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_conflict_whose_file_became_something_else_is_no_trouble() {
+        let tmp = std::env::temp_dir().join(format!("oms-v2-conflict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        sh(
+            &repo,
+            "git init -q; git checkout -qb ours; git config user.name t; git config user.email t@example.invalid
+            mkdir d; echo 1 > d/f; echo 1 > both; echo 1 > gone; echo 1 > split; git add .; git commit -qm 1
+            git switch -qc theirs; echo 2 > d/f; echo 2 > both; echo 2 > gone
+            rm split; mkdir split; echo 2 > split/x; git add .; git commit -qm 2
+            git switch -q ours; echo 3 > d/f; echo 3 > both; git rm -q gone; echo 3 > split; git commit -qam 3",
+        );
+        let merge =
+            "git -c user.name=t -c user.email=t@example.invalid merge theirs > /dev/null || true";
+        let nest = |name: &str| {
+            format!(
+                "rm {name}; git init -q {name}; echo q > {name}/q; git -C {name} add .
+                git -C {name} -c user.name=t -c user.email=t@example.invalid commit -qm q"
+            )
+        };
+        let copy = Checkout::create(&repo, &tmp.join("copy")).await.unwrap();
+        for (script, files, left) in [
+            (
+                "rm both; mkdir both; echo x > both/a".into(),
+                "both/a d/f gone split/x",
+                "",
+            ),
+            (
+                "rm gone; mkdir gone; echo x > gone/a".into(),
+                "both d/f gone/a split/x",
+                "",
+            ),
+            ("mv d e; ln -s e d".into(), "both d e/f gone split/x", ""),
+            (nest("both"), "d/f gone split/x", "both/"),
+            (nest("gone"), "both d/f gone split/x", "gone/"),
+            ("rm both gone".into(), "d/f split/x", ""),
+        ] {
+            let clean = format!("git reset -q --hard {}; git clean -qffd", copy.base.trim());
+            sh(&copy.path, &format!("{clean}; {merge}; {script}"));
+            let index = tmp.join("index");
+            let seen = changes(&copy.path, None, &index).await.unwrap();
+            let change = copy.change(&tmp.join("p")).await.unwrap();
+            assert_eq!(change.left_out.join(" "), left, "{script}");
+            // Git calls its own copy of our side `split~HEAD`, or keeps it there.
+            let list = "git ls-files | grep -v '^split~' | tr '\\n' ' '";
+            assert_eq!(sh(&copy.path, list).trim(), files, "{script}");
+            let tree = sh(&copy.path, "git write-tree");
+            assert_eq!(seen.tree.as_deref(), Some(tree.trim()), "{script}");
+        }
+        // In the caller's files it may stay unresolved.
+        sh(
+            &repo,
+            &format!("{merge}; rm both; mkdir both; echo x > both/a"),
+        );
+        let other = Checkout::create(&repo, &tmp.join("other")).await.unwrap();
+        assert!(other.path.join("both/a").exists());
+        other.remove().await;
         copy.remove().await;
         std::fs::remove_dir_all(&tmp).unwrap();
     }
