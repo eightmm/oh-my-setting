@@ -1,7 +1,7 @@
 {
-  "protocol_version": 1,
+  "protocol_version": 2,
   "methods": {
-    "initialize": ["hud", "limits", "main_policy", "methods", "protocol_version", "providers", "recovered", "version"],
+    "initialize": ["bash", "hud", "limits", "main_policy", "methods", "protocol_version", "providers", "recovered", "version"],
     "providers.list": ["providers"],
     "route.resolve": ["choices", "excluded"],
     "agent.run": ["duplicate", "run"],
@@ -10,12 +10,20 @@
     "agent.get": ["run"],
     "agent.result": ["run", "text"],
     "agent.output": ["next", "text"],
+    "agent.patch": ["cut", "files", "text"],
+    "agent.steer": ["run"],
     "agent.cancel": ["run"],
     "agent.verdict": ["run"],
+    "job.start": ["run"],
+    "output.digest": ["dropped", "text"],
     "workspace.changes": ["files", "tree"],
     "workspace.status": [
       "added", "ahead", "behind", "branch", "changed", "commit", "conflicts", "deleted", "linked", "name", "staged", "untracked"
     ],
+    "history.list": ["entries", "root"],
+    "history.record": ["entry", "files", "tree"],
+    "history.show": ["files", "left_out", "text", "total"],
+    "history.undo": ["already", "conflicts", "entry", "files", "left_out", "new_modes", "total"],
     "shutdown": []
   },
   "notifications": {
@@ -25,13 +33,16 @@
   },
   "run": [
     "action", "activity", "attempts", "changed_files", "created_at", "cwd", "effort", "error",
-    "evidence", "findings", "finished_at", "id", "kept", "left_out", "mode", "model", "patch", "provider",
+    "evidence", "exit_code", "findings", "finished_at", "id", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
     "provider_session", "root", "route", "served_model", "session", "started_at", "status", "summary",
     "task", "tools", "usage", "verdict"
   ],
   "provider": [
     "account", "auth", "auth_method", "billing", "checked_at", "id", "models", "models_source", "notes",
     "plan", "program", "provider", "quota", "state", "supports", "transport", "vendor", "version"
+  ],
+  "change": [
+    "after", "at", "before", "files", "gone", "id", "kind", "label", "left_out", "of", "session", "total"
   ],
   "error": ["code", "data", "message"],
   "run_status": ["queued", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"],

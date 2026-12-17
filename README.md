@@ -30,9 +30,23 @@ turns this off; inside your own tmux Pi opens directly.
 
 ## In Pi
 
-Ask in plain words: "have another model review this", "check this claim with
-Codex in the background". The model decides when that is worth it; nothing is
-planned, reviewed or delegated automatically.
+Ask in plain words; the agent finds and uses the right tool itself:
+
+- "Have another model review this", "check this claim with Codex in the background".
+- "How is everything going?": repository, agents, limits and context use.
+- "Undo what you just did", "take out only Claude's patch": that change goes, and
+  everything done since stays.
+- "Continue in a new session", "continue with another model": it writes a short
+  brief and takes its running agents along. `/resume` goes back.
+
+Long builds and tests can run in the background: Pi's own `bash` gets a parameter
+for it. If another extension replaces `bash` later than at the start, for example
+a sandbox with a command of its own, it must be loaded before OMS, or OMS's `bash`
+stays in use outside the sandbox. `bash = false` in the [settings](docs/providers.md#settings)
+leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
+
+The model decides when help is worth it; nothing is planned, reviewed or
+delegated automatically.
 
 What you need to know stays in view: uncommitted work, what is **left** of each
 plan, running agents and whatever waits for you. `auto` shows it in a side pane when
@@ -41,7 +55,7 @@ above the input. Close the pane like any tmux pane; Pi goes on.
 
 | | |
 |---|---|
-| `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, cancel |
+| `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, diffs; apply, judge or cancel |
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
@@ -67,7 +81,7 @@ for you.
 Only subscription logins are used, [several per provider](docs/providers.md#several-accounts)
 if you like. API keys in your environment never reach a worker, and a metered or
 unknown billing source is refused, unless you set up a key as an account of its
-own and a request names it. A run stops near the
+own, name it and say yes to the run. A run stops near the
 end of the plan if the account could pay beyond it. That is a safety margin, not
 a guarantee: [Providers](docs/providers.md) says what each CLI allows, and how to
 be stricter.

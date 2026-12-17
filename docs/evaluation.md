@@ -61,8 +61,9 @@ when there is other work to do meanwhile. The tool text says so.
 | Cancel | 0.06 s, nothing left |
 | Advisor `smart` | noticed a file made through `bash` and found a wrong sign in it; the main model checked and fixed it |
 
-OMS adds 422 tokens to each request of the main model (1,190 to 1,612, one pair of
-runs).
+OMS added 422 tokens to each request of the main model then. With the six tools and
+background commands of today it is 1,105 (1,353 to 2,458, one pair of runs), 0.4% of
+a window of 272,000. The HUD adds none.
 
 They also showed faults that tests had not, now fixed. The worst: codex starts the
 user's plugins and ChatGPT apps even without the user's config, so a read-only
@@ -70,6 +71,30 @@ worker had tools for mail, GitHub and Slack. Closing them also took a worker fro
 about 1,500 to 170 MB and a request from 17,800 to 11,900 tokens. Then: the main model kept
 asking for a result that was still being made (four calls, two after the fix); a read-only agy, refused a `find`,
 said the files did not exist; and `/new` switched the advisor off silently.
+
+## Plain requests
+
+The user of OMS should not need its commands. Eight requests, in Korean and
+without a slash command, went to the real Pi on a ChatGPT plan (gpt-6.3-astra) in
+throwaway repositories, each once.
+
+| Request | What the model did | Time | Model calls |
+|---|---|---|---|
+| A. Start the tests and go on implementing | a 36 s test in the background, the open task and its test meanwhile, then one report of both | 64 s | 9 |
+| B. Is this mathematically right? | ran it against the standard library and found the planted error in Welford's update; no worker | 32 s | 5 |
+| C. What does another model think? | a claude worker on its plan, then checked the claim by running the code | 31 s | 4 |
+| D. Undo only the earlier change | found the change, undid it; a later change and the user's edit in the same file stayed | 10 s | 4 |
+| E. Go on with another model | a brief and gpt-6-luna; a second try, because two logins offer that model. The login in use now wins | 18 s | 3 |
+| F. Find the cause in the long test log | one failure in 12,003 lines found, fixed and tested again | 29 s | 6 |
+| G. How is this project doing? | Git state, runs, tests and open tasks, no question back | 37 s | 5 |
+| H. Rename a variable | one edit, nothing else | 10 s | 3 |
+
+No one had to type a command or answer a question, and nothing was paid for. In A the
+model slept 15 s beside the running test although the result comes by itself; the
+tool text now says so.
+
+A working claude (sonnet, on its plan) was also told something new 3 s into a 13 s run:
+the report of the same run carried out both the old and the new instruction.
 
 ## Without a model
 

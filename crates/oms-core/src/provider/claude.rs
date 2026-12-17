@@ -1,5 +1,6 @@
 use super::*;
 use crate::quota;
+use serde_json::json;
 
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
@@ -8,6 +9,8 @@ pub fn command(job: &Job<'_>) -> Command {
     // an API key helper. Plan mode is avoided because it may swap the model.
     let mut args: Vec<OsString> = [
         "-p",
+        "--input-format",
+        "stream-json",
         "--output-format",
         "stream-json",
         "--verbose",
@@ -47,8 +50,15 @@ pub fn command(job: &Job<'_>) -> Command {
     }
     Command {
         args,
-        stdin: job.prompt.as_bytes().to_vec(),
+        stdin: message(job.prompt),
     }
+}
+
+/// It reads one that arrives during a turn with the next tool result, and
+/// otherwise answers it in a turn of its own. It ends when its input does.
+pub fn message(text: &str) -> Vec<u8> {
+    let row = json!({"type": "user", "message": {"role": "user", "content": text}});
+    format!("{row}\n").into_bytes()
 }
 
 pub fn events(row: &Value) -> Vec<Event> {

@@ -26,7 +26,7 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
 // must look like a literal, so code such as `token = next()` stays intact.
 static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r#"(?i)((?:api[-_]?key|secret(?:[-_]?key)?|token|password|passwd)"#,
+        r#"(?i)((?:api[-_]?key|secret(?:[-_]?access)?(?:[-_]?key)?|token|password|passwd)"#,
         r#"["']?\s*[:=]\s*["']?)([A-Za-z0-9+/_.~-]{6,}=*)"#,
         r#"|(authorization:\s*(?:bearer|basic)\s+)(\S+)|(://[^\s/:@]+:)([^\s/@]+)(?:@)"#,
     ))
@@ -159,6 +159,10 @@ mod tests {
                 format!("\"refresh_token\": \"{MARK}\""),
             ),
             ("password=hunter2 x".into(), format!("password={MARK} x")),
+            (
+                format!("AWS_SECRET_ACCESS_KEY={long}"),
+                format!("AWS_SECRET_ACCESS_KEY={MARK}"),
+            ),
         ] {
             assert_eq!(redact(&text), want);
         }

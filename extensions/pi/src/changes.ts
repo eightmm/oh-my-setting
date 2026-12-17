@@ -1,0 +1,248 @@
+// Records what each turn changed and lets the model show or take back one of
+// those changes. The core keeps the history; this only says when to look.
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import type { Look } from "./advisor.ts";
+import type { Core } from "./core.ts";
+import { clean, who } from "./format.ts";
+import type { Change, Changes, Methods, Run } from "./protocol.ts";
+
+/** Longer than this a look may not hold up the agent. */
+const PATIENCE = 1500;
+/** Files named per change in a list, and in an answer about one. */
+const FEW = 6;
+const MANY = 40;
+
+/** Tools that change no file of the user. Any other one may, a shell above all. */
+const HARMLESS = /^(read|grep|find|ls|tool_search|oms_(delegate|status|result|cancel|changes|handoff))$/;
+
+export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionContext): Look } {
+	/** The state before the part of the turn that is not recorded yet; null when there is no repository. */
+	let before: string | null | undefined;
+	/** The end of the last turn, for the advisor, which asks for the same. */
+	let settled: { since: string; seen: Changes } | undefined;
+	let settling: Promise<void> | undefined;
+	let label = "";
+	let off = false;
+	/** The request of a later turn than any in the list, when looking failed. */
+	let missed: string | undefined;
+	let told = false;
+	const edited = new Set<string>();
+
+	const applies = (ctx: ExtensionContext) => !off && (ctx.mode === "tui" || ctx.mode === "rpc");
+	const ask = (ctx: ExtensionContext, since?: string): Promise<Changes> =>
+		core.call("workspace.changes", { cwd: ctx.cwd, ...(since ? { since } : {}) });
+
+	/** One failed look costs one turn; the next one tries again. */
+	function skip(ctx: ExtensionContext, why: string): void {
+		missed = label;
+		if (!told) ctx.ui.notify(`This turn is not recorded for undo: ${why}.`, "warning");
+		told = true;
+	}
+
+	function stop(ctx: ExtensionContext): void {
+		if (off) return;
+		off = true;
+		before = undefined;
+		ctx.ui.notify("Changes are not recorded for undo in this session: looking at the files takes too long here.", "warning");
+	}
+
+	/** Gives up after a moment; `late` then says so. Never throws: that would block the tool. */
+	async function patiently<T>(ctx: ExtensionContext, work: Promise<T>, late = () => stop(ctx)): Promise<T | undefined> {
+		let timer: NodeJS.Timeout | undefined;
+		const given = new Promise<undefined>((done) => {
+			timer = setTimeout(() => {
+				late();
+				done(undefined);
+			}, PATIENCE);
+		});
+		try {
+			return await Promise.race([work, given]);
+		} catch (error) {
+			skip(ctx, (error as Error).message);
+			return undefined;
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	/** The state before the first change of a turn; null if there is none to compare with. */
+	async function start(ctx: ExtensionContext): Promise<string | null> {
+		// A core that has yet to start says nothing about this repository.
+		const late = () => skip(ctx, "the OMS core is still starting");
+		if (!(await patiently(ctx, core.policy(), late))) return null;
+		return (await patiently(ctx, ask(ctx)))?.tree ?? null;
+	}
+
+	/** Records what changed since `before`, if anything could have. */
+	async function record(ctx: ExtensionContext): Promise<{ since: string; seen: Changes } | undefined> {
+		const since = before;
+		if (!since) return undefined;
+		before = undefined;
+		const turn = { cwd: ctx.cwd, since, label, session: ctx.sessionManager.getSessionId(), by_tool: [...edited] };
+		edited.clear();
+		const seen = await patiently(ctx, core.call("history.record", turn));
+		if (seen?.entry) missed = undefined;
+		return seen && { since, seen };
+	}
+
+	pi.on("before_agent_start", async (event, ctx) => {
+		// Nothing is left here unless a turn ended without saying so.
+		await settle(ctx);
+		settled = undefined;
+		before = undefined;
+		edited.clear();
+		// A message of an extension, such as a worker's result, continues the request before it.
+		if (event.messageType !== "custom") label = event.prompt;
+	});
+	pi.on("tool_call", async (event, ctx) => {
+		if (!applies(ctx) || HARMLESS.test(event.toolName)) return;
+		await settling;
+		if (before === undefined) before = await start(ctx);
+		const path = (event.input as { path?: unknown } | undefined)?.path;
+		if (before && (event.toolName === "edit" || event.toolName === "write") && typeof path === "string") {
+			edited.add(resolve(ctx.cwd, path.replace(/^@/, "").replace(/^~(?=\/)/, homedir())));
+		}
+	});
+	const settle = (ctx: ExtensionContext) => {
+		settling = record(ctx).then((end) => {
+			settled = end;
+		});
+		return settling;
+	};
+	pi.on("agent_settled", (_event, ctx) => settle(ctx));
+	// A turn that quitting cut short has changed files too.
+	pi.on("session_shutdown", (_event, ctx) => settle(ctx));
+
+	pi.registerTool({
+		name: "oms_changes",
+		label: "OMS changes",
+		description:
+			"The file changes of earlier turns, this one and agents' patches, to compare, undo or bring back. " +
+			"Without id: the list, newest first, with the request behind each. With id: its diff and whether undo fits. " +
+			"undo takes one change out of the working files and keeps all later work; undo of an undo is the redo. " +
+			"apply puts a change or an agent's patch (r… id) in. All or nothing: on a conflict nothing changes. Commits and the index stay.",
+		promptSnippet: "Show, undo or bring back what a turn or an agent's patch changed",
+		promptGuidelines: [
+			"To undo, compare or bring back earlier changes, find the right one with oms_changes yourself; do not ask the user for an id or restore files with Git.",
+			"Use undo or apply of oms_changes only when the user asked for it; if it is unclear which change is meant, or files may hold the user's own edits, show the diff and ask first.",
+		],
+		parameters: Type.Object({
+			id: Type.Optional(Type.String({ description: "From the list" })),
+			files: Type.Optional(Type.Array(Type.String(), { description: "Only these files or directories" })),
+			undo: Type.Optional(Type.Boolean()),
+			apply: Type.Optional(Type.Boolean()),
+		}),
+		executionMode: "sequential",
+		async execute(_id, { id, files, undo, apply }, _signal, _onUpdate, ctx) {
+			// What this turn did so far is a change of its own, not part of an undo.
+			await record(ctx);
+			const { cwd } = ctx;
+			if (undo && apply) throw new Error("Either undo or apply, not both. Nothing was changed.");
+			if (!id) return text(`${undo || apply ? "Nothing was changed: choose an id first.\n" : ""}${await list(ctx)}`);
+			const which = { cwd, id, ...(files?.length ? { files } : {}) };
+			if (undo || apply) {
+				const session = ctx.sessionManager.getSessionId();
+				const done = await core.call("history.undo", { ...which, session, forward: apply === true });
+				return text(outcome(done, id, apply === true));
+			}
+			const forward = id.startsWith("r");
+			const shown = await core.call("history.show", which);
+			const trial = shown.total ? await core.call("history.undo", { ...which, forward, dry_run: true }) : undefined;
+			return text([...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"));
+		},
+	});
+
+	async function list(ctx: ExtensionContext): Promise<string> {
+		const { root, entries } = await core.call("history.list", { cwd: ctx.cwd });
+		if (!root) return "Changes are kept only inside a Git repository.";
+		const { runs } = await core.call("agent.list", { limit: 50 });
+		const patches = runs.filter((run) => run.patch && run.root === root).slice(0, 10);
+		const here = ctx.sessionManager.getSessionId();
+		const lines = entries.map((entry) => line(entry, here));
+		if (off) lines.unshift("Changes of this session are not recorded.");
+		else if (missed !== undefined) lines.unshift(clean(`Not recorded, and later than these: "${missed.slice(0, 80)}"`));
+		if (patches.length) lines.push("Patches of agents:", ...patches.map(patch));
+		return lines.join("\n") || "No changes are recorded yet.";
+	}
+
+	return {
+		/** A look for the advisor. Where the history wants the same one, both share it. */
+		look: (ctx) => async (since) => {
+			if (since && since === settled?.since) return settled.seen;
+			const started = Date.now();
+			const seen = await ask(ctx, since);
+			if (!since && applies(ctx)) {
+				before = seen.tree;
+				if (Date.now() - started > PATIENCE) stop(ctx);
+			}
+			return seen;
+		},
+	};
+}
+
+const text = (body: string): AgentToolResult<undefined> => ({ content: [{ type: "text", text: body }], details: undefined });
+
+/** A diff keeps its tabs, but nothing in it may reach the terminal as a command. */
+const plain = (body: string) =>
+	stripTerminalSequences(body).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "");
+
+const count = (file: Change["files"][number]) =>
+	clean(`${file.path} ${file.added === null ? "binary" : `+${file.added} -${file.deleted}`}`);
+
+function names(files: Change["files"], total: number, most: number): string {
+	const rest = total - Math.min(files.length, most);
+	return files.slice(0, most).map(count).join(", ") + (rest > 0 ? `, and ${rest} more` : "");
+}
+
+function line(entry: Change, session: string): string {
+	const minutes = Math.round((Date.now() / 1000 - entry.at) / 60);
+	const ago = minutes < 60 ? `${minutes}m` : minutes < 48 * 60 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
+	const what = { turn: "", undo: `undo of ${entry.of} `, apply: `apply of ${entry.of} ` }[entry.kind];
+	const others = entry.files.filter((file) => !file.by_tool);
+	const notes = [
+		entry.session === session ? "" : "another session",
+		others.length ? `changed by a command, or by the user meanwhile: ${names(others, others.length, FEW)}` : "",
+		entry.left_out.length ? `cannot be undone, or not in full: ${entry.left_out.slice(0, FEW).join(", ")}` : "",
+		entry.gone ? "too old to undo" : "",
+	].filter(Boolean);
+	const files = entry.total ? names(entry.files, entry.total, FEW) : "no tracked file";
+	return clean(`${entry.id} ${ago} ago ${what}"${entry.label}": ${files}${notes.length ? ` [${notes.join("; ")}]` : ""}`);
+}
+
+const patch = (run: Run) =>
+	clean(`${run.id} ${who(run)} "${run.task.replace(/\s+/g, " ").slice(0, 100)}": ${run.changed_files.length} files`);
+
+function about(of: Pick<Methods["history.show"][1], "files" | "total" | "left_out">, id: string): string[] {
+	const others = id.startsWith("r") ? [] : of.files.filter((file) => !file.by_tool);
+	return [
+		`Files of ${id}: ${of.total ? names(of.files, of.total, MANY) : "none"}`,
+		...(others.length ? [`Changed by a command, or by the user meanwhile: ${names(others, others.length, MANY)}`] : []),
+		...(of.left_out.length ? [`Not covered, or not in full, because Git ignores them or converts what is written: ${clean(of.left_out.join(", "))}`] : []),
+	];
+}
+
+function verdict(trial: Methods["history.undo"][1], forward: boolean): string {
+	const what = forward ? "apply" : "undo";
+	if (trial.already) return forward ? "The files already have this change." : "The files do not have this change any more.";
+	if (trial.conflicts.length) return `${what} would conflict with later edits in: ${clean(trial.conflicts.join(", "))}`;
+	return `${what} would fit the files as they are now.`;
+}
+
+function outcome(done: Methods["history.undo"][1], id: string, forward: boolean): string {
+	if (done.entry) {
+		const past = forward ? "Applied" : "Undone";
+		const reset = done.new_modes.length
+			? [`Now with the permissions of a new file, as are their directories: ${clean(done.new_modes.join(", "))}. Tell the user if one may have been private.`]
+			: [];
+		return [`${past}, recorded as ${done.entry.id}; undo that to go back.`, ...about({ ...done, files: done.entry.files }, id), ...reset].join("\n");
+	}
+	if (done.already) return `Nothing was changed. ${verdict(done, forward)}`;
+	return (
+		`Nothing was changed: later edits, or content Git filters out, are in the way in ${clean(done.conflicts.join(", "))}. ` +
+		`The other files can go alone with \`files\`; merge these by hand from the diff of ${id}, without losing the later edits.`
+	);
+}

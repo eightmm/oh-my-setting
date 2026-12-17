@@ -2,12 +2,12 @@
 //! cancellation, and cleanup of whatever the leader leaves behind.
 use crate::types::{Failure, FailureKind, ProcessId, Result};
 use rustix::process::{Pid, Signal, WaitIdOptions, kill_process_group, waitid};
-use std::{ffi::OsString, path::PathBuf, process::Stdio, time::Duration};
+use std::{ffi::OsString, os::fd::OwnedFd, path::PathBuf, process::Stdio, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
+    process::{ChildStdout, Command},
     signal::unix::{SignalKind, signal},
-    sync::watch,
+    sync::{mpsc, watch},
     time::{Instant, sleep, timeout},
 };
 
@@ -23,7 +23,10 @@ pub const RUN_ENV: &str = "OMS_V2_RUN";
 pub struct Spec {
     pub program: PathBuf,
     pub args: Vec<OsString>,
+    /// The whole environment.
     pub env: Vec<(String, String)>,
+    /// No input, and one pipe for both outputs, which keeps their order.
+    pub merged: bool,
     pub cwd: PathBuf,
     pub stdin: Vec<u8>,
     /// Keep stdin open until the run ends, for servers that exit on EOF.
@@ -51,13 +54,43 @@ pub struct Exit {
 /// each stdout line and returns false to stop the run.
 pub async fn run(
     spec: Spec,
-    mut cancel: watch::Receiver<bool>,
+    cancel: watch::Receiver<bool>,
+    started: impl FnOnce(ProcessId),
+    line: impl FnMut(&str) -> bool,
+) -> Result<Exit> {
+    run_fed(spec, None, cancel, started, line).await
+}
+
+/// As [`run`], with more input on the way: stdin stays open until the sender
+/// of `more` is dropped.
+pub async fn run_fed(
+    spec: Spec,
+    more: Option<mpsc::Receiver<Vec<u8>>>,
+    cancel: watch::Receiver<bool>,
     started: impl FnOnce(ProcessId),
     mut line: impl FnMut(&str) -> bool,
 ) -> Result<Exit> {
+    let mut lines = Lines::default();
+    let push = |bytes: &[u8]| lines.push(bytes, &mut line);
+    let mut exit = stream(spec, more, cancel, started, push).await?;
+    lines.finish(&mut line);
+    exit.dropped_lines = lines.dropped;
+    Ok(exit)
+}
+
+/// The same for output that is not made of lines: `sink` sees the bytes as they
+/// come.
+pub async fn stream(
+    spec: Spec,
+    more: Option<mpsc::Receiver<Vec<u8>>>,
+    mut cancel: watch::Receiver<bool>,
+    started: impl FnOnce(ProcessId),
+    mut sink: impl FnMut(&[u8]) -> bool,
+) -> Result<Exit> {
     let mut exits = signal(SignalKind::child())?;
     let marker = spec.env.iter().find(|(name, _)| name == RUN_ENV).cloned();
-    let mut child = Command::new(&spec.program)
+    let mut command = Command::new(&spec.program);
+    command
         .args(&spec.args)
         .env_clear()
         .envs(spec.env)
@@ -66,16 +99,26 @@ pub async fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            let kind = match e.kind() {
-                std::io::ErrorKind::NotFound => FailureKind::NotInstalled,
-                std::io::ErrorKind::PermissionDenied => FailureKind::PermissionDenied,
-                _ => FailureKind::ProviderCrashed,
-            };
-            Failure::new(kind, format!("{}: {e}", spec.program.display()))
-        })?;
+        .kill_on_drop(true);
+    let mut merged = None;
+    if spec.merged {
+        let (reader, writer) = std::io::pipe()?;
+        command
+            .stdin(Stdio::null())
+            .stdout(writer.try_clone()?)
+            .stderr(writer);
+        merged = Some(ChildStdout::from_std(OwnedFd::from(reader).into())?);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        let kind = match e.kind() {
+            std::io::ErrorKind::NotFound => FailureKind::NotInstalled,
+            std::io::ErrorKind::PermissionDenied => FailureKind::PermissionDenied,
+            _ => FailureKind::ProviderCrashed,
+        };
+        Failure::new(kind, format!("{}: {e}", spec.program.display()))
+    })?;
+    // With it go our own ends of the pipe, which would keep it open.
+    drop(command);
     let pid = child
         .id()
         .and_then(|id| Pid::from_raw(id as i32))
@@ -87,21 +130,32 @@ pub async fn run(
         started: String::new(),
     }));
 
-    let mut stdin = child.stdin.take().expect("piped");
+    let stdin = child.stdin.take();
     let (input, hold) = (spec.stdin, spec.hold_stdin);
     let feed = tokio::spawn(async move {
+        let Some(mut stdin) = stdin else { return };
         // A worker may exit without reading; its exit status tells the story.
         let _ = stdin.write_all(&input).await;
         let _ = stdin.flush().await;
+        if let Some(mut more) = more {
+            while let Some(input) = more.recv().await {
+                let _ = stdin.write_all(&input).await;
+                let _ = stdin.flush().await;
+            }
+        }
         if hold {
             std::future::pending::<()>().await;
         }
     });
-    let mut stderr = child.stderr.take().expect("piped");
-    let errors = tokio::spawn(async move { read_tail(&mut stderr).await });
+    let stderr = child.stderr.take();
+    let errors = tokio::spawn(async move {
+        match stderr {
+            Some(mut stderr) => read_tail(&mut stderr).await,
+            None => String::new(),
+        }
+    });
 
-    let mut stdout = child.stdout.take().expect("piped");
-    let mut lines = Lines::default();
+    let mut stdout = merged.or(child.stdout.take()).expect("piped");
     let mut chunk = vec![0u8; 32 * 1024];
     let mut open = true;
     let deadline = sleep(spec.timeout);
@@ -113,7 +167,7 @@ pub async fn run(
         tokio::select! {
             read = stdout.read(&mut chunk), if open => match read {
                 Ok(0) | Err(_) => open = false,
-                Ok(n) => if !lines.push(&chunk[..n], &mut line) {
+                Ok(n) => if !sink(&chunk[..n]) {
                     break Some(End::Stopped);
                 },
             },
@@ -125,6 +179,8 @@ pub async fn run(
                 break Some(End::Cancelled);
             }
         }
+        // A flood of output must not hold up everything else.
+        tokio::task::yield_now().await;
     };
     if end.is_some() {
         group.signal(Signal::TERM);
@@ -148,13 +204,12 @@ pub async fn run(
             match stdout.read(&mut chunk).await {
                 Ok(0) | Err(_) => open = false,
                 Ok(n) => {
-                    lines.push(&chunk[..n], &mut line);
+                    sink(&chunk[..n]);
                 }
             }
         }
     })
     .await;
-    lines.finish(&mut line);
     let stderr = match timeout(Duration::from_secs(1), errors).await {
         Ok(Ok(text)) => text,
         _ => String::new(),
@@ -168,7 +223,7 @@ pub async fn run(
     Ok(Exit {
         end: end.unwrap_or_else(|| End::Exited(code())),
         stderr,
-        dropped_lines: lines.dropped,
+        dropped_lines: 0,
     })
 }
 
@@ -367,6 +422,7 @@ mod tests {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
             env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            merged: false,
             cwd: std::env::temp_dir(),
             stdin: b"input\n".to_vec(),
             hold_stdin: false,

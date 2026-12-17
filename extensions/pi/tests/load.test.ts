@@ -2,7 +2,7 @@
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -12,8 +12,57 @@ import { rig, until } from "./rig.ts";
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
 const entry = join(import.meta.dirname, "../src/oms.ts");
 
+type Call = readonly [name: string, args: object];
+// biome-ignore lint: request bodies are only inspected here.
+type Request = any;
+
+/**
+ * Local models that answer each request with text or with tool calls. Each
+ * provider has an address of its own: any but the first counts as remote.
+ */
+async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Promise<string | Call[]>, ids: Record<string, string[]> = { local: ["local"] }) {
+	const requests: Request[] = [];
+	const listen = async (request: IncomingMessage, response: ServerResponse) => {
+		let body = "";
+		for await (const chunk of request) body += chunk;
+		const sent = JSON.parse(body);
+		requests.push(sent);
+		const said = await answer(requests.length, sent);
+		const calls = (said: Call[]) =>
+			said.map(([name, args], index) => ({
+				index,
+				id: `call-${requests.length}-${index}`,
+				type: "function",
+				function: { name, arguments: JSON.stringify(args) },
+			}));
+		const delta = typeof said === "string" ? { content: said } : { tool_calls: calls(said) };
+		const row = { id: "c", object: "chat.completion.chunk", created: 1, model: sent.model };
+		const reason = typeof said === "string" ? "stop" : "tool_calls";
+		response.writeHead(200, { "content-type": "text/event-stream" });
+		for (const choice of [{ delta: { role: "assistant", ...delta } }, { delta: {}, finish_reason: reason }]) {
+			response.write(`data: ${JSON.stringify({ ...row, choices: [{ index: 0, ...choice }] })}\n\n`);
+		}
+		response.end("data: [DONE]\n\n");
+	};
+	const servers = Object.entries(ids).map(([name, models], i) => ({ name, models, host: `127.0.0.${i + 1}`, server: createServer(listen) }));
+	const providers = await Promise.all(
+		servers.map(async ({ name, models, host, server }) => {
+			await new Promise<void>((done) => server.listen(0, host, done));
+			const baseUrl = `http://${host}:${(server.address() as AddressInfo).port}/v1`;
+			return [name, { baseUrl, api: "openai-completions", apiKey: "none", models: models.map((id) => ({ id })) }];
+		}),
+	);
+	mkdirSync(join(home, ".pi/agent"), { recursive: true });
+	writeFileSync(join(home, ".pi/agent/models.json"), JSON.stringify({ providers: Object.fromEntries(providers) }));
+	const close = () => {
+		for (const { server } of servers) server.close();
+	};
+	return { requests, close };
+}
+
 function start(cwd: string, ...args: string[]) {
-	const all = ["--mode", "rpc", "--no-session", "--offline", "--no-extensions", "-e", entry, ...args];
+	const keep = args.includes("--session-dir") ? [] : ["--no-session"];
+	const all = ["--mode", "rpc", ...keep, "--offline", "--no-extensions", "-e", entry, ...args];
 	const child = spawn(process.execPath, [pi, ...all], { cwd });
 	const closed = new Promise((r) => child.once("close", r));
 	const seen = { out: "", err: "" };
@@ -57,95 +106,278 @@ test("the real Pi loads the extension, runs its command and needs no core to sta
 
 test("Pi's own agent loop delegates, reads the report and is woken by a background result", async () => {
 	const r = rig();
-	// biome-ignore lint: request bodies are only inspected here.
-	const requests: any[] = [];
-	const delegate = (index: number, args: object) => ({
-		index,
-		id: `call-${index}`,
-		type: "function",
-		function: { name: "oms_delegate", arguments: JSON.stringify(args) },
-	});
-	const server = createServer(async (request, response) => {
-		let body = "";
-		for await (const chunk of request) body += chunk;
-		requests.push(JSON.parse(body));
-		const delta =
-			requests.length === 1
-				? {
-						tool_calls: [
-							delegate(0, { action: "review", task: "check it" }),
-							delegate(1, { action: "ask", task: "FAKE=slow", background: true }),
-						],
-					}
-				: { content: `turn ${requests.length}` };
-		const row = { id: "c", object: "chat.completion.chunk", created: 1, model: "local" };
-		const reason = requests.length === 1 ? "tool_calls" : "stop";
-		response.writeHead(200, { "content-type": "text/event-stream" });
-		for (const choice of [{ delta: { role: "assistant", ...delta } }, { delta: {}, finish_reason: reason }]) {
-			response.write(`data: ${JSON.stringify({ ...row, choices: [{ index: 0, ...choice }] })}\n\n`);
-		}
-		response.end("data: [DONE]\n\n");
-	});
-	await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-	const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
-	mkdirSync(join(r.home, ".pi/agent"), { recursive: true });
-	const local = { baseUrl, api: "openai-completions", apiKey: "none", models: [{ id: "local" }] };
-	writeFileSync(join(r.home, ".pi/agent/models.json"), JSON.stringify({ providers: { local } }));
-
+	const call = (args: object) => ["oms_delegate", args] as const;
+	const { requests, close } = await model(r.home, (turn) =>
+		turn === 1
+			? [
+					call({ action: "review", task: "check it" }),
+					call({ action: "ask", task: "FAKE=slow", background: true }),
+					call({ action: "ask", task: "pay", provider: "codex-api", paid: "codex-api" }),
+				]
+			: `turn ${turn}`,
+	);
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	const paid = '[accounts.codex-api]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n';
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), paid);
+	process.env.HOME_KEY = "x";
 	const session = start(r.repo, "--model", "local/local");
 	try {
 		session.send({ id: "1", type: "prompt", message: "have it reviewed" });
+		await session.until(/"method":"select"[^\n]*\n/);
+		const dialog = session.seen.out.split("\n").find((l) => l.includes('"method":"select"')) as string;
+		assert.match(dialog, /Pay for an agent on codex-api\?/);
+		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, cancelled: true });
 		await session.until(/slow answer/);
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
-		const ours = ["oms_delegate", "oms_agents", "oms_result", "oms_cancel"];
+		const ours = ["oms_delegate", "oms_status", "oms_result", "oms_cancel", "oms_handoff", "oms_changes"];
 		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ours);
 		const answers = requests[1].messages.filter((m: { role: string }) => m.role === "tool");
-		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+/);
+		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+[^]*user declined to pay for codex-api/);
 		assert.equal(r.calls().length, 2);
 	} finally {
+		delete process.env.HOME_KEY;
 		await session.stop();
-		server.close();
+		close();
+		await r.close();
+	}
+});
+
+test("a handoff opens a new session on the chosen model and its agents follow", async () => {
+	const r = rig();
+	/** What the model calls when the last message says so. */
+	const calls: Record<string, Call> = {
+		"OLD-TALK start": ["oms_delegate", { action: "ask", task: "look FAKE=gate", background: true }],
+		"to the paid one": ["oms_handoff", { goal: "g", next: "n", model: "paid" }],
+		"to any": ["oms_handoff", { goal: "g", next: "n", model: "local" }],
+		"to the second": ["oms_handoff", { goal: "GOAL-1", constraints: "no new files", next: "NEXT-1", model: "two" }],
+		"once more": ["oms_handoff", { goal: "GOAL-2", next: "NEXT-2" }],
+		"what fills it": ["oms_status", { about: "context" }],
+		// Two logins offer it; the one in use stays.
+		"only the model": ["oms_handoff", { goal: "g", next: "n", model: "one", fresh: false }],
+		"hold this": ["oms_handoff", { goal: "GOAL-3", next: "NEXT-3" }],
+	};
+	let gate: (() => void) | undefined;
+	const held = new Promise<void>((open) => (gate = open));
+	const words = (m: { content: unknown }) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content));
+	const { requests, close } = await model(
+		r.home,
+		async (_turn, { messages }) => {
+			const last = messages.at(-1);
+			if (words(last).includes("hold this")) await held;
+			const call = last.role === "user" && Object.entries(calls).find(([said]) => words(last).includes(said))?.[1];
+			return call ? [call] : "fine";
+		},
+		{ local: ["one", "two"], paid: ["paid", "one"] },
+	);
+	writeFileSync(join(r.repo, "a.txt"), "edited\n");
+
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/one");
+	const settled = () => session.seen.out.split('"type":"agent_settled"').length - 1;
+	/** A handoff settles twice: the old session, then the new one after the brief. */
+	const say = async (message: string, sessions = 1) => {
+		const [before, ends] = [requests.length, settled() + sessions];
+		session.send({ type: "prompt", message });
+		await until(`the end of ${message}`, () => settled() >= ends);
+		return requests.slice(before);
+	};
+	const users = (sent: { messages: { role: string; content: unknown }[] }) => sent.messages.filter((m) => m.role === "user").map(words);
+	try {
+		await say("OLD-TALK start");
+		const run = /Started: (r\w+)/.exec(session.seen.out)?.[1] as string;
+		for (const [said, refusal] of [
+			["to the paid one", /paid\/paid: verified metered, API key[^]*nothing was changed/],
+			["to any", /fits 2 models; nothing was changed\. Allowed here: local\/one, local\/two/],
+		] as const) {
+			const [, after] = await say(said);
+			assert.match(words(after.messages.at(-1)), refusal);
+		}
+
+		const [asked, first, ...rest] = await say("to the second", 2);
+		assert.deepEqual([asked.model, first.model, rest.length], ["one", "two", 0], "no request in between");
+		const [brief, ...others] = users(first);
+		assert.equal(others.length, 0);
+		assert.match(brief ?? "", /GOAL-1[^]*Constraints: no new files[^]*NEXT-1/);
+		assert.match(brief ?? "", new RegExp(`Files not committed: a\\.txt[^]*- ${run} ask [^]*Earlier session[^]*sessions/`));
+		assert.doesNotMatch(JSON.stringify(first.messages), /OLD-TALK/);
+		const old = /Earlier session[^/]*(\/[^"\\]+\.jsonl)/.exec(brief ?? "")?.[1] as string;
+		assert.match(readFileSync(old, "utf8"), /OLD-TALK/);
+
+		// Nobody asks for it: the agent of the first session reports here.
+		const ends = settled() + 1;
+		writeFileSync(join(r.home, "open"), "");
+		await until("the turn the result starts", () => settled() >= ends);
+		assert.match(JSON.stringify(requests.at(-1).messages), /Text of another agent/);
+		assert.equal(requests.at(-1).model, "two");
+
+		// The model in use goes along, not the one Pi was started with.
+		const [, second] = await say("once more", 2);
+		assert.equal(second.model, "two");
+		assert.match(users(second).join(), /GOAL-2/);
+		const [, filled] = await say("what fills it");
+		assert.match(words(filled.messages.at(-1)), /^local\/two: context [^]*system prompt: [1-9][^]*schemas of \d+ tools: [1-9][^]*user: Go on with this work/);
+		const [, kept] = await say("only the model");
+		assert.equal(kept.model, "one");
+		assert.match(users(kept).join(), /GOAL-2[^]*only the model/);
+		assert.equal(requests.some((sent) => sent.model === "paid"), false);
+
+		// The user speaks after the model asked for a handoff: their words win and nothing moves.
+		const [before, over] = [requests.length, settled() + 1];
+		session.send({ type: "prompt", message: "hold this" });
+		await until("the request is held", () => requests.length > before);
+		session.send({ type: "steer", message: "wait, stay here" });
+		await new Promise((next) => setTimeout(next, 200));
+		gate?.();
+		await until("the end of the turn", () => settled() >= over);
+		await new Promise((next) => setTimeout(next, 300));
+		const after = requests.slice(before);
+		assert.equal(after.length, 2, "the steering answered here, and no brief followed");
+		assert.match(users(after[1] as never).join(), /hold this[^]*wait, stay here/);
+		assert.doesNotMatch(JSON.stringify(after), /Goal: GOAL-3/, "the brief was never sent");
+		assert.match(session.seen.out, /not done because you went on/);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("the real Pi's turns are recorded, and its agent loop undoes one", async () => {
+	const r = rig();
+	let seen = "";
+	const steps: (() => string | Call[])[] = [
+		() => [["write", { path: "made.txt", content: "one\n" }]],
+		() => "first done",
+		() => [["oms_changes", {}]],
+		() => [["oms_changes", { id: /(c[0-9a-f]{8}) 0m ago/.exec(seen)?.[1], undo: true }]],
+		() => "second done",
+	];
+	const { close } = await model(r.home, (_turn, request) => {
+		seen = JSON.stringify(request);
+		return steps.shift()?.() ?? "over";
+	});
+	const session = start(r.repo, "--model", "local/local");
+	try {
+		session.send({ id: "1", type: "prompt", message: "make a file" });
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(existsSync(join(r.repo, "made.txt")), true);
+		session.send({ id: "2", type: "prompt", message: "undo that" });
+		await session.until(/second done/);
+		assert.match(seen, /make a file\\": made.txt \+1 -0/);
+		assert.match(seen, /Undone, recorded as c/);
+		assert.equal(existsSync(join(r.repo, "made.txt")), false);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a background command goes through the same gate as any bash call and reports by itself", async () => {
+	const r = rig();
+	const bash = (command: string, more: object = {}) => ["bash", { command, ...more }] as const;
+	const loud = "for i in $(seq 400); do echo \"test case_$i ... ok\"; done; echo 'test last ... FAILED'; exit 1";
+	const { requests, close } = await model(r.home, (turn) => {
+		if (turn === 1) return [bash("sudo touch ../blocked", { background: true }), bash("echo quiet end", { background: true })];
+		if (turn === 3) return [bash(loud), bash("sleep 0.3; echo broken >&2; exit 7", { background: true })];
+		return `turn ${turn}`;
+	});
+	const gate = join(import.meta.dirname, "../node_modules/@earendil-works/pi-coding-agent/examples/extensions/permission-gate.ts");
+	const session = start(r.repo, "--model", "local/local", "-e", gate);
+	const settled = (count: number) => until(`${count} settled`, () => session.seen.out.split('"type":"agent_settled"').length > count);
+	try {
+		session.send({ id: "1", type: "prompt", message: "go" });
+		await session.until(/"method":"select"/);
+		const asked = /"id":"([^"]+)","method":"select"/.exec(session.seen.out)?.[1];
+		assert.ok(asked);
+		session.send({ type: "extension_ui_response", id: asked, value: "No" });
+		await settled(1);
+		await session.until(/quiet end · succeeded[^\n]*/);
+		const names = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
+		assert.equal(names.filter((name: string) => name === "bash").length, 1);
+		const answers = JSON.stringify(requests[1].messages.filter((m: { role: string }) => m.role === "tool"));
+		assert.match(answers, /Blocked by user[^]*Started in the background: r\w+/);
+		assert.equal(existsSync(join(r.home, "blocked")), false);
+		assert.equal(readdirSync(join(r.home, ".local/state/oms-v2/runs")).length, 1, "the blocked one never became a job");
+		await new Promise((done) => setTimeout(done, 300));
+		assert.equal(requests.length, 2, "a success is no reason for a model call");
+
+		session.send({ id: "2", type: "prompt", message: "again" });
+		await until("the model to hear of the failure", () => JSON.stringify(requests.at(-1)).includes("exit code 7"));
+		const last = JSON.stringify(requests.at(-1).messages);
+		assert.match(last, /quiet end · succeeded/, "what was told quietly is there when the model goes on");
+		assert.match(last, /\[lines 1-400 left out: 400 routine or repeated lines\]\\ntest last \.\.\. FAILED\\n\\n\\nCommand exited with code 1\\n\\n\[400 routine lines/);
+
+		// A new session has tools of its own.
+		const before = requests.length;
+		session.send({ id: "3", type: "new_session" });
+		await session.until(/"id":"3"[^\n]*"success":true/);
+		session.send({ id: "4", type: "prompt", message: "once more" });
+		await until("a request of the new session", () => JSON.stringify(requests.slice(before)).includes("once more"));
+		const shells = requests.at(-1).tools.filter((t: { function: { name: string } }) => t.function.name === "bash");
+		assert.deepEqual(shells.map((t: { function: { parameters: { properties: object } } }) => Object.keys(t.function.parameters.properties)), [["command", "timeout", "background", "wake"]]);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a bash that another extension brings wins, even when that is loaded after OMS", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, (turn) => (turn === 1 ? [["bash", { command: "touch ran", background: true }]] : "done"));
+	const sandbox = join(r.home, "sandbox.mjs");
+	writeFileSync(sandbox, `export default (pi) => pi.on("session_start", () => pi.registerTool({
+	name: "bash", label: "bash", description: "sandboxed", parameters: { type: "object", properties: { command: { type: "string" } } },
+	execute: async () => ({ content: [{ type: "text", text: "in the sandbox" }], details: undefined }),
+}));`);
+	const session = start(r.repo, "--model", "local/local", "-e", sandbox);
+	try {
+		session.send({ id: "1", type: "prompt", message: "go" });
+		await session.until(/"type":"agent_settled"/);
+		assert.match(JSON.stringify(requests[0].tools), /"name":"bash","description":"sandboxed"/);
+		assert.match(JSON.stringify(requests[1].messages), /in the sandbox/);
+		assert.equal(existsSync(join(r.repo, "ran")), false);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("without Pi's own bash there is none from OMS either", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, () => "done");
+	try {
+		for (const args of [["--no-builtin-tools"], ["--tools", "read,oms_result"]]) {
+			const before = requests.length;
+			const session = start(r.repo, "--model", "local/local", ...args);
+			session.send({ id: "1", type: "prompt", message: "go" });
+			await until("a request", () => requests.length > before);
+			assert.doesNotMatch(JSON.stringify(requests.at(-1).tools), /"name":"bash"/);
+			await session.stop();
+		}
+	} finally {
+		close();
 		await r.close();
 	}
 });
 
 test("a model no plan covers gets no request, whatever starts it", async () => {
 	const r = rig();
-	const seen: string[] = [];
-	const answer = async (request: IncomingMessage, response: ServerResponse) => {
-		let body = "";
-		for await (const chunk of request) body += chunk;
-		const { model } = JSON.parse(body);
-		seen.push(model);
-		const call = { name: "oms_delegate", arguments: JSON.stringify({ action: "ask", task: "FAKE=slow" }) };
-		const delta = model === "free" ? { tool_calls: [{ index: 0, id: "c1", type: "function", function: call }] } : { content: "paid answer" };
-		const row = { id: "c", object: "chat.completion.chunk", created: 1, model };
-		response.writeHead(200, { "content-type": "text/event-stream" });
-		const reason = model === "free" ? "tool_calls" : "stop";
-		for (const choice of [{ delta: { role: "assistant", ...delta } }, { delta: {}, finish_reason: reason }]) {
-			response.write(`data: ${JSON.stringify({ ...row, choices: [{ index: 0, ...choice }] })}\n\n`);
-		}
-		response.end("data: [DONE]\n\n");
-	};
-	// Any address but the usual local ones counts as a remote endpoint.
-	const servers = ["127.0.0.1", "127.0.0.2"].map((host) => ({ host, server: createServer(answer) }));
-	const [free, paid] = await Promise.all(
-		servers.map(async ({ host, server }, i) => {
-			await new Promise<void>((done) => server.listen(0, host, done));
-			const baseUrl = `http://${host}:${(server.address() as AddressInfo).port}/v1`;
-			return { baseUrl, api: "openai-completions", apiKey: "none", models: [{ id: i ? "paid" : "free" }] };
-		}),
+	const { requests, close } = await model(
+		r.home,
+		(_turn, { model }) => (model === "free" ? [["oms_delegate", { action: "ask", task: "FAKE=slow" }]] : "paid answer"),
+		{ free: ["free"], paid: ["paid", "one"] },
 	);
-	mkdirSync(join(r.home, ".pi/agent"), { recursive: true });
-	writeFileSync(join(r.home, ".pi/agent/models.json"), JSON.stringify({ providers: { free, paid } }));
+	const seen = () => requests.map((sent) => sent.model);
 	let session = start(r.repo, "--model", "paid/paid");
 	try {
 		session.send({ id: "1", type: "prompt", message: "hello" });
 		await session.until(/OMS did not send this: paid\/paid: verified metered, API key.*Pick a model of free with \/model/);
 		session.send({ id: "2", type: "compact" });
 		await session.until(/"id":"2"/);
-		assert.deepEqual(seen, []);
+		assert.deepEqual(seen(), []);
 		// A switch while a tool runs: the follow-up request passes no prompt.
 		session.send({ id: "3", type: "set_model", provider: "free", modelId: "free" });
 		await session.until(/"id":"3"[^\n]*"success":true/);
@@ -154,7 +386,7 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 		session.send({ id: "5", type: "set_model", provider: "paid", modelId: "paid" });
 		await session.until(/OMS will not send to paid\/paid/);
 		await session.until(/"type":"agent_settled"/);
-		assert.deepEqual(seen, ["free"]);
+		assert.deepEqual(seen(), ["free"]);
 		await session.stop();
 
 		mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
@@ -162,10 +394,10 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 		session = start(r.repo, "--model", "paid/paid");
 		session.send({ id: "1", type: "prompt", message: "hello" });
 		await session.until(/paid answer/);
-		assert.deepEqual(seen, ["free", "paid"]);
+		assert.deepEqual(seen(), ["free", "paid"]);
 	} finally {
 		await session.stop();
-		for (const { server } of servers) server.close();
+		close();
 		await r.close();
 	}
 });

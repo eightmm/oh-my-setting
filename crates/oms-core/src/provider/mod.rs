@@ -119,6 +119,9 @@ pub struct Status {
     pub supports: Supports,
     pub notes: Vec<String>,
     pub checked_at: i64,
+    /// When this process read it, to the instant; `checked_at` counts whole seconds.
+    #[serde(skip)]
+    pub read: Option<std::time::Instant>,
 }
 
 impl Status {
@@ -142,6 +145,7 @@ impl Status {
             supports: Supports::default(),
             notes: Vec::new(),
             checked_at: crate::now(),
+            read: None,
         }
     }
     pub fn installed(&self) -> bool {
@@ -227,6 +231,16 @@ impl Kind {
         }
     }
 
+    /// Another instruction for a working process, in the form it reads from
+    /// stdin. None for a CLI that reads one task, or a message only after it has
+    /// ended the turn before; that is no more than a follow-up.
+    pub fn message(self, text: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Claude => Some(claude::message(text)),
+            _ => None,
+        }
+    }
+
     /// Events of one stdout line. Unknown shapes yield nothing, so a newer CLI
     /// that adds event types keeps working.
     pub fn events(self, row: &Value) -> Vec<Event> {
@@ -297,6 +311,11 @@ impl Kind {
             provider: kind.id().into(),
             ..Status::new(&login.id, kind.vendor())
         };
+        // The user's word counts even where the CLI cannot be asked.
+        let marked = login.account.metered;
+        if marked {
+            status.billing = Billing::Metered;
+        }
         let Some(program) = kind.find(cfg) else {
             status.notes.push("not installed".into());
             return status;
@@ -327,8 +346,16 @@ impl Kind {
             Self::Kiro => kiro::probe(&probe, &mut status).await,
             Self::Pi => pi::probe(&probe, &mut status).await,
         }
-        if login.account.key_env.is_some() && status.auth == Auth::Ok {
-            // Whatever the CLI says: only a login can count as a subscription.
+        // `pass_env` can hand a CLI's own login a key as well. Codex answers for
+        // the login then, but runs on the key.
+        let key = kind.key_env().is_some_and(|key| {
+            let env = probe.spec(&[]).env;
+            env.iter().any(|(name, v)| name == key && !v.is_empty())
+        });
+        // Whatever the CLI says: only a login can count as a subscription. A key
+        // account stays paid when its probe failed; the key is what is used.
+        let keyed = login.account.key_env.is_some() && status.auth != Auth::Required;
+        if marked || keyed || key && status.auth == Auth::Ok {
             status.billing = Billing::Metered;
         }
         if login.own() && login.account.key_env.is_none() && status.auth == Auth::Required {
@@ -370,6 +397,7 @@ impl Probe<'_> {
             program: self.program.clone(),
             args: args.iter().map(OsString::from).collect(),
             env: billing::worker_env(self.cfg, self.login, std::env::vars()),
+            merged: false,
             // A neutral directory, so no project settings apply.
             cwd: self.paths.state.clone(),
             stdin: Vec::new(),

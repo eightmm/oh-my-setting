@@ -1,10 +1,10 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION,
+    PROTOCOL_VERSION, VERSION, digest,
     process::Lines,
     runs::{Manager, Notice},
-    types::{Failure, FailureKind, Result, RunRecord, RunRequest, Verdict},
+    types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
     workspace,
 };
 use serde::{Deserialize, de::DeserializeOwned};
@@ -25,10 +25,18 @@ pub const METHODS: &[&str] = &[
     "agent.get",
     "agent.result",
     "agent.output",
+    "agent.patch",
+    "agent.steer",
     "agent.cancel",
     "agent.verdict",
+    "job.start",
+    "output.digest",
     "workspace.changes",
     "workspace.status",
+    "history.list",
+    "history.record",
+    "history.show",
+    "history.undo",
     "shutdown",
 ];
 
@@ -84,6 +92,19 @@ struct Id {
 struct Output {
     id: String,
     offset: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Long {
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Steer {
+    id: String,
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -289,6 +310,7 @@ impl Server {
             },
             "recovered": recovered,
             "hud": manager.cfg.hud,
+            "bash": manager.cfg.bash,
         }))
     }
 
@@ -331,6 +353,14 @@ impl Server {
                 let (text, next) = manager.store.transcript(&p.id, p.offset)?;
                 json!({"text": text, "next": next})
             }
+            "agent.patch" => {
+                let p: Id = parse(params)?;
+                json!(manager.patch(&p.id).await?)
+            }
+            "agent.steer" => {
+                let p: Steer = parse(params)?;
+                json!({"run": view(&manager.steer(&p.id, &p.text)?)})
+            }
             "agent.cancel" => {
                 let p: Id = parse(params)?;
                 json!({"run": view(&manager.cancel(&p.id)?)})
@@ -338,6 +368,17 @@ impl Server {
             "agent.verdict" => {
                 let p: Judge = parse(params)?;
                 json!({"run": view(&manager.judge(&p.id, p.verdict)?)})
+            }
+            "job.start" => {
+                let p: JobRequest = parse(params)?;
+                json!({"run": view(&manager.start_job(p)?)})
+            }
+            "output.digest" => {
+                let p: Long = parse(params)?;
+                let work = move || digest::Output::new(&p.text).reduced();
+                let short = tokio::task::spawn_blocking(work).await;
+                let short = short.map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
+                json!({"text": short.text, "dropped": short.dropped})
             }
             "workspace.changes" => {
                 let p: Since = parse(params)?;
@@ -347,6 +388,13 @@ impl Server {
                 let p: Place = parse(params)?;
                 json!(workspace::overview(Path::new(&p.cwd)).await?)
             }
+            "history.list" => {
+                let p: Place = parse(params)?;
+                json!(manager.history_list(&p.cwd).await?)
+            }
+            "history.record" => json!(manager.record_turn(&parse(params)?).await?),
+            "history.show" => json!(manager.show_change(&parse(params)?).await?),
+            "history.undo" => json!(manager.revert(&parse(params)?).await?),
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
     }
@@ -356,7 +404,13 @@ impl Fault {
     fn body(self) -> Value {
         match self {
             Self::Params(message) => error(-32602, &message, None),
-            Self::Failed(f) => error(-32000, &f.message, Some(json!({"kind": f.kind}))),
+            Self::Failed(f) => {
+                let mut data = json!({"kind": f.kind});
+                if let Some(paid) = &f.paid {
+                    data["paid"] = json!(paid);
+                }
+                error(-32000, &f.message, Some(data))
+            }
         }
     }
 }

@@ -1,0 +1,170 @@
+//! Patches of write runs: what the Hub shows of one, and which open changes
+//! touch the same files. Both are for a reader; nothing here blocks a run.
+use crate::{
+    runs::Manager,
+    types::{Action, Mode, Result, RunRecord},
+    workspace::{self, Changed},
+};
+use serde::Serialize;
+use std::{collections::BTreeSet, io::Read, path::Path};
+
+/// Enough to read; the file itself is not cut.
+const MAX_TEXT: u64 = 512 * 1024;
+const MAX_FILES: usize = 2000;
+/// Work that nobody judged for longer is not open any more.
+const OPEN_SECS: i64 = 24 * 3600;
+
+#[derive(Debug, Serialize)]
+pub struct Patch {
+    /// Counted over the whole patch, in its order; the first ones of very many.
+    pub files: Vec<Changed>,
+    /// Not redacted: it has to show what would be applied.
+    pub text: String,
+    /// Bytes at the end that are not in `text`.
+    pub cut: u64,
+}
+
+async fn read(patch: &Path) -> Result<Patch> {
+    let file = std::fs::File::open(patch)?;
+    let size = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT).read_to_end(&mut bytes)?;
+    if size > bytes.len() as u64 {
+        let end = bytes
+            .iter()
+            .rposition(|b| *b == b'\n')
+            .map_or(0, |at| at + 1);
+        bytes.truncate(end);
+    }
+    let cut = size - bytes.len() as u64;
+    let mut files = workspace::counts(patch).await?;
+    files.truncate(MAX_FILES);
+    Ok(Patch {
+        files,
+        text: String::from_utf8_lossy(&bytes).into_owned(),
+        cut,
+    })
+}
+
+/// The paths in `M<TAB>path` and `R100<TAB>old<TAB>new`.
+fn paths(changed: &[String]) -> BTreeSet<String> {
+    let names = changed.iter().flat_map(|row| row.split('\t').skip(1));
+    names
+        .map(|n| workspace::unquote(n).to_string_lossy().into_owned())
+        .collect()
+}
+
+fn brief(names: &BTreeSet<String>) -> String {
+    let shown: Vec<_> = names.iter().take(8).map(String::as_str).collect();
+    let more = names.len() - shown.len();
+    let rest = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    shown.join(", ") + &rest
+}
+
+impl Manager {
+    pub async fn patch(&self, id: &str) -> Result<Patch> {
+        let run = self.get(id)?;
+        if run.patch.is_none() {
+            return Err(crate::types::Failure::invalid(format!(
+                "run {id} has no patch"
+            )));
+        }
+        read(&self.store.patch(id)).await
+    }
+
+    /// Open changes of others in the repository of a write run: to any file
+    /// before it works, to the files it changed afterwards. Only a hint, so what
+    /// cannot be read is left out.
+    pub(crate) async fn overlaps(&self, run: &RunRecord, ended: bool) -> Vec<String> {
+        let mut notes = Vec::new();
+        let Some(root) = run.root.as_ref().filter(|_| run.action != Action::Verify) else {
+            return notes;
+        };
+        let mine = paths(&run.changed_files);
+        if ended && mine.is_empty() {
+            return notes;
+        }
+        let index = self.store.worktree(&run.id).with_extension("index");
+        let since = async |at: &Path, base: Option<String>| -> Result<BTreeSet<String>> {
+            let now = workspace::changes(at, base.as_deref(), &index).await?;
+            Ok(now.files.into_iter().map(|f| f.path).collect())
+        };
+        let shared = |theirs: BTreeSet<String>| -> BTreeSet<String> {
+            theirs
+                .into_iter()
+                .filter(|f| !ended || mine.contains(f))
+                .collect()
+        };
+        for other in self.list(None, 50).unwrap_or_default() {
+            let open = other.verdict.is_none()
+                && other
+                    .finished_at
+                    .is_none_or(|t| t > crate::now() - OPEN_SECS);
+            // What a verifier writes is never adopted.
+            if other.id == run.id
+                || other.root.as_ref() != Some(root)
+                || (other.mode, other.action) == (Mode::Write, Action::Verify)
+                || !open
+            {
+                continue;
+            }
+            let (state, theirs) = if other.status.is_live() {
+                let copy = self.store.worktree(&other.id);
+                let Ok(files) = since(&copy, self.store.base(&other.id)).await else {
+                    continue;
+                };
+                ("still at work", files)
+            } else {
+                ("not judged yet", paths(&other.changed_files))
+            };
+            let files = shared(theirs);
+            if !files.is_empty() {
+                // A note kept with the run must stay true after the other one moves on.
+                let (state, verb) = if ended {
+                    (format!("{state} when this run ended"), "also changed")
+                } else {
+                    (state.to_string(), "has changed")
+                };
+                notes.push(format!(
+                    "overlap: {} ({state}) {verb} {}",
+                    other.id,
+                    brief(&files)
+                ));
+            }
+        }
+        if ended
+            && let Some(base) = self.store.base(&run.id)
+            && let Ok(files) = since(Path::new(root), Some(base)).await
+        {
+            let files = shared(files);
+            if !files.is_empty() {
+                let names = brief(&files);
+                notes.push(format!(
+                    "overlap: changed in the repository while it worked: {names}"
+                ));
+            }
+        }
+        notes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_of_renames_and_quoted_names_are_compared() {
+        let rows = ["M\ta.txt", "R096\told\tnew", "A\t\"\\355\\225\\234\""];
+        let found = paths(&rows.map(String::from));
+        assert_eq!(
+            found.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["a.txt", "new", "old", "한"]
+        );
+        let many: BTreeSet<_> = (0..10).map(|n| n.to_string()).collect();
+        assert_eq!(brief(&many), "0, 1, 2, 3, 4, 5, 6, 7 and 2 more");
+    }
+}

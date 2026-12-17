@@ -1,5 +1,5 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
-use crate::rig::{Rig, alive, eventually};
+use crate::rig::{Client, Rig, alive, eventually};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::{
@@ -34,6 +34,17 @@ fn every_method_and_notification_keeps_its_contract() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let cwd = rig.repo.display().to_string();
+    let since = c.call("workspace.changes", json!({"cwd": cwd})).unwrap();
+    assert_eq!(
+        keys(&since),
+        names(&contract["methods"]["workspace.changes"])
+    );
+    fs::write(rig.repo.join("new"), "x\n").unwrap();
+    let turn = json!({"cwd": cwd, "since": since["tree"]});
+    let turn = c.call("history.record", turn).unwrap();
+    assert_eq!(keys(&turn), names(&contract["methods"]["history.record"]));
+    assert_eq!(keys(&turn["entry"]), names(&contract["change"]));
+    let change = json!({"cwd": cwd, "id": turn["entry"]["id"]});
     let task = json!({"action": "ask", "task": "check", "cwd": cwd, "session": "s1"});
     let started = c.call("agent.run", task.clone()).unwrap();
     assert_eq!(keys(&started), names(&contract["methods"]["agent.run"]));
@@ -45,7 +56,7 @@ fn every_method_and_notification_keeps_its_contract() {
     for (method, params) in [
         (
             "initialize",
-            json!({"protocol_version": 1, "client": "test"}),
+            json!({"protocol_version": 2, "client": "test"}),
         ),
         ("providers.list", json!({})),
         ("route.resolve", task),
@@ -57,6 +68,10 @@ fn every_method_and_notification_keeps_its_contract() {
         ("agent.cancel", id.clone()),
         ("agent.verdict", judged),
         ("workspace.status", json!({"cwd": cwd})),
+        ("output.digest", json!({"text": "x"})),
+        ("history.list", json!({"cwd": cwd})),
+        ("history.show", change.clone()),
+        ("history.undo", change),
     ] {
         let reply = c.call(method, params).unwrap();
         assert_eq!(
@@ -72,13 +87,17 @@ fn every_method_and_notification_keeps_its_contract() {
         }
     }
     let hello = c
-        .call("initialize", json!({"protocol_version": 1}))
+        .call("initialize", json!({"protocol_version": 2}))
         .unwrap();
     assert_eq!(names(&hello["methods"]), keys(&contract["methods"]));
     for (method, fields) in contract["notifications"].as_object().unwrap() {
         let notice = c.until(|n| n["method"] == **method);
         assert_eq!(keys(&notice["params"]), names(fields), "{method}");
     }
+    let job = json!({"command": "true", "cwd": cwd, "env": {}});
+    let job = c.call("job.start", job).unwrap();
+    assert_eq!(keys(&job), names(&contract["methods"]["job.start"]));
+    assert_eq!(keys(&job["run"]), names(&contract["run"]));
     let error = c.call("agent.get", json!({"id": "nope"})).unwrap_err();
     assert_eq!(keys(&error), names(&contract["error"]));
     c.call("shutdown", json!({})).unwrap();
@@ -95,7 +114,7 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
         .call("initialize", json!({"protocol_version": 99}))
         .unwrap_err();
     assert!(old["message"].as_str().unwrap().contains("not supported"));
-    c.call("initialize", json!({"protocol_version": 1}))
+    c.call("initialize", json!({"protocol_version": 2}))
         .unwrap();
     c.send_line("{not json");
     assert_eq!(c.reply(Value::Null)["error"]["code"], -32700);
@@ -478,6 +497,311 @@ fn a_follow_up_continues_the_provider_session() {
 }
 
 #[test]
+fn a_follow_up_waits_for_a_run_that_still_works() {
+    let rig = Rig::new();
+    // One place: a follow-up that held it would wait for itself.
+    rig.config("[limits]\nmax_parallel_workers = 1\n");
+    let mut c = rig.serve();
+    let first = c.run("look FAKE=gate", json!({"provider": "claude"}));
+    let second = c.try_run("and why?", json!({"continue_run": first}));
+    let second = second.unwrap()["run"].take();
+    assert_eq!(second["status"], "queued");
+    assert_eq!(second["activity"], format!("waiting for {first}"));
+    let third = c.run("go on", json!({"continue_run": second["id"]}));
+    let twin = c.try_run("and why?", json!({"continue_run": first}));
+    assert_eq!(twin.unwrap()["run"]["id"], second["id"]);
+    let moved = c.try_run("x", json!({"continue_run": first, "provider": "codex"}));
+    assert!(
+        moved.unwrap_err()["message"]
+            .to_string()
+            .contains("belongs to claude")
+    );
+    eventually("the first one is up", || rig.model_calls().len() == 1);
+    rig.put("open", "");
+    for id in [second["id"].as_str().unwrap(), &third] {
+        let run = c.wait(id);
+        assert_eq!(
+            (&run["status"], &run["provider"]),
+            (&json!("succeeded"), &json!("claude"))
+        );
+    }
+    let calls = rig.model_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[1..].iter().all(|l| l.contains("--resume s-claude")));
+}
+
+#[test]
+fn a_waiting_follow_up_ends_with_a_run_that_has_no_result() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let claude = json!({"provider": "claude"});
+    let first = c.run("FAKE=hang", claude.clone());
+    let stopped = c.run("a", json!({"continue_run": first}));
+    let waiting = c.run("b", json!({"continue_run": first}));
+    c.call("agent.cancel", json!({"id": stopped})).unwrap();
+    assert_eq!(c.wait(&stopped)["error"]["message"], "cancelled on request");
+    assert_eq!(
+        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"],
+        "running"
+    );
+    c.call("agent.cancel", json!({"id": first})).unwrap();
+    let run = c.wait(&waiting);
+    assert_eq!(
+        (kind(&run), &run["status"]),
+        ("cancelled", &json!("cancelled"))
+    );
+
+    let first = c.run("FAKE=gatequota", claude);
+    let waiting = c.run("c", json!({"continue_run": first}));
+    rig.put("open", "");
+    let run = c.wait(&waiting);
+    assert_eq!(
+        (kind(&run), &run["status"]),
+        ("invalid_request", &json!("failed"))
+    );
+    let why = run["error"]["message"].as_str().unwrap();
+    assert!(
+        why.contains(&first) && why.contains("quota_exhausted"),
+        "{why}"
+    );
+    assert_eq!(rig.model_calls().len(), 2, "no follow-up reached a model");
+
+    let write = json!({"provider": "codex", "action": "delegate", "mode": "write"});
+    let writer = c.run("FAKE=hang", write);
+    let error = c
+        .try_run("more", json!({"continue_run": writer}))
+        .unwrap_err();
+    assert!(error["message"].to_string().contains("worktree"));
+}
+
+#[test]
+fn a_claude_worker_takes_instructions_while_it_works() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let steer = |c: &mut Client, id: &str, text: &str| {
+        c.call("agent.steer", json!({"id": id, "text": text}))
+    };
+    // Read during the turn: one answer, and the run still ends.
+    let id = c.run("FAKE=steer", json!({"provider": "claude"}));
+    c.until(|n| n["params"]["activity"] == "at work");
+    let reply = steer(&mut c, &id, "/also \"b.txt\"\nplease").unwrap();
+    assert_eq!(keys(&reply), names(&contract()["methods"]["agent.steer"]));
+    let run = c.wait(&id);
+    assert_eq!(
+        (&run["status"], &run["summary"]),
+        (&json!("succeeded"), &json!("heard it"))
+    );
+    assert!(
+        run["route"]
+            .to_string()
+            .contains("told while it worked: /also")
+    );
+    let sent: Value = serde_json::from_str(&rig.read("more.claude")).unwrap();
+    let text = sent["message"]["content"].as_str().unwrap();
+    assert!(text.starts_with("Further instruction") && text.ends_with("/also \"b.txt\"\nplease"));
+    let log = c.call("agent.output", json!({"id": id})).unwrap();
+    assert!(log["text"].as_str().unwrap().contains("» /also"));
+
+    // Read after the last answer: a turn of its own, and neither answer is lost.
+    let write = json!({"provider": "claude", "action": "delegate", "mode": "write"});
+    let id = c.run("FAKE=gate", write);
+    c.until(|n| n["method"] == "agent.started" && n["params"]["run"]["id"] == *id);
+    eventually("it takes input", || rig.model_calls().len() == 2);
+    steer(&mut c, &id, "more").unwrap();
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!(
+        (&run["status"], &run["summary"]),
+        (&json!("succeeded"), &json!("let through\n\nand that"))
+    );
+    assert_eq!(run["usage"]["output_tokens"], 10);
+    let ended = steer(&mut c, &id, "late").unwrap_err();
+    assert!(ended["message"].as_str().unwrap().contains("has ended"));
+    assert_eq!(rig.model_calls().len(), 2);
+}
+
+#[test]
+fn a_later_turn_that_dies_keeps_the_answer_before_it() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run(
+        "FAKE=gate",
+        json!({"provider": "claude", "timeout_secs": 4}),
+    );
+    eventually("it takes input", || rig.model_calls().len() == 1);
+    let steer = json!({"id": id, "text": "more HANG"});
+    eventually_ok(|| c.call("agent.steer", steer.clone()));
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!(run["status"], "succeeded", "{run}");
+    assert!(run["summary"].as_str().unwrap().starts_with("let through"));
+    let route = run["route"].to_string();
+    assert!(route.contains("a later instruction failed"), "{route}");
+}
+
+#[test]
+fn a_cancel_from_another_process_reaches_a_waiting_follow_up() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let first = c.run("FAKE=hang", json!({"provider": "claude"}));
+    let waiting = c.run("b", json!({"continue_run": first}));
+    // Another core only leaves a marker; the waiting one has to look for it.
+    rig.serve()
+        .call("agent.cancel", json!({"id": waiting}))
+        .unwrap();
+    let run = c.wait(&waiting);
+    assert_eq!(kind(&run), "cancelled");
+    assert_eq!(
+        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"],
+        "running"
+    );
+    c.call("agent.cancel", json!({"id": first})).unwrap();
+}
+
+#[test]
+fn a_run_takes_only_so_many_instructions() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=gate", json!({"provider": "claude"}));
+    eventually("it takes input", || rig.model_calls().len() == 1);
+    let mut tell = |n: usize| {
+        let params = json!({"id": id, "text": format!("more {n}")});
+        c.call("agent.steer", params)
+    };
+    for n in 0..32 {
+        // A burst can outrun the pipe; then it is said to be unread.
+        eventually_ok(|| tell(n));
+    }
+    let error = tell(32).unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("32 instructions already")
+    );
+}
+
+fn eventually_ok(mut try_it: impl FnMut() -> Result<Value, Value>) {
+    for _ in 0..200 {
+        match try_it() {
+            Ok(_) => return,
+            Err(e) => assert!(e["message"].as_str().unwrap().contains("not read"), "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("never accepted");
+}
+
+#[test]
+fn an_instruction_is_refused_where_it_could_not_arrive_and_kept_for_a_fallback() {
+    let rig = Rig::new();
+    rig.config("order = [\"claude\", \"codex\"]\n");
+    let mut c = rig.serve();
+    let id = c.run("FAKE=hang", json!({"provider": "codex"}));
+    c.until(|n| n["params"]["activity"] == "partial finding");
+    let error = c
+        .call("agent.steer", json!({"id": id, "text": "x"}))
+        .unwrap_err();
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.contains("codex, which takes no instruction"),
+        "{message}"
+    );
+    assert!(message.contains("continue_run"), "{message}");
+    c.call("agent.cancel", json!({"id": id})).unwrap();
+
+    let id = c.run("FAKE=gatequota@claude", json!({}));
+    eventually("claude is up", || rig.model_calls().len() == 2);
+    c.call(
+        "agent.steer",
+        json!({"id": id, "text": "look at b.txt too"}),
+    )
+    .unwrap();
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!(
+        (&run["status"], &run["provider"]),
+        (&json!("succeeded"), &json!("codex"))
+    );
+    assert!(rig.read("task.codex").contains("look at b.txt too"));
+}
+
+#[test]
+fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let write = |p: &str| json!({"provider": p, "mode": "write", "action": "delegate"});
+    let notes = |run: &Value| -> Vec<String> {
+        let route = run["route"].as_array().unwrap().iter();
+        let notes = route
+            .filter_map(|r| r.as_str())
+            .filter(|r| r.starts_with("overlap"));
+        notes.map(Into::into).collect()
+    };
+    let slow = c.run("FAKE=editgate", write("codex"));
+    eventually("codex changed a file", || {
+        rig.read("edited").lines().count() == 1
+    });
+    let quick = c.finish("FAKE=edit", write("claude"));
+    let quick_id = quick["id"].as_str().unwrap();
+    assert_eq!(
+        notes(&quick),
+        [format!(
+            "overlap: {slow} (still at work when this run ended) also changed a.txt"
+        )]
+    );
+
+    // Known from the start, while there is still time to stop one of them.
+    let third = c.run("later FAKE=editgate", write("codex"));
+    eventually("the third one is up", || {
+        rig.read("edited").lines().count() == 2
+    });
+    let mut live = c.call("agent.get", json!({"id": third})).unwrap();
+    let known = notes(&live["run"].take());
+    assert!(
+        known.contains(&format!(
+            "overlap: {slow} (still at work) has changed a.txt"
+        )),
+        "{known:?}"
+    );
+    c.call("agent.cancel", json!({"id": third})).unwrap();
+    c.wait(&third);
+    c.call("agent.verdict", json!({"id": third, "verdict": "rejected"}))
+        .unwrap();
+
+    let reply = c.call("agent.patch", json!({"id": quick_id})).unwrap();
+    assert_eq!(keys(&reply), names(&contract()["methods"]["agent.patch"]));
+    assert_eq!(
+        reply["files"],
+        json!([
+            {"path": "a.txt", "added": 1, "deleted": 1},
+            {"path": "made-by-claude", "added": 1, "deleted": 0}
+        ])
+    );
+    let text = reply["text"].as_str().unwrap();
+    assert!(text.contains("-hello\n+changed\n"));
+    assert_eq!(reply["cut"], 0);
+    let none = c.finish("look", json!({}));
+    assert!(c.call("agent.patch", json!({"id": none["id"]})).is_err());
+
+    fs::write(rig.repo.join("a.txt"), "mine\n").unwrap();
+    c.call("agent.cancel", json!({"id": slow})).unwrap();
+    let open =
+        format!("overlap: {quick_id} (not judged yet when this run ended) also changed a.txt");
+    let moved = "overlap: changed in the repository while it worked: a.txt";
+    assert_eq!(notes(&c.wait(&slow)), [open.as_str(), moved]);
+    // What was decided is not open any more.
+    for id in [quick_id, &slow] {
+        c.call("agent.verdict", json!({"id": id, "verdict": "rejected"}))
+            .unwrap();
+    }
+    assert_eq!(
+        notes(&c.finish("again FAKE=edit", write("claude"))),
+        [""; 0]
+    );
+}
+
+#[test]
 fn a_follow_up_is_refused_where_no_session_is_kept() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -549,7 +873,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
 
     let mut c = rig.serve_raw();
     let hello = c
-        .call("initialize", json!({"protocol_version": 1}))
+        .call("initialize", json!({"protocol_version": 2}))
         .unwrap();
     assert_eq!(hello["recovered"], 1);
     eventually("orphan is gone", || !alive(&rig.read("grandchild")));

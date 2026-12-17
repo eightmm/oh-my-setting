@@ -1,0 +1,187 @@
+// One tool that answers "how is everything going?", so that nobody has to type
+// a command for it. Everything is read, nothing is started.
+import { estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import type { Core } from "./core.ts";
+import * as format from "./format.ts";
+import { describe, inspect } from "./main.ts";
+import { type GitState, isLive, type Provider, type Run } from "./protocol.ts";
+
+/** A reading older than this says how old it is, in seconds. */
+const OLD = 1800;
+
+export interface StatusHost {
+	core: Pick<Core, "call">;
+	/** The session that gets a run's result; a handoff passes runs on. */
+	owner(run: Run): string | null;
+}
+
+const size = (tokens: number): string => (tokens < 1000 ? `${Math.round(tokens)}` : `${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}k`);
+
+const oneLine = (text: string, length: number): string => {
+	const line = format.clean(text).replace(/\s+/g, " ").trim();
+	return line.length > length ? `${line.slice(0, length)}…` : line;
+};
+
+/** The repository in one line. */
+export function repository(g: GitState): string {
+	if (!g.name) return "not a Git repository";
+	const place = `${g.name}${g.linked ? " (linked worktree)" : ""}, ${g.branch ?? "no branch"} at ${g.commit ?? "no commit yet"}`;
+	const upstream = g.ahead === null || g.behind === null ? "no upstream" : `${g.ahead} ahead, ${g.behind} behind upstream`;
+	const files = [
+		g.conflicts && `${g.conflicts} in conflict`,
+		(g.changed || g.added || g.deleted) && `${g.changed} changed (+${g.added} -${g.deleted})`,
+		g.staged && `${g.staged} staged`,
+		g.untracked && `${g.untracked} untracked`,
+	].filter(Boolean);
+	return format.clean(`${place}, ${upstream}; ${files.join(", ") || "clean"}`);
+}
+
+/** What is left of a plan, never rounded up. */
+function plan(p: Provider, now = Date.now() / 1000): string {
+	if (p.auth === "required") return `${p.id}: login required`;
+	if (p.billing === "metered") return `${p.id}: paid API, runs only when it is named`;
+	if (!p.quota) return `${p.id}: usage unknown${p.auth === "unknown" ? ", login unknown" : ""}`;
+	// Some plans count many model groups; the fullest windows are the ones that matter.
+	const windows = [...p.quota.windows].sort((a, b) => b.used_percent - a.used_percent);
+	const parts = windows.slice(0, 3).map((w) => {
+		if (w.resets_at && w.resets_at <= now) return `${w.id} was reset`;
+		const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
+		const until = format.until(w.resets_at, now);
+		return `${rest > 0 && rest < 1 ? "<1" : Math.floor(rest)}% ${w.id}${until && ` (resets in${until})`}`;
+	});
+	if (windows.length > 3) parts.push(`${windows.length - 3} more windows`);
+	const age = now - p.quota.observed_at;
+	const old = age > OLD ? `, read${format.until(now + age, now)} ago` : "";
+	return format.clean(`${p.id}: ${parts.join(", ") || "usage unknown"}${old}`);
+}
+
+function list(title: string, runs: Run[], most: number): string[] {
+	if (!runs.length) return [];
+	const row = (run: Run) => `  ${format.line(run)}${run.patch && !run.verdict ? " [patch waits for a decision]" : ""}`;
+	const more = runs.length > most ? [`  and ${runs.length - most} more`] : [];
+	return [title, ...runs.slice(0, most).map(row), ...more];
+}
+
+function used(ctx: ExtensionContext): string {
+	const usage = ctx.getContextUsage();
+	if (!usage) return "context use unknown";
+	const { tokens, contextWindow } = usage;
+	if (tokens === null) return `context use unknown of ${size(contextWindow)} tokens until the next reply`;
+	const percent = Math.round((tokens / contextWindow) * 100);
+	return `context ${size(tokens)} of ${size(contextWindow)} tokens used (${percent}%), ${size(Math.max(0, contextWindow - tokens))} left`;
+}
+
+/** A part that cannot be read says so; the rest is still worth having. */
+const orUnknown = (error: Error) => `unknown (${oneLine(error.message, 160)})`;
+
+async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise<string> {
+	const here = ctx.sessionManager.getSessionId();
+	// This session's runs come by the session filter, so other sessions cannot push them out of the
+	// newest 200; the wide list is for runs handed over to this session and for the other sessions.
+	const [{ runs: ofHere }, { runs: wide }, repo, plans] = await Promise.all([
+		core.call("agent.list", { session: here, limit: 200 }),
+		core.call("agent.list", { limit: 200 }),
+		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
+		core.call("providers.list", {}).then(
+			({ providers }) => providers.filter((p) => p.program).map((p) => `  ${plan(p)}`).join("\n") || "  no provider is installed",
+			(error: Error) => `  ${orUnknown(error)}`,
+		),
+	]);
+	const seen = new Set(ofHere.map((r) => r.id));
+	const runs = [...ofHere, ...wide.filter((r) => !seen.has(r.id))];
+	const mine = runs.filter((r) => owner(r) === here);
+	const others = runs.filter((r) => isLive(r) && r.cwd === ctx.cwd && owner(r) !== here);
+	const main = inspect(ctx);
+	return [
+		`Repository: ${repo}`,
+		`Main model: ${main ? describe(main) : "none"}; ${used(ctx)}`,
+		...(mine.length ? [] : ["Nothing was started in this session."]),
+		...list("Running:", mine.filter(isLive), 10),
+		...list("Failed, newest first:", mine.filter((r) => r.error), 5),
+		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 5),
+		...list("Running for other sessions in this directory:", others, 5),
+		"Left of each plan:",
+		plans,
+	].join("\n");
+}
+
+const WORKERS = new Set(["oms_delegate", "oms_result"]);
+
+/** The parts add up to what Pi would send, but only Pi's total is counted. */
+function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
+	const active = new Set(pi.getActiveTools());
+	const tools = pi.getAllTools().filter((t) => active.has(t.name));
+	const schemas = JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters })));
+	const parts = new Map<string, number>([
+		["system prompt", ctx.getSystemPrompt().length / 4],
+		[`schemas of ${tools.length} tools`, schemas.length / 4],
+	]);
+	const items: { tokens: number; what: string }[] = [];
+	const calls = new Map<string, string>();
+	// The branch as Pi sends it: after the last compaction, with later edits.
+	for (const message of ctx.sessionManager.buildSessionProjection().messages) {
+		if (message.role === "system") continue; // The prompt and the tools, counted above.
+		const tokens = estimateTokens(message);
+		let part = "summaries";
+		let what = "summary of earlier work";
+		if (message.role === "assistant") {
+			[part, what] = ["assistant", "assistant"];
+			for (const block of message.content) {
+				if (block.type === "text") what = `assistant: ${block.text}`;
+				if (block.type !== "toolCall") continue;
+				const said = Object.values(block.arguments as object).find((v) => typeof v === "string");
+				calls.set(block.id, `${block.name}${said ? `: ${said}` : ""}`);
+				if (what === "assistant") what = `call of ${calls.get(block.id)}`;
+			}
+		} else if (message.role === "toolResult") {
+			part = WORKERS.has(message.toolName) ? "worker reports" : "tool results";
+			what = calls.get(message.toolCallId) ?? message.toolName;
+		} else if (message.role === "bashExecution") {
+			if (message.excludeFromContext) continue; // Pi drops it before it sends anything.
+			[part, what] = ["user", `user's shell: ${message.command}`];
+		} else if (message.role === "user" || message.role === "custom") {
+			const { content } = message;
+			const said = typeof content === "string" ? content : content.map((c) => (c.type === "text" ? c.text : "[image]")).join(" ");
+			const kind = message.role === "user" ? "user" : message.customType;
+			part = kind === "user" ? "user" : kind === "oms-result" ? "worker reports" : "other messages";
+			what = `${kind}: ${said}`;
+		}
+		parts.set(part, (parts.get(part) ?? 0) + tokens);
+		items.push({ tokens, what });
+	}
+	const largest = items.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
+	const main = inspect(ctx);
+	return [
+		`${main?.model ?? "no model"}: ${used(ctx)} (Pi's count at the last reply, plus its estimate of what came after)`,
+		"Estimate of the parts, characters/4:",
+		...[...parts].map(([name, tokens]) => `  ${name}: ${size(tokens)}`),
+		...(largest.length ? ["Largest items, same estimate:"] : []),
+		...largest.map(({ tokens, what }) => `  ${size(tokens)} ${oneLine(what, 80)}`),
+	].join("\n");
+}
+
+export function status(pi: ExtensionAPI, host: StatusHost): void {
+	const abouts = ["work", "models", "context"] as const;
+	pi.registerTool({
+		name: "oms_status",
+		label: "OMS status",
+		description:
+			"See how things stand. work (default): repository, running and ended agents and jobs, failures, what is left of each plan, context use. " +
+			"models: providers with their models and efforts. context: what fills the context window.",
+		promptSnippet: "State of the project, running work, plan limits and context",
+		promptGuidelines: ["Call oms_status yourself when the user asks about progress, limits or the state of the project; never send them to a command."],
+		parameters: Type.Object({
+			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
+		}),
+		async execute(_id, { about }, _signal, _onUpdate, ctx) {
+			const text =
+				about === "context"
+					? context(pi, ctx)
+					: about === "models"
+						? (await host.core.call("providers.list", {})).providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n")
+						: await work(host, ctx);
+			return { content: [{ type: "text", text }], details: {} };
+		},
+	});
+}

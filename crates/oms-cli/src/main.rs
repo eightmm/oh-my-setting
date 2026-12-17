@@ -7,7 +7,11 @@ use oms_core::{
     quota::Overage,
     rpc,
     runs::Manager,
-    types::{Action, Failure, Mode, Profile, Result, RunRecord, RunRequest, RunStatus, Verdict},
+    scrub,
+    types::{
+        Action, Failure, FailureKind, Mode, Profile, Result, RunRecord, RunRequest, RunStatus,
+        Verdict,
+    },
 };
 use serde_json::json;
 use std::{ffi::OsString, io::Read, path::PathBuf, process::ExitCode, time::Duration};
@@ -117,6 +121,10 @@ struct Run {
     /// Review everything since this commit or branch, not only uncommitted changes.
     #[arg(long, value_name = "REF")]
     base: Option<String>,
+    /// You agree to pay for this run; for your own scripts, where no question can be
+    /// asked. An agent has to leave this to the user.
+    #[arg(long)]
+    paid: bool,
     /// Only show which provider, model and effort would be used.
     #[arg(long)]
     dry_run: bool,
@@ -251,10 +259,12 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 );
                 let b = &manager.cfg.billing;
                 say!(
-                    "billing metered_api={} credit_overage={} paid_fallback={} strict_no_overage={}",
+                    "billing metered_api={} credit_overage={} paid_fallback={} \
+                     paid_confirmation={} strict_no_overage={}",
                     manager.cfg.metered_allowed(),
                     b.allow_credit_overage,
                     b.allow_paid_fallback,
+                    b.require_paid_confirmation,
                     b.strict_no_overage
                 );
                 let names = std::env::vars_os().filter_map(|(name, _)| name.into_string().ok());
@@ -345,7 +355,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
     } else {
         args.task
     };
-    let req = RunRequest {
+    let mut req = RunRequest {
         action: match args.action {
             What::Ask => Action::Ask,
             What::Delegate => Action::Delegate,
@@ -367,11 +377,19 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         continue_run: args.continue_run,
         base: args.base,
         accounts: Vec::new(),
+        paid: None,
         main_provider: None,
         session: Some("cli".into()),
     };
     if args.dry_run {
-        let (plan, _) = manager.route(&req).await?;
+        let plan = match manager.route(&req).await {
+            Ok((plan, _)) => plan,
+            Err(e) => {
+                // Looking costs nothing; the reasons say that the run would.
+                req.paid = Some(agreed(e, true)?);
+                manager.route(&req).await?.0
+            }
+        };
         if json {
             say!("{:#}", json!(plan));
             return Ok(ExitCode::SUCCESS);
@@ -391,7 +409,14 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
             .for_each(|e| say!("skip {}: {}", e.provider, e.reason));
         return Ok(ExitCode::SUCCESS);
     }
-    let id = manager.start(req).await?.run.id;
+    let started = match manager.start(req.clone()).await {
+        Err(e) => {
+            req.paid = Some(agreed(e, args.paid)?);
+            manager.start(req).await?
+        }
+        Ok(started) => started,
+    };
+    let id = started.run.id;
     eprintln!("run {id}");
     let run = tokio::select! {
         run = manager.wait(&id) => run?,
@@ -411,6 +436,30 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         RunStatus::Cancelled => ExitCode::from(130),
         _ => ExitCode::FAILURE,
     })
+}
+
+/// The account of a refused run if only consent is missing and the user gives it.
+/// Naming the account is not consent: an agent with a shell can type that too.
+fn agreed(refusal: Failure, already: bool) -> Result<String> {
+    let Some(paid) = refusal.paid.as_ref() else {
+        return Err(refusal);
+    };
+    if !already {
+        if !session::can_ask() {
+            return Err(refusal);
+        }
+        eprint!(
+            "{} ({}) is {}. Pay for this run on {:?}? [y/N] ",
+            paid.account, paid.provider, paid.cost, paid.model
+        );
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            let text = "not agreed, so nothing was started";
+            return Err(Failure::new(FailureKind::Cancelled, text));
+        }
+    }
+    Ok(paid.account.clone())
 }
 
 async fn watch(manager: &Manager, id: Option<String>) -> Result<()> {
@@ -492,13 +541,21 @@ fn provider_line(p: &Status, wide: usize) -> String {
 fn run_line(r: &RunRecord) -> String {
     let until = r.finished_at.unwrap_or_else(oms_core::now);
     let name = |v: serde_json::Value| v.as_str().unwrap_or("?").to_string();
+    let (provider, model) = match r.action {
+        Action::Job => {
+            let command = r.name.as_ref().unwrap_or(&r.task);
+            let line = command.lines().next().unwrap_or("");
+            (Some(scrub::head(line, 60)), Some(""))
+        }
+        _ => (r.provider.as_deref(), r.model.as_deref()),
+    };
     format!(
         "{} {:<11} {:<8} {} {} {}s  {}",
         r.id,
         name(json!(r.status)),
         name(json!(r.action)),
-        r.provider.as_deref().unwrap_or("-"),
-        r.model.as_deref().unwrap_or("-"),
+        provider.unwrap_or("-"),
+        model.unwrap_or("-"),
         until - r.started_at.unwrap_or(r.created_at),
         r.error
             .as_ref()
@@ -519,6 +576,9 @@ fn report(run: &RunRecord, text: &str) {
         if let Some(root) = &run.root {
             say!("apply:   git -C '{root}' apply '{patch}'");
         }
+    }
+    if let Some(log) = &run.log {
+        say!("\nfull output: {log}");
     }
     if let Some(copy) = &run.kept {
         say!(

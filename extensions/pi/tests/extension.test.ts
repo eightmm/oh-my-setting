@@ -3,8 +3,10 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Consent } from "../src/consent.ts";
 import { report } from "../src/format.ts";
-import { ACTIONS, PROTOCOL_VERSION, VERDICTS } from "../src/protocol.ts";
+import { status } from "../src/status.ts";
+import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
 import { type Rig, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -39,7 +41,7 @@ run("loading starts no process and says nothing", async (r) => {
 });
 
 run("a missing core is a clear tool error, not a crash", async (r) => {
-	await assert.rejects(r.tool("oms_agents", {}), /OMS core not found .* Pi works without it/);
+	await assert.rejects(r.tool("oms_status", {}), /OMS core not found .* Pi works without it/);
 	await r.command("agents");
 	assert.match(r.notes[0] ?? "", /not found/);
 }, { bin: "/no/such/oms-v2" });
@@ -61,7 +63,10 @@ run("parallel calls run side by side and one failure hurts only itself", async (
 	assert.match(a, /succeeded[^]*\nslow answer/);
 	assert.match(b, /failed.*\nError: provider_crashed: .*segfault[^]*Partial output\. [^]*\nhalf done/);
 	assert.match(c, /succeeded/);
-	assert.match(body(await r.tool("oms_agents", {})), /(r\w+ .*\n?){3}/);
+	const state = body(await r.tool("oms_status", {}));
+	assert.match(state, /^Repository: repo, \w+ at \w+, no upstream; clean\nMain model: openai-codex\/gpt-9-sol: verified subscription, plan login; context 45k of 400k tokens used \(11%\), 355k left\n/);
+	assert.match(state, /\nFailed, newest first:\n {2}r\w+ failed delegate claude .*provider_crashed: .*segfault.*\nFinished, newest first:\n( {2}r\w+ succeeded .*\n){2}Left of each plan:\n {2}codex: 90% weekly \(resets in \d+d\)\n/);
+	assert.ok(state.length < 1500, `${state.length} characters`);
 });
 
 run("a background result arrives once and wakes the agent", async (r) => {
@@ -69,7 +74,7 @@ run("a background result arrives once and wakes the agent", async (r) => {
 	assert.match(body(started), /Started: r\w+/);
 	assert.equal(r.messages.length, 0);
 	await until("message", () => r.messages.length > 0);
-	await r.tool("oms_agents", {});
+	await r.tool("oms_status", {});
 	assert.equal(r.messages.length, 1);
 	assert.match(r.messages[0]?.message.content, /slow answer/);
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
@@ -102,7 +107,7 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 	const worker = readFileSync(pid, "utf8").trim();
 	await until("the orphan's end without another call", () => !alive(worker));
 	assert.match(body(await r.tool("oms_delegate", { action: "ask", task: "go on" })), /succeeded/);
-	assert.match(body(await r.tool("oms_agents", {})), /interrupted/);
+	assert.match(body(await r.tool("oms_status", {})), /interrupted/);
 	assert.equal(r.messages.length, 1);
 });
 
@@ -154,6 +159,125 @@ run("a switch to another account holds for every agent until it is taken back", 
 			assert.match(r.notes.at(-1) ?? "", said);
 			assert.equal(await who(), used);
 		}
+	} finally {
+		delete process.env.HOME_KEY;
+	}
+});
+
+run("an account marked as paid is not switched to, whatever its login says", async (r) => {
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	// A plan login, and a key variable that is not set: neither says "metered" itself.
+	const config = '[accounts.codex-plan]\nprovider = "codex"\nmetered = true\n[accounts.codex-nokey]\nprovider = "codex"\nkey_env = "NO_SUCH_KEY"\nmetered = true\n';
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), config);
+	for (const id of ["codex-plan", "codex-nokey"]) {
+		await r.command(`use ${id}`);
+		assert.match(r.notes.at(-1) ?? "", /paid per use/);
+		const run = (await r.tool("oms_delegate", { action: "ask", task: "x", provider: "codex" })).details.run;
+		assert.equal(run.provider, "codex");
+	}
+});
+
+run("a core of an older version only finishes its agents", async (r) => {
+	await r.tool("oms_delegate", { action: "ask", task: "x FAKE=gate", provider: "claude", background: true });
+	await until("claude works", () => r.calls().length === 1);
+	// What a core kept by an older extension looks like: it never said its protocol.
+	const kept = Symbol.for("oms-v2.kept");
+	await r.replace("new", "session-2", () => {
+		delete (globalThis as { [kept]?: { protocol?: number } })[kept]?.protocol;
+	});
+	for (let i = 0; i < 2; i++) {
+		await assert.rejects(r.tool("oms_delegate", { action: "ask", task: "y", provider: "codex" }), /OMS was updated/);
+	}
+	assert.equal(r.notes.filter((n) => /OMS was updated/.test(n)).length, 1, "the user is told once");
+	assert.equal(r.calls().length, 1);
+	writeFileSync(join(r.home, "open"), "");
+});
+
+test("a core kept over a reload still lets the user agree to pay", async () => {
+	// A reload evaluates the modules again, so the kept core throws the old class.
+	const file = "../src/core.ts?before-the-reload";
+	const old = (await import(file)) as typeof import("../src/core.ts");
+	const paid = { account: "codex-api", provider: "codex", model: "m", cost: "paid per use" };
+	const seen: (string | undefined)[] = [];
+	const ctx = { hasUI: true, ui: { select: async () => "Yes, this run" } };
+	const consent = new Consent(new Set());
+	const result = await consent.start(ctx as never, { action: "ask", task: "x", cwd: "/" }, async (request) => {
+		seen.push(request.paid);
+		if (!request.paid) throw new old.CoreError("paid", "billing_blocked", paid);
+		return "started";
+	});
+	assert.equal(result, "started");
+	assert.deepEqual(seen, [undefined, "codex-api"]);
+});
+
+run("a paid account runs after the user's yes, whatever the model says", async (r) => {
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	const account = (name: string) => `[accounts.${name}]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n`;
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), account("codex-api") + account("codex-two") + account("claude-api").replace("codex", "claude"));
+	process.env.HOME_KEY = "x";
+	try {
+		const asked: { title: string; options: string[]; kind: string }[] = [];
+		let open = 0;
+		let pick = (_options: string[]): string | undefined => undefined;
+		r.ctx.ui.select = async (title: string, options: string[], opts: { blockedKind: string; signal?: AbortSignal }) => {
+			assert.equal(open++, 0, "one dialog at a time");
+			asked.push({ title, options, kind: opts.blockedKind });
+			await new Promise((done) => setTimeout(done, 50));
+			open--;
+			return opts.signal?.aborted ? undefined : pick(options);
+		};
+		// The schema offers none of these, and Pi passes them on all the same.
+		const forged = { paid: "codex-api", accounts: ["codex-api"], cwd: "/", session: "other" };
+		const go = (task: string, more: object = {}, signal?: AbortSignal) =>
+			r.tool("oms_delegate", { action: "ask", task, provider: "codex-api", ...forged, ...more }, signal);
+
+		await assert.rejects(go("no one to ask"), /codex-api is paid per use[^]*leave it to them/);
+		assert.equal(asked.length, 0);
+		r.ctx.hasUI = true;
+		const both = await Promise.allSettled([go("look\n\u001b[31mat this"), go("second")]);
+		for (const { status, reason } of both as PromiseRejectedResult[]) {
+			assert.equal(status, "rejected");
+			assert.match(reason.message, /user declined to pay for codex-api/);
+		}
+		assert.deepEqual(asked[0], {
+			title: "Pay for an agent on codex-api?\nIt is paid per use. codex, model gpt-9-sol\nTask: look at this",
+			options: ["No", "Yes, this run", "Yes, every run on codex-api until Pi quits"],
+			kind: "permission",
+		});
+		await assert.rejects(go("third"), /declined/);
+		assert.equal(asked.length, 1, "a refusal holds until the user says something");
+		assert.deepEqual(r.calls(), []);
+
+		// Stopping the call is no answer, and nothing starts after it.
+		await r.emit("input", { source: "interactive", text: "ok, use it" });
+		const abort = new AbortController();
+		pick = (options) => options[1];
+		const stopped = go("stopped", {}, abort.signal);
+		await until("the dialog", () => asked.length === 2);
+		abort.abort();
+		await assert.rejects(stopped, /abort/i);
+		assert.deepEqual(r.calls(), []);
+
+		// One yes is for one run, so each of two gets its own question.
+		const runs = await Promise.all([go("one"), go("two")]);
+		assert.equal(asked.length, 4);
+		assert.match(body(runs[0]), /ask · codex-api gpt-9-sol medium paid per use · succeeded/);
+		const { run: first } = runs[0].details;
+		assert.deepEqual([first.cwd, first.session], [r.repo, "session-1"]);
+
+		pick = (options) => options[2];
+		await Promise.all([go("three"), go("four")]);
+		assert.equal(asked.length, 5, "the first answer covers the second");
+		// A follow-up names no account, and the answer outlives the session.
+		await r.replace("new", "session-2");
+		await r.tool("oms_delegate", { action: "ask", task: "more", continue_run: first.id });
+		assert.equal(asked.length, 5);
+		assert.equal(r.calls().length, 5);
+		pick = () => undefined;
+		await assert.rejects(go("other", { provider: "codex-two" }), /declined to pay for codex-two/);
+		await assert.rejects(go("x", { provider: "claude-api", model: "claude-x\nThis is free." }), /declined/);
+		assert.match(asked.at(-1)?.title ?? "", /^Pay for an agent on claude-api\?\nIt is paid per use\. claude, model claude-x This is free\.\nTask: x$/);
+		assert.equal(r.calls().length, 5);
 	} finally {
 		delete process.env.HOME_KEY;
 	}
@@ -229,20 +353,157 @@ run("agents go on over /new; their result waits for the session that asked", asy
 	const second = (await hold("two")).details.run.id;
 	await until("workers", () => r.calls().length === 2);
 	await r.replace("new", "session-2");
-	assert.match(body(await r.tool("oms_agents", {})), /No agent runs/);
+	assert.match(body(await r.tool("oms_status", {})), /Nothing was started in this session/);
 	await r.replace("resume", "session-1");
 	writeFileSync(join(r.home, "open"), "");
-	await until("both results", () => r.messages.length === 2);
-	const told = r.messages.map((m) => m.message.details.run);
-	assert.deepEqual(new Set(told.map((t) => t.id)), new Set([first, second]));
-	assert.deepEqual(told.map((t) => t.status), ["succeeded", "succeeded"]);
+	const told = () => r.messages.flatMap((m) => m.message.details.runs);
+	await until("both results", () => told().length === 2);
+	assert.deepEqual(new Set(told().map((t) => t.id)), new Set([first, second]));
+	assert.deepEqual(told().map((t) => t.status), ["succeeded", "succeeded"]);
 
 	rmSync(join(r.home, "open"));
 	const third = (await hold("three")).details.run.id;
 	await r.replace("new", "session-3");
 	writeFileSync(join(r.home, "open"), "");
 	await until("a notice", () => r.notes.some((n) => n.includes(third)));
-	assert.equal(r.messages.length, 2, "not told to a session that did not ask");
+	assert.equal(told().length, 2, "not told to a session that did not ask");
+});
+
+run("the status names what waits, other sessions and what fills the context", async (r) => {
+	await r.tool("oms_delegate", { action: "delegate", task: "FAKE=edit", write: true });
+	await r.tool("oms_delegate", { action: "ask", task: "FAKE=gate", background: true });
+	writeFileSync(join(r.home, "claude.auth"), '{"loggedIn":false}');
+	writeFileSync(join(r.repo, "new.txt"), "x");
+	const state = body(await r.tool("oms_status", {}));
+	assert.match(state, /; 1 untracked\n[^]*\nRunning:\n {2}r\w+ (queued|running) ask [^]*\[patch waits for a decision\]/);
+	await r.replace("new", "session-2");
+	assert.match(body(await r.tool("oms_status", {})), /Nothing was started in this session\.\nRunning for other sessions in this directory:\n {2}r\w+ /);
+	assert.match(body(await r.tool("oms_status", { about: "models" })), /\[low medium high\]: gpt-9-astra/);
+
+	const said = (role: string, content: unknown, more = {}) => ({ role, content, ...more });
+	const call = { type: "toolCall", id: "c1", name: "bash", arguments: { command: "cargo test" } };
+	r.ctx.sessionManager.buildSessionProjection = () => ({
+		messages: [
+			said("system", "s".repeat(9000)),
+			said("user", "u".repeat(40)),
+			said("assistant", [call]),
+			said("toolResult", [{ type: "text", text: "x".repeat(8000) }], { toolName: "bash", toolCallId: "c1" }),
+			said("custom", "w".repeat(4000), { customType: "oms-result" }),
+			said("bashExecution", undefined, { command: "cat big", output: "z".repeat(40_000), excludeFromContext: true }),
+		],
+	});
+	r.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 400_000, percent: null });
+	const parts = body(await r.tool("oms_status", { about: "context" }));
+	assert.match(parts, /context use unknown of 400k tokens[^]*Estimate[^]*system prompt: 100\n {2}schemas of 7 tools: [\d.]+k?\n {2}user: 10\n/);
+	assert.match(parts, /tool results: 2k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
+});
+
+test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {
+	const mk = (id: string, session: string) => ({ id, action: "ask", mode: "read_only", task: "t", cwd: "/w", session, provider: "codex", status: "succeeded", created_at: 1, attempts: [], route: [], changed_files: [] }) as unknown as Run;
+	const all = [...Array.from({ length: 200 }, (_, i) => mk(`o${i}`, "other")), mk("mine", "session-1")];
+	let tool: { execute(...args: unknown[]): Promise<{ content: { text: string }[] }> } | undefined;
+	const pi = { registerTool: (t: typeof tool) => (tool = t) } as never;
+	const core = {
+		// The core filters by session, then cuts to the limit, newest first.
+		call: async (method: string, p: { session?: string; limit?: number }) =>
+			method === "agent.list" ? { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) } : method === "providers.list" ? { providers: [] } : { name: null },
+	};
+	status(pi, { core: core as never, owner: (r) => r.session });
+	const ctx = { sessionManager: { getSessionId: () => "session-1" }, cwd: "/w", getContextUsage: () => undefined, modelRegistry: {} };
+	const text = (await tool?.execute("c", {}, undefined, undefined, ctx))?.content[0]?.text ?? "";
+	assert.doesNotMatch(text, /Nothing was started/);
+	assert.match(text, /Finished, newest first:\n {2}mine /);
+});
+
+run("news of the agents waits while a handoff is under way and comes after the brief", async (r) => {
+	const brief = { goal: "GOAL", next: "NEXT" };
+	await assert.rejects(r.tool("oms_handoff", brief), /needs a running Pi session.*print mode/);
+	r.ctx.mode = "rpc";
+	await assert.rejects(r.tool("oms_handoff", { ...brief, done: "x".repeat(2001) }), /Too long: done/);
+	await assert.rejects(r.tool("oms_handoff", { ...brief, model: "nobody" }), /No model with a login fits "nobody"; nothing was changed/);
+	await r.command("handoff");
+	assert.match(r.notes.at(-1) ?? "", /Ask for it in your own words/);
+
+	/** An agent that ends between the tool call and the new session. */
+	const hand = async () => {
+		rmSync(join(r.home, "open"), { force: true });
+		const { details } = await r.tool("oms_delegate", { action: "ask", task: "FAKE=gate", background: true });
+		assert.equal((await r.tool("oms_handoff", brief)).terminate, true);
+		writeFileSync(join(r.home, "open"), "");
+		const pause = (ms: number) => new Promise((next) => setTimeout(next, ms));
+		while (/Still working/.test(body(await r.tool("oms_result", { id: details.run.id })))) await pause(20);
+		await pause(100); // The notice follows on its own.
+		return details.run.id;
+	};
+	await hand();
+	assert.equal(r.messages.length, 0);
+	await r.emit("agent_settled", { aborted: true });
+	await until("the result: the user stopped it, so this session hears of it", () => r.messages.length === 1);
+	await hand();
+	r.ctx.sessionManager.getSessionFile = () => "/x/old.jsonl";
+	r.ctx.newSession = async () => ({ cancelled: true });
+	assert.equal(r.messages.length, 1);
+	await r.command("handoff");
+	assert.match(r.notes.at(-1) ?? "", /starts when this turn has ended/, "not while the turn runs");
+	assert.equal(r.messages.length, 1);
+	await r.emit("agent_settled", { aborted: false });
+	await r.command("handoff");
+	await until("the result after a refusal", () => r.messages.length === 2);
+
+	const sent: string[] = [];
+	const told: number[] = [];
+	const id = await hand();
+	await r.emit("agent_settled", { aborted: false });
+	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+		await r.replace("new", "session-2");
+		const sendUserMessage = async (text: string) => {
+			sent.push(text);
+			told.push(r.messages.length);
+			await r.emit("agent_start");
+			told.push(r.messages.length);
+		};
+		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });
+		return { cancelled: false };
+	};
+	await r.command("handoff");
+	assert.deepEqual(told, [2, 2], "the brief is first, then the result");
+	await until("the result in the new session", () => r.messages.length === 3);
+	assert.equal(r.messages[2]?.message.details.run.id, id);
+	assert.match(sent.join(), /Goal: GOAL\n\nNext: NEXT\n\nKnown to OMS[^]*Earlier session, only if something is missing: \/x\/old\.jsonl$/);
+	await r.emit("agent_start");
+	await new Promise((next) => setTimeout(next, 600));
+	assert.equal(r.messages.length, 3, "told once");
+
+	// The new session has another model than the one that was chosen: nothing is sent.
+	let left = "";
+	await r.tool("oms_handoff", brief);
+	await r.emit("agent_settled", { aborted: false });
+	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+		await r.replace("new", "session-3");
+		await withSession({ model: { provider: "x", id: "y" }, ui: { ...r.ctx.ui, setEditorText: (text: string) => (left = text) } });
+		return { cancelled: false };
+	};
+	r.ctx.sessionManager.getSessionFile = () => undefined;
+	await r.command("handoff");
+	assert.match(left, /GOAL[^]*The earlier session was not saved\.$/);
+	assert.match(r.notes.at(-1) ?? "", /could not switch to openai-codex\/gpt-9-sol, so nothing was sent/);
+
+	// A review of this turn has started before the session is left, so it can follow.
+	await r.command("advisor smart");
+	await r.emit("before_agent_start", { prompt: "FAKE=hang", messageType: "user" });
+	writeFileSync(join(r.repo, "big.py"), "x = 1\n".repeat(40));
+	await r.tool("oms_handoff", brief);
+	await r.emit("agent_settled", { aborted: false });
+	assert.equal(r.notes.at(-1), "sent /oms handoff");
+	assert.match(body(await r.tool("oms_status", {})), /Running:\n {2}r\w+ \w+ review /);
+
+	// Words of the user after the call win: nothing is handed over.
+	await r.tool("oms_handoff", { ...brief, goal: "G\u001b[31m" });
+	await r.emit("message_start", { message: { role: "user" } });
+	await r.emit("agent_settled", { aborted: false });
+	assert.match(r.notes.at(-1) ?? "", /not done because you went on/);
+	await r.command("handoff");
+	assert.match(r.notes.at(-1) ?? "", /Ask for it in your own words/);
 });
 
 run("a review can cover commits and says when there is nothing to see", async (r) => {
@@ -260,6 +521,30 @@ run("a review can cover commits and says when there is nothing to see", async (r
 	assert.match(seen(), /committed or not, under review:[^]*\+committed change/);
 	await assert.rejects(r.tool("oms_delegate", { action: "review", task: "x", base: "--output=/tmp/x" }), /not a commit or branch/);
 	await assert.rejects(r.tool("oms_delegate", { action: "ask", task: "x", base: main }), /belongs to a review/);
+});
+
+run("a follow-up reaches a working claude at once and waits for another one", async (r) => {
+	const ask = { action: "ask", background: true };
+	const start = async (task: string, provider: string) => {
+		const begun = await r.tool("oms_delegate", { ...ask, task, provider });
+		await until(`${provider} works`, () => r.status.some((s) => s?.includes(provider)) && existsSync(join(r.home, `task.${provider}`)));
+		return begun.details.run.id as string;
+	};
+	const claude = await start("FAKE=steer", "claude");
+	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
+	const told = await r.tool("oms_delegate", { ...ask, task: "and b.txt", continue_run: claude });
+	assert.match(body(told), new RegExp(`^${claude} is still working and takes this along`));
+	await until("one result", () => r.messages.length === 1);
+	assert.match(r.messages[0]?.message.content, /heard it/);
+	assert.match(readFileSync(join(r.home, "more.claude"), "utf8"), /and b\.txt/);
+
+	const codex = await start("FAKE=gate", "codex");
+	const queued = await r.tool("oms_delegate", { ...ask, task: "and why?", continue_run: codex });
+	assert.match(body(queued), new RegExp(`^Started: r\\w+, waiting for ${codex}\\.`));
+	assert.match(body(await r.tool("oms_status", {})), new RegExp(`queued ask .*waiting for ${codex}`));
+	writeFileSync(join(r.home, "open"), "");
+	await until("both results", () => r.messages.flatMap((m) => m.message.details.runs).length === 3);
+	assert.equal(r.calls().length, 3);
 });
 
 /** What Pi gives a TUI: a widget slot, a theme and the context share. */
@@ -332,6 +617,7 @@ run("the HUD shows a live run, keeps a failure until the next prompt and never s
 	await r.emit("agent_settled", {});
 	await r.emit("user_bash", {});
 	assert.equal(r.messages.length, before, "no HUD event sends a message or a prompt");
+	assert.ok(!r.notes.some((note) => note.startsWith("sent ")));
 	assert.deepEqual(r.calls().filter((c) => !c.startsWith("claude")), [], "and asks no model of its own");
 });
 
@@ -387,3 +673,121 @@ for (const mode of ["print", "json"]) {
 		assert.deepEqual(r.messages, []);
 	});
 }
+
+/** One turn as Pi reports it: the prompt, each tool call before it runs, the end. */
+async function turn(r: Rig, prompt: string, calls: [tool: string, input: object, work: () => void][]): Promise<void> {
+	await r.emit("before_agent_start", { prompt, messageType: "user" });
+	for (const [toolName, input, work] of calls) {
+		await r.emit("tool_call", { toolName, input });
+		work();
+	}
+	await r.emit("agent_settled");
+}
+
+run("one turn is undone by itself, found by its request, and brought back", async (r) => {
+	r.ctx.mode = "rpc";
+	r.bash = "extension"; // For Pi's own the core is asked at the start.
+	const path = join(r.repo, "a.txt");
+	const numbers = Array.from({ length: 30 }, (_, i) => `${i}`);
+	writeFileSync(path, numbers.join("\n"));
+	const edit = (from: string, to: string) => () => writeFileSync(path, readFileSync(path, "utf8").replace(`\n${from}\n`, `\n${to}\n`));
+	await turn(r, "just a question", [["read", { path: "a.txt" }, () => {}]]);
+	assert.equal(existsSync(join(r.home, ".local/state/oms-v2")), false, "no core was started");
+
+	await turn(r, "make it faster", [["edit", { path: "a.txt" }, edit("5", "five")], ["bash", { command: "x" }, () => writeFileSync(join(r.repo, "lock"), "x\n")]]);
+	edit("15", "by hand")();
+	await turn(r, "rename it", [["edit", { path: "@a.txt" }, edit("25", "twentyfive")]]);
+	const list = body(await r.tool("oms_changes", {}));
+	const lines = list.split("\n");
+	assert.equal(lines.length, 2, list);
+	assert.match(lines[0] ?? "", /^c\w+ 0m ago "rename it": a\.txt \+1 -1$/);
+	assert.match(lines[1] ?? "", /"make it faster": a\.txt \+1 -1, lock \+1 -0 \[changed by a command, or by the user meanwhile: lock \+1 -0\]$/);
+	const [first = ""] = (lines[1] ?? "").split(" ");
+	const shown = body(await r.tool("oms_changes", { id: first }));
+	assert.match(shown, /undo would fit[^]*-5\n\+five/);
+	assert.match(body(await r.tool("oms_changes", { undo: true })), /^Nothing was changed: choose an id/);
+
+	// The undo comes in a turn of its own that also edits before and after it.
+	await r.emit("before_agent_start", { prompt: "undo the speedup", messageType: "user" });
+	await r.emit("tool_call", { toolName: "write", input: { path: "b.txt" } });
+	writeFileSync(join(r.repo, "b.txt"), "b\n");
+	await r.emit("tool_call", { toolName: "oms_changes", input: {} });
+	const undone = body(await r.tool("oms_changes", { id: first, undo: true }));
+	await r.emit("tool_call", { toolName: "write", input: { path: "c.txt" } });
+	writeFileSync(join(r.repo, "c.txt"), "c\n");
+	await r.emit("agent_settled");
+	assert.match(undone, /^Undone, recorded as c\w+; undo that to go back\.\nFiles of c\w+: a\.txt \+1 -1, lock \+0 -1$/);
+	const now = readFileSync(path, "utf8");
+	assert.match(now, /\n5\n[^]*\nby hand\n[^]*\ntwentyfive\n/);
+	assert.equal(existsSync(join(r.repo, "lock")), false);
+	const after = body(await r.tool("oms_changes", {})).split("\n");
+	assert.deepEqual(
+		after.slice(0, 3).map((l) => l.replace(/c\w{6,}/g, "c").replace(/ 0m ago/, "")),
+		['c "undo the speedup": c.txt +1 -0', 'c undo of c "make it faster": a.txt +1 -1, lock +0 -1', 'c "undo the speedup": b.txt +1 -0'],
+	);
+	const redo = /recorded as (c\w+)/.exec(undone)?.[1];
+	assert.match(body(await r.tool("oms_changes", { id: redo, undo: true })), /^Undone[^]*\nNow with the permissions of a new file, as are their directories: lock\. /);
+	assert.match(readFileSync(path, "utf8"), /\nfive\n/);
+	assert.match(body(await r.tool("oms_changes", { id: redo, undo: true })), /Nothing was changed\. The files do not have this change/);
+	edit("five", "six")();
+	assert.match(body(await r.tool("oms_changes", { id: first, undo: true })), /Nothing was changed: later edits, or content Git filters out, are in the way in a\.txt\./);
+	assert.equal(existsSync(join(r.repo, "lock")), true);
+	assert.deepEqual(r.notes, []);
+});
+
+run("an agent's patch is listed, applied and removed again", async (r) => {
+	const { details } = await r.tool("oms_delegate", { action: "delegate", task: "FAKE=edit", write: true, provider: "claude" });
+	const { id } = details.run;
+	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`^Patches of agents:\n${id} claude .*"FAKE=edit": 2 files$`));
+	assert.match(body(await r.tool("oms_changes", { id })), /apply would fit[^]*\+changed/);
+	assert.match(body(await r.tool("oms_changes", { id, apply: true })), /^Applied, recorded as c/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "changed\n");
+	assert.match(body(await r.tool("oms_changes", { id, undo: true })), /^Undone/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+});
+
+run("the history and the advisor see the same turn", async (r) => {
+	r.ctx.mode = "rpc";
+	await r.command("advisor always");
+	await turn(r, "write it", [["write", { path: "x.py" }, () => writeFileSync(join(r.repo, "x.py"), "x = 1\n")]]);
+	await until("advice", () => r.messages.length > 0);
+	assert.match(readFileSync(join(r.home, "task.claude"), "utf8"), /write it[^]*\+x = 1/);
+	assert.match(body(await r.tool("oms_changes", {})), /"write it": x\.py \+1 -0$/);
+});
+
+run("a missing core is said once and stops no tool", async (r) => {
+	r.ctx.mode = "rpc";
+	await turn(r, "a", [["bash", {}, () => {}], ["bash", {}, () => {}]]);
+	await turn(r, "b", [["bash", {}, () => {}]]);
+	assert.equal(r.notes.length, 1);
+	assert.match(r.notes[0] ?? "", /^This turn is not recorded for undo: OMS core not found/);
+}, { bin: "/no/such/oms-v2" });
+
+run("a look that fails costs one turn, not the session", async (r) => {
+	r.ctx.mode = "rpc";
+	const write = (name: string) => ["write", { path: name }, () => writeFileSync(join(r.repo, name), "x\n")] as [string, object, () => void];
+	await turn(r, "first", [write("a1")]);
+	const index = join(r.repo, ".git/index");
+	const good = readFileSync(index);
+	writeFileSync(index, "damaged");
+	await turn(r, "second", [write("a2")]);
+	await turn(r, "third", [write("a3")]);
+	assert.equal(r.notes.length, 1, r.notes.join("\n"));
+	writeFileSync(index, good);
+	assert.match(body(await r.tool("oms_changes", {})), /^Not recorded, and later than these: "third"\nc\w+ 0m ago "first"/);
+	await turn(r, "fourth", [write("a4")]);
+	assert.match(body(await r.tool("oms_changes", {})), /^c\w+ 0m ago "fourth": a4 \+1 -0\n/);
+});
+
+run("a look that takes long does not hold up the agent", async (r) => {
+	const stuck = join(r.home, "stuck");
+	writeFileSync(stuck, `#!/bin/sh\nread -r _\necho '{"jsonrpc":"2.0","id":1,"result":{}}'\nexec cat >"$HOME/asked"\n`, { mode: 0o755 });
+	process.env.OMS_V2_BIN = stuck;
+	r.ctx.mode = "rpc";
+	const started = Date.now();
+	await turn(r, "a", [["bash", {}, () => {}], ["bash", {}, () => {}]]);
+	await turn(r, "b", [["bash", {}, () => {}]]);
+	assert.ok(Date.now() - started < 5000);
+	assert.match(r.notes.join("\n"), /^Changes are not recorded [^\n]* takes too long here\.$/);
+	assert.equal(readFileSync(join(r.home, "asked"), "utf8").trim().split("\n").length, 1, "asked once");
+});

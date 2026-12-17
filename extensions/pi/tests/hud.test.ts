@@ -27,7 +27,7 @@ const git = (extra: Partial<GitState> = {}): GitState => ({
 const run = (n: number, extra: Partial<Run> = {}): Run =>
 	({
 		id: `r${n}`, action: "delegate", status: "running", provider: `agent${n}`, model: "모델/긴이름", effort: "high", created_at: now - 100, started_at: now - 90, finished_at: null,
-		activity: "파일을 읽는 중 🚀 src/한글경로/아주긴이름의파일.ts", error: null, summary: "", ...extra,
+		activity: "파일을 읽는 중 🚀 src/한글경로/아주긴이름의파일.ts", error: null, summary: "", route: [], ...extra,
 	}) as Run;
 
 // Korean and emoji are two columns wide; long names must still fit.
@@ -48,6 +48,16 @@ const heavy = (): View => ({
 	runs: Array.from({ length: 8 }, (_, i) => run(i, i % 2 ? { status: "failed", finished_at: now - 5, error: { kind: "실패-종류", message: "m" } } : {})),
 	attention: ["첫째 질문이 기다립니다 🚀 ".repeat(5), "둘째", "셋째"],
 	problem: undefined,
+});
+
+test("a job shows its command, and its exit code when it failed", () => {
+	const job = (n: number, extra: Partial<Run>) => run(n, { action: "job", provider: null, model: null, effort: null, started_at: now - 12, activity: "", name: "npm test", ...extra });
+	const failed = { status: "failed", finished_at: now, exit_code: 2, error: { kind: "command_failed", message: "exit code 2" } } as const;
+	const view: View = { cwd: "/w", since: now, using: [], attention: [], providers: [], runs: [job(1, {}), job(2, failed), job(3, { name: "한글 명령어 ".repeat(20) })] };
+	assert.match(compact(view, theme, 120, now).join("\n"), /● job npm test 12s {3}✗ job npm test 12s exit 2 {3}● job 한글 .*….* 12s$/);
+	const side = column(view, theme, 40, 50, now);
+	assert.match(side.join("\n"), /agents and jobs 2 running\n ● job npm test 12s\n ✗ job npm test 12s exit 2\n/);
+	assert.ok(side.every((line) => visibleWidth(line) <= 40));
 });
 
 test("no line is wider than the width, whatever the text and the mode", () => {

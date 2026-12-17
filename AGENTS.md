@@ -15,7 +15,7 @@ OMS lets a main agent use other agents. It is not a workflow engine.
 9. Explicit requests are met or refused, never silently replaced.
 10. Fall back only on provider trouble, never after files changed.
 11. Read-only is enforced by the provider's own controls, not by the prompt.
-12. Writers work in separate copies. Nothing is applied for the user.
+12. Writers work in separate copies. Nothing is applied unless the user asks.
 13. Signal only processes whose identity (PID and start time) was recorded.
 14. Bound every buffer, list, retry and wait.
 15. Failures keep their real message and partial output.

@@ -3,6 +3,9 @@
 
 pub mod billing;
 pub mod config;
+pub mod digest;
+pub mod history;
+pub mod patches;
 pub mod process;
 pub mod provider;
 pub mod quota;
@@ -16,7 +19,7 @@ pub mod workspace;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Bumped only when an existing method or field changes meaning.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Seconds since the Unix epoch.
 pub fn now() -> i64 {

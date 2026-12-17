@@ -1,6 +1,6 @@
 // The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export type RunStatus =
 	| "queued"
@@ -19,9 +19,18 @@ export interface Failure {
 	message: string;
 }
 
+/** What a refused run would cost money on; only the user's yes is missing. */
+export interface Paid {
+	account: string;
+	provider: string;
+	model: string;
+	cost: string;
+}
+
 export interface Run {
 	id: string;
-	action: (typeof ACTIONS)[number];
+	/** `job` is a shell command in the background; no agent does it. */
+	action: (typeof ACTIONS)[number] | "job";
 	mode: "read_only" | "write";
 	task: string;
 	cwd: string;
@@ -50,6 +59,10 @@ export interface Run {
 	attempts: { provider: string; model: string | null; error: Failure }[];
 	provider_session: string | null;
 	verdict: (typeof VERDICTS)[number] | null;
+	/** Of a job. `log` is the file with its output once it has ended. */
+	name: string | null;
+	exit_code: number | null;
+	log: string | null;
 }
 
 export interface Provider {
@@ -80,7 +93,7 @@ export interface Provider {
 }
 
 export interface RunRequest {
-	action: Run["action"];
+	action: (typeof ACTIONS)[number];
 	task: string;
 	cwd: string;
 	provider?: string;
@@ -93,6 +106,8 @@ export interface RunRequest {
 	base?: string;
 	/** Accounts that take the place of their provider's own login. */
 	accounts?: string[];
+	/** The account the user agreed to pay for, from a dialog and never from a model. */
+	paid?: string;
 	main_provider?: string;
 	session?: string;
 }
@@ -101,6 +116,30 @@ export interface RunRequest {
 export interface Changes {
 	tree: string | null;
 	files: { path: string; added: number | null; deleted: number | null }[];
+}
+
+/** The patch of a write run to look at; `cut` bytes at its end are not in `text`. */
+export interface Patch {
+	files: Changes["files"];
+	text: string;
+	cut: number;
+}
+
+/** What a turn, an undo or an applied patch did to the files. */
+export interface Change {
+	id: string;
+	at: number;
+	session: string | null;
+	label: string;
+	kind: "turn" | "undo" | "apply";
+	of: string | null;
+	before: string;
+	after: string;
+	files: { path: string; added: number | null; deleted: number | null; by_tool: boolean }[];
+	/** All files; `files` holds the first ones. */
+	total: number;
+	left_out: string[];
+	gone: boolean;
 }
 
 /** What a status line shows of a repository; `name` is null outside one. */
@@ -135,9 +174,27 @@ export interface Methods {
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
 	"agent.result": [{ id: string }, { run: Run; text: string }];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
+	"agent.patch": [{ id: string }, Patch];
+	"agent.steer": [{ id: string; text: string }, { run: Run }];
 	"agent.cancel": [{ id: string }, { run: Run }];
+	"job.start": [
+		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string },
+		{ run: Run },
+	];
+	/** The text without routine lines, and how many of those there were. */
+	"output.digest": [{ text: string }, { text: string; dropped: number }];
 	"workspace.changes": [{ cwd: string; since?: string }, Changes];
 	"workspace.status": [{ cwd: string }, GitState];
+	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
+	"history.record": [
+		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },
+		Changes & { entry: Change | null },
+	];
+	"history.show": [{ cwd: string; id: string; files?: string[] }, Pick<Change, "files" | "total" | "left_out"> & { text: string }];
+	"history.undo": [
+		{ cwd: string; id: string; files?: string[]; forward?: boolean; dry_run?: boolean; session?: string },
+		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
+	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 }
 

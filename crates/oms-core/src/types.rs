@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +20,8 @@ pub enum FailureKind {
     TransportError,
     InvalidRequest,
     LimitReached,
+    /// A background command ended with another exit code than 0.
+    CommandFailed,
     Unknown,
 }
 
@@ -43,6 +45,20 @@ impl FailureKind {
 pub struct Failure {
     pub kind: FailureKind,
     pub message: String,
+    /// Set when the user's consent is all that is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid: Option<Box<Paid>>,
+}
+
+/// What the user would pay for. Callers ask with it, as a request need not name
+/// the account: a follow-up names a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Paid {
+    pub account: String,
+    pub provider: String,
+    pub model: String,
+    /// `paid per use`, or how sure that is.
+    pub cost: String,
 }
 
 impl Failure {
@@ -50,6 +66,7 @@ impl Failure {
         Self {
             kind,
             message: message.into(),
+            paid: None,
         }
     }
     pub fn invalid(message: impl Into<String>) -> Self {
@@ -86,13 +103,16 @@ pub enum Action {
     Delegate,
     Review,
     Verify,
+    /// A shell command in the background; `job.start` makes these, not `agent.run`.
+    Job,
 }
 
 impl Action {
     /// Verification has to build and run things, so it gets a disposable copy.
+    /// A job has no copy: it works in place, as the same command would in Pi.
     pub fn default_mode(self) -> Mode {
         match self {
-            Self::Verify => Mode::Write,
+            Self::Verify | Self::Job => Mode::Write,
             _ => Mode::ReadOnly,
         }
     }
@@ -177,6 +197,10 @@ pub struct RunRequest {
     /// login, also where the request names the provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<String>,
+    /// The account the user agreed to pay for in this run. Callers set it from
+    /// the user's answer only, never from what a model asks for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paid: Option<String>,
     /// Provider id of the calling model, so a second opinion can differ from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_provider: Option<String>,
@@ -186,6 +210,10 @@ pub struct RunRequest {
 }
 
 impl RunRequest {
+    /// The account the user agreed to pay for. It counts only for a login that was named.
+    pub fn consent(&self) -> Option<&str> {
+        self.paid.as_deref().filter(|_| self.provider.is_some())
+    }
     pub fn mode(&self) -> Mode {
         self.mode.unwrap_or_else(|| self.action.default_mode())
     }
@@ -193,6 +221,24 @@ impl RunRequest {
         self.profile
             .unwrap_or_else(|| self.action.default_profile())
     }
+}
+
+/// A shell command that runs beside the caller, in its own directory. It cannot
+/// be printed: the environment holds the user's secrets.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobRequest {
+    pub command: String,
+    pub cwd: String,
+    /// All of it, as the same command would have in the foreground.
+    pub env: BTreeMap<String, String>,
+    /// What lists call it, in place of the command.
+    pub name: Option<String>,
+    /// No limit but the hard one of seven days when absent.
+    pub timeout_secs: Option<u64>,
+    pub session: Option<String>,
+    /// The shell that gets the command after `-c`.
+    pub shell: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -287,6 +333,14 @@ pub struct RunRecord {
     pub attempts: Vec<Attempt>,
     pub provider_session: Option<String>,
     pub verdict: Option<Verdict>,
+    /// For a job: its name, its exit code and, once it ended, the file with its
+    /// output.
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub log: Option<String>,
     pub owner: Option<ProcessId>,
     pub child: Option<ProcessId>,
 }

@@ -63,7 +63,8 @@ case "$me $*" in
 esac
 
 env >"$HOME/env.$me"
-task=$(cat)
+# claude reads messages until its input ends; the others read one task.
+if [ "$me" = claude ]; then IFS= read -r task; else task=$(cat); fi
 printf '%s\n' "$task" >"$HOME/task.$me"
 
 begin() {
@@ -122,6 +123,12 @@ garbage) echo "this is not json"; echo "{broken"; exit 0 ;;
 empty) exit 0 ;;
 quota) begin; fail "You have hit your usage limit." ;;
 auth) echo "Not logged in. Please run login." >&2; exit 1 ;;
+steer)
+    begin
+    say "at work"
+    IFS= read -r more
+    printf '%s\n' "$more" >"$HOME/more.$me"
+    say "heard it"; end "heard it" ;;
 hang)
     begin
     say "partial finding"
@@ -154,3 +161,13 @@ nested) begin; out=$("$(cat "$HOME/oms")" run "start another" 2>&1 | tr -d '"\n'
     text='The change is fine.\n- [high] a.txt:1 wrong greeting\n- [low] gone.txt:9 unused'
     say "$text"; end "$text" ;;
 esac
+
+# What it did not read during the turn gets a turn of its own.
+if [ "$me" = claude ]; then
+    while IFS= read -r more; do
+        printf '%s\n' "$more" >>"$HOME/late.$me"
+        begin
+        case $more in *HANG*) say "then it hung"; sleep 300 ;; esac
+        say "and that"; end "and that"
+    done
+fi

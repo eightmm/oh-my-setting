@@ -127,10 +127,12 @@ function context(view: View): string {
 
 function agent(run: Run, theme: Paint, now: number): string {
 	const [icon, color] = ICONS[run.status];
-	return `${theme.fg(color, icon)} ${run.action} ${flat(run.provider ?? "…")} ${theme.fg("muted", span(seconds(run, now)))}`;
+	const what = run.action === "job" ? truncateToWidth(flat(who(run)), 32, "…") : flat(run.provider ?? "…");
+	const code = run.exit_code ? theme.fg("error", ` exit ${run.exit_code}`) : "";
+	return `${theme.fg(color, icon)} ${run.action} ${what} ${theme.fg("muted", span(seconds(run, now)))}${code}`;
 }
 
-const note = (run: Run): string => clean((isLive(run) ? run.activity : run.error?.kind) ?? "").split("\n", 1)[0] ?? "";
+const note = (run: Run): string => clean((isLive(run) ? run.activity : run.exit_code ? "" : run.error?.kind) ?? "").split("\n", 1)[0] ?? "";
 
 /** Puts parts side by side as long as they fit, and counts those that found no line. */
 function flow(parts: string[], width: number, max = Number.POSITIVE_INFINITY): string[] {
@@ -238,7 +240,7 @@ export function column(view: View, theme: Paint, width: number, height: number, 
 
 	if (view.runs.length) {
 		const live = view.runs.filter(isLive).length;
-		title("agents", live ? ` ${live} running` : "");
+		title(view.runs.some((r) => r.action === "job") ? "agents and jobs" : "agents", live ? ` ${live} running` : "");
 		for (const run of view.runs.slice(0, 8)) {
 			out.push(agent(run, theme, now));
 			const about = [run.model && who(run).split(" ").slice(1).join(" "), note(run)].filter(Boolean).join(" · ");

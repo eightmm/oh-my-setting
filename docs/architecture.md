@@ -15,12 +15,12 @@ you ── oms-v2 run / agents / … ──────────────�
 |---|---|
 | `crates/oms-core` | providers, billing guard, routing, processes, worktrees, run records |
 | `crates/oms-cli` | the `oms-v2` command, including the `serve` endpoint |
-| `extensions/pi` | four tools, `/oms`, the Agent Hub. No policy |
+| `extensions/pi` | the `oms_` tools, `background` for `bash`, `/oms`, the HUD, the Agent Hub. No policy |
 
 Pi keeps the conversation, the model loop, its own logins, themes and sessions.
 Pi starts one core per Pi process, on first use. It outlives `/new`, `/resume`,
 `/fork` and `/reload` while agents work; a result reaches only the session that
-asked for it. Quitting Pi stops them. Without a core Pi works as usual
+asked for it, or the one a handoff passed it to. Quitting Pi stops them. Without a core Pi works as usual
 and the tools return an error that says what is missing.
 
 ## A run
@@ -39,6 +39,16 @@ and the tools return an error that says what is missing.
    transport trouble, and only if no file changed. Billing is checked again
    before each one.
 
+A follow-up to a run that still works is queued and starts when that run
+succeeds; if it ends otherwise, so does the follow-up. A Claude worker can take
+an instruction at once, because its stdin stays open until its final event. One
+that arrives after the last answer gets a turn of its own, and the report keeps
+both answers.
+
+When a write run starts and ends, its route names files that another write run of
+the last day, not judged yet, or the user changed as well (`overlap: …`). That is
+a hint; nothing is locked.
+
 Cancel and timeout send TERM to the group, then KILL after three seconds. The
 leader is reaped last, so its group id cannot have been reused. Agent CLIs start
 tools in sessions of their own; on Linux those are found by the run id in their
@@ -48,6 +58,54 @@ A core that was killed leaves records with its PID and start time. The next
 core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their
 worktree, and the record says where.
+
+## A background command
+
+The extension gives Pi's own `bash` two more parameters, `background` and
+`wake`, instead of adding a tool. A command is a run with the action `job`: same
+records, cancel and recovery, but no routing, no duplicate check and, unless one
+is given, no time limit below a week. A script that calls tools cannot start
+one, and with `-p` the parameters are missing, since Pi exits after its answer.
+
+Command, directory and environment are those Pi's own tool would use at that
+moment. The environment goes to the core over its private input and from there
+only to the command. Like the foreground it has no terminal, so a password
+prompt fails at once. When its shell exits, or the run is stopped, the rest of
+its process group and every process that still carries `OMS_V2_RUN` is stopped
+too. One that has left the group and dropped its environment, as with
+`env -i setsid …` or a service started through `sudo`, goes on; on macOS leaving
+the group is enough.
+
+Other extensions and `bash`:
+
+- A `tool_call` handler for `bash` sees and can block a background command. A
+  `tool_result` handler for `bash` sees only that it started. Its output reaches
+  the model as a message with the `customType` `oms-result`, which the `context`
+  event shows, or as the result of `oms_result`.
+- OMS does not touch a `bash` that another extension has registered by the end of
+  `session_start`. Of one registered later Pi tells nobody, and it uses the one
+  of the extension it loaded first. Such a `bash` therefore works only if its
+  extension is loaded before OMS.
+- Where Pi cut a long output, the shortened one is made from the file Pi saved,
+  but only if the text is still exactly Pi's; if a `tool_result` handler has
+  changed it, from the changed text. Lines from before the cut can appear that a
+  handler loaded before OMS never saw; one loaded after OMS sees them.
+
+`bash = false` in the [settings](providers.md#settings) turns all of this off:
+Pi's `bash` and its output stay as they are. A project cannot turn it on again,
+and while the settings cannot be read it is off.
+
+Ends that fall within 400 ms share one message. A failure starts a model turn; a
+success does so only with `wake`. Of the output the first 3 MiB and at least the
+last 512 KiB are kept. An offset counts from the beginning of the whole output,
+so it stays right when the middle is dropped.
+
+`output.digest` leaves out lines that say a step went well: passed tests,
+compile and download progress, plain training steps, long repeats. Evaluation
+rows, errors, warnings, non-finite numbers and JSON data stay. It decides by fixed
+patterns, keeps everything else word for word and leaves diffs alone. Long
+foreground output goes through it before it first enters the context, so no
+prompt cache is lost, and the result names the file with the whole.
 
 ## The HUD
 
@@ -66,13 +124,37 @@ Automatic panes open only in the tmux server `oms-v2` made, never in yours.
 ## State
 
 `~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `result.md`,
-`transcript.txt` and `change.patch`. The newest 200 runs stay. There is no
+`transcript.txt` and `change.patch`. The 200 runs that ended last stay. There is no
 database and no other copy of this data; V1 files are never read.
+
+`history/` lists the last 50 changes per repository: what each turn, undo or
+applied patch did to the files, as two unreferenced Git trees. Taking one back
+merges it out of the working files, three ways, so later edits elsewhere stay.
+Every file is worked out before any is written; one conflict means no change,
+and a failure midway puts back what was written. The index, commits and refs are
+never written. Git drops such trees after about two weeks. Ignored files,
+untracked files over 20 MB, files marked skip-worktree or assume-unchanged and
+submodules are not covered; an entry names those a turn touched. A file whose
+content a Git filter drops or replaces counts as a conflict once it was edited.
+
+A change holds what Git would store, not every byte on disk:
+
+- Where Git converts line endings or filters content, a restored file gets what
+  Git would check out, so its line endings can differ from before. A file written
+  without a change that Git sees is named in `left_out` and stays as it is.
+- Git knows no permissions except the right to run. A deleted file that comes
+  back, and its directory, get those of a new one; `new_modes` names the files.
+- Equal blocks look the same to a merge. If a turn changed one of several and the
+  user deleted that one later, an undo can change the block next to it.
+
+Pi takes the first snapshot before the first tool call that could change a file.
+One that fails costs that turn; one that takes over 1.5 seconds ends recording
+for the session.
 
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 1), which changes only when an existing
+and carries `protocol_version` (now 2, since `agent.run` needs consent for paid accounts), which changes only when an existing
 field changes meaning.
 
 | Method | Parameters | Result |
@@ -84,10 +166,22 @@ field changes meaning.
 | `agent.list` | `session`, `limit` | `runs`, newest first |
 | `agent.result` | `id` | `run`, full `text` |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
+| `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
+| `agent.steer` | `id`, `text` | `run`; refused where the CLI takes no instruction now |
 | `agent.verdict` | `id`, `verdict` | `run` |
+| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell` | `run`; returns at once |
+| `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since` | `tree` of the files now, `files` that differ from `since` |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
+| `history.list` | `cwd` | `root`, `entries`, newest first |
+| `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
+| `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
+| `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
 | `shutdown` | | cancels what runs, then exits |
+
+An error carries `kind`. If only the user's consent to pay is missing it also has
+`paid` with `account`, `provider`, `model` and `cost`; the client asks the user and
+sends the request again with `paid` set to that account.
 
 Notifications: `agent.started` (one per attempt), `agent.progress` and
 `agent.finished` (exactly one per run the core settles; a run settled by a later

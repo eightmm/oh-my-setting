@@ -3,6 +3,7 @@
 use crate::{
     billing,
     config::{Config, Login, OnExhausted, Paths, Project},
+    history::{self, History},
     process::{self, End, Spec},
     provider::{Billing, Event, Job, Kind, Status, classify},
     quota::Overage,
@@ -15,21 +16,27 @@ use crate::{
 use regex::Regex;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     path::Path,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
     task::Poll,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::{Semaphore, mpsc, watch};
+
+mod job;
 
 pub const DEPTH_ENV: &str = "OMS_V2_DEPTH";
 const STATUS_TTL: i64 = 300;
 const MAX_TASK: usize = 256 * 1024;
 const MAX_SUMMARY: usize = 6000;
+/// Instructions a worker has not read yet.
+const UNREAD: usize = 8;
+/// Instructions for one run; more than that is another task.
+const MAX_ADDED: usize = 32;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -44,6 +51,11 @@ struct Live {
     key: String,
     cancel: watch::Sender<bool>,
     done: watch::Receiver<bool>,
+    /// The worker's stdin while it takes instructions. Dropping it ends the
+    /// input, and so a worker that waits for more.
+    input: Option<mpsc::Sender<Vec<u8>>>,
+    /// Instructions so far, for a worker that takes over from a failed one.
+    added: Vec<String>,
 }
 
 /// The last reading of a login.
@@ -65,6 +77,9 @@ pub struct Manager {
     repeats: Mutex<HashMap<String, u32>>,
     notices: Option<mpsc::Sender<Notice>>,
     closing: AtomicBool,
+    /// What the latest snapshots did not hold, by tree.
+    looks: Mutex<VecDeque<(String, history::Start)>>,
+    writing: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug, Serialize)]
@@ -127,6 +142,8 @@ impl Manager {
             repeats: Mutex::default(),
             notices,
             closing: AtomicBool::new(false),
+            looks: Mutex::default(),
+            writing: Default::default(),
         }))
     }
 
@@ -170,7 +187,9 @@ impl Manager {
                 FailureKind::Interrupted,
                 "the process that ran this worker ended before it finished",
             ));
-            if run.summary.is_empty() {
+            if run.action == Action::Job {
+                self.conclude(&mut run);
+            } else if run.summary.is_empty() {
                 let (text, _) = self.store.transcript(&run.id, None)?;
                 run.summary = scrub::tail(&text, 1500).to_string();
             }
@@ -210,6 +229,7 @@ impl Manager {
             Some(status) => status,
             None => {
                 let mut status = Kind::probe(login, &self.cfg, &self.paths).await;
+                status.read = Some(std::time::Instant::now());
                 let said = [
                     &mut status.version,
                     &mut status.plan,
@@ -249,7 +269,8 @@ impl Manager {
                     kept.quota.clone_from(&status.quota);
                 }
             }
-            if let Err(e) = billing::admit(&self.cfg, &status, &call.choice.model, false)
+            let paid = call.req.consent();
+            if let Err(e) = billing::admit(&self.cfg, &status, &call.choice.model, false, paid)
                 && e.kind == FailureKind::QuotaExhausted
             {
                 let text = format!(
@@ -263,6 +284,9 @@ impl Manager {
     }
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
+        if req.action == Action::Job {
+            return Err(Failure::invalid("job.start runs a shell command, no agent"));
+        }
         if req.model.is_some() && req.provider.is_none() {
             return Err(Failure::invalid("name the provider together with a model"));
         }
@@ -292,6 +316,7 @@ impl Manager {
             effort: req.effort.as_deref(),
             main_provider: req.main_provider.as_deref(),
             resume: req.continue_run.is_some(),
+            paid: req.consent(),
         };
         let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
@@ -314,7 +339,7 @@ impl Manager {
             if login.account.metered {
                 return Err(Failure::new(
                     FailureKind::BillingBlocked,
-                    format!("{account} is a paid account; name it in the request instead"),
+                    format!("{account} is a paid account, which runs only when it is named"),
                 ));
             }
             return Ok(account);
@@ -339,14 +364,24 @@ impl Manager {
             .filter(|p| p.is_dir())
             .ok_or_else(|| Failure::invalid(format!("not a directory: {}", req.cwd)))?;
         req.cwd = cwd.display().to_string();
-        let resume = match &req.continue_run {
-            Some(id) => Some(self.resumable(id, &mut req.provider, &mut req.model)?),
-            None => None,
-        };
-        if resume.is_some() && req.mode() == Mode::Write {
+        if req.continue_run.is_some() && req.mode() == Mode::Write {
             return Err(Failure::invalid(
                 "a follow-up continues a read-only run only",
             ));
+        }
+        // As the caller put it, before the run it follows fills in the rest.
+        let asked = req.clone();
+        let (mut resume, mut after) = (None, None);
+        if let Some(id) = &req.continue_run {
+            after = lock(&self.live).get(id).map(|l| l.done.clone());
+            resume = self.resumable(id, &mut req.provider, &mut req.model)?;
+            if resume.is_some() {
+                after = None;
+            } else if after.is_none() {
+                return Err(Failure::invalid(format!(
+                    "run {id} is still working in another OMS process; ask again when it has ended"
+                )));
+            }
         }
         // Refuse an impossible request now instead of through a failed run.
         if req.base.is_some() {
@@ -355,19 +390,17 @@ impl Manager {
             }
             workspace::diff(&cwd, req.base.as_deref()).await?;
         }
-        self.route(&req).await?;
-
         let key = serde_json::json!([
-            req.action,
-            req.mode(),
-            req.cwd,
-            req.task.trim(),
-            req.provider,
-            req.model,
-            req.effort,
-            req.continue_run,
-            req.base,
-            req.accounts
+            asked.action,
+            asked.mode(),
+            asked.cwd,
+            asked.task.trim(),
+            asked.provider,
+            asked.model,
+            asked.effort,
+            asked.continue_run,
+            asked.base,
+            asked.accounts
         ])
         .to_string();
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
@@ -376,18 +409,30 @@ impl Manager {
                 "this exact request already failed twice; change the task or the provider",
             ));
         }
+        let twin = |live: &HashMap<String, Live>| {
+            let same = live.values().find(|l| l.key == key)?;
+            Some(Started {
+                run: same.run.clone(),
+                duplicate: true,
+            })
+        };
+        // Before the route, which asks for consent to pay: this starts nothing.
+        if let Some(twin) = twin(&lock(&self.live)) {
+            return Ok(twin);
+        }
+        self.route(&req).await?;
         let (cancel, cancelled) = watch::channel(false);
         let (finished, done) = watch::channel(false);
         let run = {
             // No await between the duplicate check and the insert.
             let mut live = lock(&self.live);
-            if let Some(same) = live.values().find(|l| l.key == key) {
-                return Ok(Started {
-                    run: same.run.clone(),
-                    duplicate: true,
-                });
+            if let Some(twin) = twin(&live) {
+                return Ok(twin);
             }
-            let run = self.record(&req)?;
+            let mut run = self.record(&req)?;
+            if let (Some(id), Some(_)) = (&req.continue_run, &after) {
+                run.activity = Some(format!("waiting for {id}"));
+            }
             live.insert(
                 run.id.clone(),
                 Live {
@@ -395,6 +440,8 @@ impl Manager {
                     key: key.clone(),
                     cancel,
                     done,
+                    input: None,
+                    added: Vec::new(),
                 },
             );
             run
@@ -404,8 +451,10 @@ impl Manager {
             return Err(e);
         }
         let (me, id) = (self.clone(), run.id.clone());
+        // The run it waits for can still end on another provider.
+        let req = if after.is_some() { asked } else { req };
         tokio::spawn(async move {
-            let run = me.drive(&id, req, resume, cancelled).await;
+            let run = me.drive(&id, req, resume, after, cancelled).await;
             {
                 use FailureKind::*;
                 let mut repeats = lock(&me.repeats);
@@ -420,16 +469,7 @@ impl Manager {
                     Some(_) => {}
                 }
             }
-            if let Err(e) = me.store.save(&run) {
-                eprintln!("oms-v2: cannot save run {}: {e}", run.id);
-            }
-            // Waiters read the store, so it is written before they wake.
-            lock(&me.live).remove(&id);
-            let _ = finished.send(true);
-            me.store.prune(me.cfg.limits.keep_runs);
-            if let Some(tx) = &me.notices {
-                let _ = tx.send(Notice::Finished { run: Box::new(run) }).await;
-            }
+            me.settle(run, finished).await;
         });
         Ok(Started {
             run,
@@ -437,32 +477,67 @@ impl Manager {
         })
     }
 
+    /// Makes an ended run known, first to the store, then to who waits for it.
+    async fn settle(&self, run: RunRecord, finished: watch::Sender<bool>) {
+        if let Err(e) = self.store.save(&run) {
+            eprintln!("oms-v2: cannot save run {}: {e}", run.id);
+        }
+        // Waiters read the store, so it is written before they wake.
+        lock(&self.live).remove(&run.id);
+        let _ = finished.send(true);
+        self.store.prune(self.cfg.limits.keep_runs);
+        if let Some(tx) = &self.notices {
+            let _ = tx.send(Notice::Finished { run: Box::new(run) }).await;
+        }
+    }
+
+    /// The provider session a follow-up continues, or None while the run that
+    /// holds it still works. Fills in the provider and model of that run.
     fn resumable(
         &self,
         id: &str,
         provider: &mut Option<String>,
         model: &mut Option<String>,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let old = self.get(id)?;
-        let (Some(used), Some(session)) = (&old.provider, &old.provider_session) else {
-            return Err(Failure::invalid(format!(
-                "run {id} has no provider session"
-            )));
-        };
-        if old.status.is_live() {
-            return Err(Failure::invalid(format!("run {id} is still working")));
+        if old.action == Action::Job {
+            return Err(Failure::invalid(format!("run {id} is a command, no agent")));
         }
         if old.mode == Mode::Write {
             return Err(Failure::invalid(
-                "the worktree of a write run is gone; start a new run",
+                "the worktree of a write run does not outlive it; start a new run",
             ));
         }
-        if provider.as_ref().is_some_and(|p| p != used) {
+        if let (Some(named), Some(used)) = (&provider, &old.provider)
+            && named != used
+        {
             return Err(Failure::invalid(format!("run {id} belongs to {used}")));
         }
-        *provider = Some(used.clone());
-        *model = model.take().or(old.model.clone());
-        Ok(session.clone())
+        if !old.status.is_live() && (old.provider.is_none() || old.provider_session.is_none()) {
+            return Err(Failure::invalid(format!(
+                "run {id} has no provider session"
+            )));
+        }
+        *provider = provider.take().or(old.provider);
+        *model = model.take().or(old.model);
+        Ok(old.provider_session.filter(|_| !old.status.is_live()))
+    }
+
+    /// The session for a follow-up that was sent while its run still worked. It
+    /// was written for a result, so without one it does not start.
+    fn follow(&self, id: &str, req: &mut RunRequest) -> Result<String> {
+        let first = self.get(id)?;
+        if first.status != RunStatus::Succeeded {
+            let kind = match first.status {
+                RunStatus::Cancelled => FailureKind::Cancelled,
+                _ => FailureKind::InvalidRequest,
+            };
+            let why = first.error.map_or("no result".into(), |e| e.to_string());
+            let text = format!("not started, because {id} ended without a result: {why}");
+            return Err(Failure::new(kind, text));
+        }
+        self.resumable(id, &mut req.provider, &mut req.model)?
+            .ok_or_else(|| Failure::invalid(format!("run {id} is still working")))
     }
 
     fn record(&self, req: &RunRequest) -> Result<RunRecord> {
@@ -497,6 +572,9 @@ impl Manager {
             attempts: vec![],
             provider_session: None,
             verdict: None,
+            name: None,
+            exit_code: None,
+            log: None,
             owner: self.me.clone(),
             child: None,
         })
@@ -513,28 +591,40 @@ impl Manager {
     async fn drive(
         &self,
         id: &str,
-        req: RunRequest,
-        resume: Option<String>,
+        mut req: RunRequest,
+        mut resume: Option<String>,
+        after: Option<watch::Receiver<bool>>,
         mut cancelled: watch::Receiver<bool>,
     ) -> RunRecord {
         let snapshot = || {
             self.update(id, |_| {})
                 .expect("run is live until drive returns")
         };
-        let finish = |mut run: RunRecord, status, error| {
-            run.status = status;
-            run.error = error;
-            if let Some(e) = run.error.as_mut()
-                && e.kind == FailureKind::Cancelled
-                && self.closing.load(Ordering::Relaxed)
-            {
-                e.message = "its session ended".into();
-            }
-            run.finished_at = Some(crate::now());
-            run.activity = None;
-            run
-        };
+        let finish = |run, status, error| self.ended(run, status, error);
         let stop = Failure::new(FailureKind::Cancelled, "cancelled on request");
+        // It takes no place while it waits: the run it waits for may need one.
+        if let (Some(mut done), Some(first)) = (after, req.continue_run.clone()) {
+            // A cancel from another process leaves only a marker, so look for it.
+            let mut tick = tokio::time::interval(Duration::from_millis(500));
+            let ended = loop {
+                tokio::select! {
+                    _ = done.wait_for(|d| *d) => break true,
+                    _ = cancelled.wait_for(|c| *c) => break false,
+                    _ = tick.tick() => if self.store.cancel_requested(id) { break false },
+                }
+            };
+            if !ended {
+                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+            }
+            match self.follow(&first, &mut req) {
+                Ok(session) => resume = Some(session),
+                Err(e) if e.kind == FailureKind::Cancelled => {
+                    return finish(snapshot(), RunStatus::Cancelled, Some(e));
+                }
+                Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
+            }
+            self.update(id, |run| run.activity = None);
+        }
         let permit = tokio::select! {
             permit = self.slots.acquire() => permit,
             _ = cancelled.wait_for(|c| *c) => {
@@ -544,6 +634,7 @@ impl Manager {
         if permit.is_err() || self.store.cancel_requested(id) {
             return finish(snapshot(), RunStatus::Cancelled, Some(stop));
         }
+        let placed = std::time::Instant::now();
         // Routed again here because limits can change while a run is queued.
         let (plan, statuses) = match self.route(&req).await {
             Ok(found) => found,
@@ -594,12 +685,17 @@ impl Manager {
                     return finish(snapshot(), RunStatus::Cancelled, Some(stop));
                 }
             };
-            if at > 0 || waited {
-                // The plan may have filled up since it was looked at.
+            // A reading older than the run's place can predate a new login or a full plan.
+            let old = statuses
+                .iter()
+                .find(|s| s.id == name)
+                .is_none_or(|s| s.read.is_none_or(|at| at < placed));
+            if at > 0 || waited || old {
                 let fresh = self.statuses(&[name], true).await;
+                let paid = req.consent();
                 let admitted = fresh
                     .first()
-                    .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0));
+                    .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0, paid));
                 if let Some(Err(e)) = admitted {
                     if at + 1 == total || stay && e.kind == FailureKind::QuotaExhausted {
                         return finish(snapshot(), RunStatus::Failed, Some(e));
@@ -644,6 +740,10 @@ impl Manager {
                     })
                     .await;
             }
+            let mut prompt = prompt.clone();
+            for text in lock(&self.live).get(id).iter().flat_map(|l| &l.added) {
+                prompt.push_str(&format!("\n\n{text}"));
+            }
             let call = Call {
                 id,
                 login,
@@ -685,6 +785,20 @@ impl Manager {
             });
         }
         unreachable!("a plan has at least one choice")
+    }
+
+    fn ended(&self, mut run: RunRecord, status: RunStatus, error: Option<Failure>) -> RunRecord {
+        run.status = status;
+        run.error = error;
+        if let Some(e) = run.error.as_mut()
+            && e.kind == FailureKind::Cancelled
+            && self.closing.load(Ordering::Relaxed)
+        {
+            e.message = "its session ended".into();
+        }
+        run.finished_at = Some(crate::now());
+        run.activity = None;
+        run
     }
 
     fn note_health(&self, name: &str, failure: Option<&Failure>) {
@@ -741,6 +855,10 @@ impl Manager {
                             .push(format!("not copied for the worker: {skipped}"));
                     }
                 });
+                if let Some(run) = self.update(call.id, |_| {}) {
+                    let notes = self.overlaps(&run, false).await;
+                    self.update(call.id, |run| run.route.extend(notes));
+                }
                 Some(copy)
             }
             Mode::ReadOnly => None,
@@ -801,6 +919,7 @@ impl Manager {
             program: call.program.into(),
             args: command.args,
             env,
+            merged: false,
             cwd,
             stdin: command.stdin,
             hold_stdin: false,
@@ -810,11 +929,13 @@ impl Manager {
             manager: self,
             call: &call,
             log: self.store.open_transcript(call.id)?,
+            earlier: String::new(),
             text: String::new(),
             delta: String::new(),
             usage: None,
             error: None,
             done: false,
+            answered: false,
             overage: false,
             events: 0,
             told: None,
@@ -823,8 +944,14 @@ impl Manager {
             .line(&format!("# {} {}", call.login.id, call.choice.model.id));
         let (halt, halted) = watch::channel(false);
         let mut spent = None;
-        let run = process::run(
+        let more = call.login.kind.message("").map(|_| {
+            let (input, more) = mpsc::channel(UNREAD);
+            self.feed(call.id, Some(input));
+            more
+        });
+        let run = process::run_fed(
             spec,
+            more,
             halted,
             |child| {
                 if let Some(run) = self.update(call.id, |run| run.child = Some(child.clone())) {
@@ -858,6 +985,7 @@ impl Manager {
                 }
             }
         };
+        self.feed(call.id, None);
         let text = seen.finish();
         let outcome = match (spent, exit) {
             // It may have finished just before it was stopped.
@@ -875,6 +1003,8 @@ impl Manager {
             Some(copy) => self.keep_change(&mut run, copy).await,
             None => Ok(()),
         };
+        run.route.retain(|note| !note.starts_with("overlap: "));
+        run.route.extend(self.overlaps(&run, true).await);
         self.update(call.id, |live| *live = run);
         // Also when empty: the text of an earlier attempt is not this result.
         self.store.put(call.id, "result.md", &text)?;
@@ -908,8 +1038,66 @@ impl Manager {
     }
 
     pub async fn changes(&self, cwd: &str, since: Option<&str>) -> Result<workspace::Changes> {
-        let index = self.store.worktree(&self.store.new_id()?);
-        workspace::changes(Path::new(cwd), since, &index.with_extension("index")).await
+        let at = SystemTime::now();
+        let mut seen = history::look(&self.store, Path::new(cwd), since).await?;
+        if let (None, Some(tree)) = (since, &seen.tree) {
+            let mut looks = lock(&self.looks);
+            let unseen = std::mem::take(&mut seen.left_out);
+            looks.push_front((tree.clone(), history::Start { at, unseen }));
+            looks.truncate(16);
+        }
+        Ok(seen)
+    }
+
+    async fn history(&self, cwd: &str) -> Result<History> {
+        let found = History::open(&self.store, Path::new(cwd)).await;
+        found.ok_or_else(|| Failure::invalid("changes are kept only inside a Git repository"))
+    }
+
+    pub async fn history_list(&self, cwd: &str) -> Result<history::List> {
+        match History::open(&self.store, Path::new(cwd)).await {
+            Some(history) => history.list().await,
+            None => Ok(history::List::default()),
+        }
+    }
+
+    pub async fn record_turn(&self, turn: &history::Turn) -> Result<history::Recorded> {
+        let looks = lock(&self.looks).clone();
+        let start = looks.into_iter().find(|(tree, _)| *tree == turn.since);
+        // Without it a file that was only ignored would pass for a new one.
+        let (_, start) =
+            start.ok_or_else(|| Failure::invalid("the OMS core was restarted during this turn"))?;
+        self.history(&turn.cwd).await?.record(turn, &start).await
+    }
+
+    /// The step behind a change, or behind what a write run produced.
+    async fn step(&self, history: &History, id: &str) -> Result<history::Step> {
+        if id.starts_with('c') {
+            return history.step(id);
+        }
+        let run = self.get(id)?;
+        let base = self.store.base(id);
+        let (Some(patch), Some(base)) = (&run.patch, base) else {
+            let text = format!("run {id} has no patch; it is {:?}", run.status);
+            return Err(Failure::invalid(text.to_lowercase()));
+        };
+        history
+            .patched(history::label(&run.task), &base, Path::new(patch))
+            .await
+    }
+
+    pub async fn show_change(&self, ask: &history::Request) -> Result<history::Shown> {
+        let history = self.history(&ask.cwd).await?;
+        let step = self.step(&history, &ask.id).await?;
+        history.show(step, &ask.files).await
+    }
+
+    pub async fn revert(&self, ask: &history::Request) -> Result<history::Outcome> {
+        // `shutdown` waits for this: Git must not be stopped between two files.
+        let _writing = self.writing.lock().await;
+        let history = self.history(&ask.cwd).await?;
+        let step = self.step(&history, &ask.id).await?;
+        history.revert(step, ask).await
     }
 
     pub fn get(&self, id: &str) -> Result<RunRecord> {
@@ -938,6 +1126,73 @@ impl Manager {
             }
         }
         Ok(runs)
+    }
+
+    fn feed(&self, id: &str, input: Option<mpsc::Sender<Vec<u8>>>) {
+        if let Some(live) = lock(&self.live).get_mut(id) {
+            live.input = input;
+        }
+    }
+
+    /// Gives a working run another instruction. It is refused, with what to do
+    /// instead, where the CLI takes none or the worker has given its answer.
+    pub fn steer(&self, id: &str, text: &str) -> Result<RunRecord> {
+        let text = scrub::redact(text.trim()).into_owned();
+        if text.is_empty() || text.len() > MAX_TASK {
+            return Err(Failure::invalid(format!(
+                "an instruction must be 1 to {MAX_TASK} bytes"
+            )));
+        }
+        let run = self.get(id)?;
+        let refuse = |why: &str| {
+            let instead = match run.mode {
+                Mode::ReadOnly => "a follow-up with continue_run starts when it has ended",
+                Mode::Write => "cancel it, or start a new run when it has ended",
+            };
+            Err(Failure::invalid(format!("run {id} {why}; {instead}")))
+        };
+        if !run.status.is_live() {
+            return refuse("has ended");
+        }
+        let kind = run.provider.as_deref().and_then(|p| self.login(p));
+        let Some(kind) = kind.map(|(login, _)| login.kind) else {
+            return refuse("is not at work yet");
+        };
+        // The lead also keeps the CLI from reading it as a slash command.
+        let told = format!(
+            "Further instruction from the calling agent. Your report must still cover the whole \
+             task:\n\n{text}"
+        );
+        let Some(message) = kind.message(&told) else {
+            let why = format!(
+                "is on {}, which takes no instruction during a run",
+                kind.id()
+            );
+            return refuse(&why);
+        };
+        let run = {
+            let mut all = lock(&self.live);
+            let Some(live) = all.get_mut(id) else {
+                return refuse("works in another OMS process");
+            };
+            if live.added.len() >= MAX_ADDED {
+                return refuse(&format!("has had {MAX_ADDED} instructions already"));
+            }
+            let Some(input) = &live.input else {
+                return refuse("is just starting or ending");
+            };
+            if input.try_send(message).is_err() {
+                return refuse(&format!("has not read the last {UNREAD} instructions yet"));
+            }
+            live.added.push(told);
+            let note = scrub::head(&text, 200).replace('\n', " ");
+            live.run.route.push(format!("told while it worked: {note}"));
+            live.run.clone()
+        };
+        if let Ok(mut log) = self.store.open_transcript(id) {
+            log.line(&format!("» {text}"));
+        }
+        Ok(run)
     }
 
     /// Stops one run. Cancelling a finished run changes nothing.
@@ -979,6 +1234,7 @@ impl Manager {
             for mut done in pending {
                 let _ = done.wait_for(|d| *d).await;
             }
+            let _ = self.writing.lock().await;
         };
         // Time for the grace period and for collecting a large change. Beyond
         // it the next core settles the run.
@@ -1002,11 +1258,15 @@ struct Collector<'a> {
     manager: &'a Manager,
     call: &'a Call<'a>,
     log: Transcript,
+    /// Answers of turns that ended before this one began.
+    earlier: String,
     text: String,
     delta: String,
     usage: Option<Usage>,
     error: Option<Failure>,
     done: bool,
+    /// A turn gave its final answer, and another turn began after it.
+    answered: bool,
     overage: bool,
     events: usize,
     told: Option<Instant>,
@@ -1031,6 +1291,14 @@ impl Collector<'_> {
 
     fn event(&mut self, event: Event) -> bool {
         let (manager, id) = (self.manager, self.call.id);
+        let works = matches!(event, Event::Text(_) | Event::Delta(_) | Event::Tool { .. });
+        if self.done && works {
+            // An instruction came too late for the last turn and gets its own.
+            self.done = false;
+            self.answered = true;
+            self.earlier.push_str(std::mem::take(&mut self.text).trim());
+            self.earlier.push_str("\n\n");
+        }
         match event {
             Event::Session(session) if !session.is_empty() => {
                 manager.update(id, |run| run.provider_session = Some(session));
@@ -1079,12 +1347,14 @@ impl Collector<'_> {
             }
             Event::Done(text) => {
                 self.done = true;
+                manager.feed(id, None);
                 self.flush();
                 if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
                     self.text = text;
                 }
             }
             Event::Error(failure) => {
+                manager.feed(id, None);
                 self.log.line(&format!("! {failure}"));
                 self.error = Some(failure);
             }
@@ -1121,10 +1391,34 @@ impl Collector<'_> {
 
     fn finish(&mut self) -> String {
         self.flush();
-        scrub::redact(self.text.trim()).into_owned()
+        let whole = std::mem::take(&mut self.earlier) + self.text.trim();
+        scrub::redact(whole.trim()).into_owned()
     }
 
+    /// A later turn that dies does not take back the answer of a finished one.
+    /// Only a timeout or a crash counts; a stop for money or an error the CLI
+    /// reported stays a failure.
     fn outcome(&mut self, exit: &process::Exit, text: &str, limit: u64) -> Result<()> {
+        let kept = (self.done || self.answered)
+            && !text.is_empty()
+            && self.error.is_none()
+            && !self.overage;
+        match self.check(exit, text, limit) {
+            Err(e)
+                if kept
+                    && matches!(e.kind, FailureKind::Timeout | FailureKind::ProviderCrashed) =>
+            {
+                let note =
+                    format!("a later instruction failed ({e}); the answer before it is kept");
+                self.manager
+                    .update(self.call.id, |run| run.route.push(note));
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    fn check(&mut self, exit: &process::Exit, text: &str, limit: u64) -> Result<()> {
         let fail = |kind, message: String| Err(Failure::new(kind, message));
         if exit.dropped_lines > 0 {
             self.log
@@ -1183,6 +1477,7 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             "Check independently whether the claim below holds. Run the relevant tests or \
              reproduce it; do not fix anything."
         }
+        Action::Job => unreachable!("routing refuses a job"),
     };
     let access = match req.mode() {
         Mode::ReadOnly => "You have read access only; do not try to change files.",

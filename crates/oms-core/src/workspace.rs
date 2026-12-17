@@ -31,11 +31,25 @@ const BUILD_DIRS: &[&str] = &[
     "venv",
 ];
 
-async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
+/// Options that keep a user's settings from making a patch `git apply` refuses.
+pub(crate) const PATCH: [&str; 7] = [
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--submodule=short",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "-U3",
+];
+
+/// For lists and diffs that are only read.
+pub(crate) const PLAIN_NAMES: [&str; 2] = ["-c", "core.quotePath=false"];
+
+pub(crate) async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
     git_with(cwd, args, env, Vec::new()).await
 }
 
-async fn git_with(
+pub(crate) async fn git_with(
     cwd: &Path,
     args: &[&str],
     env: &[(&str, &Path)],
@@ -57,6 +71,9 @@ async fn git_with(
         "core.hooksPath=/dev/null",
         "-c",
         "core.fsmonitor=false",
+        // Every name arrives exactly, in a form Git also reads back.
+        "-c",
+        "core.quotePath=true",
     ]
     .map(Into::into)
     .into();
@@ -65,6 +82,7 @@ async fn git_with(
         program: "git".into(),
         args: full,
         env: vars,
+        merged: false,
         cwd: cwd.into(),
         stdin,
         hold_stdin: false,
@@ -91,9 +109,12 @@ pub async fn root(cwd: &Path) -> Option<PathBuf> {
 /// The files below a directory that Git does not ignore, one per line, cut where
 /// the list gets long. None outside a repository.
 pub async fn files(cwd: &Path) -> Option<String> {
-    let args = ["ls-files", "--cached", "--others", "--exclude-standard"];
-    let all = git(cwd, &args, &[]).await.ok()?;
-    let gone = git(cwd, &["ls-files", "--deleted"], &[]).await.ok()?;
+    let list = async |which: &[&str]| {
+        let args = [&PLAIN_NAMES[..], &["ls-files"], which].concat();
+        git(cwd, &args, &[]).await.ok()
+    };
+    let all = list(&["--cached", "--others", "--exclude-standard"]).await?;
+    let gone = list(&["--deleted"]).await?;
     let gone: std::collections::HashSet<&str> = gone.lines().collect();
     let all: Vec<&str> = all.lines().filter(|file| !gone.contains(file)).collect();
     let shown = all[..all.len().min(300)].join("\n") + "\n";
@@ -137,18 +158,17 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
             if head.is_ok() { "HEAD" } else { "--cached" }.to_string()
         }
     };
-    let mut args = vec![
-        "diff",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-        &from,
-    ];
+    let mut args = PLAIN_NAMES.to_vec();
+    args.extend(["diff", "--no-ext-diff", "--no-textconv", "--no-color"]);
+    args.push(&from);
     args.extend(upto.as_deref());
     let mut text = git(&root, &args, &[]).await?;
     let new = match upto {
         Some(_) => String::new(),
-        None => git(&root, &["ls-files", "--others", "--exclude-standard"], &[]).await?,
+        None => {
+            let args = ["ls-files", "--others", "--exclude-standard"];
+            git(&root, &[&PLAIN_NAMES[..], &args].concat(), &[]).await?
+        }
     };
     if text.len() > MAX_DIFF {
         let cut = crate::scrub::head(&text, MAX_DIFF).len();
@@ -165,7 +185,7 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
-async fn tree(root: &Path, name: &str) -> Result<String> {
+pub(crate) async fn tree(root: &Path, name: &str) -> Result<String> {
     let wanted = format!("{name}^{{tree}}");
     let args = ["rev-parse", "--verify", "-q", "--end-of-options", &wanted];
     let found = git(root, &args, &[]).await;
@@ -180,6 +200,9 @@ pub struct Changes {
     pub tree: Option<String>,
     /// What differs from `since`, apart from white space.
     pub files: Vec<Changed>,
+    /// Without `since`: what is there but not in `tree`, ignored files included.
+    #[serde(skip)]
+    pub left_out: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -298,69 +321,106 @@ pub async fn changes(cwd: &Path, since: Option<&str>, index: &Path) -> Result<Ch
     let Some(root) = root(cwd).await else {
         return Ok(Changes::default());
     };
-    let now = snapshot(&root, index).await;
-    let _ = std::fs::remove_file(index);
-    let (now, _) = now?;
-    let mut files = Vec::new();
-    if let Some(since) = since {
-        let since = tree(&root, since).await?;
-        let args = [
-            "diff",
-            "--numstat",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "-w",
-            "--ignore-blank-lines",
-            &since,
-            &now,
-        ];
-        for line in git(&root, &args, &[]).await?.lines() {
-            let mut parts = line.splitn(3, '\t');
-            let mut count = || parts.next().and_then(|n| n.parse().ok());
-            let (added, deleted) = (count(), count());
-            if (added, deleted) != (Some(0), Some(0)) {
-                let path = unquote(parts.next().unwrap_or_default());
-                files.push(Changed {
-                    path: path.to_string_lossy().into_owned(),
-                    added,
-                    deleted,
-                });
-            }
+    let env = [("GIT_INDEX_FILE", index)];
+    let look = async {
+        let (now, mut left_out) = snapshot(&root, index).await?;
+        if since.is_none() {
+            let args = ["status", "--porcelain", "--ignored=matching", "-uall"];
+            let all = git(&root, &args, &env).await?;
+            left_out.extend(
+                all.lines()
+                    .filter_map(|l| Some(l.strip_prefix("!! ")?.into())),
+            );
         }
+        Ok::<_, Failure>((now, left_out))
     }
+    .await;
+    let _ = std::fs::remove_file(index);
+    let (now, left_out) = look?;
+    let files = match since {
+        Some(since) => differ(&root, &tree(&root, since).await?, &now).await?,
+        None => Vec::new(),
+    };
     Ok(Changes {
         tree: Some(now),
         files,
+        left_out,
     })
+}
+
+/// Lines a patch adds to and removes from each file.
+pub async fn counts(patch: &Path) -> Result<Vec<Changed>> {
+    let dir = patch.parent().unwrap_or(Path::new("/"));
+    // Inside a repository Git would skip the paths outside of it.
+    let env = [("GIT_CEILING_DIRECTORIES", dir.parent().unwrap_or(dir))];
+    let args = ["apply", "--numstat", &patch.display().to_string()];
+    Ok(numstat(&git(dir, &args, &env).await?).collect())
+}
+
+fn numstat(text: &str) -> impl Iterator<Item = Changed> {
+    text.lines().map(|line| {
+        let mut parts = line.splitn(3, '\t');
+        let mut count = || parts.next().and_then(|n| n.parse().ok());
+        let (added, deleted) = (count(), count());
+        let path = unquote(parts.next().unwrap_or_default());
+        Changed {
+            path: path.to_string_lossy().into_owned(),
+            added,
+            deleted,
+        }
+    })
+}
+
+/// The files in which two states differ by more than white space.
+pub(crate) async fn differ(root: &Path, since: &str, now: &str) -> Result<Vec<Changed>> {
+    let args = [
+        "diff",
+        "--numstat",
+        "--no-renames",
+        "--no-ext-diff",
+        "--no-textconv",
+        "-w",
+        "--ignore-blank-lines",
+        since,
+        now,
+    ];
+    let moved = |f: &Changed| (f.added, f.deleted) != (Some(0), Some(0));
+    Ok(numstat(&git(root, &args, &[]).await?)
+        .filter(moved)
+        .collect())
 }
 
 /// Writes the files as they are now into the object store and returns the tree,
 /// with the paths that were left out.
-async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
+pub(crate) async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
     let env = [("GIT_INDEX_FILE", index)];
     // A copy of the real index knows which files did not change.
     let own = git(root, &["rev-parse", "--git-path", "index"], &[]).await?;
-    if std::fs::copy(root.join(own.trim_end()), index).is_err()
+    if copy_index(&root.join(own.trim_end()), index).is_err()
         && git(root, &["rev-parse", "--verify", "-q", "HEAD"], &[])
             .await
             .is_ok()
     {
         git(root, &["read-tree", "HEAD"], &env).await?;
     }
-    git(root, &["add", "--update", "."], &env).await?;
-    let (take, skipped) = untracked(root, &env).await?;
-    if !take.is_empty() {
-        let args = ["add", "--pathspec-from-file=-"];
-        let literal = ("GIT_LITERAL_PATHSPECS", Path::new("1"));
-        git_with(root, &args, &[env[0], literal], take).await?;
-    }
+    let skipped = stage(root, &env, true).await?;
     let tree = git(root, &["write-tree"], &env).await?;
     Ok((tree.trim().to_string(), skipped))
 }
 
+/// Git looks closer at files as new as the index. A copy with a later time would
+/// hide an edit of the same size made in the second of the last commit.
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::copy(from, to)?;
+    let time = std::fs::metadata(from)?.modified()?;
+    std::fs::File::options()
+        .write(true)
+        .open(to)?
+        .set_modified(time)
+}
+
 /// A path as Git prints it: plain, or quoted with C escapes.
-fn unquote(name: &str) -> PathBuf {
+pub(crate) fn unquote(name: &str) -> PathBuf {
     let Some(body) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) else {
         return name.into();
     };
@@ -393,10 +453,34 @@ fn unquote(name: &str) -> PathBuf {
     std::ffi::OsString::from_vec(out).into()
 }
 
-/// Splits the files missing from the index `env` names into those a copy takes and those it leaves out.
-async fn untracked(repo: &Path, env: &[(&str, &Path)]) -> Result<(Vec<u8>, Vec<String>)> {
+/// A name for a reader: quoted only where special characters make it necessary.
+fn readable(name: &str) -> String {
+    let special = |c: char| c.is_control() || c == '"' || c == '\\';
+    match unquote(name).to_str() {
+        Some(plain) if !plain.contains(special) => plain.into(),
+        _ => name.into(),
+    }
+}
+
+/// Brings the index `env` names to what is on disk and returns the names it
+/// leaves out. Unlike `git add` this also takes files outside a sparse checkout,
+/// and one that is gone again is no error.
+async fn stage(repo: &Path, env: &[(&str, &Path)], limited: bool) -> Result<Vec<String>> {
+    let args = ["diff-files", "--name-status", "--ignore-submodules=dirty"];
+    let changed = git(repo, &args, env).await?;
+    let (mut take, mut gone) = (Vec::new(), Vec::new());
+    for (status, name) in changed.lines().filter_map(|line| line.split_once('\t')) {
+        let list = if status == "D" { &mut gone } else { &mut take };
+        list.extend_from_slice(name.as_bytes());
+        list.push(b'\n');
+    }
+    if !gone.is_empty() {
+        // `--remove` refuses a file whose directory is a link now.
+        let args = ["update-index", "--force-remove", "--stdin"];
+        git_with(repo, &args, env, gone).await?;
+    }
     let list = git(repo, &["ls-files", "--others", "--exclude-standard"], env).await?;
-    let (mut take, mut skip, mut total) = (Vec::new(), Vec::new(), 0);
+    let (mut skip, mut total) = (Vec::new(), 0);
     for name in list.lines() {
         // A nested repository is listed as a directory; Git cannot snapshot it.
         let path = repo.join(unquote(name));
@@ -406,7 +490,7 @@ async fn untracked(repo: &Path, env: &[(&str, &Path)]) -> Result<(Vec<u8>, Vec<S
             _ => None,
         };
         match size {
-            Some(size) if size <= MAX_FILE => {
+            Some(size) if size <= MAX_FILE || !limited => {
                 total += size;
                 take.extend_from_slice(name.as_bytes());
                 take.push(b'\n');
@@ -414,14 +498,33 @@ async fn untracked(repo: &Path, env: &[(&str, &Path)]) -> Result<(Vec<u8>, Vec<S
             _ => skip.push(name.to_string()),
         }
     }
-    if total > MAX_UNTRACKED {
+    if total > MAX_UNTRACKED && limited {
         return Err(Failure::invalid(format!(
-            "the untracked files add up to {} MB, too much to copy for a worker; \
+            "the untracked files add up to {} MB, too much to copy; \
              ignore or commit the large ones",
             total >> 20
         )));
     }
-    Ok((take, skip))
+    if !take.is_empty() {
+        let args = ["update-index", "--add", "--remove", "--replace", "--stdin"];
+        git_with(repo, &args, env, take).await?;
+    }
+    Ok(skip)
+}
+
+/// Puts a patch on exactly the files it was made from, so that every hunk is in
+/// its place. Only the private index `env` names is written.
+pub(crate) async fn patched(
+    repo: &Path,
+    base: &str,
+    patch: &Path,
+    env: &[(&str, &Path)],
+) -> Result<()> {
+    git(repo, &["read-tree", base], env).await?;
+    let patch = patch.display().to_string();
+    let args = ["apply", "--cached", "--whitespace=nowarn"];
+    let args = [&args[..], &["--no-ignore-whitespace", &patch]].concat();
+    git(repo, &args, env).await.map(drop)
 }
 
 /// What a worker left behind.
@@ -491,7 +594,7 @@ impl Checkout {
         std::fs::create_dir_all(&cwd)?;
         Ok(Self {
             repo: Some(repo),
-            skipped,
+            skipped: skipped.iter().map(|name| readable(name)).collect(),
             cwd,
             base,
             path: at.into(),
@@ -512,41 +615,37 @@ impl Checkout {
     /// Lists the changed files and, if there are any, has Git itself write the
     /// patch: its bytes must survive line endings and encodings unchanged.
     pub async fn change(&self, patch: &Path) -> Result<Change> {
-        git(&self.path, &["add", "-A", "."], &[]).await?;
+        let mut left_out = stage(&self.path, &[], false).await?;
+        left_out.extend(self.left_out().await?);
         let names = ["diff", "--cached", "--name-status", &self.base];
         let files = git(&self.path, &names, &[]).await?;
         if !files.is_empty() {
             let output = format!("--output={}", patch.display());
-            // Every option here overrides a user setting that would make a
-            // patch `git apply` refuses.
-            let args = [
-                "diff",
-                "--cached",
-                "--binary",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                "--submodule=short",
-                "--src-prefix=a/",
-                "--dst-prefix=b/",
-                "-U3",
-                &output,
-                &self.base,
-            ];
-            git(&self.path, &args, &[]).await?;
+            let args = ["--cached", "--binary", &output, &self.base];
+            git(&self.path, &[&["diff"], &PATCH[..], &args].concat(), &[]).await?;
             self.check(patch).await?;
         }
         Ok(Change {
-            files: files.lines().map(Into::into).collect(),
-            left_out: self.left_out().await?,
+            files: files
+                .lines()
+                .map(|line| {
+                    line.split('\t')
+                        .map(readable)
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
+                .collect(),
+            left_out: left_out.iter().map(|name| readable(name)).collect(),
         })
     }
 
     /// Git reports success for a patch that a full disk cut short.
     async fn check(&self, patch: &Path) -> Result<()> {
-        let patch = patch.display().to_string();
-        let args = ["apply", "-R", "--cached", "--check", &patch];
-        git(&self.path, &args, &[]).await.map(drop)
+        let index = patch.with_extension("index");
+        let env = [("GIT_INDEX_FILE", &*index)];
+        let whole = patched(&self.path, &self.base, patch, &env).await;
+        let _ = std::fs::remove_file(index);
+        whole
     }
 
     /// The copy starts without ignored files and with empty submodules, so what
@@ -806,7 +905,7 @@ mod tests {
             assert!(copy.path.join(name).symlink_metadata().is_ok(), "{name}");
         }
         assert!(!copy.path.join("big").exists());
-        // A repository the worker makes reaches a patch only as a commit number.
+        // A repository the worker makes is not in the patch.
         sh(
             &copy.path,
             "git init -q tool; cd tool; echo x > x; git add .
