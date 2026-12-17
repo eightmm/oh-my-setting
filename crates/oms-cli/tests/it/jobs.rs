@@ -242,6 +242,11 @@ fn a_job_ends_with_its_core_however_that_ends() {
     let mut c = rig.serve();
     let second = start(&mut c, &rig, command, json!({})).unwrap();
     eventually("it runs", || rig.read("detached").ends_with('\n'));
+    // What a killed core had not read yet is lost with it.
+    eventually("the core has its output", || {
+        let run = c.call("agent.get", json!({"id": second["id"]})).unwrap();
+        run["run"]["activity"] == "begun"
+    });
     c.child.kill().unwrap();
     c.child.wait().unwrap();
     let mut c = rig.serve();
