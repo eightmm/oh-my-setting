@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ACTIONS, PROTOCOL_VERSION, VERDICTS } from "../src/protocol.ts";
 import { type Rig, rig, until } from "./rig.ts";
+
+/** A zombie has ended; whoever adopted it has only not looked yet. */
+const alive = (pid: string) => /^[^Z]/.test(spawnSync("ps", ["-o", "stat=", "-p", pid]).stdout.toString().trim());
 
 const body = (result: { content: { text: string }[] }) => result.content[0]?.text ?? "";
 
@@ -94,7 +97,7 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 	assert.match(r.messages[0]?.message.content, /interrupted/);
 	assert.match(r.notes[0] ?? "", /core stopped \(SIGKILL\)/);
 	const worker = readFileSync(pid, "utf8").trim();
-	await until("the orphan's end without another call", () => !existsSync(`/proc/${worker}`));
+	await until("the orphan's end without another call", () => !alive(worker));
 	assert.match(body(await r.tool("oms_delegate", { action: "ask", task: "go on" })), /succeeded/);
 	assert.match(body(await r.tool("oms_agents", {})), /interrupted/);
 	assert.equal(r.messages.length, 1);
