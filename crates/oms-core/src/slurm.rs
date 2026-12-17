@@ -61,7 +61,7 @@ impl Job {
     }
     /// Whether it still waits for whoever submitted it on hold.
     pub fn held(&self) -> bool {
-        let held = self.reason.as_ref().is_none_or(|r| r.contains("Held"));
+        let held = self.reason.as_ref().is_some_and(|r| r.contains("Held"));
         self.state == "PENDING" && held
     }
     pub fn live(&self) -> bool {
@@ -158,14 +158,17 @@ pub fn queue(text: &str) -> Result<(Vec<Job>, usize), String> {
     let (mut jobs, mut odd) = (Vec::new(), 0);
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let parts: Vec<_> = line.split(SEPARATOR).collect();
+        let count = |t: &str| t.parse::<u64>().unwrap_or(0);
         let number = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
         let &[
             id,
             task,
             raw,
+            whole_of,
             state,
             partition,
             nodes,
+            most_nodes,
             cpus,
             tres,
             node,
@@ -192,13 +195,21 @@ pub fn queue(text: &str) -> Result<(Vec<Job>, usize), String> {
         }
         let asked = [node, whole, each].iter().any(|t| t.contains("gpu"));
         let gpus = counted(tres, "gres/gpu").and_then(|n| n.parse().ok());
+        // `-N 1-4`: Slurm counts the fewest nodes as long as it waits, and may give all.
+        let (nodes, most_nodes) = (count(nodes), count(most_nodes));
+        let gpus = gpus.map(|n: u64| match state == "PENDING" && node.contains("gpu") {
+            true => n * most_nodes.max(nodes) / nodes.max(1),
+            false => n,
+        });
+        // A part of a heterogeneous job has a number of its own, which `sbatch` never said.
+        let part = number(whole_of) && whole_of != "0";
         let mut job = Job {
-            id: id.into(),
+            id: if part { whole_of } else { id }.into(),
             task: known(task),
             name: plain(name),
             state: plain(state),
             partition: plain(partition),
-            nodes: nodes.parse().unwrap_or(0),
+            nodes,
             cpus: cpus.parse().unwrap_or(0),
             gpus: gpus.or((!asked).then_some(0)),
             memory: counted(tres, "mem").map(plain),
@@ -336,7 +347,9 @@ pub fn partitions(text: &str) -> Vec<String> {
         let kind = kind.and_then(|g| g.split(':').nth(1)).unwrap_or("");
         let up = ["idle", "mixed", "allocated", "completing"];
         let usable = up.contains(&state.trim_end_matches(['*', '~', '#', '+', '-', '$', '@']));
-        let place = all.entry((plain(name), plain(kind))).or_default();
+        let place = all
+            .entry((plain(name.trim_end_matches('*')), plain(kind)))
+            .or_default();
         place.0 += 1;
         place.2 += count(gres);
         if usable && !state.ends_with(['*', '-', '$', '@']) {
@@ -369,11 +382,11 @@ mod tests {
     #[test]
     fn rows_of_the_queue_are_read_for_what_they_say() {
         let (jobs, odd) = read(&[
-            "18~N/A~18~PENDING~gpu~1~2~cpu=2,mem=300M,node=1,billing=2,gres/gpu=2,gres/gpu:a100=2~gres/gpu:a100:2~N/A~N/A~0:00~1-02:00:00~1797000000~0:0~acct~Resources~/work~/work/logs/%x-%j.out~name with|pipe~",
-            "24~1-3,7%2~24~PENDING~main~1~1~cpu=1,mem=10M,node=1~N/A~N/A~N/A~0:00~10:00~1797000000~0:0~acct~JobArrayTaskLimit~/work~/work/%x-%A_%a.out~arr~",
+            "18~N/A~18~0~PENDING~gpu~1~0~2~cpu=2,mem=300M,node=1,billing=2,gres/gpu=2,gres/gpu:a100=2~gres/gpu:a100:2~N/A~N/A~0:00~1-02:00:00~1797000000~0:0~acct~Resources~/work~/work/logs/%x-%j.out~name with|pipe~",
+            "24~1-3,7%2~24~0~PENDING~main~1~0~1~cpu=1,mem=10M,node=1~N/A~N/A~N/A~0:00~10:00~1797000000~0:0~acct~JobArrayTaskLimit~/work~/work/%x-%A_%a.out~arr~",
             // A task of an array without -o: 23.11 names slurm-26.out, which does not exist.
-            "24~0~26~FAILED~main~1~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~arr~",
-            "9~N/A~9~RUNNING~gpu~1~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~0:0~acct~None~/work~/work/%N.out~x~",
+            "24~0~26~0~FAILED~main~1~0~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~arr~",
+            "9~N/A~9~0~RUNNING~gpu~1~0~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~0:0~acct~None~/work~/work/%N.out~x~",
             "4~N/A~4~RUNNING~gpu~1~1~cpu=1~N/A~N/A~N/A~0:28~10:00~1797000000~0:0~acct~None~/work~/w~two",
             "lines~of one name~",
         ]);
@@ -405,6 +418,28 @@ mod tests {
         assert!(no("24", &[group]).contains("partition main"));
         assert!(no("9", &[silent]).contains("does not say how many GPUs"));
         assert!(no("7", &[wait]).contains("does not show it"));
+    }
+
+    /// As 21.08 and 24.11 gave them, for jobs that no limit of one part alone would stop.
+    #[test]
+    fn all_parts_and_all_nodes_count() {
+        let (jobs, odd) = read(&[
+            "126~N/A~126~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~5:00~1797524594~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-126.out~wrap~",
+            "127~N/A~127~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~10:00:00~1797524594~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-127.out~wrap~",
+            "123~N/A~123~0~PENDING~gpu~1~4~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres/gpu:2~N/A~N/A~0:00~5:00~1797524588~0:0~acct~Priority~/home/u/t~/home/u/t/slurm-%j.out~range~",
+        ]);
+        assert_eq!(odd, 0);
+        let [first, second, range] = &jobs[..] else {
+            panic!("{jobs:?}")
+        };
+        assert!(first.held() && !range.held());
+        assert_eq!(range.gpus, Some(8));
+        let limits: Submit = toml::from_str("max_gpus = 3\nmax_hours = 30").unwrap();
+        let both = beyond(&limits, "126", &[first, second]).unwrap();
+        assert!(both.contains("4 GPUs"), "{both}");
+        let limits: Submit = toml::from_str("max_gpus = 4\nmax_hours = 4").unwrap();
+        let long = beyond(&limits, "126", &[first, second]).unwrap();
+        assert!(long.contains("time limit"), "{long}");
     }
 
     #[test]

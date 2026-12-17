@@ -22,7 +22,7 @@ squeue)
 	for id in $(ls | grep '^[0-9]*$'); do
 		[ ! -e "$id.gone" ] || continue
 		row "$id"
-		printf '%s\037' "$id" N/A "$id" "$state" gpu 1 2 "$tres" N/A N/A N/A 0:05 "$limit" 1797000000 "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
+		printf '%s\037' "$id" N/A "$id" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" 1797000000 "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
 		echo
 	done
 	printf 'broken\nname\n'

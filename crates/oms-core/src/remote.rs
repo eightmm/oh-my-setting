@@ -951,7 +951,6 @@ async fn outlast(
     let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
         return Ok(());
     };
-    on(Event::Note(format!("the end of {file}")));
     let vars = [
         ("DO", "tail"),
         ("PROJECT", &*record.place),
@@ -960,7 +959,11 @@ async fn outlast(
         ("MOST", "8000"),
     ];
     // The result is known; the output is an extra.
+    let mut named = false;
     let mut bytes = |b: &[u8]| {
+        if !std::mem::replace(&mut named, true) {
+            on(Event::Note(format!("the end of {file}")));
+        }
         on(Event::Output(b));
         true
     };

@@ -74,14 +74,13 @@ that. It never starts it again, here or on another machine.
 
 ## Slurm
 
-A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its options
+This needs Slurm 20.02 or newer. A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its options
 (`#SBATCH` lines too), compares it with `[machines.NAME.submit]`, and then releases it. One
 over a limit is cancelled before it starts, with the reason. That, and a job that
 `--clusters` sent to another cluster, is all OMS cancels without being asked; a job that
 somebody has released meanwhile is left alone. If nobody can check it, a job stays on hold
 and `attach` checks again. The same command on the same code is not submitted twice while
-the first one waits or runs, unless you add `--again`. Of a heterogeneous job (`:` between
-its parts) only the first part is compared, so do not submit those this way.
+the first one waits or runs, unless you add `--again`.
 
 These limits stop mistakes. They are no wall: whoever may run commands as you can run
 `sbatch` as well. `on` without `--submit` refuses commands that name `sbatch`, `srun` or

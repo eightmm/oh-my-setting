@@ -207,8 +207,8 @@ fields() {
 	printf '%s' "${all%,}"
 }
 queue() {
-	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID State \
-		Partition NumNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
+	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
+		Partition NumNodes MaxNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
 		TimeLimit SubmitTime exit_code Account Reason WorkDir StdOut Name)")
 	code=$?
 	say queue
@@ -279,7 +279,7 @@ submit)
 		# The controller may have taken a job although its answer came too late.
 		case "$code $words" in
 		124\ * | *"timed out"*) say lost ;;
-		*) refuse "$words(exit code $code)" ;;
+		*) refuse "${words# }(exit code $code)" ;;
 		esac
 		;;
 	*)
@@ -324,6 +324,7 @@ state)
 	;;
 tail)
 	found
+	[ -e "$FILE" ] || no "there is no $FILE"
 	say file
 	tail -c "$MOST" -- "$FILE" 2>&1
 	say end $?
