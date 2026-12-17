@@ -17,7 +17,10 @@ use serde::Serialize;
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, LazyLock, Mutex, MutexGuard},
+    sync::{
+        Arc, LazyLock, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -57,6 +60,7 @@ pub struct Manager {
     /// How often an identical request already failed in this process.
     repeats: Mutex<HashMap<String, u32>>,
     notices: Option<mpsc::Sender<Notice>>,
+    closing: AtomicBool,
 }
 
 #[derive(Debug, Serialize)]
@@ -93,6 +97,7 @@ impl Manager {
             health: Mutex::default(),
             repeats: Mutex::default(),
             notices,
+            closing: AtomicBool::new(false),
         }))
     }
 
@@ -466,6 +471,12 @@ impl Manager {
         let finish = |mut run: RunRecord, status, error| {
             run.status = status;
             run.error = error;
+            if let Some(e) = run.error.as_mut()
+                && e.kind == FailureKind::Cancelled
+                && self.closing.load(Ordering::Relaxed)
+            {
+                e.message = "its session ended".into();
+            }
             run.finished_at = Some(crate::now());
             run.activity = None;
             run
@@ -706,6 +717,15 @@ impl Manager {
                 prompt.push_str(&format!(" Also left out: {names}."));
             }
         }
+        if call.kind == Kind::Agy && mode == Mode::ReadOnly {
+            // Not every model of agy has a tool that lists files, and the shell
+            // is refused. One then reported that a file did not exist.
+            let files = workspace::files(Path::new(&call.req.cwd)).await;
+            prompt.push_str(
+                "\n\nShell commands are refused in this run. Open files with your file tools",
+            );
+            prompt.push_str(&files.map_or(".".into(), |list| format!("; these exist:\n{list}")));
+        }
         let command = call.kind.command(&Job {
             program: call.program,
             prompt: &prompt,
@@ -892,6 +912,7 @@ impl Manager {
 
     /// Stops every run of this process and waits until they are settled.
     pub async fn shutdown(&self) {
+        self.closing.store(true, Ordering::Relaxed);
         let pending: Vec<_> = lock(&self.live)
             .values()
             .map(|l| {

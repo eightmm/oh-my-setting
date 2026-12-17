@@ -86,6 +86,19 @@ pub async fn root(cwd: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(out.trim_end()))
 }
 
+/// The files below a directory that Git does not ignore, one per line, cut where
+/// the list gets long. None outside a repository.
+pub async fn files(cwd: &Path) -> Option<String> {
+    let args = ["ls-files", "--cached", "--others", "--exclude-standard"];
+    let all = git(cwd, &args, &[]).await.ok()?;
+    let shown: String = all.split_inclusive('\n').take(300).collect();
+    let mut shown = crate::scrub::head(&shown, 8 * 1024).to_string();
+    if shown.len() < all.len() {
+        shown.push_str("\n[more files are not listed]\n");
+    }
+    Some(shown)
+}
+
 /// The change under review, for a reviewer that has no shell: what is not
 /// committed, everything since a commit or branch, or `A..B`.
 pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {

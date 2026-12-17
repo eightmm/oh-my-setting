@@ -220,6 +220,11 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         .try_run("x", json!({"provider": "pi", "mode": "write"}))
         .unwrap_err();
     assert_eq!(denied["data"]["kind"], "permission_denied");
+    // A model without a listing tool still has to find its way.
+    c.finish("look again", json!({"provider": "agy"}));
+    assert!(
+        rig.read("task.agy").contains("these exist:") && rig.read("task.agy").contains("a.txt")
+    );
 }
 
 #[test]
@@ -520,6 +525,7 @@ fn closing_the_client_stops_its_workers() {
     drop(c);
     assert!(!alive(&rig.read("grandchild")) && !alive(&rig.read("detached")));
     let runs = rig.json(&["agents"]);
+    assert_eq!(runs[0]["error"]["message"], "its session ended");
     assert_eq!(
         (&runs[0]["id"], &runs[0]["status"]),
         (&json!(id), &json!("cancelled"))

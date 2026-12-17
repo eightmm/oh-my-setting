@@ -58,4 +58,4 @@ end of the plan if the account could pay beyond it. That is a safety margin, not
 a guarantee: [Providers](docs/providers.md) says what each CLI allows, and how to
 be stricter.
 
-More: [architecture](docs/architecture.md) · [development](docs/development.md)
+More: [architecture](docs/architecture.md) · [evaluation](docs/evaluation.md) · [development](docs/development.md)

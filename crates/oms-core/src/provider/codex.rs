@@ -176,3 +176,20 @@ async fn account(p: &Probe<'_>) -> Result<[Value; 2]> {
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_rerouted_model_is_the_one_that_served() {
+        let row = json!({"type": "item.completed", "item": {"type": "error",
+            "message": "model rerouted: gpt-9-astra -> gpt-9-sol (HighRiskCyberActivity)"}});
+        let found = events(&row);
+        assert!(
+            matches!(&found[..], [Event::Served(m)] if m == "gpt-9-sol"),
+            "{found:?}"
+        );
+    }
+}
