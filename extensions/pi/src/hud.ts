@@ -46,7 +46,7 @@ export class Hud {
 	private git: { timer?: NodeJS.Timeout; busy: boolean; again: boolean; next: number } = { busy: false, again: false, next: 0 };
 	/** The commit, branch and distance to the upstream that GitHub was last asked about. */
 	/** What GitHub was asked about last, and how often. */
-	private hosted: { at?: string; ahead?: number | null; turn: number; timer?: NodeJS.Timeout } = { turn: 0 };
+	private hosted: { at?: string; ahead?: number | null; turn: number; asking?: boolean; timer?: NodeJS.Timeout } = { turn: 0 };
 	/** Failures from before this time were there when the user last spoke. */
 	private asked = 0;
 	private resizing: NodeJS.Timeout | undefined;
@@ -284,11 +284,15 @@ export class Hud {
 	/** Asks GitHub; it asks again by itself only while checks are due. */
 	private async remote(refresh: boolean): Promise<void> {
 		const { ctx, hosted } = this;
-		if (!ctx) return;
+		// A question for news gives a better answer than the one kept, if a later one.
+		if (!ctx || (hosted.asking && !refresh)) return;
 		const turn = ++hosted.turn;
+		hosted.asking = true;
 		const reply = await this.host.core.call("github.status", { cwd: ctx.cwd, refresh }).catch(() => undefined);
 		// It answers for a commit that is not here any more, or a newer question is under way.
-		if (this.hosted !== hosted || hosted.turn !== turn || !reply) return;
+		if (hosted.turn !== turn) return;
+		hosted.asking = false;
+		if (this.hosted !== hosted || !reply) return;
 		this.view.hosted = reply.reading?.value;
 		clearTimeout(hosted.timer);
 		if (reply.again_secs) hosted.timer = setTimeout(() => void this.remote(false), reply.again_secs * 1000).unref();
