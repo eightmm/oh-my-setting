@@ -673,6 +673,8 @@ fn a_login_that_became_a_key_since_the_last_look_is_not_used() {
         r#"{"id":2,"result":{"account":{"type":"chatgpt","planType":"pro"}}}"#,
     );
     rig.config("[limits]\nmax_parallel_workers = 1\n");
+    // A key reading is shared for 15 s only; this session starts later than that.
+    let _ = fs::remove_dir_all(rig.home.join(".local/state/oms-v2/cache"));
     let mut c = rig.serve();
     let held = c.run("FAKE=gate", json!({"provider": "claude"}));
     crate::rig::eventually("claude works", || rig.model_calls().len() == 1);
@@ -857,4 +859,43 @@ fn only_the_v2_namespace_is_written() {
         .collect();
     assert_eq!(state.len(), 2);
     assert_eq!(rig.git(&["status", "--porcelain"]), "");
+}
+
+/// Starts of provider CLIs so far; no run was made, so every line is a probe.
+fn probes(rig: &Rig) -> usize {
+    rig.read("calls").lines().count()
+}
+
+/// Every core asks at once for the providers; returns the starts it took.
+fn ask_together(rig: &Rig, cores: &mut [crate::rig::Client], refresh: bool) -> usize {
+    let before = probes(rig);
+    let ids: Vec<_> = (cores.iter_mut())
+        .map(|c| c.send("providers.list", json!({"refresh": refresh})))
+        .collect();
+    for (c, id) in cores.iter_mut().zip(ids) {
+        c.reply(json!(id));
+    }
+    probes(rig) - before
+}
+
+#[test]
+fn sessions_share_what_one_of_them_read_about_the_providers() {
+    let alone = Rig::new();
+    let one = ask_together(&alone, &mut [alone.serve()], false);
+    assert!(one > 0);
+
+    let rig = Rig::new();
+    let mut cores: Vec<_> = (0..4).map(|_| rig.serve()).collect();
+    let at_once = ask_together(&rig, &mut cores, false);
+    assert_eq!(at_once, one, "four sessions cost what one costs");
+    // Within the freshness time nothing is started again, by anyone.
+    assert_eq!(ask_together(&rig, &mut cores, false), 0);
+    // `refresh` asks at once; a reading begun before the question does not answer it,
+    // so the cores that ask a moment apart may each cause a probe, but not all of them.
+    let asked = ask_together(&rig, &mut cores, true);
+    assert!((one..one * 3).contains(&asked), "{asked}");
+    // A session with other billing settings is not given the reading of these.
+    rig.config("[billing]\nallow_credit_overage = true\n");
+    let mut other = [rig.serve()];
+    assert!(ask_together(&rig, &mut other, false) > 0);
 }

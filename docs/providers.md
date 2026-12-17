@@ -65,6 +65,22 @@ settings rule that out. With `strict_no_overage = true` OMS runs nothing unless
 the provider shows a current quota and credits that are off; that refuses Pi,
 Kiro and any account that holds credits.
 
+**How long a reading lives.** A login, its plan limits and its models are read by
+starting the provider's CLI. A session keeps a reading for 5 minutes (15 seconds when
+billing is unclear), forgets it when a run of that provider ends, and reads again at
+once for `refresh` (`oms-v2 status`; Pi's own panels do not send it) and before a run starts. The limits' reset time is
+checked against the clock at every look. Sessions of one user share the readings of a
+settled subscription login (`cache/`, private files): one of them starts the CLI, the
+others take its answer for at most 5 minutes, so more sessions start no more CLIs. A
+reading is shared only with a session with the same login, program (path, size, build
+time), configuration directory, billing settings and `oms-v2` version; a login with a key
+or any credential in the environment is never shared. Missing, metered or unclear logins
+are shared for 15 seconds only. A run still reads fresh before it starts, so billing
+checks are as strict as without sharing; what sharing can show is the state of up to
+5 minutes ago, also after a new login or logout in another terminal. Commands such as
+`oms-v2 status` do not share. The file holds what `providers.list` shows, without
+notes that contain an address.
+
 ### Paid runs
 
 An account in the config is not consent to spend money on a run. Who pays is

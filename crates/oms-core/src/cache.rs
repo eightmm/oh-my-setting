@@ -36,6 +36,10 @@ impl<T> Reading<T> {
         let wait = FIRST_RETRY << self.failures.saturating_sub(1).min(6);
         wait.min(LAST_RETRY) - (now - self.tried_at)
     }
+    /// How long ago the attempt that gave `value` began.
+    pub fn tried_ago(&self) -> Duration {
+        Duration::from_millis((millis() - self.tried_at).max(0) as u64)
+    }
     /// Seconds until a failed read is worth another try.
     pub fn retry_secs(&self) -> Option<i64> {
         let failed = self.error.is_some() && self.failures > 0;

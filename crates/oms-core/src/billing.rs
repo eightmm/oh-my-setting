@@ -104,6 +104,44 @@ pub fn worker_env(
     env
 }
 
+/// What a probe's answer depends on, to key a reading kept for every session of this
+/// user: the login, the program and its build, the CLI's directories and the
+/// settings that shape the answer. None where a credential is in play, or no
+/// program is: such a probe is never kept or shared.
+pub fn probe_key(cfg: &Config, login: &Login) -> Option<String> {
+    let program = login.kind.find(cfg)?;
+    let built = std::fs::metadata(&program).ok()?;
+    let mut parts = vec![
+        env!("CARGO_PKG_VERSION").into(),
+        format!(
+            "{} {:?} {} {:?}",
+            login.id,
+            program,
+            built.len(),
+            built.modified()
+        ),
+        serde_json::to_string(&(&cfg.billing, &cfg.pass_env, &login.account)).ok()?,
+        serde_json::to_string(&cfg.provider(login.kind.id())).ok()?,
+    ];
+    let env = worker_env(cfg, login, crate::process::own_env().into_iter());
+    let volatile = [
+        "PATH",
+        "TERM",
+        "COLORTERM",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "TMPDIR",
+    ];
+    for (name, value) in env.iter().filter(|(n, _)| !volatile.contains(&n.as_str())) {
+        let upper = name.to_uppercase();
+        let secret = ["KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CRED"];
+        if metered(name) || name == CLAUDE_TOKEN || secret.iter().any(|w| upper.contains(w)) {
+            return None;
+        }
+        parts.push(format!("{name}={value}"));
+    }
+    (login.account.key_env.is_none()).then(|| parts.join("\0"))
+}
+
 const CLAUDE_TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 fn is_account_key(cfg: &Config, name: &str) -> bool {
