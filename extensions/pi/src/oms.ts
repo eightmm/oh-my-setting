@@ -423,7 +423,8 @@ export default function oms(pi: ExtensionAPI): void {
 		if (usage) void loadUsage();
 		try {
 			const found = await advisor.settle(look(ctx));
-			if (found?.run) await advise(ctx, found.base);
+			// Starting can take seconds of probing; Pi need not wait for it.
+			if (found?.run) void advise(ctx, found.base).catch(troubled(ctx));
 			else if (found) ctx.ui.notify(`Worth a review: ${found.why}. /oms advisor now asks another model.`, "info");
 		} catch (error) {
 			troubled(ctx)(error as Error);

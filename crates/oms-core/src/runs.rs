@@ -244,7 +244,10 @@ impl Manager {
         for id in ids {
             let kind = Kind::parse(id).ok_or_else(|| {
                 let known = Kind::ALL.map(Kind::id).join(", ");
-                Failure::invalid(format!("unknown provider `{id}`; use one of {known}"))
+                Failure::invalid(format!(
+                    "unknown provider `{id}`; use one of {known}. A login inside Pi is provider \
+                     `pi` with a model like `openai-codex/gpt-6-sol`"
+                ))
             })?;
             wanted.push(kind);
         }

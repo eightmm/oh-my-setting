@@ -196,9 +196,12 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
             "--sandbox read-only",
             "--ignore-user-config",
             "--ignore-rules",
+            "features.apps=false",
+            "features.plugins=false",
+            "features.hooks=false",
         ],
     );
-    has(1, &["--sandbox workspace-write"]);
+    has(1, &["--sandbox workspace-write", "features.apps=false"]);
     has(
         2,
         &[

@@ -177,8 +177,8 @@ run("the advisor looks at what a turn changed, however it was changed", async (r
 	assert.match(r.notes.at(-1) ?? "", /Worth a review: 31 lines.*advisor now/);
 	assert.equal(r.calls().length, 3);
 	await r.command("advisor now");
-	await until("the end of it", () => r.status.at(-1) === undefined && r.calls().length === 4);
-	assert.match(sent(), /more FAKE=clean/);
+	await until("the end of it", () => /more FAKE=clean/.test(sent()) && r.status.at(-1) === undefined);
+	assert.equal(r.calls().length, 4);
 	assert.equal(r.messages.length, 3, "nothing to say, nothing said");
 
 	await r.command("advisor always");

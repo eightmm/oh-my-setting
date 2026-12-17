@@ -9,7 +9,8 @@ unless noted: they show that a path works, not how often a model is right.
 Three ways to run another model from Pi were compared. Before measuring, the
 condition for replacing the Rust workers was: official access to the Claude and
 Google plans, the same refusal of paid use, and start-up or memory at least 30%
-better.
+better. The first two follow from terms and code, not from a benchmark. Only the two
+middle columns were run; "Both" is reasoning.
 
 | | OMS workers (kept) | Pi children | Both |
 |---|---|---|---|
@@ -22,15 +23,14 @@ better.
 | Extra code and packages | none | `pi-subagents` 0.90.0: 5 packages, 11 MB, MIT | an adapter on top |
 | Until the CLI's first event (n = 3) | claude 76 ms, codex 165 ms | 157 ms | |
 | What OMS adds to a run (n = 10) | 69 ms (read), 135 ms (write) | | |
-| Peak memory, main and worker (n = 1) | 196 MB with claude | 254 MB with a Pi child | |
+| Same review by gpt-6.2-sol in Pi (n = 1) | 26 s, 237 MB with the main Pi | 31 s, 254 MB | |
 
-Pi children failed the first two conditions and were neither 30% faster to start
-nor lighter, so the Rust
-workers stay. A Pi child is still available as the worker `pi`, under the same
-rules as the others, and no second runner or second list of agents is needed. The
+Pi children failed the first two conditions, and time and memory were about the
+same, so the Rust workers stay. A Pi child is still available as the worker `pi`, under the
+same rules as the others, and no second runner or second list of agents is needed. The
 children were measured with the example extension that ships with Pi.
 
-## The same review, four ways
+## The same review, five ways
 
 The file had one planted defect: a Lennard-Jones formula that did not match its
 docstring.
@@ -40,6 +40,7 @@ docstring.
 | gpt-6-luna alone | no | 10 s | 2,231 |
 | gpt-6.2-sol alone | yes | 19 s | 2,285 |
 | gpt-6-luna, OMS worker claude sonnet | yes | 21 s | 3,007 |
+| gpt-6-luna, OMS worker pi gpt-6.2-sol | yes | 26 s | 2,242 |
 | gpt-6-luna, Pi child gpt-6.2-sol | yes | 31 s | 2,173 |
 
 A stronger single model did as well as two models, in less time. Another agent
@@ -56,11 +57,17 @@ when there is other work to do meanwhile. The tool text says so.
 | D. Both at once, then fix and test | run twice, 35 and 29 s; the main model fixed the confirmed defect and rejected remarks without proof |
 | E. claude missing, API keys set | a named claude is refused; otherwise codex ran on its plan, with the reason |
 | F. Pi killed during a run, then resumed | the worker was stopped, nothing was left, the finished result was read again |
-| G. Pi as a worker, model and effort named | ran as asked, findings parsed; `minimal`, which the model lacks, was refused |
+| G. Pi as a worker, model and effort named | ran as asked, but gpt-6-luna at medium effort missed the planted defect; `minimal`, which it lacks, was refused |
 | Cancel | 0.06 s, nothing left |
 | Advisor `smart` | noticed a file made through `bash` and found a wrong sign in it; the main model checked and fixed it |
 
-They also showed faults that tests had not, now fixed: the main model kept
+OMS adds 422 tokens to each request of the main model (1,190 to 1,612, one pair of
+runs).
+
+They also showed faults that tests had not, now fixed. The worst: codex starts the
+user's plugins and ChatGPT apps even without the user's config, so a read-only
+worker had tools for mail, GitHub and Slack. Closing them also took a worker from
+about 1,500 to 170 MB and a request from 17,800 to 11,900 tokens. Then: the main model kept
 asking for a result that was still being made (four calls, two after the fix); a read-only agy, refused a `find`,
 said the files did not exist; and `/new` switched the advisor off silently.
 
@@ -74,7 +81,6 @@ Fake provider CLIs, release build, n = 10 unless noted.
 | Cancel until settled (n = 5) | 53 ms, at most 57 |
 | 12 workers of 1 s from 4 sessions (n = 1) | 6 at once, 2.5 s, 12 finished once |
 | Peak memory of a core | 7 MB |
-| OMS in the main model's context | 422 tokens per request |
 | Comparing files for the advisor | 16 to 43 ms here; 17 to 350 ms with 1,144 files |
 
 ## Which test covers what
@@ -99,8 +105,30 @@ the start); M08, `pi` beside another CLI (same path as any two workers). Not
 applicable: M07, since a worker never inherits the main model, and U06, since there
 is one way to run agents.
 
+## The ten tasks
+
+A is Pi alone, B with OMS workers, C with Pi children. D, both, was not built.
+
+| | A | B | C |
+|---|---|---|---|
+| 1. Small edit | done, 7 s | done, 8 s, no worker | not run |
+| 2. Rust CLI change and test | not run | not run | not run |
+| 3. Independent review | – | defect found | defect found, same vendor only |
+| 4. Large Rust or CUDA repository | not run | not run | not run |
+| 5. Numerical check | small model missed it, large found it | found | found |
+| 6. Parallel investigation | – | two agents beside the main model | not run |
+| 7. Conflicting opinions | – | main model checked each remark in the code | not run |
+| 8. Spent plan, fallback | – | with fake CLIs; live only for a missing CLI | no such rule |
+| 9. Cancel and recover | – | live | not run |
+| 10. Several projects | – | with fake CLIs, 4 sessions | not run |
+
+No paid fallback happened in any run. Success and selection rates, duplicate
+delegations and quota per task are unknown: one or two runs each say nothing about
+them.
+
 ## Not measured
 
-Gemini models and Google AI Ultra in Pi, crossing a real plan limit, a large
-Rust or CUDA repository, real work in several projects at once, and success
-rates over many tasks.
+Gemini models (their allowance was spent) and Google AI Ultra in Pi (no login),
+crossing a real plan limit, `useG1Credits: false` at 100%, a model rerouted by
+codex (its notice is parsed from a made-up example), the Hub over SSH, a large
+repository, real work in several projects at once, and rates over many tasks.

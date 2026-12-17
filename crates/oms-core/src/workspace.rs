@@ -91,9 +91,12 @@ pub async fn root(cwd: &Path) -> Option<PathBuf> {
 pub async fn files(cwd: &Path) -> Option<String> {
     let args = ["ls-files", "--cached", "--others", "--exclude-standard"];
     let all = git(cwd, &args, &[]).await.ok()?;
-    let shown: String = all.split_inclusive('\n').take(300).collect();
+    let gone = git(cwd, &["ls-files", "--deleted"], &[]).await.ok()?;
+    let gone: std::collections::HashSet<&str> = gone.lines().collect();
+    let all: Vec<&str> = all.lines().filter(|file| !gone.contains(file)).collect();
+    let shown = all[..all.len().min(300)].join("\n") + "\n";
     let mut shown = crate::scrub::head(&shown, 8 * 1024).to_string();
-    if shown.len() < all.len() {
+    if shown.lines().count() < all.len() {
         shown.push_str("\n[more files are not listed]\n");
     }
     Some(shown)
@@ -618,6 +621,8 @@ mod tests {
         assert_eq!(after.files[0].added, None);
         let range = format!("{before}..{}", after.tree.unwrap());
         std::fs::write(repo.join("later"), "not part of it").unwrap();
+        sh(&repo, "rm new");
+        assert_eq!(files(&repo).await.unwrap(), "bin\nlater\nold\nstaged\n");
         let text = diff(&repo, Some(&range)).await.unwrap().unwrap();
         assert!(text.contains("+x") && text.contains("-mine"), "{text}");
         assert!(
