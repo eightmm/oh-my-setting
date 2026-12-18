@@ -35,6 +35,8 @@ export class Hub implements Component {
 	private selected: string | undefined;
 	private pages: Partial<Record<Tab, string>> = {};
 	private message = "Loading…";
+	/** The first e of two that end the goal. */
+	private ending = false;
 	/** The last error, shown until the next key. */
 	private problem: string | undefined;
 	/** An opened report, transcript or diff; `offset` is set while it follows a run. */
@@ -240,6 +242,8 @@ export class Hub implements Component {
 
 	handleInput(data: string): void {
 		this.problem = this.said = undefined;
+		const ending = this.ending;
+		this.ending = false;
 		const key = (...ids: Parameters<typeof matchesKey>[1][]) => ids.some((id) => matchesKey(data, id));
 		if (this.asking) {
 			const { run, apply } = this.asking;
@@ -278,7 +282,13 @@ export class Hub implements Component {
 			this.act(this.open("report"));
 		} else if (key("g", "e") && this.tab === "agents" && !this.reader && this.host.goal?.line()) {
 			const { goal } = this.host;
-			this.act(key("g") ? goal.toggle() : goal.stop());
+			// Ending takes a second e, as applying takes a second key.
+			if (key("g")) this.act(goal.toggle());
+			else if (ending) this.act(goal.stop());
+			else {
+				this.ending = true;
+				this.said = "Press e again to end the goal.";
+			}
 		} else if (key("t") && this.tab === "agents") {
 			this.act(this.open("transcript"));
 		} else if (key("x") && this.tab === "agents") {

@@ -18,7 +18,7 @@ const MANY = 40;
 
 /** Tools that change no file of the user. Any other one may, a shell above all; of the language servers' only these. */
 const HARMLESS =
-	/^(read|grep|find|ls|tool_search|oms_(agents|status|changes|handoff|machines)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
+	/^(read|grep|find|ls|tool_search|oms_(agents|status|changes|handoff|machines|goal)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
 
 export function changes(pi: ExtensionAPI, core: Core) {
 	/** The state before the part of the turn that is not recorded yet; null when there is no repository. */

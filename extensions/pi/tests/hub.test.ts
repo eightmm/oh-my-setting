@@ -371,6 +371,9 @@ test("the goal of the session is shown above the runs, and g and e pause and end
 	await h.settle();
 	assert.match(h.text(), /\n goal tests pass · turn 3\/20 · active {2}g pause\/resume · e end\n\n › ✓ review/);
 	await h.press("g", "e");
+	assert.deepEqual(did, ["toggle"]);
+	assert.match(h.text(), /Press e again to end the goal\./);
+	await h.press("e");
 	assert.deepEqual(did, ["toggle", "stop"]);
 	line = undefined;
 	await h.press("g");

@@ -110,6 +110,35 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	}
 });
 
+test("in the real Pi a goal the model starts goes on by itself until its criteria are ticked", async () => {
+	const r = rig();
+	const goal = (args: object): Call => ["oms_goal", args];
+	const tick = (item: number): Call => goal({ action: "update", item, evidence: `part ${item} done` });
+	const turns: Record<number, Call[]> = {
+		1: [["tool_search", { query: "persistent" }]],
+		2: [goal({ action: "start", objective: "two parts", criteria: ["part one", "part two"] })],
+		4: [tick(1), tick(2)],
+	};
+	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? `turn ${turn}`);
+	const session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+	try {
+		session.send({ id: "1", type: "prompt", message: "do both parts, keep going until they are done" });
+		await until("the end of the goal", () => requests.some((request) => JSON.stringify(request.messages.at(-1)).includes("goal met")));
+		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
+		const last = (request: Request) => JSON.stringify(request.messages.at(-1));
+		// The goal is declared as long as it runs, and goes on with a message of its own.
+		assert.match(last(requests[3] as Request), /goal: not met yet; continue toward: two parts\. Turn 2 of at most 20\. Criteria left: part one; part two/);
+		assert.ok(names(requests[3] as Request).includes("oms_goal"));
+		assert.match(last(requests[5] as Request), /goal met: two parts\. Tell the user what was done/);
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.equal(requests.length, 6, "nothing goes on after it was met");
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("a handoff opens a new session on the chosen model and its agents follow", async () => {
 	const r = rig();
 	/** What the model calls when the last message says so. */

@@ -95,14 +95,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		host.changed();
 	};
 	async function update(op: GoalOp): Promise<Methods["goal.update"][1]> {
-		try {
-			const reply = await core.call("goal.update", { session: session(), ...op });
-			show(reply.goal);
-			return reply;
-		} catch (error) {
-			if (/unknown method/.test((error as Error).message)) throw new Error("This OMS core is older than its extension; /reload once its agents have ended.");
-			throw error;
-		}
+		const reply = await core.call("goal.update", { session: session(), ...op });
+		show(reply.goal);
+		return reply;
 	}
 	const say = (content: string, turn: boolean) =>
 		pi.sendMessage({ customType: "oms-goal", content: format.clean(content), display: true, details: { goal } }, { triggerTurn: turn });
@@ -191,8 +186,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		}
 		// Another turn, or a change to the goal, while it was checked.
 		if (turn !== mine || goal?.started_at !== g.started_at || goal.state !== "active" || !ctx.isIdle()) return show(goal);
-		// The same failure twice is the same result and the same end of the output.
-		const signature = `${said}\n${checked?.summary.slice(-500) ?? ""}`;
+		// The same failure twice is the same result and the same end of the output, timings aside.
+		const signature = `${said}\n${checked?.summary.slice(-500) ?? ""}`.replace(/\d+/g, "#");
 		const { goal: next, next: what } = await update({ op: "settle", tools: turnTools, tokens: turnTokens, continued, met, said, signature });
 		if (!next) return;
 		const last = next.checks.at(-1)?.said;
@@ -217,9 +212,6 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			clearTimeout(timer);
 			note = undefined;
 		}
-		// An ended goal stays in view until the user asks for something else.
-		const ended = goal?.state === "met" || goal?.state === "stopped";
-		if (event.messageType !== "custom" && ended) void update({ op: "clear" }).catch(() => show(undefined));
 	});
 	pi.on("tool_execution_start", () => {
 		turnTools++;
@@ -259,6 +251,12 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			const { action, objective, check, criteria, stop_when, turns, hours, tokens, workers, item, evidence, run, note: words } = params;
 			if (action === "start") {
 				if (!objective) throw new Error("Give the objective.");
+				// It runs after every turn as a background command would, so only where those run.
+				const bash = pi.getAllTools().find((tool) => tool.name === "bash");
+				const background = (bash?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties?.background;
+				if (check && check.trim().toLowerCase() !== "ci" && !(background && pi.getActiveTools().includes("bash"))) {
+					throw new Error("A check command needs OMS's background bash, which is off here (another extension provides bash, or bash = false); give criteria, or check ci.");
+				}
 				const checked = check?.trim().toLowerCase() === "ci" ? { ci: true } : check ? { check } : {};
 				const limits = { ...(turns ? { turns } : {}), ...(hours ? { hours } : {}), ...(tokens ? { tokens } : {}), ...(workers ? { workers } : {}) };
 				await update({ op: "start", cwd: ctx.cwd, objective, ...checked, ...(criteria?.length ? { criteria } : {}), ...(stop_when ? { stop_when } : {}), ...limits });
@@ -328,6 +326,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		/** The agent has settled: go on toward the goal, if it is safe to. */
 		async settled(ctx: ExtensionContext, aborted: boolean): Promise<void> {
 			context = ctx;
+			// An ended goal stays for the user's next request, which may resume it, and goes after it.
+			if ((goal?.state === "met" || goal?.state === "stopped") && !continued) return void (await update({ op: "clear" }).catch(() => show(undefined)));
 			if (goal?.state !== "active") return;
 			const mine = turn;
 			try {

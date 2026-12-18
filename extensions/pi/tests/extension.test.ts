@@ -585,7 +585,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	writeFileSync(join(r.repo, "a.txt"), "edited while the handoff was queued\n");
 	await r.emit("agent_settled", { aborted: false });
 	// A goal goes along too.
-	await r.tool("oms_goal", { action: "start", objective: "ship it", check: "true" });
+	await r.tool("oms_goal", { action: "start", objective: "ship it", criteria: ["shipped"] });
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-2");
 		const sendUserMessage = async (text: string) => {
@@ -608,7 +608,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await r.emit("agent_start");
 	await new Promise((next) => setTimeout(next, 600));
 	assert.equal(r.messages.length, 3, "told once");
-	assert.match(body(await r.tool("oms_goal", { action: "status" })), /^goal: ship it\ncheck: true exits 0\nactive/);
+	assert.match(body(await r.tool("oms_goal", { action: "status" })), /^goal: ship it\ncriteria:\n {2}\[ \] 1\. shipped\n[^]*active/);
 	await r.tool("oms_goal", { action: "stop" });
 
 	// The new session has another model than the one that was chosen: nothing is sent.
@@ -944,18 +944,22 @@ async function userTurn(r: Rig, prompt: string, goal: object, end: object = {}):
 }
 
 run("a goal the model started goes on after each turn until its check passes", async (r) => {
+	// Its check runs as a background command, which Pi's print mode has not.
+	r.ctx.mode = "rpc";
 	r.ctx.hasPendingMessages = () => false;
 	const said = () => r.messages.map(({ message }) => message.content as string);
-	const start = { action: "start", objective: "a.txt says done", check: "grep -q done a.txt", turns: 4 };
+	// The check says something new each time; the same failure is still the same.
+	const check = "echo took $$ ms; grep -q done a.txt";
+	const start = { action: "start", objective: "a.txt says done", check, turns: 4 };
 	const started = await userTurn(r, "fix it until a.txt says done", start);
-	assert.match(started, /^goal: a\.txt says done\ncheck: grep -q done a\.txt exits 0\nactive · turn 0\/4\nOMS checks it when this turn has ended and continues if it is not met\.$/);
+	assert.match(started, /^goal: a\.txt says done\ncheck: echo took \$\$ ms; grep -q done a\.txt exits 0\nactive · turn 0\/4\nOMS checks it when this turn has ended and continues if it is not met\.$/);
 	await until("the check", () => said().length === 1);
-	assert.equal(said()[0], "goal: not met yet (grep -q done a.txt: exit 1); continue toward: a.txt says done. Turn 2 of at most 4.");
+	assert.match(said()[0] ?? "", /^goal: not met yet \(echo took \$\$ ms; grep -q done a\.txt: exit 1\); continue toward: a\.txt says done\. Turn 2 of at most 4\.\n[^]*took \d+ ms/);
 	assert.deepEqual(r.messages[0]?.options, { triggerTurn: true });
 	assert.equal(r.messages[0]?.message.customType, "oms-goal");
 	// It survives a reload.
 	await r.replace("reload", "session-1");
-	assert.match(body(await r.tool("oms_goal", { action: "status" })), /\nactive · turn 1\/4\nlast check: grep -q done a\.txt: exit 1\n/);
+	assert.match(body(await r.tool("oms_goal", { action: "status" })), /\nactive · turn 1\/4\nlast check: echo took \$\$ ms; grep -q done a\.txt: exit 1\n/);
 	// Pi retried an error itself: that goes on. A used-up plan pauses it until Pi's error says.
 	await goalTurn(r, 1, { stopReason: "error", errorMessage: "You have hit your ChatGPT usage limit (plus plan). Try again in ~42 min." }, true);
 	await until("the pause", () => r.notes.some((note) => note.startsWith("goal paused")));
@@ -968,7 +972,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	// "Go on": the model resumes it, and after that turn it is checked.
 	await userTurn(r, "go on", { action: "resume" });
 	await until("the check", () => said().length === 2);
-	assert.match(said()[1] ?? "", /^goal: not met yet \(grep -q done a\.txt: exit 1\); continue toward: a\.txt says done\. Turn 4 of at most 4\. The check failed the same way 2 times in a row: try another approach; at 6 the goal stops\.$/);
+	assert.match(said()[1] ?? "", /^goal: not met yet \([^)]*: exit 1\); continue toward: a\.txt says done\. Turn 4 of at most 4\. The check failed the same way 2 times in a row: try another approach; at 6 the goal stops\.\n/);
 	// A stopped turn pauses it too.
 	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
 	await r.emit("agent_settled", { aborted: true });
@@ -976,7 +980,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	writeFileSync(join(r.repo, "a.txt"), "done\n");
 	await userTurn(r, "go on", { action: "resume" });
 	await until("the end", () => said().some((text) => text.startsWith("goal met")));
-	assert.equal(said().at(-1), "goal met: a.txt says done (grep -q done a.txt: exit 0). Tell the user what was done and how it was verified.");
+	assert.equal(said().at(-1), "goal met: a.txt says done (echo took $$ ms; grep -q done a.txt: exit 0). Tell the user what was done and how it was verified.");
 	// At its limit the model is asked what is left, once; the next request of the user clears it.
 	writeFileSync(join(r.repo, "a.txt"), "hello\n");
 	await userTurn(r, "again", { action: "start", objective: "done again", check: "grep -q done a.txt", turns: 1 });
@@ -986,13 +990,17 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await goalTurn(r, 0);
 	await new Promise((resolve) => setTimeout(resolve, 300));
 	assert.equal(said().length, before);
+	// The user's next request may resume it; after that request it goes.
 	await r.emit("before_agent_start", { prompt: "something else", messageType: "user" });
+	await r.emit("agent_settled", { aborted: false });
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	await assert.rejects(r.tool("oms_goal", { action: "status" }), /This session has no goal/);
 });
 
 run("a goal with criteria takes ticks, a run makes one verified, and the user stops it in words", async (r) => {
 	r.ctx.hasPendingMessages = () => false;
+	// Without OMS's background bash, as in print mode, no check command can run.
+	await assert.rejects(r.tool("oms_goal", { action: "start", objective: "x", check: "true" }), /A check command needs OMS's background bash/);
 	await r.tool("oms_goal", { action: "start", objective: "notes and a review", criteria: ["write the notes", "get a review"] });
 	assert.match(body(await r.tool("oms_goal", { action: "update", item: 1, evidence: "notes.md" })), /\[~\] 1\. write the notes \(claimed: notes\.md\)\n {2}\[ \] 2\. get a review\n/);
 	await assert.rejects(r.tool("oms_goal", { action: "update", item: 2 }), /Give the evidence/);

@@ -125,7 +125,7 @@ them. Switching `tool_search` on also lets the model load the user's own deferre
 tools. The test's limit is now 3,750 characters of `oms_` tools, `tool_search` and their
 rules, for the `tool_search` case only: 3,596 measured, then 3,747 with `verify` of
 `oms_agents` and `oms_goal`'s place in that rule (about 38 tokens; `node tests/context.ts`
-then counts 4,097 characters). `oms_goal` itself, 1,139 characters or about 285 tokens, is
+then counts 4,097 characters). `oms_goal` itself, 1,154 characters or about 289 tokens, is
 declared only while a goal is set. The regrouped text was not tried on a model.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
