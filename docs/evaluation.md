@@ -147,7 +147,9 @@ itself, 1,339 characters or about 335 tokens, is declared only while a goal is s
 `oms_team` ([Groups](architecture.md#groups-of-runs)) then came as a deferred tool too:
 its name in that rule adds 65 characters, about 16 tokens (characters/4), to every
 request; loaded, its declaration adds 2,269 characters. The limit became 3,863, v2's
-3,798 plus these 65, with 3,862 used.
+3,798 plus these 65, with 3,862 used. Naming the run a `verify` checks with its `id`
+(`result, cancel, verify: the run`) added 5, so it is 3,868 with 3,867 used
+(`node tests/context.ts`: 4,221 characters, 1,055 tokens).
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

@@ -796,6 +796,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         paid: None,
         standing: None,
         main_provider: None,
+        of: None,
         session: Some("cli".into()),
     };
     if args.dry_run {

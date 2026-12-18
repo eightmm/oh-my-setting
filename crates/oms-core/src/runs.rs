@@ -740,6 +740,7 @@ impl Manager {
         wanted: &[&str],
         statuses: &[Status],
     ) -> Result<Plan> {
+        let author = req.of.as_deref().and_then(|id| self.get(id).ok());
         let want = Want {
             action: req.action,
             mode: req.mode(),
@@ -748,6 +749,11 @@ impl Manager {
             model: req.model.as_deref(),
             effort: req.effort.as_deref(),
             main_provider: req.main_provider.as_deref(),
+            author: author.as_ref().map(|r| crate::routing::Author {
+                login: r.provider.as_deref().unwrap_or_default(),
+                model: r.served_model.as_deref().or(r.model.as_deref()),
+                vendor: crate::provider::vendor_of(r),
+            }),
             resume: req.continue_run.is_some(),
             paid: req.consent(),
         };
@@ -960,6 +966,28 @@ impl Manager {
             .filter(|p| p.is_dir())
             .ok_or_else(|| Failure::invalid(format!("not a directory: {}", req.cwd)))?;
         req.cwd = cwd.display().to_string();
+        if let Some(of) = &req.of {
+            if req.action != Action::Verify {
+                return Err(Failure::invalid("`of` belongs to a verify"));
+            }
+            let author = self.get(of)?;
+            if matches!(author.action, Action::Job | Action::Remote) {
+                return Err(Failure::invalid(format!(
+                    "run {of} is a command, not a worker's result"
+                )));
+            }
+            if author.status.is_live() {
+                return Err(Failure::invalid(format!(
+                    "run {of} has not ended; check its result once it has"
+                )));
+            }
+            let here = workspace::root(&cwd).await;
+            if here.is_none() || here != workspace::root(Path::new(&author.cwd)).await {
+                return Err(Failure::invalid(format!(
+                    "run {of} worked in another repository"
+                )));
+            }
+        }
         if req.continue_run.is_some() && req.mode() == Mode::Write {
             return Err(Failure::invalid(
                 "a follow-up continues a read-only run only",
@@ -1007,6 +1035,7 @@ impl Manager {
             asked.continue_run,
             asked.base,
             asked.verify,
+            asked.of,
             asked.accounts,
             member.as_ref().map(|m| (&m.group, &m.salt))
         ])
@@ -1230,6 +1259,7 @@ impl Manager {
         Ok(RunRecord {
             session: req.session.clone(),
             owner: self.me.clone(),
+            of: req.of.clone(),
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)
         })
     }
@@ -1399,6 +1429,18 @@ impl Manager {
             });
         }
         // Once more after a wait for a used-up plan to reset.
+        // What a verify is told besides its task: the result it checks and the
+        // project's checks. A follow-up has it already.
+        let mut context = String::new();
+        if req.action == Action::Verify && resume.is_none() {
+            if let Some(author) = req.of.as_deref().and_then(|of| self.get(of).ok()) {
+                context.push_str(&crate::verify::claim(&author));
+            }
+            let found = crate::verify::discover(&self.store, Path::new(&req.cwd)).await;
+            if let Ok(found) = found {
+                context.push_str(&crate::verify::brief(&found, crate::now()));
+            }
+        }
         'admit: loop {
             let permit = tokio::select! {
                 permit = self.slots.acquire() => permit,
@@ -1435,7 +1477,7 @@ impl Manager {
                 Ok(found) => found,
                 Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
             };
-            let prompt = prompt(&req, diff.as_deref(), resume.is_some());
+            let prompt = prompt(&req, diff.as_deref(), resume.is_some()) + &context;
             let total = plan.choices.len();
             let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
             for (at, choice) in plan.choices.iter().enumerate() {
@@ -1581,6 +1623,10 @@ impl Manager {
                     req: &req,
                 };
                 let mut failure = self.execute(call, cancelled.clone()).await.err();
+                if let Some(author) = req.of.as_deref().and_then(|of| self.get(of).ok()) {
+                    let note = crate::verify::independence(&author, &snapshot());
+                    self.update(id, |run| run.route.push(note));
+                }
                 let mut mismatch = false;
                 if let Some(served) = snapshot().served_model {
                     let verdict = served::check(&choice.model.id, &served);
@@ -1702,6 +1748,40 @@ impl Manager {
         }
     }
 
+    /// The files a worker's result left: those its copy started from with its patch
+    /// put on them, for a verify of it. None for a result without a patch.
+    async fn files_of(&self, of: &str, at: &Path) -> Result<Option<workspace::Base>> {
+        let author = self.get(of)?;
+        let Some(patch) = author.patch.as_deref() else {
+            return Ok(None);
+        };
+        let gone = || {
+            Failure::invalid(format!(
+                "the files run {of} started from are no longer kept"
+            ))
+        };
+        let commit = self.store.base(of).ok_or_else(gone)?;
+        let repo = author
+            .root
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .ok_or_else(gone)?;
+        let base = workspace::Base {
+            commit: commit.trim().to_string(),
+            skipped: Vec::new(),
+        };
+        let (index, out) = (at.with_extension("of-index"), at.with_extension("of.patch"));
+        let stacked = base.stack(&repo, &[Path::new(patch)], &index, &out).await;
+        let _ = std::fs::remove_file(&out);
+        match stacked.map_err(|_| gone())? {
+            (files, misfits) if misfits.iter().all(Option::is_none) => Ok(Some(files)),
+            (_, misfits) => Err(Failure::invalid(format!(
+                "the patch of run {of} does not fit the files it started from: {}",
+                misfits.into_iter().flatten().collect::<Vec<_>>().join("; ")
+            ))),
+        }
+    }
+
     /// A place for one worker, among all and for its login.
     fn take_slots(&self, name: &str) -> Result<Option<[std::fs::File; 2]>> {
         let limits = &self.cfg.limits;
@@ -1719,7 +1799,10 @@ impl Manager {
                 let at = self.store.worktree(call.id);
                 let mut stop = cancelled.clone();
                 let from = Path::new(&call.req.cwd);
-                let base = lock(&self.live).get(call.id).and_then(|l| l.from.clone());
+                let mut base = lock(&self.live).get(call.id).and_then(|l| l.from.clone());
+                if let Some(of) = call.req.of.as_deref().filter(|_| base.is_none()) {
+                    base = self.files_of(of, &at).await?;
+                }
                 let made = tokio::select! {
                     copy = Checkout::create(from, &at, base.as_ref()) => Some(copy?),
                     _ = stop.wait_for(|stop| *stop) => None,

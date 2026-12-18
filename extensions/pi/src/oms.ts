@@ -408,7 +408,7 @@ export default function oms(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String({ description: "Goal, paths, constraints, what to report" })),
-			id: Type.Optional(Type.String({ description: "result, cancel: the run; ask, delegate: to follow up" })),
+			id: Type.Optional(Type.String({ description: "result, cancel, verify: the run; ask, delegate: follow up" })),
 			provider: Type.Optional(
 				Type.String({ description: "Omit to let OMS choose, or an account from oms_status; paid only if the user asked" }),
 			),
@@ -445,7 +445,7 @@ export default function oms(pi: ExtensionAPI): void {
 				model,
 				effort,
 				profile,
-				continue_run: id,
+				...(action === "verify" ? { of: id } : { continue_run: id }),
 				base: since,
 				...(write ? { mode: "write" as const, ...(verify ? { verify } : {}) } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),

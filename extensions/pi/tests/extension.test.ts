@@ -180,6 +180,10 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 	assert.notEqual(next.slice(0, 5000), first.slice(0, 5000));
 	const transcript = await r.tool("oms_agents", { action: "result", id: details.run.id, transcript: true });
 	assert.match(body(transcript), /line 3999/);
+	// A verify's id names the run whose result it checks; it follows up nothing.
+	const checked = await r.tool("oms_agents", { action: "verify", task: "FAKE=clean is it so", id: details.run.id });
+	assert.equal(checked.details.run.of, details.run.id);
+	assert.match(checked.details.run.route.join("\n"), new RegExp(`independen[^\n]*${details.run.id}`));
 });
 
 run("commands answer without a TUI", async (r) => {

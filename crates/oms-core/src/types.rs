@@ -252,6 +252,10 @@ pub struct RunRequest {
     /// Provider id of the calling model, so a second opinion can differ from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_provider: Option<String>,
+    /// For a verify: the ended worker run whose result it checks. Routing keeps that
+    /// run's model out and its vendor last, and the copy holds that run's files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
     /// Opaque caller label that links a run to the session that asked for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -473,6 +477,9 @@ pub struct RunRecord {
     /// The group of runs it belongs to: answers to compare, or parts of a batch.
     #[serde(default)]
     pub group: Option<String>,
+    /// The run whose result this verify checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
     /// The `seq` of the last entry in its event log: it grows with each, so a
     /// reader asks for the events only when it changed.
     #[serde(default)]
@@ -528,6 +535,7 @@ impl RunRecord {
             child: None,
             instructions: vec![],
             group: None,
+            of: None,
             seq: 0,
             resume_at: None,
             verified: None,

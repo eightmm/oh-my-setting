@@ -33,7 +33,7 @@ parameters, so that every provider's models can fill them in.
 
 | Tool | Actions | Declared |
 |---|---|---|
-| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
+| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along; for `verify` it names the run whose result is checked); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
 | `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `recap`, `checks`, `models`, `context`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
@@ -119,6 +119,22 @@ Agent Hub asks once more before applying it. A Claude worker can take
 an instruction at once, because its stdin stays open until its final event. One
 that arrives after the last answer gets a turn of its own, and the report keeps
 both answers.
+
+A `verify` may name with `of` an ended worker run in the same repository whose result
+it checks: independent verification, the result checked by another than its author. The
+author is the account and the model that run served. Routing never gives the check to that
+account with that model, also when it is named, and ranks the author's vendor after the
+main model's, which ranks after the rest. A run with a patch is checked on its own
+files: the copy is the snapshot that run started from with its patch put on it; a patch
+that no longer fits, or a snapshot no longer kept, fails the verify rather than check
+other files. The worker is told who made the result and what it reported, as a claim to
+test and a worker's text; how that run's own `verify` ended, its last line framed as log
+text; and the checks the project's files name (`verify.discover`, the affected ones
+first, at most 12), with the results recorded for the caller's files, to rerun rather
+than trust. When it ends its route says how independent it was, by the models both runs
+served: `independent of …: another vendor than its author`, `not independent: same vendor
+as the author of …`, `not independent: the same model as …`, or that a vendor is not
+known. Nothing starts one: the model decides when a result deserves it.
 
 A run is `queued` for a place, `waiting` for the run it follows up or a place for
 its login, `starting` until its worker says something, then `running`, and ends
