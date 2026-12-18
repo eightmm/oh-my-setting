@@ -103,6 +103,9 @@ pub struct Goal {
     pub check_secs: u64,
     #[serde(default)]
     signature: String,
+    /// The commit checked out when a CI goal was set: its checks alone are no new work.
+    #[serde(default)]
+    pub head: Option<String>,
     /// The last checks, oldest first.
     pub checks: Vec<Check>,
     pub progress: Option<String>,
@@ -266,30 +269,48 @@ fn text(what: &str, value: &str) -> Result<String> {
     Ok(scrub::redact(value).into_owned())
 }
 
-pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
-    // CI is read before the lock, which a read of GitHub must not hold; `apply` uses it
-    // only for the goal it was read for.
-    let mut ci = None;
-    if let Op::Settle { .. } = request.op
-        && let Ok(Some(goal)) = get(manager, &request.session)
-        && goal.ci
-    {
-        ci = Some((goal.started_at, passed_ci(manager, &goal.cwd).await));
-    }
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    apply(manager, request, ci)
+/// What is read of Git and GitHub before the lock, which such a read must not hold.
+#[derive(Default)]
+struct Seen {
+    /// The commit checked out where a CI goal is set.
+    head: Option<String>,
+    /// For a settle of a CI goal: when that goal was set, and the commit here if it is
+    /// on GitHub and its checks passed.
+    ci: Option<(i64, Option<String>)>,
 }
 
-/// Whether the commit checked out at `cwd` is on GitHub and its checks passed, as the
+pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
+    let mut seen = Seen::default();
+    match &request.op {
+        Op::Start { ci: true, cwd, .. } => seen.head = head(cwd).await,
+        Op::Settle { .. } => {
+            if let Ok(Some(goal)) = get(manager, &request.session)
+                && goal.ci
+            {
+                seen.ci = Some((goal.started_at, passed_ci(manager, &goal.cwd).await));
+            }
+        }
+        _ => {}
+    }
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    apply(manager, request, seen)
+}
+
+async fn head(cwd: &str) -> Option<String> {
+    let here = github::here(std::path::Path::new(cwd)).await.ok()??;
+    Some(here.commit)
+}
+
+/// The commit checked out at `cwd`, if it is on GitHub and its checks passed, as the
 /// core last read them: the caller has just refreshed that reading.
-async fn passed_ci(manager: &Manager, cwd: &str) -> bool {
-    let Ok(Some(here)) = github::here(std::path::Path::new(cwd)).await else {
-        return false;
-    };
-    let reading = github::status(&manager.store, &here, false).await;
-    reading.ok().and_then(|r| r.value).is_some_and(|hosted| {
-        hosted.pushed_at.is_some() && hosted.checks.state == github::CheckState::Passed
-    })
+async fn passed_ci(manager: &Manager, cwd: &str) -> Option<String> {
+    let here = github::here(std::path::Path::new(cwd)).await.ok()??;
+    let hosted = github::status(&manager.store, &here, false)
+        .await
+        .ok()?
+        .value?;
+    let passed = hosted.pushed_at.is_some() && hosted.checks.state == github::CheckState::Passed;
+    passed.then_some(hosted.commit)
 }
 
 /// A command as the user approved it: the core stores and runs it unchanged.
@@ -316,11 +337,7 @@ fn exact(what: &str, value: &str) -> Result<String> {
     Ok(value.into())
 }
 
-fn apply(
-    manager: &Manager,
-    request: Request,
-    ci: Option<(i64, bool)>,
-) -> Result<(Option<Goal>, Next)> {
+fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal>, Next)> {
     let session = request.session.as_str();
     let found = get(manager, session);
     let none = || Failure::invalid("this session has no goal");
@@ -431,6 +448,7 @@ fn apply(
                 prefix,
                 check_secs: manager.cfg.limits.timeout_secs,
                 signature: String::new(),
+                head: seen.head,
                 checks: Vec::new(),
                 progress: None,
                 started_at: crate::now(),
@@ -581,19 +599,40 @@ fn apply(
             };
             goal.limits = 0;
             let mut said = scrub::head(&scrub::redact(&said), 300).to_string();
+            let found = run.as_deref().map(|id| manager.get(id));
+            // The check behind another shell prefix than the one the goal was set with
+            // could never meet it: the user is asked, and no turn is spent.
+            if let (Some(check), Some(Ok(r))) = (&goal.check, &found)
+                && r.session.as_deref() == Some(session)
+                && r.task.ends_with(&format!("\n{check}"))
+                && !takes(&goal, check, &r.task)
+            {
+                goal.state = State::Paused;
+                goal.reason =
+                    Some("the check command changed since the goal was set (shell prefix?)".into());
+                put(manager, session, Some(&goal))?;
+                return Ok((Some(goal), next));
+            }
             // The core decides: the caller's word meets nothing.
-            let met = match &goal.check {
-                Some(check) => match run.as_deref().map(|id| manager.get(id)) {
-                    Some(Ok(r)) => {
-                        let proved = proves(&goal, session, check, &r);
-                        if !proved && r.status == RunStatus::Succeeded && r.exit_code == Some(0) {
-                            said.push_str("; not a run of the goal's check where it works");
+            let met = match (&goal.check, found) {
+                (Some(check), Some(Ok(r))) => {
+                    let proved = proves(&goal, session, check, &r);
+                    if !proved && r.status == RunStatus::Succeeded && r.exit_code == Some(0) {
+                        said.push_str("; not a run of the goal's check where it works");
+                    }
+                    proved
+                }
+                (Some(_), _) => false,
+                (None, _) => match &seen.ci {
+                    Some((at, Some(commit))) if goal.ci && *at == goal.started_at => {
+                        let fresh = goal.head.as_ref() != Some(commit);
+                        if !fresh {
+                            said.push_str("; on the commit the goal began with, so no new work");
                         }
-                        proved
+                        fresh
                     }
                     _ => false,
                 },
-                None => goal.ci && ci == Some((goal.started_at, true)),
             };
             if goal.check.is_some() || goal.ci {
                 // Kept as a digest: it holds the end of a check's output.
@@ -620,17 +659,22 @@ fn apply(
 }
 
 /// Whether `r` is a run of `command` as the user approved it (behind the session's
-/// shell prefix, if any), in `session`, where the goal works, begun after the goal
-/// was set, that exited 0.
+/// shell prefix, if any), in `session`, where the goal works, begun at or after the
+/// second the goal was set (times have one-second resolution), that exited 0.
 fn proves(goal: &Goal, session: &str, command: &str, r: &RunRecord) -> bool {
-    let prefixed = |p: &String| r.task == format!("{p}\n{command}");
     r.action == Action::Job
-        && (r.task == command || goal.prefix.as_ref().is_some_and(prefixed))
+        && takes(goal, command, &r.task)
         && r.cwd == goal.cwd
         && r.session.as_deref() == Some(session)
         && r.created_at >= goal.started_at
         && r.status == RunStatus::Succeeded
         && r.exit_code == Some(0)
+}
+
+/// Whether `task` is `command`, alone or behind the shell prefix the goal was set with.
+fn takes(goal: &Goal, command: &str, task: &str) -> bool {
+    let prefixed = |p: &String| task == format!("{p}\n{command}");
+    task == command || goal.prefix.as_ref().is_some_and(prefixed)
 }
 
 /// Ticks a criterion. Only a run (`run`) that `proves` its command verifies it; one
@@ -759,6 +803,7 @@ mod tests {
             prefix: None,
             check_secs: 0,
             signature: String::new(),
+            head: None,
             checks: Vec::new(),
             progress: None,
             started_at: 0,

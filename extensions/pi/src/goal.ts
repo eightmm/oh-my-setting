@@ -223,6 +223,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		const signature = `${said}\n${checked?.summary.slice(-500) ?? ""}`.replace(/\d+/g, "#");
 		const { goal: next, next: what } = await update({ op: "settle", tools: turnTools, tokens: turnTokens, continued, ...(proof ? { run: proof } : {}), said, signature });
 		if (!next) return;
+		if (next.state === "paused") return ctx.ui.notify(`Goal paused: ${next.reason}. Resume it in the Agent Hub (/oms) once that is fixed.`, "warning");
 		const last = next.checks.at(-1)?.said;
 		if (what === "continue") {
 			const tail = checked ? `\n${format.quote(checked.summary, checked)}` : "";
@@ -321,7 +322,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					}
 					return start(true);
 				});
-				unlocked = false;
+				// A goal set in this turn is not the model's to drop in it.
+				unlocked = theirs = false;
 				if (g) ctx.ui.notify(`Goal set: ${describe(g)}. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it.`, "info");
 			} else if (action === "update") {
 				if (goal?.state !== "paused" && !words) throw new Error("Give note: the progress.");

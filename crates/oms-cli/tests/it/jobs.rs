@@ -346,17 +346,25 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     // in this session, since the start, that exited 0; the caller cannot claim it.
     let early = finish(&mut c, &rig, "test -f a.txt", json!({"session": "s3"}));
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    let gate = json!({"session": "s3", "op": "start", "cwd": cwd, "objective": "a.txt", "check": "test -f a.txt", "approved": true});
+    let gate = json!({"session": "s3", "op": "start", "cwd": cwd, "objective": "a.txt", "check": "test -f a.txt", "approved": true, "prefix": "export P=1"});
+    let mut both = gate.clone();
+    both["ci"] = json!(true);
+    let refused = c.call("goal.update", both).unwrap_err();
+    assert!(message(refused).contains("a check command or ci, not both"));
     c.call("goal.update", gate).unwrap();
     let settle = |run: &Value| json!({"session": "s3", "op": "settle", "tools": 1, "tokens": 0, "said": "exit 0", "run": run["id"]});
     let mut claim = settle(&Value::Null);
     claim["met"] = json!(true);
     assert!(c.call("goal.update", claim).is_err());
     let s3 = json!({"session": "s3"});
+    // Elsewhere the same command passes too.
+    fs::write(rig.home.join("a.txt"), "").unwrap();
+    let away = json!({"session": "s3", "cwd": rig.home});
     for run in [
         early,
         finish(&mut c, &rig, "true", s3.clone()),
         finish(&mut c, &rig, "test -f a.txt", json!({"session": "other"})),
+        finish(&mut c, &rig, "test -f a.txt", away),
         finish(&mut c, &rig, "test -f gone.txt", s3.clone()),
     ] {
         assert_eq!(
@@ -365,12 +373,29 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
         );
     }
     let checks = get(&mut c, "s3")["checks"].take();
+    let elsewhere = "exit 0; not a run of the goal's check where it works";
+    for (at, said) in [elsewhere, elsewhere, elsewhere, elsewhere, "exit 0"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(checks[at]["said"], *said, "check {at}");
+    }
+    // The check behind another shell prefix (a changed setting, a /reload) could never
+    // meet it: the goal pauses for the user, and no turn is spent.
+    let drifted = finish(&mut c, &rig, "export P=2\ntest -f a.txt", s3.clone());
+    let paused = c.call("goal.update", settle(&drifted)).unwrap()["goal"].take();
     assert_eq!(
-        checks[0]["said"],
-        "exit 0; not a run of the goal's check where it works"
+        (&paused["state"], &paused["reason"], &paused["turns"]),
+        (
+            &json!("paused"),
+            &json!("the check command changed since the goal was set (shell prefix?)"),
+            &json!(5)
+        )
     );
-    assert_eq!(checks[3]["said"], "exit 0");
-    let passed = finish(&mut c, &rig, "test -f a.txt", s3);
+    c.call("goal.update", json!({"session": "s3", "op": "resume"}))
+        .unwrap();
+    // Behind the prefix it was set with, it is the check.
+    let passed = finish(&mut c, &rig, "export P=1\ntest -f a.txt", s3);
     assert_eq!(
         c.call("goal.update", settle(&passed)).unwrap()["next"],
         "met"

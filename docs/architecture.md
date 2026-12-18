@@ -496,7 +496,8 @@ only once that plan has reset; every other pause is the user's to end. The model
 neither clears a paused or stopped goal nor sets a new one over it (which would
 reset its limits), unless the user began this turn: a new message of theirs allows
 one such `set`. It clears an active goal only in a turn the user's message began
-(`asked`), never in a continuation of its own. A check command runs after every turn outside the guards of a tool
+(`asked`), never in a continuation of its own nor in the turn it set that goal. A goal
+has a check command or CI, not both. A check command runs after every turn outside the guards of a tool
 call, in the OMS sandbox around its repository when `[goal] check_sandbox` (on by
 default) asks for it and it can be made, which `initialize` says (`goal_check_sandbox`),
 and else with the session's shell and environment, so once the core would take the
@@ -530,7 +531,11 @@ a check, only the check meets the goal, and the core decides that itself: the
 extension names the run of the check command, which meets it only as a tick's run
 would verify a criterion (that command, this session, where the goal works, since it
 was set, exit 0); for CI the core reads the commit's checks as it last fetched them
-(the extension refreshed them just before), and they must have passed on GitHub. The
+(the extension refreshed them just before), and they must have passed on GitHub, on
+another commit than the one checked out when the goal was set: checks that were green
+already are no new work. A check run behind another shell prefix than the goal was set
+with (a changed setting, a `/reload`) could never meet it, so the goal pauses for the
+user with that reason, and no turn is spent. The
 extension's own reading only words its message. Only an active goal takes ticks and
 progress. These rules
 stop an overeager model, not a hostile one that can write to the state folder. A goal
