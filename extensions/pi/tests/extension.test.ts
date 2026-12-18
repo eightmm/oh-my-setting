@@ -665,7 +665,7 @@ run("a review can cover commits and says when there is nothing to see", async (r
 	const seen = () => readFileSync(join(r.home, "task.claude"), "utf8");
 	assert.match(seen(), /No diff is attached: there are no uncommitted changes/);
 	await r.tool("oms_delegate", { action: "review", task: "look", provider: "claude", base: main });
-	assert.match(seen(), /committed or not, under review:[^]*\+committed change/);
+	assert.match(seen(), /committed or not, under review, as Git showed them[^]*\+committed change/);
 	await assert.rejects(r.tool("oms_delegate", { action: "review", task: "x", base: "--output=/tmp/x" }), /not a commit or branch/);
 	await assert.rejects(r.tool("oms_delegate", { action: "ask", task: "x", base: main }), /belongs to a review/);
 });
