@@ -232,10 +232,12 @@ test("limits and models are fetched once, on demand", async () => {
 		quota: { windows: [{ id: "monthly", group: null, used_percent: 3.9, resets_at: null }], overage: "unknown", observed_at: 1, source: "x" },
 		capabilities: { write: "unsupported" },
 	};
-	const replies: Record<string, unknown> = { "agent.list": { runs: [] }, "providers.list": { providers: [provider] } };
+	const replies: Record<string, unknown> = { "agent.list": { runs: [] }, "providers.list": { providers: [provider] }, "projects.overview": { projects: [] } };
 	const h = open([], replies);
 	await h.settle();
 	assert.match(h.text(), /No agents yet/);
+	await h.press(TAB as string);
+	assert.match(h.text(), /Nothing went on in any project this week/);
 	await h.press(TAB as string);
 	assert.match(h.text(), /kiro: logged in, subscription \(kiro pro\), left monthly 96%, credits unknown, plan used up[^]*#0a1b2c3d[^]*a note/);
 	await h.press(TAB as string);
@@ -258,8 +260,8 @@ test("the memory tab lists the notes, marks one obsolete and deletes one only af
 		id, scope: "project", kind: "successful_procedure", key: null, content, source: "explicit_user_instruction", status,
 		created_at: 1, last_verified: 1, project: "/w/.git", machine: null, replaces: null,
 	});
-	const h = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "memory.recall": { entries: [note("m1", "Use uv\u001b[2J"), note("m2", "Old way", "obsolete")], text: "" }, "memory.forget": {} });
-	await h.press(TAB as string, TAB as string, TAB as string);
+	const h = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "projects.overview": { projects: [] }, "memory.recall": { entries: [note("m1", "Use uv\u001b[2J"), note("m2", "Old way", "obsolete")], text: "" }, "memory.forget": {} });
+	await h.press(TAB as string, TAB as string, TAB as string, TAB as string);
 	assert.match(h.text(), /› m1 \[project successful procedure\] Use uv\n {3}m2 [^\n]*Old way \(obsolete\)[^]*o obsolete · x delete/);
 	assert.doesNotMatch(h.text(), /\u001b/);
 	await h.press("o", DOWN as string, "x");
@@ -268,6 +270,35 @@ test("the memory tab lists the notes, marks one obsolete and deletes one only af
 	const forgets = h.calls.filter(([m]) => m === "memory.forget").map(([, p]) => p);
 	assert.deepEqual(forgets, [{ cwd: "/w", id: "m1" }, { cwd: "/w", id: "m2", delete: true }]);
 	assert.deepEqual(h.calls.find(([m]) => m === "memory.recall")?.[1], { cwd: "/w", obsolete: true });
+	h.hub.dispose();
+});
+
+test("the projects tab shows each project in counts, and enter lists that project's runs alone", async () => {
+	const counts = { running: 0, waiting: 0, failed: 0, done: 0, patches: 0 };
+	const project = (name: string, extra: object) => ({
+		root: `/p/${name}`, name, current: false, needs_you: false, counts, ids: { live: [], failed: [] },
+		goals: { active: 0, paused: 0, until: null }, sessions: [], changed_at: null, changes: 0, summary: "quiet", ...extra,
+	});
+	const projects = [
+		project("api", { needs_you: true, summary: "1 patch waits · 2 running", sessions: [{ name: "api\u001b[2J", directory: "/p/api", terminals: 0, used_at: 1 }] }),
+		project("w", { root: "/w", current: true, summary: "1 done" }),
+	];
+	const h = open([{ ...base, cwd: "/p/api" }], { "projects.overview": { projects } });
+	await h.settle();
+	await h.press(TAB as string);
+	const shown = h.text();
+	assert.match(shown, /› ! api {2}1 patch waits · 2 running\n {5}\/p\/api · sessions: api \(not shown\)\n {5}w \(here\) {2}1 done\n {5}\/w\n/);
+	assert.doesNotMatch(shown, /\u001b|check/, "no escape and no task of another project");
+	assert.match(shown, /enter its runs/);
+	await h.press(ENTER as string);
+	assert.deepEqual(h.calls.filter(([m]) => m === "agent.list").at(-1)?.[1], { limit: 50, cwd: "/p/api" });
+	assert.match(h.text(), /OMS {2}in api {2}agents[^]*esc all projects/);
+	// Escape lists every project's runs again; a second one closes.
+	await h.press(ESC as string);
+	assert.deepEqual(h.calls.filter(([m]) => m === "agent.list").at(-1)?.[1], { limit: 50 });
+	assert.equal(h.closed(), false);
+	await h.press(ESC as string);
+	assert.equal(h.closed(), true);
 	h.hub.dispose();
 });
 

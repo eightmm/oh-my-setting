@@ -133,6 +133,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ("memory.recall", json!({"cwd": cwd})),
         ("memory.forget", note),
         ("bench.recent", json!({"cwd": cwd})),
+        ("projects.overview", json!({"cwd": cwd})),
     ] {
         let reply = c.call(method, params).unwrap();
         assert_eq!(
@@ -147,7 +148,22 @@ fn every_method_and_notification_keeps_its_contract() {
         if method == "agent.list" {
             assert_eq!(reply["runs"].as_array().unwrap().len(), 1);
         }
+        if method == "projects.overview" {
+            let here = &reply["projects"][0];
+            assert_eq!(keys(here), names(&contract["project"]));
+            assert_eq!(keys(&here["counts"]), names(&contract["project_counts"]));
+            assert_eq!(here["current"], true);
+        }
     }
+    // A project's runs alone, with those of its worktrees.
+    let mut count = |cwd: &str| {
+        c.call("agent.list", json!({"cwd": cwd})).unwrap()["runs"]
+            .as_array()
+            .unwrap()
+            .len()
+    };
+    assert!(count(&format!("{cwd}/.")) > 0);
+    assert_eq!(count("/"), 0);
     let ask = json!({"action": "ask", "task": "check", "cwd": cwd});
     let write = json!({"action": "delegate", "task": "FAKE=put", "cwd": cwd});
     let parts = json!([{"task": "PUT=p"}, {"task": "PUT=q"}]);

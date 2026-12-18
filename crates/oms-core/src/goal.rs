@@ -1,16 +1,17 @@
 //! A goal of one Pi session: work that goes on across turns until it is met. The
 //! main model starts one when the user asks for such work; the core keeps it, so
 //! that it outlives /reload and moves with a handoff, and holds it to fixed rules.
-//! It is met by the caller's check (a command's exit code, the commit's CI) or by
-//! criteria the model ticks, each verified by a run of the very command the user
-//! approved for it; a criterion it only claims does not count. These rules stop an
-//! overeager model, not one that can write to the state folder.
+//! It is met by its check, which the core verifies itself: a run of the very command
+//! the user approved that exited 0, or the passed CI of the commit as the core reads
+//! it. Or by criteria the model ticks, each verified the same way by a run of its own
+//! command; a criterion it only claims does not count. These rules stop an overeager
+//! model, not one that can write to the state folder.
 use crate::{
-    billing,
+    billing, github,
     provider::{self, ModelInfo},
     runs::{Manager, PARK_LIMIT},
     scrub,
-    types::{Action, Failure, Result, RunStatus},
+    types::{Action, Failure, Instruction, Result, RunRecord, RunStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::{sync::Mutex, time::Duration};
@@ -102,6 +103,9 @@ pub struct Goal {
     pub check_secs: u64,
     #[serde(default)]
     signature: String,
+    /// The commit checked out when a CI goal was set: its checks alone are no new work.
+    #[serde(default)]
+    pub head: Option<String>,
     /// The last checks, oldest first.
     pub checks: Vec<Check>,
     pub progress: Option<String>,
@@ -158,10 +162,13 @@ pub enum Op {
     },
     /// Ends it, not met.
     Stop { reason: String },
-    /// `model`: the model asks, which a paused or stopped goal refuses.
+    /// `model`: the model asks, which a paused or stopped goal refuses, and an active
+    /// one unless `asked`: the user asked in a new message.
     Clear {
         #[serde(default)]
         model: bool,
+        #[serde(default)]
+        asked: bool,
     },
     /// A handoff: the goal goes on in the session `to`.
     Move { to: String },
@@ -173,14 +180,14 @@ pub enum Op {
         evidence: Option<String>,
         run: Option<String>,
     },
-    /// A turn has ended: what it cost and what the caller's check said.
+    /// A turn has ended: what it cost and what the caller's check said. `run`: the run
+    /// of the check command, which the core verifies; CI it reads itself.
     Settle {
         tools: u32,
         tokens: u64,
         #[serde(default)]
         continued: bool,
-        #[serde(default)]
-        met: bool,
+        run: Option<String>,
         #[serde(default)]
         said: String,
         /// What makes two failed checks the same.
@@ -262,9 +269,48 @@ fn text(what: &str, value: &str) -> Result<String> {
     Ok(scrub::redact(value).into_owned())
 }
 
+/// What is read of Git and GitHub before the lock, which such a read must not hold.
+#[derive(Default)]
+struct Seen {
+    /// The commit checked out where a CI goal is set.
+    head: Option<String>,
+    /// For a settle of a CI goal: when that goal was set, and the commit here if it is
+    /// on GitHub and its checks passed.
+    ci: Option<(i64, Option<String>)>,
+}
+
 pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
+    let mut seen = Seen::default();
+    match &request.op {
+        Op::Start { ci: true, cwd, .. } => seen.head = head(cwd).await,
+        Op::Settle { .. } => {
+            if let Ok(Some(goal)) = get(manager, &request.session)
+                && goal.ci
+            {
+                seen.ci = Some((goal.started_at, passed_ci(manager, &goal.cwd).await));
+            }
+        }
+        _ => {}
+    }
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    apply(manager, request)
+    apply(manager, request, seen)
+}
+
+async fn head(cwd: &str) -> Option<String> {
+    let here = github::here(std::path::Path::new(cwd)).await.ok()??;
+    Some(here.commit)
+}
+
+/// The commit checked out at `cwd`, if it is on GitHub and its checks passed, as the
+/// core last read them: the caller has just refreshed that reading.
+async fn passed_ci(manager: &Manager, cwd: &str) -> Option<String> {
+    let here = github::here(std::path::Path::new(cwd)).await.ok()??;
+    let hosted = github::status(&manager.store, &here, false)
+        .await
+        .ok()?
+        .value?;
+    let passed = hosted.pushed_at.is_some() && hosted.checks.state == github::CheckState::Passed;
+    passed.then_some(hosted.commit)
 }
 
 /// A command as the user approved it: the core stores and runs it unchanged.
@@ -291,7 +337,7 @@ fn exact(what: &str, value: &str) -> Result<String> {
     Ok(value.into())
 }
 
-fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
+fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal>, Next)> {
     let session = request.session.as_str();
     let found = get(manager, session);
     let none = || Failure::invalid("this session has no goal");
@@ -402,6 +448,7 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
                 prefix,
                 check_secs: manager.cfg.limits.timeout_secs,
                 signature: String::new(),
+                head: seen.head,
                 checks: Vec::new(),
                 progress: None,
                 started_at: crate::now(),
@@ -481,7 +528,7 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
             }
             Some(goal)
         }
-        Op::Clear { model } => {
+        Op::Clear { model, asked } => {
             // The user can clear even a file that cannot be read; the model cannot.
             let state = match found {
                 Ok(goal) => goal.map(|g| g.state),
@@ -491,6 +538,13 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
             if model && matches!(state, Some(State::Paused | State::Stopped)) {
                 return Err(Failure::invalid(
                     "only the user ends a paused or stopped goal, in the Agent Hub (/oms)",
+                ));
+            }
+            // So that a model tired of the work cannot drop it in a turn of its own.
+            if model && !asked && state == Some(State::Active) {
+                return Err(Failure::invalid(
+                    "an active goal is ended only when the user asks for it in a new message, \
+                     or in the Agent Hub (/oms)",
                 ));
             }
             None
@@ -518,13 +572,15 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
             run,
         } => {
             let mut goal = found?.ok_or_else(none)?;
+            if goal.state != State::Active {
+                return Err(Failure::invalid(
+                    "only an active goal takes ticks and progress",
+                ));
+            }
             if let Some(progress) = progress {
                 goal.progress = Some(text("progress", &progress)?);
             }
             if let Some(item) = item {
-                if goal.state != State::Active {
-                    return Err(Failure::invalid("only an active goal takes ticks"));
-                }
                 tick(manager, session, &mut goal, item, evidence, run)?;
             }
             Some(goal)
@@ -533,7 +589,7 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
             tools,
             tokens,
             continued,
-            met,
+            run,
             said,
             signature,
         } => {
@@ -542,18 +598,54 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
                 other => return Ok((other, next)),
             };
             goal.limits = 0;
-            let passed = met || goal.check.is_none() && !goal.ci;
+            let mut said = scrub::head(&scrub::redact(&said), 300).to_string();
+            let found = run.as_deref().map(|id| manager.get(id));
+            // The check behind another shell prefix than the one the goal was set with
+            // could never meet it: the user is asked, and no turn is spent.
+            if let (Some(check), Some(Ok(r))) = (&goal.check, &found)
+                && r.session.as_deref() == Some(session)
+                && r.task.ends_with(&format!("\n{check}"))
+                && !takes(&goal, check, &r.task)
+            {
+                goal.state = State::Paused;
+                goal.reason =
+                    Some("the check command changed since the goal was set (shell prefix?)".into());
+                put(manager, session, Some(&goal))?;
+                return Ok((Some(goal), next));
+            }
+            // The core decides: the caller's word meets nothing.
+            let met = match (&goal.check, found) {
+                (Some(check), Some(Ok(r))) => {
+                    let proved = proves(&goal, session, check, &r);
+                    if !proved && r.status == RunStatus::Succeeded && r.exit_code == Some(0) {
+                        said.push_str("; not a run of the goal's check where it works");
+                    }
+                    proved
+                }
+                (Some(_), _) => false,
+                (None, _) => match &seen.ci {
+                    Some((at, Some(commit))) if goal.ci && *at == goal.started_at => {
+                        let fresh = goal.head.as_ref() != Some(commit);
+                        if !fresh {
+                            said.push_str("; on the commit the goal began with, so no new work");
+                        }
+                        fresh
+                    }
+                    _ => false,
+                },
+            };
             if goal.check.is_some() || goal.ci {
+                // Kept as a digest: it holds the end of a check's output.
+                let signature = Instruction::digest(&signature);
                 goal.same = match !met && signature == goal.signature {
                     true => goal.same + 1,
                     false => 0,
                 };
                 goal.signature = signature;
-                let said = scrub::head(&scrub::redact(&said), 300).to_string();
                 goal.checks.push(Check {
                     at: crate::now(),
                     said,
-                    passed,
+                    passed: met,
                 });
                 let extra = goal.checks.len().saturating_sub(CHECKS);
                 goal.checks.drain(..extra);
@@ -566,9 +658,27 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
     Ok((goal, next))
 }
 
-/// Ticks a criterion. Only a run (`run`) of this session of the command the user
-/// approved for it, where the goal works, begun after the goal was set, that exited 0
-/// verifies it; one run verifies every criterion of that command. Words alone claim it.
+/// Whether `r` is a run of `command` as the user approved it (behind the session's
+/// shell prefix, if any), in `session`, where the goal works, begun at or after the
+/// second the goal was set (times have one-second resolution), that exited 0.
+fn proves(goal: &Goal, session: &str, command: &str, r: &RunRecord) -> bool {
+    r.action == Action::Job
+        && takes(goal, command, &r.task)
+        && r.cwd == goal.cwd
+        && r.session.as_deref() == Some(session)
+        && r.created_at >= goal.started_at
+        && r.status == RunStatus::Succeeded
+        && r.exit_code == Some(0)
+}
+
+/// Whether `task` is `command`, alone or behind the shell prefix the goal was set with.
+fn takes(goal: &Goal, command: &str, task: &str) -> bool {
+    let prefixed = |p: &String| task == format!("{p}\n{command}");
+    task == command || goal.prefix.as_ref().is_some_and(prefixed)
+}
+
+/// Ticks a criterion. Only a run (`run`) that `proves` its command verifies it; one
+/// run verifies every criterion of that command. Words alone claim it.
 fn tick(
     manager: &Manager,
     session: &str,
@@ -577,9 +687,8 @@ fn tick(
     evidence: Option<String>,
     run: Option<String>,
 ) -> Result<()> {
-    let (count, started, goal_cwd) = (goal.items.len(), goal.started_at, goal.cwd.clone());
-    let prefix = goal.prefix.clone();
-    let Some(entry) = item.checked_sub(1).and_then(|at| goal.items.get_mut(at)) else {
+    let count = goal.items.len();
+    let Some(at) = item.checked_sub(1).filter(|at| *at < count) else {
         return Err(Failure::invalid(match count {
             0 => "this goal has no criteria; its check decides".to_string(),
             n => format!("item must be 1 to {n}"),
@@ -587,20 +696,12 @@ fn tick(
     };
     let mut evidence = text("evidence", evidence.as_deref().unwrap_or_default())?;
     if let Some(id) = run.as_deref() {
-        let Some(command) = &entry.command else {
+        let Some(command) = &goal.items[at].command else {
             return Err(Failure::invalid(
                 "this criterion has no command to verify it; tick it without run, as claimed",
             ));
         };
-        let r = manager.get(id)?;
-        let good = r.action == Action::Job
-            && (r.task == *command || prefix.is_some_and(|p| r.task == format!("{p}\n{command}")))
-            && r.cwd == goal_cwd
-            && r.session.as_deref() == Some(session)
-            && r.created_at >= started
-            && r.status == RunStatus::Succeeded
-            && r.exit_code == Some(0);
-        if !good {
+        if !proves(goal, session, command, &manager.get(id)?) {
             return Err(Failure::invalid(format!(
                 "run {id} is no run of `{command}` where the goal works, in this session, \
                  begun after the goal was set, that exited 0; nothing was ticked"
@@ -608,6 +709,7 @@ fn tick(
         }
         evidence = format!("{evidence} (run {id})");
     }
+    let entry = &mut goal.items[at];
     (entry.done, entry.evidence, entry.verified) = (true, Some(evidence), run.is_some());
     Ok(())
 }
@@ -701,6 +803,7 @@ mod tests {
             prefix: None,
             check_secs: 0,
             signature: String::new(),
+            head: None,
             checks: Vec::new(),
             progress: None,
             started_at: 0,
