@@ -483,20 +483,25 @@ fn fresh() -> u64 {
 /// nothing.
 fn save(store: &Store, record: &Record) -> Result<()> {
     store.make_dir(&record.id)?;
-    // Each process that looks writes the record: one at a time, so that a
-    // change of status is logged once.
-    let turn = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(store.dir(&record.id).join("remote.lock"))?;
-    turn.lock()?;
+    let _turn = turn_of(store, &record.id)?;
+    // Forgotten while this look was under way: it does not come back.
+    if gone(store, &record.id) {
+        let _ = std::fs::remove_dir_all(store.dir(&record.id));
+        return Ok(());
+    }
     let known = match store.load(&record.id) {
         Ok(run) if run.action == Action::Remote => Some(run),
         Ok(_) => return Err(Failure::invalid(format!("{} is no remote job", record.id))),
         Err(_) => None,
     };
-    let from = known.as_ref().map(|r| r.status);
+    // The log says what was last logged, also when a look died before it saved
+    // the record: that is not logged again.
+    let logged = store.events(&record.id, 0, usize::MAX)?;
+    let last = logged.iter().rev().find_map(|e| match e.what {
+        Happened::Status { to, .. } => Some(to),
+        _ => None,
+    });
+    let from = last.or(known.as_ref().map(|r| r.status));
     let mut run = known.unwrap_or_else(|| {
         let (task, cwd) = (record.command.clone(), record.project.clone());
         RunRecord {
@@ -520,6 +525,7 @@ fn save(store: &Store, record: &Record) -> Result<()> {
         .map(|s| s.state.clone())
         .filter(|s| !ended && !s.is_empty());
     run.remote = Some(Box::new(record.clone()));
+    run.seq = run.seq.max(logged.last().map_or(0, |e| e.seq));
     let what = (from != Some(to)).then(|| Happened::Status {
         from,
         to,
@@ -528,6 +534,27 @@ fn save(store: &Store, record: &Record) -> Result<()> {
     });
     store.log(&run.id, &mut run.seq, what.into_iter().collect())?;
     store.save(&run)
+}
+
+/// Each process that looks writes the record: one at a time, so that a change of
+/// status is logged once.
+fn turn_of(store: &Store, id: &str) -> Result<std::fs::File> {
+    let turn = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(store.dir(id).join("remote.lock"))?;
+    turn.lock()?;
+    Ok(turn)
+}
+
+/// Marks a record that the user forgot.
+fn tombstone(store: &Store, id: &str) -> PathBuf {
+    store.remote().join(format!("{id}.gone"))
+}
+
+fn gone(store: &Store, id: &str) -> bool {
+    tombstone(store, id).exists()
 }
 
 /// A remote job's status by what its computer said last.
@@ -590,7 +617,7 @@ pub fn take_over(store: &Store) {
 /// on; when that wrote it again and learned more, it is taken over again. A prune
 /// removes it once nothing wrote it for a week.
 fn adopt(store: &Store, id: &str) {
-    let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric());
+    let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()) && !gone(store, id);
     let old = store.remote().join(format!("{id}.json"));
     let Some(text) = plain.then(|| std::fs::read(&old).ok()).flatten() else {
         return;
@@ -635,7 +662,9 @@ fn prune(store: &Store) {
         let Ok(file) = file else { continue };
         let name = file.file_name().to_string_lossy().into_owned();
         let old = crate::store::age(&file).is_some_and(|age| age > day);
-        if old && (name.contains(".index") || name.ends_with(".tar")) {
+        let marks =
+            name.ends_with(".gone") && crate::store::age(&file).is_some_and(|a| a > day * 7);
+        if marks || (old && (name.contains(".index") || name.ends_with(".tar"))) {
             let _ = std::fs::remove_file(file.path());
         }
         let week = crate::store::age(&file).is_some_and(|age| age > day * 7);
@@ -650,6 +679,9 @@ fn prune(store: &Store) {
 /// Drops the record. What runs there goes on, and nothing there is deleted.
 pub fn forget(store: &Store, id: &str) -> Result<()> {
     load(store, id)?;
+    // First the mark, so that a look under way does not write it again.
+    std::fs::write(tombstone(store, id), "")?;
+    let _turn = turn_of(store, id)?;
     std::fs::remove_dir_all(store.dir(id))?;
     // Or the next look would take it over again.
     let _ = std::fs::remove_file(store.remote().join(format!("{id}.json")));
@@ -1658,5 +1690,132 @@ async fn follow(
         on(Event::Note(format!("{why}; looking again")));
         tokio::time::sleep(pause).await;
         pause = (pause * 2).min(Duration::from_secs(60));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ProcessId;
+    use RunStatus::*;
+
+    fn store(name: &str) -> Store {
+        let root =
+            std::env::temp_dir().join(format!("oms-v2-remote-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        Store::open(&root).unwrap()
+    }
+    fn job(id: &str, progress: Progress) -> Record {
+        Record {
+            id: id.into(),
+            machine: "lab".into(),
+            project: "p".into(),
+            place: "p".into(),
+            command: "train".into(),
+            started_at: 1,
+            seen_at: 1,
+            progress,
+            head: None,
+            changed: 0,
+            commit: None,
+            changed_there: 0,
+            directory: None,
+            computer: None,
+            slurm: None,
+        }
+    }
+    fn moves(store: &Store, id: &str) -> Vec<RunStatus> {
+        let events = store.events(id, 0, usize::MAX).unwrap().into_iter();
+        let statuses = events.filter_map(|e| match e.what {
+            Happened::Status { to, .. } => Some(to),
+            _ => None,
+        });
+        statuses.collect()
+    }
+
+    #[test]
+    fn what_a_computer_says_is_a_status_of_the_table() {
+        use FailureKind::*;
+        for (said, status, kind) in [
+            (Progress::Unknown, Starting, None),
+            (Progress::Running, Running, None),
+            (Progress::Ended(0), Succeeded, None),
+            (Progress::Ended(3), Failed, Some(CommandFailed)),
+            (
+                Progress::Lost,
+                RunStatus::Interrupted,
+                Some(FailureKind::Interrupted),
+            ),
+            (Progress::Never, Failed, Some(Unknown)),
+        ] {
+            let (to, error) = outcome(said);
+            assert_eq!((to, error.map(|e| e.kind)), (status, kind), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn a_requeued_job_runs_again_and_its_log_says_so() {
+        let store = store("requeue");
+        for said in [Progress::Running, Progress::Ended(0), Progress::Running] {
+            save(&store, &job("m1", said)).unwrap();
+        }
+        let run = store.load("m1").unwrap();
+        assert_eq!(
+            (run.status, run.finished_at, run.exit_code),
+            (Running, None, None)
+        );
+        assert_eq!(moves(&store, "m1"), [Running, Succeeded, Running]);
+    }
+
+    #[test]
+    fn looks_at_once_and_a_look_that_died_log_each_change_once() {
+        let store = store("once");
+        save(&store, &job("m1", Progress::Running)).unwrap();
+        let ended = job("m1", Progress::Ended(0));
+        let looks: Vec<_> = (0..8)
+            .map(|_| {
+                let (store, ended) = (store.clone(), ended.clone());
+                std::thread::spawn(move || save(&store, &ended).unwrap())
+            })
+            .collect();
+        for look in looks {
+            look.join().unwrap();
+        }
+        assert_eq!(moves(&store, "m1"), [Running, Succeeded]);
+        // A look that logged the end and died before it saved the record.
+        let mut run = store.load("m1").unwrap();
+        run.status = Running;
+        store.save(&run).unwrap();
+        save(&store, &ended).unwrap();
+        assert_eq!(moves(&store, "m1"), [Running, Succeeded]);
+        let run = store.load("m1").unwrap();
+        assert_eq!((run.status, run.seq), (Succeeded, 2));
+    }
+
+    #[test]
+    fn local_pruning_and_recovery_leave_remote_jobs_alone() {
+        let store = store("alone");
+        save(&store, &job("m1", Progress::Running)).unwrap();
+        save(&store, &job("m2", Progress::Ended(0))).unwrap();
+        // Even one that names an owner that died is nobody's orphan.
+        let mut run = store.load("m1").unwrap();
+        run.owner = Some(ProcessId {
+            pid: i32::MAX,
+            started: "never".into(),
+        });
+        store.save(&run).unwrap();
+        assert!(store.orphans().unwrap().is_empty());
+        store.prune(0);
+        assert!(store.load("m1").is_ok() && store.load("m2").is_ok());
+    }
+
+    #[test]
+    fn a_look_under_way_does_not_bring_back_a_forgotten_job() {
+        let store = store("gone");
+        save(&store, &job("m1", Progress::Running)).unwrap();
+        forget(&store, "m1").unwrap();
+        save(&store, &job("m1", Progress::Ended(0))).unwrap();
+        assert!(!store.dir("m1").exists());
+        assert!(records(&store).is_empty());
     }
 }

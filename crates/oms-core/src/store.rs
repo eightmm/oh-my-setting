@@ -179,9 +179,8 @@ impl Store {
         Ok(runs)
     }
 
-    /// Appends to a run's event log and advances `seq` past what it wrote, and
-    /// past what the log already holds: a remote job's record is written by every
-    /// process that looks at it, so the log is locked while it is read and grown.
+    /// Appends to a run's event log and advances `seq` past what it wrote. Only
+    /// the process that owns the run appends, or the one that recovers it.
     pub fn log(&self, id: &str, seq: &mut u64, what: Vec<Happened>) -> Result<()> {
         if what.is_empty() {
             return Ok(());
@@ -192,28 +191,24 @@ impl Store {
             .create(true)
             .mode(0o600)
             .open(dir.join("events.jsonl"))?;
-        file.lock()?;
         let mut size = file.metadata()?.len();
         let mut text = String::new();
         let mut sync = false;
-        let mut tail = Vec::new();
-        let mut end = fs::File::open(dir.join("events.jsonl"))?;
-        end.seek(SeekFrom::Start(size.saturating_sub(4096)))?;
-        end.read_to_end(&mut tail)?;
-        let tail = String::from_utf8_lossy(&tail);
-        let last = tail
-            .lines()
-            .rev()
-            .find_map(|l| serde_json::from_str::<TaskEvent>(l).ok());
-        let mut next = (*seq).max(last.map_or(0, |e| e.seq));
         // A line that a crash cut short ends here, so the next one stays whole.
-        if !tail.is_empty() && !tail.ends_with('\n') {
+        let mut last = [0];
+        if size > 0 {
+            let mut end = fs::File::open(dir.join("events.jsonl"))?;
+            end.seek(SeekFrom::Start(size - 1))?;
+            end.read_exact(&mut last)?;
+        }
+        if size > 0 && last[0] != b'\n' {
             text.push('\n');
         }
         // The marker is made once the entry that says so is written.
         let marker = dir.join("events.truncated");
         let mut cut = marker.exists();
         let mut said_cut = false;
+        let mut next = *seq;
         for what in what {
             let kept = matches!(what, Happened::Status { .. } | Happened::Recovered { .. });
             sync |= kept;

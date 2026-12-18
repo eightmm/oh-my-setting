@@ -2012,6 +2012,11 @@ impl Manager {
 
     pub fn judge(&self, id: &str, verdict: Verdict) -> Result<RunRecord> {
         let mut run = self.store.load(id)?;
+        if run.action == Action::Remote {
+            return Err(Failure::invalid(format!(
+                "{id} ran on another computer: no agent's result"
+            )));
+        }
         if run.status.is_live() {
             return Err(Failure::invalid("the run has no result to judge yet"));
         }

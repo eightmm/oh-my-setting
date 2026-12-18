@@ -501,14 +501,10 @@ impl RunRecord {
 
     /// Sets a remote job's status to what its computer says now, past the table:
     /// its end is only what was last read there, and a later reading can take it
-    /// back, as when Slurm requeues a job. Says whether it changed.
-    pub fn revise(&mut self, next: RunStatus) -> bool {
-        if self.action != Action::Remote {
-            return self.status != next && self.enter(next);
-        }
-        let changed = self.status != next;
+    /// back, as when Slurm requeues a job. Only for action `remote`.
+    pub fn revise(&mut self, next: RunStatus) {
+        debug_assert_eq!(self.action, Action::Remote);
         self.status = next;
-        changed
     }
 }
 

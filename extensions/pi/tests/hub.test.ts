@@ -429,7 +429,7 @@ test("a command on another computer lists once, by its machine and command", asy
 	t.after(() => h.hub.dispose());
 	await h.settle();
 	const row = h.text().split("\n").find((l) => l.includes("remote")) ?? "";
-	assert.match(row, /remote\s+lab: train\.sh \d+s exit 2\s+\[elsewhere\] $/);
+	assert.match(row, /remote\s+lab: train\.sh \d+s exit 2\s+\[project elsewhere\] $/);
 });
 
 test("ordinary and live reports do not check the workspace", async (t) => {

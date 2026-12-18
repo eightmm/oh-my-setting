@@ -372,7 +372,9 @@ export class Hub implements Component {
 		const rows = this.runs.slice(start, start + size).map((run) => {
 			const [icon, color] = ICONS[run.status];
 			const mark = run === current ? theme.fg("accent", "›") : run.id === this.marked ? theme.fg("accent", "*") : " ";
-			const place = run.cwd === this.host.cwd ? "" : `${theme.fg("dim", `[${format.clean(basename(run.cwd))}]`)} `;
+			// A remote run names its project, not a directory here.
+			const where = run.action === "remote" ? `project ${run.cwd}` : basename(run.cwd);
+			const place = run.cwd === this.host.cwd ? "" : `${theme.fg("dim", `[${format.clean(where)}]`)} `;
 			// who() already shows the command of a job and of a remote run.
 			const task = run.action === "job" || run.action === "remote" ? "" : theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
 			const code = run.exit_code ? theme.fg("error", ` exit ${run.exit_code}`) : "";
