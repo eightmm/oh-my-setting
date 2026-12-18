@@ -99,7 +99,7 @@ pub struct Started {
 }
 
 /// Runs any number of futures side by side.
-async fn together<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+pub async fn together<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
     let mut all: Vec<_> = futures.map(|f| (Box::pin(f), None)).collect();
     std::future::poll_fn(|cx| {
         let mut open = false;
@@ -235,6 +235,23 @@ impl Manager {
 
     fn login(&self, id: &str) -> Option<&(Login, Cached)> {
         self.logins.iter().find(|(l, _)| l.id == id)
+    }
+
+    /// The last state a session of this user read for a login, without asking its CLI.
+    /// Without one only the program is known, and `checked_at` is 0.
+    pub fn kept_status(&self, id: &str) -> Option<Status> {
+        let (login, _) = self.login(id)?;
+        let key = billing::probe_key(&self.cfg, login);
+        let name = key.map(|k| cache::name("provider", &[&k]));
+        let kept = name.and_then(|n| cache::peek::<Status>(&self.store, &n)?.value);
+        let mut status = kept.unwrap_or_else(|| Status {
+            provider: login.kind.id().into(),
+            program: login.kind.find(&self.cfg),
+            checked_at: 0,
+            ..Status::new(&login.id, login.kind.vendor())
+        });
+        status.state = billing::state(&self.cfg, &status);
+        Some(status)
     }
 
     /// States of the wanted logins in that order, probed in parallel and reused

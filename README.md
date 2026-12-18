@@ -17,7 +17,7 @@ Pi also needs Node (the version in `.node-version`).
 ```bash
 git clone -b v2 https://github.com/eightmm/oh-my-setting && cd oh-my-setting
 scripts/install.sh --pi        # drop --pi to use only the command line
-oms-v2 doctor                  # logins, billing source, limits, tools; calls no model
+oms-v2 doctor [--deep]         # versions, tools, logins and limits; calls no model
 oms-v2                         # opens Pi with OMS in it
 ```
 

@@ -147,8 +147,14 @@ the last one used. So there is no server, port or database of OMS for this.
 
 A session is made detached and then entered: attached, nested when you are in a tmux of
 your own, or switched to inside ours. So none runs where the next device cannot find it.
+A session belongs to a directory, and inside a Git worktree to its top
+(`git rev-parse --show-toplevel`): `oms-v2` in any subdirectory joins it and says where it
+runs, and a new one starts where it was asked for but is named after the top. Another
+worktree, or a submodule, is a place of its own; one an earlier version made for a
+subdirectory alone is still found there. A repository whose top is the home directory, as
+one of dotfiles, does not count.
 tmux itself stores what it belongs to, as options of the session: the device and inode of
-the directory, the account, and the pane of the program. A renamed session or directory is
+that directory, the account, and the pane of the program. A renamed session or directory is
 therefore still found, and a directory that was deleted and made again is a new place. The
 session names are unique, and that settles who was first when two terminals start one at
 the same moment. Where Pi ended and only a shell of yours is left, the next start makes a
@@ -256,8 +262,21 @@ twice) would stop all of Pi, so that package is removed again. The record is wri
 before Pi installs, so what an interrupted run left is still known as ours.
 
 `oms-v2 doctor` ends with one line per tool: ready, available, not installed, not
-configured, unsupported version, login required, disabled or conflict. It runs local
-probes in parallel, each with a few seconds' limit, and calls no model and no network.
+configured, unsupported version, login required, disabled, conflict, outdated, mismatch
+or timed out. It runs local probes in parallel and waits 0.7 s for each, and calls no
+model and no network: providers are shown as a Pi session last read them. `--deep` asks
+the providers' CLIs and loads Pi's extensions, and waits 20 s for each; `--json` has the
+milliseconds of every check.
+
+The build puts its Git commit into the binary (`oms-v2 --version`, and `initialize`), with
+`+dirty` when its sources had changes, and `install.sh` writes the commit of the extension
+beside it. `doctor` compares the installed binary, the installed extension and every
+`oms-v2 serve` of this user and HOME. It runs none of them: the commit is read from the
+file (`/proc/PID/exe` for a core, also after it was replaced), where the build leaves it
+behind a mark. A core whose file was replaced, or of another commit, is outdated and named
+with its directory and session, to `/reload` there.
+The extension tells once when its core is of another commit (it goes on) or protocol (only
+running work finishes).
 `gh` login is only whether `gh auth token` succeeds, its output going to `/dev/null`; from
 `tailscale status` only `BackendState` is kept. The pins in `doctor.rs` and in
 `install.sh` are kept equal by a test. `/oms doctor` adds a note when `bash`, `read`,

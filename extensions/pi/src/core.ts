@@ -2,7 +2,7 @@
 // with a message and the next call starts a new one; Pi itself is unaffected.
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import type { Socket } from "node:net";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -13,6 +13,15 @@ const MAX_BUFFER = 32 * 1024 * 1024;
 const HELLO_TIMEOUT = 15_000;
 /** The core drops a longer line, and cannot say whose it was. */
 const MAX_LINE = 4 * 1024 * 1024;
+
+/** The commit `scripts/install.sh` installed this from, read now: an install replaces the files under a running Pi. */
+export const REVISION = (() => {
+	try {
+		return readFileSync(new URL("../revision", import.meta.url), "utf8").trim() || "unknown";
+	} catch {
+		return "unknown";
+	}
+})();
 
 export class CoreError extends Error {
 	readonly kind: string;
@@ -50,6 +59,10 @@ export interface CoreOptions {
 	onRecovered(count: number): void;
 	/** The child ended although nobody closed it. */
 	onLost(reason: string): void;
+	/** The core is of another version than this extension; told once per core. */
+	onSkew?(text: string): void;
+	/** Of this extension, if not `REVISION`. */
+	revision?: string;
 }
 
 export function findCore(): string {
@@ -68,6 +81,9 @@ export class Core {
 	private closed = false;
 	/** The protocol the core answered with; unknown before it has. */
 	protocol: number | undefined;
+	/** The commit of the core, as it said; an older core does not. */
+	revision: string | undefined;
+	private skewed = false;
 
 	constructor(options: CoreOptions) {
 		this.options = options;
@@ -182,15 +198,20 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered, hud, bash, protocol_version, paid_approval_minutes } = reply as {
+			const { main_policy, recovered, hud, bash, protocol_version, paid_approval_minutes, revision } = reply as {
 				main_policy?: MainPolicy;
 				paid_approval_minutes?: number;
 				recovered?: number;
 				hud?: HudMode;
 				bash?: boolean;
 				protocol_version?: number;
+				revision?: string;
 			};
-			this.protocol = protocol_version;
+			[this.protocol, this.revision] = [protocol_version, revision];
+			const ours = this.options.revision ?? REVISION;
+			if (differs(ours, revision)) {
+				this.skew(`OMS: this Pi has the extension of ${ours} and a core of ${revision ?? "an earlier version"}. Type /reload to use what is installed.`);
+			}
 			connection.policy = main_policy ?? STRICT;
 			connection.hud = hud ?? "auto";
 			connection.bash = bash ?? false;
@@ -199,6 +220,7 @@ export class Core {
 			if (recovered) this.options.onRecovered(recovered);
 		} catch (error) {
 			this.problem = (error as Error).message;
+			if (/protocol \d+ is not supported/.test(this.problem)) this.skew(this.problem);
 			end("the OMS core was not usable");
 			child.kill();
 			throw error;
@@ -207,6 +229,12 @@ export class Core {
 		}
 		ready = this.answered = true;
 		return connection;
+	}
+
+	private skew(text: string): void {
+		if (this.skewed) return;
+		this.skewed = true;
+		this.options.onSkew?.(text);
 	}
 
 	private receive(line: string, pending: Map<number, Pending>): void {
@@ -242,3 +270,13 @@ function readLines(child: ChildProcessWithoutNullStreams, onLine: (line: string)
 		if (buffer.length > MAX_BUFFER) child.kill();
 	});
 }
+
+/** What to tell when a core kept over /reload is not of this extension's commit. */
+export function kept(theirs: string | undefined, ours = REVISION): string | undefined {
+	if (!differs(ours, theirs)) return undefined;
+	return `OMS: agents still run on the core of ${theirs ?? "an earlier version"}. Type /reload once they have finished to use ${ours}.`;
+}
+
+/** Whether a core is of another commit than this extension. One that does not say is older; "unknown" is no news. */
+export const differs = (ours: string | undefined, theirs: string | undefined): boolean =>
+	!!ours && ours !== "unknown" && theirs !== "unknown" && ours !== theirs;

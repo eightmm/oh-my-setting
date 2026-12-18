@@ -6,7 +6,7 @@ import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
 import { changes } from "./changes.ts";
 import { type Approval, Consent } from "./consent.ts";
-import { Core, type CoreError, type CoreOptions } from "./core.ts";
+import { Core, type CoreError, type CoreOptions, kept as keptNotice } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
 import { jobs, type Told } from "./jobs.ts";
@@ -86,9 +86,13 @@ export default function oms(pi: ExtensionAPI): void {
 	const advisor = new Advisor();
 	advisor.set(chosen.advisor);
 
+	/** What could not be told while no session was there. */
+	let skew: string | undefined;
+	const warn = (text: string) => (context ? context.ui.notify(text, "warning") : (skew = text));
 	const listener: CoreOptions = {
 		onNotice: receive,
 		onLost: lost,
+		onSkew: warn,
 		onRecovered: (count) =>
 			context?.ui.notify(`${count} agent run(s) of an earlier session were interrupted; /oms agents lists them.`, "warning"),
 	};
@@ -106,6 +110,8 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.on("input", (event) => {
 		if (event.source !== "extension") consent.heard();
 	});
+	const older = kept && !stale ? keptNotice(kept.core.revision) : undefined;
+	if (older) warn(older);
 
 	function hold(): void {
 		// What has ended but was not told yet is news for the next one too.
@@ -121,6 +127,7 @@ export default function oms(pi: ExtensionAPI): void {
 		core.attach({
 			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
 			onLost: (reason) => missed.push((next) => next.onLost(reason)),
+			onSkew: (text) => missed.push((next) => next.onSkew?.(text)),
 			onRecovered: () => {},
 		});
 	}
@@ -544,6 +551,8 @@ export default function oms(pi: ExtensionAPI): void {
 		context = ctx;
 		const gone = consent.arrive();
 		if (gone.length) ctx.ui.notify(`Your yes to pay for every run on ${gone.join(", ")} stayed with the earlier session; OMS asks again here.`, "warning");
+		if (skew) warn(skew);
+		skew = undefined;
 		if (ctx.mode === "tui") void core.hud().then((mode) => {
 			if (context !== ctx) return;
 			hud.mode = chosen.hud ??= mode;
