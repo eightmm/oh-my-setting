@@ -183,7 +183,10 @@ pub fn plan(
                     && a.login == id
                     && a.model.map(crate::served::normalize) == Some(model)
                 {
-                    let text = format!("{id} with {} made the result under check", choice.model.id);
+                    let text = format!(
+                        "{id} with {} made the result under check; name another of its models, or let another account check it",
+                        choice.model.id
+                    );
                     excluded.push(Excluded {
                         provider: id.into(),
                         reason: Failure::invalid(text),
@@ -472,7 +475,17 @@ fn pick_model(
             b == status.billing && matches!(b, Billing::Subscription | Billing::Metered)
         })
     };
-    let usable = |m: &&ModelInfo| own(m) && !excluded.iter().any(|x| m.id.contains(x.as_str()));
+    // A verify passes over the model that made the result under check.
+    let author = want
+        .author
+        .filter(|a| a.login == status.id)
+        .and_then(|a| a.model);
+    let author = author.map(crate::served::normalize);
+    let usable = |m: &&ModelInfo| {
+        own(m)
+            && !excluded.iter().any(|x| m.id.contains(x.as_str()))
+            && author.as_deref() != Some(crate::served::normalize(&m.id).as_str())
+    };
     for fragment in settings.fragments(want.profile) {
         let hit = status
             .models
@@ -496,6 +509,18 @@ fn pick_model(
                 why.push(format!("left out unless named: {}", out.join(", ")));
             }
             return Ok((model.clone(), why));
+        }
+    }
+    if author.is_some() {
+        for profile in [Profile::Balanced, Profile::Deep, Profile::Fast] {
+            for fragment in settings.fragments(profile) {
+                let hit = status.models.iter().filter(usable);
+                if let Some(model) = hit.clone().find(|m| m.id.contains(fragment.as_str())) {
+                    let why =
+                        format!("`{fragment}`, as its profile's model made the result under check");
+                    return Ok((model.clone(), vec![why]));
+                }
+            }
         }
     }
     Err(Failure::new(
@@ -735,6 +760,21 @@ mod tests {
             ..w
         };
         assert_eq!(go(&w, &all()).unwrap().choices[0].model.id, "gpt-6-sol");
+        // Where only the author's account is left, another of its models checks.
+        let w = Want {
+            main_provider: None,
+            author: author("codex", "gpt-6-sol", Some("openai")),
+            ..want(Action::Verify)
+        };
+        let p = go(
+            &Want {
+                provider: Some("codex"),
+                ..w
+            },
+            &all(),
+        )
+        .unwrap();
+        assert_eq!(p.choices[0].model.id, "gpt-6.3-astra", "{p:?}");
         // An author of no known vendor ranks nobody lower.
         let w = Want {
             author: author("other", "grok-9", None),

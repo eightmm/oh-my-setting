@@ -981,6 +981,11 @@ impl Manager {
                     "run {of} has not ended; check its result once it has"
                 )));
             }
+            if author.patch.is_some() && req.mode() != Mode::Write {
+                return Err(Failure::invalid(format!(
+                    "run {of} left a patch: a verify of it works in a copy that holds it, so it writes"
+                )));
+            }
             let here = workspace::root(&cwd).await;
             if here.is_none() || here != workspace::root(Path::new(&author.cwd)).await {
                 return Err(Failure::invalid(format!(

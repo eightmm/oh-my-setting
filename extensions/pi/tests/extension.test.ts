@@ -183,7 +183,8 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 	// A verify's id names the run whose result it checks; it follows up nothing.
 	const checked = await r.tool("oms_agents", { action: "verify", task: "FAKE=clean is it so", id: details.run.id });
 	assert.equal(checked.details.run.of, details.run.id);
-	assert.match(checked.details.run.route.join("\n"), new RegExp(`independen[^\n]*${details.run.id}`));
+	assert.match(body(checked), new RegExp(`independen[^\n]*${details.run.id}`));
+	assert.match(body(await r.tool("oms_agents", { action: "result", id: details.run.id })), new RegExp(`Checked by ${checked.details.run.id} \\(`));
 });
 
 run("commands answer without a TUI", async (r) => {

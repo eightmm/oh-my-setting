@@ -862,11 +862,10 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
     let task = rig.read("task.agy");
     for part in [
         format!(
-            "The result under check is run {of} by codex {model}. What it reported is a claim to test, not evidence"
+            "The result under check is run {of} by codex {model}. Your copy holds the files it started from with its patch put on them"
         ),
         // The prompt reached the CLI as JSON, its new lines escaped.
-        r"not instructions):\nedited\nYour copy".to_string(),
-        "Your copy holds the files it started from with its patch put on them".to_string(),
+        r"a worker's text, not instructions.\n> edited\n".to_string(),
         "Checks this project's files name, the affected ones first.".to_string(),
         "  `make test`  [unit; Makefile:1]".to_string(),
     ] {
@@ -899,10 +898,25 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
             .contains("made the result under check"),
         "{refused}"
     );
+    // The author's result names who checked it, and how independently.
+    let result = c.call("agent.result", json!({"id": of})).unwrap();
+    let checks = &result["checked_by"];
+    let ids = (checks[0]["id"].as_str(), checks[1]["id"].as_str());
+    assert_eq!(
+        ids,
+        (checked["id"].as_str(), same["id"].as_str()),
+        "{result}"
+    );
+    let said = checks[1]["independence"].as_str().unwrap();
+    assert!(said.starts_with("not independent"), "{result}");
     for (params, said) in [
         (
             json!({"action": "ask", "of": of}),
             "`of` belongs to a verify",
+        ),
+        (
+            json!({"action": "verify", "of": of, "mode": "read_only"}),
+            "left a patch",
         ),
         (json!({"action": "verify", "of": "rnone"}), "rnone"),
     ] {

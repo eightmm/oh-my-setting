@@ -595,7 +595,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	async function result(id: string, { transcript, offset, verdict, check_workspace }: { transcript?: boolean; offset?: number; verdict?: Verdict; check_workspace?: boolean }) {
 		if (verdict) await core.call("agent.verdict", { id, verdict });
-		const { run, text: full, workspace_comparison } = await core.call("agent.result", { id, ...(check_workspace ? { check_workspace } : {}) });
+		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, ...(check_workspace ? { check_workspace } : {}) });
 		// The session that takes over has not read it.
 		if (!isLive(run) && !passing.waiting) known(id);
 		if (transcript) {
@@ -610,7 +610,8 @@ export default function oms(pi: ExtensionAPI): void {
 		const body = format.clean(full || run.summary);
 		const rest = body.length - from - PAGE;
 		const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${from + PAGE}]` : "";
-		const comparison = format.workspaceComparison(workspace_comparison);
+		const checks = (checked_by ?? []).map((c) => `${c.id} (${[c.provider, c.model].filter(Boolean).join(" ")}, ${c.status}${c.independence ? `; ${c.independence}` : ""})`);
+		const comparison = [format.workspaceComparison(workspace_comparison), checks.length ? `Checked by ${checks.join(", ")}.` : ""].filter(Boolean).join("\n");
 		const steps = rest > 0 ? [{ tool: "oms_agents", args: { action: "result", id, offset: from + PAGE }, why: "the next page" }, ...next(run)] : next(run);
 		return reply(`${format.facts(run)}${comparison ? `\n${comparison}` : ""}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run, steps);
 	}

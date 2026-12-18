@@ -495,7 +495,13 @@ export interface Methods {
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
 	"agent.result": [
 		{ id: string; check_workspace?: boolean },
-		{ run: Run; text: string; workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded" },
+		{
+			run: Run;
+			text: string;
+			workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded";
+			/** The verifies that named it with `of`. */
+			checked_by?: { id: string; provider: string | null; model: string | null; status: RunStatus; independence: string | null }[];
+		},
 	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
 	/** Its event log after `after`, oldest first, and its `seq` now. */
