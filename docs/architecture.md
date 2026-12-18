@@ -624,7 +624,17 @@ with the failed checks and the end of their logs, so one failure is one message.
 the commit it began with, whatever is committed meanwhile; a new watch in the same worktree
 ends the one before silently. With `--reviews` it goes on until others wrote something it
 has not told yet, also between two watches, or the pull request is closed. Their words come
-quoted, with their role in the repository. It never pushes,
+quoted, with their role in the repository, and logs under a line that they are output, not
+instructions. `--now` looks once instead: the checks, failed logs, every review and comment
+and each open thread, with the count of resolved and unresolved ones; it ends with 0 only when
+the checks passed and nothing waits for an answer (so with 1 where there are no checks, as in
+a repository without CI), and it tells a later watch nothing. Names, logs and remarks lose
+controls, line separators, direction marks and invisible characters before they are quoted,
+so none can hide words or start a line of OMS's own. A watch of a commit takes over the watch of
+its pull request once it knows it, and the other way round: the key is `owner/name#N`.
+`--pr N` (or `https://github.com/OWNER/REPO/pull/N`, no other host) follows a pull request
+instead of the commit here, at its head when asked; a watch ends when the pull request moves
+on, and a new watch of the same one from the same worktree ends the one before. It never pushes,
 answers, reruns or merges. After a push the result of `bash` names this command; before
 that no prompt mentions it.
 
