@@ -155,8 +155,9 @@ function routes(p: Provider, theme: Paint, used: boolean): Limit[] {
 		const model = middle(flat(m.id.slice(group.length + 1) || m.id), 20);
 		if (m.billing === "subscription") return row("success", "available · Pi reports no limits", "available");
 		if (m.billing === "metered") return row("warning", "paid API");
-		// Part of what OMS checks before it routes there is still to come.
-		if (m.billing === "local") return row("muted", `${m.execution_location === "remote" ? "remote" : "local"} · ${model} · not checked`);
+		// The last look at its server, which only routing makes, at most once a minute.
+		const answered = m.health ? (m.health.up ? "up" : "down") : "not checked";
+		if (m.billing === "local") return row("muted", `${m.execution_location === "remote" ? "remote" : "local"} · ${model} · ${answered}`);
 		return row("muted", "billing unknown · only by name");
 	});
 }

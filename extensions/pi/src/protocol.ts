@@ -247,6 +247,10 @@ export interface Provider {
 		execution_location?: "cloud" | "local" | "remote" | null;
 		/** When a run of this account on it last succeeded. */
 		last_verified_at?: number | null;
+		/** On a computer of the user's: where its server answers. */
+		endpoint?: string;
+		/** On a computer of the user's: whether its server listed it at the last look. */
+		health?: { up: boolean; why?: string; checked_at: number };
 	}[];
 	models_source: string;
 	quota: {

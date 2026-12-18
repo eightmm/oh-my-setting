@@ -458,20 +458,32 @@ fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
 #[test]
 fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     let rig = Rig::new();
+    // A server of the user's that lists its model, as `GET /v1/models` does.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in server.incoming().flatten() {
+            use std::io::{Read, Write};
+            let mut asked = [0; 1024];
+            let _ = stream.read(&mut asked);
+            let body = r#"{"object":"list","data":[{"id":"qwen-9-coder"}]}"#;
+            let _ = write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}");
+        }
+    });
     // Fragments that match a route of each kind before the plan.
     let first = r#"["m-9", "opus", "any", "qwen", "sonnet"]"#;
     let fragments = format!("fast = {first}\nbalanced = {first}\ndeep = {first}");
     rig.config(&format!(
         "[providers.pi]\nown_hosts = [\"gpu-box\"]\n{fragments}\n"
     ));
-    let row = |provider: &str, id: &str, url: &str| json!({"provider": provider, "id": id, "baseUrl": url, "reasoning": true});
+    let row = |provider: &str, id: &str, url: &str| json!({"provider": provider, "id": id, "baseUrl": url, "reasoning": true, "contextWindow": 32768});
     let catalog = json!({"id": "1", "data": {"models": [
         row("openai-codex", "gpt-9-luna", "https://chatgpt.com/backend-api"),
         row("github-copilot", "claude-sonnet-9", "https://api.individual.githubcopilot.com"),
         row("minimax", "m-9", "https://api.minimax.test"),
         row("anthropic", "claude-opus-9", "https://api.anthropic.com"),
         row("deepinfra", "any/model", "https://api.deepinfra.test"),
-        row("ollama", "qwen-9-coder", "http://127.0.0.1:11434/v1"),
+        row("ollama", "qwen-9-coder", &format!("http://127.0.0.1:{port}/v1")),
         row("lab", "qwen-9-big", "http://gpu-box:8000/v1"),
         row("google-ai-ultra", "gemini-9-neon", "https://generativelanguage.googleapis.com"),
     ]}});
@@ -533,9 +545,7 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
         "{notes}"
     );
     assert!(
-        notes.contains(
-            "on computers of yours, not checked yet; they run only when named: ollama, lab"
-        ),
+        notes.contains("OMS also picks it for light work while its server answers: ollama, lab"),
         "{notes}"
     );
     let agy = &rig.json(&["status"])["providers"][2];
@@ -581,6 +591,57 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     };
     assert!(verified("ollama/qwen-9-coder").is_i64(), "{models}");
     assert_eq!(verified("minimax/m-9"), Value::Null);
+    // Having worked, and listed by its server, it takes fast work unnamed, and
+    // other light work when the plans cannot.
+    let fast = c.finish("look", json!({"profile": "fast"}));
+    assert_eq!(
+        (&fast["provider"], &fast["model"]),
+        (&json!("pi"), &json!("ollama/qwen-9-coder")),
+        "{fast}"
+    );
+    let route = fast["route"].to_string();
+    assert!(route.contains("local: up, verified"), "{route}");
+    // Its server takes two runs at once, named or not: it is usually one GPU.
+    let calls = || {
+        rig.model_calls()
+            .iter()
+            .filter(|c| c.contains("qwen-9-coder"))
+            .count()
+    };
+    let before = calls();
+    let named = json!({"provider": "pi", "model": "ollama/qwen-9-coder"});
+    let held: Vec<_> = (0..3)
+        .map(|i| c.run(&format!("FAKE=gate {i}"), named.clone()))
+        .collect();
+    let third = c.until(|n| n.to_string().contains("2 runs use the server of"));
+    assert_eq!(calls() - before, 2, "{third}");
+    rig.put("open", "");
+    for id in &held {
+        assert_eq!(c.wait(id)["status"], "succeeded");
+    }
+    let plan = String::from_utf8(rig.cli(&["run", "--dry-run", "x"]).stdout).unwrap();
+    let last = plan
+        .lines()
+        .rfind(|l| l.contains(" chosen: ") || l.contains(" fallback: "))
+        .unwrap_or_default();
+    assert!(
+        last.starts_with("pi ollama/qwen-9-coder") && last.contains("fallback"),
+        "{plan}"
+    );
+    let review = rig.cli(&[
+        "run",
+        "--dry-run",
+        "--profile",
+        "deep",
+        "--action",
+        "review",
+        "x",
+    ]);
+    let review = String::from_utf8(review.stdout).unwrap();
+    assert!(
+        review.contains("pi skipped: local models: deep work stays"),
+        "{review}"
+    );
 }
 
 #[test]

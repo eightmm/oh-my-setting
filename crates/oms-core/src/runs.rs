@@ -57,6 +57,10 @@ const LOOKS: usize = 16;
 pub const PARK_LIMIT: i64 = 24 * 3600;
 /// How often one run waits for a reset before it fails with the refusal.
 const PARKS: u32 = 3;
+/// Workers at once on one server of the user's: it is usually one GPU, shared.
+const LOCAL_WORKERS: usize = 2;
+/// The login whose models on the user's computers OMS may pick unnamed.
+const LOCAL_LOGIN: &str = "pi";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -503,6 +507,7 @@ impl Manager {
         for model in &mut status.models {
             let key = (status.id.clone(), model.id.clone());
             model.last_verified_at = seen.get(&key).copied();
+            model.health = crate::provider::pi::kept_health(&self.store, model);
         }
     }
 
@@ -667,16 +672,61 @@ impl Manager {
     }
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
+        let diff = match req.action {
+            Action::Review => workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await,
+            _ => Ok(None),
+        };
+        let size = diff.map(|d| d.map_or(0, |d| d.len())).ok();
+        self.route_sized(req, size).await
+    }
+
+    /// `diff`: bytes of the diff a review carries.
+    async fn route_sized(
+        &self,
+        req: &RunRequest,
+        diff: Option<usize>,
+    ) -> Result<(Plan, Vec<Status>)> {
         let (ids, wanted) = self.wanted(req)?;
-        let statuses = self.statuses(&wanted, false).await;
-        let plan = self.plan(req, ids, &wanted, &statuses)?;
+        let local = self.local(req, |id| self.kept_status(id));
+        let asked: Vec<&str> = wanted.iter().copied().chain(local).collect();
+        let mut statuses = self.statuses(&asked, false).await;
+        // Only a server that may get this request is asked, at most once a minute.
+        for status in statuses.iter_mut().filter(|s| Some(s.id.as_str()) == local) {
+            for model in status.models.iter_mut() {
+                if model.last_verified_at.is_some() {
+                    model.health = crate::provider::pi::health(&self.store, model).await;
+                }
+            }
+        }
+        let plan = self.plan(req, ids, &wanted, &statuses, local, diff)?;
         Ok((plan, statuses))
     }
 
     /// The route over readings the caller has, as `doctor` has them: no CLI is asked.
     pub fn route_on(&self, req: &RunRequest, statuses: &[Status]) -> Result<Plan> {
         let (ids, wanted) = self.wanted(req)?;
-        self.plan(req, ids, &wanted, statuses)
+        let found = |id: &str| statuses.iter().find(|s| s.id == id).cloned();
+        let local = self.local(req, found);
+        let diff = (req.action != Action::Review).then_some(0);
+        self.plan(req, ids, &wanted, statuses, local, diff)
+    }
+
+    /// The login whose models on computers of the user's may take `req` unnamed: one
+    /// of them must have worked in a run before. `status` reads without asking a CLI.
+    fn local(
+        &self,
+        req: &RunRequest,
+        status: impl Fn(&str) -> Option<Status>,
+    ) -> Option<&'static str> {
+        let unnamed = req.provider.is_none() && req.continue_run.is_none();
+        if !self.cfg.local.auto || !unnamed || self.login(LOCAL_LOGIN).is_none() {
+            return None;
+        }
+        let worked =
+            |m: &ModelInfo| m.billing == Some(Billing::Local) && m.last_verified_at.is_some();
+        status(LOCAL_LOGIN)
+            .is_some_and(|s| s.models.iter().any(worked))
+            .then_some(LOCAL_LOGIN)
     }
 
     /// The logins a request may go to, each once, and what it named or `order`.
@@ -720,6 +770,8 @@ impl Manager {
         ids: &[String],
         wanted: &[&str],
         statuses: &[Status],
+        local: Option<&str>,
+        diff: Option<usize>,
     ) -> Result<Plan> {
         let want = Want {
             action: req.action,
@@ -731,6 +783,10 @@ impl Manager {
             main_provider: req.main_provider.as_deref(),
             resume: req.continue_run.is_some(),
             paid: req.consent(),
+            local,
+            profile_named: req.profile.is_some(),
+            task_bytes: req.task.len(),
+            diff_bytes: diff,
         };
         let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
@@ -743,8 +799,9 @@ impl Manager {
         if req.provider.is_none() {
             // Never read: a login outside `order` is not asked about.
             let unlisted = self.ids().into_iter();
-            let unlisted =
-                unlisted.filter(|id| !wanted.contains(id) && !ids.iter().any(|i| i == *id));
+            let unlisted = unlisted.filter(|id| {
+                !wanted.contains(id) && !ids.iter().any(|i| i == *id) && Some(*id) != local
+            });
             for id in unlisted {
                 // A key account is paid for whatever its CLI says; see `Kind::probe`.
                 let paid = self
@@ -1379,8 +1436,19 @@ impl Manager {
                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
             }
             let placed = std::time::Instant::now();
+            let review = req.action == Action::Review;
+            let diff = if review {
+                workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
+            } else {
+                Ok(None)
+            };
+            let diff = match diff {
+                Ok(found) => found,
+                Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
+            };
+            let size = Some(diff.as_ref().map_or(0, String::len));
             // Routed again here because limits can change while a run is queued.
-            let (plan, statuses) = match self.route(&req).await {
+            let (plan, statuses) = match self.route_sized(&req, size).await {
                 Ok(found) => found,
                 Err(mut e) => {
                     drop(permit);
@@ -1394,16 +1462,6 @@ impl Manager {
                     }
                 }
             };
-            let review = req.action == Action::Review;
-            let diff = if review {
-                workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
-            } else {
-                Ok(None)
-            };
-            let diff = match diff {
-                Ok(found) => found,
-                Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
-            };
             let prompt = prompt(&req, diff.as_deref(), resume.is_some());
             let total = plan.choices.len();
             let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
@@ -1416,14 +1474,20 @@ impl Manager {
                 // Every session of this user draws on the same plans.
                 let mut waited = false;
                 let _slots = loop {
-                    match self.take_slots(name) {
+                    match self.take_slots(name, &choice.model) {
                         Ok(Some(slots)) => break slots,
                         Ok(None) => {}
                         Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
                     }
                     if !waited {
                         waited = true;
-                        let text = format!("waiting: all places for {name} are taken");
+                        let text = match &choice.model.endpoint {
+                            Some(_) => format!(
+                                "waiting: {LOCAL_WORKERS} runs use the server of {} already",
+                                choice.model.id
+                            ),
+                            None => format!("waiting: all places for {name} are taken"),
+                        };
                         let run = self.update(id, |run| {
                             run.enter(RunStatus::Waiting);
                             run.activity = Some(text.clone());
@@ -1452,12 +1516,28 @@ impl Manager {
                     .iter()
                     .find(|s| s.id == name)
                     .is_none_or(|s| s.read.is_none_or(|at| at < placed));
-                if at > 0 || waited || old {
-                    let fresh = self.statuses(&[name], true).await;
+                // A server of the user's that OMS picked may have stopped since.
+                let down = match req.provider {
+                    None if choice.model.endpoint.is_some() => {
+                        let health = crate::provider::pi::health(&self.store, &choice.model);
+                        health.await.filter(|h| !h.up).map(|h| {
+                            let why = h.why.unwrap_or_default();
+                            let text = format!("{} is down: {why}", choice.model.id);
+                            Failure::new(FailureKind::TransportError, text)
+                        })
+                    }
+                    _ => None,
+                };
+                if at > 0 || waited || old || down.is_some() {
                     let paid = req.consent();
-                    let admitted = fresh
-                        .first()
-                        .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0, paid));
+                    let admitted = match down {
+                        Some(e) => Some(Err(e)),
+                        None => self
+                            .statuses(&[name], true)
+                            .await
+                            .first()
+                            .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0, paid)),
+                    };
                     if let Some(Err(mut e)) = admitted {
                         if at + 1 == total || stay && e.kind == FailureKind::QuotaExhausted {
                             drop((_slots, permit));
@@ -1671,14 +1751,21 @@ impl Manager {
         }
     }
 
-    /// A place for one worker, among all and for its login.
-    fn take_slots(&self, name: &str) -> Result<Option<[std::fs::File; 2]>> {
+    /// A place for one worker, among all, for its login and on its server.
+    fn take_slots(&self, name: &str, model: &ModelInfo) -> Result<Option<Vec<std::fs::File>>> {
         let limits = &self.cfg.limits;
         let Some(any) = self.store.slot("all", limits.max_global_workers)? else {
             return Ok(None);
         };
-        let own = self.store.slot(name, limits.max_provider_workers)?;
-        Ok(own.map(|own| [any, own]))
+        let Some(own) = self.store.slot(name, limits.max_provider_workers)? else {
+            return Ok(None);
+        };
+        let Some(endpoint) = &model.endpoint else {
+            return Ok(Some(vec![any, own]));
+        };
+        let server = cache::name("local", &[endpoint]);
+        let place = self.store.slot(&server, LOCAL_WORKERS)?;
+        Ok(place.map(|place| vec![any, own, place]))
     }
 
     async fn execute(&self, call: Call<'_>, cancelled: watch::Receiver<bool>) -> Result<()> {

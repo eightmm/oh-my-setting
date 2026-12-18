@@ -277,6 +277,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             context_window: row.get("contextWindow").and_then(Value::as_u64),
             billing: Some(billing),
             execution_location: Some(at),
+            endpoint: (billing == Billing::Local).then(|| bare(text(row, "baseUrl"))),
             ..ModelInfo::named(format!("{provider}/{}", text(row, "id")))
         });
     }
@@ -316,7 +317,12 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         (Billing::Metered, "API keys, paid per use"),
         (
             Billing::Local,
-            "on computers of yours, not checked yet; they run only when named",
+            if p.cfg.local.auto {
+                "on computers of yours; once a run on one has succeeded, OMS also picks it \
+                 for light work while its server answers"
+            } else {
+                "on computers of yours; they run only when named"
+            },
         ),
     ];
     let notes: Vec<_> = ways
@@ -421,6 +427,150 @@ async fn catalog(p: &Probe<'_>) -> Result<Vec<Value>> {
     Ok(rows.cloned().unwrap_or_default())
 }
 
+/// An address without the user name and password it may carry.
+fn bare(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.into();
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let host = rest[..end]
+        .rsplit_once('@')
+        .map_or(&rest[..end], |(_, h)| h);
+    format!("{scheme}://{host}{}", &rest[end..])
+}
+
+/// Within this, a server of the user's answers or counts as down.
+const ANSWER: Duration = Duration::from_secs(1);
+/// How long one answer about a server holds, for every session of this user.
+pub const HEALTH_SECS: i64 = 60;
+
+/// What a server listed: the ids it serves, or why it gave no list.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Listed {
+    models: Vec<String>,
+    error: Option<String>,
+}
+
+fn health_of(model: &ModelInfo, listed: &Listed, at: i64) -> Health {
+    // Pi's id is `<provider>/<id the server knows>`.
+    let id = model.id.split_once('/').map_or(&*model.id, |(_, id)| id);
+    let why = match &listed.error {
+        Some(error) => Some(error.clone()),
+        None if listed.models.iter().any(|m| m == id) => None,
+        None => Some(format!("its server does not list {id}")),
+    };
+    Health {
+        up: why.is_none(),
+        why,
+        checked_at: at,
+    }
+}
+
+/// Whether the server of a model on a computer of the user's lists it now, from an
+/// answer of the last minute when one is kept. None for any other model.
+pub async fn health(store: &crate::store::Store, model: &ModelInfo) -> Option<Health> {
+    let endpoint = model.endpoint.as_deref()?;
+    let name = crate::cache::name("local", &[endpoint]);
+    let fresh = |_: &Listed, age: i64| age < HEALTH_SECS;
+    // Down is an answer too: an error would hold off the next look for minutes.
+    let read = async |_| {
+        Ok(match served(endpoint).await {
+            Ok(models) => Listed {
+                models,
+                error: None,
+            },
+            Err(error) => Listed {
+                models: Vec::new(),
+                error: Some(error),
+            },
+        })
+    };
+    let reading = crate::cache::shared(store, &name, false, fresh, read)
+        .await
+        .ok()?;
+    Some(health_of(
+        model,
+        reading.value.as_ref()?,
+        reading.observed_at,
+    ))
+}
+
+/// The last answer about the server of a model, however old, without asking it.
+pub fn kept_health(store: &crate::store::Store, model: &ModelInfo) -> Option<Health> {
+    let name = crate::cache::name("local", &[model.endpoint.as_deref()?]);
+    let reading = crate::cache::peek::<Listed>(store, &name)?;
+    Some(health_of(
+        model,
+        reading.value.as_ref()?,
+        reading.observed_at,
+    ))
+}
+
+/// The ids a server of the user's lists at `GET {base}/models`, the OpenAI-style list
+/// that Pi's custom providers serve. Plain HTTP only, no key, no model call.
+async fn served(base: &str) -> std::result::Result<Vec<String>, String> {
+    use std::io::{Read, Write};
+    let rest = base
+        .strip_prefix("http://")
+        .ok_or("only plain http addresses are checked")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = format!("/{}/models", path.trim_end_matches('/')).replacen("//", "/", 1);
+    let address = if authority
+        .rsplit_once(':')
+        .is_some_and(|(_, p)| !p.contains(']'))
+    {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
+    };
+    let host = authority.to_string();
+    let ask = move || -> std::result::Result<Vec<u8>, String> {
+        use std::net::ToSocketAddrs;
+        let to = address.to_socket_addrs().map_err(|e| e.to_string())?;
+        let to = to.into_iter().next().ok_or("no address")?;
+        let mut stream =
+            std::net::TcpStream::connect_timeout(&to, ANSWER).map_err(|e| e.to_string())?;
+        stream
+            .set_read_timeout(Some(ANSWER))
+            .map_err(|e| e.to_string())?;
+        stream
+            .set_write_timeout(Some(ANSWER))
+            .map_err(|e| e.to_string())?;
+        // HTTP/1.0: the answer comes whole, never in chunks, and ends with the connection.
+        let request =
+            format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: application/json\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut answer = Vec::new();
+        stream
+            .take(1 << 20)
+            .read_to_end(&mut answer)
+            .map_err(|e| e.to_string())?;
+        Ok(answer)
+    };
+    let late = || format!("its server did not answer within {} s", ANSWER.as_secs());
+    let answer = tokio::time::timeout(ANSWER, tokio::task::spawn_blocking(ask))
+        .await
+        .map_err(|_| late())?
+        .map_err(|_| late())?
+        .map_err(|e| format!("its server did not answer: {e}"))?;
+    listed(&answer)
+}
+
+fn listed(answer: &[u8]) -> std::result::Result<Vec<String>, String> {
+    let raw = String::from_utf8_lossy(answer);
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let code = head.split_whitespace().nth(1).unwrap_or_default();
+    if code != "200" {
+        return Err(format!("its server answered {code} to GET /models"));
+    }
+    let list: Value = serde_json::from_str(body).map_err(|_| "its server sent no model list")?;
+    let rows = list.get("data").and_then(Value::as_array);
+    let rows = rows.ok_or("its server sent no model list")?;
+    Ok(rows.iter().map(|r| text(r, "id").to_string()).collect())
+}
+
 /// Whether a URL is on `host` or below it, over TLS.
 fn is_at(url: &str, host: &str) -> bool {
     let rest = url.strip_prefix("https://").unwrap_or_default();
@@ -501,6 +651,25 @@ mod tests {
         ] {
             assert_eq!(location(url, &own), at, "{url}");
         }
+        // The address kept for a check carries no user name or password.
+        assert_eq!(
+            bare("http://user:pw@gpu-box:8000/v1"),
+            "http://gpu-box:8000/v1"
+        );
+        assert_eq!(bare("http://127.0.0.1:8000/v1"), "http://127.0.0.1:8000/v1");
+        let model = ModelInfo::named("vllm/qwen-9");
+        let ok = "HTTP/1.0 200 OK\r\ncontent-type: application/json\r\n\r\n";
+        let list = listed(format!("{ok}{{\"data\":[{{\"id\":\"qwen-9\"}}]}}").as_bytes());
+        let up = Listed {
+            models: list.unwrap(),
+            error: None,
+        };
+        assert!(health_of(&model, &up, 1).up);
+        let other = health_of(&ModelInfo::named("vllm/other"), &up, 1);
+        assert_eq!(other.why.as_deref(), Some("its server does not list other"));
+        let refused = listed(b"HTTP/1.1 401 Unauthorized\r\n\r\n").unwrap_err();
+        assert_eq!(refused, "its server answered 401 to GET /models");
+        assert!(listed(format!("{ok}<html>").as_bytes()).is_err());
         let copilot = "https://api.individual.githubcopilot.com";
         assert_eq!(
             class("github-copilot", "oauth", copilot),

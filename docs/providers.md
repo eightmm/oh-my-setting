@@ -167,7 +167,8 @@ follow-up that waits for the run (`queued_followup`).
   only to the CLI it belongs to. So are `BASH_ENV`, `ENV` and exported Bash
   functions, which a worker's shell would run first. `oms-v2 doctor` lists what was kept back.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
-  `local`, a model on a computer of yours that Pi reaches, runs when it is named.
+  `local`, a model on a computer of yours that Pi reaches, runs when it is named,
+  and for light work also unnamed ([models on your computers](#models-on-your-computers)).
 - A plan login and its remaining quota are separate questions, and so are
   credits. Status shows each one, or says that it is not known.
 
@@ -188,7 +189,7 @@ call. Percentages in the pane and in status are the share *left* ("8% left · we
 | claude | `claude -p` control request `get_usage` | `rate_limits.limits[]` (`kind`, `percent_precise`, `resets_at`, model `scope`), `extra_usage.is_enabled`, `credits_can_pay` | `weekly`, `5h`, and `<model>-weekly` for a limit of one model; extra usage on → refuse from 98% | `locked_reason`, `extra_usage.spend_limit_reached`, `is_active` of a model's limit |
 | agy | `agy usage --json` | groups of models, each with buckets (`remaining_fraction`, `reset_time`) | `gemini-weekly`, `3p-5h` …, each for its own group of models; the pane shows the group that binds first | the group descriptions |
 | kiro | `kiro-cli chat --no-interactive /usage` (text) | `resets on DATE \| PLAN` and `Credits (X of N covered in plan), P%` | one `monthly` window of P% used; credits beyond the plan unknown → refuse from 98% | — |
-| pi | — | Pi reads no plan limits | "Pi reports no limits"; its routes run only when named | — |
+| pi | — | Pi reads no plan limits | "Pi reports no limits"; its routes run only when named, a local one also for light work | — |
 
 A reading that fails says why in the provider's notes, such as Codex's own `failed to
 fetch codex rate limits`, and the account runs nothing until a reading succeeds.
@@ -348,7 +349,7 @@ its class, its maker (`vendor`) where the id tells it, and where it computes
 | `subscription` | a sign-in Pi documents as a plan, at that plan's own address | also picked by OMS, where `[providers.pi]` lists name fragments |
 | `unknown` | another sign-in, such as OpenAI's at api.openai.com (an API organization may pay for it per token, which OMS cannot tell), or a plan sign-in sent to another address | only when named, with `subscription_only = false`, as a paid run |
 | `metered` | an API key | only when named, as a [paid run](#paid-runs) |
-| `local` | an endpoint on this computer (`localhost`, `127.*`, `[::1]`) or on one listed in `own_hosts` | only when named; whether it answers is not checked yet |
+| `local` | an endpoint on this computer (`localhost`, `127.*`, `[::1]`) or on one listed in `own_hosts` | when named, and for light work once it has worked ([below](#models-on-your-computers)) |
 
 ```toml
 [providers.pi]
@@ -361,7 +362,8 @@ alone; agy has its own. One model through several routes stays several routes, e
 with its own account and limits; `vendor` says that they are one model. Each model
 also carries `last_verified_at`, when a run of that account on it last succeeded,
 taken from the run records. In the pane each provider in Pi has a row, such as
-`github-copilot  available · Pi reports no limits` or `ollama  local · qwen… · not checked`.
+`github-copilot  available · Pi reports no limits` or `ollama  local · qwen… · up` (`down`,
+or `not checked` before routing has looked at its server).
 
 ### Pi's own model
 
@@ -403,6 +405,32 @@ lacks (`write` for Kiro), a missing login, a paid account, or a login outside
 --dry-run`, `route.resolve` and `oms_status about=models` show the same list
 without asking a model; the Hub's report shows it for a run. Small tasks need
 no worker at all; the tool text tells the main model so.
+
+### Models on your computers
+
+A model that Pi reaches on this computer or on one in `own_hosts` costs nothing and
+uses no plan, so OMS also picks it unnamed, through Pi's own login, when all of
+these hold:
+
+- its server lists it: `GET {baseUrl}/models` answers within 1 s, over plain HTTP and
+  without a key. The answer holds for 60 s for every session; only routing asks,
+  never the HUD, and OMS never starts or stops the server.
+- a run on it has succeeded before (`last_verified_at`): name it once to start.
+- the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless
+  it asks for `deep`, or a subtask or write run of the `fast` profile. `deep` work,
+  verification and larger reviews stay on the plans.
+- the task and diff, at about 4 characters a token, take at most half of its
+  context window; the rest is for its instructions, what it reads and its answer.
+
+For `fast` work it ranks first; for other light work it is the fallback after the
+plans, even past `max_fallbacks`, so a spent or limited plan hands the run to it
+instead of a wait for a reset. A recent failure moves it last like any other, and
+`on_quota_exhausted = "stop"` still stops. The route says why, as `local: up,
+verified 2h ago, a read-only question`, or why not, as `local models:
+vllm/qwen4: down (connection refused)`; a server that stopped between routing and
+the start is passed over with `transport_error`. A failed run falls back as usual
+and is recorded. Its server takes 2 runs at once, named or not, since it is
+usually one GPU. `[local] auto = false` turns the unnamed choice off.
 
 agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
 exists, but Google ranks it beside Neon, not above it, both draw on the same
@@ -481,6 +509,9 @@ keep_runs = 200
 
 [goal]
 check_sandbox = true                # a goal's check: no network, an empty home
+
+[local]
+auto = true                         # models on your computers also for light work, unnamed
 
 [providers.agy]                     # name fragments, matched against the catalog
 fast = ["hydrogen"]
