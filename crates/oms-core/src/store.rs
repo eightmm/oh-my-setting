@@ -834,4 +834,52 @@ mod tests {
         assert_eq!(store.events(&id, seq - 1, 10).unwrap().len(), 1);
         let _ = fs::remove_dir_all(root);
     }
+
+    #[test]
+    fn a_run_that_a_live_verify_checks_is_not_pruned() {
+        use crate::types::{Action, Mode, RunRecord, RunStatus};
+        let root = std::env::temp_dir().join(format!("oms-v2-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let mut ra = RunRecord::new(
+            "ra".into(),
+            Action::Delegate,
+            Mode::Write,
+            "t".into(),
+            "/p".into(),
+        );
+        ra.status = RunStatus::Succeeded;
+        let mut rb = RunRecord::new(
+            "rb".into(),
+            Action::Delegate,
+            Mode::Write,
+            "t".into(),
+            "/p".into(),
+        );
+        rb.status = RunStatus::Succeeded;
+        let mut rv = RunRecord::new(
+            "rv".into(),
+            Action::Verify,
+            Mode::Write,
+            "t".into(),
+            "/p".into(),
+        );
+        rv.status = RunStatus::Running;
+        rv.of = Some("ra".into());
+        for run in [&ra, &rb, &rv] {
+            store.make_dir(&run.id).unwrap();
+            store.save(run).unwrap();
+        }
+        // The verify still at work reads `ra`, so pruning keeps it; `rb` goes.
+        store.prune(0);
+        assert!(store.load("ra").is_ok());
+        assert!(store.load("rb").is_err());
+        assert!(store.load("rv").is_ok());
+        // Once the verify has ended, nothing holds `ra` back.
+        rv.status = RunStatus::Succeeded;
+        store.save(&rv).unwrap();
+        store.prune(0);
+        assert!(store.load("ra").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
 }

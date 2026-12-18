@@ -962,6 +962,10 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
             "`of` belongs to a verify",
         ),
         (json!({"action": "verify", "of": "rnone"}), "rnone"),
+        (
+            json!({"action": "verify", "of": of, "continue_run": checked["id"]}),
+            "a follow-up has the run it checks already",
+        ),
         (json!({"action": "verify", "of": job}), "is a command"),
         (
             json!({"action": "verify", "of": of, "cwd": elsewhere}),
