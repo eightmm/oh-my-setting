@@ -109,11 +109,15 @@ test("selection, report and escape", async () => {
 	assert.match(h.text(), /codex gpt-9-sol chosen: deep profile matches `sol`\n.*claude skipped: claude needs a login in its own CLI\n.*no diff attached[^]*Full report text/);
 	assert.equal(h.text().match(/needs a login/g)?.length, 1);
 	assert.match(h.text(), /History: queued → starting → succeeded \+12s\n\s*Recovered: the process that ran it had ended\./);
+	// What the Hub shows needs no notice elsewhere.
+	assert.equal(h.hub.watching("r1"), true);
+	assert.equal(h.hub.watching("r9"), false);
 	await h.press(ESC as string);
 	assert.equal(h.closed(), false);
 	await h.press(ESC as string);
 	assert.equal(h.closed(), true);
 	h.hub.dispose();
+	assert.equal(h.hub.watching("r1"), false);
 });
 
 test("Hub can scope recent runs on the core to the session that started them", async (t) => {

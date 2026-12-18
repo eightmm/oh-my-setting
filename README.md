@@ -153,12 +153,14 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 oms-v2 run "Is this locking scheme sound?"          # ask
 oms-v2 run --action review "Check the retry logic"  # gets the uncommitted diff
 oms-v2 run --action review --base main "Ready to merge?"  # all changes since main
+oms-v2 run --action review --base main...FETCH_HEAD "Ready?"  # a fetched pull request, without main's later work
 oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
 oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # in the OMS sandbox
 oms-v2 run --dry-run --action review x              # who would run, and why
 oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms-v2 agents | watch | result ID [--patch] | cancel ID
 oms-v2 ci                                           # waits for GitHub's checks of this commit
+oms-v2 ci --now [--pr N|URL]                        # how it stands now: checks, failed logs, open threads
 oms-v2 on lab [--submit] -- make bench              # on another computer of yours, on the code as it is here
 oms-v2 machines [NAME] | attach ID                  # those computers; what was started there
 oms-v2 storage | cleanup [--yes]                    # the copies of the code there; which may go
