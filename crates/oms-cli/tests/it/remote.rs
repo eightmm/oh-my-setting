@@ -687,6 +687,17 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     );
     let want = (json!("102"), json!(2), json!(5), Value::Null);
     assert_eq!(of_job, (&want.0, &want.1, &want.2, &want.3), "{kept}");
+    // The kind of GPU is the job's allocation's; what the user says wins and is checked.
+    assert_eq!(kept["gpu_type"], json!("a100"), "{kept}");
+    let said = rig.cli(&[&bench[..], &["--set", "gpu_model=H100"]].concat());
+    assert!(
+        err(&said).contains("[gpu_model H100 was given; Slurm gave the job a100]"),
+        "{said:?}"
+    );
+    assert_eq!(
+        rig.json(&["bench", "speed"])[0]["conditions"]["gpu_model"],
+        "H100"
+    );
 
     let look = rig.cli(&["machines", "lab"]);
     assert!(

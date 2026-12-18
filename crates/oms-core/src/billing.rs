@@ -104,6 +104,53 @@ pub fn worker_env(
     env
 }
 
+/// What tells one shell, terminal or project from another, and nothing about the login;
+/// left out of a probe's key even where `pass_env` gives it to workers. A probe asks
+/// about the login and the plan, never about a project, so the directory is left out
+/// too: otherwise sessions of two projects, or `doctor` in a terminal and a Pi in tmux,
+/// would never share a reading.
+const SESSION_ENV: &[&str] = &[
+    "PATH",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "_",
+    "TERM",
+    "TERM_*",
+    "COLORTERM",
+    "COLUMNS",
+    "LINES",
+    "LS_COLORS",
+    "WINDOWID",
+    "TMUX",
+    "TMUX_*",
+    "SSH_*",
+    "LANG",
+    "LANGUAGE",
+    "LC_*",
+    "TZ",
+    "TMPDIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    // Of the login to the desktop or over ssh, not of the CLI's account. The XDG
+    // directories of data, settings, state and cache stay: CLIs keep logins there.
+    "XDG_SESSION_*",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_SEAT*",
+    "XDG_VTNR",
+    "XDG_RUNTIME_DIR",
+    "XDG_MENU_PREFIX",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "XDG_GREETER_DATA_DIR",
+    // Tools of the project the session works on.
+    "VIRTUAL_ENV",
+    "CONDA_*",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "NVM_DIR",
+    "OMS_V2_*",
+];
+
 /// What a probe's answer depends on, to key a reading kept for every session of this
 /// user: the login, the program and its build, the CLI's directories and the
 /// settings that shape the answer. None where a credential is in play, or no
@@ -124,24 +171,8 @@ pub fn probe_key(cfg: &Config, login: &Login) -> Option<String> {
         serde_json::to_string(&cfg.provider(login.kind.id())).ok()?,
     ];
     let env = worker_env(cfg, login, crate::process::own_env().into_iter());
-    let volatile = [
-        "PATH",
-        "TERM",
-        "COLORTERM",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "TMPDIR",
-        // Of the login to the desktop or over ssh, not of the CLI's account.
-        "XDG_SESSION_ID",
-        "XDG_SESSION_TYPE",
-        "XDG_SESSION_CLASS",
-        "XDG_SESSION_DESKTOP",
-        "XDG_SESSION_PATH",
-        "XDG_CURRENT_DESKTOP",
-        "XDG_SEAT",
-        "XDG_SEAT_PATH",
-        "XDG_VTNR",
-    ];
-    for (name, value) in env.iter().filter(|(n, _)| !volatile.contains(&n.as_str())) {
+    let unrelated = |name: &str| SESSION_ENV.iter().any(|p| matches(p, name));
+    for (name, value) in env.iter().filter(|(n, _)| !unrelated(n)) {
         let upper = name.to_uppercase();
         let secret = ["KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CRED"];
         if metered(name) || name == CLAUDE_TOKEN || secret.iter().any(|w| upper.contains(w)) {

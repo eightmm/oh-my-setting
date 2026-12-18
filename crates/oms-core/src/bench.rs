@@ -1,7 +1,7 @@
 //! A measured number tied to the code that gave it, and what it is compared with.
 //! One file of records per project, in the state directory.
 use crate::{
-    remote, scrub,
+    remote, scrub, slurm,
     store::{Store, write_atomic},
     types::{Failure, Result},
     workspace,
@@ -35,6 +35,9 @@ pub struct Record {
     pub job: Option<String>,
     /// Of one task of a job; unknown where nobody counted.
     pub gpus: Option<u64>,
+    /// The kind of GPU Slurm gave the job, as `a100`; unknown where it named none.
+    #[serde(default)]
+    pub gpu_type: Option<String>,
     /// The commit that was checked out, and the files that differed from it.
     pub commit: Option<String>,
     pub changed: usize,
@@ -411,13 +414,50 @@ pub fn at(r: &Record) -> String {
     format!("{}{files}", scrub::head(commit, 8))
 }
 
-/// The conditions of a run, with the GPUs Slurm counted where nobody said otherwise.
+/// The conditions of a run, with the GPUs Slurm gave where nobody said otherwise.
 pub fn conditions(r: &Record) -> BTreeMap<String, String> {
     let mut all = r.conditions.clone();
     if let Some(n) = r.gpus {
         all.entry("gpu_count".into()).or_insert(n.to_string());
     }
+    if let Some(kind) = &r.gpu_type {
+        all.entry("gpu_model".into()).or_insert(kind.clone());
+    }
     all
+}
+
+/// The GPUs of one task and their kind that Slurm gave a job on its compute nodes,
+/// each only where all its rows agree.
+pub fn allocated(rows: &[slurm::Job]) -> (Option<u64>, Option<String>) {
+    fn one<T: PartialEq>(mut all: impl Iterator<Item = Option<T>>) -> Option<T> {
+        let first = all.next()??;
+        all.all(|x| x.as_ref() == Some(&first)).then_some(first)
+    }
+    let kinds = rows
+        .iter()
+        .map(|j| j.gpu_type.as_ref().map(|k| k.to_lowercase()));
+    (one(rows.iter().map(|j| j.gpus)), one(kinds))
+}
+
+/// What the user gave that differs from what Slurm gave the job.
+pub fn disagreements(r: &Record) -> Vec<String> {
+    let given = |key: &str| r.conditions.get(key);
+    let mut out = Vec::new();
+    if let (Some(n), Some(said)) = (r.gpus, given("gpu_count"))
+        && *said != n.to_string()
+    {
+        out.push(format!(
+            "gpu_count {said} was given; Slurm gave {n} for one task of the job"
+        ));
+    }
+    if let (Some(kind), Some(said)) = (&r.gpu_type, given("gpu_model"))
+        && !said.eq_ignore_ascii_case(kind)
+    {
+        out.push(format!(
+            "gpu_model {said} was given; Slurm gave the job {kind}"
+        ));
+    }
+    out
 }
 
 /// The exact files of a run; None when they are not known.
@@ -769,6 +809,7 @@ mod tests {
             computer: Some("pc".into()),
             job: None,
             gpus: None,
+            gpu_type: None,
             commit: Some(commit.into()),
             changed: 0,
             tree: None,
@@ -1015,6 +1056,48 @@ mod tests {
         // What rounding leaves of equal values is no spread.
         let tenths = [at(0.1, "c1", "1"), at(0.1, "c1", "2")];
         assert!(compare(&tenths, &at(0.1, "c1", "3")).ends_with(", sd 0"));
+    }
+
+    #[test]
+    fn slurm_s_gpus_count_only_where_its_rows_agree_and_what_is_given_wins() {
+        let row = |gpus, kind: Option<&str>| slurm::Job {
+            gpus,
+            gpu_type: kind.map(Into::into),
+            ..Default::default()
+        };
+        let a100 = row(Some(2), Some("A100"));
+        assert_eq!(
+            allocated(&[a100.clone(), a100.clone()]),
+            (Some(2), Some("a100".into()))
+        );
+        assert_eq!(
+            allocated(&[a100.clone(), row(Some(2), Some("h100"))]),
+            (Some(2), None)
+        );
+        assert_eq!(allocated(&[a100.clone(), row(Some(4), None)]), (None, None));
+        assert_eq!(allocated(&[]), (None, None));
+        // Two jobs whose GPUs Slurm named compare without anybody saying more.
+        let job = |kind: &str| Record {
+            gpus: Some(2),
+            gpu_type: Some(kind.into()),
+            computer: None,
+            ..rec(1.0, "x")
+        };
+        assert_eq!(judge(&job("a100"), &job("a100")).0, Level::Comparable);
+        assert_eq!(
+            judge(&job("a100"), &job("h100")),
+            (Level::Incomparable, vec!["other gpu_model (a100)".into()])
+        );
+        let mut given = job("a100");
+        given.conditions.insert("gpu_model".into(), "H100".into());
+        given.conditions.insert("gpu_count".into(), "2".into());
+        assert_eq!(conditions(&given)["gpu_model"], "H100");
+        assert_eq!(
+            disagreements(&given),
+            ["gpu_model H100 was given; Slurm gave the job a100"]
+        );
+        given.conditions.insert("gpu_model".into(), "A100".into());
+        assert!(disagreements(&given).is_empty());
     }
 
     #[test]

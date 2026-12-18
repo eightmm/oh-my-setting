@@ -209,11 +209,13 @@ Each earlier run is judged against the new one as `comparable`, `partially_compa
 | `quality` | dataset, its version and split, evaluation budget. A fingerprint counts when either side has it | GPUs, CPU, CUDA, driver, the machine |
 | none | every condition either side has, the machine and the computer | |
 
-A condition one side lacks makes the result `unknown`, never the same. The GPU count Slurm reports
-is used when none is given. The GPU model of a job is never guessed from the machine's login node.
-Any other condition that differs makes the result `partially_comparable`. Runs with no kind and no
-conditions need the same command, machine and computer, as before. Slurm does not say which kind of
-GPU a job had, so two jobs give a verdict only with `--kind` or `gpu_model` on both.
+A condition one side lacks makes the result `unknown`, never the same. For a job read with `--from`,
+the GPU count and kind Slurm gave it on its compute nodes, as `a100`, stand for `gpu_count` and
+`gpu_model` when none is given, never what the login node has. Rows of the job that disagree leave
+them unknown. A value given with `--set` or `--meta` wins, and one that differs from Slurm's is
+named. Any other condition that differs makes the result `partially_comparable`. Runs with no kind
+and no conditions need the same command, machine and computer, as before; two jobs, whose computer
+Slurm chose, need a GPU model on both.
 
 The same files under the same conditions are repeats. For this code and for the latest other code
 that can be compared, OMS gives n, mean, median, min, max and standard deviation, and how much

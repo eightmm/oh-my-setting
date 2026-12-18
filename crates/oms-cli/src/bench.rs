@@ -139,13 +139,7 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         None => bench::settle(&tail.text(), &metric, record.exit),
     };
     record.conditions.extend(set);
-    if let (Some(n), Some(given)) = (record.gpus, record.conditions.get("gpu_count"))
-        && *given != n.to_string()
-    {
-        notes.push(format!(
-            "gpu_count {given} was given; Slurm counted {n} for one task of the job"
-        ));
-    }
+    notes.extend(bench::disagreements(&record));
     (record.value, record.exit) = (value, exit);
     // The same run read again is no repeat of it.
     let mut earlier = bench::load(&store, &key);
@@ -246,6 +240,7 @@ async fn here(
         computer: host(),
         job: None,
         gpus: None,
+        gpu_type: None,
         commit: Some(head),
         changed,
         tree: Some(tree),
@@ -344,6 +339,9 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
     // A job's time in the queue is no time of the benchmark.
     let ran = rows().find_map(|j| slurm::seconds(&j.elapsed));
     let secs = ran.map_or(r.seen_at - r.started_at, |s| s as i64);
+    // What the job had on its compute nodes, not what the login node has.
+    let rows: Vec<_> = rows().cloned().collect();
+    let (gpus, gpu_type) = bench::allocated(&rows);
     Record {
         name: name.into(),
         metric: metric.into(),
@@ -353,7 +351,8 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         machine: r.machine.clone(),
         computer: r.slurm.is_none().then(|| r.computer.clone()).flatten(),
         job: r.slurm.as_ref().and_then(|s| s.job.clone()),
-        gpus: rows().find_map(|j| j.gpus),
+        gpus,
+        gpu_type,
         // A command in a directory there has no commit here.
         commit: r.head.clone().or(r.commit.clone()),
         changed: r.changed + r.changed_there,
