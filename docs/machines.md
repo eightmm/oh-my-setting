@@ -55,7 +55,7 @@ oms-v2 attach m6b1f… --stop            # ends exactly this command or job
 oms-v2 attach m6b1f… --forget          # drops only the record here
 ```
 
-In Pi you just say so; the agent finds the machines, limits and commands in `oms_status` (`machines`).
+In Pi you just say so; the agent finds the machines, limits and commands in `oms_machines`.
 
 **The code is the code here, as it is now.** Uncommitted changes are put into a commit of
 their own, which no branch sees, and sent straight to the machine with Git. It runs in a clean copy of
@@ -152,7 +152,7 @@ while one is slow, with what it said last. An unreachable machine says nothing a
 `oms-v2 jobs` always asks anew, also a machine that failed a moment ago. What it reads, the agent
 shares with every session for a minute (15 seconds when the agent is asked), and the agent leaves a
 machine that failed alone for one to fifteen minutes. `--since` counts in whole hours. Nothing asks
-by itself: no HUD frame and no timer, only you or the agent, through `oms_status` with `clusters`. An `until` that is over, or
+by itself: no HUD frame and no timer, only you or the agent, through `oms_machines` with `clusters`. An `until` that is over, or
 `enabled = false`, keeps a machine out of both views.
 
 `--gpus` gives observations, no plan: for each Slurm machine whether OMS may send such a job there,

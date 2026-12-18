@@ -99,6 +99,33 @@ tool text was not tried on a model after the cut. A test now fails if it grows p
 (about 95 tokens more by estimate), and 5,273 with its `machines` view and the handoff's
 `proposed` part.
 
+Later on 2026-12-18 the tools were regrouped ([the model's tools](architecture.md#the-models-tools)):
+`oms_agents` took over `oms_delegate`, `oms_result` and `oms_cancel`; `oms_changes`,
+`oms_handoff` and the new `oms_machines` (the `machines` and `clusters` views of
+`oms_status`) wait for Pi's `tool_search`, which OMS switches on. `node tests/context.ts` in `extensions/pi` now measures this: it
+records the first request of the real Pi, with `tool_search` loaded, once without OMS
+and once with it, and counts characters/4. The same requests were also counted with
+tiktoken `o200k_base`, outside the repository:
+
+| What OMS adds | Characters | Tokens, characters/4 | Tokens, o200k |
+|---|---|---|---|
+| before | 5,617 | 1,404 | 1,286 |
+| after | 3,944 | 986 | 893 |
+
+Of the 893: rules in Pi's system prompt 172 (the `oms_agents` and `oms_changes` rules
+went; one came that names each tool `tool_search` loads with the word that finds it
+alone, since a search for a name finds all of them by "oms"), `bash` 69, `oms_agents`
+404, `oms_status` 107, `tool_search` 141. With machines it is 909. A tool that
+`tool_search` loads costs one more model call and adds its declaration to the later
+requests of that branch, whose cached prefix a provider then reads anew once:
+`oms_changes` 183 tokens, `oms_handoff` 243, `oms_machines` 167. With both of the first
+two loaded a request carries 1,319, a little more than before. Without `tool_search`
+(`pi -ne`) they are declared from the start: 1,102 tokens without machines, 1,270 with
+them. Switching `tool_search` on also lets the model load the user's own deferred MCP
+tools. The test's limit is now 3,600 characters of `oms_` tools, `tool_search` and their
+rules (3,596 measured), for the `tool_search` case only; the regrouped text was not tried
+on a model.
+
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
 its report, of which OMS's frame is about 90 tokens; the worker gets about 90 tokens of

@@ -3,7 +3,7 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Look } from "./advisor.ts";
 import type { Core } from "./core.ts";
@@ -18,9 +18,9 @@ const MANY = 40;
 
 /** Tools that change no file of the user. Any other one may, a shell above all; of the language servers' only these. */
 const HARMLESS =
-	/^(read|grep|find|ls|tool_search|oms_(delegate|status|result|cancel|changes|handoff)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
+	/^(read|grep|find|ls|tool_search|oms_(agents|status|changes|handoff|machines)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
 
-export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionContext): Look } {
+export function changes(pi: ExtensionAPI, core: Core) {
 	/** The state before the part of the turn that is not recorded yet; null when there is no repository. */
 	let before: string | null | undefined;
 	/** The end of the last turn, for the advisor, which asks for the same. */
@@ -118,40 +118,39 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 	// A turn that quitting cut short has changed files too.
 	pi.on("session_shutdown", (_event, ctx) => settle(ctx));
 
-	pi.registerTool({
+	const actions = ["undo", "apply"] as const;
+	const tool = defineTool({
 		name: "oms_changes",
 		label: "OMS changes",
 		description:
-			"Changes of earlier turns and agents' patches. No id: the list, newest first. id: its diff and whether undo fits. " +
-			"undo takes one change out and keeps later work (undo again redoes); apply puts a change or patch (r… id) in. All or nothing; commits and index stay.",
-		promptGuidelines: [
-			"Find earlier changes with oms_changes, not Git. Undo or apply only when the user asked; if the change meant is unclear or files may hold the user's own edits, show the diff and ask first.",
-		],
+			"What earlier turns changed in files, and agents' patches; find them here, not in Git. No id: the list, newest first. id: its diff and whether undo fits. " +
+			"undo takes one change out and keeps later work (undo again redoes); apply puts a change or an agent's patch (r… id) in. All or nothing; commits and index stay. " +
+			"Undo or apply only when the user asked; if the change meant is unclear or files may hold the user's own edits, show the diff and ask first.",
 		parameters: Type.Object({
 			id: Type.Optional(Type.String({ description: "From the list" })),
 			files: Type.Optional(Type.Array(Type.String(), { description: "Only these files or directories" })),
-			undo: Type.Optional(Type.Boolean()),
-			apply: Type.Optional(Type.Boolean()),
+			action: Type.Optional(Type.Unsafe<(typeof actions)[number]>({ type: "string", enum: actions })),
 		}),
 		executionMode: "sequential",
-		async execute(_id, { id, files, undo, apply }, _signal, _onUpdate, ctx) {
+		async execute(_id, { id, files, action }, _signal, _onUpdate, ctx) {
 			// What this turn did so far is a change of its own, not part of an undo.
 			await record(ctx);
 			const { cwd } = ctx;
-			if (undo && apply) throw new Error("Either undo or apply, not both. Nothing was changed.");
-			if (!id) return text(`${undo || apply ? "Nothing was changed: choose an id first.\n" : ""}${await list(ctx)}`);
+			if (!id) return text(`${action ? "Nothing was changed: choose an id first.\n" : ""}${await list(ctx)}`, "listed");
 			const which = { cwd, id, ...(files?.length ? { files } : {}) };
-			if (undo || apply) {
+			if (action) {
 				const session = ctx.sessionManager.getSessionId();
-				const done = await core.call("history.undo", { ...which, session, forward: apply === true });
-				return text(outcome(done, id, apply === true));
+				const forward = action === "apply";
+				const done = await core.call("history.undo", { ...which, session, forward });
+				return text(outcome(done, id, forward), done.entry ? (forward ? "applied" : "undone") : "unchanged", id, done.entry?.id);
 			}
 			const forward = id.startsWith("r");
 			const shown = await core.call("history.show", which);
 			const trial = shown.total ? await core.call("history.undo", { ...which, forward, dry_run: true }) : undefined;
-			return text([...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"));
+			return text([...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"), "shown", id);
 		},
 	});
+	pi.registerTool({ ...tool, exposure: "deferred" });
 
 	async function list(ctx: ExtensionContext): Promise<string> {
 		const { root, entries } = await core.call("history.list", { cwd: ctx.cwd });
@@ -167,8 +166,9 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 	}
 
 	return {
+		tool,
 		/** A look for the advisor. Where the history wants the same one, both share it. */
-		look: (ctx) => async (since) => {
+		look: (ctx: ExtensionContext): Look => async (since) => {
 			if (since && since === settled?.since) return settled.seen;
 			const started = Date.now();
 			const seen = await ask(ctx, since);
@@ -181,7 +181,11 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 	};
 }
 
-const text = (body: string): AgentToolResult<undefined> => ({ content: [{ type: "text", text: body }], details: undefined });
+/** `entry` is the change an undo or apply recorded, which undoes it in turn. */
+const text = (body: string, state: string, id?: string, entry?: string): AgentToolResult<{ state: string; id?: string; entry?: string }> => ({
+	content: [{ type: "text", text: body }],
+	details: { state, ...(id ? { id } : {}), ...(entry ? { entry } : {}) },
+});
 
 /** A diff keeps its tabs, but nothing in it may reach the terminal as a command. */
 const plain = (body: string) =>

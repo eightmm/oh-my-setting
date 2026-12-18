@@ -64,7 +64,7 @@ export function facts(run: Run): string {
 		);
 		if (run.root) {
 			out.push(
-				`To adopt it: oms_changes with id ${run.id} and apply, from ${run.root}.`,
+				`To adopt it: oms_changes with id ${run.id} and action apply, from ${run.root}.`,
 				"If it does not fit, nothing is changed; merge by hand from the patch.",
 			);
 		}
@@ -87,7 +87,7 @@ export function facts(run: Run): string {
 		if (run.log && !run.summary) out.push("It printed nothing.");
 		if (run.log) out.push(`Full output, with the same line numbers: ${run.log}`);
 		// The core was lost; the next one finds the log.
-		else if (!isLive(run)) out.push("What it printed until then: oms_result with its id.");
+		else if (!isLive(run)) out.push("What it printed until then: oms_agents result with its id.");
 	} else if (run.status === "succeeded" && !run.tools) out.push("It used no tool: it read no file and ran nothing.");
 	// Sent is not received: only an acknowledged instruction is known to have arrived.
 	const told = run.instructions ?? [];

@@ -407,7 +407,7 @@ test("what happens now is a program and its target, never a raw command", () => 
 	] as [string, string][]) assert.equal(command(line), said, line);
 	assert.equal(activity("bash npm test"), "npm · test");
 	assert.equal(activity("edit /home/u/project/src/view.ts"), "edit · view.ts");
-	assert.equal(activity("oms_delegate review the parser change and say what breaks"), "delegate · review the parser change");
+	assert.equal(activity("oms_agents review the parser change and say what breaks"), "agents · review the parser change");
 	assert.equal(activity("thinking"), "thinking");
 	assert.equal(activity("bash cd /tmp"), "bash");
 	assert.ok(visibleWidth(activity(`bash ${"아주긴명령어".repeat(20)} x`)) <= 40);
@@ -471,7 +471,7 @@ test("work on another computer shows its last known state, and never a guess", (
 		assert.match(column(view, theme, 70, 60, now).join("\n"), new RegExp(`\n ${want.replace(/[()]/g, "\\$&")}\n`));
 	}
 	const told = elsewhere([machine({ state: "offline", uses: ["train"], notes: "shared" })], [job("RUNNING")], now).join("\n");
-	assert.match(told, /^Other computers \(about machines: how to use them\):\n {2}lab: slurm-login; offline \(seen 1m ago\); OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once; this project's train\. shared\n/);
+	assert.match(told, /^Other computers \(oms_machines: how to use them\):\n {2}lab: slurm-login; offline \(seen 1m ago\); OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once; this project's train\. shared\n/);
 	// Its limits are about what OMS sends, not what runs there.
 	const cpu = machine({ submit: { max_gpus: 0, max_hours: 1, max_jobs: 2, partitions: [], account: null } });
 	assert.match(elsewhere([cpu], [], now, true).join("\n"), /^Other computers \(`oms-v2 on NAME[^\n]*\n {2}lab: [^\n]*OMS may submit CPU-only jobs, ≤ 1 h, ≤ 2 at once$/);
