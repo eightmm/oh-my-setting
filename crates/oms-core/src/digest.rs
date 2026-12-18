@@ -121,6 +121,8 @@ static FAILED: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// A failed check comes first, with what was expected and what came up to the next blank line.
 static ASSERTED: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bassertion\b|AssertionError"));
+/// One side of a failed comparison, as Rust's `assert_eq!` prints it.
+static SIDE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(\s*(left|right)): (.+)$"));
 static WARNED: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bwarn(ing)?s?\b|Warning\b"));
 /// Totals that count no failure.
 static NONE_FAILED: LazyLock<Regex> = LazyLock::new(|| {
@@ -131,6 +133,41 @@ static NONE_FAILED: LazyLock<Regex> = LazyLock::new(|| {
 
 fn bare(line: &str) -> &str {
     line.trim_end_matches(['\n', '\r'])
+}
+
+/// A long side of a failed comparison next to its other side, from where the two
+/// first differ: the cut of an ordinary line would show only what they share.
+fn side(lines: &[&str], at: usize) -> Option<String> {
+    let this = SIDE.captures(bare(lines[at]))?;
+    let next = if &this[2] == "left" {
+        at + 1
+    } else {
+        at.checked_sub(1)?
+    };
+    let that = SIDE.captures(bare(lines.get(next)?))?;
+    let (value, other) = (this.get(3)?.as_str(), &that[3]);
+    if this[0].len() <= MAX_LINE || this[2] == that[2] {
+        return None;
+    }
+    let same: usize = value
+        .chars()
+        .zip(other.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .sum();
+    if same < MAX_LINE / 2 {
+        return None;
+    }
+    let mut from = same - 60;
+    while !value.is_char_boundary(from) {
+        from -= 1;
+    }
+    Some(format!(
+        "{}: {}… [the first {same} bytes are the same on both sides] …{}",
+        &this[1],
+        scrub::head(value, 40),
+        scrub::head(&value[from..], MAX_LINE - 120)
+    ))
 }
 
 /// The last state of a line that was drawn several times, and how many went.
@@ -322,7 +359,10 @@ impl<'a> Output<'a> {
             return short;
         }
         let Self { lines, noise, .. } = self;
-        let cut = |at: usize| scrub::head(settled(lines[at]).0, MAX_LINE);
+        let cut = |at: usize| match side(lines, at) {
+            Some(shown) => Cow::Owned(shown),
+            None => Cow::Borrowed(scrub::head(settled(lines[at]).0, MAX_LINE)),
+        };
         let mut chosen = BTreeSet::new();
         // Each line may open a gap, so it pays for a marker unless it has a neighbour.
         let mut room = max.saturating_sub(80);
@@ -389,7 +429,7 @@ impl<'a> Output<'a> {
                 out.push_str(&format!("[lines {}-{at} left out]\n", next + 1));
             }
             let line = settled(lines[at]).0;
-            out.push_str(cut(at));
+            out.push_str(&cut(at));
             out.push_str(if line.len() > MAX_LINE { "…\n" } else { "\n" });
             next = at + 1;
         }
@@ -697,6 +737,28 @@ mod tests {
             + &said(240)
             + &said(360);
         has(&summary(&log, 20_000), &sides);
+
+        // Each side on one long line, as `{:?}` of a long text prints it, and more than a report holds:
+        // where they differ, not where they agree.
+        let long = |sha: &str| {
+            rows(600, r#"\"key_§\": §,\n"#).replace('\n', "")
+                + &format!(r#"\"sha\": \"{sha}\",\n\"tail\": 1"#)
+        };
+        let log = format!(
+            "---- dock::replays stdout ----\nassertion `left == right` failed\n  left: (\"{}\")\n right: (\"{}\")\nnote: run with `RUST_BACKTRACE=1`\n",
+            long("9322b16f"),
+            long("54995198")
+        ) + &said(0);
+        for max in [2500, 20_000] {
+            has(
+                &summary(&log, max),
+                &[
+                    " bytes are the same on both sides] …",
+                    r#"\"sha\": \"9322b16f\",\n\"tail\": 1")"#,
+                    r#"\"sha\": \"54995198\","#,
+                ],
+            );
+        }
     }
 
     #[test]
