@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Hub, type HubHost } from "../src/hub.ts";
-import { facts } from "../src/format.ts";
+import { clock, facts } from "../src/format.ts";
 import type { Run } from "../src/protocol.ts";
 
 const base: Run = {
@@ -352,6 +352,13 @@ test("a patch whose verify command failed is marked, not offered, and applied on
 	assert.match(h.text(), /verify command failed with exit code 101/);
 	await h.press("a");
 	assert.match(h.text(), /Its verify command failed\. Apply patch w1 to \/w\? y apply/);
+	// A queued run that waits for its plan says until when, in the list and in its report.
+	const reset = Math.round(Date.now() / 1000) + 600;
+	const parked = { ...base, id: "q1", status: "queued" as const, started_at: null, finished_at: null, activity: "waiting for reset", resume_at: reset };
+	const w = open([parked], { "agent.result": { run: parked, text: "" }, "agent.output": { text: "", next: 0 } });
+	t.after(() => w.hub.dispose());
+	await w.settle();
+	assert.match(w.text(), new RegExp(`waiting for reset ${clock(reset)}`));
 });
 
 test("a narrow confirmation keeps the action keys visible", async (t) => {

@@ -210,7 +210,8 @@ yet (cargo test: exit 1); continue toward: …`), which starts the next turn. At
 limit the model is asked once to say what is left. A turn that ended in an error
 pauses the goal; for a usage limit until Pi's "try again in" time, or else the
 reset of the account whose vendor matches Pi's model, if that is known and
-within 24 h. A timer resumes it while the session is open; a session that starts
+within 24 h. That turn counts, so a plan that never resets as said cannot wake
+the goal forever; Pi's own retry that worked does not pause it. A timer resumes it while the session is open; a session that starts
 after that time says so and leaves resuming to the user.
 
 ## Sessions

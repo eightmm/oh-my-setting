@@ -579,18 +579,18 @@ impl Manager {
         let sleep = tokio::time::sleep(Duration::from_secs(wake));
         tokio::pin!(sleep);
         let mut tick = tokio::time::interval(Duration::from_millis(500));
-        loop {
+        let woke = loop {
             tokio::select! {
-                () = &mut sleep => break,
-                _ = cancelled.wait_for(|c| *c) => return Err(()),
-                _ = tick.tick() => if self.store.cancel_requested(id) { return Err(()) },
+                () = &mut sleep => break Ok(true),
+                _ = cancelled.wait_for(|c| *c) => break Err(()),
+                _ = tick.tick() => if self.store.cancel_requested(id) { break Err(()) },
             }
-        }
+        };
         self.update(id, |run| {
             run.activity = None;
             run.resume_at = None;
         });
-        Ok(true)
+        woke
     }
 
     /// The account the user switched this provider to, or the provider itself.

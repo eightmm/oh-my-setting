@@ -62,6 +62,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	/** What it does between turns, such as waiting for CI. */
 	let note: string | undefined;
 	let timer: NodeJS.Timeout | undefined;
+	let checking: number | undefined;
+	let queued: number | undefined;
 
 	const session = () => context?.sessionManager.getSessionId() ?? "";
 	const show = (next: Goal | null | undefined, doing?: string) => {
@@ -113,6 +115,22 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 
 	/** Runs the check of the goal and applies the rules, unless a turn began meanwhile. */
 	async function judge(ctx: ExtensionContext, mine: number): Promise<void> {
+		// One check at a time; one asked for a later turn runs after it.
+		if (checking !== undefined) {
+			if (mine !== checking) queued = mine;
+			return;
+		}
+		checking = mine;
+		try {
+			await check(ctx, mine);
+		} finally {
+			checking = undefined;
+		}
+		const next = queued;
+		queued = undefined;
+		if (next === turn) await judge(ctx, next);
+	}
+	async function check(ctx: ExtensionContext, mine: number): Promise<void> {
 		const g = goal;
 		if (!g) return;
 		let met = false;
@@ -169,7 +187,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			note = undefined;
 		}
 		// A goal that was met stays in view until the user asks for something else.
-		if (event.messageType !== "custom" && goal?.state === "met") show(undefined);
+		if (event.messageType !== "custom" && goal?.state === "met") void update({ op: "clear" }).catch(() => show(undefined));
 	});
 	pi.on("tool_execution_start", () => {
 		turnTools++;
@@ -177,7 +195,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	pi.on("message_end", ({ message }) => {
 		if (message.role !== "assistant") return;
 		turnTokens += (message.usage?.input ?? 0) + (message.usage?.output ?? 0);
-		if (message.stopReason === "error") failure = message.errorMessage ?? "an error";
+		// Pi retries some errors itself; only how the last reply ended counts.
+		failure = message.stopReason === "error" ? (message.errorMessage ?? "an error") : undefined;
 	});
 
 	pi.registerTool({
@@ -258,7 +277,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 				show((await core.call("goal.get", { session: session() })).goal, note);
 				return ctx.ui.notify(goal ? report(goal) : `No goal is set. ${HELP}`, "info");
 			}
-			if (verb === "pause" || verb === "resume" || verb === "clear") {
+			if (words.length === 1 && (verb === "pause" || verb === "resume" || verb === "clear")) {
 				if (verb === "pause") await pause("paused by you");
 				else await update({ op: verb });
 				arm();

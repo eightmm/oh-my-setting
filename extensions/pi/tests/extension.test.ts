@@ -603,6 +603,9 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	// The old turn requested handoff before another client made this edit.
 	writeFileSync(join(r.repo, "a.txt"), "edited while the handoff was queued\n");
 	await r.emit("agent_settled", { aborted: false });
+	// A goal goes along too.
+	r.ctx.isIdle = () => false;
+	await r.command("goal ship it --check true");
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-2");
 		const sendUserMessage = async (text: string) => {
@@ -625,6 +628,9 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await r.emit("agent_start");
 	await new Promise((next) => setTimeout(next, 600));
 	assert.equal(r.messages.length, 3, "told once");
+	await r.command("goal");
+	assert.match(r.notes.at(-1) ?? "", /^goal: ship it\ncheck: true exits 0\nactive/);
+	await r.command("goal clear");
 
 	// The new session has another model than the one that was chosen: nothing is sent.
 	let left = "";
@@ -697,6 +703,20 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	writeFileSync(join(r.home, "open"), "");
 	await until("both results", () => r.messages.flatMap((m) => m.message.details.runs).length === 3);
 	assert.equal(r.calls().length, 3);
+
+	// One whose plan is used up when its turn comes waits for the reset, and the call returns.
+	rmSync(join(r.home, "open"));
+	const calls = r.calls().length;
+	const busy = await start("FAKE=gate again", "codex");
+	await until("it works", () => r.calls().length > calls);
+	const later = r.tool("oms_delegate", { action: "ask", task: "and then?", continue_run: busy });
+	const reset = Math.round(Date.now() / 1000) + 3;
+	const limits = { rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: reset }, credits: { hasCredits: false } } };
+	writeFileSync(join(r.home, "codex.limits"), JSON.stringify({ id: 3, result: limits }));
+	writeFileSync(join(r.home, "open"), "");
+	const got = body(await later);
+	assert.match(got, new RegExp(`^r\\w+ waits for its plan to reset at ${clock(reset)}; its result will arrive as a message\\.`));
+	await until("its result after the reset", () => r.messages.some((m) => /and then\?/.test(JSON.stringify(m.message.details))));
 });
 
 /** What Pi gives a TUI: a widget slot, a theme and the context share. */
@@ -923,9 +943,11 @@ for (const mode of ["print", "json"]) {
 }
 
 /** A turn the goal started: its tool calls, its tokens, how it ended. */
-async function goalTurn(r: Rig, tools: number, end: object = {}): Promise<void> {
+async function goalTurn(r: Rig, tools: number, end: object = {}, retried = false): Promise<void> {
 	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
 	for (let n = 0; n < tools; n++) await r.emit("tool_execution_start", { toolCallId: `g${n}`, toolName: "bash", args: {} });
+	// Pi retried an error itself, and the retry worked.
+	if (retried) await r.emit("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "429 Too Many Requests" } });
 	await r.emit("message_end", { message: { role: "assistant", usage: { input: 100, output: 20 }, stopReason: "stop", ...end } });
 	await r.emit("agent_settled", { aborted: false });
 }
@@ -938,9 +960,13 @@ run("a goal the user set goes on after each turn until its check passes", async 
 	assert.match(said()[0] ?? "", /^goal: a\.txt says done\. Work toward it\. OMS runs grep -q done a\.txt to check it; [^]*at most 3 turns\.$/);
 	assert.deepEqual(r.messages[0]?.options, { triggerTurn: true });
 	assert.equal(r.messages[0]?.message.customType, "oms-goal");
-	await goalTurn(r, 2);
+	await goalTurn(r, 2, {}, true);
 	await until("the check", () => said().length === 2);
 	assert.equal(said()[1], "goal: not met yet (grep -q done a.txt: exit 1); continue toward: a.txt says done. Turn 2 of at most 3.");
+	// It survives a reload.
+	await r.replace("reload", "session-1");
+	await r.command("goal");
+	assert.match(r.notes.at(-1) ?? "", /^goal: a\.txt says done\n[^]*\nactive · turn 1\/3\n/);
 	// The model sees how it stands but cannot set one.
 	assert.match(body(await r.tool("oms_goal", {})), /^goal: a\.txt says done\ncheck: grep -q done a\.txt exits 0\nactive · turn 1\/3\nlast check: grep -q done a\.txt: exit 1$/);
 	assert.equal("condition" in r.tools.oms_goal.parameters.properties, false);
@@ -950,10 +976,12 @@ run("a goal the user set goes on after each turn until its check passes", async 
 	const at = Math.round(Date.now() / 1000 + 42 * 60);
 	assert.match(r.notes.at(-1) ?? "", /^goal paused: You have hit your ChatGPT usage limit[^]*; it goes on at \d\d:\d\d\. \/oms goal resume goes on now\.$/);
 	await r.command("goal");
-	assert.match(r.notes.at(-1) ?? "", new RegExp(`\\npaused until ${clock(at)} \\(You have hit[^\\n]*min\\.\\) · turn 1/3\\n`));
+	// The turn that met the limit counts.
+	const when = `(${clock(at - 2)}|${clock(at)})`;
+	assert.match(r.notes.at(-1) ?? "", new RegExp(`\\npaused until ${when} \\(You have hit[^\\n]*min\\.\\) · turn 2/3\\n`));
 	assert.equal(said().length, 2);
 	await r.command("goal resume");
-	assert.match(said()[2] ?? "", /^goal: resumed; continue toward: a\.txt says done\. Turn 2 of at most 3\.$/);
+	assert.match(said()[2] ?? "", /^goal: resumed; continue toward: a\.txt says done\. Turn 3 of at most 3\.$/);
 	// A stopped turn pauses it too.
 	await goalTurn(r, 0);
 	await r.emit("agent_settled", { aborted: true });

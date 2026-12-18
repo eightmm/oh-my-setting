@@ -225,6 +225,15 @@ pub async fn update(manager: &Manager, up: Update) -> Result<(Option<Goal>, Next
                 });
             }
             goal.state = State::Paused;
+            // The turn that met the limit counts, so a plan that never resets as said
+            // cannot wake it forever.
+            if limit {
+                goal.turns += 1;
+            }
+            if limit && goal.turns >= goal.max_turns {
+                (goal.state, goal.until) = (State::Stopped, None);
+                reason = format!("{} turns", goal.max_turns);
+            }
             goal.reason = Some(reason);
             Some(goal)
         }

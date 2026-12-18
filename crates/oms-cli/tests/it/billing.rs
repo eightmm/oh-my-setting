@@ -124,6 +124,7 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
     rig.put("codex.limits", &limits(10, now + 3600));
     let first = c.run("look again FAKE=gate", json!({"provider": "codex"}));
     let next = c.run("and then?", json!({"continue_run": first}));
+    let dropped = c.run("and else?", json!({"continue_run": first}));
     crate::rig::eventually("the second one is up", || rig.model_calls().len() == 2);
     let soon = now + 3;
     rig.put("codex.limits", &limits(100, soon));
@@ -135,6 +136,21 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
             &parked["params"]["activity"]
         ),
         (&json!(soon), &json!("waiting for reset"))
+    );
+    // One that waits can be cancelled.
+    c.until(|n| n["params"]["id"] == dropped && !n["params"]["resume_at"].is_null());
+    c.call("agent.cancel", json!({"id": dropped})).unwrap();
+    let gone = c.wait(&dropped);
+    assert_eq!(
+        (&gone["status"], &gone["resume_at"]),
+        (&json!("cancelled"), &Value::Null)
+    );
+    assert!(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            < soon
     );
     assert_eq!(
         c.finish("meanwhile", json!({"provider": "claude"}))["status"],
@@ -166,6 +182,19 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
             .as_str()
             .unwrap()
             .ends_with("when its plan resets is not known")
+    );
+    // A turn that meets the limit counts, so the last one allowed ends the goal.
+    let set = json!({"session": "s1", "op": "set", "cwd": cwd, "condition": "done", "check": "true", "turns": 1});
+    c.call("goal.update", set).unwrap();
+    let pause = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "until": soon});
+    let ended = c.call("goal.update", pause).unwrap();
+    assert_eq!(
+        (
+            &ended["goal"]["state"],
+            &ended["goal"]["reason"],
+            &ended["goal"]["until"]
+        ),
+        (&json!("stopped"), &json!("1 turns"), &Value::Null)
     );
 }
 
