@@ -15,6 +15,8 @@ export interface StatusHost {
 	core: Pick<Core, "call">;
 	/** The session that gets a run's result; a handoff passes runs on. */
 	owner(run: Run): string | null;
+	/** The user's yes to pay for every run on an account. */
+	paid: { describe(): string[]; revoke(): string[]; withdrawn(gone: string[]): string };
 }
 
 const size = (tokens: number): string => (tokens < 1000 ? `${Math.round(tokens)}` : `${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}k`);
@@ -132,7 +134,7 @@ function used(ctx: ExtensionContext): string {
 /** A part that cannot be read says so; the rest is still worth having. */
 const orUnknown = (error: Error) => `unknown (${oneLine(error.message, 160)})`;
 
-async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise<string> {
+async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
 	// This session's runs come by the session filter, so other sessions cannot push them out of the
 	// newest 200; the wide list is for runs handed over to this session and for the other sessions.
@@ -153,6 +155,7 @@ async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise
 	const mine = runs.filter((r) => owner(r) === here);
 	const others = runs.filter((r) => isLive(r) && r.cwd === ctx.cwd && owner(r) !== here);
 	const main = inspect(ctx);
+	const approved = paid.describe();
 	return [
 		`Repository: ${repo}`,
 		...remote,
@@ -165,6 +168,7 @@ async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise
 		...afar,
 		"Left of each plan:",
 		plans,
+		...(approved.length ? [`The user agreed to pay for every run on ${approved.join("; ")}; /oms paid off withdraws it.`] : []),
 	].join("\n");
 }
 
@@ -243,13 +247,15 @@ export function status(pi: ExtensionAPI, host: StatusHost): void {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"See how things stand. work (default): repository, its checks and pull request, running and ended agents and jobs, failures, the user's other computers and clusters with what runs there and how to use them, what is left of each plan, context use. " +
-			"models: providers with their models and efforts. context: what fills the context window. " +
-			"clusters: all the user's Slurm jobs on every cluster, also those OMS did not submit (machine, failed, since_hours narrow it); with gpus (and gpu_type, hours), where such a job could go instead.",
-		promptSnippet: "State of the project, running work, plan limits and context",
-		promptGuidelines: ["Call oms_status yourself when the user asks about progress, limits or the state of the project; never send them to a command."],
+			"The whole state in one call: Git, CI and pull request, agents and jobs with failures, other computers and how to use them, what is left of each plan, paid approvals, context use. " +
+			"models: providers, models, efforts. context: what fills the context window. " +
+			"clusters: every Slurm job of the user, OMS's or not (machine, failed, since_hours filter); with gpus (gpu_type, hours), where such a job could go.",
+		promptGuidelines: [
+			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
+		],
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
+			revoke_paid: Type.Optional(Type.Boolean({ description: "Withdraw the user's approvals of paid runs" })),
 			machine: Type.Optional(Type.String()),
 			failed: Type.Optional(Type.Boolean()),
 			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
@@ -257,7 +263,12 @@ export function status(pi: ExtensionAPI, host: StatusHost): void {
 			gpu_type: Type.Optional(Type.String()),
 			hours: Type.Optional(Type.Integer({ minimum: 1 })),
 		}),
-		async execute(_id, { about, ...asked }, _signal, _onUpdate, ctx) {
+		async execute(_id, { about, revoke_paid, ...asked }, _signal, _onUpdate, ctx) {
+			if (revoke_paid) {
+				const gone = host.paid.revoke();
+				const text = gone.length ? host.paid.withdrawn(gone) : "No paid account was approved.";
+				return { content: [{ type: "text", text }], details: {} };
+			}
 			const text =
 				about === "context"
 					? context(pi, ctx)

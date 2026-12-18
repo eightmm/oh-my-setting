@@ -55,6 +55,8 @@ pub struct Billing {
     pub allow_paid_fallback: bool,
     /// Nothing that may be paid per use runs without the user's yes to that run.
     pub require_paid_confirmation: bool,
+    /// How long a yes to every run on an account holds in Pi; 0 is until the session ends.
+    pub paid_approval_minutes: u64,
     pub allow_credit_overage: bool,
     /// Run only where the provider shows that nothing beyond the plan can be spent.
     pub strict_no_overage: bool,
@@ -74,6 +76,7 @@ impl Default for Billing {
             allow_metered_api: false,
             allow_paid_fallback: false,
             require_paid_confirmation: true,
+            paid_approval_minutes: 0,
             allow_credit_overage: false,
             strict_no_overage: false,
             allow_main_providers: Vec::new(),

@@ -89,14 +89,13 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 			...bash,
 			promptGuidelines: [
 				...(bash.promptGuidelines ?? []),
-				"Use bash with background: true for long builds, tests or short training while other useful work remains; keep short commands in the foreground. It stops when Pi quits: start what must outlast Pi as a detached process or a cluster job.",
-				"Do not poll or sleep for a background command: its end arrives as a message. With nothing else to do, end your turn.",
+				"Use bash background: true for long builds or tests while other work remains; keep short commands in the foreground. Its end arrives as a message: never poll or sleep; with nothing else to do, end your turn. It stops when Pi quits: start what must outlast Pi as a detached process or cluster job.",
 			],
 			parameters: Type.Object({
 				...bash.parameters.properties,
-				background: Type.Optional(Type.Boolean({ description: "Return at once; a message reports the end and lets you continue if it failed" })),
-				wake: Type.Optional(Type.Boolean({ description: "With background: let you continue also when it succeeds, for work that depends on it" })),
-				record_workspace: Type.Optional(Type.Boolean({ description: "With background: record Git trees before and after a verification command; omit for ordinary jobs" })),
+				background: Type.Optional(Type.Boolean({ description: "Return at once; a message reports the end, and a failure wakes you" })),
+				wake: Type.Optional(Type.Boolean({ description: "With background: wake you on success too" })),
+				record_workspace: Type.Optional(Type.Boolean({ description: "With background: record Git trees around a verification command; omit for ordinary jobs" })),
 			}),
 			async execute(id, { background, wake, record_workspace, ...params }, signal, onUpdate, ctx) {
 				if (!background) {
