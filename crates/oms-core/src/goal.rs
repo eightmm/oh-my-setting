@@ -340,6 +340,10 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
                 None => None,
             };
             let objective = text("objective", &objective)?;
+            // As run records keep commands: redacted.
+            let prefix = prefix
+                .filter(|p| !p.is_empty() && p.len() <= MAX_TEXT)
+                .map(|p| scrub::redact(&p).into_owned());
             // Runs record where they ran as such; a tick compares with it.
             let cwd = std::fs::canonicalize(&cwd)
                 .map_err(|e| Failure::invalid(format!("{cwd}: {e}")))?

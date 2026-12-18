@@ -702,6 +702,23 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await r.emit("before_agent_start", { prompt: "do the other thing", messageType: "user" });
 	await r.tool("oms_goal", other);
 	await r.tool("oms_goal", { action: "clear" });
+	// A paused goal stays behind on a handoff, and in the brief's turn the model sets no other.
+	await r.tool("oms_goal", { action: "set", objective: "paused one", criteria: [{ text: "x" }] });
+	await inHub(r, "g");
+	await r.tool("oms_handoff", brief);
+	await r.emit("agent_settled", { aborted: false });
+	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+		await r.replace("new", "session-2b");
+		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage: async () => {} });
+		return { cancelled: false };
+	};
+	await r.command("handoff");
+	await until("the note", () => r.notes.some((note) => note.startsWith("The paused goal stays in the earlier session")));
+	await r.emit("before_agent_start", { prompt: "the brief", messageType: "user" });
+	await assert.rejects(r.tool("oms_goal", other), /stays there, the user's to resume or end/);
+	await r.emit("before_agent_start", { prompt: "a new one", messageType: "user" });
+	await r.tool("oms_goal", other);
+	await r.tool("oms_goal", { action: "clear" });
 
 	// The new session has another model than the one that was chosen: nothing is sent.
 	let left = "";

@@ -92,6 +92,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	let handed = false;
 	/** Why the goal of this session cannot be read: the Agent Hub shows it, and ends it. */
 	let unreadable: string | undefined;
+	/** A handoff left the earlier session's paused or stopped goal there: only the user sets another. */
+	let behind = false;
 
 	const session = () => context?.sessionManager.getSessionId() ?? "";
 	/** Where `tool_search` finds it, it is declared only while a goal runs: its schema costs every request. */
@@ -283,18 +285,23 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			const { action, objective, check, criteria, stop_when, turns, hours, tokens, workers, item, evidence, run, note: words } = params;
 			if (action === "set") {
 				if (!objective) throw new Error("Give the objective.");
+				if (behind && !unlocked) {
+					throw new Error("The goal of the earlier session is paused or stopped and stays there, the user's to resume or end; a new one is set only when they ask in a new message.");
+				}
 				// It runs after every turn as a background command would, so only where those run.
 				const bash = pi.getAllTools().find((tool) => tool.name === "bash");
 				const background = (bash?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties?.background;
 				const ci = check?.trim().toLowerCase() === "ci";
 				// The user approves each command as it will run.
-				const commands = [...(check && !ci ? [`after every turn: ${check}`] : []), ...(criteria ?? []).flatMap((c) => (c.command ? [`for "${c.text}": ${c.command}`] : []))];
+				// An empty command is none.
+				const items = criteria?.map((c) => (c.command ? c : { text: c.text }));
+				const commands = [...(check && !ci ? [`after every turn: ${check}`] : []), ...(items ?? []).flatMap((c) => (c.command ? [`for "${c.text}": ${c.command}`] : []))];
 				if (commands.length && !(background && pi.getActiveTools().includes("bash"))) {
 					throw new Error("A goal's commands need OMS's background bash, which is off here (another extension provides bash, or bash = false); check ci, or give criteria without commands.");
 				}
 				const checked = ci ? { ci: true } : check ? { check } : {};
 				const limits = { ...(turns ? { turns } : {}), ...(hours ? { hours } : {}), ...(tokens ? { tokens } : {}), ...(workers ? { workers } : {}) };
-				const asked = { ...(criteria?.length ? { criteria } : {}), ...(stop_when ? { stop_when } : {}), ...(unlocked ? { replace: true } : {}) };
+				const asked = { ...(items?.length ? { criteria: items } : {}), ...(stop_when ? { stop_when } : {}), ...(unlocked ? { replace: true } : {}) };
 				// Pi's bash runs each command behind it.
 				const prefix = pi.getSettings().shellCommandPrefix;
 				const start = (approved: boolean) =>
@@ -312,7 +319,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					}
 					return start(true);
 				});
-				unlocked = false;
+				unlocked = behind = false;
 				if (g) ctx.ui.notify(`Goal set: ${describe(g)}. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it.`, "info");
 			} else if (action === "update") {
 				if (goal?.state !== "paused" && !words) throw new Error("Give note: the progress.");
@@ -379,12 +386,20 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		async arrive(ctx: ExtensionContext, from: string | undefined): Promise<void> {
 			context = ctx;
 			handed = from !== undefined;
+			unreadable = undefined;
+			behind = false;
 			declare();
 			// Loading starts no core; in Pi's own screen it runs already.
 			if (ctx.mode !== "tui" && !core.started && !from) return;
 			try {
 				// A paused or stopped goal stays where it is, the user's to resume or end.
-				if (from) await core.call("goal.update", { session: from, op: "move", to: session() }).catch(() => undefined);
+				if (from) {
+					await core.call("goal.update", { session: from, op: "move", to: session() }).catch((error: Error) => {
+						if (!/stays until the user/.test(error.message)) return;
+						behind = true;
+						ctx.ui.notify("The paused goal stays in the earlier session; /resume goes back to it, where the Agent Hub resumes or ends it.", "info");
+					});
+				}
 				show((await core.call("goal.get", { session: session() })).goal);
 			} catch (error) {
 				const why = (error as Error).message;

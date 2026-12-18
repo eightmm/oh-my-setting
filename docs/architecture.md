@@ -350,8 +350,10 @@ trimming or redaction would change is refused); a command with tabs, or one wher
 question can be shown, as in print mode, is refused, and CI or criteria without
 commands are left. The core keeps one goal per Pi session (`goal.update`), so it
 survives `/reload`, and a handoff moves an active goal to the new session; a paused or
-stopped one stays, for the user to resume or end, and the handoff's brief does not
-count as the user's message. It holds the objective, the
+stopped one stays, for the user to resume or end (the new session says so, and sets
+no other goal until the user asks in a message of their own), and the handoff's brief
+does not count as the user's message. Pi's shell prefix is kept redacted, as runs keep
+commands. It holds the objective, the
 check (a command, or CI) or criteria, one of which it needs, when to give up, the
 limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
 `agent.run` enforces for the session), the last 10 check results and the model's
