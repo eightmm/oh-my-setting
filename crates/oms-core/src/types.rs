@@ -406,6 +406,9 @@ pub struct RunRecord {
     pub error: Option<Failure>,
     pub usage: Option<Usage>,
     pub route: Vec<String>,
+    /// Every login routing looked at, and why it ran, waited or did not.
+    #[serde(default)]
+    pub candidates: Vec<crate::routing::Candidate>,
     pub attempts: Vec<Attempt>,
     pub provider_session: Option<String>,
     pub verdict: Option<Verdict>,

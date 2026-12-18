@@ -79,14 +79,24 @@ test("run reports distinguish selected, reported and unknown models", () => {
 
 test("selection, report and escape", async () => {
 	const failed: Run = { ...base, id: "r2", cwd: "/x/other", status: "failed", error: { kind: "timeout", message: "no result" }, summary: "" };
-	const report = { "agent.result": { run: base, text: "Full report text" } };
+	const why: Run = {
+		...base,
+		route: ["deep profile matches `sol`", "skipped claude: claude needs a login in its own CLI", "no diff attached: nothing has changed"],
+		candidates: [
+			{ provider: "codex", outcome: "chosen", model: "gpt-9-sol", reasons: ["provider chosen by OMS", "deep profile matches `sol`"] },
+			{ provider: "claude", outcome: "skipped", kind: "auth_required", reasons: ["claude needs a login in its own CLI"] },
+		],
+	};
+	const report = { "agent.result": { run: why, text: "Full report text" } };
 	const h = open([base, failed], report);
 	await h.settle();
 	assert.match(h.text(), /› ✓ review {3}codex gpt-9-sol high 12s {2}check this/);
 	await h.press(DOWN as string);
 	assert.match(h.text(), /› ✗ .*\[other\] check this[^]*Error: timeout: no result/);
 	await h.press(UP as string, ENTER as string);
-	assert.match(h.text(), /deep profile matches[^]*Full report text/);
+	// Each candidate once, and what the route says besides.
+	assert.match(h.text(), /codex gpt-9-sol chosen: deep profile matches `sol`\n.*claude skipped: claude needs a login in its own CLI\n.*no diff attached[^]*Full report text/);
+	assert.equal(h.text().match(/needs a login/g)?.length, 1);
 	await h.press(ESC as string);
 	assert.equal(h.closed(), false);
 	await h.press(ESC as string);

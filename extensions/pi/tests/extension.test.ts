@@ -501,7 +501,14 @@ run("the status names what waits, other sessions and what fills the context", as
 	assert.match(state, /; 1 untracked\n[^]*\nRunning:\n {2}r\w+ (queued|running) ask [^]*\[patch waits for a decision\]/);
 	await r.replace("new", "session-2");
 	assert.match(body(await r.tool("oms_status", {})), /Nothing was started in this session\.\nRunning for other sessions in this directory:\n {2}r\w+ /);
-	assert.match(body(await r.tool("oms_status", { about: "models" })), /\[low medium high\]: gpt-9-astra/);
+	const models = body(await r.tool("oms_status", { about: "models" }));
+	assert.match(models, /\[low medium high\]: gpt-9-astra/);
+	// Why each provider would or would not run, read without asking a model.
+	assert.match(models, /\nread-only asks:\n {2}agy gemini-9-neon chosen: [^\n]*left out unless named: gemini-9-argon/);
+	assert.match(models, /\n {2}codex gpt-9-sol fallback: [^\n]*same vendor as the main model/);
+	assert.match(models, /\n {2}claude skipped: claude needs a login/);
+	assert.match(models, /\n {2}kiro skipped: kiro is not in `order`/);
+	assert.match(models, /\nwrite delegates, where they differ:\n {2}codex gpt-9-sol chosen: /);
 
 	const said = (role: string, content: unknown, more = {}) => ({ role, content, ...more });
 	const call = { type: "toolCall", id: "c1", name: "bash", arguments: { command: "cargo test" } };
@@ -605,7 +612,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 								? Promise.reject(new Error("not here"))
 								: { name: null },
 	};
-	status(pi, { core: core as never, owner: (r) => r.session, paid: { describe: () => [], revoke: () => [], withdrawn: () => "" } });
+	status(pi, { core: core as never, base: () => ({ cwd: "/w" }), owner: (r) => r.session, paid: { describe: () => [], revoke: () => [], withdrawn: () => "" } });
 	const ctx = { sessionManager: { getSessionId: () => "session-1" }, cwd: "/w", getContextUsage: () => undefined, modelRegistry: {} };
 	const text = (await tool?.execute("c", {}, undefined, undefined, ctx))?.content[0]?.text ?? "";
 	assert.doesNotMatch(text, /Nothing was started/);

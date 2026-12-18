@@ -94,6 +94,8 @@ export interface Run {
 	error: Failure | null;
 	usage: { input_tokens: number; output_tokens: number; cached_tokens: number; credits?: number } | null;
 	route: string[];
+	/** Every login routing looked at, and why it ran, waited or did not; absent from a core built before it was added. */
+	candidates?: Candidate[];
 	attempts: { provider: string; model: string | null; error: Failure }[];
 	provider_session: string | null;
 	verdict: (typeof VERDICTS)[number] | null;
@@ -312,8 +314,20 @@ export interface MainPolicy {
 	allow_main_providers: string[];
 }
 
+/** One login routing looked at: `tried` ran before the chosen one and failed. */
+export interface Candidate {
+	provider: string;
+	outcome: "chosen" | "fallback" | "tried" | "skipped";
+	model?: string;
+	effort?: string;
+	kind?: string;
+	reasons: string[];
+}
+
 export interface Methods {
 	"providers.list": [{ refresh?: boolean }, { providers: Provider[] }];
+	/** A dry run: who would run, and why, with no model asked. */
+	"route.resolve": [RunRequest, { candidates: Candidate[] }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string }, { run: Run }];
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];

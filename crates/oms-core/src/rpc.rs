@@ -431,7 +431,7 @@ impl Server {
             }
             "route.resolve" => {
                 let req: RunRequest = parse(params)?;
-                json!(manager.route(&req).await?.0)
+                manager.route(&req).await?.0.json()
             }
             "agent.run" => {
                 let req: RunRequest = parse(params)?;

@@ -466,6 +466,14 @@ model and no network: providers are shown as a Pi session last read them. `--dee
 the providers' CLIs and loads Pi's extensions, and waits 20 s for each; `--json` has the
 milliseconds of every check.
 
+Under each provider `doctor` also says, from records alone: its version and the version
+a run's output was last parsed on, how many models and whether limits were read, when
+a run last succeeded and the last failure (a fallback's included, a cancel not), and
+where a read-only ask goes: here, as a fallback, or skipped and why, with what is tried
+if it fails. That route is planned over the readings shown, so it starts no CLI; in
+`--json` this is `compatibility`. The extension's protocol against the core's is the
+`OMS extension` line under Tools.
+
 The build puts its Git commit into the binary (`oms-v2 --version`, and `initialize`), with
 `+dirty` when its sources had changes, and `install.sh` writes the commit of the extension
 beside it. `doctor` compares the installed binary, the installed extension and every
@@ -491,7 +499,7 @@ type `/reload` once they have finished.
 | Method | Parameters | Result |
 |---|---|---|
 | `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities` |
-| `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons |
+| `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
 | `agent.run` | `action`, `task`, `cwd`, options | `run`, `duplicate`; returns at once |
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |

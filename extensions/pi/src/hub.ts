@@ -173,7 +173,10 @@ export class Hub implements Component {
 			if (this.closed || this.reader !== reader) return;
 			const head = format.facts(full);
 			const comparison = format.workspaceComparison(workspace_comparison);
-			const route = format.clean(full.route.join("; "));
+			// The candidates hold what the route says of the chosen one and the skipped.
+			const chosen = new Set(full.candidates?.find((c) => c.outcome === "chosen")?.reasons);
+			const notes = full.candidates?.length ? full.route.filter((r) => !chosen.has(r) && !r.startsWith("skipped ")) : full.route;
+			const route = [...format.why(full.candidates ?? []), format.clean(notes.join("; "))].filter(Boolean).join("\n");
 			const body = format.clean(text || full.summary);
 			const live = isLive(full);
 			const truncated = full.status === "cancelled" || full.status === "timed_out" || full.status === "interrupted"

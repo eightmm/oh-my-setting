@@ -5,8 +5,11 @@ use oms_core::{
     cluster::span,
     config::Paths,
     process::{self, Spec},
-    provider::find_program,
+    provider::{Status, find_program},
+    routing::{Candidate, Outcome},
+    runs::Manager,
     scrub,
+    types::{Failure, FailureKind, RunRecord, RunRequest, RunStatus},
 };
 use serde_json::{Value, json};
 use std::{
@@ -685,6 +688,163 @@ fn language_servers() -> Tool {
         (READY, found.join(", "))
     };
     Tool::new("language servers", state, note)
+}
+
+/// What `doctor` adds to each provider's status, from records only: the version a
+/// run last worked on, when a run last succeeded and why one last failed, and
+/// where a read-only ask goes when this one fails. Nothing is started.
+pub struct Compat {
+    id: String,
+    version: Option<String>,
+    /// The version of the CLI whose output a run last parsed; empty when withdrawn.
+    verified: Option<String>,
+    models: usize,
+    limits: bool,
+    last_success: Option<i64>,
+    last_failure: Option<(i64, Failure)>,
+    /// Never read, and in `order`: what routing would say rests on nothing.
+    unread: bool,
+    routing: std::result::Result<(Candidate, Vec<String>), String>,
+}
+
+pub fn compat(manager: &Manager, providers: &[Status], runs: &[RunRecord]) -> Vec<Compat> {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let ask = json!({"action": "ask", "task": "", "cwd": cwd.display().to_string()});
+    let plan = serde_json::from_value::<RunRequest>(ask)
+        .map_err(|e| Failure::invalid(e.to_string()))
+        .and_then(|req| manager.route_on(&req, providers));
+    let candidates = plan.as_ref().map(|p| p.candidates(0, &[]));
+    let order: Vec<&str> = plan
+        .iter()
+        .flat_map(|p| &p.choices)
+        .map(|c| c.provider.as_str())
+        .collect();
+    providers
+        .iter()
+        .map(|p| {
+            let ran = |r: &&RunRecord| r.provider.as_deref() == Some(p.id.as_str());
+            let last_success = runs.iter().filter(ran);
+            let last_success = last_success
+                .filter(|r| r.status == RunStatus::Succeeded)
+                .filter_map(|r| r.finished_at)
+                .max();
+            // A provider that failed and passed the run on failed too; a stop by the
+            // user or an ended OMS says nothing of it.
+            let failed = runs.iter().flat_map(|r| {
+                let at = r.finished_at.unwrap_or(r.created_at);
+                let passed = r.attempts.iter().filter(|a| a.provider == p.id);
+                let own = r.error.as_ref().filter(|_| ran(&r));
+                passed.map(|a| &a.error).chain(own).map(move |e| (at, e))
+            });
+            let failed = failed.filter(|(_, e)| {
+                !matches!(e.kind, FailureKind::Cancelled | FailureKind::Interrupted)
+            });
+            let last_failure = failed
+                .max_by_key(|(at, _)| *at)
+                .map(|(at, e)| (at, e.clone()));
+            let routing = match &candidates {
+                Err(e) => Err(e.message.clone()),
+                Ok(all) => all
+                    .iter()
+                    .find(|c| c.provider == p.id)
+                    .map(|c| {
+                        let after = order.iter().skip_while(|id| **id != p.id).skip(1);
+                        (c.clone(), after.map(|id| id.to_string()).collect())
+                    })
+                    .ok_or_else(|| "not looked at".to_string()),
+            };
+            Compat {
+                id: p.id.clone(),
+                version: p.version.clone(),
+                verified: manager
+                    .store
+                    .recall("verified", &[&p.provider, "streaming"]),
+                models: p.models.len(),
+                limits: p.quota.is_some(),
+                last_success,
+                last_failure,
+                // Outside `order` it is skipped whatever a reading would say.
+                unread: p.checked_at == 0 && manager.cfg.order.contains(&p.id),
+                routing,
+            }
+        })
+        .collect()
+}
+
+impl Compat {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn lines(&self) -> Vec<String> {
+        let now = oms_core::now();
+        let ago = |at: i64| format!("{} ago", span((now - at).max(0)));
+        let mut out = Vec::new();
+        if let Some(version) = &self.version {
+            out.push(match self.verified.as_deref() {
+                Some(v) if v == version => format!("version {version}: runs seen working on it"),
+                Some(v) if !v.is_empty() => {
+                    format!("version {version}: runs last seen working on {v}")
+                }
+                _ => format!("version {version}: no run seen working on it yet"),
+            });
+        }
+        let limits = if self.limits {
+            "readable"
+        } else {
+            "not readable"
+        };
+        out.push(match self.version {
+            None if self.models == 0 => "models and limits not read yet".into(),
+            _ => format!("{} models; limits {limits}", self.models),
+        });
+        let success = self
+            .last_success
+            .map_or("no success recorded".into(), |at| {
+                format!("last success {}", ago(at))
+            });
+        let failure = match &self.last_failure {
+            None => "no failure recorded".into(),
+            Some((at, e)) => {
+                let text = scrub::head(&scrub::redact(&e.to_string()), 160).to_string();
+                format!("last failure {}: {text}", ago(*at))
+            }
+        };
+        out.push(format!("{success}; {failure}"));
+        out.push(match &self.routing {
+            _ if self.unread => "a read-only ask: not read yet, so not known".into(),
+            Err(e) => format!("a read-only ask: {e}"),
+            Ok((c, after)) => {
+                let next = match after.as_slice() {
+                    [] => "nothing else is tried".into(),
+                    more => more.join(", then "),
+                };
+                match c.outcome {
+                    Outcome::Skipped => {
+                        format!("a read-only ask skips it: {}", c.reasons.join("; "))
+                    }
+                    Outcome::Chosen => format!("a read-only ask goes here; if it fails: {next}"),
+                    _ => format!("a read-only ask comes here as a fallback; if it fails: {next}"),
+                }
+            }
+        });
+        out
+    }
+
+    pub fn json(&self) -> Value {
+        let routing = match &self.routing {
+            _ if self.unread => json!({"error": "not read yet"}),
+            Ok((c, after)) => json!({"candidate": c, "if_it_fails": after}),
+            Err(e) => json!({"error": e}),
+        };
+        let failure = self
+            .last_failure
+            .as_ref()
+            .map(|(at, e)| json!({"at": at, "error": e}));
+        json!({"id": self.id, "version": self.version,
+            "verified_version": self.verified.as_deref().filter(|v| !v.is_empty()),
+            "models": self.models, "limits_readable": self.limits,
+            "last_success_at": self.last_success, "last_failure": failure, "routing": routing})
+    }
 }
 
 #[cfg(test)]
