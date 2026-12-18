@@ -1,8 +1,8 @@
 // The extension inside the real Pi, pinned in package.json. Set PI_TEST_BIN to
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -404,6 +404,62 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 		assert.deepEqual(seen(), ["free", "paid"]);
 	} finally {
 		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a Pi worker that may write changes only its copy, also through its shell", async () => {
+	const r = rig();
+	const [copy, outside] = [join(r.home, "copy"), join(r.home, "outside")];
+	mkdirSync(copy);
+	mkdirSync(outside);
+	writeFileSync(join(copy, ".git"), "gitdir: elsewhere\n");
+	writeFileSync(join(copy, "a.txt"), "hello\n");
+	writeFileSync(join(outside, "theirs"), "hello\n");
+	symlinkSync(outside, join(copy, "link"));
+	// The boundary itself, network and all, is the core's; see sandbox.rs.
+	const bwrap = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
+	const calls: Call[] = [
+		["write_file", { path: join(outside, "absolute"), content: "x" }],
+		["write_file", { path: "link/through-a-link", content: "x" }],
+		["write_file", { path: "../outside/dots", content: "x" }],
+		["write_file", { path: ".git", content: "x" }],
+		["edit_file", { path: join(outside, "theirs"), edits: [{ oldText: "hello", newText: "x" }] }],
+		["write", { path: join(outside, "builtin"), content: "x" }],
+		["write_file", { path: "new/made.txt", content: "made\n" }],
+		["edit_file", { path: "a.txt", edits: [{ oldText: "hello", newText: "changed" }] }],
+		...(bwrap ? [["shell", { command: `echo x >${outside}/shell; echo y >by-shell` }] as Call] : []),
+	];
+	const { requests, close } = await model(r.home, (turn) => (turn === 1 ? calls : "done"));
+	/** Started as provider/pi.rs starts a worker that may write. */
+	const work = async (env: Record<string, string>) => {
+		const args = ["--mode", "json", "--no-session", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--offline"];
+		args.push("-e", join(import.meta.dirname, "../src/worker.ts"), "--tools", "read,grep,find,ls,edit_file,write_file,shell", "--model", "local/local");
+		const child = spawn(process.execPath, [pi, ...args], { cwd: copy, env: { ...process.env, ...env } });
+		child.stdin.end("change it");
+		let err = "";
+		child.stderr.on("data", (chunk) => (err += chunk));
+		await new Promise((done) => child.once("close", done));
+		assert.doesNotMatch(err, /Failed to load extension/i);
+	};
+	const names = (sent: Request) => sent.tools.map((t: { function: { name: string } }) => t.function.name).sort();
+	try {
+		const wrap = bwrap ? ["bwrap", "--ro-bind", "/", "/", "--bind", copy, copy, "--"] : ["env", "--"];
+		await work({ OMS_V2_COPY: copy, OMS_V2_SANDBOX: JSON.stringify(wrap) });
+		assert.deepEqual(names(requests[0]), ["edit_file", "find", "grep", "ls", "read", "shell", "write_file"]);
+		assert.deepEqual(readdirSync(outside), ["theirs"]);
+		assert.equal(readFileSync(join(outside, "theirs"), "utf8"), "hello\n");
+		assert.equal(readFileSync(join(copy, ".git"), "utf8"), "gitdir: elsewhere\n");
+		assert.equal(readFileSync(join(copy, "new/made.txt"), "utf8"), "made\n");
+		assert.equal(readFileSync(join(copy, "a.txt"), "utf8"), "changed\n");
+		assert.equal(existsSync(join(copy, "by-shell")), bwrap);
+		const answers = JSON.stringify(requests[1].messages.filter((m: { role: string }) => m.role === "tool"));
+		assert.equal(answers.split("is outside your copy or in its .git").length - 1, 5, answers);
+		// Without the copy and the boundary from the core, nothing may write.
+		await work({});
+		assert.deepEqual(names(requests[2]), ["find", "grep", "ls", "read"]);
+	} finally {
 		close();
 		await r.close();
 	}

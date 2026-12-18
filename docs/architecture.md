@@ -32,7 +32,9 @@ and the tools return an error that says what is missing.
    recently, the main model's own vendor (for opinions) and nearly full plans go
    last. Routing happens again when a queued run starts.
 3. **Execution.** The official CLI runs in its own process group with the task
-   on stdin. Its JSON stream becomes a few common events.
+   on stdin. Its JSON stream becomes a few common events. A write run works in a
+   disposable Git worktree inside the CLI's sandbox; Pi, which has none, gets
+   one from OMS ([providers](providers.md)).
 4. **Outcome.** Success needs the provider's end marker, an answer and exit
    code 0. Anything else is a named failure with the partial text kept.
 5. **Fallback.** Only for an unnamed provider, only on login, limit, model or

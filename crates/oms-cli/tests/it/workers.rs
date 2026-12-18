@@ -8,6 +8,9 @@ use std::{
     time::Duration,
 };
 
+/// Where the installer puts the extension that Pi workers write with.
+const WORKER: &str = ".local/share/oms-v2/pi/src/worker.ts";
+
 fn kind(run: &Value) -> &str {
     run["error"]["kind"].as_str().unwrap_or("none")
 }
@@ -392,10 +395,14 @@ fn every_reviewer_is_given_the_same_change_without_its_secrets_and_stays_read_on
 #[test]
 fn read_only_and_write_runs_get_the_matching_restrictions() {
     let rig = Rig::new();
+    rig.put(WORKER, "");
     let mut c = rig.serve();
-    for provider in ["codex", "claude", "agy"] {
-        c.finish("look", json!({"provider": provider}));
-        c.finish("FAKE=edit", json!({"provider": provider, "mode": "write"}));
+    for provider in ["codex", "claude", "agy", "pi"] {
+        // Pi has no model of its own to fall back on.
+        let model = (provider == "pi").then_some("openai-codex/gpt-9-luna");
+        c.finish("look", json!({"provider": provider, "model": model}));
+        let write = json!({"provider": provider, "model": model, "mode": "write"});
+        c.finish("FAKE=edit", write);
     }
     let calls = rig.model_calls();
     let has = |at: usize, words: &[&str]| {
@@ -432,10 +439,56 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         ],
     );
     has(5, &["--mode auto", "--sandbox", r#""useG1Credits":false"#]);
-    let denied = c
-        .try_run("x", json!({"provider": "pi", "mode": "write"}))
-        .unwrap_err();
-    assert_eq!(denied["data"]["kind"], "permission_denied");
+    has(
+        6,
+        &[
+            "--no-extensions",
+            "--no-mcp",
+            "--tools read,grep,find,ls --model",
+        ],
+    );
+    assert!(!calls[6].contains(" -e "), "{}", calls[6]);
+    // Pi has no sandbox: its writing tools are those of the worker extension,
+    // and their commands run in the boundary that the core names.
+    has(
+        7,
+        &[
+            "--no-extensions",
+            " -e ",
+            "pi/src/worker.ts",
+            "--tools read,grep,find,ls,edit_file,write_file,shell ",
+        ],
+    );
+    let env = rig.read("env.pi");
+    for part in [
+        "OMS_V2_COPY=",
+        "OMS_V2_SANDBOX=[",
+        "--unshare-net",
+        "--ro-bind\",\"/\",\"/\"",
+    ] {
+        assert!(env.contains(part), "{part}: {env}");
+    }
+    // Where that boundary cannot be made, a write run is refused and says why.
+    for (missing, why) in [("extension", "the OMS Pi extension"), ("bwrap", "uid map")] {
+        let rig = Rig::new();
+        if missing == "bwrap" {
+            rig.put(WORKER, "");
+            rig.put("bwrap.broken", "");
+        }
+        let denied = rig
+            .serve()
+            .try_run(
+                "x",
+                json!({"provider": "pi", "model": "openai-codex/gpt-9-luna", "mode": "write"}),
+            )
+            .unwrap_err();
+        assert_eq!(denied["data"]["kind"], "permission_denied");
+        let said = denied["message"].as_str().unwrap_or_default();
+        assert!(
+            said.contains("pi runs read-only here: ") && said.contains(why),
+            "{denied}"
+        );
+    }
     // A model without a listing tool still has to find its way.
     c.finish("look again", json!({"provider": "agy"}));
     assert!(
@@ -448,13 +501,18 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     let rig = Rig::new();
     fs::write(rig.repo.join("dirty.txt"), "mine\n").unwrap();
     let before = rig.git(&["status", "--porcelain"]);
+    rig.put(WORKER, "");
     let mut c = rig.serve();
     let write = |p: &str| json!({"provider": p, "mode": "write", "action": "delegate"});
     let a = c.run("FAKE=edit", write("codex"));
     let b = c.run("FAKE=edit", write("claude"));
-    let (a, b) = (c.wait(&a), c.wait(&b));
+    let mut pi = write("pi");
+    pi["model"] = json!("openai-codex/gpt-9-luna");
+    let p = c.run("FAKE=edit", pi);
+    let (a, b, p) = (c.wait(&a), c.wait(&b), c.wait(&p));
     assert_eq!(a["changed_files"], json!(["M\ta.txt", "A\tmade-by-codex"]));
     assert_eq!(b["changed_files"], json!(["M\ta.txt", "A\tmade-by-claude"]));
+    assert_eq!(p["changed_files"], json!(["M\ta.txt", "A\tmade-by-pi"]));
     assert_eq!(rig.git(&["status", "--porcelain"]), before);
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
     assert_eq!(a["root"], rig.repo.display().to_string());

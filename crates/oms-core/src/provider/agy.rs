@@ -48,6 +48,7 @@ pub fn command(job: &Job<'_>) -> Command {
     Command {
         args,
         stdin: format!("{line}\n").into_bytes(),
+        env: Vec::new(),
     }
 }
 

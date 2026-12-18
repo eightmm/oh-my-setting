@@ -44,6 +44,7 @@ impl Rig {
         for name in ["codex", "claude", "agy", "kiro-cli", "pi"] {
             symlink(&fake, home.join("bin").join(name)).unwrap();
         }
+        symlink(fake.with_file_name("bwrap.sh"), home.join("bin/bwrap")).unwrap();
         // `doctor` asks this one's daemon: no test may find the real one.
         symlink("/usr/bin/false", home.join("bin/tailscale")).unwrap();
         fs::write(home.join("oms"), env!("CARGO_BIN_EXE_oms-v2")).unwrap();

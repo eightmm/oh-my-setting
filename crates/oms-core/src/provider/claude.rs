@@ -51,6 +51,7 @@ pub fn command(job: &Job<'_>) -> Command {
     Command {
         args,
         stdin: message(job.prompt),
+        env: Vec::new(),
     }
 }
 

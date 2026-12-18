@@ -232,9 +232,16 @@ fn candidate(
         );
     }
     if want.mode == Mode::Write && !status.supports.write {
+        let why = status
+            .notes
+            .iter()
+            .find_map(|n| n.strip_prefix("read-only here: "));
         return refuse(
             FailureKind::PermissionDenied,
-            format!("{id} runs read-only here"),
+            format!(
+                "{id} runs read-only here{}",
+                why.map(|w| format!(": {w}")).unwrap_or_default()
+            ),
         );
     }
     if want.resume && !status.supports.resume {

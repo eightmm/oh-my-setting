@@ -15,6 +15,16 @@ const PLANS: &[(&str, &str)] = &[
     ("xai", "api.x.ai"),
 ];
 
+/// Tools that change files are those of `worker.ts`, under names that are not
+/// Pi's own: were that file not loaded, no tool could write.
+const WRITE_TOOLS: &str = "read,grep,find,ls,edit_file,write_file,shell";
+
+/// The extension that keeps a writing worker's tools in its copy. The Pi you use
+/// never loads it.
+pub fn worker(paths: &Paths) -> PathBuf {
+    paths.data.join("pi/src/worker.ts")
+}
+
 pub fn command(job: &Job<'_>) -> Command {
     let mut args: Vec<OsString> = [
         "--mode",
@@ -25,19 +35,29 @@ pub fn command(job: &Job<'_>) -> Command {
         "--no-skills",
         "--no-prompt-templates",
         "--no-mcp",
-        "--tools",
-        "read,grep,find,ls",
-        "--model",
-        &job.model.id,
     ]
     .map(Into::into)
     .into();
+    let mut env = Vec::new();
+    match (job.mode, job.copy) {
+        (Mode::Write, Some(copy)) => {
+            let bwrap = find_program(None, "bwrap").unwrap_or_else(|| "bwrap".into());
+            let wrap = serde_json::to_string(&crate::sandbox::wrap(&bwrap, copy));
+            env.push(("OMS_V2_COPY".into(), copy.display().to_string()));
+            env.push(("OMS_V2_SANDBOX".into(), wrap.unwrap_or_default()));
+            args.extend(["-e".into(), worker(job.paths).into_os_string()]);
+            args.extend(["--tools", WRITE_TOOLS].map(OsString::from));
+        }
+        _ => args.extend(["--tools", "read,grep,find,ls"].map(OsString::from)),
+    }
+    args.extend(["--model", &job.model.id].map(OsString::from));
     if let Some(effort) = job.effort {
         args.extend(["--thinking", effort].map(OsString::from));
     }
     Command {
         args,
         stdin: job.prompt.as_bytes().to_vec(),
+        env,
     }
 }
 
@@ -95,6 +115,11 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         read_only: true,
         ..Supports::default()
     };
+    // Pi has no sandbox of its own; its writing tools get one from OMS.
+    match writable(p).await {
+        Ok(()) => s.supports.write = true,
+        Err(why) => s.notes.push(format!("read-only here: {why}")),
+    }
     if let Some(only) = &p.login.account.pi_provider {
         let args = [
             "auth",
@@ -151,6 +176,15 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             .join(", "),
     );
     catalog(p, s, &plans).await;
+}
+
+/// Whether write runs can be confined here: the worker extension is installed
+/// and bwrap works.
+async fn writable(p: &Probe<'_>) -> std::result::Result<(), String> {
+    if !worker(p.paths).is_file() {
+        return Err("write runs need the OMS Pi extension; run scripts/install.sh".into());
+    }
+    crate::sandbox::check(&p.paths.state).await.map(drop)
 }
 
 /// Models of these providers in Pi; a plan counts only at its own endpoint.

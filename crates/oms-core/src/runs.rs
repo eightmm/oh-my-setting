@@ -1059,10 +1059,13 @@ impl Manager {
             mode,
             resume: call.resume,
             cfg: &self.cfg,
+            paths: &self.paths,
+            copy: checkout.as_ref().map(|copy| copy.path.as_path()),
         });
         let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
         env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
         env.push((process::RUN_ENV.into(), call.id.into()));
+        env.extend(command.env);
         let limit = call
             .req
             .timeout_secs

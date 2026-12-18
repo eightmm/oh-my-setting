@@ -162,11 +162,16 @@ pub struct Job<'a> {
     pub mode: Mode,
     pub resume: Option<&'a str>,
     pub cfg: &'a Config,
+    pub paths: &'a Paths,
+    /// The disposable copy of a write run.
+    pub copy: Option<&'a Path>,
 }
 
 pub struct Command {
     pub args: Vec<OsString>,
     pub stdin: Vec<u8>,
+    /// Added to the worker's environment.
+    pub env: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
