@@ -1226,6 +1226,7 @@ impl Manager {
             done: false,
             answered: false,
             overage: false,
+            resets_at: None,
             events: 0,
             told: None,
         };
@@ -1707,6 +1708,7 @@ struct Collector<'a> {
     /// A turn gave its final answer, and another turn began after it.
     answered: bool,
     overage: bool,
+    resets_at: Option<i64>,
     events: usize,
     told: Option<Instant>,
 }
@@ -1801,6 +1803,7 @@ impl Collector<'_> {
             Event::Usage(usage) => {
                 self.usage.get_or_insert_default().add(&usage);
             }
+            Event::Resets(at) => self.resets_at = Some(at),
             Event::Overage => {
                 self.overage = true;
                 return manager.cfg.billing.allow_credit_overage;
@@ -1876,6 +1879,10 @@ impl Collector<'_> {
                 self.manager
                     .update(self.call.id, |run| run.route.push(note));
                 Ok(())
+            }
+            Err(mut e) if e.kind == FailureKind::QuotaExhausted => {
+                e.resets_at = e.resets_at.or(self.resets_at);
+                Err(e)
             }
             other => other,
         }

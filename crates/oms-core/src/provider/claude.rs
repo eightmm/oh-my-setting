@@ -101,8 +101,19 @@ pub fn events(row: &Value) -> Vec<Event> {
         "rate_limit_event" => {
             let info = row.get("rate_limit_info").cloned().unwrap_or_default();
             let paid = info.get("isUsingOverage") == Some(&Value::Bool(true));
-            paid.then_some(Event::Overage).into_iter().collect()
+            let refused = text(&info, "status") == "rejected";
+            let resets = info.get("resetsAt").and_then(Value::as_i64);
+            let mut out: Vec<_> = paid.then_some(Event::Overage).into_iter().collect();
+            out.extend(resets.filter(|_| refused).map(Event::Resets));
+            out
         }
+        // Only while the CLI itself waits for the limit to reset.
+        "system" if text(row, "subtype") == "api_retry" => row
+            .pointer("/usage_limit/resets_at")
+            .and_then(Value::as_i64)
+            .map(Event::Resets)
+            .into_iter()
+            .collect(),
         "result" => {
             let usage = row.get("usage").cloned().unwrap_or_default();
             let cached = count(&usage, "cache_read_input_tokens");
@@ -269,5 +280,20 @@ mod tests {
         );
         let sent: Value = serde_json::from_slice(&message("x", Some("u"))).unwrap();
         assert_eq!(sent["uuid"], "u");
+    }
+
+    /// The allowed event is recorded from Claude 2.1.352; a refusal differs in
+    /// its status. The retry row is as the CLI documents it.
+    #[test]
+    fn a_refusing_limit_says_when_it_resets() {
+        let limit = |status: &str| {
+            json!({"type": "rate_limit_event", "rate_limit_info": {"status": status,
+                "resetsAt": 1797724800, "rateLimitType": "seven_day", "isUsingOverage": false}})
+        };
+        assert_eq!(events(&limit("allowed")), []);
+        assert_eq!(events(&limit("rejected")), [Event::Resets(1797724800)]);
+        let retry = json!({"type": "system", "subtype": "api_retry", "attempt": 1,
+            "usage_limit": {"rate_limit_type": "five_hour", "resets_at": 1797724800}});
+        assert_eq!(events(&retry), [Event::Resets(1797724800)]);
     }
 }

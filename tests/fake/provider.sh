@@ -133,7 +133,11 @@ case $mode in
 crash) begin; say "half done"; echo "segfault in worker" >&2; kill -SEGV $$ ;;
 garbage) echo "this is not json"; echo "{broken"; exit 0 ;;
 empty) exit 0 ;;
-quota) begin; fail "You have hit your usage limit." ;;
+quota)
+    begin
+    # Claude's recorded allowed event, with the status of a refusal.
+    [ "$me" != claude ] || echo '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":4102444800,"rateLimitType":"five_hour","isUsingOverage":false}}'
+    fail "You have hit your usage limit." ;;
 auth) echo "Not logged in. Please run login." >&2; exit 1 ;;
 steer)
     begin

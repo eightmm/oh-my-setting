@@ -29,6 +29,8 @@ export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 export interface Failure {
 	kind: string;
 	message: string;
+	/** When the usage limit that refused the run resets, in seconds since the epoch, if the provider said so. */
+	resets_at?: number;
 }
 
 /** What a refused run would cost money on; only the user's yes is missing. */

@@ -79,6 +79,11 @@ settings rule that out. With `strict_no_overage = true` OMS runs nothing unless
 the provider shows a current quota and credits that are off; that refuses Pi,
 Kiro and any account that holds credits.
 
+When Claude's stream says that its usage limit refused a request (`rate_limit_event`
+with status `rejected`, or `system/api_retry` with `usage_limit`), the run's
+`quota_exhausted` failure carries `resets_at`, the reset in Unix seconds. Other
+providers do not say it in their stream, so it is absent there.
+
 **How long a reading lives.** A login, its plan limits and its models are read by
 starting the provider's CLI. A session keeps a reading for 5 minutes (15 seconds when
 billing is unclear), forgets it when a run of that provider ends, and reads again at

@@ -506,6 +506,12 @@ fn failures_are_told_apart() {
             "{run}"
         );
     }
+    // Only a provider that says when its limit resets gives the time.
+    let limit = c.finish("FAKE=quota", json!({"provider": "claude"}));
+    assert_eq!(kind(&limit), "quota_exhausted", "{limit}");
+    assert_eq!(limit["error"]["resets_at"], 4102444800_i64);
+    let other = c.finish("again FAKE=quota", codex.clone());
+    assert_eq!(other["error"].get("resets_at"), None);
     let crash = c.finish("again FAKE=crash", codex);
     assert_eq!(crash["summary"], "half done", "partial text is kept");
     assert!(

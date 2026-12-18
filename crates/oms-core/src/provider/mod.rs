@@ -225,6 +225,8 @@ pub enum Event {
     Overage,
     /// The worker received the instruction with this id.
     Received(String),
+    /// The account's usage limit refused a request; it resets at these Unix seconds.
+    Resets(i64),
     /// The provider's own end marker, with the final text when it carries one.
     Done(Option<String>),
     Error(Failure),

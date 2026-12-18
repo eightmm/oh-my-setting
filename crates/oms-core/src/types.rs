@@ -50,6 +50,10 @@ pub struct Failure {
     /// Set when the user's consent is all that is missing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid: Option<Box<Paid>>,
+    /// When the usage limit that refused the run resets, in Unix seconds, if the
+    /// provider said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
 }
 
 /// What the user would pay for. Callers ask with it, as a request need not name
@@ -69,6 +73,7 @@ impl Failure {
             kind,
             message: message.into(),
             paid: None,
+            resets_at: None,
         }
     }
     pub fn invalid(message: impl Into<String>) -> Self {
