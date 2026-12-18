@@ -466,6 +466,32 @@ another size than asked for; the one it gave counts as OMS's. A new window size 
 moves the running pane. A pane kept over /reload runs the new
 code, and a height an earlier version gave it is not taken for the user's. Closing it changes nothing for Pi.
 
+Pi tells the user when work of this session ends or waits for them: a run or command
+that took 30 s or more ended (a cancel and the advisor's reviews excepted), a run needs a
+login, a patch waits for a decision, a paid run or a goal's commands wait for an answer, or
+a goal was met, stopped or paused by a limit or an error (a pause by Escape or in the Hub is
+the user's own and is not told). A login and a patch
+are also told in Pi, which shows them nowhere else; the rest already reach Pi through the
+model or a dialog. With `[notify] desktop = true` the same goes to the desktop: by
+`notify-send` where the computer has a display of its own and no SSH between, otherwise as a
+terminal escape (OSC 777 for foot, rxvt and VTE terminals, OSC 9 for the others), written
+only in Pi's interactive mode. What leaves Pi may show on a lock screen and stay in a notice
+history, so it says only the kind of event, the agent's provider and model or "background
+command", how it ended, how long it took and the run's id: never a task, command, summary or
+error, which Pi's own notice keeps. Inside tmux the escape is wrapped, and tmux lets it through
+only where `allow-passthrough` is on. In its own server OMS turns that on for Pi's pane alone,
+for 200 ms around each notice, since while it is on whatever runs in the pane can reach the
+terminal too; a pane the user let through stays as it is, and so does the user's own tmux.
+Each event is told once within one Pi process, also when a run's end comes again to the
+next session; ends within 1.5 s are one notice. When the session ends by /new or /reload a
+notice still due goes out at once; then the session's notifier is closed, and nothing waits
+or goes out after it. Nothing is told about a run the Hub shows,
+and nothing goes to the desktop while tmux knows the user looks at Pi: Pi's pane is the one
+shown and a client of its session has the terminal's focus, which tmux learns only with
+`focus-events` on. Pi takes the terminal's own focus reports for itself, so outside tmux
+whether the user looks is not known, and the notice goes out. A notice answers nothing: the
+question it names still waits in Pi.
+
 In its own server OMS turns on tmux's mouse mode for Pi's session while the HUD is on
 (`[hud] mouse`, on by default), so that the border can be dragged. It does so once the core
 has given the settings, and notes the session's own setting in the session option

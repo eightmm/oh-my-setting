@@ -135,6 +135,11 @@ export class Hub implements Component {
 
 	invalidate(): void {}
 
+	/** Whether this run is on the screen: its row in the list, or its report. */
+	watching(id: string): boolean {
+		return !this.closed && (this.reader?.run === id || (this.tab === "agents" && this.runs.some((r) => r.id === id)));
+	}
+
 	private get current(): Run | undefined {
 		return this.runs.find((r) => r.id === this.selected) ?? this.runs[0];
 	}
