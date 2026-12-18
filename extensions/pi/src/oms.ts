@@ -83,13 +83,6 @@ export default function oms(pi: ExtensionAPI): void {
 	const accounts = (chosen.accounts ??= {});
 	// What an older version kept counts for nothing: it would ask again.
 	delete chosen.paid;
-	const consent = new Consent((chosen.approvals ??= new Map()), {
-		session: () => context?.sessionManager.getSessionId(),
-		minutes: () => core.approval(),
-	});
-	pi.on("input", (event) => {
-		if (event.source !== "extension") consent.heard();
-	});
 	const advisor = new Advisor();
 	advisor.set(chosen.advisor);
 
@@ -103,6 +96,16 @@ export default function oms(pi: ExtensionAPI): void {
 	let told = false;
 	// An older core does not know that a paid run needs consent, nor jobs: it only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
+	// A core kept over /reload can come from an older version, which knows neither.
+	const current = typeof core.approval === "function";
+	const consent = new Consent((chosen.approvals ??= new Map()), {
+		session: () => context?.sessionManager.getSessionId(),
+		minutes: async () => (current ? core.approval() : 0),
+		...(current ? { withdraw: (session: string, account: string) => void core.call("agent.withdraw", { session, account }).catch(() => {}) } : {}),
+	});
+	pi.on("input", (event) => {
+		if (event.source !== "extension") consent.heard();
+	});
 
 	function hold(): void {
 		// What has ended but was not told yet is news for the next one too.
@@ -525,7 +528,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (verb === "off") {
 			const gone = consent.revoke(account);
 			hud.paint();
-			ctx.ui.notify(gone.length ? `Withdrawn: ${gone.join(", ")}. OMS asks again before a paid run; runs already started go on.` : "Nothing to withdraw.", "info");
+			ctx.ui.notify(gone.length ? `Withdrawn: ${gone.join(", ")}. OMS asks again before a paid run; runs still waiting do not start, runs already started go on.` : "Nothing to withdraw.", "info");
 			return;
 		}
 		const held = consent.describe();

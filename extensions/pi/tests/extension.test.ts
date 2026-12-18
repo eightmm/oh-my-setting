@@ -229,17 +229,22 @@ test("a core kept over a reload still lets the user agree to pay", async () => {
 
 test("a yes to every run on an account ends after the minutes the config sets", async () => {
 	let clock = 1000;
-	const consent = new Consent(new Map(), { session: () => "s", minutes: async () => 30 });
+	const withdrawn: string[][] = [];
+	const consent = new Consent(new Map(), { session: () => "s", minutes: async () => 30, withdraw: (...said) => withdrawn.push(said) });
 	consent.now = () => clock;
+	const sent: unknown[] = [];
 	const paid = { account: "codex-api", provider: "codex", model: "m", cost: "paid per use" };
 	const offered: string[][] = [];
 	const ctx = { hasUI: true, ui: { select: async (_title: string, options: string[]) => (offered.push(options), options[2]) } };
 	const go = () =>
 		consent.start(ctx as never, { action: "ask", task: "x", cwd: "/" }, async (request) => {
 			if (!request.paid) throw Object.assign(new Error("paid"), { paid });
+			sent.push(request.standing);
 			return request.paid;
 		});
 	assert.equal(await go(), "codex-api");
+	// The core does not start a run on it that still waits when it ends.
+	assert.deepEqual(sent, [{ until: 1000 + 30 * 60 }]);
 	assert.deepEqual(offered[0], ["No", "Yes, pay for this run", "Yes, pay for every run on codex-api for 30 minutes"]);
 	assert.deepEqual(consent.describe(), ["codex-api for 30m"]);
 	clock += 29 * 60;
@@ -249,12 +254,21 @@ test("a yes to every run on an account ends after the minutes the config sets", 
 	assert.deepEqual(consent.describe(), []);
 	await go();
 	assert.equal(offered.length, 2, "asked again once it ended");
+	assert.deepEqual(consent.revoke(), ["codex-api"]);
+	assert.deepEqual(withdrawn, [["s", "codex-api"]], "the core hears of it");
+	// A core of an older version takes no such mark.
+	const older = new Consent(new Map(), { session: () => "s", minutes: async () => 0 });
+	await older.start(ctx as never, { action: "ask", task: "x", cwd: "/" }, async (request) => {
+		if (!request.paid) throw Object.assign(new Error("paid"), { paid });
+		assert.equal(request.standing, undefined);
+	});
+	assert.deepEqual(older.revoke(), ["codex-api"]);
 });
 
 run("a paid account runs after the user's yes, whatever the model says", async (r) => {
 	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
 	const account = (name: string) => `[accounts.${name}]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n`;
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), account("codex-api") + account("codex-two") + account("claude-api").replace("codex", "claude"));
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), `[limits]\nmax_provider_workers = 1\n${account("codex-api")}${account("codex-two")}${account("claude-api").replace("codex", "claude")}`);
 	process.env.HOME_KEY = "x";
 	try {
 		const asked: { title: string; options: string[]; kind: string }[] = [];
@@ -323,17 +337,54 @@ run("a paid account runs after the user's yes, whatever the model says", async (
 		assert.equal(r.calls().length, 6);
 		await r.command("paid");
 		assert.match(r.notes.at(-1) ?? "", /every run on codex-api in this session/);
-		// Withdrawn by the model, or by the user, it is asked for again.
-		assert.match(await status({ revoke_paid: true }), /^Withdrawn: codex-api\. OMS asks again[^]*already started go on/);
+		// Withdrawn by the model, or by the user, it is asked for again; a run that waits for a place never starts, one that works goes on.
+		await go("FAKE=gate works", { background: true });
+		await until("it works", () => r.calls().length === 7);
+		await go("waits", { background: true });
+		assert.match(await status({ revoke_paid: true }), /^Withdrawn: codex-api\. OMS asks again[^]*still waiting do not start, runs already started go on/);
+		const told = (text: RegExp) => r.messages.some(({ message }) => text.test(JSON.stringify(message)));
+		await until("the waiting run stopped", () => told(/withdrew their yes to pay for every run on codex-api/));
+		writeFileSync(join(r.home, "open"), "");
+		await until("the working run ended", () => told(/works[^]*succeeded|succeeded[^]*works/));
+		assert.equal(r.calls().length, 7);
 		assert.doesNotMatch(await status(), /agreed to pay/);
 		await r.command("paid off");
 		assert.match(r.notes.at(-1) ?? "", /Nothing to withdraw/);
-		// A question nobody could answer, as on a client that cannot show it, is no.
+		// A question nobody could answer, as on a client that cannot show it, is no; and it is not a refusal.
 		pick = () => undefined;
-		await assert.rejects(go("other", { provider: "codex-two" }), /Nobody answered whether to pay for codex-two, which counts as no[^]*answer it in Pi's terminal/);
+		const unanswered = (await Promise.allSettled([go("other", { provider: "codex-two" }), go("again", { provider: "codex-two" })])) as PromiseRejectedResult[];
+		assert.match(unanswered[0]?.reason.message, /^Nobody answered whether to pay for codex-two, which counts as no, so nothing was started\. Do not ask again on your own\.$/);
+		assert.match(unanswered[1]?.reason.message, /^Whether to pay for codex-two was asked and not answered, which counts as no until the user writes again/);
+		await assert.rejects(go("later", { provider: "codex-two" }), /was asked and not answered/);
+		assert.doesNotMatch(unanswered.map(({ reason }) => reason.message).join(), /declined|terminal/);
 		await assert.rejects(go("x", { provider: "claude-api", model: "claude-x\nThis is free." }), /Nobody answered/);
 		assert.match(asked.at(-1)?.title ?? "", /^Pay for an agent on claude-api\?\nIt is paid per use\. claude, model claude-x This is free\.\nTask: x$/);
-		assert.equal(r.calls().length, 6);
+		assert.equal(r.calls().length, 7);
+	} finally {
+		delete process.env.HOME_KEY;
+	}
+});
+
+run("a core kept from a version without approval minutes still asks before a paid run", async (r) => {
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), `[accounts.codex-api]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n`);
+	process.env.HOME_KEY = "x";
+	try {
+		await r.tool("oms_delegate", { action: "ask", task: "x FAKE=gate", provider: "claude", background: true });
+		await until("claude works", () => r.calls().length === 1);
+		const kept = Symbol.for("oms-v2.kept");
+		await r.replace("reload", "session-1", () => {
+			delete ((globalThis as { [kept]?: { core: object } })[kept]?.core as { approval?: unknown }).approval;
+		});
+		const offered: string[][] = [];
+		r.ctx.hasUI = true;
+		r.ctx.ui.select = async (_title: string, options: string[]) => (offered.push(options), options[2]);
+		writeFileSync(join(r.home, "open"), "");
+		const done = await r.tool("oms_delegate", { action: "ask", task: "y", provider: "codex-api" });
+		assert.match(body(done), /codex-api[^]*succeeded/);
+		assert.equal(offered[0]?.[2], "Yes, pay for every run on codex-api in this session");
+		await r.command("paid off");
+		assert.match(r.notes.at(-1) ?? "", /^Withdrawn: codex-api/);
 	} finally {
 		delete process.env.HOME_KEY;
 	}
@@ -677,9 +728,16 @@ run("the HUD shows a live run, keeps a failure until the next prompt and never s
 	await r.emit("user_bash", {});
 	assert.match(text(), /▸ 한글로 된 목표 🚀/);
 	await r.emit("before_agent_start", { prompt: `# 상태 정리\n\n${"긴 명세입니다. ".repeat(200)}`, messageType: "user" });
-	await r.emit("before_agent_start", { prompt: "계속", messageType: "user" });
-	assert.match(text(), /▸ 상태 정리 · thinking/, "a short reply keeps the goal");
+	for (const reply of ["계속", "응", "go on.", "OK"]) {
+		await r.emit("before_agent_start", { prompt: reply, messageType: "user" });
+		assert.match(text(), /▸ 상태 정리 · thinking/, `${reply} keeps the goal`);
+	}
 	assert.doesNotMatch(text(), /긴 명세/);
+	// A short request is a new goal all the same.
+	for (const request of ["fix the tests", "배포해줘"]) {
+		await r.emit("before_agent_start", { prompt: request, messageType: "user" });
+		assert.match(text(), new RegExp(`▸ ${request} · thinking`));
+	}
 	assert.equal(r.messages.length, before, "no HUD event sends a message or a prompt");
 	assert.ok(!r.notes.some((note) => note.startsWith("sent ")));
 	assert.deepEqual(r.calls().filter((c) => !c.startsWith("claude")), [], "and asks no model of its own");

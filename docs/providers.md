@@ -98,9 +98,11 @@ settled in this order, and the first rule that says no ends it:
   run, or every run on this account in this session. `paid_approval_minutes` ends
   that sooner; `/reload` keeps it, while `/new`, `/resume`, `/fork` and a handoff
   do not, and say so. The HUD and "how is everything going?" show it; `/oms paid
-  off`, or asking the agent, withdraws it, and runs already started go on. After a
-  no, the model cannot ask again until you write something. A question that gets no
-  answer is a no as well: closed, aborted, or shown on a client that cannot answer it
+  off`, or asking the agent, withdraws it. Runs on that yes that still wait, for a
+  place or for an earlier run, never start once it is withdrawn, over or left with
+  another session; runs already started go on. After a no, the model cannot ask
+  again until you write something. A question that gets no answer is a no as well,
+  and the model is told it went unanswered: closed, aborted, or shown on a client that cannot answer it
   (pi-mobile shows this one on the phone; dialogs of the Agent Hub stay in the
   terminal). Each yes says "pay", so pi-mobile's voice mode wants "yes, pay" rather
   than a bare yes; but there the voice model passes the answer on, so do not approve

@@ -1,7 +1,7 @@
 // Keeps the HUD up to date. It listens to what happens anyway; limits come from
 // the core's cache and Git is read after something may have changed a file.
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { type Component, visibleWidth } from "@earendil-works/pi-tui";
+import type { Component } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import { allowed, describe, inspect } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
@@ -21,8 +21,8 @@ const RECENT = 60;
 const AFAR = /\boms-v2\s+(on|attach)\s/;
 /** New sizes often come in rows. */
 const RESIZE_MS = 100;
-/** A one-line request narrower than this, such as "go on", keeps the goal before it. */
-const REPLY = 16;
+/** A reply that only says to go on keeps the goal before it; any other request is the goal. */
+const GO_ON = /^(계속(해|하자|해줘|해 ?주세요|진행(해|해줘)?)?|응|어|네|예|그래|좋아|ㅇㅇ|ㄱㄱ|고|진행(해|해줘|하자|해 ?주세요)?|ok(ay)?|yes|yep|yeah|sure|go( on| ahead)?|continue|proceed|carry on|keep going|do it|please do)[\s.!?~]*$/i;
 
 /** The pane outlives /new and /reload, for which Pi builds the extension anew. */
 const PANES = Symbol.for("oms-v2.pane");
@@ -340,8 +340,7 @@ export class Hud {
 		const sent = new Set<string>();
 		pi.on("before_agent_start", (event) => {
 			if (event.messageType !== "custom") {
-				const reply = !event.prompt.includes("\n") && visibleWidth(event.prompt.trim()) < REPLY;
-				if (!reply || !this.view.objective) this.view.objective = event.prompt;
+				if (!GO_ON.test(event.prompt.trim()) || !this.view.objective) this.view.objective = event.prompt;
 				this.asked = Date.now() / 1000;
 			}
 			doing("thinking");

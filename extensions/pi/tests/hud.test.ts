@@ -311,6 +311,14 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 	const paid = { ...view, paid: ["codex-api for 25m"] };
 	assert.match(compact(paid, theme, 120, now).join("\n"), /\$ codex-api for 25m/);
 	assert.match(column(paid, theme, 60, 200, now).join("\n"), /pays for codex-api for 25m; \/oms paid off/);
+	// A low pane keeps it, ahead of what needs the user.
+	const short = { ...paid, attention: ["CI failed on main"] };
+	for (const height of [9, 10, 12]) {
+		for (const width of [60, 80, 120]) {
+			const text = band(short, theme, width, height, now).join("\n");
+			assert.match(text, /pays for codex-api[^]*needs you/, `${width}x${height}: ${text}`);
+		}
+	}
 	// Above the editor on a wide screen: the goal and what happens now on one line.
 	assert.match(compact(view, theme, 120, now).join("\n"), /▸ 현재 전체 프로젝트[^\n]* · bash cargo test/);
 	assert.ok(compact(view, theme, 120, now).length <= 4);

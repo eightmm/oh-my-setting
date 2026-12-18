@@ -291,6 +291,8 @@ function sections(view: View, theme: Paint, inner: number, now: number) {
 	} else out.push(theme.fg("muted", git ? "not a Git repository" : git === null ? "Git state unknown" : "…"));
 
 	out = all.needs;
+	// Ahead of what needs the user: a low pane cuts what comes later, and this spends money without a question.
+	if (view.paid?.length) wrap(theme.fg("warning", `pays for ${flat(view.paid.join(", "))}; /oms paid off`), 2);
 	if (view.attention.length) {
 		title("needs you");
 		for (const text of view.attention.slice(0, 3)) wrap(theme.fg("error", `! ${flat(text)}`), 3);
@@ -302,7 +304,6 @@ function sections(view: View, theme: Paint, inner: number, now: number) {
 	title("main", ` ${span(now - view.since)}`);
 	if (view.model) out.push(`${middle(flat(view.model), inner - 8)}${view.effort ? theme.fg("muted", ` ${view.effort}`) : ""}`);
 	if (view.billing) wrap(theme.fg(view.billing.ok ? "muted" : "error", view.billing.text), 2);
-	if (view.paid?.length) wrap(theme.fg("warning", `pays for ${flat(view.paid.join(", "))}; /oms paid off`), 2);
 	if (view.context) out.push(context(view));
 
 	out = all.plans;

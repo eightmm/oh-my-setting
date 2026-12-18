@@ -89,13 +89,13 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 			...bash,
 			promptGuidelines: [
 				...(bash.promptGuidelines ?? []),
-				"Use bash background: true for long builds or tests while other work remains. Its end arrives as a message: never poll or sleep for it; with nothing else to do, end your turn. It stops when Pi quits.",
+				"Use bash background: true for long builds or tests while other work remains; keep short commands in the foreground. Its end arrives as a message: never poll or sleep; with nothing else to do, end your turn. It stops when Pi quits: start what must outlast Pi as a detached process or cluster job.",
 			],
 			parameters: Type.Object({
 				...bash.parameters.properties,
 				background: Type.Optional(Type.Boolean({ description: "Return at once; a message reports the end, and a failure wakes you" })),
 				wake: Type.Optional(Type.Boolean({ description: "With background: wake you on success too" })),
-				record_workspace: Type.Optional(Type.Boolean({ description: "With background: record Git trees around a verification command" })),
+				record_workspace: Type.Optional(Type.Boolean({ description: "With background: record Git trees around a verification command; omit for ordinary jobs" })),
 			}),
 			async execute(id, { background, wake, record_workspace, ...params }, signal, onUpdate, ctx) {
 				if (!background) {

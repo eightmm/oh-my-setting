@@ -626,6 +626,69 @@ fn naming_a_paid_account_is_not_the_users_consent() {
 }
 
 #[test]
+fn a_yes_to_every_run_that_ends_starts_nothing_that_still_waits() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(&format!("[limits]\nmax_provider_workers = 1\n{ACCOUNTS}"));
+    let mut c = rig.serve();
+    let paid = json!({"provider": "codex-api", "paid": "codex-api", "session": "s1"});
+    let mut every = paid.clone();
+    every["standing"] = json!({});
+    let first = c.run("FAKE=gate", every.clone());
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    // Behind it: on the same yes for a place and after the run itself, on a yes
+    // to this run alone, and on a yes of another session.
+    let waits = c.run("waits", every.clone());
+    c.until(|n| n.to_string().contains("all places for codex-api"));
+    let mut after = every.clone();
+    after["continue_run"] = json!(first);
+    let follows = c.run("follows", after);
+    let own = c.run("own", paid);
+    let mut other = every.clone();
+    other["session"] = json!("s2");
+    let elsewhere = c.run("elsewhere", other);
+    let stopped = c.call(
+        "agent.withdraw",
+        json!({"session": "s1", "account": "codex-api"}),
+    );
+    let mut ids: Vec<_> = stopped.unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].clone())
+        .collect();
+    ids.sort_by_key(|id| id.to_string());
+    let mut want = vec![json!(waits), json!(follows)];
+    want.sort_by_key(|id| id.to_string());
+    assert_eq!(ids, want);
+    // A yes that ended while the run waited.
+    let mut ended = every.clone();
+    ended["standing"]["until"] = json!(oms_core::now());
+    let late = c.run("late", ended);
+    rig.put("open", "");
+    for id in [&first, &own, &elsewhere] {
+        assert_eq!(c.wait(id)["status"], "succeeded", "{id}");
+    }
+    for (id, why) in [
+        (&waits, "withdrew"),
+        (&follows, "withdrew"),
+        (&late, "ended before"),
+    ] {
+        let run = c.wait(id);
+        assert_eq!(kind(&run), "billing_blocked", "{run}");
+        assert!(
+            run["error"]["message"].as_str().unwrap().contains(why),
+            "{run}"
+        );
+        assert_eq!(run["started_at"], Value::Null, "{run}");
+        let started =
+            |n: &Value| n["method"] == "agent.started" && n["params"]["run"]["id"] == json!(id);
+        assert!(!c.notices.iter().any(started), "{run}");
+    }
+    assert_eq!(rig.model_calls().len(), 3);
+}
+
+#[test]
 fn a_login_that_becomes_paid_while_a_run_waits_is_not_used() {
     let rig = Rig::new();
     rig.config(

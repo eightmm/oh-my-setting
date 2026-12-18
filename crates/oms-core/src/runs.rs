@@ -59,6 +59,10 @@ struct Live {
     input: Option<mpsc::Sender<Vec<u8>>>,
     /// Instructions so far, for a worker that takes over from a failed one.
     added: Vec<String>,
+    /// The account of a run that rests on the user's yes to every run on it.
+    standing: Option<String>,
+    /// Why it stopped before it started, when that yes was withdrawn.
+    withdrawn: Option<String>,
 }
 
 /// The last reading of a login.
@@ -504,6 +508,8 @@ impl Manager {
                     done,
                     input: None,
                     added: Vec::new(),
+                    standing: req.standing.and(req.paid.clone()),
+                    withdrawn: None,
                 },
             );
             run
@@ -775,7 +781,7 @@ impl Manager {
             }
             let program = statuses.iter().find(|s| s.id == name);
             let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
-            let began = self.update(id, |run| {
+            let began = self.begin(id, &req, |run| {
                 run.status = RunStatus::Running;
                 run.started_at = run.started_at.or(Some(crate::now()));
                 run.provider = Some(choice.provider.clone());
@@ -794,7 +800,13 @@ impl Manager {
                 run.provider_session = None;
                 run.activity = None;
             });
-            let began = began.expect("run is live until drive returns");
+            let began = match began {
+                Ok(run) => run,
+                Err(e) if e.kind == FailureKind::Cancelled => {
+                    return finish(snapshot(), RunStatus::Cancelled, Some(e));
+                }
+                Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
+            };
             let _ = self.store.save(&began);
             if let Some(tx) = &self.notices {
                 let _ = tx
@@ -855,9 +867,17 @@ impl Manager {
         run.error = error;
         if let Some(e) = run.error.as_mut()
             && e.kind == FailureKind::Cancelled
-            && self.closing.load(Ordering::Relaxed)
         {
-            e.message = "its session ended".into();
+            if self.closing.load(Ordering::Relaxed) {
+                e.message = "its session ended".into();
+            } else if let Some(why) = lock(&self.live)
+                .get(&run.id)
+                .and_then(|l| l.withdrawn.clone())
+            {
+                // Not cancelled: the caller is told, as of a login that turned paid.
+                run.status = RunStatus::Failed;
+                *e = Failure::new(FailureKind::BillingBlocked, why);
+            }
         }
         run.finished_at = Some(crate::now());
         run.activity = None;
@@ -1273,6 +1293,57 @@ impl Manager {
             process::stop_orphan(run.child.as_ref(), id);
         }
         Ok(run)
+    }
+
+    /// Marks a run started, unless it was cancelled or what it may pay with ended:
+    /// checked under the lock that `withdraw` takes, so a run is one or the other.
+    fn begin(
+        &self,
+        id: &str,
+        req: &RunRequest,
+        change: impl FnOnce(&mut RunRecord),
+    ) -> Result<RunRecord> {
+        let mut live = lock(&self.live);
+        let live = live.get_mut(id).expect("run is live until drive returns");
+        if *live.cancel.borrow() {
+            return Err(Failure::new(FailureKind::Cancelled, "cancelled on request"));
+        }
+        if let (Some(account), Some(until)) = (&live.standing, req.standing.and_then(|s| s.until))
+            && live.run.started_at.is_none()
+            && crate::now() >= until
+        {
+            return Err(Failure::new(
+                FailureKind::BillingBlocked,
+                format!(
+                    "the user's yes to pay for every run on {account} ended before this run could \
+                     start, so it was not started"
+                ),
+            ));
+        }
+        change(&mut live.run);
+        Ok(live.run.clone())
+    }
+
+    /// The user withdrew a yes to every run on an account, or on all: runs of that
+    /// session that rest on it and have not started never do. Returns them.
+    pub fn withdraw(&self, session: &str, account: Option<&str>) -> Vec<RunRecord> {
+        let mut stopped = Vec::new();
+        for live in lock(&self.live).values_mut() {
+            let Some(on) = &live.standing else { continue };
+            if live.run.status != RunStatus::Queued
+                || live.run.session.as_deref() != Some(session)
+                || account.is_some_and(|a| a != on)
+            {
+                continue;
+            }
+            live.withdrawn = Some(format!(
+                "the user withdrew their yes to pay for every run on {on} before this run \
+                 started, so it was not started"
+            ));
+            live.cancel.send_replace(true);
+            stopped.push(live.run.clone());
+        }
+        stopped
     }
 
     pub fn judge(&self, id: &str, verdict: Verdict) -> Result<RunRecord> {

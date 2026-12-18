@@ -15,13 +15,15 @@ export interface ConsentHost {
 	session(): string | undefined;
 	/** How long an approval holds; 0 is the whole session. */
 	minutes(): Promise<number>;
+	/** Tells the core that a session's yes to every run on an account ended: its runs that wait then do not start. Absent for a core kept from an older version. */
+	withdraw?(session: string, account: string): void;
 }
 
 export class Consent {
 	/** Kept over /reload, which goes on in the same session; a new session drops them. */
 	private readonly granted: Map<string, Approval>;
-	/** Accounts the user refused. A model cannot ask again before the user says something. */
-	private readonly refused = new Set<string>();
+	/** Accounts the user refused, or was asked about and did not answer. A model cannot ask again before the user says something. */
+	private readonly refused = new Map<string, "no" | "none">();
 	private last: Promise<unknown> = Promise.resolve();
 	private readonly host: ConsentHost;
 	now = (): number => Date.now() / 1000;
@@ -46,16 +48,21 @@ export class Consent {
 	/** In a new session: the accounts whose approval stayed behind. */
 	arrive(): string[] {
 		const here = this.host.session();
-		const gone = [...this.granted].filter(([, { session }]) => session !== here).map(([account]) => account);
-		for (const account of gone) this.granted.delete(account);
-		return gone;
+		const gone = [...this.granted].filter(([, { session }]) => session !== here);
+		for (const [account, { session }] of gone) this.end(account, session);
+		return gone.map(([account]) => account);
 	}
 
 	/** Withdraws the approval of one account, or of all; returns the accounts. */
 	revoke(account?: string): string[] {
-		const gone = this.active().map(([name]) => name).filter((name) => !account || name === account);
-		for (const name of gone) this.granted.delete(name);
-		return gone;
+		const gone = this.active().filter(([name]) => !account || name === account);
+		for (const [name, { session }] of gone) this.end(name, session);
+		return gone.map(([name]) => name);
+	}
+
+	private end(account: string, session: string): void {
+		this.granted.delete(account);
+		this.host.withdraw?.(session, account);
 	}
 
 	/** What holds, one part per account, such as `codex-api for 25m`. */
@@ -83,22 +90,28 @@ export class Consent {
 			const answer = this.last.then(() => this.ask(ctx, paid, request.task, signal));
 			this.last = answer.catch(() => {});
 			const said = await answer;
-			if (said === "no") throw new Error(`The user declined to pay for ${paid.account}, so nothing was started. Do not ask for it again; go on without it.`);
-			if (said !== "yes") {
-				throw new Error(
-					`Nobody answered whether to pay for ${paid.account}, which counts as no, so nothing was started. ` +
-						"The question may have been closed, or not shown where the user is; they can answer it in Pi's terminal. Do not ask again on your own.",
-				);
+			const { account } = paid;
+			if (said === "no") throw new Error(`The user declined to pay for ${account}, so nothing was started. Do not ask for it again; go on without it.`);
+			if (said === "none") throw new Error(`Nobody answered whether to pay for ${account}, which counts as no, so nothing was started. Do not ask again on your own.`);
+			if (said === "unanswered") {
+				throw new Error(`Whether to pay for ${account} was asked and not answered, which counts as no until the user writes again, so nothing was started. Do not ask again on your own.`);
 			}
-			return start({ ...request, paid: paid.account });
+			// A run on the yes to every run is marked, so that the core does not start it once that yes has ended.
+			const grant = said === "every" && this.host.withdraw ? this.granted.get(account) : undefined;
+			const standing = grant ? { standing: grant.until === undefined ? {} : { until: Math.floor(grant.until) } } : {};
+			const started = await start({ ...request, paid: account, ...standing });
+			// Withdrawn while the core took the run on: it may have missed it.
+			if (grant && this.granted.get(account) !== grant) this.host.withdraw?.(grant.session, account);
+			return started;
 		}
 	}
 
-	private async ask(ctx: Pick<ExtensionContext, "ui">, paid: Paid, task: string, signal?: AbortSignal): Promise<"yes" | "no" | "none"> {
+	private async ask(ctx: Pick<ExtensionContext, "ui">, paid: Paid, task: string, signal?: AbortSignal): Promise<"every" | "once" | "no" | "none" | "unanswered"> {
 		signal?.throwIfAborted();
 		const { account, provider, model, cost } = paid;
-		if (this.active().some(([name]) => name === account)) return "yes";
-		if (this.refused.has(account)) return "no";
+		if (this.active().some(([name]) => name === account)) return "every";
+		const before = this.refused.get(account);
+		if (before) return before === "no" ? "no" : "unanswered";
 		const minutes = await this.host.minutes();
 		// Each yes names the action: a voice client such as pi-mobile then wants "yes, pay" said, not a bare yes.
 		const once = "Yes, pay for this run";
@@ -112,9 +125,11 @@ export class Consent {
 		signal?.throwIfAborted();
 		const session = this.host.session();
 		if (picked === always && session) this.granted.set(account, { session, ...(minutes ? { until: this.now() + minutes * 60 } : {}) });
-		if (picked === always || picked === once) return "yes";
+		if (picked === always) return session ? "every" : "once";
+		if (picked === once) return "once";
 		// Only an answer of the user's own is what they want; anything else is no for now.
-		this.refused.add(account);
-		return picked === "No" ? "no" : "none";
+		const said = picked === "No" ? "no" : "none";
+		this.refused.set(account, said);
+		return said;
 	}
 }

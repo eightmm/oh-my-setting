@@ -245,7 +245,7 @@ export function status(pi: ExtensionAPI, host: StatusHost): void {
 		async execute(_id, { about, revoke_paid }, _signal, _onUpdate, ctx) {
 			if (revoke_paid) {
 				const gone = host.paid.revoke();
-				const text = gone.length ? `Withdrawn: ${gone.join(", ")}. OMS asks again before a paid run; runs already started go on.` : "No paid account was approved.";
+				const text = gone.length ? `Withdrawn: ${gone.join(", ")}. OMS asks again before a paid run; runs still waiting do not start, runs already started go on.` : "No paid account was approved.";
 				return { content: [{ type: "text", text }], details: {} };
 			}
 			const text =
