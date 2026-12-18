@@ -100,7 +100,7 @@ export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 
 function plan(p: Provider, now = Date.now() / 1000): string {
 	if (p.auth === "required") return `${p.id}: login required`;
 	if (p.billing === "metered") return `${p.id}: paid API, runs only when it is named`;
-	if (!p.quota) return `${p.id}: usage unknown${p.auth === "unknown" ? ", login unknown" : ""}`;
+	if (!p.quota) return `${p.id}: ${p.provider === "pi" ? "Pi reports no plan limits" : "usage unknown"}${p.auth === "unknown" ? ", login unknown" : ""}`;
 	// Some plans count many model groups; the fullest windows are the ones that matter.
 	const windows = [...p.quota.windows].sort((a, b) => b.used_percent - a.used_percent);
 	const parts = windows.slice(0, 3).map((w) => {
@@ -109,7 +109,7 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 		if (w.resets_at && w.resets_at <= now) return `${w.id} was reset`;
 		const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
 		const until = format.until(w.resets_at, now);
-		return `${rest > 0 && rest < 1 ? "<1" : Math.floor(rest)}% ${w.id}${until && ` (resets in${until})`}`;
+		return `${rest > 0 && rest < 1 ? "<1" : Math.floor(rest)}% of ${w.id} left${until && ` (resets in${until})`}`;
 	});
 	if (windows.length > 3) parts.push(`${windows.length - 3} more windows`);
 	const age = now - p.quota.observed_at;
@@ -329,7 +329,8 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
  */
 export const later = (machines: boolean): string =>
 	`tool_search finds oms_changes by "undo" (earlier turns' changes and agents' patches: look there, not in Git), ` +
-	`oms_handoff by "handoff" (go on in a new session or on another model; propose it when the context is nearly full)${
+	`oms_handoff by "handoff" (go on in a new session or on another model; propose it when the context is nearly full), ` +
+	`oms_memory by "memory" (notes the user kept: recall before asking again)${
 		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
 	}.`;
 

@@ -100,21 +100,21 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	const text = (p: Provider, at = now) => quota(p, theme, at);
 	const one = (used: number) => text(provider("codex", [["weekly", null, used, now + 3 * 86400]]));
 	for (const [used, said] of [
-		[0, / 100% week · 3d$/],
-		[0.4, / 99% week/],
-		[86.9, / 13% week/],
-		[89, / 11% week/],
-		[90, / 10% low · week/],
-		[99.5, / <1% low · week/],
-		[99.99, / <1% low · week/],
+		[0, / 100% left · week · 3d$/],
+		[0.4, / 99% left · week/],
+		[86.9, / 13% left · week/],
+		[89, / 11% left · week/],
+		[90, / 10% left · low · week/],
+		[99.5, / <1% left · low · week/],
+		[99.99, / <1% left · low · week/],
 		[100, / used up · week · 3d$/],
 		[130, / used up · week/],
-		[-20, / 100% week/],
+		[-20, / 100% left · week/],
 	] as [number, RegExp][]) assert.match(one(used), said, `used ${used}`);
 	// The bar never claims empty for a little left, nor full for a little used.
 	assert.match(one(99.5), /█░░░░ <1%/);
 	assert.match(one(100), /░░░░░ used up/);
-	assert.match(one(0), /█████ 100%/);
+	assert.match(one(0), /█████ 100% left/);
 	// Colour for state only: green, yellow from a quarter left, red from a tenth.
 	const marked: Paint = { fg: (c, t) => `<${c}>${t}`, bold: (t) => t };
 	const share = (used: number) => /<(\w+)>\d+%/.exec(quota(provider("codex", [["weekly", null, used, null]]), marked, now))?.[1];
@@ -125,13 +125,13 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	const past = text(provider("claude", [["5h", null, 40, now - 1]]));
 	assert.match(past, /5h was reset/);
 	assert.doesNotMatch(past, /%/);
-	assert.match(text(provider("claude", [["5h", null, 95, now - 1], ["weekly", null, 20, now + 86400]])), / 80% week/);
+	assert.match(text(provider("claude", [["5h", null, 95, now - 1], ["weekly", null, 20, now + 86400]])), / 80% left · week/);
 	// Old readings say how old they are; fresh ones do not.
 	assert.match(text(provider("claude", [["5h", null, 40, now + 60]], {}, now - 2400)), /read 40m ago/);
 	assert.match(text(provider("claude", [["5h", null, 40, now + 60]], {}, now - 7200)), /read 2h ago/);
 	assert.doesNotMatch(text(provider("claude", [["5h", null, 40, now + 60]], {}, now - 60)), /read/);
 	// One row an account: the limit that binds first, of any model group.
-	assert.equal(text(provider("agy", [["gemini-5h", "gemini", 0, null], ["gemini-weekly", "gemini", 99, now + 7200], ["3p-weekly", "3p", 10, null]])), "agy █░░░░ 1% low · Gemini · week · 2h");
+	assert.equal(text(provider("agy", [["gemini-5h", "gemini", 0, null], ["gemini-weekly", "gemini", 99, now + 7200], ["3p-weekly", "3p", 10, null]])), "agy █░░░░ 1% left · low · Gemini · week · 2h");
 	// A refusal beside the limits names its cause and borrows no reset of theirs, now or hours later.
 	const edu = provider("codex-work", [["5h", null, 0, now + 3600], ["weekly", null, 20, now + 5 * 86400], ["spend_limit", null, 100, null]]);
 	const spent = "codex-work ░░░░░ spend limit reached · the admin's setting, not 5h/weekly · until the admin raises it";
@@ -151,7 +151,7 @@ test("a plan shows what is left, rounded down and never made up", () => {
 test("what is not known is said and no number stands in for it", () => {
 	for (const [p, said] of [
 		[provider("claude"), /limits unknown/],
-		[provider("pi-work", undefined, { provider: "pi" }), /^pi-work limits unknown$/],
+		[provider("pi-work", undefined, { provider: "pi" }), /^pi-work Pi reports no limits$/],
 		[provider("kiro", undefined, { auth: "required" }), /login required/],
 		[provider("kiro", [["m", null, 5, null]], { auth: "required" }), /login required/],
 		[provider("claude-api", undefined, { billing: "metered" }), /paid API/],
@@ -178,10 +178,10 @@ test("what is not known is said and no number stands in for it", () => {
 	});
 	assert.equal(
 		quota(pi, theme, now),
-		"github-copilot available · limits unknown · minimax billing unknown · only by name · deepinfra paid API · ollama local · qwen-9-cod…struct-q4 · not checked · lab remote · qwen-9-big · not checked",
+		"github-copilot available · Pi reports no limits · minimax billing unknown · only by name · deepinfra paid API · ollama local · qwen-9-cod…struct-q4 · not checked · lab remote · qwen-9-big · not checked",
 	);
 	const rows = column({ ...heavy(), attention: [], providers: [pi] }, theme, 60, 200, now).join("\n");
-	assert.match(rows, /\n limits\n github-copilot +available · limits unknown\n minimax +billing unknown · only by name\n deepinfra +paid API\n ollama +local · [^\n]+\n lab +remote · qwen-9-big · not checked$/);
+	assert.match(rows, /\n limits\n github-copilot +available · Pi reports no limits\n minimax +billing unknown · only by name\n deepinfra +paid API\n ollama +local · [^\n]+\n lab +remote · qwen-9-big · not checked$/);
 	const loading = compact({ ...heavy(), providers: undefined, attention: [] }, theme, 80, now).join("\n");
 	assert.match(loading, /limits: loading/);
 	assert.match(compact({ ...heavy(), providers: undefined, problem: "limits: core stopped", attention: [] }, theme, 80, now).join("\n"), /core stopped/);
@@ -360,10 +360,10 @@ test("above Pi the parts stand side by side, each in its place and within the si
 	const plans = [["codex", 88], ["claude", 79], ["agy", 50], ["kiro", 0], ["zed", 0]].map(([id, used]) => provider(id as string, [["weekly", null, used as number, null]]));
 	const many = { ...view, attention: [], runs: [], elsewhere: undefined, using: ["zed"], providers: [...plans, provider("pi")] };
 	const low = band(many, theme, 140, 6, now).join("\n");
-	assert.match(low, /\n.* {2}kiro 100% · pi unknown/);
+	assert.match(low, /\n.* {2}kiro 100% left · pi no limits reported/);
 	assert.doesNotMatch(low, /more/);
-	assert.match(low, / zed +█████ 100% week · in use/, "one in use is told");
-	assert.doesNotMatch(band(many, theme, 140, 20, now).join("\n"), /· pi unknown/);
+	assert.match(low, / zed +█████ 100% left · week · in use/, "one in use is told");
+	assert.doesNotMatch(band(many, theme, 140, 20, now).join("\n"), /· pi no limits reported/);
 	assert.deepEqual(band(view, theme, 60, 20, now), column(view, theme, 60, 20, now));
 });
 

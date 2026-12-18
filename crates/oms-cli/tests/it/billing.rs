@@ -91,6 +91,18 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
     rig.put("codex.limits", r#"{"id":3,"result":{}}"#);
     let out = rig.cli(&["run", "--provider", "codex", "v"]);
     assert!(String::from_utf8_lossy(&out.stderr).contains("billing_blocked"));
+    // A failed read says why, as the server put it.
+    rig.put(
+        "codex.limits",
+        r#"{"id":3,"error":{"code":-32603,"message":"failed to fetch codex rate limits: error sending request"}}"#,
+    );
+    let codex = &rig.json(&["status", "--json"])["providers"][0];
+    assert_eq!(codex["billing"], "unknown");
+    let notes = codex["notes"].to_string();
+    assert!(
+        notes.contains("plan limits could not be read: failed to fetch codex rate limits"),
+        "{notes}"
+    );
     // The same holds when the limit is only met during the run.
     rig.put("codex.limits", &limits(10, false));
     let run = rig.json(&["run", "FAKE=quota@codex"]);
@@ -1053,7 +1065,7 @@ fn a_broken_config_is_an_error_everywhere() {
     );
     let mut c = rig.serve_raw();
     let error = c
-        .call("initialize", json!({"protocol_version": 3}))
+        .call("initialize", json!({"protocol_version": 4}))
         .unwrap_err();
     assert!(error["message"].as_str().unwrap().contains("allow_metered"));
 }

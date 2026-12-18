@@ -272,13 +272,37 @@ mod tests {
             (ORDINARY_USAGE_OFF, 100.0)
         );
         assert!(full.cause().unwrap().contains("only credits would run"));
-        // A workspace's spend control, as an Edu account reported it: its plan windows
-        // are nearly unused, and the refusal borrows no reset of theirs.
-        let edu = json!({"ordinaryUsageAllowed": true, "rateLimits": {
-            "primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": 4102444800i64},
-            "secondary": {"usedPercent": 20, "windowDurationMins": 10080, "resetsAt": 4102444800i64},
-            "credits": {"hasCredits": true}, "spendControlReached": true,
-            "planType": "edu", "rateLimitReachedType": null}});
+        // Real replies of codex 0.178, ids left out. A workspace's spend control, as an Edu
+        // account reported it: its plan windows are nearly unused, and the refusal
+        // borrows no reset of theirs.
+        let reply = |primary: Value, secondary: Value, credits: Value, spent: bool, plan: &str| {
+            let limits = json!({"limitId": "codex", "limitName": null, "normalModelSlug": null,
+                "primary": primary, "secondary": secondary, "credits": credits,
+                "individualLimit": null, "spendControlReached": spent, "planType": plan,
+                "rateLimitReachedType": null});
+            json!({"ordinaryUsageAllowed": true, "rateLimits": limits,
+                "rateLimitsByLimitId": {"codex": limits},
+                "rateLimitResetCredits": {"availableCount": 0, "credits": []}, "rateLimitUpsell": null})
+        };
+        let window = |used: u32, minutes: u32| json!({"usedPercent": used, "windowDurationMins": minutes, "resetsAt": 4102444800i64});
+        let pro = reply(
+            window(92, 10080),
+            Value::Null,
+            json!({"hasCredits": true, "unlimited": false, "balance": "0"}),
+            false,
+            "pro",
+        );
+        let quota = codex(&pro).unwrap();
+        assert_eq!(quota.windows.len(), 1);
+        assert_eq!(quota.fullest(None, crate::now()).unwrap().id, "weekly");
+        assert_eq!(quota.overage, Overage::Enabled);
+        let edu = reply(
+            window(0, 300),
+            window(20, 10080),
+            json!({"hasCredits": true, "unlimited": false, "balance": null}),
+            true,
+            "edu",
+        );
         let quota = codex(&edu).unwrap();
         let ids: Vec<_> = quota.windows.iter().map(|w| w.id.as_str()).collect();
         assert_eq!(ids, ["5h", "weekly", SPEND_LIMIT]);
