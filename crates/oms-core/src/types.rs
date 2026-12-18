@@ -435,6 +435,10 @@ pub struct RunRecord {
     /// each instruction got.
     #[serde(default)]
     pub instructions: Vec<Instruction>,
+    /// The `seq` of the last entry in its event log: it grows with each, so a
+    /// reader asks for the events only when it changed.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 impl RunRecord {
@@ -492,6 +496,45 @@ impl Instruction {
         });
         format!("{hash:016x}")
     }
+}
+
+/// One entry of a run's event log, `runs/<id>/events.jsonl`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskEvent {
+    pub seq: u64,
+    pub at: i64,
+    #[serde(flatten)]
+    pub what: Happened,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Happened {
+    /// `from` is absent for the first. An ended run carries how it ended, so
+    /// that recovery can finish a record whose last save was lost.
+    Status {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<RunStatus>,
+        to: RunStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Failure>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    /// What it was doing; at most one every few seconds.
+    Activity {
+        text: String,
+    },
+    Instruction {
+        key: String,
+        delivery: Delivery,
+    },
+    /// What a core that took over found, and what it concluded from it.
+    Recovered {
+        facts: Vec<String>,
+    },
+    /// Later activity and instructions were left out: the log reached its size.
+    Truncated,
 }
 
 #[cfg(test)]
