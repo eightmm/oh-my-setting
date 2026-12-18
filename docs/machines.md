@@ -117,16 +117,49 @@ oms-v2 bench                   # every benchmark of this project, with its lates
 The output goes through as it is, and the exit code is the command's. The number is the last one
 after the name, as in `name: 12.5`, `name = 12.5`, `name 12.5` or `"name": 12.5`. Without one, or
 with `nan` or `inf`, nothing is compared and the exit code is 1. A failed command is recorded
-without a value. Each record holds the command, the machine and computer, the commit with the
-number of files that differ from it, and the tree of the files as they were. `--from` reads the end
+without a value. Each record holds the repository, the command, when it started, the machine and
+computer, the directory there and the Slurm job, the commit with the number of files that differ
+from it, and the tree of the files as they were. `--from` reads the end
 of the output as `attach` does; a job that left no output file says so.
 
-A number is compared with the last and the best earlier one that has the same name, metric, direction,
-command, machine, computer and number of GPUs; of a job, which Slurm places, not the computer.
-Otherwise OMS says what differs and gives no verdict. It says
-better or worse and nothing about whether that is more than chance: one run each cannot tell.
-Data, split, seed and the kind of hardware must be equal too for a comparison to mean anything, and
-OMS cannot see them. Put them in the command or in the benchmark's name.
+Conditions are optional. `--set KEY=VALUE` gives them by hand, and `--meta FILE` reads a JSON
+file the command writes once it has ended; with `--from`, get it first with `attach ID --get PATH`.
+That file can hold the metric, at the top or under `metrics`; its number is used before the
+output's. It can also hold the conditions OMS knows: `dataset`, `dataset_version`, `split`, `dataset_fingerprint`,
+`gpu_model`, `gpu_count`, `cpu_model`, `cuda`, `driver`, `precision`, `seed`, `batch_size` and
+`evaluation_budget`. Each can sit at the top or under `dataset`, `hardware`, `runtime` or
+`configuration`. `--pick KEY=a.b.c` takes any other field. Values are compared as text, with case
+ignored. A file that is empty, cut off or holds `NaN`, or one older than the run that should have
+written its number, gives no value and exit code 1.
+
+```bash
+oms-v2 bench docking --metric auc --kind quality --meta out/results.json -- python eval.py
+oms-v2 bench speed --metric ligands_per_second --kind speed --set gpu_model=A100 \
+  --set gpu_count=1 --set precision=bf16 -- make bench
+```
+
+Each earlier run is judged against the new one as `comparable`, `partially_comparable`,
+`incomparable` or `unknown`, and the reasons are listed:
+
+| `--kind` | must be the same | ignored |
+|---|---|---|
+| `speed` | GPU model and count, precision; with `gpu_count=0` the CPU model. A different batch size or CPU model counts against it | the machine |
+| `quality` | dataset, its version and split, evaluation budget. A different fingerprint counts against it | GPUs, CPU, CUDA, driver, the machine |
+| none | every condition either side has, the machine and the computer | |
+
+A condition one side lacks makes the result `unknown`, never the same. The GPU count Slurm reports
+is used when none is given. The GPU model of a job is never guessed from the machine's login node.
+Any other condition that differs makes the result partially comparable. Runs with no kind and no
+conditions on either side need only the same command, machine and computer, as before.
+
+The same files under the same conditions are repeats. For this code and for the latest other code
+that can be compared, OMS gives n, mean, median, min, max and standard deviation, and how much
+better or worse the mean is. One run on a side is called one observation. Different seeds are fine
+between means, but flagged when a side has one run. Nothing is said about chance.
+
+A run read with `--from` whose files are not the ones here now is flagged, and so is a run whose
+commit is unknown. The listing marks the runs of the files here now. Keep result files ignored by
+Git: an untracked file in the repository is part of the code's identity.
 
 ## States
 

@@ -88,7 +88,7 @@ export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 
 		return `  ${oneLine(`${w.id} on ${w.machine}: ${state}${reason ? ` (${reason})` : ""}${code}${seen}${rev}: ${w.command}`, 400)}`;
 	};
 	return [
-		"Other computers (`oms-v2 on NAME -- COMMAND` runs on this project's code as it is now; `oms-v2 on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; `oms-v2 machines NAME` tells what is free; `oms-v2 attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms-v2 bench NAME --metric M -- COMMAND` records a number with its code and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms-v2.toml keeps a project off them):",
+		"Other computers (`oms-v2 on NAME -- COMMAND` runs on this project's code as it is now; `oms-v2 on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; `oms-v2 machines NAME` tells what is free; `oms-v2 attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms-v2 bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms-v2.toml keeps a project off them):",
 		...machines.slice(0, 12).map(machine),
 		...(work.length ? ["Started there, newest first:", ...work.slice(0, 10).map(job)] : []),
 	];

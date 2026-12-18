@@ -8,7 +8,12 @@ use crate::{
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::{path::Path, time::Duration};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::Duration,
+};
 
 const MOST_RECORDS: usize = 1000;
 /// Of the output, the end is where a command says what came out.
@@ -33,11 +38,54 @@ pub struct Record {
     /// The commit that was checked out, and the files that differed from it.
     pub commit: Option<String>,
     pub changed: usize,
-    /// The exact files: a tree here, the commit made of them for what ran elsewhere.
+    /// The exact files: a tree; the commit made of them for what ran elsewhere when
+    /// that commit is not here. None when it ran on files that differ from it.
     pub tree: Option<String>,
     pub started_at: i64,
     pub secs: i64,
     pub exit: i32,
+    /// What decides which conditions must match. Records made before it have none.
+    #[serde(default)]
+    pub kind: Option<Kind>,
+    /// What the user or the results file said about the run, as text.
+    #[serde(default)]
+    pub conditions: BTreeMap<String, String>,
+    /// The project's directory name.
+    #[serde(default)]
+    pub repository: Option<String>,
+    /// The directory it ran in on another machine.
+    #[serde(default)]
+    pub workspace: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Throughput, latency: the hardware and the precision decide it.
+    Speed,
+    /// Accuracy, loss: the data and the evaluation decide it, not the GPU.
+    Quality,
+}
+
+/// How far two runs can be compared; worst first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Incomparable,
+    Unknown,
+    PartiallyComparable,
+    Comparable,
+}
+
+impl Level {
+    fn words(self) -> &'static str {
+        match self {
+            Level::Incomparable => "not comparable",
+            Level::Unknown => "unknown whether comparable",
+            Level::PartiallyComparable => "partially comparable",
+            Level::Comparable => "comparable",
+        }
+    }
 }
 
 /// The end of some output, in memory only.
@@ -96,13 +144,147 @@ pub fn settle(text: &str, metric: &str, exit: i32) -> (Option<f64>, i32, Option<
     }
     match read_value(text, metric) {
         Some(v) if v.is_finite() => (Some(v), 0, None),
-        Some(v) => (None, 1, Some(format!("{metric} is {v}: not compared"))),
+        Some(v) => (
+            None,
+            1,
+            Some(format!(
+                "{metric} is {v}, not a finite number: no value recorded"
+            )),
+        ),
         None => (
             None,
             1,
             Some(format!("no number for `{metric}` in the output")),
         ),
     }
+}
+
+/// Conditions a results file may hold without being asked, and where.
+const KNOWN: [(&str, &str); 13] = [
+    ("dataset", "dataset.name"),
+    ("dataset_version", "dataset.version"),
+    ("split", "dataset.split"),
+    ("dataset_fingerprint", "dataset.fingerprint"),
+    ("gpu_model", "hardware.gpu_model"),
+    ("gpu_count", "hardware.gpu_count"),
+    ("cpu_model", "hardware.cpu_model"),
+    ("cuda", "runtime.cuda"),
+    ("driver", "runtime.driver"),
+    ("precision", "runtime.precision"),
+    ("seed", "configuration.seed"),
+    ("batch_size", "configuration.batch_size"),
+    ("evaluation_budget", "configuration.evaluation_budget"),
+];
+
+/// `KEY=VALUE`, as given with `--set` or `--pick`.
+pub fn pair(text: &str) -> Result<(String, String)> {
+    let bad = || Failure::invalid(format!("`{text}` is no KEY=VALUE"));
+    let (key, value) = text.split_once('=').ok_or_else(bad)?;
+    let key = key.trim().to_ascii_lowercase();
+    let fine = |c: char| c.is_ascii_alphanumeric() || "_.-".contains(c);
+    if key.is_empty() || !key.chars().all(fine) || value.trim().is_empty() {
+        return Err(bad());
+    }
+    Ok((key, condition(value)))
+}
+
+fn condition(value: &str) -> String {
+    scrub::redact(scrub::head(value.trim(), 200)).into_owned()
+}
+
+/// A field by its whole name, else by its dotted path.
+fn field<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
+    json.get(path).or_else(|| {
+        let (first, rest) = path.split_once('.')?;
+        field(json.get(first)?, rest)
+    })
+}
+
+/// Text that compares the same for `4` and `4.0`; None for what is no single value.
+fn scalar(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.trim().is_empty() => Some(condition(s)),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(match n.as_f64() {
+            Some(f) if f.fract() == 0.0 && f.abs() < 1e15 => format!("{}", f as i64),
+            _ => n.to_string(),
+        }),
+        _ => None,
+    }
+}
+
+/// The conditions in a results file, those asked for by path, and the metric's value
+/// when the file has it. A reason for the reader when it cannot be used.
+pub fn read_meta(
+    text: &str,
+    metric: &str,
+    picks: &[(String, String)],
+) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
+    let json: Value = serde_json::from_str(text).map_err(|e| match () {
+        () if text.trim().is_empty() => "is empty".to_string(),
+        () if e.is_eof() => "ends too early: the output is incomplete".to_string(),
+        () if Regex::new(r"\b(NaN|-?Infinity)\b").is_ok_and(|r| r.is_match(text)) => {
+            "holds NaN or Infinity, which are no numbers to compare".to_string()
+        }
+        () => format!("is no JSON ({e})"),
+    })?;
+    let mut found = BTreeMap::new();
+    for (key, path) in KNOWN {
+        let at = |p| field(&json, p).and_then(scalar);
+        if let Some(v) = at(key).or_else(|| at(path)) {
+            found.insert(key.to_string(), v);
+        }
+    }
+    for (key, path) in picks {
+        let v = field(&json, path).and_then(scalar);
+        found.insert(key.clone(), v.ok_or(format!("has no value at `{path}`"))?);
+    }
+    let value = field(&json, metric).or(field(&json, &format!("metrics.{metric}")));
+    let number = |v: &Value| match v {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    };
+    let value = match value {
+        None => None,
+        Some(v) => match number(v) {
+            Some(n) if n.is_finite() => Some(n),
+            _ => return Err(format!("has {metric} = {v}, not a finite number")),
+        },
+    };
+    Ok((found, value))
+}
+
+/// `read_meta` of a file, which must have been written since `since` if its value counts.
+pub fn meta(
+    path: &Path,
+    metric: &str,
+    picks: &[(String, String)],
+    since: i64,
+) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
+    let shown = path.display();
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("{shown} cannot be read ({e}): no value recorded"))?;
+    let (found, value) = read_meta(&text, metric, picks)
+        .map_err(|why| format!("{shown} {why}: no value recorded"))?;
+    let written = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64);
+    if value.is_some() && written.is_some_and(|t| t < since) {
+        return Err(format!(
+            "{shown} is older than this run: its {metric} is no number of this run"
+        ));
+    }
+    Ok((found, value))
+}
+
+/// The tree of a commit that is here, so that code here and elsewhere compares.
+pub async fn tree_of(cwd: &Path, commit: &str) -> Option<String> {
+    workspace::tree(&workspace::root(cwd).await?, commit)
+        .await
+        .ok()
 }
 
 /// The project's name and the key of its file, the same as for its copies elsewhere.
@@ -182,79 +364,288 @@ pub fn at(r: &Record) -> String {
     format!("{}{files}", scrub::head(commit, 8))
 }
 
-/// How `then` was measured otherwise than `now`; nothing when they can be compared.
-fn differences(then: &Record, now: &Record) -> Vec<String> {
-    let unknown = |c: &Option<String>| c.clone().unwrap_or_else(|| "unknown".into());
-    let mut out = Vec::new();
-    if then.metric != now.metric {
-        out.push(format!("other metric ({})", then.metric));
+/// The conditions of a run, with the GPUs Slurm counted where nobody said otherwise.
+pub fn conditions(r: &Record) -> BTreeMap<String, String> {
+    let mut all = r.conditions.clone();
+    if let Some(n) = r.gpus {
+        all.entry("gpu_count".into()).or_insert(n.to_string());
     }
-    if then.lower != now.lower {
-        out.push("other direction".into());
-    }
-    if then.command != now.command {
-        out.push("other command".into());
-    }
-    if then.machine != now.machine {
-        out.push(format!("other machine ({})", then.machine));
-    }
-    if then.computer != now.computer {
-        out.push(format!("other computer ({})", unknown(&then.computer)));
-    }
-    if let (Some(a), Some(b)) = (then.gpus, now.gpus)
-        && a != b
-    {
-        out.push(format!("other number of GPUs ({a})"));
-    }
-    out
+    all
 }
 
-/// What `now` makes of the records before it. A verdict needs the same name, metric,
-/// direction, command, machine and computer; it says better or worse and no more.
+/// The exact files of a run; None when they are not known.
+fn code(r: &Record) -> Option<&str> {
+    let commit = r.commit.as_deref().filter(|_| r.changed == 0);
+    r.tree.as_deref().or(commit)
+}
+
+struct Judged(Level, Vec<String>);
+
+impl Judged {
+    fn say(&mut self, level: Level, why: impl Into<String>) {
+        self.0 = self.0.min(level);
+        self.1.push(why.into());
+    }
+}
+
+/// Whether `then` can be compared with `now`, and why not, as far as it is known:
+/// what one side lacks is unknown, never the same. Seeds are for groups of runs.
+pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
+    use Level::*;
+    let mut j = Judged(Comparable, Vec::new());
+    if then.metric != now.metric {
+        j.say(Incomparable, format!("other metric ({})", then.metric));
+    }
+    if then.lower != now.lower {
+        j.say(Incomparable, "other direction");
+    }
+    if then.command != now.command {
+        j.say(Incomparable, "other command");
+    }
+    let kind = match (then.kind, now.kind) {
+        (Some(a), Some(b)) if a != b => {
+            j.say(Incomparable, format!("other kind ({a:?})").to_lowercase());
+            return (j.0, j.1);
+        }
+        (a, b) => b.or(a),
+    };
+    let (a, b) = (conditions(then), conditions(now));
+    let keys: BTreeSet<&str> = a.keys().chain(b.keys()).map(String::as_str).collect();
+    let no_gpu = |c: &BTreeMap<_, _>| c.get("gpu_count").is_some_and(|n: &String| n == "0");
+    let hardware = if no_gpu(&a) && no_gpu(&b) {
+        "cpu_model"
+    } else {
+        "gpu_model"
+    };
+    let (required, decisive, ignored): (BTreeSet<&str>, &[&str], &[&str]) = match kind {
+        Some(Kind::Speed) => (
+            [hardware, "gpu_count", "precision"].into(),
+            &["batch_size", "cpu_model"],
+            &[],
+        ),
+        Some(Kind::Quality) => (
+            ["dataset", "dataset_version", "split", "evaluation_budget"].into(),
+            &["dataset_fingerprint"],
+            &["gpu_model", "gpu_count", "cpu_model", "cuda", "driver"],
+        ),
+        None => (
+            keys.iter().copied().filter(|k| *k != "seed").collect(),
+            &[],
+            &[],
+        ),
+    };
+    let same = |x: &String, y: &String| x.eq_ignore_ascii_case(y);
+    for &key in &required {
+        match (a.get(key), b.get(key)) {
+            (Some(x), Some(y)) if same(x, y) => {}
+            (Some(x), Some(_)) => j.say(Incomparable, format!("other {key} ({x})")),
+            (None, None) => j.say(Unknown, format!("{key} unknown for both")),
+            (None, _) => j.say(Unknown, format!("{key} unknown for the earlier run")),
+            (_, None) => j.say(Unknown, format!("{key} unknown for this run")),
+        }
+    }
+    for key in keys {
+        if key == "seed" || required.contains(key) || ignored.contains(&key) {
+            continue;
+        }
+        match (a.get(key), b.get(key)) {
+            (Some(x), Some(y)) if same(x, y) => {}
+            (Some(x), Some(_)) if decisive.contains(&key) => {
+                j.say(Incomparable, format!("other {key} ({x})"));
+            }
+            (Some(x), Some(_)) => j.say(PartiallyComparable, format!("other {key} ({x})")),
+            _ => j.say(PartiallyComparable, format!("{key} known for one run only")),
+        }
+    }
+    // Without a kind, the place stands for what nobody wrote down.
+    if kind.is_none() {
+        if then.machine != now.machine {
+            j.say(Incomparable, format!("other machine ({})", then.machine));
+        }
+        match (&then.computer, &now.computer) {
+            (Some(x), Some(y)) if x == y => {}
+            (Some(x), Some(_)) => j.say(Incomparable, format!("other computer ({x})")),
+            _ if a.contains_key("gpu_model") && b.contains_key("gpu_model") => {}
+            _ => j.say(
+                Unknown,
+                "the computer Slurm chose is unknown: --set gpu_model=… names it",
+            ),
+        }
+    }
+    (j.0, j.1)
+}
+
+/// `at`, with the tree when files had changed: two such runs on one commit differ.
+fn which(r: &Record) -> String {
+    match (&r.tree, r.changed) {
+        (Some(tree), 1..) => format!("{}, tree {}", at(r), scrub::head(tree, 8)),
+        _ => at(r),
+    }
+}
+
+/// `0.4`, `1250`, `91.333`
+fn num(x: f64) -> String {
+    if x != 0.0 && x.abs() < 0.01 {
+        return format!("{x:.3e}");
+    }
+    let text = format!("{x:.3}");
+    text.trim_end_matches('0').trim_end_matches('.').into()
+}
+
+/// Of runs under the same conditions; no claim about chance.
+fn describe(values: &[f64]) -> String {
+    let n = values.len();
+    if n == 1 {
+        return "one observation".into();
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let mean = values.iter().sum::<f64>() / n as f64;
+    let median = match n % 2 {
+        1 => sorted[n / 2],
+        _ => (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0,
+    };
+    let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+    format!(
+        "n={n}, mean {}, median {}, min {}, max {}, sd {}",
+        num(mean),
+        num(median),
+        num(sorted[0]),
+        num(sorted[n - 1]),
+        num(var.sqrt())
+    )
+}
+
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+/// What `now` makes of the records before it, a line each. Its repeats are the runs
+/// of the same files under the same conditions; the last is the latest other code
+/// that can be compared, with its own repeats. Means are compared, and nothing is
+/// said about chance.
 pub fn compare(earlier: &[Record], now: &Record) -> String {
+    use Level::*;
     let Some(value) = now.value else {
         return format!("{}: no value recorded, exit code {}", now.name, now.exit);
     };
     let head = format!("{} {value} at {}", now.name, at(now));
     let seen = earlier.iter().filter(|r| r.name == now.name);
-    let seen: Vec<_> = seen.filter_map(|r| Some((r.value?, r))).collect();
-    let Some(&(then, latest)) = seen.last() else {
-        return head;
-    };
-    let same: Vec<_> = seen
-        .iter()
-        .filter(|(_, r)| differences(r, now).is_empty())
+    let seen: Vec<_> = seen
+        .filter_map(|r| Some((r.value?, r, judge(r, now))))
         .collect();
-    let Some(&&(then, last)) = same.last() else {
-        let why = differences(latest, now).join(", ");
-        return format!(
-            "{head}: not comparable with {then} at {}: {why}",
-            at(latest)
-        );
+    let mine = code(now);
+    let ours: Vec<_> = seen
+        .iter()
+        .filter(|(_, r, (level, _))| mine.is_some() && code(r) == mine && *level == Comparable)
+        .map(|s| (s.0, s.1))
+        .chain([(value, now)])
+        .collect();
+    let usable = |level: Level| level >= PartiallyComparable;
+    let last = seen
+        .iter()
+        .rev()
+        .find(|(_, r, (level, _))| usable(*level) && (mine.is_none() || code(r) != mine));
+    let Some((then, last, (level, why))) = last else {
+        let mut lines = Vec::new();
+        if ours.len() > 1 {
+            let values: Vec<_> = ours.iter().map(|o| o.0).collect();
+            lines.push(format!("{head}: this code: {}", describe(&values)));
+        }
+        let closest = seen.iter().filter(|s| !usable(s.2.0)).max_by_key(|s| s.2.0);
+        if let Some((then, r, (level, why))) = closest {
+            let what = format!(
+                "{} with {then} at {}: {}",
+                level.words(),
+                which(r),
+                why.join(", ")
+            );
+            match lines.is_empty() {
+                true => lines.push(format!("{head}: {what}")),
+                false => lines.push(what),
+            }
+        }
+        if lines.is_empty() {
+            lines.push(head);
+        }
+        return lines.join("\n");
     };
+    let theirs: Vec<_> = seen
+        .iter()
+        .filter(|(_, r, (l, _))| {
+            std::ptr::eq(*r, *last)
+                || (usable(*l) && code(r).is_some() && code(r) == code(last) && {
+                    judge(r, last).0 == Comparable
+                })
+        })
+        .map(|s| (s.0, s.1))
+        .collect();
+    let (mut level, mut why) = (*level, why.clone());
+    let seeds = |runs: &[(f64, &Record)]| -> BTreeSet<Option<String>> {
+        runs.iter()
+            .map(|(_, r)| r.conditions.get("seed").cloned())
+            .collect()
+    };
+    let (a, b) = (seeds(&ours), seeds(&theirs));
+    if a != b && (ours.len() == 1 || theirs.len() == 1) {
+        level = level.min(PartiallyComparable);
+        why.push("other seed, with one run on a side".into());
+    }
+    let values = |runs: &[(f64, &Record)]| runs.iter().map(|r| r.0).collect::<Vec<_>>();
+    let (va, vb) = (values(&ours), values(&theirs));
+    let (ma, mb) = (mean(&va), mean(&vb));
     let better = |a: f64, b: f64| if now.lower { a < b } else { a > b };
-    let how = match value {
-        v if v == then => "the same as".to_string(),
+    let how = match ma {
+        v if v == mb => "the same as".to_string(),
         v => {
-            let word = if better(v, then) { "better" } else { "worse" };
-            match then {
+            let word = if better(v, mb) { "better" } else { "worse" };
+            match mb {
                 0.0 => format!("{word} than"),
-                _ => format!("{:.1}% {word} than", (v - then).abs() / then.abs() * 100.0),
+                _ => format!("{:.1}% {word} than", (v - mb).abs() / mb.abs() * 100.0),
             }
         }
     };
-    let all = same.iter().copied().copied();
+    let side = |values: &[f64], one: f64| match values.len() {
+        1 => num(one),
+        n => format!("mean {} of {n} runs", num(mean(values))),
+    };
+    let mine_side = match va.len() {
+        1 => String::new(),
+        n => format!(", mean {} of {n} runs of this code", num(ma)),
+    };
+    let all = seen.iter().filter(|s| usable(s.2.0)).map(|s| (s.0, s.1));
     let (top, best) = all
         .reduce(|a, b| if better(b.0, a.0) { b } else { a })
-        .unwrap_or((then, last));
+        .unwrap_or((*then, last));
     let best = if better(value, top) {
         ", the best so far".into()
-    } else if std::ptr::eq(best, last) {
+    } else if std::ptr::eq(best, *last) {
         String::new()
     } else {
-        format!(", best so far {top} at {}", at(best))
+        format!(", best so far {top} at {}", which(best))
     };
-    format!("{head}: {how} the last ({then} at {}){best}", at(last))
+    let verdict = match why.is_empty() {
+        true => level.words().to_string(),
+        false => format!("{}: {}", level.words(), why.join(", ")),
+    };
+    let spread = match (va.len(), vb.len()) {
+        (1, 1) => "one run each: a difference of two numbers, not evidence of a change".into(),
+        (x, y) => format!(
+            "this code: {}; {}: {}; {}",
+            describe(&va),
+            which(last),
+            describe(&vb),
+            match x.min(y) {
+                1 => "one observation on a side says nothing about chance",
+                _ => "no test of chance was made",
+            }
+        ),
+    };
+    format!(
+        "{head}{mine_side}: {how} the last ({} at {}){best}\n{verdict}\n{spread}",
+        side(&vb, *then),
+        which(last)
+    )
 }
 
 #[cfg(test)]
@@ -331,7 +722,15 @@ mod tests {
             started_at: 0,
             secs: 1,
             exit: 0,
+            kind: None,
+            conditions: BTreeMap::new(),
+            repository: None,
+            workspace: None,
         }
+    }
+
+    fn first(text: &str) -> &str {
+        text.lines().next().unwrap()
     }
 
     #[test]
@@ -347,7 +746,8 @@ mod tests {
         assert_eq!(
             text,
             "b 1250 at 3f2a91bc+2 files: 25.0% better than the last (1000 at 11111111), \
-             best so far 1300 at 55555555"
+             best so far 1300 at 55555555\ncomparable\n\
+             one run each: a difference of two numbers, not evidence of a change"
         );
         now.lower = true;
         assert!(
@@ -355,7 +755,7 @@ mod tests {
                 .contains("not comparable with 1200 at 77aa01cd: other direction")
         );
         now.lower = false;
-        assert!(compare(&before, &rec(1500.0, "x")).ends_with(", the best so far"));
+        assert!(first(&compare(&before, &rec(1500.0, "x"))).ends_with(", the best so far"));
         assert!(
             compare(&before[..1], &rec(1200.0, "x"))
                 .contains("the same as the last (1200 at 77aa01cd)")
@@ -369,13 +769,231 @@ mod tests {
             text.ends_with("other command, other machine (local)"),
             "{text}"
         );
-        // Numbers of jobs on one and on four GPUs say nothing about the code.
-        let gpus = |n| Record {
+        // Numbers of jobs on one and on four GPUs say nothing about the code, and
+        // two jobs on as many GPUs may have had other GPUs.
+        let job = |n| Record {
             gpus: Some(n),
+            computer: None,
             ..rec(1.0, "x")
         };
-        let text = compare(&[gpus(4)], &gpus(1));
-        assert!(text.ends_with("other number of GPUs (4)"), "{text}");
+        let text = compare(&[job(4)], &job(1));
+        assert!(text.contains("other gpu_count (4)"), "{text}");
+        let text = compare(&[job(4)], &job(4));
+        assert!(
+            text.contains("unknown whether comparable") && text.contains("Slurm chose"),
+            "{text}"
+        );
         assert_eq!(compare(&[], &now), "b 1250 at 3f2a91bc+2 files");
+    }
+
+    fn with(kind: Option<Kind>, value: f64, tree: &str, conditions: &[(&str, &str)]) -> Record {
+        let mut r = rec(value, tree);
+        (r.kind, r.tree) = (kind, Some(tree.into()));
+        r.conditions = conditions
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        r
+    }
+
+    #[test]
+    fn speed_needs_the_hardware_and_precision_and_quality_the_data_and_budget() {
+        let speed = Some(Kind::Speed);
+        let gpu = [
+            ("gpu_model", "A100"),
+            ("gpu_count", "4"),
+            ("precision", "bf16"),
+        ];
+        let level = |then: &Record, now: &Record| judge(then, now);
+        let a = with(speed, 1.0, "t1", &gpu);
+        // Same conditions on other computers: the hardware is what counts.
+        let mut b = with(speed, 2.0, "t2", &gpu);
+        (b.machine, b.computer) = ("lab".into(), None);
+        assert_eq!(level(&a, &b), (Level::Comparable, vec![]));
+        let other_gpu = with(speed, 2.0, "t2", &[("gpu_model", "H100"), gpu[1], gpu[2]]);
+        assert_eq!(
+            level(&a, &other_gpu),
+            (Level::Incomparable, vec!["other gpu_model (A100)".into()])
+        );
+        let no_gpu = with(speed, 2.0, "t2", &gpu[1..]);
+        assert_eq!(
+            level(&no_gpu, &a),
+            (
+                Level::Unknown,
+                vec!["gpu_model unknown for the earlier run".into()]
+            )
+        );
+        let fp32 = with(speed, 2.0, "t2", &[gpu[0], gpu[1], ("precision", "fp32")]);
+        assert_eq!(level(&a, &fp32).0, Level::Incomparable);
+        let cuda = with(
+            speed,
+            2.0,
+            "t2",
+            &[gpu[0], gpu[1], gpu[2], ("cuda", "12.4")],
+        );
+        assert_eq!(
+            level(&a, &cuda),
+            (
+                Level::PartiallyComparable,
+                vec!["cuda known for one run only".into()]
+            )
+        );
+        let cpu = [
+            ("cpu_model", "epyc"),
+            ("gpu_count", "0"),
+            ("precision", "fp32"),
+        ];
+        assert_eq!(
+            level(&with(speed, 1.0, "t1", &cpu), &with(speed, 2.0, "t2", &cpu)).0,
+            Level::Comparable
+        );
+
+        let quality = Some(Kind::Quality);
+        let data = [
+            ("dataset", "casf"),
+            ("dataset_version", "2016"),
+            ("split", "test"),
+            ("evaluation_budget", "1000"),
+        ];
+        let q = with(quality, 0.8, "t1", &[&data[..], &gpu[..]].concat());
+        // Accuracy on other GPUs is still accuracy on the same data.
+        let other_gpus = with(
+            quality,
+            0.9,
+            "t2",
+            &[
+                &data[..],
+                &[("gpu_model", "H100"), ("gpu_count", "1"), gpu[2]],
+            ]
+            .concat(),
+        );
+        assert_eq!(level(&q, &other_gpus).0, Level::Comparable);
+        let other_data = with(
+            quality,
+            0.9,
+            "t2",
+            &[("dataset", "pdbbind"), data[1], data[2], data[3]],
+        );
+        let (to, why) = level(&q, &other_data);
+        assert_eq!(
+            (to, &why[0][..]),
+            (Level::Incomparable, "other dataset (casf)")
+        );
+        let budget = with(
+            quality,
+            0.9,
+            "t2",
+            &[data[0], data[1], data[2], ("evaluation_budget", "50")],
+        );
+        assert_eq!(level(&q, &budget).0, Level::Incomparable);
+        let half = with(
+            quality,
+            0.9,
+            "t2",
+            &[&data[..], &[("precision", "fp16")]].concat(),
+        );
+        assert_eq!(
+            level(&q, &half),
+            (
+                Level::PartiallyComparable,
+                vec!["other precision (bf16)".into()]
+            )
+        );
+        assert_eq!(level(&q, &a).0, Level::Incomparable);
+        // Without a kind every condition counts, and one side's alone is unknown.
+        let plain = with(None, 1.0, "t1", &[("dataset", "casf")]);
+        assert_eq!(level(&plain, &with(None, 1.0, "t2", &[])).0, Level::Unknown);
+        assert_eq!(
+            level(&plain, &with(None, 1.0, "t2", &[("dataset", "CASF")])).0,
+            Level::Comparable
+        );
+    }
+
+    #[test]
+    fn repeats_are_summarized_and_a_seed_matters_for_single_runs_only() {
+        let at = |v, tree: &str, seed: &str| with(None, v, tree, &[("seed", seed)]);
+        let text = compare(&[at(80.0, "aaaaaaaa1", "1")], &at(90.0, "bbbbbbbb1", "2"));
+        assert!(
+            text.contains("12.5% better than the last (80 at aaaaaaaa)")
+                && text.contains("\npartially comparable: other seed, with one run on a side\n"),
+            "{text}"
+        );
+        let before = [
+            at(80.0, "aaaaaaaa1", "1"),
+            at(82.0, "aaaaaaaa1", "2"),
+            at(88.0, "bbbbbbbb1", "1"),
+            at(92.0, "bbbbbbbb1", "2"),
+        ];
+        let text = compare(&before, &at(91.0, "bbbbbbbb1", "3"));
+        assert_eq!(
+            text,
+            "b 91 at bbbbbbbb, mean 90.333 of 3 runs of this code: 11.5% better than the last \
+             (mean 81 of 2 runs at aaaaaaaa), best so far 92 at bbbbbbbb\ncomparable\n\
+             this code: n=3, mean 90.333, median 91, min 88, max 92, sd 2.082; \
+             aaaaaaaa: n=2, mean 81, median 81, min 80, max 82, sd 1.414; \
+             no test of chance was made"
+        );
+        // Repeats without another code to compare with are only described.
+        let text = compare(&before[2..3], &at(88.0, "bbbbbbbb1", "3"));
+        assert_eq!(
+            text,
+            "b 88 at bbbbbbbb: this code: n=2, mean 88, median 88, min 88, max 88, sd 0"
+        );
+    }
+
+    #[test]
+    fn records_of_before_the_conditions_still_load() {
+        let old = r#"{"name":"b","metric":"m","value":1.0,"lower":false,"command":"run",
+            "machine":"local","computer":null,"job":null,"gpus":null,"commit":"x","changed":0,
+            "tree":null,"started_at":0,"secs":1,"exit":0}"#;
+        let r: Record = serde_json::from_str(&old.replace('\n', "")).unwrap();
+        assert!(r.kind.is_none() && r.conditions.is_empty() && r.workspace.is_none());
+    }
+
+    #[test]
+    fn a_results_file_gives_conditions_and_the_value_or_a_reason() {
+        let picks = [("data".to_string(), "eval.set.name".to_string())];
+        let text = r#"{"dataset": {"name": "casf", "version": 2016}, "gpu_model": "A100",
+            "configuration": {"seed": 7, "batch_size": 32.0}, "eval": {"set": {"name": "core"}},
+            "metrics": {"auc": 0.91}}"#;
+        let (found, value) = read_meta(text, "auc", &picks).unwrap();
+        let want = [
+            ("batch_size", "32"),
+            ("data", "core"),
+            ("dataset", "casf"),
+            ("dataset_version", "2016"),
+            ("gpu_model", "A100"),
+            ("seed", "7"),
+        ];
+        let want: BTreeMap<_, _> = want
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        assert_eq!((found, value), (want, Some(0.91)));
+        assert_eq!(
+            read_meta(r#"{"a.b": "3"}"#, "a.b", &[]).unwrap().1,
+            Some(3.0)
+        );
+        assert_eq!(
+            read_meta("{}", "auc", &[]).unwrap(),
+            (BTreeMap::new(), None)
+        );
+        for (text, why) in [
+            ("", "is empty"),
+            (r#"{"auc": 0.9"#, "incomplete"),
+            (r#"{"auc": NaN}"#, "NaN or Infinity"),
+            (r#"{"auc": null}"#, "not a finite number"),
+            (r#"{"auc": "inf"}"#, "not a finite number"),
+            ("[1, 2", "incomplete"),
+        ] {
+            let got = read_meta(text, "auc", &[]).unwrap_err();
+            assert!(got.contains(why), "{text}: {got}");
+        }
+        assert!(
+            read_meta("{}", "auc", &picks)
+                .unwrap_err()
+                .contains("eval.set.name")
+        );
+        assert!(pair("gpu_model=A100").is_ok() && pair("x").is_err() && pair("a b=1").is_err());
     }
 }
