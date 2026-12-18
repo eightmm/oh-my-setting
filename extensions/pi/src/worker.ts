@@ -3,8 +3,8 @@
 // write run, its copy and the boundary of its commands, and this keeps the tools
 // in them. Their names are not Pi's own, so a Pi that failed to load this file
 // has no tool at all.
-import { spawn } from "node:child_process";
-import { constants, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { execFile, spawn } from "node:child_process";
+import { constants, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { access, glob, readdir, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -60,6 +60,29 @@ export function sandboxed(wrap: string[], argv: string[], input = ""): Promise<v
 	});
 }
 
+/** Files under `from` that match `pattern`, as Pi's own search finds them: hidden
+ * ones too, not what Git ignores, links not followed. */
+async function files(pattern: string, from: string, ignore: string[]): Promise<string[]> {
+	const args = ["--no-config", "--files", "--hidden", `--glob=${pattern}`, ...ignore.map((g) => `--glob=!${g}`)];
+	const listed = await new Promise<string | Error>((done) =>
+		// ripgrep exits 1 when nothing matches, and 2 when a folder could not be read.
+		execFile("rg", args, { cwd: from, maxBuffer: 1 << 28 }, (error, stdout) => done(typeof error?.code === "number" || !error ? stdout : error)),
+	);
+	if (typeof listed === "string") return listed.split("\n").filter(Boolean);
+	if ((listed as NodeJS.ErrnoException).code !== "ENOENT") throw listed;
+	// Without ripgrep, Node's glob, which skips hidden files and reads no .gitignore.
+	const found: string[] = [];
+	for await (const path of glob(pattern.includes("/") ? pattern : `**/${pattern}`, { cwd: from, exclude: ignore })) found.push(path);
+	return found;
+}
+
+const alive = (pid: number) => {
+	try {
+		return process.kill(pid, 0);
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "EPERM";
+	}
+};
 const quote = (word: string) => `'${word.replaceAll("'", "'\\''")}'`;
 const strings = (text: string | undefined): string[] | undefined => {
 	try {
@@ -77,8 +100,15 @@ export default function worker(pi: ExtensionAPI): void {
 	// Without what it may read, the worker gets no tool.
 	if (!read) return;
 	const cwd = process.cwd();
-	// Pi keeps the whole output of a long command in a file and names it.
-	const scratch = mkdtempSync(join(tmpdir(), "oms-pi-"));
+	// Pi keeps the whole output of a long command in a file and names it. A
+	// worker that was killed left its folder; the next one removes it.
+	for (const name of readdirSync(tmpdir())) {
+		const pid = Number(/^oms-pi-(\d+)-/.exec(name)?.[1]);
+		try {
+			if (pid && !alive(pid)) rmSync(join(tmpdir(), name), { recursive: true, force: true });
+		} catch {}
+	}
+	const scratch = mkdtempSync(join(tmpdir(), `oms-pi-${process.pid}-`));
 	process.env.TMPDIR = scratch;
 	process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
 	const roots = [...read, scratch].map(real);
@@ -110,14 +140,10 @@ export default function worker(pi: ExtensionAPI): void {
 			operations: {
 				exists,
 				glob: async (pattern, dir, { ignore, limit }) => {
-					const found: string[] = [];
-					// As with Pi's own search, a name without a folder matches at any depth.
-					const anywhere = pattern.includes("/") ? pattern : `**/${pattern}`;
-					for await (const path of glob(anywhere, { cwd: seen(dir), exclude: ignore })) {
-						if (roots.some((root) => within(real(join(dir, path)), root))) found.push(path);
-						if (found.length >= limit) break;
-					}
-					return found;
+					const from = seen(dir);
+					// A pattern can climb out with `..` or be absolute, and a match can be a link.
+					const shown = (path: string) => roots.some((root) => within(real(resolve(from, path)), root));
+					return (await files(pattern, from, ignore)).filter(shown).slice(0, limit);
 				},
 			},
 		}),

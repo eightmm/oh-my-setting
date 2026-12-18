@@ -23,10 +23,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The Pi worker's boundary is tested for real: its tests fail here rather
       # than skip. Ubuntu's AppArmor may refuse the user namespaces bwrap needs.
-      - name: Install bubblewrap
+      - name: Install bubblewrap and ripgrep
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends bubblewrap
+          sudo apt-get install -y -qq --no-install-recommends bubblewrap ripgrep
           bwrap --ro-bind / / true || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           bwrap --ro-bind / / true
       - run: scripts/check.sh

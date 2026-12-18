@@ -167,7 +167,13 @@ pub fn probe_key(cfg: &Config, login: &Login) -> Option<String> {
             built.len(),
             built.modified()
         ),
-        serde_json::to_string(&(&cfg.billing, &cfg.pass_env, &login.account)).ok()?,
+        serde_json::to_string(&(
+            &cfg.billing,
+            &cfg.pass_env,
+            &cfg.sandbox_read,
+            &login.account,
+        ))
+        .ok()?,
         serde_json::to_string(&cfg.provider(login.kind.id())).ok()?,
     ];
     let mut env = worker_env(cfg, login, crate::process::own_env().into_iter());

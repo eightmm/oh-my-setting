@@ -1,7 +1,8 @@
 # Providers
 
 Checked on 2026-12-17 with codex 0.178.0, claude 2.1.351, agy 1.5.32,
-kiro-cli 3.11.1 and pi 1.10.0, Pi's write run on 2026-12-18. "Live" means a real model call was made.
+kiro-cli 3.11.1 and pi 1.10.0, Pi's write run on 2026-12-18 (before its
+boundary became the allowlist below; not run live since). "Live" means a real model call was made.
 A write check also tried to write outside the copy, and a cancel check stopped
 the run while its shell tool was working and looked for survivors.
 
