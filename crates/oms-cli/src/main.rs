@@ -146,7 +146,8 @@ enum Command {
     ///
     /// `bench NAME --metric M -- COMMAND` runs it here and reads the last number after
     /// M in its output; with `--from ID` it reads a finished command or job on another
-    /// machine. `bench NAME` lists the records, `bench` the benchmarks. It ends with
+    /// machine. `--kind`, `--set` and `--meta` give the conditions that decide whether
+    /// runs compare. `bench NAME` lists the records, `bench` the benchmarks. It ends with
     /// the command's exit code, or 1 if it gave no number.
     Bench(bench::Bench),
     /// Your other machines, and the commands that run there.
