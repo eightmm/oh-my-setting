@@ -7,7 +7,7 @@ import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
 import { report } from "../src/format.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, DELIVERIES, PROTOCOL_VERSION, RUN_STATUSES, type Run, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -32,6 +32,8 @@ test("the types agree with the shared protocol contract", () => {
 	assert.equal(contract.protocol_version, PROTOCOL_VERSION);
 	assert.deepEqual(contract.actions, ACTIONS);
 	assert.deepEqual(contract.verdicts, VERDICTS);
+	assert.deepEqual(contract.run_status, RUN_STATUSES);
+	assert.deepEqual(contract.deliveries, DELIVERIES);
 });
 
 run("loading starts no process and says nothing", async (r) => {
@@ -682,15 +684,15 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	const claude = await start("FAKE=steer", "claude");
 	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
 	const told = await r.tool("oms_delegate", { ...ask, task: "and b.txt", continue_run: claude });
-	assert.match(body(told), new RegExp(`^${claude} is still working and takes this along`));
+	assert.match(body(told), new RegExp(`^${claude} confirmed that it read this`));
 	await until("one result", () => r.messages.length === 1);
 	assert.match(r.messages[0]?.message.content, /heard it/);
 	assert.match(readFileSync(join(r.home, "more.claude"), "utf8"), /and b\.txt/);
 
 	const codex = await start("FAKE=gate", "codex");
 	const queued = await r.tool("oms_delegate", { ...ask, task: "and why?", continue_run: codex });
-	assert.match(body(queued), new RegExp(`^Started: r\\w+, waiting for ${codex}\\.`));
-	assert.match(body(await r.tool("oms_status", {})), new RegExp(`queued ask .*waiting for ${codex}`));
+	assert.match(body(queued), new RegExp(`^Started: r\\w+, waiting for ${codex}\\. It is queued: it starts on that session when ${codex} has ended`));
+	assert.match(body(await r.tool("oms_status", {})), new RegExp(`waiting ask .*waiting for ${codex}`));
 	writeFileSync(join(r.home, "open"), "");
 	await until("both results", () => r.messages.flatMap((m) => m.message.details.runs).length === 3);
 	assert.equal(r.calls().length, 3);

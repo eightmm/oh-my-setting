@@ -90,11 +90,6 @@ pub fn events(row: &Value) -> Vec<Event> {
 
 pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     s.transport = "pi_native".into();
-    s.supports = Supports {
-        streaming: true,
-        read_only: true,
-        ..Supports::default()
-    };
     if let Some(only) = &p.login.account.pi_provider {
         let args = [
             "auth",

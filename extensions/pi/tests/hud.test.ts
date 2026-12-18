@@ -19,7 +19,7 @@ const provider = (id: string, rows?: Row[], extra: Partial<Provider> = {}, at = 
 	quota: rows
 		? { windows: rows.map(([w, group, used_percent, resets_at]) => ({ id: w, group, used_percent, resets_at })), overage: "disabled", observed_at: at, source: "test" }
 		: null,
-	supports: { streaming: true, resume: true, read_only: true, write: true },
+	capabilities: {},
 	...extra,
 });
 

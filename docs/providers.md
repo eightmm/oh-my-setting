@@ -20,6 +20,15 @@ the run while its shell tool was working and looked for survivors.
 | Live: cancel, nothing left | yes | yes | yes | no | – |
 | Live: follow-up | yes | yes | yes | yes | – |
 
+**Capabilities.** Each provider's status carries `capabilities`: what OMS does
+with it through its adapter, which can be less than its CLI offers. The table is
+`provider/caps.rs`. A level is `supported`, `unsupported` (OMS does not do it
+with this provider), `experimental` (through an interface its CLI calls
+experimental), `unknown`, `unavailable` (the CLI or its login is missing, or a
+requirement on this machine is not met) or `verified`: supported and seen working
+in a run of the installed version. A new version starts over at `supported`.
+`oms_status about=models` and `oms-v2 doctor` show them.
+
 **Kiro** is used only when you name it. Its
 [FAQ](https://kiro.dev/faq/) allows Kiro CLI and software development
 automation, but forbids "third-party automation harnesses … that route requests
@@ -35,10 +44,12 @@ CLI; Pi's Anthropic login is not used as a worker.
 running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has
 `steer`, but OMS starts `codex exec` and `pi --mode json`, which read one task.
 agy's stream input runs a turn per message, no more than a follow-up; its ACP
-server can steer. For Kiro it is unknown. For these OMS queues the text as a
-follow-up, or refuses it for a write run, whose copy does not outlive it.
-Claude's side was checked with the real CLI against a stand-in for its API on
-this machine, not with a live model.
+server has no steering either. For Kiro it is unknown. For these the instruction
+is `unsupported`, and Pi's extension starts it as a follow-up that waits for the
+run, or it is refused for a write run, whose copy does not outlive it. Claude
+reports `command_lifecycle` `queued` for a message with a `uuid` as soon as it
+reads it (seen with 2.1.352 against an address that answers nothing, not with a
+live model); that is when an instruction counts as `acknowledged`.
 
 ## Billing
 

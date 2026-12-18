@@ -16,10 +16,13 @@ use std::{
 };
 
 mod agy;
+mod caps;
 mod claude;
 mod codex;
 mod kiro;
 mod pi;
+
+pub use caps::{Capabilities, Capability, Support};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -86,15 +89,6 @@ impl ModelInfo {
     }
 }
 
-/// What the adapter really enforces or parses, not what a CLI advertises.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Supports {
-    pub streaming: bool,
-    pub resume: bool,
-    pub read_only: bool,
-    pub write: bool,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
     /// The account, which for a CLI's own login is the provider.
@@ -116,7 +110,7 @@ pub struct Status {
     pub models: Vec<ModelInfo>,
     pub models_source: String,
     pub quota: Option<Quota>,
-    pub supports: Supports,
+    pub capabilities: Capabilities,
     pub notes: Vec<String>,
     pub checked_at: i64,
     /// When this process read it, to the instant; `checked_at` counts whole seconds.
@@ -142,7 +136,7 @@ impl Status {
             models: Vec::new(),
             models_source: "unknown".into(),
             quota: None,
-            supports: Supports::default(),
+            capabilities: Capabilities::default(),
             notes: Vec::new(),
             checked_at: crate::now(),
             read: None,
@@ -185,6 +179,8 @@ pub enum Event {
     Usage(Usage),
     /// The account is now paying beyond its plan.
     Overage,
+    /// The worker received the instruction with this id.
+    Received(String),
     /// The provider's own end marker, with the final text when it carries one.
     Done(Option<String>),
     Error(Failure),
@@ -232,11 +228,12 @@ impl Kind {
     }
 
     /// Another instruction for a working process, in the form it reads from
-    /// stdin. None for a CLI that reads one task, or a message only after it has
-    /// ended the turn before; that is no more than a follow-up.
-    pub fn message(self, text: &str) -> Option<Vec<u8>> {
+    /// stdin, carrying `id` where the CLI reports receipt. None for a CLI that
+    /// reads one task, or a message only after it has ended the turn before; that
+    /// is no more than a follow-up.
+    pub fn message(self, text: &str, id: &str) -> Option<Vec<u8>> {
         match self {
-            Self::Claude => Some(claude::message(text)),
+            Self::Claude => Some(claude::message(text, Some(id))),
             _ => None,
         }
     }
@@ -309,6 +306,7 @@ impl Kind {
         let kind = login.kind;
         let mut status = Status {
             provider: kind.id().into(),
+            capabilities: Capabilities::of(kind),
             ..Status::new(&login.id, kind.vendor())
         };
         // The user's word counts even where the CLI cannot be asked.
@@ -318,6 +316,7 @@ impl Kind {
         }
         let Some(program) = kind.find(cfg) else {
             status.notes.push("not installed".into());
+            status.capabilities.unavailable();
             return status;
         };
         status.program = Some(program.clone());
@@ -326,6 +325,7 @@ impl Kind {
         {
             status.auth = Auth::Required;
             status.notes.push(format!("{name} is not set"));
+            status.capabilities.unavailable();
             return status;
         }
         let probe = Probe {
@@ -357,6 +357,9 @@ impl Kind {
         let keyed = login.account.key_env.is_some() && status.auth != Auth::Required;
         if marked || keyed || key && status.auth == Auth::Ok {
             status.billing = Billing::Metered;
+        }
+        if status.auth == Auth::Required {
+            status.capabilities.unavailable();
         }
         if login.own() && login.account.key_env.is_none() && status.auth == Auth::Required {
             let (id, how) = (&login.id, kind.login_words());

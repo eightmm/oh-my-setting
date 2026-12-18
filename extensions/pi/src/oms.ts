@@ -6,7 +6,7 @@ import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
 import { changes } from "./changes.ts";
 import { type Approval, Consent } from "./consent.ts";
-import { Core, type CoreError, type CoreOptions, kept as keptNotice } from "./core.ts";
+import { Core, type CoreOptions, kept as keptNotice } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
 import { jobs, type Told } from "./jobs.ts";
@@ -169,9 +169,9 @@ export default function oms(pi: ExtensionAPI): void {
 
 	function receive(notice: Notice): void {
 		if (notice.method === "agent.progress") {
-			const { id, activity } = notice.params;
+			const { id, activity, status } = notice.params;
 			const run = live.get(id);
-			if (run) run.activity = activity;
+			if (run) Object.assign(run, { activity, status });
 			progress.get(id)?.(format.clean(activity));
 			// The hub has its own clock while something runs.
 			if (hud.shown) hud.paint();
@@ -238,14 +238,17 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	/** Hands a follow-up to its run if that still works and takes instructions; it starts as a run of its own otherwise. */
-	async function tell({ continue_run: id, task, provider, model, effort, profile, base }: Partial<RunRequest>): Promise<Run | undefined> {
+	async function tell(
+		{ continue_run: id, task, provider, model, effort, profile, base, session }: Partial<RunRequest>,
+		key: string,
+	): Promise<string | undefined> {
 		if (!id || !task || !live.has(id) || provider || model || effort || profile || base) return undefined;
-		try {
-			return (await core.call("agent.steer", { id, text: task })).run;
-		} catch (error) {
-			if ((error as CoreError).kind === "invalid_request") return undefined;
-			throw error;
-		}
+		const { run, delivery } = await core.call("agent.steer", { id, text: task, key, session });
+		return {
+			queued: `Queued for ${run.id}, which has not started: its prompt will carry it.`,
+			sent: `Sent to ${run.id}, which has not confirmed reading it yet. It reads it after its current step; whether it did shows in its result.`,
+			acknowledged: `${run.id} confirmed that it read this; its result should cover it.`,
+		}[delivery as string];
 	}
 
 	function announce(id: string, kind: Told): void {
@@ -368,7 +371,7 @@ export default function oms(pi: ExtensionAPI): void {
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 		}),
 		executionMode: "parallel",
-		async execute(_id, params, signal, onUpdate, ctx) {
+		async execute(call, params, signal, onUpdate, ctx) {
 			// Field by field: Pi lets arguments pass that the schema does not offer.
 			const { action, task, provider, model, effort, profile, continue_run, base: since } = params;
 			const { write, background: detached, timeout_minutes } = params;
@@ -386,14 +389,16 @@ export default function oms(pi: ExtensionAPI): void {
 				...(write ? { mode: "write" as const } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};
-			const told = !write && (await tell(request));
-			if (told) return text(`${told.id} is still working and takes this along; its result will cover it.`, told);
+			const told = !write && (await tell(request, call));
+			if (told) return text(told, live.get(continue_run as string));
 			const { run, duplicate } = await consent.start(ctx, request, start, signal);
+			// What it says when it has to wait for the run it follows up.
+			const after = run.status === "waiting" && continue_run ? ` It is queued: it starts on that session when ${continue_run} has ended, and ${continue_run}'s own result does not cover it.` : "";
 			if (detached) {
 				if (!duplicate) announce(run.id, "result");
 				const note = duplicate ? "An identical run is already working" : "Started";
 				const wait = run.activity ? `, ${run.activity}` : "";
-				return text(`${note}: ${run.id}${wait}. Go on with other work; its result will arrive as a message.`, run);
+				return text(`${note}: ${run.id}${wait}.${after} Go on with other work; its result will arrive as a message.`, run);
 			}
 			const cancel = () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
 			signal?.addEventListener("abort", cancel, { once: true });

@@ -89,6 +89,9 @@ export function facts(run: Run): string {
 		// The core was lost; the next one finds the log.
 		else if (!isLive(run)) out.push("What it printed until then: oms_result with its id.");
 	} else if (run.status === "succeeded" && !run.tools) out.push("It used no tool: it read no file and ran nothing.");
+	// Sent is not read: only an acknowledged instruction is known to have arrived.
+	const unread = run.instructions.filter((t) => t.delivery !== "acknowledged").map((t) => t.delivery);
+	if (unread.length) out.push(`Instructions given while it ran: ${run.instructions.length}; not confirmed as read: ${unread.length} (${[...new Set(unread)].join(", ")}).`);
 	for (const note of run.route.filter((r) => /^(no diff|overlap: )/.test(r))) out.push(note);
 	return clean(out.join("\n"));
 }
@@ -147,7 +150,18 @@ export function models(p: Provider): string {
 		const key = `${m.efforts.length ? `[${m.efforts.join(" ")}]` : "[no effort setting]"}${size}`;
 		groups.set(key, [...(groups.get(key) ?? []), m.id]);
 	}
-	return [`${p.id}:`, ...[...groups].map(([key, ids]) => `  ${key}: ${ids.join(", ")}`)].join("\n");
+	return [`${p.id}:`, ...[...groups].map(([key, ids]) => `  ${key}: ${ids.join(", ")}`), ...capabilities(p)].join("\n");
+}
+
+/** What OMS can do with it, by level; unsupported is left out, never shown as more. */
+function capabilities(p: Provider): string[] {
+	const by = new Map<string, string[]>();
+	for (const [name, level] of Object.entries(p.capabilities)) {
+		if (level !== "unsupported") by.set(level, [...(by.get(level) ?? []), name]);
+	}
+	const order = ["verified", "supported", "experimental", "unavailable", "unknown"];
+	const parts = order.flatMap((level) => (by.has(level) ? [`${level}: ${by.get(level)?.join(" ")}`] : []));
+	return parts.length ? [`  can (${p.version ?? "version unknown"}) ${parts.join("; ")}`] : [];
 }
 
 export function footer(live: Run[]): string | undefined {

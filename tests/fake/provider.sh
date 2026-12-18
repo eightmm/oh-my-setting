@@ -12,7 +12,7 @@ answer() { # file default
 }
 
 case "$me $*" in
-*" --version") echo "$me 9.9.9"; exit ;;
+*" --version") answer "version.$me" "$me 9.9.9"; exit ;;
 "codex debug models")
     answer codex.models '{"models":[
         {"slug":"gpt-9-astra","visibility":"list","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]},
@@ -103,6 +103,11 @@ end() {
     pi) echo '{"type":"agent_settled","aborted":false}' ;;
     esac
 }
+# Claude confirms a message that carries a uuid as soon as it reads it.
+received() {
+    uuid=$(printf '%s\n' "$1" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')
+    [ -z "$uuid" ] || printf '{"type":"command_lifecycle","command_uuid":"%s","state":"queued"}\n' "$uuid"
+}
 fail() {
     case $me in
     codex) printf '{"type":"turn.failed","error":{"message":"%s"}}\n' "$1" ;;
@@ -134,8 +139,10 @@ steer)
     begin
     say "at work"
     IFS= read -r more
+    received "$more"
     printf '%s\n' "$more" >"$HOME/more.$me"
     say "heard it"; end "heard it" ;;
+listen) begin; say "listening"; while IFS= read -r more; do received "$more"; done ;;
 hang)
     begin
     say "partial finding"
@@ -172,6 +179,7 @@ esac
 # What it did not read during the turn gets a turn of its own.
 if [ "$me" = claude ]; then
     while IFS= read -r more; do
+        received "$more"
         printf '%s\n' "$more" >>"$HOME/late.$me"
         begin
         case $more in *HANG*) say "then it hung"; sleep 300 ;; esac

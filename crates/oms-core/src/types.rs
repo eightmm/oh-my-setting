@@ -155,18 +155,48 @@ impl Profile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
+    /// Waiting for a place among the workers.
     Queued,
+    /// Waiting for something else: the run it follows up, or a place for its login.
+    Waiting,
+    /// Its worker is being set up and has not said anything yet.
+    Starting,
     Running,
     Succeeded,
     Failed,
     TimedOut,
     Cancelled,
+    /// Its owner ended before it did; what it had done is kept.
     Interrupted,
+    /// Its owner is gone and no core has settled it yet; its worker may still run.
+    Orphaned,
 }
 
 impl RunStatus {
     pub fn is_live(self) -> bool {
-        matches!(self, Self::Queued | Self::Running)
+        matches!(
+            self,
+            Self::Queued | Self::Waiting | Self::Starting | Self::Running | Self::Orphaned
+        )
+    }
+    /// The one place that says which state may follow which. An ended run stays
+    /// ended; an orphaned one can only be settled.
+    pub fn allows(self, next: Self) -> bool {
+        use RunStatus::*;
+        match (self, next) {
+            (a, b) if a == b => true,
+            (Orphaned, b) => !b.is_live(),
+            (a, _) if !a.is_live() => false,
+            (_, Orphaned) => true,
+            (_, b) if !b.is_live() => true,
+            // A job has no set-up of its own; a fallback sets up another worker.
+            (Queued, Running) | (Running, Starting) => true,
+            (Queued | Starting | Running, Waiting) => true,
+            (Waiting, Queued) => true,
+            (Queued | Waiting, Starting) => true,
+            (Starting, Running) => true,
+            _ => false,
+        }
     }
 }
 
@@ -386,4 +416,95 @@ pub struct RunRecord {
     pub log: Option<String>,
     pub owner: Option<ProcessId>,
     pub child: Option<ProcessId>,
+    /// What the caller added while the run was queued or at work, and how far
+    /// each instruction got.
+    #[serde(default)]
+    pub instructions: Vec<Instruction>,
+}
+
+impl RunRecord {
+    /// Moves to `next` if [`RunStatus::allows`] it, and says whether it did.
+    pub fn enter(&mut self, next: RunStatus) -> bool {
+        let allowed = self.status.allows(next);
+        if allowed {
+            self.status = next;
+        } else {
+            eprintln!(
+                "oms-v2: run {} cannot go from {:?} to {next:?}",
+                self.id, self.status
+            );
+        }
+        allowed
+    }
+}
+
+/// How far an instruction got. Nothing claims more than the provider showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    /// Kept for the run's prompt, which has not been sent yet.
+    Queued,
+    /// Written to the worker's input; it has not shown that it read it.
+    Sent,
+    /// The worker said it received it.
+    Acknowledged,
+    /// This run cannot take it now; `why` says what to do instead.
+    Rejected,
+    /// The provider takes no instruction during a run.
+    Unsupported,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Instruction {
+    /// The caller's key, or OMS's own: the same key is delivered once.
+    pub key: String,
+    /// The beginning of the text.
+    pub text: String,
+    pub delivery: Delivery,
+    pub at: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RunStatus::{self, *};
+
+    #[test]
+    fn every_transition_is_decided_in_one_table() {
+        const ALL: [RunStatus; 10] = [
+            Queued,
+            Waiting,
+            Starting,
+            Running,
+            Succeeded,
+            Failed,
+            TimedOut,
+            Cancelled,
+            Interrupted,
+            Orphaned,
+        ];
+        // The live moves besides ending, staying and being orphaned.
+        let moves = [
+            (Queued, Waiting),
+            (Queued, Starting),
+            (Queued, Running),
+            (Waiting, Queued),
+            (Waiting, Starting),
+            (Starting, Running),
+            (Starting, Waiting),
+            (Running, Starting),
+            (Running, Waiting),
+        ];
+        for from in ALL {
+            for to in ALL {
+                let want = from == to
+                    || match (from.is_live(), to.is_live()) {
+                        (false, _) => false,
+                        (true, false) => true,
+                        _ if from == Orphaned => false,
+                        _ => to == Orphaned || moves.contains(&(from, to)),
+                    };
+                assert_eq!(from.allows(to), want, "{from:?} -> {to:?}");
+            }
+        }
+    }
 }

@@ -2,14 +2,23 @@
 // sides to it; policy such as routing and billing lives in the core only.
 export const PROTOCOL_VERSION = 2;
 
-export type RunStatus =
-	| "queued"
-	| "running"
-	| "succeeded"
-	| "failed"
-	| "timed_out"
-	| "cancelled"
-	| "interrupted";
+export const RUN_STATUSES = [
+	"queued",
+	"waiting",
+	"starting",
+	"running",
+	"succeeded",
+	"failed",
+	"timed_out",
+	"cancelled",
+	"interrupted",
+	"orphaned",
+] as const;
+export type RunStatus = (typeof RUN_STATUSES)[number];
+const LIVE: readonly RunStatus[] = ["queued", "waiting", "starting", "running", "orphaned"];
+/** How far an instruction to a run got; nothing claims more than the provider showed. */
+export const DELIVERIES = ["queued", "sent", "acknowledged", "rejected", "unsupported"] as const;
+export type Delivery = (typeof DELIVERIES)[number];
 export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
 export const PROFILES = ["fast", "balanced", "deep"] as const;
 export const VERDICTS = ["accepted", "partially_accepted", "rejected", "superseded"] as const;
@@ -71,6 +80,8 @@ export interface Run {
 		before: { tree: string; omitted: number } | null;
 		after: { tree: string; omitted: number } | null;
 	};
+	/** What the caller added while it was queued or at work, and how far each got. */
+	instructions: { key: string; text: string; delivery: Delivery; at: number }[];
 }
 
 export interface Provider {
@@ -95,10 +106,14 @@ export interface Provider {
 		observed_at: number;
 		source: string;
 	} | null;
-	supports: { streaming: boolean; resume: boolean; read_only: boolean; write: boolean };
+	/** What OMS can do with it, by capability: see `Support`. */
+	capabilities: Record<string, Support>;
 	notes: string[];
 	checked_at: number;
 }
+
+/** `verified`: seen working with the installed version; `unavailable`: not here and now. */
+export type Support = "supported" | "unsupported" | "experimental" | "unknown" | "unavailable" | "verified";
 
 export interface RunRequest {
 	action: (typeof ACTIONS)[number];
@@ -265,7 +280,11 @@ export interface Methods {
 	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
 	"agent.patch": [{ id: string }, Patch];
-	"agent.steer": [{ id: string; text: string }, { run: Run }];
+	/** `key`: the same instruction is delivered once; `why` says why it was not. */
+	"agent.steer": [
+		{ id: string; text: string; key?: string; session?: string },
+		{ run: Run; delivery: Delivery; why: string | null; duplicate: boolean },
+	];
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"agent.withdraw": [{ session: string; account?: string }, { runs: Run[] }];
 	"job.start": [
@@ -303,7 +322,7 @@ export interface Methods {
 
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
-	| { method: "agent.progress"; params: { id: string; activity: string } }
+	| { method: "agent.progress"; params: { id: string; activity: string; status: RunStatus } }
 	| { method: "agent.finished"; params: { run: Run } };
 
-export const isLive = (run: Run): boolean => run.status === "queued" || run.status === "running";
+export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);

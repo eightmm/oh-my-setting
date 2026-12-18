@@ -50,14 +50,18 @@ pub fn command(job: &Job<'_>) -> Command {
     }
     Command {
         args,
-        stdin: message(job.prompt),
+        stdin: message(job.prompt, None),
     }
 }
 
 /// It reads one that arrives during a turn with the next tool result, and
-/// otherwise answers it in a turn of its own. It ends when its input does.
-pub fn message(text: &str) -> Vec<u8> {
-    let row = json!({"type": "user", "message": {"role": "user", "content": text}});
+/// otherwise answers it in a turn of its own. It ends when its input does. A
+/// message with a `uuid` is confirmed as soon as it is read; see `events`.
+pub fn message(text: &str, uuid: Option<&str>) -> Vec<u8> {
+    let mut row = json!({"type": "user", "message": {"role": "user", "content": text}});
+    if let Some(uuid) = uuid {
+        row["uuid"] = uuid.into();
+    }
     format!("{row}\n").into_bytes()
 }
 
@@ -88,6 +92,10 @@ pub fn events(row: &Value) -> Vec<Event> {
                 }
             }
             out
+        }
+        // Claude 2.1.352 says so for a message it read, whatever the turn does.
+        "command_lifecycle" if text(row, "state") == "queued" => {
+            vec![Event::Received(text(row, "command_uuid").into())]
         }
         "rate_limit_event" => {
             let info = row.get("rate_limit_info").cloned().unwrap_or_default();
@@ -180,12 +188,6 @@ async fn control(p: &Probe<'_>) -> Result<[Value; 2]> {
 }
 
 pub async fn probe(p: &Probe<'_>, s: &mut Status) {
-    s.supports = Supports {
-        streaming: true,
-        resume: true,
-        read_only: true,
-        write: true,
-    };
     let (login, control) = tokio::join!(process::capture(p.spec(&["auth", "status"])), control(p));
     match control {
         Ok([hello, usage]) => {
@@ -246,4 +248,25 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             Billing::Unknown
         }
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Recorded from Claude 2.1.352 for a message sent with that uuid.
+    #[test]
+    fn a_message_with_a_uuid_is_confirmed_when_read() {
+        let row = json!({"type": "command_lifecycle",
+            "command_uuid": "11111111-2222-3333-4444-555555555555", "state": "queued",
+            "uuid": "67b0607b-774c-43e7-8e41-c4f7e503d895", "session_id": "s"});
+        assert_eq!(
+            events(&row),
+            [Event::Received(
+                "11111111-2222-3333-4444-555555555555".into()
+            )]
+        );
+        let sent: Value = serde_json::from_slice(&message("x", Some("u"))).unwrap();
+        assert_eq!(sent["uuid"], "u");
+    }
 }

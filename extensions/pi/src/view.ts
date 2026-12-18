@@ -45,12 +45,15 @@ export const NARROW = 80;
 /** Icons differ in shape too, so nothing rests on colour alone. */
 export const ICONS: Record<Run["status"], [string, "accent" | "success" | "error" | "warning" | "muted"]> = {
 	queued: ["○", "muted"],
+	waiting: ["◌", "muted"],
+	starting: ["◔", "accent"],
 	running: ["●", "accent"],
 	succeeded: ["✓", "success"],
 	failed: ["✗", "error"],
 	timed_out: ["⏱", "warning"],
 	cancelled: ["■", "warning"],
 	interrupted: ["!", "warning"],
+	orphaned: ["?", "warning"],
 };
 
 /** Untrusted text as a single line. */
@@ -364,7 +367,7 @@ function mainRow(view: View, theme: Paint, now: number): string {
 function tally(view: View): [number, number, number] {
 	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
 	const all = [...view.runs.map((run) => run.status), ...afar.map((work) => fate(work, machines))];
-	const live = all.filter((s) => s === "queued" || s === "running").length;
+	const live = all.filter((status) => isLive({ status })).length;
 	const done = all.filter((s) => s === "succeeded" || s === "cancelled").length;
 	return [live, done, all.length - live - done];
 }
