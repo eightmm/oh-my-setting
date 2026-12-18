@@ -279,7 +279,7 @@ fn state_for(cfg: &Config, status: &Status, model: &ModelInfo, now: i64) -> Stat
         Source::Subscription => {}
         Source::Metered => return State::Metered,
         Source::Unknown => return State::Unknown,
-        // Nothing limits it, and nothing has checked that it answers.
+        // Nothing limits it; whether it answers is its health, not a quota.
         Source::Local => return State::QuotaUnknown,
     }
     let Some(quota) = &status.quota else {
@@ -309,7 +309,10 @@ pub fn state(cfg: &Config, status: &Status) -> State {
 /// What a caller should know about an admitted run, if anything.
 pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'static str> {
     if source(status, model) == Source::Local {
-        return Some("runs on a computer of the user's; nothing has checked that it answers");
+        return Some(match &model.health {
+            Some(h) if h.up => "runs on a computer of the user's",
+            _ => "runs on a computer of the user's; nothing has checked that it answers",
+        });
     }
     match state_for(cfg, status, model, crate::now()) {
         State::QuotaUnknown => Some("quota unknown, so use beyond the plan cannot be ruled out"),

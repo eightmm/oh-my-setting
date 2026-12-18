@@ -389,6 +389,20 @@ impl Default for GoalSettings {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct LocalSettings {
+    /// Let OMS pick a model on a computer of the user's for light work, once a run
+    /// on it has succeeded and while its server answers.
+    pub auto: bool,
+}
+
+impl Default for LocalSettings {
+    fn default() -> Self {
+        Self { auto: true }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub billing: Billing,
     pub limits: Limits,
@@ -409,6 +423,7 @@ pub struct Config {
     pub bash: bool,
     pub notify: Notify,
     pub goal: GoalSettings,
+    pub local: LocalSettings,
     pub providers: BTreeMap<String, Provider>,
     pub accounts: BTreeMap<String, Account>,
     pub machines: BTreeMap<String, Machine>,
@@ -430,6 +445,7 @@ impl Default for Config {
             bash: true,
             notify: Notify::default(),
             goal: GoalSettings::default(),
+            local: LocalSettings::default(),
             providers: BTreeMap::new(),
             accounts: BTreeMap::new(),
             machines: BTreeMap::new(),

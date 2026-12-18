@@ -101,6 +101,23 @@ pub struct ModelInfo {
     /// When a run of this account on this model last succeeded, from the run records.
     #[serde(default)]
     pub last_verified_at: Option<i64>,
+    /// For a model on a computer of the user's: the address its server answers at,
+    /// without a user name or password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// For a model on a computer of the user's: whether its server listed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+}
+
+/// What `GET {endpoint}/models` said about a model; no model is called.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    pub up: bool,
+    /// Why it is down, such as `connection refused`, or what it listed instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub checked_at: i64,
 }
 
 impl ModelInfo {
@@ -116,6 +133,8 @@ impl ModelInfo {
             billing: None,
             execution_location: None,
             last_verified_at: None,
+            endpoint: None,
+            health: None,
         }
     }
 }

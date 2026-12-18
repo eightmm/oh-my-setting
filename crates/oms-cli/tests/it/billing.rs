@@ -458,20 +458,37 @@ fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
 #[test]
 fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     let rig = Rig::new();
+    // A server of the user's that lists its model, as `GET /v1/models` does, until it stops.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = stopped.clone();
+    std::thread::spawn(move || {
+        for mut stream in server.incoming().flatten() {
+            use std::io::{Read, Write};
+            let mut asked = [0; 1024];
+            let _ = stream.read(&mut asked);
+            let body = r#"{"object":"list","data":[{"id":"qwen-9-coder"}]}"#;
+            let _ = match stop.load(std::sync::atomic::Ordering::SeqCst) {
+                true => write!(stream, "HTTP/1.0 503 Service Unavailable\r\n\r\n"),
+                false => write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}"),
+            };
+        }
+    });
     // Fragments that match a route of each kind before the plan.
     let first = r#"["m-9", "opus", "any", "qwen", "sonnet"]"#;
     let fragments = format!("fast = {first}\nbalanced = {first}\ndeep = {first}");
     rig.config(&format!(
         "[providers.pi]\nown_hosts = [\"gpu-box\"]\n{fragments}\n"
     ));
-    let row = |provider: &str, id: &str, url: &str| json!({"provider": provider, "id": id, "baseUrl": url, "reasoning": true});
+    let row = |provider: &str, id: &str, url: &str| json!({"provider": provider, "id": id, "baseUrl": url, "reasoning": true, "contextWindow": 32768});
     let catalog = json!({"id": "1", "data": {"models": [
         row("openai-codex", "gpt-9-luna", "https://chatgpt.com/backend-api"),
         row("github-copilot", "claude-sonnet-9", "https://api.individual.githubcopilot.com"),
         row("minimax", "m-9", "https://api.minimax.test"),
         row("anthropic", "claude-opus-9", "https://api.anthropic.com"),
         row("deepinfra", "any/model", "https://api.deepinfra.test"),
-        row("ollama", "qwen-9-coder", "http://127.0.0.1:11434/v1"),
+        row("ollama", "qwen-9-coder", &format!("http://127.0.0.1:{port}/v1")),
         row("lab", "qwen-9-big", "http://gpu-box:8000/v1"),
         row("google-ai-ultra", "gemini-9-neon", "https://generativelanguage.googleapis.com"),
     ]}});
@@ -533,9 +550,7 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
         "{notes}"
     );
     assert!(
-        notes.contains(
-            "on computers of yours, not checked yet; they run only when named: ollama, lab"
-        ),
+        notes.contains("OMS also picks it for light work while its server answers: ollama, lab"),
         "{notes}"
     );
     let agy = &rig.json(&["status"])["providers"][2];
@@ -581,6 +596,119 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     };
     assert!(verified("ollama/qwen-9-coder").is_i64(), "{models}");
     assert_eq!(verified("minimax/m-9"), Value::Null);
+    // Having worked, and listed by its server, it takes fast work unnamed, and
+    // other light work when the plans cannot.
+    let fast = c.finish("look", json!({"profile": "fast"}));
+    assert_eq!(
+        (&fast["provider"], &fast["model"]),
+        (&json!("pi"), &json!("ollama/qwen-9-coder")),
+        "{fast}"
+    );
+    let route = fast["route"].to_string();
+    assert!(route.contains("local: up, verified"), "{route}");
+    // A local run whose failure lets another try passes the run on, and says why.
+    let failed = c.finish("FAKE=quota@pi", json!({"profile": "fast"}));
+    assert_eq!(failed["status"], "succeeded", "{failed}");
+    assert_ne!(failed["provider"], "pi", "{failed}");
+    let first = &failed["attempts"][0];
+    assert_eq!(
+        (&first["provider"], &first["model"]),
+        (&json!("pi"), &json!("ollama/qwen-9-coder")),
+        "{failed}"
+    );
+    // Its server takes two runs at once, named or not: it is usually one GPU.
+    let calls = || {
+        rig.model_calls()
+            .iter()
+            .filter(|c| c.contains("qwen-9-coder"))
+            .count()
+    };
+    let before = calls();
+    let named = json!({"provider": "pi", "model": "ollama/qwen-9-coder"});
+    let mut held: Vec<_> = (0..2)
+        .map(|i| c.run(&format!("FAKE=gate {i}"), named.clone()))
+        .collect();
+    crate::rig::eventually("two run on it", || calls() - before == 2);
+    // Picked by OMS, it does not wait while another can take the run.
+    let passed = c.finish("look past", json!({"profile": "fast"}));
+    assert_eq!(passed["provider"], "codex", "{passed}");
+    assert_eq!(
+        passed["attempts"][0]["error"]["kind"], "limit_reached",
+        "{passed}"
+    );
+    // Named, it waits.
+    held.push(c.run("FAKE=gate 2", named.clone()));
+    let third = c.until(|n| n.to_string().contains("2 runs use the server of"));
+    assert_eq!(calls() - before, 2, "{third}");
+    rig.put("open", "");
+    for id in &held {
+        assert_eq!(c.wait(id)["status"], "succeeded");
+    }
+    let plan = String::from_utf8(rig.cli(&["run", "--dry-run", "x"]).stdout).unwrap();
+    let last = plan
+        .lines()
+        .rfind(|l| l.contains(" chosen: ") || l.contains(" fallback: "))
+        .unwrap_or_default();
+    assert!(
+        last.starts_with("pi ollama/qwen-9-coder") && last.contains("fallback"),
+        "{plan}"
+    );
+    let review = rig.cli(&[
+        "run",
+        "--dry-run",
+        "--profile",
+        "deep",
+        "--action",
+        "review",
+        "x",
+    ]);
+    let review = String::from_utf8(review.stdout).unwrap();
+    assert!(
+        review.contains("pi skipped: local models: deep work stays"),
+        "{review}"
+    );
+    let fast = || {
+        String::from_utf8(
+            rig.cli(&["run", "--dry-run", "--profile", "fast", "x"])
+                .stdout,
+        )
+    };
+    // Off: as before.
+    let config = rig.read(".config/oms-v2/config.toml");
+    assert!(fast().unwrap().contains("local: up"));
+    rig.config(&format!("{config}\n[local]\nauto = false\n"));
+    assert!(!fast().unwrap().contains("local"));
+    let mut off = rig.serve();
+    let run = off.finish("look", json!({"profile": "fast"}));
+    assert_eq!(run["provider"], "codex", "{run}");
+    assert_eq!(run["attempts"], json!([]), "{run}");
+    rig.config(&config);
+    // A server that stopped after routing last asked it is passed over at the start.
+    assert!(fast().unwrap().starts_with("pi ollama/qwen-9-coder"));
+    stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+    let passed = c.finish("look", json!({"profile": "fast"}));
+    assert_eq!(passed["provider"], "codex", "{passed}");
+    let first = &passed["attempts"][0];
+    assert_eq!(first["provider"], "pi", "{passed}");
+    assert_eq!(first["error"]["kind"], "transport_error", "{passed}");
+    let said = first["error"]["message"].as_str().unwrap_or_default();
+    assert!(said.contains("ollama/qwen-9-coder is down"), "{passed}");
+    stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+    // The same model at another address has not worked there yet.
+    let moved = catalog
+        .to_string()
+        .replace(&format!("127.0.0.1:{port}"), &format!("localhost:{port}"));
+    rig.put("pi.models", &moved);
+    c.call("providers.list", json!({"refresh": true})).unwrap();
+    let models = rig.json(&["models", "pi"])[0]["models"].clone();
+    let at = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "ollama/qwen-9-coder");
+    assert_eq!(at.unwrap()["last_verified_at"], Value::Null, "{models}");
+    let plan = fast().unwrap();
+    assert!(plan.starts_with("codex"), "{plan}");
 }
 
 #[test]
