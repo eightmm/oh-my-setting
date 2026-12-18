@@ -15,6 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// How long a run whose record was dropped still counts as read.
 const FORGOTTEN: std::time::Duration = std::time::Duration::from_secs(90 * 86_400);
+/// In place of the time Slurm was asked, of a read the user let go.
+pub(super) const VOUCHED: &str = "vouched";
 
 pub struct Asked<'a> {
     pub machine: Option<&'a str>,
@@ -45,6 +47,9 @@ pub struct Use {
     /// When it was put there.
     pub at: i64,
     pub command: Option<String>,
+    /// Read before OMS kept when Slurm was asked for what was read.
+    #[serde(skip)]
+    pub unsure: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -154,7 +159,7 @@ async fn one(
         ("SIZE", if asked.size { "1" } else { "" }),
         ("REMOVE", if asked.remove { "1" } else { "" }),
         ("DONE", &done),
-        ("READ", &read_ago(store, &done)),
+        ("READ", &reads(store, &done)),
     ];
     let mut copies: Vec<Copy> = Vec::new();
     let (mut removed, mut kept) = (BTreeSet::new(), BTreeMap::new());
@@ -188,10 +193,14 @@ async fn one(
                     id: id.into(),
                     stage: match again {
                         Some("unknown") => Stage::Unknown,
-                        again => stage(record, there, read(id) && again != Some("again"), dropped),
+                        again => {
+                            let news = matches!(again, Some("again" | "unsure"));
+                            stage(record, there, read(id) && !news, dropped)
+                        }
                     },
                     at,
                     command: record.map(|r| r.command.clone()),
+                    unsure: again == Some("unsure"),
                 });
             }
             "removed" => {
@@ -272,25 +281,23 @@ pub(super) fn done(store: &Store, machine: &str, of: impl Fn(&str) -> bool) -> S
     done.join(" ")
 }
 
-/// How many seconds ago each run of `done` was read here, for those read at all, and
-/// of a job when Slurm had last submitted it then: the machine tells whether Slurm
-/// started one again since.
-pub(super) fn read_ago(store: &Store, done: &str) -> String {
-    let ago = |id: &str| {
-        let path = store.remote().join(format!("{id}.read"));
-        let file = std::fs::metadata(&path).ok()?;
-        let ago = file.modified().ok()?.elapsed().map_or(0, |d| d.as_secs());
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let submitted = text
-            .split(' ')
-            .nth(2)
-            .and_then(|t| t.trim().parse::<i64>().ok());
-        Some(match submitted {
-            Some(at) => format!("{id}@{ago}@{at}"),
-            None => format!("{id}@{ago}"),
-        })
+/// What each run of `done` that was read here was read as: `id@submitted@asked`, when
+/// Slurm had last submitted its job and when Slurm was asked for what was read, both
+/// by the cluster's clocks, `-` where unknown, `vouched` for a read the user let go.
+/// No clock of this computer: it is not the cluster's, and the time a message takes to
+/// get there is not known either.
+pub(super) fn reads(store: &Store, done: &str) -> String {
+    let read = |id: &str| {
+        let text = std::fs::read_to_string(store.remote().join(format!("{id}.read"))).ok()?;
+        let mut words = text.split(' ').skip(2).map(str::trim);
+        let mut next = || match words.next().unwrap_or("-") {
+            VOUCHED => VOUCHED.into(),
+            word => word.parse::<i64>().map_or("-".into(), |at| at.to_string()),
+        };
+        let (submitted, asked) = (next(), next());
+        Some(format!("{id}@{submitted}@{asked}"))
     };
-    let all: Vec<_> = done.split(' ').filter_map(ago).collect();
+    let all: Vec<_> = done.split(' ').filter_map(read).collect();
     all.join(" ")
 }
 
@@ -404,6 +411,11 @@ fn keep(copy: &Copy) -> Option<String> {
         Stage::Running => format!("{id} runs there"),
         Stage::Pending => format!("{id} waits in the queue"),
         Stage::Unread => format!("the output of {id} was not read yet: `oms-v2 attach {id}`"),
+        // Nobody can read it again: only the user can say it was read in full.
+        Stage::Unknown if run.unsure && run.command.is_none() => format!(
+            "{id} was read before OMS kept when Slurm was asked, and its record is gone; \
+             if you know its output was read in full, `oms-v2 attach {id} --forget` lets the copy go"
+        ),
         _ => format!("nobody here can tell how {id} stands"),
     })
 }
