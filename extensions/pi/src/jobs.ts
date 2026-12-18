@@ -204,7 +204,7 @@ function shell(pi: ExtensionAPI) {
 	return { shellPath, options: { ...(shellPath ? { shellPath } : {}), ...(commandPrefix ? { commandPrefix } : {}) } };
 }
 
-/** Starts `line` in the background for OMS itself, in the OMS sandbox where it can be made unless `[goal] check_sandbox = false`, else as `bash` would: nobody is told of its end. */
+/** Starts the check `line` in the background for OMS itself, its files recorded, in the OMS sandbox where it can be made unless `[goal] check_sandbox = false`, else as `bash` would: nobody is told of its end. */
 export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContext, line: string, timeout?: number): Promise<Run> {
 	const sandbox = await core.sandbox();
 	const { shellPath, options } = shell(pi);
@@ -219,6 +219,8 @@ export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContex
 			session,
 			shell: getShellConfig(shellPath).shell,
 			sandbox,
+			// A check: its files are recorded, so a failure's cause can be told.
+			record_workspace: true,
 			...(timeout ? { timeout_secs: timeout } : {}),
 		}));
 		return { exitCode: 0 };

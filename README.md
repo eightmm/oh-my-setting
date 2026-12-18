@@ -91,7 +91,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
   "how is my job?": on [computers you registered](docs/machines.md), within limits you set.
 - "Where were we?": goal, agents, files, checks, benchmarks and what waits, without a model call.
 - "How do I test this project?": the checks its instructions, CI, scripts and manifests
-  define, by kind, with each one's last result and whether the files changed since.
+  define, by kind, with each one's last result, whether the files changed since, and for a
+  failure its likely cause: the code, the machine, the network, a flaky test or the commit.
 - "Remember that this project uses uv", "forget that": a short note for later sessions of this
   project, this machine or every project. It asks you first for a preference or decision, for a
   note beyond this project and before deleting one; the code wins over a note.
