@@ -124,9 +124,9 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 		const late = new Promise<undefined>((done) => {
 			timer = setTimeout(() => done(undefined), WAIT);
 		});
-		// Its start is enough to match: a pasted file would only slow the core.
-		const query = ("prompt" in event ? event.prompt : "").slice(0, 2000);
-		const recall = core.call("memory.recall", { cwd: ctx.cwd, query, fill: true, limit: 20 });
+		// Its start is enough to match: a pasted file would only slow the core. A cut surrogate pair would fail as JSON.
+		const prefer = ("prompt" in event ? event.prompt : "").slice(0, 2000).replace(/[\uD800-\uDBFF]$/, "");
+		const recall = core.call("memory.recall", { cwd: ctx.cwd, prefer, limit: 20 });
 		const found = await Promise.race([recall.catch(() => null), late]);
 		clearTimeout(timer);
 		// A core that was too slow gets two more chances with the next requests.

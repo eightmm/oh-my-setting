@@ -207,8 +207,9 @@ struct Recall {
     query: Option<String>,
     #[serde(default)]
     obsolete: bool,
-    #[serde(default)]
-    fill: bool,
+    /// Words whose notes come first, all others after them: an older core ignores it
+    /// and offers the closest, as before.
+    prefer: Option<String>,
     limit: Option<usize>,
 }
 
@@ -633,9 +634,10 @@ impl Server {
                 let p: Recall = parse(params)?;
                 let place = memory::Place::of(Path::new(&p.cwd)).await;
                 let store = manager.store.clone();
-                let query = p.query.clone();
+                let fill = p.prefer.is_some();
+                let query = p.prefer.or(p.query);
                 let work =
-                    move || memory::recall(&store, &place, query.as_deref(), p.obsolete, p.fill);
+                    move || memory::recall(&store, &place, query.as_deref(), p.obsolete, fill);
                 let mut found = blocking(work).await?;
                 let most = p.limit.unwrap_or(200);
                 let text = memory::lines(&found, most, NOTES);
@@ -651,9 +653,10 @@ impl Server {
                 let store = manager.store.clone();
                 let work = move || {
                     let (entry, known) = memory::save(&store, &place, note)?;
+                    // Only a hint: a note that was kept is never reported as failed.
                     let similar = match known {
                         true => vec![],
-                        false => memory::similar(&store, &place, &entry)?,
+                        false => memory::similar(&store, &place, &entry).unwrap_or_default(),
                     };
                     Ok((entry, known, similar))
                 };

@@ -488,8 +488,8 @@ export interface Methods {
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 	"goal.get": [{ session: string }, { goal: Goal | null }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
-	/** The notes seen from `cwd`, closest first; with `fill` the rest follow those that match. `text` has a line for each that fits. */
-	"memory.recall": [{ cwd: string; query?: string; obsolete?: boolean; fill?: boolean; limit?: number }, { entries: Note[]; text: string }];
+	/** The notes seen from `cwd`, closest first: only those `query` matches, or those `prefer` matches first. `text` has a line for each that fits. */
+	"memory.recall": [{ cwd: string; query?: string; prefer?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
 	/**
 	 * `known`: the same note was kept already. `similar`: up to three that share half its words, never a refusal; absent from older cores.
 	 * A new note needs scope, kind and source; a correction (`replace`) keeps those it omits.

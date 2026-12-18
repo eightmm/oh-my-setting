@@ -1130,7 +1130,7 @@ mod tests {
         }
         assert_eq!(similar(&store, &here, &d).unwrap().len(), 3);
         // A secret in a query is redacted, and the mark left for it matches nothing.
-        let ask = format!("very ghp_{}", "Z9".repeat(14));
+        let ask = format!("very ghp_{}", "tests_take_long_aaaaaaaaaaaa");
         let found = recall(&store, &here, Some(&ask), false, false).unwrap();
         assert!(found.len() == 3 && found.iter().all(|f| f.content.contains("very")));
         // A note not confirmed for months says so.
