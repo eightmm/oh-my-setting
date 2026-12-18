@@ -137,6 +137,13 @@ with last results") then added 30 characters, 7 tokens with `o200k_base`; the li
 3,780, with 3,779 used. `node tests/context.ts` measures 4,129 characters (1,032 tokens)
 added by OMS, against 4,093 before the view. No model has tried the new wording.
 
+`oms_goal`'s place in that rule (`oms_goal by "persistent" (work until checked)`) and
+`verify` of `oms_agents`, which runs in the OMS sandbox, made it 3,857 over 3,779;
+shorter wording of `oms_agents` (review, base, result, workers, verify, id, provider,
+check_workspace), of `revoke_paid` and of the `oms_goal` and `oms_handoff` rules
+brought it to 3,797; the limit, 3,798, is v2's 3,780 plus this 18 (`node tests/context.ts`: 4,149). `oms_goal`
+itself, 1,339 characters or about 335 tokens, is declared only while a goal is set.
+
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
 its report, of which OMS's frame is about 90 tokens; the worker gets about 90 tokens of

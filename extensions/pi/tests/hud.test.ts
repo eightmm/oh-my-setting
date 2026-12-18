@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
-import { provider as describe } from "../src/format.ts";
+import { clock, provider as describe } from "../src/format.ts";
 import { goesOn } from "../src/hud.ts";
 import { above } from "../src/pane.ts";
 import { elsewhere } from "../src/status.ts";
@@ -408,6 +408,14 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 	// Above the editor on a wide screen: the goal and what happens now on one line.
 	assert.match(compact(view, theme, 120, now).join("\n"), /▸ 현재 전체 프로젝트[^\n]* · cargo · test/);
 	assert.ok(compact(view, theme, 120, now).length <= 4);
+	// A goal set with /oms goal takes the request's place; a run that waits for its plan says until when.
+	const reset = now + 3000;
+	const set = { ...view, goal: "tests pass · turn 4/20 · active", runs: [run(1, { resume_at: reset, activity: "waiting for reset" })] };
+	const side = column(set, theme, 80, 200, now).join("\n");
+	assert.match(side, new RegExp(`\\n goal · tests pass · turn 4/20 · active\\n[^]*● agent1 모델/긴이름 · waiting for reset ${clock(reset, now)} · 1m\\n`));
+	assert.doesNotMatch(side, /현재 전체 프로젝트/);
+	assert.match(compact(set, theme, 120, now).join("\n"), /▸ goal · tests pass · turn 4\/20 · active · cargo · test/);
+	assert.equal(clock(now + 30 * 3600, now).length, 9, "a day ahead names the day");
 });
 
 test("what happens now is a program and its target, never a raw command", () => {

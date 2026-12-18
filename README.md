@@ -98,6 +98,20 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Continue in a new session", "continue with another model": it writes a short
   brief and takes its running agents along. What it only proposed waits for your yes
   there too. `/resume` goes back.
+"- "Fix it until the tests pass", "keep at it until CI is green": Pi sets itself a goal, tells you, shows it in the HUD and works on it
+  turn after turn. It needs something to check it by. After each turn OMS
+  checks it, by a command's exit code (you approve the command first), the checks of
+  your commit on GitHub, or criteria each verified by a run of the command you approved
+  for it, and goes on
+  with a message you see. A criterion the model only claims does not count as done. It stops at its limits (20 turns unless you say otherwise, at most 50; a
+  time, tokens, how many agents at once), after 3 turns without a tool call, or when the
+  check keeps failing the same way, and then says what is left. Escape pauses it; `g`
+  pauses or resumes it and `e` ends it in the Agent Hub; "drop the goal" clears it. What
+  you paused or what has ended, Pi replaces only when you ask in a new message. It
+  survives `/reload` and a handoff.
+- "Go on when the usage limit resets": a goal paused by a usage limit, and an agent run
+  that meets one, even when it is asked for, resume at its reset (`waiting for reset 14:05`) if that is known and
+  within 24 hours, and are routed and billed anew. A billing error ends the goal instead.
 
 Long builds and tests can run in the background: Pi's own `bash` gets a parameter
 for it. They stop when Pi quits, so a training of days belongs in a process of its
@@ -138,6 +152,7 @@ oms-v2 run "Is this locking scheme sound?"          # ask
 oms-v2 run --action review "Check the retry logic"  # gets the uncommitted diff
 oms-v2 run --action review --base main "Ready to merge?"  # all changes since main
 oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
+oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # in the OMS sandbox
 oms-v2 run --dry-run --action review x              # who would run, and why
 oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms-v2 agents | watch | result ID [--patch] | cancel ID
