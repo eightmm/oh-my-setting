@@ -47,6 +47,8 @@ export interface HudHost {
 	accounts(): string[];
 	/** Paid accounts the user agreed to, with how long. */
 	approvals(): string[];
+	/** The goal of `/oms goal` in a few words, if one is set. */
+	goal?(): string | undefined;
 }
 
 export class Hud {
@@ -221,7 +223,7 @@ export class Hud {
 		const view = this.now();
 		// The pane has it all, except what must not be missed.
 		const shown = this.pane
-			? { ...view, providers: [], runs: [], git: undefined, hosted: undefined, elsewhere: undefined, objective: undefined, doing: undefined, paid: [], billing: undefined }
+			? { ...view, providers: [], runs: [], git: undefined, hosted: undefined, elsewhere: undefined, objective: undefined, goal: undefined, doing: undefined, paid: [], billing: undefined }
 			: view;
 		const minimal = this.mode === "minimal" || (this.mode !== "compact" && (width < 50 || (process.stdout.rows ?? 24) < 16));
 		return compact(shown, this.theme, width, Date.now() / 1000, minimal);
@@ -238,6 +240,7 @@ export class Hud {
 		this.view.elsewhere = { work: this.afar.work.filter(told), machines: this.afar.machines };
 		this.view.using = this.host.accounts();
 		this.view.paid = this.host.approvals();
+		this.view.goal = this.host.goal?.();
 		return this.view;
 	}
 

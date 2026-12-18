@@ -145,9 +145,11 @@ export function rig(options: { bin?: string } = {}): Rig {
 			rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 		},
 	};
+	const active = new Set(["bash"]);
 	const api = {
 		registerTool: (tool: Any) => {
 			self.tools[tool.name] = tool;
+			if (tool.defaultActive !== false) active.add(tool.name);
 		},
 		registerCommand: (name: string, command: Any) => {
 			commands[name] = command;
@@ -156,7 +158,11 @@ export function rig(options: { bin?: string } = {}): Rig {
 		on: (event: string, handler: Any) => {
 			(handlers[event] ??= []).push(handler);
 		},
-		getActiveTools: () => Object.keys({ bash: 1, ...self.tools }),
+		getActiveTools: () => [...active],
+		setActiveTools: (names: string[]) => {
+			active.clear();
+			for (const name of names) active.add(name);
+		},
 		getAllTools: () => Object.values({ bash: { name: "bash" }, ...self.tools }).map((t) => ({ ...t, sourceInfo: { source: self.bash } })),
 		getSettings: () => self.settings,
 		sendMessage: (message: Any, options: Any) => self.messages.push({ message, options }),

@@ -40,7 +40,22 @@ and the tools return an error that says what is missing.
    before each one.
 
 A follow-up to a run that still works is queued and starts when that run
-succeeds; if it ends otherwise, so does the follow-up. A Claude worker can take
+succeeds; if it ends otherwise, so does the follow-up. A queued run that every
+account it may use refuses as used up waits, as `waiting for reset` with
+`resume_at`, until the earliest reset its plans report, plus 5 s, and is then
+routed and admitted again from the start; a named provider stays named and it can
+be cancelled while it waits. A reset further than 24 h away, or none known, fails
+it as before, and the message says so. A run refused at once, when it is asked
+for, does not wait.
+
+A write run may carry `verify`, a command that runs in its copy once the worker
+has succeeded, with the worker's environment (no API keys), through `/bin/sh -c`
+and within the run's time limit. The patch is collected first, so nothing the
+command builds enters it. Its exit code and the end of its output become
+`verified` on the record. The extension then leaves the patch out of what it
+offers the model, and the Agent Hub asks once more before applying it. The copy
+has no ignored files (no `node_modules`, `target`), and the command runs with the
+user's rights, without a sandbox of its own: it is code a worker wrote. A Claude worker can take
 an instruction at once, because its stdin stays open until its final event. One
 that arrives after the last answer gets a turn of its own, and the report keeps
 both answers.
@@ -173,6 +188,30 @@ earlier ones keep a thin line) and the background of a pending tool (tmux 3.1 an
 Both are options of that window and pane only, set again after /reload. A title on the
 border would take a row from Pi beside it, so there is none. A pane you ask for in your
 own tmux keeps your look.
+
+## A goal
+
+`/oms goal` stores one goal per Pi session in the core (`goal.update`), so it
+survives `/reload`, and a handoff moves it to the new session. Only the user's
+command sets, resumes or clears one; the model gets `oms_goal`, only while a goal
+is set, to read it and tick checklist items. A tick that names a run is
+`verified` only if that run succeeded after the goal was set; words alone count as
+claimed.
+
+When a turn has settled, and nothing is queued, no background work of the
+session is out and no handoff waits, the extension checks the goal: it runs the
+`--check` command as a background command of OMS, which nobody is told of,
+reads `github.status` for `--ci` (a pending check waits on a timer, not a turn),
+or leaves a checklist to the core. A result that arrives after another turn
+began is dropped. The core then applies the rules in `goal.rs`: count the turn
+and its tokens, met, the turn or token limit, 3 continuations in a row without a
+tool call. The extension goes on with a message the user sees (`goal: not met
+yet (cargo test: exit 1); continue toward: …`), which starts the next turn. At a
+limit the model is asked once to say what is left. A turn that ended in an error
+pauses the goal; for a usage limit until Pi's "try again in" time, or else the
+reset of the account whose vendor matches Pi's model, if that is known and
+within 24 h. A timer resumes it while the session is open; a session that starts
+after that time says so and leaves resuming to the user.
 
 ## Sessions
 
@@ -350,6 +389,8 @@ field changes meaning.
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
+| `goal.get` | `session` | its `goal` or null |
+| `goal.update` | `session`, `op` (`set`, `pause`, `resume`, `clear`, `move`, `tick`, `settle`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
 | `shutdown` | | cancels what runs, then exits |
 
 An error carries `kind`. If only the user's consent to pay is missing it also has
@@ -362,7 +403,8 @@ fails as `billing_blocked` without starting. The core keeps the time of the last
 withdrawal, so a request sent on an older yes that arrives after it never starts
 either. Runs already started go on.
 
-Notifications: `agent.started` (one per attempt), `agent.progress` and
+Notifications: `agent.started` (one per attempt), `agent.progress` (with
+`resume_at` while a queued run waits for a reset) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
 core is only in the list). At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;

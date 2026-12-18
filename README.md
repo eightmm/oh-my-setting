@@ -101,7 +101,19 @@ stays in use outside the sandbox. `bash = false` in the [settings](docs/provider
 leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
 
 The model decides when help is worth it; nothing is planned, reviewed or
-delegated automatically.
+delegated automatically. A write delegate can be given a `verify` command, which runs in
+its copy afterwards: a patch whose command failed is marked so and not offered, though you
+can still apply it in the Agent Hub.
+
+`/oms goal` keeps Pi working, turn after turn, until a condition holds that a program
+decides, not a model: a command that exits 0 (`--check "cargo test"`), the checks of the
+commit here on GitHub (`--ci`), or a checklist the model ticks with evidence. It goes on
+only between turns, with nothing queued, and each step is a message you see. It stops when
+it holds, after 20 turns (`--turns N`) or `--tokens N`, where the model then says what is
+left, and after 3 turns in a row with no tool call. A used-up plan pauses it until the
+plan resets, if that is known and within 24 hours; another error, or a turn you stop, pauses it.
+The goal survives `/reload` and a handoff. A queued agent run that meets a used-up plan
+likewise waits for its reset (`waiting for reset 14:05`), then is routed and billed anew.
 
 What you need to know stays in view: uncommitted work, the checks of your commit, what is **left** of each
 plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
@@ -116,6 +128,7 @@ tmux pane; Pi goes on.
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |
+| `/oms goal CONDITION [--check CMD \| --ci] [--turns N] [--tokens N]` | work toward a goal across turns; `/oms goal` shows it, also `pause`, `resume`, `clear` |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
 | `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
 
@@ -126,6 +139,7 @@ oms-v2 run "Is this locking scheme sound?"          # ask
 oms-v2 run --action review "Check the retry logic"  # gets the uncommitted diff
 oms-v2 run --action review --base main "Ready to merge?"  # all changes since main
 oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
+oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # marks the patch
 oms-v2 run --dry-run --action review x              # who would run, and why
 oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms-v2 agents | watch | result ID [--patch] | cancel ID

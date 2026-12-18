@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
-import { report } from "../src/format.ts";
+import { clock, report } from "../src/format.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
@@ -100,6 +100,9 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 	const idle = await r.tool("oms_delegate", { action: "delegate", task: "claim it", write: true });
 	assert.match(body(idle), /No file was changed/);
+	// Its verify command runs in the copy, and its outcome marks the patch.
+	const checked = body(await r.tool("oms_delegate", { action: "delegate", task: "FAKE=edit", write: true, verify: "grep -q changed a.txt" }));
+	assert.match(checked, /Its verify command passed in its copy: grep -q changed a\.txt\n[^]*apply/);
 });
 
 run("a lost core interrupts its runs once and the next call starts another", async (r) => {
@@ -919,6 +922,95 @@ for (const mode of ["print", "json"]) {
 	});
 }
 
+/** A turn the goal started: its tool calls, its tokens, how it ended. */
+async function goalTurn(r: Rig, tools: number, end: object = {}): Promise<void> {
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
+	for (let n = 0; n < tools; n++) await r.emit("tool_execution_start", { toolCallId: `g${n}`, toolName: "bash", args: {} });
+	await r.emit("message_end", { message: { role: "assistant", usage: { input: 100, output: 20 }, stopReason: "stop", ...end } });
+	await r.emit("agent_settled", { aborted: false });
+}
+
+run("a goal the user set goes on after each turn until its check passes", async (r) => {
+	r.ctx.isIdle = () => true;
+	r.ctx.hasPendingMessages = () => false;
+	const said = () => r.messages.map(({ message }) => message.content as string);
+	await r.command('goal "a.txt says done" --check "grep -q done a.txt" --turns 3');
+	assert.match(said()[0] ?? "", /^goal: a\.txt says done\. Work toward it\. OMS runs grep -q done a\.txt to check it; [^]*at most 3 turns\.$/);
+	assert.deepEqual(r.messages[0]?.options, { triggerTurn: true });
+	assert.equal(r.messages[0]?.message.customType, "oms-goal");
+	await goalTurn(r, 2);
+	await until("the check", () => said().length === 2);
+	assert.equal(said()[1], "goal: not met yet (grep -q done a.txt: exit 1); continue toward: a.txt says done. Turn 2 of at most 3.");
+	// The model sees how it stands but cannot set one.
+	assert.match(body(await r.tool("oms_goal", {})), /^goal: a\.txt says done\ncheck: grep -q done a\.txt exits 0\nactive · turn 1\/3\nlast check: grep -q done a\.txt: exit 1$/);
+	assert.equal("condition" in r.tools.oms_goal.parameters.properties, false);
+	// Its plan is used up: paused until Pi's error says, and nothing goes on by itself before.
+	await goalTurn(r, 1, { stopReason: "error", errorMessage: "You have hit your ChatGPT usage limit (plus plan). Try again in ~42 min." });
+	await until("the pause", () => r.notes.some((note) => note.startsWith("goal paused")));
+	const at = Math.round(Date.now() / 1000 + 42 * 60);
+	assert.match(r.notes.at(-1) ?? "", /^goal paused: You have hit your ChatGPT usage limit[^]*; it goes on at \d\d:\d\d\. \/oms goal resume goes on now\.$/);
+	await r.command("goal");
+	assert.match(r.notes.at(-1) ?? "", new RegExp(`\\npaused until ${clock(at)} \\(You have hit[^\\n]*min\\.\\) · turn 1/3\\n`));
+	assert.equal(said().length, 2);
+	await r.command("goal resume");
+	assert.match(said()[2] ?? "", /^goal: resumed; continue toward: a\.txt says done\. Turn 2 of at most 3\.$/);
+	// A stopped turn pauses it too.
+	await goalTurn(r, 0);
+	await r.emit("agent_settled", { aborted: true });
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
+	await r.emit("agent_settled", { aborted: true });
+	await until("the pause", () => r.notes.at(-1)?.startsWith("goal paused: the turn was stopped") === true);
+	await r.command("goal resume");
+	writeFileSync(join(r.repo, "a.txt"), "done\n");
+	await goalTurn(r, 1);
+	await until("the end", () => said().some((text) => text.startsWith("goal met")));
+	assert.equal(said().at(-1), "goal met: a.txt says done (grep -q done a.txt: exit 0)");
+	assert.deepEqual(r.messages.at(-1)?.options, { triggerTurn: false });
+	assert.match(r.notes.at(-1) ?? "", /^Goal met: a\.txt says done$/);
+	// At its limit the model is asked what is left, once.
+	writeFileSync(join(r.repo, "a.txt"), "hello\n");
+	await r.command('goal --check "grep -q done a.txt" --turns 1');
+	const before = said().length;
+	await goalTurn(r, 1);
+	await until("the limit", () => said().length === before + 1);
+	assert.match(said().at(-1) ?? "", /^goal stopped after 1 turns, not met \(grep -q done a\.txt: exit 1\)\. Say in a few lines what is left of it, then stop\.$/);
+	await goalTurn(r, 0);
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	assert.equal(said().length, before + 1);
+	await r.command("goal clear");
+	assert.equal(r.notes.at(-1), "Goal cleared.");
+	await assert.rejects(r.tool("oms_goal", {}), /Only the user sets one, with \/oms goal/);
+});
+
+run("a checklist goal takes ticks, and one backed by a run is verified", async (r) => {
+	r.ctx.isIdle = () => true;
+	r.ctx.hasPendingMessages = () => false;
+	await r.command("goal write the notes; get a review");
+	assert.match(r.messages[0]?.message.content, /Tick each item with oms_goal and its evidence/);
+	assert.match(body(await r.tool("oms_goal", { item: 1, evidence: "notes.md" })), /\[~\] 1\. write the notes \(claimed: notes\.md\)\n {2}\[ \] 2\. get a review\n/);
+	const { details } = await r.tool("oms_delegate", { action: "review", task: "look" });
+	const ticked = body(await r.tool("oms_goal", { item: 2, evidence: "reviewed", run: details.run.id }));
+	assert.match(ticked, new RegExp(`\\[x\\] 2\\. get a review \\(verified: reviewed \\(run ${details.run.id}\\)\\)`));
+	await goalTurn(r, 1);
+	await until("the end", () => r.messages.length === 2);
+	assert.equal(r.messages[1]?.message.content, "goal met: write the notes; get a review (2 of 2 items ticked)");
+});
+
+run("a CI goal reads the checks of the commit here and waits on them without a turn", async (r) => {
+	r.ctx.isIdle = () => true;
+	r.ctx.hasPendingMessages = () => false;
+	const answer = onGitHub(r);
+	answer("FAILURE");
+	await r.command("goal --ci");
+	await goalTurn(r, 1);
+	await until("the check", () => r.messages.length === 2);
+	assert.match(r.messages[1]?.message.content, /^goal: not met yet \(CI failed: test\); continue toward: the checks of this commit pass\./);
+	answer("SUCCESS");
+	await goalTurn(r, 1);
+	await until("the end", () => r.messages.length === 3);
+	assert.equal(r.messages[2]?.message.content, "goal met: the checks of this commit pass (CI passed)");
+});
+
 /** One turn as Pi reports it: the prompt, each tool call before it runs, the end. */
 async function turn(r: Rig, prompt: string, calls: [tool: string, input: object, work: () => void][]): Promise<void> {
 	await r.emit("before_agent_start", { prompt, messageType: "user" });
@@ -981,9 +1073,15 @@ run("one turn is undone by itself, found by its request, and brought back", asyn
 });
 
 run("an agent's patch is listed, applied and removed again", async (r) => {
+	// One whose verify command failed is not offered, and the model cannot apply it.
+	const failed = await r.tool("oms_delegate", { action: "delegate", task: "FAKE=edit", write: true, provider: "claude", verify: "echo it broke; exit 3" });
+	assert.match(body(failed), /verify command failed with exit code 3 in its copy: echo it broke; exit 3\n[^]*it broke[^]*not offered for applying; the user can still apply it in the Agent Hub/);
+	assert.doesNotMatch(body(failed), /oms_changes/);
+	await assert.rejects(r.tool("oms_changes", { id: failed.details.run.id, apply: true }), /the verify command of r\w+ failed, so it is not offered/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 	const { details } = await r.tool("oms_delegate", { action: "delegate", task: "FAKE=edit", write: true, provider: "claude" });
 	const { id } = details.run;
-	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`^Patches of agents:\n${id} claude .*"FAKE=edit": 2 files$`));
+	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`^Patches of agents:\n${id} claude .*"FAKE=edit": 2 files\n`));
 	assert.match(body(await r.tool("oms_changes", { id })), /apply would fit[^]*\+changed/);
 	assert.match(body(await r.tool("oms_changes", { id, apply: true })), /^Applied, recorded as c/);
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "changed\n");

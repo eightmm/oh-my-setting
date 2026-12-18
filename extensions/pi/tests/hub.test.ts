@@ -338,6 +338,22 @@ test("a patch is applied after a second key only, and says when it does not fit"
 	late.hub.dispose();
 });
 
+test("a patch whose verify command failed is marked, not offered, and applied only after a warning", async (t) => {
+	const verified = { command: "cargo test", passed: false, exit_code: 101, tail: "test a ... FAILED" };
+	const failed = { ...written, verified };
+	assert.match(facts(failed), /Its verify command failed with exit code 101 in its copy: cargo test\n[^]*test a \.\.\. FAILED[^]*not offered for applying/);
+	assert.doesNotMatch(facts(failed), /oms_changes/);
+	assert.match(facts({ ...written, verified: { ...verified, passed: true, exit_code: 0 } }), /Its verify command passed in its copy: cargo test\n[^]*oms_changes/);
+	const h = open([failed], { "agent.patch": patch, "agent.result": { run: failed } });
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	assert.match(h.text(), /d diff · v verdict/);
+	await h.press(ENTER as string);
+	assert.match(h.text(), /verify command failed with exit code 101/);
+	await h.press("a");
+	assert.match(h.text(), /Its verify command failed\. Apply patch w1 to \/w\? y apply/);
+});
+
 test("a narrow confirmation keeps the action keys visible", async (t) => {
 	const deep = { ...written, cwd: "/workspace/long-project-name/very-deep-checkout" };
 	const h = open([deep], { "agent.patch": patch });

@@ -71,7 +71,38 @@ export interface Run {
 		before: { tree: string; omitted: number } | null;
 		after: { tree: string; omitted: number } | null;
 	};
+	/** A queued run that waits until then for its plan to reset. */
+	resume_at?: number | null;
+	/** How the `verify` command of a write run ended in its copy. */
+	verified?: { command: string; passed: boolean; exit_code: number | null; tail: string };
 }
+
+/** The user's goal for a session; the core applies its rules. */
+export interface Goal {
+	condition: string;
+	check: string | null;
+	ci: boolean;
+	items: { text: string; done: boolean; evidence: string | null; verified: boolean }[];
+	cwd: string;
+	state: "active" | "paused" | "met" | "stopped";
+	reason: string | null;
+	until: number | null;
+	turns: number;
+	max_turns: number;
+	tokens: number;
+	max_tokens: number | null;
+	idle: number;
+	last: string | null;
+	started_at: number;
+}
+
+export type GoalOp =
+	| { op: "set"; cwd: string; condition: string; check?: string; ci?: boolean; turns?: number; tokens?: number }
+	| { op: "pause"; reason: string; limit?: boolean; until?: number; main_provider?: string }
+	| { op: "resume" | "clear" }
+	| { op: "move"; to: string }
+	| { op: "tick"; item: number; evidence: string; run?: string }
+	| { op: "settle"; tools: number; tokens: number; continued: boolean; met: boolean; said: string };
 
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
 export type Billing = "subscription" | "metered" | "unknown" | "local";
@@ -128,6 +159,8 @@ export interface RunRequest {
 	timeout_secs?: number;
 	continue_run?: string;
 	base?: string;
+	/** For a write run: a command run in its copy afterwards. */
+	verify?: string;
 	/** Accounts that take the place of their provider's own login. */
 	accounts?: string[];
 	/** The account the user agreed to pay for, from a dialog and never from a model. */
@@ -274,6 +307,7 @@ export interface Methods {
 	"providers.list": [{ refresh?: boolean }, { providers: Provider[] }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string }, { run: Run }];
+	"agent.get": [{ id: string }, { run: Run }];
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
 	"agent.result": [
 		{ id: string; check_workspace?: boolean },
@@ -315,11 +349,13 @@ export interface Methods {
 		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
+	"goal.get": [{ session: string }, { goal: Goal | null }];
+	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
 }
 
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
-	| { method: "agent.progress"; params: { id: string; activity: string } }
+	| { method: "agent.progress"; params: { id: string; activity: string; resume_at?: number | null } }
 	| { method: "agent.finished"; params: { run: Run } };
 
 export const isLive = (run: Run): boolean => run.status === "queued" || run.status === "running";

@@ -197,7 +197,8 @@ export class Hub implements Component {
 	}
 
 	private question({ run, apply }: NonNullable<Hub["asking"]>, width: number): string[] {
-		const target = apply ? `Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
+		const failed = run.verified?.passed === false ? "Its verify command failed. " : "";
+		const target = apply ? `${failed}Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
 		const help = apply ? "y apply · any other key: no" : "y accepted · n rejected · any other key: none";
 		const full = `${target} ${help}`;
 		if (visibleWidth(full) <= width) return [full];
@@ -305,12 +306,14 @@ export class Hub implements Component {
 		const rule = theme.fg("borderMuted", "─".repeat(width));
 		const tabs = TABS.map((t) => (t === this.tab ? theme.bold(theme.fg("accent", t)) : theme.fg("dim", t)));
 		const run = this.current;
+		// A patch whose verify command failed is not offered; `a` still applies it.
+		const apply = run?.verified?.passed === false ? "" : "a apply · ";
 		const keys = this.reader?.diff
-			? "↑↓ scroll · n/p file · a apply · v verdict · esc back"
+			? `↑↓ scroll · n/p file · ${apply}v verdict · esc back`
 			: this.reader
 				? "↑↓ scroll · end follow · x cancel · esc back"
 				: this.tab === "agents"
-					? `↑↓ · ${run?.patch ? "d diff · a apply · v verdict · m compare · " : ""}enter report · t transcript · x cancel · tab limits · esc close`
+					? `↑↓ · ${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab limits · esc close`
 					: "↑↓ scroll · tab next · esc close";
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : this.main(width);
 		// After the body, which knows where a diff is scrolled to.
@@ -353,7 +356,7 @@ export class Hub implements Component {
 		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
 		const marked = this.runs.find((r) => r.id === this.marked);
 		const known = current.route.filter((r) => r.startsWith("overlap: "));
-		const activity = this.cancelling.has(current.id) ? "Cancel requested; waiting for the run to stop." : current.activity ?? current.status;
+		const activity = this.cancelling.has(current.id) ? "Cancel requested; waiting for the run to stop." : format.activity(current) ?? current.status;
 		const note = isLive(current) ? [activity, ...known].join("\n") : detail(current, patch, marked);
 		const below = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];

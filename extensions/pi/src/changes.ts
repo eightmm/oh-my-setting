@@ -141,6 +141,9 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 			if (undo && apply) throw new Error("Either undo or apply, not both. Nothing was changed.");
 			if (!id) return text(`${undo || apply ? "Nothing was changed: choose an id first.\n" : ""}${await list(ctx)}`);
 			const which = { cwd, id, ...(files?.length ? { files } : {}) };
+			if (apply && id.startsWith("r") && (await core.call("agent.get", { id })).run.verified?.passed === false) {
+				throw new Error(`Nothing was changed: the verify command of ${id} failed, so it is not offered. The user can still apply it in the Agent Hub (/oms).`);
+			}
 			if (undo || apply) {
 				const session = ctx.sessionManager.getSessionId();
 				const done = await core.call("history.undo", { ...which, session, forward: apply === true });

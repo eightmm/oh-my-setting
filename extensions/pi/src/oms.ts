@@ -9,7 +9,8 @@ import { type Approval, Consent } from "./consent.ts";
 import { Core, type CoreError, type CoreOptions, kept as keptNotice } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
-import { jobs, type Told } from "./jobs.ts";
+import { goals } from "./goal.ts";
+import { command, jobs, type Told } from "./jobs.ts";
 import { ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
 import { Hud, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
@@ -75,7 +76,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const missed = kept?.missed ?? [];
 	/** The latest ended runs: a quick one can end before its start is handled. */
 	const ended = new Map<string, Run>();
-	const progress = new Map<string, (activity: string) => void>();
+	const progress = new Map<string, (activity: string, resumeAt?: number | null) => void>();
 	let context: ExtensionContext | undefined;
 	let hub: Hub | undefined;
 	const chosen = (shelf[CHOSEN] ??= { advisor: "off" });
@@ -142,7 +143,13 @@ export default function oms(pi: ExtensionAPI): void {
 
 	guard(pi, core);
 	const hud = new Hud(
-		{ core, runs: () => [...ended.values(), ...live.values()].filter(ours), accounts: () => Object.values(accounts), approvals: () => consent.describe() },
+		{
+			core,
+			runs: () => [...ended.values(), ...live.values()].filter(ours),
+			accounts: () => Object.values(accounts),
+			approvals: () => consent.describe(),
+			goal: () => goal.line(),
+		},
 		chosen.hud ?? "auto",
 	);
 	hud.listen(pi);
@@ -169,10 +176,10 @@ export default function oms(pi: ExtensionAPI): void {
 
 	function receive(notice: Notice): void {
 		if (notice.method === "agent.progress") {
-			const { id, activity } = notice.params;
+			const { id, activity, resume_at = null } = notice.params;
 			const run = live.get(id);
-			if (run) run.activity = activity;
-			progress.get(id)?.(format.clean(activity));
+			if (run) Object.assign(run, { activity, resume_at });
+			progress.get(id)?.(format.clean(activity), resume_at);
 			// The hub has its own clock while something runs.
 			if (hud.shown) hud.paint();
 			else context?.ui.setStatus("oms", format.footer([...live.values()]));
@@ -305,6 +312,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (wakes) return;
 		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
 		context?.ui.notify(what.join("; "), "info");
+		if (!leaving) goal.idle();
 	}
 
 	/** The model has read how this run ended, so no message needs to tell it. */
@@ -362,6 +370,9 @@ export default function oms(pi: ExtensionAPI): void {
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy; returns a patch to apply only if you agree" })),
+			verify: Type.Optional(
+				Type.String({ description: "With write: command run in the copy after it, which lacks ignored files; marks the patch" }),
+			),
 			background: Type.Optional(Type.Boolean({ description: "Return now; the result arrives as a message" })),
 			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on" })),
 			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B to compare with" })),
@@ -371,7 +382,7 @@ export default function oms(pi: ExtensionAPI): void {
 		async execute(_id, params, signal, onUpdate, ctx) {
 			// Field by field: Pi lets arguments pass that the schema does not offer.
 			const { action, task, provider, model, effort, profile, continue_run, base: since } = params;
-			const { write, background: detached, timeout_minutes } = params;
+			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
 			const request = {
 				...base(ctx),
@@ -383,7 +394,7 @@ export default function oms(pi: ExtensionAPI): void {
 				profile,
 				continue_run,
 				base: since,
-				...(write ? { mode: "write" as const } : {}),
+				...(write ? { mode: "write" as const, ...(verify ? { verify } : {}) } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};
 			const told = !write && (await tell(request));
@@ -398,9 +409,19 @@ export default function oms(pi: ExtensionAPI): void {
 			const cancel = () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
 			signal?.addEventListener("abort", cancel, { once: true });
 			if (signal?.aborted) cancel();
-			progress.set(run.id, (activity) => onUpdate?.(text(activity, run)));
+			// One that waits for its plan to reset goes on in the background.
+			let parked = (_at: number) => {};
+			const park = new Promise<number>((resolve) => (parked = resolve));
+			progress.set(run.id, (activity, resumeAt) => {
+				onUpdate?.(text(activity, run));
+				if (resumeAt) parked(resumeAt);
+			});
 			try {
-				const { run: done } = await core.call("agent.wait", { id: run.id });
+				const done = await Promise.race([core.call("agent.wait", { id: run.id }).then((reply) => reply.run), park]);
+				if (typeof done === "number") {
+					announce(run.id, "result");
+					return text(`${run.id} waits for its plan to reset at ${format.clock(done)}; its result will arrive as a message. Go on with other work.`, run);
+				}
 				return text(format.report(done), done);
 			} finally {
 				progress.delete(run.id);
@@ -473,6 +494,19 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const passing = handoff(pi, { core, live, background, owner, give: (run, to) => owners.set(run, to), hold, release });
 
+	const goal = goals(pi, {
+		core,
+		command: (ctx, line) => command(pi, core, ctx, line),
+		waiting: () =>
+			ready.size > 0 ||
+			[...background].some(([id, kind]) => {
+				const run = live.get(id);
+				return kind !== "advice" && run !== undefined && owner(run) === context?.sessionManager.getSessionId();
+			}),
+		leaving: () => passing.waiting,
+		changed: () => hud.paint(),
+	});
+
 	/** Uses an account for its provider until Pi quits; the provider's name goes back. */
 	async function use(ctx: ExtensionContext, id: string): Promise<void> {
 		const { providers } = await core.call("providers.list", {});
@@ -534,9 +568,10 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, advisor off|manual|smart|always|now",
+		description:
+			"Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], goal <condition>|pause|resume|clear, hud auto|compact|minimal|sidebar|off, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "goal", "goal pause", "goal resume", "goal clear", "advisor now", ...HUDS.map((m) => `hud ${m}`), ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -546,6 +581,8 @@ export default function oms(pi: ExtensionAPI): void {
 					await core.call("agent.cancel", { id: value });
 				} else if (verb === "use" && value) {
 					await use(ctx, value);
+				} else if (verb === "goal") {
+					await goal.command(ctx, args.trim().slice(4));
 				} else if (verb === "paid") {
 					paidCommand(ctx, value, args.trim().split(/\s+/)[2]);
 				} else if (verb === "hud" && HUDS.includes(value as HudMode)) {
@@ -564,7 +601,7 @@ export default function oms(pi: ExtensionAPI): void {
 					if (TABS.includes(tab as Tab)) {
 						await open(ctx, tab as Tab);
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], goal, hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -601,6 +638,7 @@ export default function oms(pi: ExtensionAPI): void {
 			hud.start(ctx);
 		});
 		const handed = await passing.arrive(ctx);
+		void goal.arrive(ctx, handed);
 		if (!kept) return;
 		// After a handoff the brief comes first, then the results.
 		if (!handed) release();
@@ -635,9 +673,12 @@ export default function oms(pi: ExtensionAPI): void {
 			troubled(ctx)(error as Error);
 		}
 		passing.settled(aborted, ctx);
+		// A check can take long; Pi need not wait for it.
+		void goal.settled(ctx, aborted);
 	});
 	pi.on("session_shutdown", async (event) => {
 		context = undefined;
+		goal.leave();
 		hud.stop(event.reason !== "quit");
 		if (event.reason === "quit") delete shelf[CHOSEN];
 		// Without live agents a new core is as good, and it may be a newer one.
