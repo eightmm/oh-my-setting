@@ -112,7 +112,7 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 	const only = (color: "warning" | "muted", text: string, quiet?: string): Limit => ({ name, text: theme.fg(color, text) + mark, rest: 101, ...(quiet && !used ? { quiet } : {}) });
 	if (p.auth === "required") return only("warning", "login required");
 	if (p.billing === "metered") return only("warning", "paid API");
-	if (!p.quota?.windows.length) return p.provider === "pi" ? only("muted", "—", "—") : only("muted", "limits unknown");
+	if (!p.quota?.windows.length) return only("muted", "limits unknown", "unknown");
 	const age = now - p.quota.observed_at;
 	const old = age > OLD ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.round(age / 60)}m` : `${Math.round(age / 3600)}h`} ago`) : "";
 	// After its reset a window says nothing until the next reading.
@@ -133,15 +133,42 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 	return { name, text: blocks + amount + tail + old + mark, rest, ...(healthy && !used ? { quiet: healthy } : {}) };
 }
 
-/** The accounts with a program, each with its binding limit. */
-function limits(view: View, theme: Paint, now: number, bar: boolean, table: boolean): Limit[] {
-	return (view.providers ?? []).filter((p) => p.program).map((p) => limit(p, theme, now, bar, view.using.includes(p.id), table));
+/**
+ * Pi reaches models through plan logins, other logins, API keys and endpoints of the
+ * user's own: a row for each provider in it, by how it is paid. Pi reads no plan limits.
+ */
+function routes(p: Provider, theme: Paint, used: boolean): Limit[] {
+	const first = new Map<string, Provider["models"][number]>();
+	for (const m of p.models) if (!first.has(m.quota_group ?? "")) first.set(m.quota_group ?? "", m);
+	return [...first].map(([group, m], at) => {
+		const row = (color: "muted" | "warning" | "success", text: string, quiet?: string): Limit => ({
+			name: middle(flat(group || p.id), 16),
+			text: theme.fg(color, text) + (used && !at ? theme.fg("accent", " · in use") : ""),
+			rest: 101,
+			...(quiet && !used ? { quiet } : {}),
+		});
+		const model = middle(flat(m.id.slice(group.length + 1) || m.id), 20);
+		if (m.billing === "subscription") return row("success", "available · limits unknown", "available");
+		if (m.billing === "metered") return row("warning", "paid API");
+		// Part of what OMS checks before it routes there is still to come.
+		if (m.billing === "local") return row("muted", `${m.execution_location === "remote" ? "remote" : "local"} · ${model} · not checked`);
+		return row("muted", "billing unknown · only by name");
+	});
 }
 
-/** One account's limit as a line of text, as `oms_status` and the tests read it. */
+const routed = (p: Provider) => p.provider === "pi" && p.auth === "ok" && p.models.some((m) => m.billing);
+
+/** The accounts with a program, each with its binding limit. */
+function limits(view: View, theme: Paint, now: number, bar: boolean, table: boolean): Limit[] {
+	return (view.providers ?? [])
+		.filter((p) => p.program)
+		.flatMap((p) => (routed(p) ? routes(p, theme, view.using.includes(p.id)) : [limit(p, theme, now, bar, view.using.includes(p.id), table)]));
+}
+
+/** One account's limits as a line of text, as `oms_status` and the tests read it. */
 export function quota(p: Provider, theme: Paint, now: number, bar = true, used = false): string {
-	const { name, text } = limit(p, theme, now, bar, used);
-	return `${theme.bold(name)} ${text}`;
+	const rows = routed(p) ? routes(p, theme, used) : [limit(p, theme, now, bar, used)];
+	return rows.map(({ name, text }) => `${theme.bold(name)} ${text}`).join(SEP);
 }
 
 /** Rows of the limits part: one per account, names in a column, in at most `room` rows. */

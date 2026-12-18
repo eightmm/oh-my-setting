@@ -3,7 +3,7 @@
 use crate::{
     billing,
     config::{Config, OnExhausted, Project},
-    provider::{Auth, Billing, Capability, ModelInfo, Status},
+    provider::{Auth, Billing, Capability, ModelInfo, Status, vendor},
     types::{Action, Failure, FailureKind, Mode, Profile, Result},
 };
 use serde::Serialize;
@@ -51,18 +51,6 @@ pub struct Excluded {
     pub reason: Failure,
 }
 
-/// Vendor behind a harness, provider or model id, to tell opinions apart.
-pub(crate) fn vendor(id: &str) -> Option<&'static str> {
-    let id = id.to_ascii_lowercase();
-    let named = |words: &[&str]| words.iter().any(|w| id.contains(w));
-    match () {
-        () if named(&["openai", "codex", "gpt"]) => Some("openai"),
-        () if named(&["anthropic", "claude"]) => Some("anthropic"),
-        () if named(&["google", "agy", "gemini"]) => Some("google"),
-        () => None,
-    }
-}
-
 /// Looks at `ids` in this order.
 pub fn plan(
     want: &Want<'_>,
@@ -86,7 +74,7 @@ pub fn plan(
                 // An independent view is worth more from another vendor.
                 let same = matches!(want.action, Action::Ask | Action::Review | Action::Verify)
                     && main.is_some()
-                    && main == vendor(&choice.model.id).or(vendor(&status.vendor));
+                    && main == choice.model.vendor.as_deref().or(vendor(&status.vendor));
                 let now = crate::now();
                 let window = status
                     .quota
@@ -255,7 +243,7 @@ fn candidate(
     }
     let effort = pick_effort(want, &model, &mut reasons)?;
     billing::admit(cfg, status, &model, fallback, want.agreed())?;
-    reasons.extend(billing::cost(status).map(Into::into));
+    reasons.extend(billing::cost(status, &model).map(Into::into));
     reasons.extend(billing::caveat(cfg, status, &model).map(Into::into));
     Ok(Choice {
         provider: id.into(),
@@ -295,7 +283,14 @@ fn pick_model(
         ));
     }
     let excluded = settings.exclude.clone().unwrap_or_default();
-    let usable = |m: &&ModelInfo| !excluded.iter().any(|x| m.id.contains(x.as_str()));
+    // A model paid for otherwise than the account, or on the user's own computers, runs
+    // only when it is named.
+    let own = |m: &ModelInfo| {
+        m.billing.is_none_or(|b| {
+            b == status.billing && matches!(b, Billing::Subscription | Billing::Metered)
+        })
+    };
+    let usable = |m: &&ModelInfo| own(m) && !excluded.iter().any(|x| m.id.contains(x.as_str()));
     for fragment in settings.fragments(want.profile) {
         let hit = status
             .models

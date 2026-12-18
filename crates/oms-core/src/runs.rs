@@ -94,6 +94,8 @@ pub struct Manager {
     logins: Vec<(Login, Cached)>,
     /// Consecutive failures and time of the last one, per login.
     health: Mutex<HashMap<String, (u32, i64)>>,
+    /// When a run of each login and model last succeeded; read from the records once.
+    verified: Mutex<Option<HashMap<(String, String), i64>>>,
     /// How often an identical request already failed in this process.
     repeats: Mutex<HashMap<String, u32>>,
     /// The last withdrawal of a yes to every run, in milliseconds, by session and
@@ -178,6 +180,7 @@ impl Manager {
             depth,
             live: Mutex::default(),
             health: Mutex::default(),
+            verified: Mutex::default(),
             repeats: Mutex::default(),
             withdrawals: Mutex::default(),
             notices,
@@ -287,7 +290,33 @@ impl Manager {
             ..Status::new(&login.id, login.kind.vendor())
         });
         status.state = billing::state(&self.cfg, &status);
+        self.verify(&mut status);
         Some(status)
+    }
+
+    /// Notes on each model when a run of this login on it last succeeded. No CLI is asked.
+    fn verify(&self, status: &mut Status) {
+        let mut seen = lock(&self.verified);
+        let seen = seen.get_or_insert_with(|| {
+            let mut at = HashMap::new();
+            for run in self.store.list().unwrap_or_default() {
+                if let (RunStatus::Succeeded, false, Some(login), Some(model), Some(end)) = (
+                    run.status,
+                    run.served_mismatch,
+                    run.provider,
+                    run.model,
+                    run.finished_at,
+                ) {
+                    let last: &mut i64 = at.entry((login, model)).or_default();
+                    *last = end.max(*last);
+                }
+            }
+            at
+        });
+        for model in &mut status.models {
+            let key = (status.id.clone(), model.id.clone());
+            model.last_verified_at = seen.get(&key).copied();
+        }
     }
 
     /// States of the wanted logins in that order, probed in parallel and reused
@@ -314,6 +343,7 @@ impl Manager {
             None => self.read(login, refresh || stale).await,
         };
         status.state = billing::state(&self.cfg, &status);
+        self.verify(&mut status);
         *slot = Some(status.clone());
         status
     }
@@ -994,6 +1024,12 @@ impl Manager {
             // A run of another vendor's model says nothing of this one's health.
             if !(mismatch && failure.is_none()) {
                 self.note_health(name, failure.as_ref());
+            }
+            if status == RunStatus::Succeeded
+                && !mismatch
+                && let Some(seen) = &mut *lock(&self.verified)
+            {
+                seen.insert((name.to_string(), choice.model.id.clone()), crate::now());
             }
             // The run changed this provider's quota; look again before routing.
             if let Some(status) = &mut *cached.lock().await {

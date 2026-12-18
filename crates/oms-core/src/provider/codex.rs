@@ -125,6 +125,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
                         .map(Into::into),
                     quota_group: Some(text(m, "slug").into()),
                     context_window: m.get("context_window").and_then(Value::as_u64),
+                    ..ModelInfo::named(text(m, "slug"))
                 })
                 .collect();
         }

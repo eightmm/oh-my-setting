@@ -84,6 +84,9 @@ export interface Run {
 	instructions: { key: string; text: string; delivery: Delivery; at: number }[];
 }
 
+/** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
+export type Billing = "subscription" | "metered" | "unknown" | "local";
+
 export interface Provider {
 	/** The account; for a CLI's own login this is the provider. */
 	id: string;
@@ -97,8 +100,21 @@ export interface Provider {
 	plan: string | null;
 	account: string | null;
 	state: "available" | "quota_stale" | "quota_unknown" | "exhausted" | "metered" | "unknown";
-	billing: "subscription" | "metered" | "unknown";
-	models: { id: string; efforts: string[]; default_effort: string | null; quota_group: string | null; context_window: number | null }[];
+	billing: Billing;
+	models: {
+		id: string;
+		efforts: string[];
+		default_effort: string | null;
+		quota_group: string | null;
+		context_window: number | null;
+		/** Who made it, the same through every route; null when unknown. */
+		vendor?: string | null;
+		/** Who pays for it where the account reaches models paid for in several ways, as Pi does. */
+		billing?: Billing | null;
+		execution_location?: "cloud" | "local" | "remote" | null;
+		/** When a run of this account on it last succeeded. */
+		last_verified_at?: number | null;
+	}[];
 	models_source: string;
 	quota: {
 		windows: { id: string; group: string | null; used_percent: number; resets_at: number | null }[];

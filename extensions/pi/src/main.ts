@@ -13,9 +13,8 @@ export interface Main {
 	why: string;
 }
 
-/** Pi sign-ins that draw on a plan, with the endpoint each belongs to. */
+/** Pi sign-ins that draw on a plan, with the endpoint each belongs to; the core keeps the same list. */
 const PLANS: Record<string, string> = {
-	openai: "api.openai.com",
 	"openai-codex": "chatgpt.com",
 	"google-ai-ultra": "generativelanguage.googleapis.com",
 	"github-copilot": "githubcopilot.com",
@@ -44,6 +43,8 @@ export function inspect(ctx: Pick<ExtensionContext, "model" | "modelRegistry">):
 	if (["localhost", "127.0.0.1", "[::1]"].includes(host)) return as("local", "runs on this machine");
 	if (registry.isUsingOAuth(model)) {
 		if (provider === "anthropic") return as("verified_metered", "Anthropic bills a Claude login in Pi per token");
+		if (provider === "openai")
+			return as("unknown_billing", "a sign-in at api.openai.com can be billed per token to an API organization, which OMS cannot tell");
 		const own = registry.getRegisteredProviderConfig(provider) ?? registry.getRegisteredNativeProvider(provider);
 		const home = PLANS[provider];
 		return home && !own && (host === home || host.endsWith(`.${home}`))

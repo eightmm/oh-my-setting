@@ -261,11 +261,18 @@ fn limit(cfg: &Config, overage: Overage) -> f64 {
     }
 }
 
+/// Who pays for a model through this account.
+pub fn source(status: &Status, model: &ModelInfo) -> Source {
+    model.billing.unwrap_or(status.billing)
+}
+
 fn state_for(cfg: &Config, status: &Status, model: &ModelInfo, now: i64) -> State {
-    match status.billing {
+    match source(status, model) {
         Source::Subscription => {}
         Source::Metered => return State::Metered,
         Source::Unknown => return State::Unknown,
+        // Nothing limits it, and nothing has checked that it answers.
+        Source::Local => return State::QuotaUnknown,
     }
     let Some(quota) = &status.quota else {
         return State::QuotaUnknown;
@@ -278,16 +285,24 @@ fn state_for(cfg: &Config, status: &Status, model: &ModelInfo, now: i64) -> Stat
     }
 }
 
-/// The state of the model with most left; one spent group leaves the rest usable.
+/// The state of the model with most left; one spent group leaves the rest usable. Models
+/// that the account reaches but pays for otherwise do not count.
 pub fn state(cfg: &Config, status: &Status) -> State {
     let now = crate::now();
-    let models = status.models.iter().map(|m| state_for(cfg, status, m, now));
+    let own = status
+        .models
+        .iter()
+        .filter(|m| source(status, m) == status.billing);
+    let models = own.map(|m| state_for(cfg, status, m, now));
     let any = || state_for(cfg, status, &ModelInfo::named(""), now);
     models.min().unwrap_or_else(any)
 }
 
 /// What a caller should know about an admitted run, if anything.
 pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'static str> {
+    if source(status, model) == Source::Local {
+        return Some("runs on a computer of the user's; nothing has checked that it answers");
+    }
     match state_for(cfg, status, model, crate::now()) {
         State::QuotaUnknown => Some("quota unknown, so use beyond the plan cannot be ruled out"),
         State::QuotaStale => Some("the last quota reading is old"),
@@ -296,9 +311,9 @@ pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'stat
 }
 
 /// How a run that no known plan covers is paid for.
-pub fn cost(status: &Status) -> Option<&'static str> {
-    match status.billing {
-        Source::Subscription => None,
+pub fn cost(status: &Status, model: &ModelInfo) -> Option<&'static str> {
+    match source(status, model) {
+        Source::Subscription | Source::Local => None,
         Source::Metered => Some("paid per use"),
         Source::Unknown => Some("possibly paid per use"),
     }
@@ -344,7 +359,12 @@ fn admit_at(
         }
         _ => {}
     }
-    if fallback && status.billing != Source::Subscription && !cfg.billing.allow_paid_fallback {
+    // Nobody bills it, and it has no plan to use up.
+    if source(status, model) == Source::Local {
+        return Ok(());
+    }
+    if fallback && source(status, model) != Source::Subscription && !cfg.billing.allow_paid_fallback
+    {
         return blocked(format!("{id}: paid fallback is off"));
     }
     let overage = status
@@ -390,7 +410,7 @@ fn admit_at(
         ));
     }
     // Last, so that the user is asked only about a run that can then start.
-    if let Some(cost) = cost(status)
+    if let Some(cost) = cost(status, model)
         && cfg.billing.require_paid_confirmation
         && paid != Some(id)
     {
