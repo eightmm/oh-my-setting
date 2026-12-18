@@ -76,6 +76,7 @@ impl Store {
             "remote",
             "bench",
             "memory",
+            "groups",
         ] {
             private_dir(&state.join(dir))?;
         }
@@ -105,6 +106,53 @@ impl Store {
 
     pub fn dir(&self, id: &str) -> PathBuf {
         self.root.join("runs").join(id)
+    }
+
+    /// Like `new_id`, for a group of runs.
+    pub fn new_group_id(&self) -> Result<String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_micros());
+        for serial in 0..1000u32 {
+            let id = format!("g{:x}{:03x}", nanos, (std::process::id() + serial) & 0xfff);
+            if fs::DirBuilder::new()
+                .mode(0o700)
+                .create(self.group_dir(&id))
+                .is_ok()
+            {
+                return Ok(id);
+            }
+        }
+        Err(Failure::new(
+            FailureKind::Unknown,
+            "cannot create a group directory",
+        ))
+    }
+    pub fn group_dir(&self, id: &str) -> PathBuf {
+        self.root.join("groups").join(id)
+    }
+    /// The record of a group, if `id` names one.
+    pub fn group_file(&self, id: &str) -> Result<PathBuf> {
+        let dir = self.group_dir(id);
+        let plain = id.starts_with('g') && id.bytes().all(|b| b.is_ascii_alphanumeric());
+        if plain && dir.is_dir() {
+            Ok(dir.join("group.json"))
+        } else {
+            Err(Failure::invalid(format!("unknown group `{id}`")))
+        }
+    }
+    /// Keeps the groups made last, as `prune` keeps runs.
+    pub fn prune_groups(&self, keep: usize) {
+        let Ok(dirs) = fs::read_dir(self.root.join("groups")) else {
+            return;
+        };
+        let mut ids: Vec<_> = dirs
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .collect();
+        ids.sort_unstable_by(|a, b| b.cmp(a));
+        for id in ids.iter().skip(keep) {
+            let _ = fs::remove_dir_all(self.group_dir(id));
+        }
     }
     pub fn worktree(&self, id: &str) -> PathBuf {
         self.root.join("worktrees").join(id)

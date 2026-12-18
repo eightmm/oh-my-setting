@@ -124,7 +124,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 		label: "OMS changes",
 		description:
 			"What earlier turns changed in files, and agents' patches; find them here, not in Git. No id: the list, newest first. id: its diff and whether undo fits. " +
-			"undo takes one change out and keeps later work (undo again redoes); apply puts a change or an agent's patch (r… id) in. All or nothing; commits and index stay. " +
+			"undo takes one change out and keeps later work (undo again redoes); apply puts a change or an agent's patch (r… id, g… for a batch) in. All or nothing; commits and index stay. " +
 			"Undo or apply only when the user asked; if the change meant is unclear or files may hold the user's own edits, show the diff and ask first.",
 		parameters: Type.Object({
 			id: Type.Optional(Type.String({ description: "From the list" })),
@@ -144,7 +144,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 				const done = await core.call("history.undo", { ...which, session, forward });
 				return text(outcome(done, id, forward), done.entry ? (forward ? "applied" : "undone") : "unchanged", id, done.entry?.id);
 			}
-			const forward = id.startsWith("r");
+			const forward = /^[rg]/.test(id);
 			const shown = await core.call("history.show", which);
 			const trial = shown.total ? await core.call("history.undo", { ...which, forward, dry_run: true }) : undefined;
 			return text([...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"), "shown", id);
@@ -218,7 +218,7 @@ const patch = (run: Run) =>
 	clean(`${run.id} ${who(run)} "${run.task.replace(/\s+/g, " ").slice(0, 100)}": ${run.changed_files.length} files`);
 
 function about(of: Pick<Methods["history.show"][1], "files" | "total" | "left_out">, id: string): string[] {
-	const others = id.startsWith("r") ? [] : of.files.filter((file) => !file.by_tool);
+	const others = /^[rg]/.test(id) ? [] : of.files.filter((file) => !file.by_tool);
 	return [
 		`Files of ${id}: ${of.total ? names(of.files, of.total, MANY) : "none"}`,
 		...(others.length ? [`Changed by a command, or by the user meanwhile: ${names(others, others.length, MANY)}`] : []),

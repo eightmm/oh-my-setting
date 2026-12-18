@@ -1,6 +1,6 @@
 // The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 export const RUN_STATUSES = [
 	"queued",
@@ -107,6 +107,49 @@ export interface Run {
 	};
 	/** What the caller added while it was queued or at work, and how far each got; absent from a core built before they were added, which Pi can keep over /reload. */
 	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
+	/** The group it belongs to. */
+	group?: string | null;
+}
+
+/** Runs one request started: answers each alone (`independent`) or the parts of a change (`batch`). */
+export interface Group {
+	id: string;
+	kind: "independent" | "batch";
+	task: string;
+	session: string | null;
+	status: "running" | "done" | "cancelled" | "interrupted";
+	parts: {
+		label: string;
+		task: string;
+		scope: string[];
+		after: number[];
+		runs: string[];
+		state: "waiting" | "running" | "succeeded" | "failed" | "blocked" | "cancelled";
+		error: Failure | null;
+		outside: string[];
+	}[];
+	/** A batch's parts put together: `patch` only when all fit. */
+	combined: { patch: string | null; parts: string[]; conflicts: string[]; notes: string[] } | null;
+	notes: string[];
+}
+
+/** What sets independent answers apart, worked out from their structure; never a vote. */
+export interface Comparison {
+	answers: { label: string; run: string | null; model: string | null; same_model_as: string | null; same_vendor_as_caller: boolean; evidence: number; tools: number }[];
+	differences: string[];
+	notes: string[];
+}
+
+export interface GroupReport {
+	group: Group;
+	runs: Run[];
+	comparison: Comparison | null;
+}
+
+export interface Part {
+	task: string;
+	scope?: string[];
+	after?: number[];
 }
 
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
@@ -361,6 +404,10 @@ export interface Methods {
 		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
+	"agent.independent": [{ request: RunRequest; accounts: string[] }, GroupReport];
+	"agent.batch": [{ request: RunRequest; tasks: Part[] }, GroupReport];
+	/** `wait` until it ends; `cancel` stops what still runs. */
+	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	/** The notes seen from `cwd`, closest first; `text` has a line for each that fits. */
 	"memory.recall": [{ cwd: string; query?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
 	/** `known`: the same note was kept already. A new note needs scope, kind and source; a correction (`replace`) keeps those it omits. */
@@ -376,6 +423,7 @@ export interface Methods {
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
 	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus } }
-	| { method: "agent.finished"; params: { run: Run } };
+	| { method: "agent.finished"; params: { run: Run } }
+	| { method: "agent.group_finished"; params: GroupReport };
 
 export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);

@@ -10,7 +10,7 @@ import { Core, type CoreOptions, kept as keptNotice } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
 import { jobs, type Told, within } from "./jobs.ts";
-import { AGENT_ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
+import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
 import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
@@ -36,6 +36,8 @@ interface Kept {
 	protocol: number | undefined;
 	live: Map<string, Run>;
 	background: Map<string, Told>;
+	/** Groups whose end is reported by a message. */
+	groups: Set<string>;
 	/** The sessions that took over runs of another one. */
 	owners: Map<string, string>;
 	/** What happened between the two, for the next listener. */
@@ -83,6 +85,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */
 	const background = kept?.background ?? new Map<string, Told>();
+	const groups = kept?.groups ?? new Set<string>();
 	/** Ended runs that wait for others to share their message. */
 	const ready = new Map<string, { run: Run; kind: Told }>();
 	let soon: NodeJS.Timeout | undefined;
@@ -191,6 +194,7 @@ export default function oms(pi: ExtensionAPI): void {
 			else context?.ui.setStatus("oms", format.footer([...live.values()]));
 			return;
 		}
+		if (notice.method === "agent.group_finished") return gone(notice.params);
 		const { run } = notice.params;
 		if (isLive(run)) live.set(run.id, run);
 		else {
@@ -203,6 +207,17 @@ export default function oms(pi: ExtensionAPI): void {
 			hud.touched();
 		}
 		refresh();
+	}
+
+	/** A group whose end a message reports, once. */
+	function gone(report: GroupReport): void {
+		const { group } = report;
+		if (!groups.delete(group.id) || group.status === "cancelled") return;
+		if (group.session !== context?.sessionManager.getSessionId()) {
+			context?.ui.notify(`Group ${group.id} of another session ended. oms_agents result shows it.`, "info");
+			return;
+		}
+		pi.sendMessage({ customType: "oms-result", content: format.group(report), display: true, details: { group } }, { deliverAs: "steer", triggerTurn: true });
 	}
 
 	function fresh(): void {
@@ -347,6 +362,8 @@ export default function oms(pi: ExtensionAPI): void {
 		context?.ui.notify(`${reason}. Its running agents and commands are stopped; the next call starts a new core.`, "warning");
 		// Workers outlive a killed core until the next one finds and stops them.
 		if (live.size) core.call("agent.list", { limit: 1 }).catch(() => {});
+		if (groups.size) context?.ui.notify(`Groups ${[...groups].join(", ")} end without a message; oms_agents result shows what they did.`, "warning");
+		groups.clear();
 		for (const run of live.values()) {
 			const error = { kind: "interrupted", message: "the OMS core stopped" };
 			deliver({ ...run, status: "interrupted", error, finished_at: Date.now() / 1000 });
@@ -376,28 +393,35 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Other coding agents (codex, claude, agy, kiro, pi), in parallel. ask: an opinion. delegate: a subtask. " +
-			"review: the uncommitted diff, or changes since base. verify: test a claim. result: a run's report, transcript or verdict. " +
-			"cancel: stop a run or background command. Workers see only the task and the directory; reports are claims to check. " +
+			"Other coding agents (codex, claude, agy, kiro, pi). ask: an opinion. delegate: a subtask. " +
+			"review: the diff, or changes since base. verify: test a claim. result: a report, transcript or verdict. " +
+			"cancel: stop a run or command. Workers see only the task and the directory; reports are claims to check. " +
 			"Not for small tasks. With background the result arrives as a message; never poll. write returns a patch for oms_changes.",
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String({ description: "Goal, paths, constraints, what to report" })),
 			id: Type.Optional(Type.String({ description: "result, cancel: the run. ask, delegate: follow up on it" })),
-			provider: Type.Optional(
-				Type.String({ description: "Omit to let OMS choose; or an account from oms_status. A paid one only if the user asked" }),
+			provider: Type.Optional(Type.String({ description: "An account from oms_status; paid only if the user asked" })),
+			independent: Type.Optional(
+				Type.Array(Type.String(), { description: "ask, review: accounts that answer alone, compared; only when worth it" }),
+			),
+			tasks: Type.Optional(
+				Type.Array(
+					Type.Object({ task: Type.String(), scope: Type.Optional(Type.Array(Type.String())), after: Type.Optional(Type.Array(Type.Number())) }),
+					{ description: "delegate: parts run in parallel; after: part numbers, from 1" },
+				),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
-			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B to compare with" })),
+			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
-			transcript: Type.Optional(Type.Boolean({ description: "result: output so far, or from offset" })),
+			transcript: Type.Optional(Type.Boolean({ description: "result: the output so far" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
-			check_workspace: Type.Optional(Type.Boolean({ description: "result: compare Git with a recorded verification command" })),
+			check_workspace: Type.Optional(Type.Boolean({ description: "result: compare Git with a recorded command" })),
 		}),
 		executionMode: "parallel",
 		async execute(call, params, signal, onUpdate, ctx) {
@@ -407,8 +431,14 @@ export default function oms(pi: ExtensionAPI): void {
 			signal?.throwIfAborted();
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
+				if (id.startsWith("g")) return gathered(id, action === "cancel" ? { cancel: true } : {});
 				if (action === "cancel") return cancel(id);
 				return result(id, params);
+			}
+			const { independent, tasks } = params;
+			if (independent?.length || tasks?.length) {
+				if (id) throw new Error("independent and tasks start new runs; follow up on one of their runs by its id instead.");
+				return together(ctx, params, signal);
 			}
 			if (!task) throw new Error(`${action} needs task: the goal, paths, constraints and what to report.`);
 			const request = {
@@ -460,6 +490,52 @@ export default function oms(pi: ExtensionAPI): void {
 			return new Text(shown.join("\n") + (lines.length > shown.length ? "\n…" : ""), 0, 0);
 		},
 	});
+
+	/** Several runs from one call: independent answers, or the parts of a batch. */
+	async function together(
+		ctx: ExtensionContext,
+		{ action, task, independent, tasks, provider, model, profile, effort, base: since, timeout_minutes, background: detached }: { action: string; task?: string; independent?: string[]; tasks?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; model?: string; profile?: RunRequest["profile"]; effort?: string; base?: string; timeout_minutes?: number; background?: boolean },
+		signal?: AbortSignal,
+	) {
+		fresh();
+		const request = {
+			...base(ctx),
+			action: action as RunRequest["action"],
+			task: task ?? "",
+			provider,
+			model,
+			effort,
+			profile,
+			base: since,
+			...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
+		};
+		const started = independent?.length
+			? await core.call("agent.independent", { request, accounts: independent })
+			: await core.call("agent.batch", { request: { ...request, mode: "write" }, tasks: tasks ?? [] });
+		const { id } = started.group;
+		for (const run of started.runs) track(run);
+		if (detached) {
+			groups.add(id);
+			// All of it may have been refused at once, before its end could be heard.
+			if (started.group.status !== "running") gone(await core.call("agent.group", { id }));
+			return text(`Started ${id} with ${started.group.parts.length} runs. Go on with other work; all their results arrive as one message.`);
+		}
+		const stop = () => void core.call("agent.group", { id, cancel: true }).catch(() => {});
+		signal?.addEventListener("abort", stop, { once: true });
+		if (signal?.aborted) stop();
+		try {
+			return await gathered(id, { wait: true });
+		} finally {
+			signal?.removeEventListener("abort", stop);
+		}
+	}
+
+	async function gathered(id: string, how: { wait?: boolean; cancel?: boolean }) {
+		const report: GroupReport = await core.call("agent.group", { id, ...how });
+		if (report.group.status !== "running") groups.delete(id);
+		const steps = report.group.combined?.patch ? [{ tool: "oms_changes", args: { id, action: "apply" }, why: "adopt all parts" }] : [];
+		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
+	}
 
 	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent });
 
@@ -713,6 +789,6 @@ export default function oms(pi: ExtensionAPI): void {
 		if (event.reason !== "reload") flush(true);
 		hold();
 		if (event.reason === "quit" || !live.size) return core.close();
-		shelf[KEPT] = { core, protocol: core.protocol, live, background, owners, missed };
+		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, missed };
 	});
 }

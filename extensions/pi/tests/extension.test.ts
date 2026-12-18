@@ -89,12 +89,44 @@ run("a background result arrives once and wakes the agent", async (r) => {
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
 });
 
+run("independent answers come back labelled, with where they differ and no vote", async (r) => {
+	const result = await r.tool("oms_agents", { action: "ask", task: "FAKE=other@claude is it right?", independent: ["codex", "claude"] });
+	const text = body(result);
+	assert.match(text, /^\[g\w+ · independent · 2 answers · done\]\n\nAnswer of codex\n\[r\w+ · ask · codex [^]*\n\nAnswer of claude\n\[r\w+ · ask · claude /);
+	assert.match(text, /Where they differ, by the places their findings name \(no vote; weigh the evidence\):\n- a\.txt:1: severity differs, codex \(high\), claude \(low\)\n- b\.txt:3: named by claude \(high\); not by codex\n/);
+	assert.equal(r.messages.length, 0, "the members send no messages of their own");
+});
+
+run("a background batch arrives as one message and its parts go in together", async (r) => {
+	const tasks = [{ task: "PUT=x" }, { task: "PUT=y", scope: ["y"] }];
+	const started = await r.tool("oms_agents", { action: "delegate", task: "FAKE=put", tasks, background: true });
+	const id = /Started (g\w+) with 2 runs/.exec(body(started))?.[1] ?? "";
+	assert.ok(id, body(started));
+	await until("message", () => r.messages.length > 0);
+	await r.tool("oms_status", {});
+	assert.equal(r.messages.length, 1);
+	assert.match(r.messages[0]?.message.content, new RegExp(`Part 1: succeeded\n[^]*Part 2: succeeded\n[^]*All of 1, 2 fit together: oms_changes apply ${id} adopts them at once`));
+	assert.equal(existsSync(join(r.repo, "x")), false, "nothing is applied before it is asked for");
+	assert.match(body(await r.tool("oms_changes", { id })), /apply would fit/);
+	await r.tool("oms_changes", { id, action: "apply" });
+	assert.ok(existsSync(join(r.repo, "x")) && existsSync(join(r.repo, "y")));
+	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /· done\]/);
+});
+
 run("aborting the call cancels the worker", async (r) => {
 	const abort = new AbortController();
 	const pending = r.tool("oms_agents", { action: "ask", task: "FAKE=hang" }, abort.signal);
 	await until("worker", () => r.calls().length > 0);
 	abort.abort();
 	assert.match(body(await pending), /cancelled/);
+});
+
+run("aborting a call of a group cancels every run of it", async (r) => {
+	const abort = new AbortController();
+	const pending = r.tool("oms_agents", { action: "ask", task: "FAKE=hang", independent: ["codex", "claude"] }, abort.signal);
+	await until("workers", () => r.calls().length > 1);
+	abort.abort();
+	assert.match(body(await pending), /^\[g\w+ · independent · 2 answers · cancelled\][^]*cancelled[^]*cancelled/);
 });
 
 run("a write run returns a patch and leaves the tree alone", async (r) => {

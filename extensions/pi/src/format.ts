@@ -1,7 +1,7 @@
 // Plain text for the model, the footer and non-TUI modes.
 import { randomBytes } from "node:crypto";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { isLive, type Methods, type Provider, type Run } from "./protocol.ts";
+import { type GroupReport, isLive, type Methods, type Provider, type Run } from "./protocol.ts";
 
 /** Worker text is untrusted: no escape sequence of it may reach the terminal. */
 export const clean = (text: string): string =>
@@ -198,4 +198,35 @@ export function footer(live: Run[]): string | undefined {
 	const jobs = live.filter((r) => r.action === "job").length;
 	const count = (n: number, what: string) => (n ? [`${n} ${what}${n > 1 ? "s" : ""}`] : []);
 	return `oms ${[...count(live.length - jobs, "agent"), ...count(jobs, "job")].join(", ")}`;
+}
+
+/** A group for the main model: each answer or part, then what the core found across them. */
+export function group({ group: g, runs, comparison }: GroupReport): string {
+	const byId = new Map(runs.map((run) => [run.id, run]));
+	const out = [`[${g.id} · ${g.kind} · ${g.parts.length} ${g.kind === "batch" ? "parts" : "answers"} · ${g.status}]`];
+	for (const [index, part] of g.parts.entries()) {
+		const run = byId.get(part.runs.at(-1) ?? "");
+		const answer = comparison?.answers[index];
+		const same = answer?.same_model_as ? `, the same model as ${answer.same_model_as}` : "";
+		const tried = part.runs.length > 1 ? `, tried ${part.runs.length} times` : "";
+		const head = g.kind === "batch" ? `Part ${part.label}: ${part.state}${tried}` : `Answer of ${part.label}${same}`;
+		const why = part.error && !run ? `\n${part.error.kind}: ${part.error.message}` : "";
+		const stray = part.outside.length ? `\nChanged outside its scope: ${part.outside.join(", ")}` : "";
+		out.push("", `${head}${why}${stray}`);
+		if (run) out.push(g.kind === "batch" ? line(run) : report(run));
+	}
+	if (comparison) {
+		const differ = comparison.differences.length ? comparison.differences.map((d) => `- ${d}`) : ["- none at the places they name"];
+		out.push("", "Where they differ, by the places their findings name (no vote; weigh the evidence):", ...differ, ...comparison.notes);
+	}
+	const combined = g.combined;
+	if (combined) {
+		const missing = g.parts.filter((p) => !combined.parts.includes(p.label)).map((p) => p.label);
+		const which = missing.length ? `Parts ${combined.parts.join(", ")} (not ${missing.join(", ")})` : `All of ${combined.parts.join(", ")}`;
+		out.push("", combined.patch ? `${which} fit together: oms_changes apply ${g.id} adopts them at once.` : "No combined patch.");
+		out.push(...combined.conflicts.map((c) => `Conflict: ${c}`), ...combined.notes);
+		if (!combined.patch && runs.some((run) => run.patch)) out.push("Single parts can be adopted by their run ids.");
+	}
+	out.push(...g.notes);
+	return clean(out.join("\n"));
 }

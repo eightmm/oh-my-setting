@@ -425,6 +425,9 @@ pub struct RunRecord {
     /// each instruction got.
     #[serde(default)]
     pub instructions: Vec<Instruction>,
+    /// The group of runs it belongs to: answers to compare, or parts of a batch.
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 impl RunRecord {

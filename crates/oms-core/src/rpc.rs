@@ -4,7 +4,7 @@ use crate::{
     PROTOCOL_VERSION, VERSION, bench, cluster, digest, github, machines, memory,
     process::Lines,
     remote,
-    runs::{Manager, Notice},
+    runs::{Manager, Notice, Report, Task},
     store::{PAGE, PART},
     types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
     workspace,
@@ -32,6 +32,9 @@ pub const METHODS: &[&str] = &[
     "agent.cancel",
     "agent.withdraw",
     "agent.verdict",
+    "agent.independent",
+    "agent.batch",
+    "agent.group",
     "job.start",
     "output.digest",
     "workspace.changes",
@@ -137,6 +140,30 @@ struct Id {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Independent {
+    request: RunRequest,
+    accounts: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    request: RunRequest,
+    tasks: Vec<Task>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupAsk {
+    id: String,
+    #[serde(default)]
+    wait: bool,
+    #[serde(default)]
+    cancel: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Withdraw {
     session: String,
     account: Option<String>,
@@ -214,6 +241,19 @@ impl From<Failure> for Fault {
     }
 }
 
+/// A group as clients see it, its runs as `view` shows them.
+fn report(report: &Report) -> Value {
+    let mut group = serde_json::to_value(&report.group).unwrap_or_default();
+    if let Some(map) = group.as_object_mut() {
+        map.remove("owner");
+    }
+    json!({
+        "group": group,
+        "runs": report.runs.iter().map(view).collect::<Vec<_>>(),
+        "comparison": report.comparison,
+    })
+}
+
 /// A run as clients see it: process identities stay inside the core.
 pub fn view(run: &RunRecord) -> Value {
     let mut row = serde_json::to_value(run).unwrap_or_default();
@@ -237,6 +277,7 @@ fn notification(notice: Notice) -> Value {
             json!({"id": id, "activity": activity, "status": status}),
         ),
         Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
+        Notice::GroupFinished { report: done } => ("agent.group_finished", report(&done)),
     };
     json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
@@ -492,6 +533,22 @@ impl Server {
             "agent.verdict" => {
                 let p: Judge = parse(params)?;
                 json!({"run": view(&manager.judge(&p.id, p.verdict)?)})
+            }
+            "agent.independent" => {
+                let p: Independent = parse(params)?;
+                report(&manager.independent(p.request, p.accounts).await?)
+            }
+            "agent.batch" => {
+                let p: Batch = parse(params)?;
+                report(&manager.batch(p.request, p.tasks).await?)
+            }
+            "agent.group" => {
+                let p: GroupAsk = parse(params)?;
+                report(&match (p.cancel, p.wait) {
+                    (true, _) => manager.cancel_group(&p.id)?,
+                    (_, true) => manager.wait_group(&p.id).await?,
+                    _ => manager.group(&p.id)?,
+                })
             }
             "job.start" => {
                 let p: JobRequest = parse(params)?;

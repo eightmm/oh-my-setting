@@ -1,0 +1,1170 @@
+//! Groups of runs that one request starts. Independent answers: one question to
+//! several accounts, each alone, with what sets their reports apart worked out
+//! from their structure, never by counting votes. A batch: parts of one change
+//! that write in parallel, each in its own copy, after the parts it needs, with
+//! their patches put together only where they fit.
+use super::{Manager, Member, Notice, lock};
+use crate::{
+    config::OnExhausted,
+    provider, served,
+    types::*,
+    workspace::{self, Base},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Component, Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::sync::{mpsc, watch};
+
+/// Accounts asked at once; more is rarely worth the plans it uses.
+const MAX_ANSWERS: usize = 5;
+/// Parts of one batch.
+const MAX_PARTS: usize = 12;
+/// Lines of differences, so that a report stays readable.
+const MAX_LINES: usize = 12;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupKind {
+    Independent,
+    Batch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupStatus {
+    Running,
+    Done,
+    Cancelled,
+    /// The core that drove it ended first; its runs were settled on their own.
+    Interrupted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartState {
+    Waiting,
+    Running,
+    Succeeded,
+    Failed,
+    /// A part it needs did not succeed, or their changes do not fit together.
+    Blocked,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Part {
+    /// The account asked, or the part's number from 1.
+    pub label: String,
+    /// A part's own task; empty for an answer, which has the group's.
+    pub task: String,
+    /// Paths a part may change, from the repository's root; empty for any.
+    pub scope: Vec<String>,
+    /// Numbers of the parts it needs.
+    pub after: Vec<usize>,
+    /// Its runs; a part tried again has two.
+    pub runs: Vec<String>,
+    pub state: PartState,
+    /// Why it did not run, or did not succeed.
+    pub error: Option<Failure>,
+    /// Files it changed outside its scope.
+    pub outside: Vec<String>,
+}
+
+/// The parts' patches put together, or why they cannot be.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Combined {
+    /// All of them as one patch, only if every part's fits.
+    pub patch: Option<String>,
+    /// The parts whose patches it holds.
+    pub parts: Vec<String>,
+    /// What keeps them from being applied together.
+    pub conflicts: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Group {
+    pub id: String,
+    pub kind: GroupKind,
+    pub task: String,
+    pub cwd: String,
+    pub session: Option<String>,
+    pub status: GroupStatus,
+    pub created_at: i64,
+    pub finished_at: Option<i64>,
+    pub parts: Vec<Part>,
+    /// The repository of a batch, and the files all its copies start from.
+    pub root: Option<String>,
+    pub base: Option<Base>,
+    pub combined: Option<Combined>,
+    pub notes: Vec<String>,
+    /// The calling model, whose vendor an answer may share.
+    pub main_provider: Option<String>,
+    pub owner: Option<ProcessId>,
+}
+
+/// One answer as the comparison sees it.
+#[derive(Clone, Debug, Serialize)]
+pub struct Answer {
+    pub label: String,
+    pub run: Option<String>,
+    pub model: Option<String>,
+    /// An earlier answer of the same model: the two are one model's view.
+    pub same_model_as: Option<String>,
+    pub same_vendor_as_caller: bool,
+    /// Places it names that exist, and its tool calls.
+    pub evidence: usize,
+    pub tools: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Comparison {
+    pub answers: Vec<Answer>,
+    /// Where their findings differ, place by place.
+    pub differences: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub group: Group,
+    /// Each part's latest run, in the order of the parts.
+    pub runs: Vec<RunRecord>,
+    pub comparison: Option<Comparison>,
+}
+
+/// A part of a batch as the caller gives it.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Task {
+    pub task: String,
+    #[serde(default)]
+    pub scope: Vec<String>,
+    /// Numbers, from 1, of the parts whose changes it builds on.
+    #[serde(default)]
+    pub after: Vec<usize>,
+}
+
+/// Failures that say nothing about a part's task, so it is tried once more.
+fn worth_retry(kind: FailureKind, stop_on_quota: bool) -> bool {
+    use FailureKind::*;
+    match kind {
+        RateLimited | TransportError | ProviderCrashed | MalformedOutput | Interrupted => true,
+        QuotaExhausted => !stop_on_quota,
+        _ => false,
+    }
+}
+
+/// The parts in an order where each comes after those it needs; why not, if
+/// they need each other.
+fn order(tasks: &[Task]) -> Result<Vec<usize>> {
+    let n = tasks.len();
+    for (at, task) in tasks.iter().enumerate() {
+        if let Some(bad) = task
+            .after
+            .iter()
+            .find(|a| **a == 0 || **a > n || **a == at + 1)
+        {
+            return Err(Failure::invalid(format!(
+                "part {} cannot come after part {bad}: name other parts by their number, 1 to {n}",
+                at + 1
+            )));
+        }
+    }
+    let mut done: Vec<usize> = Vec::new();
+    while done.len() < n {
+        let ready = (0..n).find(|at| {
+            !done.contains(at) && tasks[*at].after.iter().all(|a| done.contains(&(a - 1)))
+        });
+        match ready {
+            Some(at) => done.push(at),
+            None => {
+                let stuck: Vec<_> = (0..n)
+                    .filter(|a| !done.contains(a))
+                    .map(|a| a + 1)
+                    .collect();
+                return Err(Failure::invalid(format!(
+                    "parts {stuck:?} wait for each other; make the order of `after` one way"
+                )));
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// Whether part `a` builds on part `b`, directly or through others.
+fn needs(parts: &[Part], a: usize, b: usize) -> bool {
+    let mut todo = parts[a].after.clone();
+    let mut seen = BTreeSet::new();
+    while let Some(next) = todo.pop() {
+        if next - 1 == b {
+            return true;
+        }
+        if seen.insert(next) {
+            todo.extend(parts[next - 1].after.iter().copied());
+        }
+    }
+    false
+}
+
+/// A scope entry from where the caller is to the repository's root; None if it
+/// leaves the repository.
+fn scoped(entry: &str, inner: &Path) -> Option<String> {
+    let mut out = inner.to_path_buf();
+    for part in Path::new(entry.trim()).components() {
+        match part {
+            Component::Normal(name) => out.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if out.pop() => {}
+            _ => return None,
+        }
+    }
+    let text = out.to_string_lossy().into_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+fn within(path: &str, scope: &[String]) -> bool {
+    scope.is_empty()
+        || scope.iter().any(|s| {
+            path == s
+                || path
+                    .strip_prefix(s.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        })
+}
+
+/// Paths of `M<TAB>path` and `R100<TAB>old<TAB>new` rows.
+fn paths(changed: &[String]) -> BTreeSet<String> {
+    let names = changed.iter().flat_map(|row| row.split('\t').skip(1));
+    names
+        .map(|n| workspace::unquote(n).to_string_lossy().into_owned())
+        .collect()
+}
+
+fn listed(items: &[String]) -> String {
+    let shown: Vec<_> = items.iter().take(6).map(String::as_str).collect();
+    let more = items.len() - shown.len();
+    shown.join(", ")
+        + &if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+}
+
+/// What a finding is about: a `path:line`, or a path, as its text begins.
+fn place(text: &str) -> Option<String> {
+    if let Some(found) = super::PLACE.find(text) {
+        return Some(found.as_str().to_string());
+    }
+    let word = text
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| "`*:,".contains(c));
+    (word.contains('/') || word.contains('.') && word.len() > 2).then(|| word.to_string())
+}
+
+/// What sets the answers apart, from their structure: the findings each names
+/// and how severe, whether two came from one model, what each rests on. It never
+/// says which is right, and counts no votes.
+pub fn compare(parts: &[Part], runs: &[Option<&RunRecord>], main: Option<&str>) -> Comparison {
+    let mut out = Comparison::default();
+    let caller = main.and_then(provider::vendor);
+    for (part, run) in parts.iter().zip(runs) {
+        let model = run.and_then(|r| r.served_model.clone().or(r.model.clone()));
+        let key = model.as_deref().map(served::normalize);
+        let same = out
+            .answers
+            .iter()
+            .zip(runs)
+            .find(|(a, _)| key.is_some() && a.model.as_deref().map(served::normalize) == key);
+        out.answers.push(Answer {
+            label: part.label.clone(),
+            run: run.map(|r| r.id.clone()),
+            same_model_as: same.map(|(a, _)| a.label.clone()),
+            // By the model's name, or else by the CLI that ran it.
+            same_vendor_as_caller: caller.is_some()
+                && caller
+                    == model.as_deref().and_then(provider::vendor).or_else(|| {
+                        run.and_then(|r| r.provider.as_deref())
+                            .and_then(provider::vendor)
+                    }),
+            model,
+            evidence: run.map_or(0, |r| r.evidence.len()),
+            tools: run.map_or(0, |r| r.tools),
+        });
+    }
+    let answered: Vec<(&str, &RunRecord)> = parts
+        .iter()
+        .zip(runs)
+        .filter_map(|(p, r)| {
+            r.filter(|r| r.status == RunStatus::Succeeded)
+                .map(|r| (&*p.label, r))
+        })
+        .collect();
+    for answer in &out.answers {
+        if let Some(first) = &answer.same_model_as {
+            out.notes.push(format!(
+                "{} and {first} are the same model: where they agree, that is one model's view twice",
+                answer.label
+            ));
+        }
+    }
+    for (label, run) in &answered {
+        if run.tools == 0 {
+            out.notes.push(format!(
+                "{label} used no tool: its answer rests on the question alone"
+            ));
+        }
+    }
+    if answered.len() < 2 {
+        out.notes
+            .push("Fewer than two answers came back, so there is nothing to compare.".into());
+        return out;
+    }
+    // Place, then who names it and how severe.
+    let mut named: BTreeMap<String, Vec<(&str, &str)>> = BTreeMap::new();
+    let mut loose = Vec::new();
+    for (label, run) in &answered {
+        let mut mine = BTreeSet::new();
+        for finding in &run.findings {
+            match place(&finding.text) {
+                Some(at) if mine.insert(at.clone()) => {
+                    named
+                        .entry(at)
+                        .or_default()
+                        .push((label, &finding.severity));
+                }
+                Some(_) => {}
+                None => loose.push(*label),
+            }
+        }
+    }
+    if named.is_empty() {
+        out.notes.push(
+            "No answer listed findings at places in the code, so nothing structured can be compared: \
+             read their conclusions side by side."
+                .into(),
+        );
+        return out;
+    }
+    let all: Vec<&str> = answered.iter().map(|(label, _)| *label).collect();
+    for (at, holders) in &named {
+        let who = |l: &&str| holders.iter().any(|(h, _)| h == l);
+        let missing: Vec<&str> = all.iter().filter(|l| !who(l)).copied().collect();
+        let said: Vec<String> = holders.iter().map(|(l, s)| format!("{l} ({s})")).collect();
+        let line = if !missing.is_empty() {
+            format!(
+                "{at}: named by {}; not by {}",
+                said.join(", "),
+                missing.join(", ")
+            )
+        } else if holders.iter().any(|(_, s)| *s != holders[0].1) {
+            format!("{at}: severity differs, {}", said.join(", "))
+        } else {
+            continue;
+        };
+        out.differences.push(line);
+    }
+    let shown = out.differences.len().min(MAX_LINES);
+    if out.differences.len() > shown {
+        let more = out.differences.len() - shown;
+        out.differences.truncate(shown);
+        out.differences
+            .push(format!("and {more} more places; read the reports"));
+    }
+    loose.dedup();
+    for label in loose {
+        out.notes.push(format!(
+            "{label} has findings without a place, which are not compared"
+        ));
+    }
+    out
+}
+
+impl Manager {
+    fn save_group(&self, group: &Group) -> Result<()> {
+        let text = serde_json::to_vec_pretty(group)
+            .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
+        let file = self.store.group_dir(&group.id).join("group.json");
+        crate::store::write_atomic(&file, &text)
+    }
+
+    fn load_group(&self, id: &str) -> Result<Group> {
+        let text = std::fs::read(self.store.group_file(id)?)?;
+        serde_json::from_slice(&text)
+            .map_err(|e| Failure::new(FailureKind::Unknown, format!("group {id}: {e}")))
+    }
+
+    fn new_group(&self, kind: GroupKind, req: &RunRequest, parts: Vec<Part>) -> Result<Group> {
+        Ok(Group {
+            id: self.store.new_group_id()?,
+            kind,
+            task: crate::scrub::redact(req.task.trim()).into_owned(),
+            cwd: req.cwd.clone(),
+            session: req.session.clone(),
+            status: GroupStatus::Running,
+            created_at: crate::now(),
+            finished_at: None,
+            parts,
+            root: None,
+            base: None,
+            combined: None,
+            notes: Vec::new(),
+            main_provider: req.main_provider.clone(),
+            owner: self.me.clone(),
+        })
+    }
+
+    /// Checks what every run of a group needs before any starts.
+    fn admit_group(&self, req: &mut RunRequest) -> Result<()> {
+        if req.continue_run.is_some() {
+            return Err(Failure::invalid(
+                "a group starts new runs; follow up on one of its runs instead",
+            ));
+        }
+        let cwd = std::fs::canonicalize(&req.cwd)
+            .ok()
+            .filter(|p| p.is_dir())
+            .ok_or_else(|| Failure::invalid(format!("not a directory: {}", req.cwd)))?;
+        req.cwd = cwd.display().to_string();
+        Ok(())
+    }
+
+    /// Asks each of `accounts` the same question, each alone, and compares the
+    /// answers once all have ended. An account that cannot run is reported and
+    /// never replaced by another: that would be a call nobody asked for.
+    pub async fn independent(
+        self: &Arc<Self>,
+        mut req: RunRequest,
+        accounts: Vec<String>,
+    ) -> Result<Report> {
+        if !matches!(req.action, Action::Ask | Action::Review) || req.mode() != Mode::ReadOnly {
+            return Err(Failure::invalid(
+                "independent answers are read-only asks or reviews",
+            ));
+        }
+        if accounts.len() < 2 || accounts.len() > MAX_ANSWERS {
+            return Err(Failure::invalid(format!(
+                "name 2 to {MAX_ANSWERS} accounts; one is a plain ask"
+            )));
+        }
+        if req.model.is_some() {
+            return Err(Failure::invalid(
+                "a group names accounts only: each uses the model OMS picks for it",
+            ));
+        }
+        self.admit_group(&mut req)?;
+        for id in &accounts {
+            self.cfg.login(id)?;
+        }
+        // The same account twice is told apart by its turn.
+        let part = |(at, id): (usize, &String)| Part {
+            label: match accounts[..at].iter().filter(|a| *a == id).count() {
+                0 => id.clone(),
+                n => format!("{id} #{}", n + 1),
+            },
+            task: String::new(),
+            scope: Vec::new(),
+            after: Vec::new(),
+            runs: Vec::new(),
+            state: PartState::Waiting,
+            error: None,
+            outside: Vec::new(),
+        };
+        let mut group = self.new_group(
+            GroupKind::Independent,
+            &req,
+            accounts.iter().enumerate().map(part).collect(),
+        )?;
+        self.save_group(&group)?;
+        for (at, account) in accounts.iter().enumerate() {
+            let mut one = req.clone();
+            one.provider = Some(account.clone());
+            let member = Member {
+                group: group.id.clone(),
+                salt: at.to_string(),
+                from: None,
+            };
+            let part = &mut group.parts[at];
+            match self.start_in(one, Some(member)).await {
+                Ok(started) => {
+                    part.runs.push(started.run.id);
+                    part.state = PartState::Running;
+                }
+                Err(e) => {
+                    part.state = PartState::Failed;
+                    part.error = Some(e);
+                }
+            }
+        }
+        self.save_group(&group)?;
+        let (me, id) = (self.clone(), group.id.clone());
+        let (stop, stopped) = watch::channel(false);
+        lock(&self.groups).insert(id.clone(), stop);
+        tokio::spawn(async move { me.answers(group, stopped).await });
+        self.group(&id)
+    }
+
+    async fn answers(self: Arc<Self>, mut group: Group, _stopped: watch::Receiver<bool>) {
+        let ids: Vec<_> = group
+            .parts
+            .iter()
+            .filter_map(|p| p.runs.last().cloned())
+            .collect();
+        // Cancelling the group cancels each run, so waiting for them is enough.
+        super::together(ids.iter().map(|id| self.wait(id))).await;
+        let mut cancelled = false;
+        for part in &mut group.parts {
+            let Some(run) = part.runs.last().and_then(|id| self.get(id).ok()) else {
+                continue;
+            };
+            part.state = match run.status {
+                RunStatus::Succeeded => PartState::Succeeded,
+                RunStatus::Cancelled => PartState::Cancelled,
+                _ => PartState::Failed,
+            };
+            cancelled |= run.status == RunStatus::Cancelled;
+            part.error = run.error;
+        }
+        self.end_group(group, cancelled).await;
+    }
+
+    async fn end_group(&self, mut group: Group, cancelled: bool) {
+        group.status = if cancelled {
+            GroupStatus::Cancelled
+        } else {
+            GroupStatus::Done
+        };
+        group.finished_at = Some(crate::now());
+        if let Err(e) = self.save_group(&group) {
+            eprintln!("oms-v2: cannot save group {}: {e}", group.id);
+        }
+        lock(&self.groups).remove(&group.id);
+        self.store.prune_groups(self.cfg.limits.keep_runs);
+        if let (Some(tx), Ok(report)) = (&self.notices, self.group(&group.id)) {
+            let _ = tx
+                .send(Notice::GroupFinished {
+                    report: Box::new(report),
+                })
+                .await;
+        }
+    }
+
+    /// Starts the parts of one change, each in its own copy of the same files,
+    /// as places among the workers free up; a part waits for those it needs and
+    /// starts from their changes.
+    pub async fn batch(self: &Arc<Self>, mut req: RunRequest, tasks: Vec<Task>) -> Result<Report> {
+        if req.action != Action::Delegate || req.mode == Some(Mode::ReadOnly) {
+            return Err(Failure::invalid(
+                "a batch is a delegated change: its parts write",
+            ));
+        }
+        if req.base.is_some() {
+            return Err(Failure::invalid("`base` belongs to a review"));
+        }
+        req.mode = Some(Mode::Write);
+        if tasks.len() < 2 || tasks.len() > MAX_PARTS {
+            return Err(Failure::invalid(format!(
+                "a batch has 2 to {MAX_PARTS} parts; one part is a plain delegate"
+            )));
+        }
+        if let Some(at) = tasks
+            .iter()
+            .position(|t| t.task.trim().is_empty() || t.task.len() > super::MAX_TASK)
+        {
+            return Err(Failure::invalid(format!(
+                "part {} needs a task of at most 256 KiB",
+                at + 1
+            )));
+        }
+        let order = order(&tasks)?;
+        self.admit_group(&mut req)?;
+        if self.depth >= self.cfg.limits.max_nested_depth {
+            return Err(Failure::new(
+                FailureKind::LimitReached,
+                "workers may not start further workers (max_nested_depth)",
+            ));
+        }
+        let cwd = PathBuf::from(&req.cwd);
+        let repo = workspace::root(&cwd).await.ok_or_else(|| {
+            Failure::invalid("a batch needs a git repository to isolate its parts in")
+        })?;
+        let inner = cwd
+            .strip_prefix(&repo)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let mut parts = Vec::new();
+        for (at, task) in tasks.iter().enumerate() {
+            let mut scope = Vec::new();
+            for entry in &task.scope {
+                scope.push(scoped(entry, &inner).ok_or_else(|| {
+                    Failure::invalid(format!(
+                        "part {}: `{entry}` is not a path in the repository",
+                        at + 1
+                    ))
+                })?);
+            }
+            parts.push(Part {
+                label: (at + 1).to_string(),
+                task: crate::scrub::redact(task.task.trim()).into_owned(),
+                scope,
+                after: task.after.clone(),
+                runs: Vec::new(),
+                state: PartState::Waiting,
+                error: None,
+                outside: Vec::new(),
+            });
+        }
+        let mut group = self.new_group(GroupKind::Batch, &req, parts)?;
+        let index = self.store.group_dir(&group.id).join("index");
+        let (repo, base) = Base::take(&cwd, &index).await?;
+        group.root = Some(repo.display().to_string());
+        if !base.skipped.is_empty() {
+            group.notes.push(format!(
+                "not copied for the workers: {}",
+                listed(&base.skipped)
+            ));
+        }
+        group.base = Some(base);
+        // Parts that do not build on each other but may change the same files.
+        let open: Vec<String> = group
+            .parts
+            .iter()
+            .filter(|p| p.scope.is_empty())
+            .map(|p| p.label.clone())
+            .collect();
+        if !open.is_empty() && group.parts.len() > 1 {
+            group.notes.push(format!(
+                "parts without a scope ({}) may change any file; all patches are checked against each other",
+                open.join(", ")
+            ));
+        }
+        for a in 0..group.parts.len() {
+            for b in a + 1..group.parts.len() {
+                let (pa, pb) = (&group.parts[a], &group.parts[b]);
+                let shared = !pa.scope.is_empty()
+                    && !pb.scope.is_empty()
+                    && (pa.scope.iter().any(|s| within(s, &pb.scope))
+                        || pb.scope.iter().any(|s| within(s, &pa.scope)));
+                if shared && !needs(&group.parts, a, b) && !needs(&group.parts, b, a) {
+                    group.notes.push(format!(
+                        "the scopes of parts {} and {} overlap",
+                        pa.label, pb.label
+                    ));
+                }
+            }
+        }
+        self.save_group(&group)?;
+        let (me, id) = (self.clone(), group.id.clone());
+        let (stop, stopped) = watch::channel(false);
+        lock(&self.groups).insert(id.clone(), stop);
+        tokio::spawn(async move { me.drive_batch(group, req, order, stopped).await });
+        self.group(&id)
+    }
+
+    async fn drive_batch(
+        self: Arc<Self>,
+        mut group: Group,
+        req: RunRequest,
+        order: Vec<usize>,
+        mut stopped: watch::Receiver<bool>,
+    ) {
+        let (done, mut ended) = mpsc::channel::<usize>(MAX_PARTS * 2);
+        let stop_on_quota = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
+        let mut cancelled = false;
+        loop {
+            cancelled |=
+                *stopped.borrow() || self.store.group_dir(&group.id).join("cancel").exists();
+            if cancelled {
+                for part in &mut group.parts {
+                    match part.state {
+                        PartState::Running => {
+                            if let Some(id) = part.runs.last() {
+                                let _ = self.cancel(id);
+                            }
+                        }
+                        PartState::Waiting => part.state = PartState::Cancelled,
+                        _ => {}
+                    }
+                }
+            }
+            for &at in &order {
+                if cancelled || group.parts[at].state != PartState::Waiting {
+                    continue;
+                }
+                let after = group.parts[at].after.clone();
+                let states: Vec<_> = after.iter().map(|a| group.parts[a - 1].state).collect();
+                if let Some(pos) = states.iter().position(|s| {
+                    matches!(
+                        s,
+                        PartState::Failed | PartState::Blocked | PartState::Cancelled
+                    )
+                }) {
+                    let text = format!("part {} that it builds on did not succeed", after[pos]);
+                    group.parts[at].state = PartState::Blocked;
+                    group.parts[at].error = Some(Failure::invalid(text));
+                    continue;
+                }
+                if states.iter().any(|s| *s != PartState::Succeeded) {
+                    continue;
+                }
+                self.start_part(&mut group, &req, &order, at, &done).await;
+            }
+            let _ = self.save_group(&group);
+            if !group.parts.iter().any(|p| p.state == PartState::Running) {
+                break;
+            }
+            let at = tokio::select! {
+                at = ended.recv() => at,
+                _ = stopped.changed() => None,
+                _ = tokio::time::sleep(Duration::from_secs(1)) => None,
+            };
+            let Some(at) = at else { continue };
+            let Some(run) = group.parts[at].runs.last().and_then(|id| self.get(id).ok()) else {
+                continue;
+            };
+            let part = &mut group.parts[at];
+            if run.status == RunStatus::Succeeded {
+                part.state = PartState::Succeeded;
+                part.outside = paths(&run.changed_files)
+                    .into_iter()
+                    .filter(|p| !within(p, &part.scope))
+                    .collect();
+                continue;
+            }
+            let kind = run.error.as_ref().map_or(FailureKind::Unknown, |e| e.kind);
+            let again = !cancelled
+                && part.runs.len() < 2
+                && run.changed_files.is_empty()
+                && run.kept.is_none()
+                && worth_retry(kind, stop_on_quota);
+            part.error = run.error;
+            part.state = match run.status {
+                _ if again => PartState::Waiting,
+                RunStatus::Cancelled => PartState::Cancelled,
+                _ => PartState::Failed,
+            };
+        }
+        if !cancelled {
+            group.combined = Some(self.combine(&group, &order).await);
+        }
+        self.end_group(group, cancelled).await;
+    }
+
+    async fn start_part(
+        self: &Arc<Self>,
+        group: &mut Group,
+        req: &RunRequest,
+        order: &[usize],
+        at: usize,
+        done: &mpsc::Sender<usize>,
+    ) {
+        let total = group.parts.len();
+        let part = &group.parts[at];
+        let mut from = group.base.clone();
+        let needed: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|b| needs(&group.parts, at, *b))
+            .collect();
+        let mut prompt = String::new();
+        if !req.task.trim().is_empty() {
+            prompt.push_str(&format!("The whole change: {}\n\n", req.task.trim()));
+        }
+        prompt.push_str(&format!(
+            "Your part, {} of {total}, while other workers do the other parts at the same time:\n\n{}",
+            part.label, part.task
+        ));
+        if !part.scope.is_empty() {
+            prompt.push_str(&format!(
+                "\n\nChange only these paths, from the repository's root: {}. The other parts change the rest.",
+                part.scope.join(", ")
+            ));
+        }
+        if !needed.is_empty() {
+            // Its copy starts from the changes of the parts it builds on.
+            let patches: Vec<PathBuf> = needed
+                .iter()
+                .filter_map(|b| group.parts[*b].runs.last())
+                .filter_map(|id| self.get(id).ok()?.patch.map(PathBuf::from))
+                .collect();
+            let refs: Vec<&Path> = patches.iter().map(PathBuf::as_path).collect();
+            let dir = self.store.group_dir(&group.id);
+            let out = dir.join(format!("start-{}.patch", part.label));
+            let (Some(base), Some(root)) = (&group.base, &group.root) else {
+                return;
+            };
+            match base
+                .stack(Path::new(root), &refs, &dir.join("index"), &out)
+                .await
+            {
+                Ok((stacked, misfits)) if misfits.iter().all(Option::is_none) => {
+                    from = Some(stacked)
+                }
+                Ok(_) | Err(_) => {
+                    let names: Vec<_> = needed.iter().map(|b| (b + 1).to_string()).collect();
+                    let text = format!(
+                        "the changes of parts {} do not fit together",
+                        names.join(", ")
+                    );
+                    group.parts[at].state = PartState::Blocked;
+                    group.parts[at].error = Some(Failure::invalid(text));
+                    return;
+                }
+            }
+            let names: Vec<_> = needed.iter().map(|b| (b + 1).to_string()).collect();
+            prompt.push_str(&format!(
+                "\n\nYour copy already has the changes of parts {}.",
+                names.join(", ")
+            ));
+        }
+        let part = &mut group.parts[at];
+        let mut one = req.clone();
+        one.task = prompt;
+        let member = Member {
+            group: group.id.clone(),
+            salt: format!("{at}.{}", part.runs.len()),
+            from,
+        };
+        match self.start_in(one, Some(member)).await {
+            Ok(started) => {
+                let id = started.run.id;
+                part.runs.push(id.clone());
+                part.state = PartState::Running;
+                part.error = None;
+                let (me, done) = (self.clone(), done.clone());
+                tokio::spawn(async move {
+                    let _ = me.wait(&id).await;
+                    let _ = done.send(at).await;
+                });
+            }
+            Err(e) => {
+                part.state = PartState::Failed;
+                part.error = Some(e);
+            }
+        }
+    }
+
+    /// Puts the patches of the parts that succeeded on the batch's files, in the
+    /// order of their needs. Only if every one fits is there a patch of all.
+    async fn combine(&self, group: &Group, order: &[usize]) -> Combined {
+        let mut out = Combined::default();
+        let (Some(base), Some(root)) = (&group.base, &group.root) else {
+            return out;
+        };
+        let mut taken: Vec<(usize, PathBuf, BTreeSet<String>)> = Vec::new();
+        for &at in order {
+            let part = &group.parts[at];
+            match part.state {
+                PartState::Succeeded => {}
+                PartState::Failed | PartState::Blocked | PartState::Cancelled => {
+                    out.notes.push(
+                        format!("part {} is not in it: {:?}", part.label, part.state)
+                            .to_lowercase(),
+                    );
+                    continue;
+                }
+                _ => continue,
+            }
+            let Some(run) = part.runs.last().and_then(|id| self.get(id).ok()) else {
+                continue;
+            };
+            if !part.outside.is_empty() {
+                out.conflicts.push(format!(
+                    "part {} changed files outside its scope: {}",
+                    part.label,
+                    listed(&part.outside)
+                ));
+                continue;
+            }
+            match run.patch {
+                Some(patch) => taken.push((at, PathBuf::from(patch), paths(&run.changed_files))),
+                None => out
+                    .notes
+                    .push(format!("part {} changed no file", part.label)),
+            }
+        }
+        let refs: Vec<&Path> = taken.iter().map(|(_, p, _)| p.as_path()).collect();
+        let dir = self.store.group_dir(&group.id);
+        let file = dir.join("combined.patch");
+        let stacked = base
+            .stack(Path::new(root), &refs, &dir.join("index"), &file)
+            .await;
+        let misfits = match stacked {
+            Ok((_, misfits)) => misfits,
+            Err(e) => {
+                out.conflicts.push(format!(
+                    "the patches could not be put together: {}",
+                    e.message
+                ));
+                return out;
+            }
+        };
+        for (n, ((at, _, files), misfit)) in taken.iter().zip(&misfits).enumerate() {
+            let label = &group.parts[*at].label;
+            let earlier: Vec<String> = taken[..n]
+                .iter()
+                .filter(|(b, _, theirs)| {
+                    !needs(&group.parts, *at, *b) && !files.is_disjoint(theirs)
+                })
+                .map(|(b, _, theirs)| {
+                    let both: Vec<String> = files.intersection(theirs).cloned().collect();
+                    format!("part {} ({})", group.parts[*b].label, listed(&both))
+                })
+                .collect();
+            match misfit {
+                Some(_) => out.conflicts.push(format!(
+                    "part {label} does not fit with {}",
+                    if earlier.is_empty() {
+                        "the parts before it".into()
+                    } else {
+                        earlier.join(", ")
+                    }
+                )),
+                None => {
+                    out.parts.push(label.clone());
+                    if !earlier.is_empty() {
+                        out.notes.push(format!(
+                            "part {label} and {} change the same files; their changes fit together",
+                            earlier.join(", ")
+                        ));
+                    }
+                }
+            }
+        }
+        if out.conflicts.is_empty() && file.exists() {
+            out.patch = Some(file.display().to_string());
+        } else {
+            let _ = std::fs::remove_file(&file);
+        }
+        out
+    }
+
+    /// A group with its runs as they are now, and for answers their comparison
+    /// once all have ended.
+    pub fn group(&self, id: &str) -> Result<Report> {
+        let mut group = self.load_group(id)?;
+        let driven = lock(&self.groups).contains_key(id);
+        if group.status == GroupStatus::Running
+            && !driven
+            && !group.owner.as_ref().is_some_and(crate::process::is_alive)
+        {
+            group.status = GroupStatus::Interrupted;
+            group.finished_at = Some(crate::now());
+            self.save_group(&group)?;
+        }
+        let runs: Vec<Option<RunRecord>> = group
+            .parts
+            .iter()
+            .map(|p| p.runs.last().and_then(|id| self.get(id).ok()))
+            .collect();
+        let comparison = (group.kind == GroupKind::Independent
+            && group.status != GroupStatus::Running)
+            .then(|| {
+                let refs: Vec<Option<&RunRecord>> = runs.iter().map(Option::as_ref).collect();
+                compare(&group.parts, &refs, group.main_provider.as_deref())
+            });
+        Ok(Report {
+            group,
+            runs: runs.into_iter().flatten().collect(),
+            comparison,
+        })
+    }
+
+    /// Waits until the group has ended.
+    pub async fn wait_group(&self, id: &str) -> Result<Report> {
+        loop {
+            let report = self.group(id)?;
+            if report.group.status != GroupStatus::Running {
+                return Ok(report);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
+    /// Stops what still runs of a group, also one driven by another core.
+    pub fn cancel_group(&self, id: &str) -> Result<Report> {
+        let group = self.load_group(id)?;
+        if group.status == GroupStatus::Running {
+            std::fs::write(self.store.group_dir(id).join("cancel"), "")?;
+            if let Some(stop) = lock(&self.groups).get(id) {
+                stop.send_replace(true);
+            }
+            for run in group.parts.iter().filter_map(|p| p.runs.last()) {
+                let _ = self.cancel(run);
+            }
+        }
+        self.group(id)
+    }
+
+    /// The step behind a batch's combined patch, for `history`.
+    pub(crate) fn combined(&self, id: &str) -> Result<(String, String, PathBuf)> {
+        let group = self.load_group(id)?;
+        let combined = group.combined.clone().unwrap_or_default();
+        let (Some(base), Some(patch)) = (group.base, combined.patch) else {
+            let why = match (group.status, combined.conflicts.is_empty()) {
+                (GroupStatus::Running, _) => "it is still at work".to_string(),
+                (_, false) => format!(
+                    "its parts do not fit together: {}. Apply single parts by their run ids",
+                    combined.conflicts.join("; ")
+                ),
+                _ => "it has no change to apply".to_string(),
+            };
+            return Err(Failure::invalid(format!(
+                "group {id} has no combined patch: {why}"
+            )));
+        };
+        Ok((group.task, base.commit, PathBuf::from(patch)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(after: &[usize]) -> Task {
+        Task {
+            task: "x".into(),
+            scope: Vec::new(),
+            after: after.to_vec(),
+        }
+    }
+
+    #[test]
+    fn parts_run_after_those_they_need_and_a_cycle_is_refused() {
+        assert_eq!(
+            order(&[task(&[2]), task(&[]), task(&[1, 2])]).unwrap(),
+            [1, 0, 2]
+        );
+        let cycle = order(&[task(&[2]), task(&[1])]).unwrap_err();
+        assert!(cycle.message.contains("wait for each other"), "{cycle}");
+        assert!(
+            order(&[task(&[1])]).is_err(),
+            "a part needs no part of its own"
+        );
+        assert!(order(&[task(&[3]), task(&[])]).is_err());
+    }
+
+    #[test]
+    fn a_scope_is_a_path_in_the_repository() {
+        let inner = Path::new("app");
+        assert_eq!(scoped("src/", inner).unwrap(), "app/src");
+        assert_eq!(scoped("../lib", inner).unwrap(), "lib");
+        assert!(scoped("../../etc", inner).is_none());
+        assert!(scoped("/etc", inner).is_none());
+        assert!(within("app/src/a.rs", &["app/src".into()]));
+        assert!(!within("app/srcs/a.rs", &["app/src".into()]));
+        assert!(within("anything", &[]));
+    }
+
+    fn id_provider(id: &str) -> &'static str {
+        match id {
+            "r1" => "codex",
+            "r2" => "pi",
+            _ => "claude",
+        }
+    }
+
+    fn answer(id: &str, model: &str, findings: &[(&str, &str)], tools: usize) -> RunRecord {
+        let mut run: RunRecord = serde_json::from_value(serde_json::json!({
+            "id": id, "action": "ask", "mode": "read_only", "task": "q", "cwd": "/", "session": null,
+            "provider": id_provider(id), "model": model, "served_model": null, "effort": null, "status": "succeeded",
+            "created_at": 0, "started_at": null, "finished_at": null, "activity": null, "summary": "",
+            "findings": [], "evidence": [], "changed_files": [], "patch": null, "error": null, "usage": null,
+            "route": [], "attempts": [], "provider_session": null, "verdict": null, "owner": null, "child": null
+        }))
+        .unwrap();
+        run.findings = findings
+            .iter()
+            .map(|(severity, text)| Finding {
+                severity: (*severity).into(),
+                text: (*text).into(),
+            })
+            .collect();
+        run.tools = tools;
+        run
+    }
+
+    fn parts(labels: &[&str]) -> Vec<Part> {
+        labels
+            .iter()
+            .map(|l| Part {
+                label: (*l).into(),
+                task: String::new(),
+                scope: Vec::new(),
+                after: Vec::new(),
+                runs: Vec::new(),
+                state: PartState::Succeeded,
+                error: None,
+                outside: Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn answers_are_set_apart_by_place_and_severity_and_by_model_never_by_votes() {
+        let a = answer(
+            "r1",
+            "gpt-9-astra",
+            &[("high", "a.rs:1 wrong"), ("low", "b.rs:2 slow")],
+            3,
+        );
+        let b = answer(
+            "r2",
+            "openai-codex/gpt-9-astra",
+            &[("low", "a.rs:1 maybe")],
+            2,
+        );
+        let c = answer("r3", "sonnet", &[("high", "a.rs:1 wrong")], 0);
+        let found = compare(
+            &parts(&["codex", "pi", "claude"]),
+            &[Some(&a), Some(&b), Some(&c)],
+            Some("anthropic/x"),
+        );
+        assert_eq!(
+            found.differences,
+            [
+                "a.rs:1: severity differs, codex (high), pi (low), claude (high)",
+                "b.rs:2: named by codex (low); not by pi, claude"
+            ]
+        );
+        assert_eq!(found.answers[1].same_model_as.as_deref(), Some("codex"));
+        assert!(found.answers[2].same_vendor_as_caller && !found.answers[0].same_vendor_as_caller);
+        let notes = found.notes.join("\n");
+        assert!(notes.contains("pi and codex are the same model"), "{notes}");
+        assert!(notes.contains("claude used no tool"), "{notes}");
+        // Nothing reads as a vote.
+        let all = format!("{found:?}");
+        assert!(
+            !all.contains("most") && !all.contains("majority") && !all.contains("2 of"),
+            "{all}"
+        );
+    }
+
+    #[test]
+    fn answers_without_findings_at_places_are_not_called_agreeing() {
+        let a = answer("r1", "gpt-9-astra", &[], 1);
+        let b = answer("r2", "sonnet", &[], 1);
+        let found = compare(&parts(&["codex", "claude"]), &[Some(&a), Some(&b)], None);
+        assert!(found.differences.is_empty());
+        assert!(
+            found
+                .notes
+                .iter()
+                .any(|n| n.contains("nothing structured can be compared")),
+            "{:?}",
+            found.notes
+        );
+        let lone = compare(&parts(&["codex", "claude"]), &[Some(&a), None], None);
+        assert!(
+            lone.notes
+                .iter()
+                .any(|n| n.contains("Fewer than two answers"))
+        );
+    }
+}

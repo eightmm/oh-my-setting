@@ -1065,7 +1065,7 @@ fn a_broken_config_is_an_error_everywhere() {
     );
     let mut c = rig.serve_raw();
     let error = c
-        .call("initialize", json!({"protocol_version": 4}))
+        .call("initialize", json!({"protocol_version": 5}))
         .unwrap_err();
     assert!(error["message"].as_str().unwrap().contains("allow_metered"));
 }
@@ -1259,4 +1259,41 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
     let calls = rig.read("calls");
     let new: Vec<_> = calls.lines().skip(before).collect();
     assert!(new.iter().all(|l| l.starts_with("codex")), "{new:?}");
+}
+
+#[test]
+fn a_group_keeps_the_billing_rules_of_each_run() {
+    let rig = Rig::new();
+    rig.put(
+        "codex.account",
+        r#"{"id":2,"result":{"account":{"type":"apiKey"}}}"#,
+    );
+    let mut c = rig.serve();
+    let ask = json!({"action": "ask", "task": "x", "cwd": rig.repo});
+    let params = json!({"request": ask, "accounts": ["codex", "agy"]});
+    let done = crate::workers::group(&mut c, "agent.independent", params).unwrap();
+    // The paid account is refused and nothing stands in for it.
+    let parts = &done["group"]["parts"];
+    assert_eq!(parts[0]["error"]["kind"], "billing_blocked", "{done}");
+    assert_eq!(parts[0]["runs"], json!([]));
+    // A named account without a model never gets an excluded one.
+    assert_eq!(done["runs"][0]["model"], "gemini-9-neon");
+    let write =
+        json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo, "provider": "codex"});
+    let tasks = json!([{"task": "PUT=a"}, {"task": "PUT=b"}]);
+    let done = crate::workers::group(
+        &mut c,
+        "agent.batch",
+        json!({"request": write, "tasks": tasks}),
+    )
+    .unwrap();
+    for part in done["group"]["parts"].as_array().unwrap() {
+        assert_eq!(
+            (kind(part), &part["runs"]),
+            ("billing_blocked", &json!([])),
+            "{done}"
+        );
+    }
+    assert_eq!(done["group"]["combined"]["patch"], Value::Null);
+    assert_eq!(rig.model_calls().len(), 1, "only agy answered");
 }

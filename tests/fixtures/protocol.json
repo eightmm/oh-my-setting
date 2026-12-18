@@ -1,5 +1,5 @@
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "methods": {
     "initialize": ["bash", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["providers"],
@@ -15,6 +15,9 @@
     "agent.cancel": ["run"],
     "agent.withdraw": ["runs"],
     "agent.verdict": ["run"],
+    "agent.independent": ["comparison", "group", "runs"],
+    "agent.batch": ["comparison", "group", "runs"],
+    "agent.group": ["comparison", "group", "runs"],
     "job.start": ["run"],
     "output.digest": ["dropped", "text"],
     "workspace.changes": ["files", "tree"],
@@ -38,13 +41,18 @@
   "notifications": {
     "agent.started": ["run"],
     "agent.progress": ["activity", "id", "status"],
-    "agent.finished": ["run"]
+    "agent.finished": ["run"],
+    "agent.group_finished": ["comparison", "group", "runs"]
   },
   "run": [
     "action", "activity", "attempts", "changed_files", "created_at", "cwd", "effort", "error",
-    "evidence", "exit_code", "findings", "finished_at", "id", "instructions", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
+    "evidence", "exit_code", "findings", "finished_at", "group", "id", "instructions", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
     "provider_session", "root", "route", "served_mismatch", "served_model", "served_note", "session", "started_at", "status", "summary",
     "task", "tools", "usage", "verdict"
+  ],
+  "group": [
+    "base", "combined", "created_at", "cwd", "finished_at", "id", "kind", "main_provider", "notes", "parts", "root",
+    "session", "status", "task"
   ],
   "provider": [
     "account", "auth", "auth_method", "billing", "capabilities", "checked_at", "id", "models", "models_source", "notes",
