@@ -108,9 +108,10 @@ command to check its copy with once the worker has succeeded and its patch is ta
 runs code the worker wrote, so it runs only inside the OMS sandbox of a Pi worker's
 commands (`sandbox.rs`), around the copy: no network, an empty home, the copy the only
 writable place, and what it writes stays out of the patch. A goal's check command runs
-in the same sandbox around its repository where it can be made (`job.start` with
-`sandbox`), still only once the user approved it. Where that sandbox cannot be
-made the run returns its patch with the route note `verify did not run: …` and why, and
+in the same sandbox around its repository, with `/bin/sh` and the sandbox's own
+environment, where it can be made (`job.start` with `sandbox`, which fails the job
+rather than run it outside), still only once the user approved it. Where that sandbox
+cannot be made the run returns its patch with the route note `verify did not run: …` and why, and
 `verified` stays empty. Where a `verified` record says the command
 failed, the extension leaves the patch out of what it offers the model, and the
 Agent Hub asks once more before applying it. A Claude worker can take
@@ -408,18 +409,21 @@ only once that plan has reset; every other pause is the user's to end. The model
 neither clears a paused or stopped goal nor sets a new one over it (which would
 reset its limits), unless the user began this turn: a new message of theirs allows
 one such `set`. A check command runs after every turn outside the guards of a tool
-call, in the OMS sandbox around its repository where that can be made (`[goal]
-check_sandbox`, on by default; `initialize` says `goal_check_sandbox`) and else with the
-session's environment, so once the core would take the goal `set` shows
-the command, and the command of each criterion, exactly as they run, to the user in one
-question, which says when the check runs in the sandbox (no network, an empty home, so
-an install or a download in it fails), and the core takes them only as approved and only as given (a command that
-trimming or redaction would change is refused); a command with tabs, or one where no
-question can be shown, as in print mode, is refused, and CI or criteria without
+call, in the OMS sandbox around its repository when `[goal] check_sandbox` (on by
+default) asks for it and it can be made, which `initialize` says (`goal_check_sandbox`),
+and else with the session's shell and environment, so once the core would take the
+goal `set` shows the command, and the command of each criterion, exactly as they run,
+to the user in one question, which says when the check runs in the sandbox (with
+`/bin/sh`, no network, an empty home, so an install or a download in it fails), and the
+core takes them only as approved and only as given: a command that trimming or
+redaction would change, or of more than one line or with invisible or direction
+characters, is refused; so are a command with tabs, or one where no question can be
+shown, as in print mode, and CI or criteria without
 commands are left. The core keeps one goal per Pi session (`goal.update`), so it
 survives `/reload`, and a handoff moves an active goal to the new session; a paused or
-stopped one stays, for the user to resume or end (the new session says so, and sets
-no other goal until the user asks in a message of their own), and the handoff's brief
+stopped one stays, for the user to resume or end (the new session says so, and the
+core, which notes it, lets it set no other goal until the user asks in a message of
+their own, also after a reload), and the handoff's brief
 does not count as the user's message. Pi's shell prefix is kept redacted, as runs keep
 commands. It holds the objective, the
 check (a command, or CI) or criteria, one of which it needs, when to give up, the
@@ -466,7 +470,8 @@ model is asked once to report. A turn that ended in an error pauses the goal; fo
 usage or rate limit until Pi's "try again in" time, or else the reset of the one OMS
 account whose vendor matches Pi's model, if there is one, its reset is ahead and within
 24 h; never sooner than a minute, and longer for each limit in a row (1, 5, 15, 60
-minutes). An error of billing or quota (`insufficient_quota`, "payment required") that
+minutes). An error of billing or quota (`insufficient_quota`, "billing hard limit", "billing
+details", "payment required") that
 does not say when to try again ends the
 goal with that error, since waiting does not mend it. That turn counts, so a plan
 that never resets as said cannot wake the goal forever; Pi's own retry that worked
@@ -718,7 +723,7 @@ type `/reload` once they have finished.
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
 | `agent.verdict` | `id`, `verdict` | `run` |
-| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, `sandbox` (in the OMS sandbox where it can be made; the route says why not) | `run`; returns at once |
+| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |

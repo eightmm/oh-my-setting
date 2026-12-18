@@ -439,7 +439,7 @@ impl Server {
             "hud_height": manager.cfg.hud.height,
             "hud_mouse": manager.cfg.hud.mouse,
             "bash": manager.cfg.bash,
-            "goal_check_sandbox": manager.cfg.goal.check_sandbox,
+            "goal_check_sandbox": manager.check_sandbox().await,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
     }

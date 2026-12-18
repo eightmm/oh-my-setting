@@ -726,6 +726,10 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await until("the note", () => r.notes.some((note) => note.startsWith("The paused goal stays in the earlier session")));
 	await r.emit("before_agent_start", { prompt: "the brief", messageType: "user" });
 	await assert.rejects(r.tool("oms_goal", other), /stays there, the user's to resume or end/);
+	// Also after a reload, which forgets what the extension knew.
+	await r.replace("reload", "session-2b");
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
+	await assert.rejects(r.tool("oms_goal", other), /stays there, the user's to resume or end/);
 	await r.emit("before_agent_start", { prompt: "a new one", messageType: "user" });
 	await r.tool("oms_goal", other);
 	await r.tool("oms_goal", { action: "clear" });
@@ -1111,7 +1115,9 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await assert.rejects(r.tool("oms_goal", { ...start, check: "true\tx" }), /tabs or control characters, which cannot be shown as they are/);
 	yes = true;
 	const started = await userTurn(r, "fix it until a.txt says done", start);
-	assert.deepEqual(asked, Array(2).fill(`Run these commands for the goal?\nafter every turn: ${check}\nThe check runs in the OMS sandbox: no network, empty home.`));
+	// The dialog says the check runs in the sandbox only where it can be made.
+	const boxed = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0 ? "\nThe check runs in the OMS sandbox with /bin/sh: no network, empty home." : "";
+	assert.deepEqual(asked, Array(2).fill(`Run these commands for the goal?\nafter every turn: ${check}${boxed}`));
 	assert.match(started, /^goal: a\.txt says done\ncheck: echo took \$\$ ms; grep -q done a\.txt exits 0\nactive · turn 0\/4\nOMS checks it when this turn has ended and continues if it is not met\.$/);
 	assert.ok(r.notes.includes("Goal set: a.txt says done · turn 0/4 · active. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it."));
 	await until("the check", () => said().length === 1);
@@ -1169,6 +1175,9 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await userTurn(r, "until never", never);
 	await goalTurn(r, 1, { stopReason: "error", errorMessage: "Usage limit reached. Purchase more credits or try again in ~42 min." });
 	await until("the pause", () => r.notes.at(-1)?.startsWith("goal paused: Usage limit reached") === true);
+	await userTurn(r, "until never, still", never);
+	await goalTurn(r, 1, { stopReason: "error", errorMessage: "Rate limit reached for requests. Visit the billing page to raise it." });
+	await until("the pause", () => r.notes.at(-1)?.startsWith("goal paused: Rate limit reached") === true);
 	await userTurn(r, "until never, again", never);
 	await goalTurn(r, 1, { stopReason: "error", errorMessage: "429 You exceeded your current quota, please check your plan and billing details." });
 	await until("the end", () => r.notes.at(-1)?.startsWith("Goal stopped: 429 You exceeded your current quota") === true);

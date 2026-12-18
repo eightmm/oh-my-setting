@@ -98,7 +98,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_810, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_798, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.

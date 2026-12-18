@@ -141,7 +141,7 @@ added by OMS, against 4,093 before the view. No model has tried the new wording.
 `verify` of `oms_agents`, which runs in the OMS sandbox, made it 3,857 over 3,779;
 shorter wording of `oms_agents` (review, base, result, workers, verify, id, provider,
 check_workspace), of `revoke_paid` and of the `oms_goal` and `oms_handoff` rules
-brought it to 3,797 under a limit of 3,810 (`node tests/context.ts`: 4,149). `oms_goal`
+brought it to 3,797; the limit, 3,798, is v2's 3,780 plus this 18 (`node tests/context.ts`: 4,149). `oms_goal`
 itself, 1,339 characters or about 335 tokens, is declared only while a goal is set.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,

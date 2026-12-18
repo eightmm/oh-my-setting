@@ -28,6 +28,8 @@ const MAX_TEXT: usize = 4000;
 const BACKOFF: [i64; 4] = [60, 300, 900, 3600];
 /// A goal file nobody touched for this long belongs to a session that is gone.
 const STALE: Duration = Duration::from_secs(30 * 86400);
+/// The session a handoff came from left its paused or stopped goal behind.
+const BEHIND: &str = "goal-behind";
 /// Goal changes, one at a time: a user's pause must not be lost to a settle.
 static ONE: Mutex<()> = Mutex::new(());
 
@@ -266,10 +268,24 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
 }
 
 /// A command as the user approved it: the core stores and runs it unchanged.
+/// It is shown to the user as one line, so nothing in it may hide or reorder text.
 fn exact(what: &str, value: &str) -> Result<String> {
     if text(what, value)? != value {
         return Err(Failure::invalid(format!(
             "{what} must be given exactly as it runs, without spaces around it or secrets in it"
+        )));
+    }
+    let unseen = |c: char| {
+        matches!(
+            c,
+            '\n' | '\r' | '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}'
+        ) || ('\u{200b}'..='\u{200f}').contains(&c)
+            || ('\u{202a}'..='\u{202e}').contains(&c)
+            || ('\u{2060}'..='\u{2069}').contains(&c)
+    };
+    if value.chars().any(unseen) {
+        return Err(Failure::invalid(format!(
+            "{what} must be one line, without invisible or direction characters"
         )));
     }
     Ok(value.into())
@@ -309,6 +325,12 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
                     ));
                 }
                 _ => {}
+            }
+            if !replace && manager.store.recall(BEHIND, &[session]).is_some() {
+                return Err(Failure::invalid(
+                    "the goal of the earlier session is paused or stopped and stays there, the \
+                     user's to resume or end; a new one is set only when they ask in a new message",
+                ));
             }
             let check = check.map(|c| exact("check", &c)).transpose()?;
             if check.is_some() && ci {
@@ -357,6 +379,7 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
                 ));
             }
             prune(manager);
+            manager.store.forget(BEHIND, &[session])?;
             Some(Goal {
                 objective,
                 check,
@@ -475,6 +498,8 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
         Op::Move { to } => {
             let goal = found?.ok_or_else(none)?;
             if matches!(goal.state, State::Paused | State::Stopped) {
+                // So that the session it was handed to knows, also after a reload.
+                manager.store.remember(BEHIND, &[&to], session)?;
                 return Err(Failure::invalid(
                     "a paused or stopped goal stays until the user resumes or ends it",
                 ));

@@ -211,11 +211,13 @@ impl Manager {
                 timeout: spec.timeout,
                 ..boxed
             },
+            // Asked for, so not run without it.
             Some(Err(why)) => {
-                self.update(id, |run| {
-                    run.route.push(format!("not in the OMS sandbox: {why}"))
-                });
-                spec
+                let text = format!(
+                    "the OMS sandbox is unavailable: {why}; install bubblewrap or set [goal] \
+                     check_sandbox = false"
+                );
+                return Err((None, Failure::new(FailureKind::PermissionDenied, text)));
             }
             None => spec,
         };

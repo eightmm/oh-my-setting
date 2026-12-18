@@ -1014,14 +1014,16 @@ impl Manager {
         }
         let (cancel, cancelled) = watch::channel(false);
         let (finished, done) = watch::channel(false);
+        // Read before the lock, which holds no file read.
+        let session = req.session.as_deref();
+        let most = session.and_then(|s| crate::goal::workers(self, s));
         let run = {
             // No await between the duplicate check and the insert.
             let mut live = lock(&self.live);
             if let Some(twin) = twin(&live) {
                 return Ok(twin);
             }
-            let session = req.session.as_deref();
-            if let Some(max) = session.and_then(|s| crate::goal::workers(self, s)) {
+            if let Some(max) = most {
                 let mine = live
                     .values()
                     .filter(|l| l.run.session.as_deref() == session);
@@ -1941,6 +1943,17 @@ impl Manager {
             Err(_) => run.kept = Some(path.display().to_string()),
         }
         Ok(())
+    }
+
+    /// Whether a goal's check runs in the OMS sandbox here: it is asked for, and it
+    /// can be made.
+    pub async fn check_sandbox(&self) -> bool {
+        let home = crate::sandbox::home();
+        let read = &self.cfg.sandbox_read;
+        self.cfg.goal.check_sandbox
+            && crate::sandbox::check(&self.paths.state, home.as_deref(), read)
+                .await
+                .is_ok()
     }
 
     /// A command run in the OMS sandbox for `copy`, starting in `cwd`: no network, an

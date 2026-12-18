@@ -170,6 +170,13 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     padded["criteria"][1]["command"] = json!(" true");
     let refused = c.call("goal.update", padded).unwrap_err();
     assert!(message(refused).contains("exactly as it runs"));
+    // Shown as one line, it hides nothing: no second line, no reordered or unseen text.
+    for hidden in ["true\nrm -rf x", "true \u{202e}x", "true\u{200b}"] {
+        let mut sly = start.clone();
+        sly["criteria"][1]["command"] = json!(hidden);
+        let refused = c.call("goal.update", sly).unwrap_err();
+        assert!(message(refused).contains("one line, without invisible or direction"));
+    }
     let started = c.call("goal.update", start.clone()).unwrap();
     assert!(!started.to_string().contains("abc123def456ghi789"));
     assert_eq!(
@@ -252,6 +259,15 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
         json!({"session": "taken", "op": "move", "to": "t2"}),
     );
     assert!(message(away.unwrap_err()).contains("stays until the user resumes or ends it"));
+    // The session it was handed to sets no goal of its own until the user asks.
+    let fresh = json!({"session": "t2", "op": "start", "cwd": cwd, "objective": "y", "criteria": [{"text": "z"}]});
+    let refused = c.call("goal.update", fresh.clone()).unwrap_err();
+    assert!(message(refused).contains("stays there, the user's to resume or end"));
+    let mut asked = fresh;
+    asked["replace"] = json!(true);
+    c.call("goal.update", asked).unwrap();
+    c.call("goal.update", json!({"session": "t2", "op": "clear"}))
+        .unwrap();
     let refused = c.call("goal.update", claim).unwrap_err();
     assert!(message(refused).contains("only an active goal takes ticks"));
     c.call(
@@ -350,24 +366,27 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     c.call("goal.update", json!({"session": "s2", "op": "clear"}))
         .unwrap();
     assert_eq!(get(&mut c, "s2"), Value::Null);
-    // A check command runs in the OMS sandbox around its repository where it can be
-    // made: the repository is writable, the home directory around it is not.
+    // A check command asked for the OMS sandbox runs in it around its repository: the
+    // repository is writable, the home directory around it is not. Where it cannot be
+    // made, the command does not run, and `initialize` says it is not there.
     let env = json!({"PATH": "/usr/bin:/bin", "HOME": rig.home});
     let boxed = json!({"sandbox": true, "env": env});
-    let run = finish(&mut c, &rig, "touch made \"$HOME/out\"", boxed.clone());
-    let sealed = boundary();
-    assert!(rig.repo.join("made").exists());
-    assert_eq!(rig.home.join("out").exists(), !sealed, "{run}");
-    if sealed {
+    let there = |c: &mut Client| {
+        let hello = c.call("initialize", json!({"protocol_version": 5}));
+        hello.unwrap()["goal_check_sandbox"].as_bool().unwrap()
+    };
+    if boundary() {
+        assert!(there(&mut c));
+        let run = finish(&mut c, &rig, "touch made \"$HOME/out\"", boxed.clone());
+        assert!(rig.repo.join("made").exists(), "{run}");
+        assert!(!rig.home.join("out").exists(), "{run}");
         rig.break_bwrap();
-        let run = finish(&mut c, &rig, "true", boxed);
-        assert!(
-            run["route"]
-                .to_string()
-                .contains("not in the OMS sandbox: "),
-            "{run}"
-        );
     }
+    assert!(!there(&mut c));
+    let run = finish(&mut c, &rig, "touch never", boxed);
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(message(run["error"].clone()).contains("the OMS sandbox is unavailable: "));
+    assert!(!rig.repo.join("never").exists());
 }
 
 #[test]

@@ -25,7 +25,7 @@ export interface GoalHost {
 /** What Pi's model says when a limit that resets, not the request, is the trouble. */
 const LIMIT = /usage limit|rate.?limit|too many requests|(?<![0-9])429(?![0-9])/i;
 /** A plan or bill that waiting does not mend. */
-const HARD = /insufficient_quota|billing|exceeded your current quota|payment required/i;
+const HARD = /insufficient_quota|billing hard limit|billing details|exceeded your current quota|payment required/i;
 const AGAIN = /try again in ~?(\d+) ?min/i;
 const NAME = "oms_goal";
 const ACTIONS = ["set", "update", "tick", "clear", "status"] as const;
@@ -92,8 +92,6 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	let handed = false;
 	/** Why the goal of this session cannot be read: the Agent Hub shows it, and ends it. */
 	let unreadable: string | undefined;
-	/** A handoff left the earlier session's paused or stopped goal there: only the user sets another. */
-	let behind = false;
 
 	const session = () => context?.sessionManager.getSessionId() ?? "";
 	/** Where `tool_search` finds it, it is declared only while a goal runs: its schema costs every request. */
@@ -285,9 +283,6 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			const { action, objective, check, criteria, stop_when, turns, hours, tokens, workers, item, evidence, run, note: words } = params;
 			if (action === "set") {
 				if (!objective) throw new Error("Give the objective.");
-				if (behind && !unlocked) {
-					throw new Error("The goal of the earlier session is paused or stopped and stays there, the user's to resume or end; a new one is set only when they ask in a new message.");
-				}
 				// It runs after every turn as a background command would, so only where those run.
 				const bash = pi.getAllTools().find((tool) => tool.name === "bash");
 				const background = (bash?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties?.background;
@@ -313,7 +308,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					const nobody = "nothing was set; check ci, or give criteria without commands";
 					if (!ctx.hasUI) throw new Error(`A goal's commands need the user's approval, and no question can be shown here: ${nobody}.`);
 					// Why an install or a download in it fails.
-					const boxed = check && !ci && (await core.sandbox()) ? ["The check runs in the OMS sandbox: no network, empty home."] : [];
+					const boxed = check && !ci && (await core.sandbox()) ? ["The check runs in the OMS sandbox with /bin/sh: no network, empty home."] : [];
 					const shown = [...commands, ...boxed].join("\n");
 					if (format.clean(shown) !== shown) throw new Error(`A command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
 					if (!(await ctx.ui.confirm("Run these commands for the goal?", shown, { signal }))) {
@@ -321,7 +316,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					}
 					return start(true);
 				});
-				unlocked = behind = false;
+				unlocked = false;
 				if (g) ctx.ui.notify(`Goal set: ${describe(g)}. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it.`, "info");
 			} else if (action === "update") {
 				if (goal?.state !== "paused" && !words) throw new Error("Give note: the progress.");
@@ -389,7 +384,6 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			context = ctx;
 			handed = from !== undefined;
 			unreadable = undefined;
-			behind = false;
 			declare();
 			// Loading starts no core; in Pi's own screen it runs already.
 			if (ctx.mode !== "tui" && !core.started && !from) return;
@@ -397,8 +391,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 				// A paused or stopped goal stays where it is, the user's to resume or end.
 				if (from) {
 					await core.call("goal.update", { session: from, op: "move", to: session() }).catch((error: Error) => {
+						// The core keeps the new session from setting another until the user asks.
 						if (!/stays until the user/.test(error.message)) return;
-						behind = true;
 						ctx.ui.notify("The paused goal stays in the earlier session; /resume goes back to it, where the Agent Hub resumes or ends it.", "info");
 					});
 				}
