@@ -63,6 +63,11 @@ impl Rig {
         }
         // `doctor` asks this one's daemon: no test may find the real one.
         symlink("/usr/bin/false", home.join("bin/tailscale")).unwrap();
+        // Nor arm a real timer.
+        let systemd = fake.with_file_name("systemd.sh");
+        for name in ["systemd-run", "systemctl"] {
+            symlink(&systemd, home.join("bin").join(name)).unwrap();
+        }
         fs::write(home.join("oms"), env!("CARGO_BIN_EXE_oms-v2")).unwrap();
         fs::write(repo.join("a.txt"), "hello\n").unwrap();
         let rig = Self {
@@ -136,6 +141,36 @@ impl Rig {
     }
     pub fn config(&self, text: &str) {
         self.put(".config/oms-v2/config.toml", text);
+    }
+    /// What the store holds of the schedules.
+    pub fn schedules(&self) -> Vec<Value> {
+        let book = self.read(".local/state/oms-v2/schedules/book.json");
+        let book: Value = serde_json::from_str(&book).unwrap_or(json!({"schedules": []}));
+        book["schedules"].as_array().cloned().unwrap_or_default()
+    }
+    /// Makes every schedule with a time due `ago` seconds ago, as the clock would,
+    /// under the lock the core takes.
+    pub fn due(&self, ago: i64) {
+        let dir = self.home.join(".local/state/oms-v2/schedules");
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join("lock"))
+            .unwrap();
+        lock.lock().unwrap();
+        let path = dir.join("book.json");
+        let mut book: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        for s in book["schedules"].as_array_mut().unwrap() {
+            if !s["next_due"].is_null() {
+                s["next_due"] = json!(now - ago);
+            }
+        }
+        fs::write(&path, book.to_string()).unwrap();
     }
     pub fn uninstall(&self, name: &str) {
         fs::remove_file(self.home.join("bin").join(name)).unwrap();
@@ -404,6 +439,18 @@ impl Client {
         }
         self.call("agent.run", params)
     }
+    /// A schedule as Pi stores it after the user's yes: with the preview's digest.
+    pub fn approved(&mut self, ask: &Value) -> Value {
+        let mut preview = ask.clone();
+        preview["dry_run"] = json!(true);
+        let shown = self.call("schedule.set", preview).unwrap();
+        // The end as it was shown, which a later call would put a moment later.
+        let mut yes = ask.clone();
+        yes["until"] = shown["schedule"]["until"].clone();
+        (yes["approved"], yes["digest"]) = (json!(true), shown["digest"].clone());
+        self.call("schedule.set", yes).unwrap()["schedule"].clone()
+    }
+
     pub fn wait(&mut self, id: &str) -> Value {
         self.call("agent.wait", json!({"id": id})).unwrap()["run"].take()
     }

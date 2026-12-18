@@ -64,6 +64,15 @@ fn every_method_and_notification_keeps_its_contract() {
     let refused = c.call("memory.save", secret).unwrap_err();
     assert!(refused["message"].as_str().unwrap().contains("credential"));
     let note = json!({"cwd": cwd, "id": note["entry"]["id"]});
+    let scheduled = json!({"session": "s1", "cwd": cwd, "in_minutes": 5, "remind": "look"});
+    let scheduled = c.call("schedule.set", scheduled).unwrap();
+    assert_eq!(
+        keys(&scheduled),
+        names(&contract["methods"]["schedule.set"])
+    );
+    assert_eq!(keys(&scheduled["schedule"]), names(&contract["schedule"]));
+    let scheduled = json!({"id": scheduled["schedule"]["id"]});
+    rig.due(10);
     let task = json!({"action": "ask", "task": "check", "cwd": cwd, "session": "s1"});
     let started = c.call("agent.run", task.clone()).unwrap();
     assert_eq!(keys(&started), names(&contract["methods"]["agent.run"]));
@@ -133,6 +142,8 @@ fn every_method_and_notification_keeps_its_contract() {
         ("memory.recall", json!({"cwd": cwd})),
         ("memory.forget", note),
         ("bench.recent", json!({"cwd": cwd})),
+        ("schedule.list", json!({"session": "s1", "cwd": cwd})),
+        ("schedule.list", scheduled),
         ("projects.overview", json!({"cwd": cwd})),
     ] {
         let reply = c.call(method, params).unwrap();
@@ -203,6 +214,10 @@ fn every_method_and_notification_keeps_its_contract() {
     for (method, fields) in contract["notifications"].as_object().unwrap() {
         let notice = c.until(|n| n["method"] == **method);
         assert_eq!(keys(&notice["params"]), names(fields), "{method}");
+        if method == "schedule.fired" {
+            let fire = &notice["params"]["fire"];
+            assert_eq!(keys(fire), names(&contract["schedule_fire"]));
+        }
     }
     // A check the project names, and its last result: passed on these files, stale on others.
     fs::write(rig.repo.join("Makefile"), "check:\n\texit 0\n").unwrap();

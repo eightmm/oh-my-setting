@@ -81,6 +81,13 @@ pub enum Notice {
     GroupFinished {
         report: Box<Report>,
     },
+    /// A schedule fired, or the run it started ended; `earlier`: it is of a session
+    /// that has gone, in the same directory.
+    Fired {
+        schedule: Box<crate::schedule::Schedule>,
+        fire: crate::schedule::Fire,
+        earlier: bool,
+    },
 }
 
 struct Live {
@@ -221,7 +228,7 @@ pub async fn together<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Out
     all.into_iter().filter_map(|(_, out)| out).collect()
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // State behind these locks is valid between statements, so a panic
     // elsewhere does not make it unusable.
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -229,8 +236,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Manager {
     pub fn open(notices: Option<mpsc::Sender<Notice>>) -> Result<Arc<Self>> {
+        Self::opened(notices, false)
+    }
+    /// One whose runs are never paid, whatever the config allows: see [`Config::never_paying`].
+    pub fn unpaid(notices: Option<mpsc::Sender<Notice>>) -> Result<Arc<Self>> {
+        Self::opened(notices, true)
+    }
+    fn opened(notices: Option<mpsc::Sender<Notice>>, unpaid: bool) -> Result<Arc<Self>> {
         let paths = Paths::from_env()?;
-        let cfg = Config::load(&paths)?;
+        let mut cfg = Config::load(&paths)?;
+        if unpaid {
+            cfg.never_paying();
+        }
         let store = Store::open(&paths.state)?;
         let names = cfg.accounts.values().filter_map(|a| a.key_env.as_ref());
         scrub::hide(names.filter_map(|name| std::env::var(name).ok()));
@@ -412,9 +429,12 @@ impl Manager {
                         why =
                             "the process that held it ended while it waited for its plan to reset"
                                 .into();
-                        if let Some(next) = self.repark(&run.id, at).await {
-                            run.route
-                                .push(format!("it waits on for the reset as {next}"));
+                        match self.repark(&run.id, at).await {
+                            Ok(next) => run
+                                .route
+                                .push(format!("it waits on for the reset as {next}")),
+                            Err(Some(held)) => why = format!("{why}; {held}"),
+                            Err(None) => {}
                         }
                     }
                     run.error = Some(Failure::new(FailureKind::Interrupted, why));
@@ -446,31 +466,41 @@ impl Manager {
 
     /// Starts a run that waited for a reset when its core ended once more, as it was
     /// asked, if that reset is still within [`PARK_LIMIT`]; returns the new id. It
-    /// carries no consent to pay, which belonged to its first start.
-    async fn repark(self: &Arc<Self>, id: &str, at: i64) -> Option<String> {
+    /// carries no consent to pay, which belonged to its first start. A schedule's, held
+    /// where nothing may be paid, is never started again by a core that may pay.
+    /// Says why when it was held back for what it might cost.
+    async fn repark(
+        self: &Arc<Self>,
+        id: &str,
+        at: i64,
+    ) -> std::result::Result<String, Option<String>> {
         if at - crate::now() > PARK_LIMIT {
-            return None;
+            return Err(None);
         }
         #[derive(serde::Deserialize)]
         struct Kept {
             request: RunRequest,
             since: i64,
             parks: u32,
+            #[serde(default)]
+            unpaid: bool,
         }
-        let text = std::fs::read_to_string(self.store.dir(id).join("request.json")).ok()?;
+        let text =
+            std::fs::read_to_string(self.store.dir(id).join("request.json")).map_err(|_| None)?;
         let Kept {
             mut request,
             since,
             parks,
-        } = serde_json::from_str(&text).ok()?;
+            unpaid,
+        } = serde_json::from_str(&text).map_err(|_| None)?;
+        if unpaid && !self.cfg.billing.never_pay {
+            return Err(Some(
+                "a scheduled run goes on only where nothing can be paid, which this process does not promise".into(),
+            ));
+        }
         (request.paid, request.standing) = (None, None);
-        Some(
-            self.launch(request, None, Some((since, parks)))
-                .await
-                .ok()?
-                .run
-                .id,
-        )
+        let started = self.launch(request, None, Some((since, parks))).await;
+        started.map(|r| r.run.id).map_err(|_| None)
     }
 
     /// Every login by its id, the CLIs' own ones first.
@@ -860,7 +890,9 @@ impl Manager {
         }
         *times += 1;
         // A core that ends meanwhile starts it again from this, with the waits so far.
-        let kept = serde_json::json!({"request": req, "since": since, "parks": times});
+        let unpaid = self.cfg.billing.never_pay;
+        let kept =
+            serde_json::json!({"request": req, "since": since, "parks": times, "unpaid": unpaid});
         let _ = self.store.put(id, "request.json", &kept.to_string());
         let activity = "waiting for reset".to_string();
         let parked = self.update(id, |run| {

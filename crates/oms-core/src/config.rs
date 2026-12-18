@@ -67,6 +67,10 @@ pub struct Billing {
     pub overage_margin_percent: f64,
     /// How often a run looks at limits its provider does not announce.
     pub recheck_secs: u64,
+    /// Set by [`Config::never_paying`], never by a file: nothing may be paid, whatever
+    /// an account says.
+    #[serde(skip)]
+    pub never_pay: bool,
 }
 
 impl Default for Billing {
@@ -83,6 +87,7 @@ impl Default for Billing {
             on_quota_exhausted: OnExhausted::SwitchOrStop,
             overage_margin_percent: 2.0,
             recheck_secs: 60,
+            never_pay: false,
         }
     }
 }
@@ -564,7 +569,8 @@ impl Config {
 
     /// Whether runs of this login may be paid per use.
     pub fn may_pay(&self, id: &str) -> bool {
-        self.metered_allowed() || self.accounts.get(id).is_some_and(|a| a.metered)
+        !self.billing.never_pay
+            && (self.metered_allowed() || self.accounts.get(id).is_some_and(|a| a.metered))
     }
 
     /// User settings over the built-in preference table.
@@ -606,6 +612,18 @@ impl Config {
 
     pub fn metered_allowed(&self) -> bool {
         !self.billing.subscription_only && self.billing.allow_metered_api
+    }
+
+    /// For work that starts while nobody watches, such as a schedule's: subscriptions
+    /// only, whatever this config would otherwise allow to be paid.
+    pub fn never_paying(&mut self) {
+        let b = &mut self.billing;
+        b.subscription_only = true;
+        b.allow_metered_api = false;
+        b.allow_paid_fallback = false;
+        b.require_paid_confirmation = true;
+        b.allow_credit_overage = false;
+        b.never_pay = true;
     }
 }
 

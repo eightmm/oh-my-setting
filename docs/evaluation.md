@@ -159,6 +159,11 @@ Saying that a review takes a follow-up (`review` in `id`) and `A...B` in `base` 
 used. Whatever else a pull request needs is in `oms-v2 ci --now`, which costs nothing until
 it is run.
 
+`oms_schedule` followed: its name in that rule adds 62 characters, about 16 tokens by
+characters/4, to every request; loaded, its declaration adds 1,466 characters, about 367
+tokens by characters/4 (not counted with `o200k_base`). The limit became 3,938, v2's 3,876
+plus these 62, with 3,936 used.
+
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
 its report, of which OMS's frame is about 90 tokens; the worker gets about 90 tokens of

@@ -7,8 +7,8 @@ use oms_core::{
     quota::Overage,
     rpc,
     runs::Manager,
-    scrub,
-    store::{PAGE, PART},
+    schedule, scrub,
+    store::{PAGE, PART, Store},
     types::{
         Action, Failure, FailureKind, Mode, Profile, Result, RunRecord, RunRequest, RunStatus,
         Verdict,
@@ -208,6 +208,11 @@ enum Command {
     Jobs(clusters::Jobs),
     /// The sessions that go on here, the last used first.
     Sessions,
+    /// What you asked to happen later, which you set by asking in Pi; `cancel ID` ends one.
+    Schedule {
+        #[command(subcommand)]
+        what: Option<Later>,
+    },
     /// What goes on in each project: runs, patches and goals that wait, sessions and
     /// changes. Read from files here, without Git or SSH; counts, states and run ids only.
     Projects,
@@ -237,6 +242,16 @@ enum Command {
     },
     /// Serve JSON-RPC on stdin and stdout for a harness extension.
     Serve,
+}
+
+#[derive(Subcommand)]
+enum Later {
+    Cancel {
+        id: String,
+    },
+    /// Fire what is due; the schedules' timer runs this.
+    #[command(hide = true)]
+    Tick,
 }
 
 #[derive(Args)]
@@ -522,6 +537,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         sessions(json);
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Schedule { what } = command {
+        return later(what).await;
+    }
     if let Command::Projects = command {
         return projects(json);
     }
@@ -549,6 +567,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         | Command::Storage { .. }
         | Command::Cleanup { .. }
         | Command::Jobs(_)
+        | Command::Schedule { .. }
         | Command::Sessions
         | Command::Projects => {
             unreachable!("handled above")
@@ -1080,6 +1099,50 @@ fn report(run: &RunRecord, text: &str) {
         // Small models sometimes report an edit they never made.
         say!("\nNo file was changed, whatever the report says.");
     }
+}
+
+/// `schedule`: the list, a cancel, or the look the timer runs.
+async fn later(what: Option<Later>) -> Result<ExitCode> {
+    let paths = Paths::from_env()?;
+    let store = Store::open(&paths.state)?;
+    let now = oms_core::now();
+    match what {
+        Some(Later::Tick) => {
+            // With nothing due it ends here, before any config or login is read.
+            if schedule::quiet(&schedule::load(&store)?, now) {
+                schedule::settled(&store);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let manager = Manager::unpaid(Some(tx))?;
+            tokio::select! {
+                done = schedule::tick(manager.clone()) => done?,
+                () = stop_signal() => manager.shutdown().await,
+            }
+        }
+        // The way to stop one from outside Pi.
+        Some(Later::Cancel { id }) => {
+            let (op, due, approved) = (schedule::Op::Cancel, None, false);
+            let ch = schedule::Change {
+                id,
+                op,
+                due,
+                approved,
+            };
+            let s = schedule::update(&store, &ch, now, &schedule::local_offset)?;
+            schedule::settled(&store);
+            say!("{:#}", json!({"schedule": s}));
+        }
+        None => {
+            let all = schedule::load(&store)?;
+            say!(
+                "{:#}",
+                json!({"schedules": all, "timer": schedule::timer(&store)})
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn projects(json: bool) -> Result<ExitCode> {

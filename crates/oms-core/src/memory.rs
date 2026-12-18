@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 /// Characters of one note; a longer text belongs in a file of the project.
@@ -194,15 +193,7 @@ fn load(store: &Store) -> Result<(Vec<Entry>, Vec<Vec<u8>>)> {
 /// Reads, changes and writes the notes while no other process does. It blocks: call it
 /// off the async workers.
 fn change<T>(store: &Store, work: impl FnOnce(&mut Vec<Entry>, usize) -> Result<T>) -> Result<T> {
-    let mut turn = None;
-    for _ in 0..100 {
-        turn = store.lock("memory/lock")?;
-        if turn.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _turn = turn.ok_or_else(|| Failure::invalid("another process is writing the notes"))?;
+    let _turn = store.hold("memory/lock", "is writing the notes")?;
     let (mut all, other) = load(store)?;
     let done = work(&mut all, other.len())?;
     let mut bytes = Vec::new();

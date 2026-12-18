@@ -17,6 +17,7 @@ import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
 import { detached, focused, Notifier } from "./notify.ts";
+import { schedules } from "./schedule.ts";
 import { later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
@@ -215,6 +216,7 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	function receive(notice: Notice): void {
+		if (notice.method === "schedule.fired") return scheduling.fired(notice.params, context);
 		if (notice.method === "agent.progress") {
 			const { id, activity, status, seq, resume_at = null } = notice.params;
 			const run = live.get(id);
@@ -251,6 +253,7 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`Group ${group.id} of another session ended. oms_team result shows it.`, "info");
 			return;
 		}
+		scheduling.begin(false);
 		pi.sendMessage({ customType: "oms-result", content: format.group(report), display: true, details: { group } }, { deliverAs: "steer", triggerTurn: true });
 	}
 
@@ -367,6 +370,7 @@ export default function oms(pi: ExtensionAPI): void {
 		ready.clear();
 		if (!all.length) return;
 		const wakes = !leaving && all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
+		if (wakes) scheduling.begin(false);
 		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
 		for (const { run } of all) forget(run.id);
 		if (wakes) return;
@@ -777,8 +781,8 @@ export default function oms(pi: ExtensionAPI): void {
 					ctx.ui.notify(`Advisor ${value}: ${ADVISOR[value as Mode]}`, "info");
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
-					// The memory tab is reached inside the Hub; it is no command of its own.
-					if (TABS.includes(tab as Tab) && tab !== "memory") {
+					// The memory and schedules tabs are reached inside the Hub; they are no commands of their own.
+					if (TABS.includes(tab as Tab) && tab !== "memory" && tab !== "schedules") {
 						await open(ctx, tab as Tab);
 						if (verb === "doctor") foreignTools(ctx);
 					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
@@ -810,6 +814,7 @@ export default function oms(pi: ExtensionAPI): void {
 		context = ctx;
 		arrange();
 		await gate(ctx);
+		scheduling.arrive(ctx);
 		const gone = consent.arrive();
 		if (gone.length) ctx.ui.notify(`Your yes to pay for every run on ${gone.join(", ")} stayed with the earlier session; OMS asks again here.`, "warning");
 		if (skew) warn(skew);
@@ -833,6 +838,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const { look, tool: changesTool } = changes(pi, core);
 	pi.registerTool({ ...teamTool, exposure: "deferred" });
 	const { tool: memoryTool } = memory(pi, core);
+	const scheduling = schedules(pi, core, () => stale);
 
 	/** Whether the user has other computers; while that is unknown their tool stays findable. */
 	let machinesHere: boolean | undefined;
@@ -848,6 +854,7 @@ export default function oms(pi: ExtensionAPI): void {
 		pi.registerTool({ ...goal.tool, exposure });
 		pi.registerTool({ ...memoryTool, exposure });
 		pi.registerTool({ ...teamTool, exposure });
+		pi.registerTool({ ...scheduling.tool, exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
 		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere === true)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
@@ -872,9 +879,10 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	const troubled = (ctx: ExtensionContext) => (error: Error) => ctx.ui.notify(`Advisor: ${error.message}`, "warning");
-	pi.on("before_agent_start", (event, ctx) =>
-		advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx)),
-	);
+	pi.on("before_agent_start", (event, ctx) => {
+		scheduling.begin(event.messageType === "user");
+		return advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx));
+	});
 	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError));
 	pi.on("agent_settled", async ({ aborted }, ctx) => {
 		try {

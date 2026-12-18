@@ -66,6 +66,18 @@ fn matches(pattern: &str, name: &str) -> bool {
         .map_or(pattern == name, |prefix| name.starts_with(prefix))
 }
 
+fn base(name: &str) -> bool {
+    BASE_ENV.iter().any(|p| matches(p, name))
+}
+
+/// What a process that OMS leaves to the system gets, such as a schedule's timer:
+/// the base every worker has, no `pass_env`, no login and nothing a shell would run.
+pub fn unit_env(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let kept =
+        vars.filter(|(name, _)| base(name) && !crate::sandbox::starts_code(name) && !metered(name));
+    kept.map(crate::process::absolute_path).collect()
+}
+
 fn metered(name: &str) -> bool {
     METERED_ENV.iter().any(|p| matches(p, name))
 }
@@ -90,9 +102,7 @@ pub fn worker_env(
     let mut env: Vec<_> = vars
         .into_iter()
         .filter(|(name, _)| {
-            let wanted = own(name)
-                || BASE_ENV.iter().any(|p| matches(p, name))
-                || cfg.pass_env.iter().any(|p| matches(p, name));
+            let wanted = own(name) || base(name) || cfg.pass_env.iter().any(|p| matches(p, name));
             wanted
                 && (own(name) || name != CLAUDE_TOKEN)
                 && !is_account_key(cfg, name)
@@ -364,7 +374,9 @@ fn admit_at(
     let state = state_for(cfg, status, model, now);
     match state {
         State::Metered if !cfg.may_pay(id) => {
-            let how = if cfg.accounts.contains_key(id) {
+            let how = if cfg.billing.never_pay {
+                ", and nothing may be paid here"
+            } else if cfg.accounts.contains_key(id) {
                 "; to allow that, set `metered = true` for it"
             } else {
                 ""

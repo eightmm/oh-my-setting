@@ -12,7 +12,6 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    time::Duration,
 };
 
 const MOST_RECORDS: usize = 1000;
@@ -371,15 +370,7 @@ pub fn same_reading(a: &Record, b: &Record) -> bool {
 /// again replaces the earlier one, unless that has a value and this has none: then
 /// the earlier stays, and false says so.
 pub fn save(store: &Store, key: &str, record: &Record) -> Result<bool> {
-    let mut turn = None;
-    for _ in 0..100 {
-        turn = store.lock(&format!("bench/{key}.lock"))?;
-        if turn.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _turn = turn.ok_or_else(|| Failure::invalid("another bench is writing the records"))?;
+    let _turn = store.hold(&format!("bench/{key}.lock"), "is writing the bench records")?;
     let line = serde_json::to_string(record).map_err(|e| Failure::invalid(e.to_string()))?;
     let old = std::fs::read_to_string(file(store, key)).unwrap_or_default();
     let again = |l: &&str| {

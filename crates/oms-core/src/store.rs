@@ -89,6 +89,7 @@ impl Store {
             "bench",
             "memory",
             "groups",
+            "schedules",
         ] {
             private_dir(&state.join(dir))?;
         }
@@ -401,9 +402,26 @@ impl Store {
         self.root.join("memory")
     }
 
+    /// What the user asked for later, and the timer that fires it.
+    pub(crate) fn schedules(&self) -> PathBuf {
+        self.root.join("schedules")
+    }
+
     /// Readings that all cores of this user share.
     pub(crate) fn cache(&self) -> PathBuf {
         self.root.join("cache")
+    }
+
+    /// [`Store::lock`], waiting up to two seconds for another process to let go. It
+    /// blocks; `busy` says what that other process does.
+    pub(crate) fn hold(&self, name: &str, busy: &str) -> Result<fs::File> {
+        for _ in 0..100 {
+            if let Some(turn) = self.lock(name)? {
+                return Ok(turn);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(Failure::invalid(format!("another process {busy}")))
     }
 
     pub(crate) fn lock(&self, name: &str) -> Result<Option<fs::File>> {

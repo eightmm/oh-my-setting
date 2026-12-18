@@ -1,16 +1,17 @@
 // The Agent Hub: recent runs from every session, every project at a glance,
-// provider limits and models.
+// schedules, provider limits and models.
 import { execFile } from "node:child_process";
 import { basename } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { type Core, findCore } from "./core.ts";
 import * as format from "./format.ts";
-import { isLive, type Note, type Patch, type Project, type Run, type TerminalSession } from "./protocol.ts";
+import { isLive, type Note, type Patch, type Project, type Run, type Schedule, type TerminalSession } from "./protocol.ts";
 import { Diff, detail } from "./review.ts";
+import { fireLine, line } from "./schedule.ts";
 import { ICONS } from "./view.ts";
 
-export const TABS = ["agents", "projects", "providers", "models", "memory"] as const;
+export const TABS = ["agents", "projects", "providers", "models", "memory", "schedules"] as const;
 /** The projects tab reads files only, so it may look again this often. */
 const PROJECTS_MS = 5000;
 export type Tab = (typeof TABS)[number];
@@ -76,6 +77,11 @@ export class Hub implements Component {
 	private note = 0;
 	/** The note the next key deletes or keeps. */
 	private deleting: Note | undefined;
+	/** Every schedule that has not ended, or has news for a session. */
+	private plans: Schedule[] = [];
+	private plan = 0;
+	/** The schedule the next key cancels or keeps. */
+	private dropping: Schedule | undefined;
 	/** What an action did, shown until the next key. */
 	private said: string | undefined;
 	private top = 0;
@@ -120,6 +126,10 @@ export class Hub implements Component {
 				({ projects: this.projects } = await this.host.core.call("projects.overview", { cwd: this.host.cwd, sessions }));
 				this.project = Math.min(this.project, Math.max(0, this.projects.length - 1));
 				this.message = "Nothing went on in any project this week.";
+			} else if (this.tab === "schedules") {
+				({ schedules: this.plans } = await this.host.core.call("schedule.list", {}));
+				this.plan = Math.min(this.plan, Math.max(0, this.plans.length - 1));
+				this.message = 'Nothing is scheduled. Ask the agent, such as "check CI every morning".';
 			} else if (this.tab === "memory") {
 				({ entries: this.notes } = await this.host.core.call("memory.recall", { cwd: this.host.cwd, obsolete: true }));
 				this.note = Math.min(this.note, Math.max(0, this.notes.length - 1));
@@ -144,6 +154,8 @@ export class Hub implements Component {
 		clearTimeout(this.timer);
 		if (this.tab === "agents") this.timer = setTimeout(() => void this.load(), 1000).unref();
 		if (this.tab === "projects") this.timer = setTimeout(() => void this.load(), PROJECTS_MS).unref();
+		// Fires come from other processes too.
+		if (this.tab === "schedules") this.timer = setTimeout(() => void this.load(), 5000).unref();
 		this.host.redraw();
 	}
 
@@ -302,6 +314,21 @@ export class Hub implements Component {
 			if (key("y")) this.act(this.host.core.call("memory.forget", { cwd: this.host.cwd, id, delete: true }));
 			return this.host.redraw();
 		}
+		if (this.dropping) {
+			const { id } = this.dropping;
+			this.dropping = undefined;
+			if (key("y")) this.act(this.host.core.call("schedule.set", { id, op: "cancel" }));
+			return this.host.redraw();
+		}
+		const plan = this.plans[this.plan];
+		if (this.tab === "schedules" && !this.reader && key("up", "k", "down", "j", "x", "p")) {
+			const open = plan?.state === "active" || plan?.state === "paused";
+			if (key("x") && plan && open) this.dropping = plan;
+			// The user's key is their yes to resume what it does.
+			else if (key("p") && plan && open) this.act(this.host.core.call("schedule.set", { id: plan.id, op: plan.state === "active" ? "pause" : "resume", approved: true }));
+			else this.plan = Math.min(Math.max(0, this.plans.length - 1), Math.max(0, this.plan + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
+			return this.host.redraw();
+		}
 		if (this.tab === "memory" && !this.reader && key("up", "k", "down", "j", "x", "o")) {
 			if (key("x") && note) this.deleting = note;
 			else if (key("o") && note?.status === "active") this.act(this.host.core.call("memory.forget", { cwd: this.host.cwd, id: note.id }));
@@ -415,6 +442,8 @@ export class Hub implements Component {
 						? "↑↓ · enter its runs · tab next · esc close"
 						: this.tab === "memory"
 						? "↑↓ · o obsolete · x delete · tab next · esc close"
+						: this.tab === "schedules"
+							? "↑↓ · p pause/resume · x cancel · tab next · esc close"
 						: "↑↓ scroll · tab next · esc close";
 		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
 		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}  ${theme.fg("dim", "g pause/resume · e end")}`, ""] : [];
@@ -430,6 +459,8 @@ export class Hub implements Component {
 			? [theme.fg("error", format.clean(this.problem))]
 			: this.deleting
 				? [theme.fg("accent", `Delete note ${this.deleting.id}? y delete · any other key: no`)]
+				: this.dropping
+				? [theme.fg("accent", `Cancel schedule ${this.dropping.id}? y cancel · any other key: no`)]
 				: this.asking
 				? this.question(this.asking, width - 1).map((line) => theme.fg("accent", line))
 				: this.said
@@ -443,6 +474,7 @@ export class Hub implements Component {
 	private main(width: number): string[] {
 		if (this.tab === "memory") return this.memory();
 		if (this.tab === "projects") return this.overview(width);
+		if (this.tab === "schedules") return this.schedules(width);
 		if (this.tab !== "agents") return this.scroll(this.pages[this.tab] ?? this.message, width);
 		if (!this.runs.length) return [` ${this.host.theme.fg("dim", this.message)}`];
 		const { theme } = this.host;
@@ -487,6 +519,24 @@ export class Hub implements Component {
 			const summary = p.needs_you ? theme.fg("warning", p.summary) : theme.fg("muted", p.summary);
 			return [` ${mark} ${flag} ${name}  ${summary}`, truncateToWidth(`     ${theme.fg("dim", below)}`, width)];
 		});
+	}
+
+	private schedules(width: number): string[] {
+		const { theme } = this.host;
+		if (!this.plans.length) return [` ${theme.fg("dim", this.message)}`];
+		const size = Math.max(1, Math.min(this.plans.length, Math.ceil(this.page / 2)));
+		const start = Math.min(Math.max(0, this.plan - size + 1), this.plans.length - size);
+		const rows = this.plans.slice(start, start + size).map((s, i) => {
+			const mark = start + i === this.plan ? theme.fg("accent", "›") : " ";
+			const place = s.cwd === this.host.cwd ? "" : theme.fg("dim", ` [${format.clean(basename(s.cwd))}]`);
+			const row = ` ${mark} ${line(s)}${place}`;
+			return s.state === "active" ? row : theme.fg("dim", row);
+		});
+		const current = this.plans[this.plan] as Schedule;
+		const waiting = current.pending.length ? [`${current.pending.length} not told to its session yet`] : [];
+		const fires = current.history.length ? current.history.slice(-5).map(fireLine) : ["It has not fired yet."];
+		const below = [...waiting, ...fires].flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
+		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}
 
 	private memory(): string[] {
