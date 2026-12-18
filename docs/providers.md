@@ -38,14 +38,19 @@ options stay, and the Pi you use never loads that file. Its tools are
 `edit_file`, `write_file` and `shell`, not Pi's names, so a Pi that failed to
 load it has no tool that writes. `edit_file` and `write_file` refuse a target
 whose real path, links resolved and for a new file through its nearest existing
-parent, is outside the copy or in its `.git`. `shell` runs each command under
-bwrap, which mirrors Claude's sandbox with no domain allowed and Codex's
-`workspace-write`: no network, only the copy writable and its `.git` not, a
-private `/tmp` as `TMPDIR`, and everything else readable except `~/.ssh`,
-`~/.aws`, `~/.config/gcloud`, `~/.azure` and `~/.gnupg`, which Claude hides by
-default. Pi itself and its read tools stay outside, as in a read-only run and
-as Claude does: its logins and token refreshes write to `~/.pi/agent`, which no
-command may change. The probe starts bwrap once. Where
+parent, is outside the copy or in its `.git`, and then write under bwrap, so a
+link swapped in after that check meets a read-only view. `shell` runs each
+command under bwrap, which mirrors Claude's sandbox with no domain allowed and
+Codex's `workspace-write`: no network, only the copy writable and its `.git`
+not, a private `/tmp` as `TMPDIR`, and everything else readable except
+`~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.azure` and `~/.gnupg`, which Claude
+hides by default, and `~/.kube` and `~/.docker`, cluster and registry logins
+that a worker without network cannot use. Pi itself and its read tools stay
+outside, as in a read-only run: its logins and token refreshes write to
+`~/.pi/agent`, which no command may change. Claude's headless worker cannot
+read outside its working folder at all, since no one can approve that, so
+`read`, `ls`, `grep` and `find` refuse those credential folders, and a search
+that would walk into one. The probe starts bwrap once. Where
 that fails (not installed, macOS, user namespaces refused, as by AppArmor on
 newer Ubuntu or on many clusters) Pi stays read-only, and a write run is refused
 with the reason.

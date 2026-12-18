@@ -2,7 +2,7 @@
 //! Linux. It mirrors Claude's sandbox with no domain allowed and Codex's
 //! workspace-write: no network, the copy writable but not its link to the
 //! repository, a private /tmp, and the rest readable except the credentials
-//! Claude hides by default.
+//! Claude hides by default, and those of Kubernetes and Docker.
 use crate::process::{self, Spec};
 use std::{
     ffi::OsString,
@@ -10,14 +10,30 @@ use std::{
     time::Duration,
 };
 
-/// Folders of the home directory that Claude's sandbox hides by default.
-const HIDDEN: &[&str] = &[".ssh", ".aws", ".config/gcloud", ".azure", ".gnupg"];
+/// Folders of the home directory that Claude's sandbox hides by default; a
+/// worker without network has no use for cluster and registry logins either.
+const HIDDEN: &[&str] = &[
+    ".ssh",
+    ".aws",
+    ".config/gcloud",
+    ".azure",
+    ".gnupg",
+    ".kube",
+    ".docker",
+];
 
 /// The home directory the worker gets.
 pub fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|h| h.is_absolute())
+}
+
+/// The credential folders of `home`, which workers may not read.
+pub fn hidden(home: Option<&Path>) -> Vec<PathBuf> {
+    home.map_or_else(Vec::new, |home| {
+        HIDDEN.iter().map(|name| home.join(name)).collect()
+    })
 }
 
 /// The command that runs a program inside the boundary for `copy`, up to its `--`.
@@ -33,11 +49,8 @@ pub fn wrap(bwrap: &Path, copy: &Path, home: Option<&Path>) -> Vec<String> {
         add(&["--ro-bind", &at(&link), &at(&link)]);
     }
     // An empty folder over each; one that does not exist cannot be read anyway.
-    for name in HIDDEN {
-        let dir = home.map(|home| home.join(name));
-        if let Some(dir) = dir.filter(|dir| dir.is_dir()) {
-            add(&["--tmpfs", &at(&dir)]);
-        }
+    for dir in hidden(home).iter().filter(|dir| dir.is_dir()) {
+        add(&["--tmpfs", &at(dir)]);
     }
     add(&[
         "--unshare-net",
@@ -105,10 +118,10 @@ mod tests {
         let (copy, outside, home) = (base.join("copy"), base.join("outside"), base.join("home"));
         std::fs::create_dir_all(&copy).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::create_dir_all(home.join(".config/gcloud")).unwrap();
-        std::fs::create_dir_all(home.join(".ssh")).unwrap();
-        std::fs::write(home.join(".ssh/id_test"), "private\n").unwrap();
-        std::fs::write(home.join(".config/gcloud/token"), "private\n").unwrap();
+        for dir in hidden(Some(&home)) {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("secret"), "private\n").unwrap();
+        }
         std::fs::write(home.join("notes"), "public\n").unwrap();
         let bwrap = match check(&base).await {
             Ok(bwrap) => bwrap,
@@ -123,7 +136,7 @@ mod tests {
             echo x >>"$0/.git" 2>/dev/null && echo wrote-link
             echo tmp >/tmp/t && cat /tmp/t
             grep -c : /proc/net/dev
-            cat "$2/notes" "$2/.ssh/id_test" "$2/.config/gcloud/token" 2>/dev/null"#;
+            cat "$2/notes" "$2"/.*/secret "$2"/.config/*/secret 2>/dev/null"#;
         let mut args = wrap(&bwrap, &copy, Some(&home));
         let program = args.remove(0);
         // This checkout can lie under /tmp, which the boundary replaces: the

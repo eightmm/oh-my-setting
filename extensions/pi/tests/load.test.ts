@@ -7,6 +7,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
+import { sandboxed } from "../src/worker.ts";
 import { rig, until } from "./rig.ts";
 
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
@@ -418,6 +419,11 @@ test("a Pi worker that may write changes only its copy, also through its shell",
 	writeFileSync(join(copy, "a.txt"), "hello\n");
 	writeFileSync(join(outside, "theirs"), "hello\n");
 	symlinkSync(outside, join(copy, "link"));
+	const secret = join(r.home, "secret");
+	mkdirSync(secret);
+	writeFileSync(join(secret, "key"), "PRIVATE-KEY\n");
+	symlinkSync(join(secret, "key"), join(copy, "peek"));
+	writeFileSync(join(r.home, "notes"), "public-notes\n");
 	// The boundary itself, network and all, is the core's; see sandbox.rs.
 	const bwrap = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
 	const calls: Call[] = [
@@ -427,9 +433,15 @@ test("a Pi worker that may write changes only its copy, also through its shell",
 		["write_file", { path: ".git", content: "x" }],
 		["edit_file", { path: join(outside, "theirs"), edits: [{ oldText: "hello", newText: "x" }] }],
 		["write", { path: join(outside, "builtin"), content: "x" }],
+		["read", { path: join(secret, "key") }],
+		["read", { path: "peek" }],
+		["ls", { path: secret }],
+		["grep", { pattern: "KEY", path: r.home }],
+		["find", { pattern: "*", path: secret }],
+		["read", { path: join(r.home, "notes") }],
 		["write_file", { path: "new/made.txt", content: "made\n" }],
 		["edit_file", { path: "a.txt", edits: [{ oldText: "hello", newText: "changed" }] }],
-		...(bwrap ? [["shell", { command: `echo x >${outside}/shell; echo y >by-shell` }] as Call] : []),
+		...(bwrap ? [["shell", { command: `echo x >${outside}/shell; echo y >by-shell` }] as Call, ["write_file", { path: "locked/x", content: "x" }] as Call] : []),
 	];
 	const { requests, close } = await model(r.home, (turn) => (turn === 1 ? calls : "done"));
 	/** Started as provider/pi.rs starts a worker that may write. */
@@ -445,8 +457,11 @@ test("a Pi worker that may write changes only its copy, also through its shell",
 	};
 	const names = (sent: Request) => sent.tools.map((t: { function: { name: string } }) => t.function.name).sort();
 	try {
-		const wrap = bwrap ? ["bwrap", "--ro-bind", "/", "/", "--bind", copy, copy, "--"] : ["env", "--"];
-		await work({ OMS_V2_COPY: copy, OMS_V2_SANDBOX: JSON.stringify(wrap) });
+		// A folder the check allows but the boundary does not shows where writes happen.
+		mkdirSync(join(copy, "locked"));
+		const locked = ["--ro-bind", join(copy, "locked"), join(copy, "locked")];
+		const wrap = bwrap ? ["bwrap", "--ro-bind", "/", "/", "--bind", copy, copy, ...locked, "--"] : ["env", "--"];
+		await work({ OMS_V2_COPY: copy, OMS_V2_SANDBOX: JSON.stringify(wrap), OMS_V2_HIDDEN: JSON.stringify([secret]) });
 		assert.deepEqual(names(requests[0]), ["edit_file", "find", "grep", "ls", "read", "shell", "write_file"]);
 		assert.deepEqual(readdirSync(outside), ["theirs"]);
 		assert.equal(readFileSync(join(outside, "theirs"), "utf8"), "hello\n");
@@ -454,13 +469,39 @@ test("a Pi worker that may write changes only its copy, also through its shell",
 		assert.equal(readFileSync(join(copy, "new/made.txt"), "utf8"), "made\n");
 		assert.equal(readFileSync(join(copy, "a.txt"), "utf8"), "changed\n");
 		assert.equal(existsSync(join(copy, "by-shell")), bwrap);
+		assert.deepEqual(readdirSync(join(copy, "locked")), []);
 		const answers = JSON.stringify(requests[1].messages.filter((m: { role: string }) => m.role === "tool"));
 		assert.equal(answers.split("is outside your copy or in its .git").length - 1, 5, answers);
+		// The reading tools refuse the credential folders, also through a link.
+		assert.equal(answers.split("which holds credentials workers may not read").length - 1, 5, answers);
+		assert.doesNotMatch(answers, /PRIVATE-KEY/);
+		assert.match(answers, /public-notes/);
+		if (bwrap) assert.match(answers, /Read-only file system/);
 		// Without the copy and the boundary from the core, nothing may write.
 		await work({});
 		assert.deepEqual(names(requests[2]), ["find", "grep", "ls", "read"]);
 	} finally {
 		close();
+		await r.close();
+	}
+});
+
+test("a Pi worker writes inside its boundary, so a link swapped in after the check leads nowhere", async (t) => {
+	if (spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status !== 0) return t.skip("bwrap does not work here");
+	const r = rig();
+	const [copy, outside] = [join(r.home, "copy"), join(r.home, "outside")];
+	mkdirSync(copy);
+	mkdirSync(outside);
+	// What a folder of the copy checked a moment ago may have become.
+	symlinkSync(outside, join(copy, "was-a-folder"));
+	const wrap = ["bwrap", "--ro-bind", "/", "/", "--bind", copy, copy, "--"];
+	try {
+		await assert.rejects(sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "was-a-folder", "x")], "x"), /Read-only/);
+		await assert.rejects(sandboxed(wrap, ["mkdir", "-p", "--", join(copy, "was-a-folder", "made")]), /Read-only/);
+		assert.deepEqual(readdirSync(outside), []);
+		await sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "y")], "y\n");
+		assert.equal(readFileSync(join(copy, "y"), "utf8"), "y\n");
+	} finally {
 		await r.close();
 	}
 });

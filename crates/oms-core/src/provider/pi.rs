@@ -44,9 +44,11 @@ pub fn command(job: &Job<'_>) -> Command {
             let bwrap = find_program(None, "bwrap").unwrap_or_else(|| "bwrap".into());
             let home = crate::sandbox::home();
             let wrap = crate::sandbox::wrap(&bwrap, copy, home.as_deref());
+            let hidden = serde_json::to_string(&crate::sandbox::hidden(home.as_deref()));
             let wrap = serde_json::to_string(&wrap);
             env.push(("OMS_V2_COPY".into(), copy.display().to_string()));
             env.push(("OMS_V2_SANDBOX".into(), wrap.unwrap_or_default()));
+            env.push(("OMS_V2_HIDDEN".into(), hidden.unwrap_or_default()));
             args.extend(["-e".into(), worker(job.paths).into_os_string()]);
             args.extend(["--tools", WRITE_TOOLS].map(OsString::from));
         }

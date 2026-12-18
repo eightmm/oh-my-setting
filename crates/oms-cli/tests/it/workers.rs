@@ -462,12 +462,15 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
     );
     let env = rig.read("env.pi");
     let ssh = format!("--tmpfs\",\"{}/.ssh\"", rig.home.display());
+    let hidden = format!("OMS_V2_HIDDEN=[\"{}/.ssh\"", rig.home.display());
     for part in [
         "OMS_V2_COPY=",
         "OMS_V2_SANDBOX=[",
         "--unshare-net",
         "--ro-bind\",\"/\",\"/\"",
         &ssh,
+        &hidden,
+        "/.kube\"",
     ] {
         assert!(env.contains(part), "{part}: {env}");
     }
