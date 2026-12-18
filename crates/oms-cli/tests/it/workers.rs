@@ -210,6 +210,76 @@ fn every_method_and_notification_keeps_its_contract() {
 }
 
 #[test]
+fn a_failed_check_names_the_commit_or_an_earlier_pass_before_the_code() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let cwd = rig.repo.display().to_string();
+    let flag = rig.home.join("flag");
+    let recipe = format!("check:\n\ttest -f {}\n", flag.display());
+    fs::write(rig.repo.join("Makefile"), &recipe).unwrap();
+    rig.git(&["add", "Makefile"]);
+    let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    rig.git(&[&id[..], &["commit", "-qm", "check"]].concat());
+    let check = |c: &mut Client| {
+        let job = json!({"command": "make check", "cwd": cwd, "env": {}, "record_workspace": true});
+        let job = c.call("job.start", job).unwrap();
+        let ended = c.wait(job["run"]["id"].as_str().unwrap());
+        let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+        let last = found["checks"][0]["last"].clone();
+        assert_eq!(last["run"], ended["id"], "{found}");
+        (last, found["text"].as_str().unwrap().to_string())
+    };
+    let edit =
+        |more: &str| fs::write(rig.repo.join("Makefile"), format!("{recipe}{more}")).unwrap();
+    // A new file is a change too: what failed beside it is not the commit's failure.
+    fs::write(rig.repo.join("new_test.txt"), "draft\n").unwrap();
+    let (first, _) = check(&mut c);
+    assert_eq!(
+        (first["state"].as_str(), first["cause"].as_str()),
+        (Some("failed"), Some("code")),
+        "{first}"
+    );
+    edit("# changed\n");
+    assert_eq!(check(&mut c).0["cause"], "code");
+    fs::remove_file(rig.repo.join("new_test.txt")).unwrap();
+    edit("");
+    let (base, _) = check(&mut c);
+    assert_eq!(base["cause"], "code", "{base}");
+    edit("# changed\n");
+    let (again, text) = check(&mut c);
+    assert_eq!(again["cause"], "pre_existing", "{again}");
+    let base = base["run"].as_str().unwrap();
+    let said = format!(
+        "run {base} also failed with exit 2 on the commit without these changes; compare its log"
+    );
+    assert_eq!(again["evidence"].as_str(), Some(said.as_str()));
+    assert!(
+        text.contains(&format!("likely pre-existing: {said}]")),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("pre-existing means the commit alone also failed with that exit code."),
+        "{text}"
+    );
+    fs::write(&flag, "").unwrap();
+    let (passed, text) = check(&mut c);
+    assert_eq!(
+        (passed["state"].as_str(), &passed["cause"]),
+        (Some("passed"), &Value::Null)
+    );
+    assert!(!text.contains("likely"), "{text}");
+    fs::remove_file(&flag).unwrap();
+    let (flaky, _) = check(&mut c);
+    assert_eq!(flaky["cause"], "flaky", "{flaky}");
+    let said = format!(
+        "run {} passed on these files",
+        passed["run"].as_str().unwrap()
+    );
+    assert_eq!(flaky["evidence"].as_str(), Some(said.as_str()));
+    c.call("shutdown", json!({})).unwrap();
+}
+
+#[test]
 fn a_capability_seen_working_is_verified_until_the_cli_changes() {
     let rig = Rig::new();
     let mut c = rig.serve();

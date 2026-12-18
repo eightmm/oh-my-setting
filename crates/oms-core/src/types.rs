@@ -322,6 +322,9 @@ pub struct WorkspacePoint {
     /// The commit checked out; the tree holds the files as they were, changes included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// Nothing but ignored files differs from `head`: a result of the commit itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

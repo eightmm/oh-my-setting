@@ -31,6 +31,8 @@ export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 export const CHECK_KINDS = ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"] as const;
 export const CHECK_SCOPES = ["affected", "full"] as const;
 export const RESULT_STATES = ["passed", "failed", "blocked", "inconclusive", "stale"] as const;
+/** Why a check did not pass, as its files, log and earlier jobs suggest; only `code` is fixed by editing. */
+export const FAILURE_CAUSES = ["code", "environment", "dependency", "network", "resources", "timeout", "flaky", "pre_existing"] as const;
 /** A check named by one of the project's files, with the last result of the job that ran it. */
 export interface Check {
 	command: string;
@@ -54,6 +56,8 @@ export interface Check {
 		summary: string;
 		log: string | null;
 		environment: string[];
+		cause: (typeof FAILURE_CAUSES)[number] | null;
+		evidence: string | null;
 	} | null;
 }
 export const SCOPES = ["user", "machine", "project", "task", "experiment"] as const;
@@ -133,8 +137,8 @@ export interface Run {
 	exit_code: number | null;
 	log: string | null;
 	workspace_observation?: {
-		before: { tree: string; omitted: number; head?: string } | null;
-		after: { tree: string; omitted: number; head?: string } | null;
+		before: { tree: string; omitted: number; head?: string; clean?: boolean } | null;
+		after: { tree: string; omitted: number; head?: string; clean?: boolean } | null;
 		machine?: string;
 		environment?: string[];
 	};

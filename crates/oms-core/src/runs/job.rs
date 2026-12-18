@@ -168,13 +168,19 @@ impl Manager {
             .ok()?;
         let tree = seen.tree?;
         let head = workspace::git(cwd, &["rev-parse", "--verify", "-q", "HEAD"], &[]).await;
+        let head = head
+            .ok()
+            .map(|h| h.trim().to_string())
+            .filter(|h| !h.is_empty());
+        // Only ignored files may differ: a new file is as much a change as an edit.
+        let status = workspace::git(cwd, &["status", "--porcelain", "-uall"], &[]);
+        let status = tokio::time::timeout(Duration::from_secs(5), status).await;
+        let clean = head.is_some() && matches!(status, Ok(Ok(s)) if s.trim().is_empty());
         Some(WorkspacePoint {
             tree,
             omitted: seen.left_out.len(),
-            head: head
-                .ok()
-                .map(|h| h.trim().to_string())
-                .filter(|h| !h.is_empty()),
+            head,
+            clean,
         })
     }
 

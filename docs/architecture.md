@@ -200,7 +200,7 @@ and while the settings cannot be read it is off.
 
 A verification command can opt into `background: true, record_workspace: true`.
 The core then records best-effort Git tree IDs and omitted-path counts just before
-and after the command, using the existing history snapshot rules and disposable
+and after the command, with the commit and whether any tracked file differed from it, using the existing history snapshot rules and disposable
 Git storage. This does not update the repository's index or keep new objects.
 Missing readings are unknown; a difference means the recorded content changed.
 Matching endpoints do not prove that all inputs were seen or unchanged between
@@ -290,6 +290,24 @@ The commit, tree, machine and environment are recorded only for a job with
 `inconclusive` (timed out, cancelled, or the files changed while it ran), and `stale` when
 the files now differ from those it ran on, or nobody recorded them: an earlier result is
 never shown as one of the current files.
+
+A result that did not pass also carries a likely `cause`, with the `evidence` it was read
+from, so the model does not edit code for a failure the code did not cause. What was seen of
+the files comes first: `flaky` when an earlier job of the same command passed on the same
+files; `pre_existing` when the newest earlier job that passed or failed on the commit itself
+(nothing but ignored files differed from it, so a new file counts as a change) failed with
+the same exit code while this one ran on changes to it. Only the exit code is compared, so
+the evidence names that run for its log. A checkout with stray new files therefore never
+gets this cause. Then the last 64 KiB of the log and the summary, for phrases tools print and
+tests rarely do: `resources` (out of memory, GPU or disk), `network` (a name that does not
+resolve, a network that cannot be reached), `dependency` (a package or version that cannot
+be resolved, an outdated lock file) and `environment` (a bad interpreter, a system library
+of another version). Words a test may print itself, such as a missing module, a refused
+connection or a denied file, are not read as a cause. Then the exit: `timeout` for a job
+that ran out of time, `resources` for exit 137, `environment` for 126 or 127 or a job that
+did not start; and otherwise `code`. A log line given as evidence is cleaned like any other
+command output. A remote job is a run of its own (see Other computers), not a check's result, so
+no check waits in a queue.
 
 The files are text anyone may have written, so the commands are untrusted data, and the
 model is told so. Every source passes one gate: a command is one program with plain
