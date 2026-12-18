@@ -165,7 +165,11 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     if s.quota.is_none() && s.billing == Billing::Subscription {
         // Codex moves on to credits by itself, so a full plan must be visible.
         s.billing = Billing::Unknown;
-        s.notes.push("plan limits could not be read".into());
+        let why = limits.pointer("/error/message").and_then(Value::as_str);
+        let why = why.map_or(String::new(), |m| {
+            format!(": {}", m.chars().take(160).collect::<String>())
+        });
+        s.notes.push(format!("plan limits could not be read{why}"));
     }
 }
 
@@ -196,9 +200,14 @@ async fn account(p: &Probe<'_>) -> Result<[Value; 2]> {
         "\n",
     );
     p.ask(&["app-server"], input, |row| {
-        // An error reply counts as an answer, so a logged-out CLI ends fast.
+        // An error reply counts as an answer, so a logged-out CLI ends fast; it is
+        // kept to say why.
         let at = row.get("id")?.as_u64()?.checked_sub(2)?;
-        Some((at as usize, row.get("result").cloned().unwrap_or_default()))
+        let error = || serde_json::json!({ "error": row.get("error") });
+        Some((
+            at as usize,
+            row.get("result").cloned().unwrap_or_else(error),
+        ))
     })
     .await
 }
