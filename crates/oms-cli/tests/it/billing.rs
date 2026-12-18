@@ -458,16 +458,21 @@ fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
 #[test]
 fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     let rig = Rig::new();
-    // A server of the user's that lists its model, as `GET /v1/models` does.
+    // A server of the user's that lists its model, as `GET /v1/models` does, until it stops.
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = stopped.clone();
     std::thread::spawn(move || {
         for mut stream in server.incoming().flatten() {
             use std::io::{Read, Write};
             let mut asked = [0; 1024];
             let _ = stream.read(&mut asked);
             let body = r#"{"object":"list","data":[{"id":"qwen-9-coder"}]}"#;
-            let _ = write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}");
+            let _ = match stop.load(std::sync::atomic::Ordering::SeqCst) {
+                true => write!(stream, "HTTP/1.0 503 Service Unavailable\r\n\r\n"),
+                false => write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}"),
+            };
         }
     });
     // Fragments that match a route of each kind before the plan.
@@ -620,9 +625,19 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     };
     let before = calls();
     let named = json!({"provider": "pi", "model": "ollama/qwen-9-coder"});
-    let held: Vec<_> = (0..3)
+    let mut held: Vec<_> = (0..2)
         .map(|i| c.run(&format!("FAKE=gate {i}"), named.clone()))
         .collect();
+    crate::rig::eventually("two run on it", || calls() - before == 2);
+    // Picked by OMS, it does not wait while another can take the run.
+    let passed = c.finish("look past", json!({"profile": "fast"}));
+    assert_eq!(passed["provider"], "codex", "{passed}");
+    assert_eq!(
+        passed["attempts"][0]["error"]["kind"], "limit_reached",
+        "{passed}"
+    );
+    // Named, it waits.
+    held.push(c.run("FAKE=gate 2", named.clone()));
     let third = c.until(|n| n.to_string().contains("2 runs use the server of"));
     assert_eq!(calls() - before, 2, "{third}");
     rig.put("open", "");
@@ -652,6 +667,41 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
         review.contains("pi skipped: local models: deep work stays"),
         "{review}"
     );
+    // A server that stops while the plans before it fail is passed over at the start.
+    rig.cli(&["run", "--dry-run", "x"]);
+    stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+    let spent = "FAKE=quota@codex FAKE=quota@claude FAKE=quota@agy";
+    let down = c.finish(spent, json!({}));
+    assert_eq!(kind(&down), "transport_error", "{down}");
+    let said = down["error"]["message"].as_str().unwrap_or_default();
+    assert!(said.contains("ollama/qwen-9-coder is down"), "{down}");
+    stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+    // The same model at another address has not worked there yet.
+    let moved = catalog
+        .to_string()
+        .replace(&format!("127.0.0.1:{port}"), &format!("localhost:{port}"));
+    rig.put("pi.models", &moved);
+    c.call("providers.list", json!({"refresh": true})).unwrap();
+    let models = rig.json(&["models", "pi"])[0]["models"].clone();
+    let at = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "ollama/qwen-9-coder");
+    assert_eq!(at.unwrap()["last_verified_at"], Value::Null, "{models}");
+    let away = c.finish("look", json!({"profile": "fast"}));
+    assert_eq!(away["provider"], "codex", "{away}");
+    // Off: as before.
+    let config = rig.read(".config/oms-v2/config.toml");
+    rig.config(&format!("{config}\n[local]\nauto = false\n"));
+    let mut c = rig.serve();
+    let off = c.finish("look", json!({"profile": "fast", "provider": null}));
+    assert_eq!(off["provider"], "codex", "{off}");
+    let plan = String::from_utf8(
+        rig.cli(&["run", "--dry-run", "--profile", "fast", "x"])
+            .stdout,
+    );
+    assert!(!plan.unwrap().contains("local"));
 }
 
 #[test]

@@ -28,9 +28,11 @@ if (!providerName || !modelId) throw new Error("--model provider/id, as Pi names
 // biome-ignore lint: Pi's models.json, as written by its user.
 const provider: any = JSON.parse(readFileSync(flags.models, "utf8")).providers?.[providerName];
 if (!provider?.models?.some((m: { id: string }) => m.id === modelId)) throw new Error(`${flags.models} defines no ${flags.model}`);
-const host = new URL(provider.baseUrl).hostname.replace(/^\[|\]$/g, "");
-// Anything else may be a plan's allowance or paid per token.
-if (!(host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host))) throw new Error(`${flags.model} is not on this computer (${host})`);
+// Anything else may be a plan's allowance or paid per token; a model may name its own address.
+for (const url of [provider.baseUrl, ...provider.models.map((m: { baseUrl?: string }) => m.baseUrl).filter(Boolean)]) {
+  const host = new URL(url).hostname.replace(/^\[|\]$/g, "");
+  if (!(host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host))) throw new Error(`${flags.model} is not on this computer (${host})`);
+}
 const root = resolve(import.meta.dirname, "../../..");
 if (!existsSync(join(root, "target/debug/oms-v2")) && !process.env.OMS_V2_TEST_BIN) throw new Error("build the core first: cargo build");
 

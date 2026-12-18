@@ -404,6 +404,10 @@ pub struct RunRecord {
     pub session: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// For a model on a computer of the user's: the address it was run at. A success
+    /// verifies the model only at that address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     /// What the provider says it served; it can differ from the request.
     pub served_model: Option<String>,
     /// The served model is of another vendor than the one asked for.
@@ -494,6 +498,7 @@ impl RunRecord {
             session: None,
             provider: None,
             model: None,
+            endpoint: None,
             served_model: None,
             served_mismatch: false,
             served_note: None,

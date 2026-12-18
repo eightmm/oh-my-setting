@@ -385,22 +385,99 @@ fn class(provider: &str, kind: &str, url: &str) -> Billing {
     }
 }
 
+/// The parts of an `http` or `https` address that say where it goes. None for anything
+/// a URL parser could read otherwise: a `\`, a space, `%` or another sign in the host.
+struct Address {
+    tls: bool,
+    /// Lower case, without the brackets of an IPv6 address.
+    host: String,
+    port: u16,
+    /// Without query or fragment.
+    path: String,
+}
+
+fn address(url: &str) -> Option<Address> {
+    if url.contains(|c: char| c == '\\' || c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let tls = match scheme.to_ascii_lowercase().as_str() {
+        "http" => false,
+        "https" => true,
+        _ => return None,
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let path = tail
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let place = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = match place.strip_prefix('[') {
+        Some(v6) => {
+            let (host, after) = v6.split_once(']')?;
+            host.parse::<std::net::Ipv6Addr>().ok()?;
+            (
+                host,
+                after.strip_prefix(':').or(after.is_empty().then_some(""))?,
+            )
+        }
+        None => place.rsplit_once(':').unwrap_or((place, "")),
+    };
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+    if host.is_empty() || !place.starts_with('[') && !host.chars().all(name) {
+        return None;
+    }
+    let port = match port {
+        "" if tls => 443,
+        "" => 80,
+        port => port.parse().ok()?,
+    };
+    Some(Address {
+        tls,
+        host: host.to_ascii_lowercase(),
+        port,
+        path,
+    })
+}
+
+impl Address {
+    /// This computer: `localhost` or a loopback address, an IPv4 one inside IPv6 too.
+    fn loopback(&self) -> bool {
+        match self.host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V6(v6)) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+            Ok(ip) => ip.is_loopback(),
+            Err(_) => self.host == "localhost",
+        }
+    }
+    fn shown(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        let host = match self.host.contains(':') {
+            true => format!("[{}]", self.host),
+            false => self.host.clone(),
+        };
+        format!("{scheme}://{host}:{}{}", self.port, self.path)
+    }
+}
+
 /// Where an endpoint is: this computer, one the user named, or anywhere else.
 fn location(url: &str, own: &[String]) -> Location {
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = match host.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => host.split(':').next().unwrap_or_default(),
+    match address(url) {
+        Some(a) if a.loopback() => Location::Local,
+        Some(a) if own.iter().any(|o| o.eq_ignore_ascii_case(&a.host)) => Location::Remote,
+        _ => Location::Cloud,
     }
-    .to_ascii_lowercase();
-    if host == "localhost" || host == "::1" || host.starts_with("127.") {
-        Location::Local
-    } else if !host.is_empty() && own.iter().any(|o| o.eq_ignore_ascii_case(&host)) {
-        Location::Remote
-    } else {
-        Location::Cloud
+}
+
+/// The server behind an endpoint, the same for every name of this computer.
+pub fn server(endpoint: &str) -> String {
+    match address(endpoint) {
+        Some(a) if a.loopback() => format!("loopback:{}", a.port),
+        Some(a) => format!("{}:{}", a.host, a.port),
+        None => endpoint.into(),
     }
 }
 
@@ -427,16 +504,9 @@ async fn catalog(p: &Probe<'_>) -> Result<Vec<Value>> {
     Ok(rows.cloned().unwrap_or_default())
 }
 
-/// An address without the user name and password it may carry.
+/// An address without user name, password, query or fragment, any of which may hold a key.
 fn bare(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.into();
-    };
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let host = rest[..end]
-        .rsplit_once('@')
-        .map_or(&rest[..end], |(_, h)| h);
-    format!("{scheme}://{host}{}", &rest[end..])
+    address(url).map(|a| a.shown()).unwrap_or_default()
 }
 
 /// Within this, a server of the user's answers or counts as down.
@@ -467,8 +537,9 @@ fn health_of(model: &ModelInfo, listed: &Listed, at: i64) -> Health {
 }
 
 /// Whether the server of a model on a computer of the user's lists it now, from an
-/// answer of the last minute when one is kept. None for any other model.
-pub async fn health(store: &crate::store::Store, model: &ModelInfo) -> Option<Health> {
+/// answer of the last minute when one is kept and `anew` is false. None for any other
+/// model.
+pub async fn health(store: &crate::store::Store, model: &ModelInfo, anew: bool) -> Option<Health> {
     let endpoint = model.endpoint.as_deref()?;
     let name = crate::cache::name("local", &[endpoint]);
     let fresh = |_: &Listed, age: i64| age < HEALTH_SECS;
@@ -485,7 +556,7 @@ pub async fn health(store: &crate::store::Store, model: &ModelInfo) -> Option<He
             },
         })
     };
-    let reading = crate::cache::shared(store, &name, false, fresh, read)
+    let reading = crate::cache::shared(store, &name, anew, fresh, read)
         .await
         .ok()?;
     Some(health_of(
@@ -509,53 +580,97 @@ pub fn kept_health(store: &crate::store::Store, model: &ModelInfo) -> Option<Hea
 /// The ids a server of the user's lists at `GET {base}/models`, the OpenAI-style list
 /// that Pi's custom providers serve. Plain HTTP only, no key, no model call.
 async fn served(base: &str) -> std::result::Result<Vec<String>, String> {
-    use std::io::{Read, Write};
-    let rest = base
-        .strip_prefix("http://")
-        .ok_or("only plain http addresses are checked")?;
-    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let path = format!("/{}/models", path.trim_end_matches('/')).replacen("//", "/", 1);
-    let address = if authority
-        .rsplit_once(':')
-        .is_some_and(|(_, p)| !p.contains(']'))
-    {
-        authority.to_string()
-    } else {
-        format!("{authority}:80")
-    };
-    let host = authority.to_string();
-    let ask = move || -> std::result::Result<Vec<u8>, String> {
-        use std::net::ToSocketAddrs;
-        let to = address.to_socket_addrs().map_err(|e| e.to_string())?;
-        let to = to.into_iter().next().ok_or("no address")?;
-        let mut stream =
-            std::net::TcpStream::connect_timeout(&to, ANSWER).map_err(|e| e.to_string())?;
-        stream
-            .set_read_timeout(Some(ANSWER))
-            .map_err(|e| e.to_string())?;
-        stream
-            .set_write_timeout(Some(ANSWER))
-            .map_err(|e| e.to_string())?;
-        // HTTP/1.0: the answer comes whole, never in chunks, and ends with the connection.
-        let request =
-            format!("GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept: application/json\r\n\r\n");
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| e.to_string())?;
-        let mut answer = Vec::new();
-        stream
-            .take(1 << 20)
-            .read_to_end(&mut answer)
-            .map_err(|e| e.to_string())?;
-        Ok(answer)
-    };
+    let to = address(base).ok_or("its address cannot be checked")?;
+    if to.tls {
+        return Err("only plain http addresses are checked".into());
+    }
     let late = || format!("its server did not answer within {} s", ANSWER.as_secs());
-    let answer = tokio::time::timeout(ANSWER, tokio::task::spawn_blocking(ask))
+    let until = std::time::Instant::now() + ANSWER;
+    let answer = tokio::time::timeout(ANSWER, tokio::task::spawn_blocking(move || ask(&to, until)))
         .await
         .map_err(|_| late())?
         .map_err(|_| late())?
         .map_err(|e| format!("its server did not answer: {e}"))?;
     listed(&answer)
+}
+
+/// The most of an answer that is read.
+const MOST_ANSWER: usize = 256 * 1024;
+
+/// One GET, all of it before `until`, however slowly the server sends.
+fn ask(to: &Address, until: std::time::Instant) -> std::result::Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    let left = || {
+        until
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| format!("no answer within {} s", ANSWER.as_secs()))
+    };
+    // This computer needs no name service; a computer of the user's is looked up apart,
+    // so that a slow lookup is given up with the rest.
+    let ips: Vec<IpAddr> = match to.host.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) if to.host == "localhost" => {
+            vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+        }
+        Err(_) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let name = format!("{}:{}", to.host, to.port);
+            std::thread::spawn(move || {
+                use std::net::ToSocketAddrs;
+                let found = name.to_socket_addrs().map(|a| a.map(|a| a.ip()).collect());
+                let _ = tx.send(found.map_err(|e| e.to_string()));
+            });
+            rx.recv_timeout(left()?)
+                .map_err(|_| "its name was not found in time")??
+        }
+    };
+    let mut stream = None;
+    let mut why = "no address".to_string();
+    for ip in ips {
+        match std::net::TcpStream::connect_timeout(&SocketAddr::new(ip, to.port), left()?) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => why = e.to_string(),
+        }
+    }
+    let mut stream = stream.ok_or(why)?;
+    let host = match to.host.contains(':') {
+        true => format!("[{}]", to.host),
+        false => to.host.clone(),
+    };
+    let path = format!("{}/models", to.path.trim_end_matches('/'));
+    // HTTP/1.0: the answer comes whole, never in chunks, and ends with the connection.
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host}:{}\r\nAccept: application/json\r\n\r\n",
+        to.port
+    );
+    stream
+        .set_write_timeout(Some(left()?))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut answer = Vec::new();
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        stream
+            .set_read_timeout(Some(left()?))
+            .map_err(|e| e.to_string())?;
+        match stream.read(&mut chunk).map_err(|e| e.to_string())? {
+            0 => return Ok(answer),
+            n => answer.extend_from_slice(&chunk[..n]),
+        }
+        if answer.len() > MOST_ANSWER {
+            return Err(format!(
+                "its answer is longer than {} KiB",
+                MOST_ANSWER / 1024
+            ));
+        }
+    }
 }
 
 fn listed(answer: &[u8]) -> std::result::Result<Vec<String>, String> {
@@ -648,15 +763,41 @@ mod tests {
             ("https://gpu-box.evil.test/v1", Location::Cloud),
             ("https://localhost.evil.test", Location::Cloud),
             ("", Location::Cloud),
+            ("http://127.8.9.10:1/v1", Location::Local),
+            // An IPv4 loopback address written inside IPv6 is this computer too.
+            ("http://[::ffff:127.0.0.1]:8000/v1", Location::Local),
+            // Names that only begin like one, or that another parser reads otherwise.
+            ("http://127.0.0.1.evil.test/v1", Location::Cloud),
+            ("http://127.evil.test/v1", Location::Cloud),
+            ("http://evil.test\\@127.0.0.1/v1", Location::Cloud),
+            ("http://evil.test%2f@127.0.0.1/v1", Location::Local),
+            ("http://127.0.0.1%2e/v1", Location::Cloud),
+            ("http://localhost./v1", Location::Cloud),
+            ("http://gpu-box.:8000/v1", Location::Cloud),
+            ("http://[::1/v1", Location::Cloud),
+            ("http://127.0.0.1:99999/v1", Location::Cloud),
+            ("ftp://127.0.0.1/v1", Location::Cloud),
+            // Any address, not this computer by name: Pi may be told so, OMS is not.
+            ("http://0.0.0.0:8000/v1", Location::Cloud),
+            ("http://[::]:8000/v1", Location::Cloud),
         ] {
             assert_eq!(location(url, &own), at, "{url}");
         }
-        // The address kept for a check carries no user name or password.
+        // The address kept for a check carries no user name, password, query or fragment.
         assert_eq!(
-            bare("http://user:pw@gpu-box:8000/v1"),
+            bare("http://user:pw@gpu-box:8000/v1?key=k#f"),
             "http://gpu-box:8000/v1"
         );
         assert_eq!(bare("http://127.0.0.1:8000/v1"), "http://127.0.0.1:8000/v1");
+        assert_eq!(bare("http://localhost/v1"), "http://localhost:80/v1");
+        // One server, however it is named.
+        let one = [
+            "http://localhost:8000/v1",
+            "http://127.0.0.1:8000",
+            "http://[::1]:8000/x",
+        ];
+        assert!(one.iter().all(|e| server(e) == "loopback:8000"));
+        assert_eq!(server("http://gpu-box:8000/v1"), "gpu-box:8000");
         let model = ModelInfo::named("vllm/qwen-9");
         let ok = "HTTP/1.0 200 OK\r\ncontent-type: application/json\r\n\r\n";
         let list = listed(format!("{ok}{{\"data\":[{{\"id\":\"qwen-9\"}}]}}").as_bytes());
@@ -690,6 +831,47 @@ mod tests {
         let openai = "https://api.openai.com/v1";
         assert_eq!(class("openai", "oauth", openai), Billing::Unknown);
         assert_eq!(class("openai", "api_key", openai), Billing::Metered);
+    }
+
+    /// A server that sends slowly or too much is given up within the second.
+    #[tokio::test]
+    async fn a_slow_or_endless_answer_is_given_up_in_time() {
+        use std::io::{Read, Write};
+        let serve = |send: fn(&mut std::net::TcpStream)| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.read(&mut [0; 1024]);
+                    send(&mut stream);
+                }
+            });
+            format!("http://127.0.0.1:{port}/v1")
+        };
+        let drip = serve(|s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(100));
+                if s.write_all(b" ").is_err() {
+                    return;
+                }
+            }
+        });
+        let huge = serve(|s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            let _ = s.write_all(&vec![b' '; 300 * 1024]);
+        });
+        let good = serve(|s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"data\":[{\"id\":\"m\"}]}");
+        });
+        let began = std::time::Instant::now();
+        let slow = served(&drip).await.unwrap_err();
+        assert!(began.elapsed() < Duration::from_millis(1500), "{slow}");
+        let long = served(&huge).await.unwrap_err();
+        assert!(long.contains("longer than 256 KiB"), "{long}");
+        assert_eq!(served(&good).await.unwrap(), ["m"]);
+        let tls = served("https://127.0.0.1:1/v1").await.unwrap_err();
+        assert!(tls.contains("plain http"), "{tls}");
     }
 
     #[test]

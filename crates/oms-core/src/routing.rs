@@ -312,8 +312,11 @@ pub fn plan(
     }
     let keep = 1 + cfg.limits.max_fallbacks;
     let mut cut = choices.split_off(keep.min(choices.len()));
-    // It costs no plan anything, so it is the fallback past the others too.
-    if let Some(at) = cut.iter().position(|c| is_local(want, c)) {
+    // It costs no plan anything, so it is the fallback past the others too, unless the
+    // user wants none at all.
+    if cfg.limits.max_fallbacks > 0
+        && let Some(at) = cut.iter().position(|c| is_local(want, c))
+    {
         choices.push(cut.remove(at));
     }
     let others = cut.into_iter().map(|c| Excluded {
@@ -375,6 +378,9 @@ fn lane(want: &Want<'_>) -> std::result::Result<String, String> {
 /// Why a model may take this request unnamed, or why it may not.
 fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Result<String, String> {
     let now = crate::now();
+    let Some(verified) = model.last_verified_at else {
+        return Err("no run on it has succeeded yet; name it once".into());
+    };
     let health = model.health.as_ref().ok_or("its server was not checked")?;
     if !health.up {
         return Err(format!(
@@ -382,9 +388,6 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
             health.why.as_deref().unwrap_or("no answer")
         ));
     }
-    let Some(verified) = model.last_verified_at else {
-        return Err("no run on it has succeeded yet; name it once".into());
-    };
     let window = model
         .context_window
         .ok_or("its context window is not known")?;
@@ -1312,6 +1315,17 @@ mod tests {
             &|_| false,
         );
         assert_eq!(stop.unwrap_err().kind, FailureKind::QuotaExhausted);
+        // No fallbacks means none, this one included.
+        let mut cfg = Config::default();
+        cfg.limits.max_fallbacks = 0;
+        let one = plan(
+            &light(want(Action::Ask)),
+            &s,
+            &cfg,
+            &Project::default(),
+            &|_| false,
+        );
+        assert_eq!(ids(&one.unwrap()), ["codex"]);
         // A failure lowers it like any other.
         let p = plan(
             &fast(Action::Ask),

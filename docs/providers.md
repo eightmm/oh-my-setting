@@ -349,7 +349,7 @@ its class, its maker (`vendor`) where the id tells it, and where it computes
 | `subscription` | a sign-in Pi documents as a plan, at that plan's own address | also picked by OMS, where `[providers.pi]` lists name fragments |
 | `unknown` | another sign-in, such as OpenAI's at api.openai.com (an API organization may pay for it per token, which OMS cannot tell), or a plan sign-in sent to another address | only when named, with `subscription_only = false`, as a paid run |
 | `metered` | an API key | only when named, as a [paid run](#paid-runs) |
-| `local` | an endpoint on this computer (`localhost`, `127.*`, `[::1]`) or on one listed in `own_hosts` | when named, and for light work once it has worked ([below](#models-on-your-computers)) |
+| `local` | an `http(s)` endpoint on this computer (`localhost` or a loopback address such as `127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`; `0.0.0.0` is not one) or on one listed in `own_hosts`, by exact name; an address with `\` or another sign a URL parser could read otherwise is `cloud` | when named, and for light work once it has worked ([below](#models-on-your-computers)) |
 
 ```toml
 [providers.pi]
@@ -413,10 +413,13 @@ A model that Pi reaches on this computer or on one in `own_hosts` costs nothing 
 uses no plan, so OMS also picks it unnamed, through Pi's own login, when all of
 these hold:
 
-- its server lists it: `GET {baseUrl}/models` answers within 1 s, over plain HTTP and
-  without a key. The answer holds for 60 s for every session; only routing asks,
-  never the HUD, and OMS never starts or stops the server.
-- a run on it has succeeded before (`last_verified_at`): name it once to start.
+- its server lists it: `GET {baseUrl}/models` answers within 1 s in all, over plain
+  HTTP and without a key, in at most 256 KiB. This computer is reached without a name
+  lookup. The answer holds for 60 s for every session; only routing asks, never the
+  HUD, and OMS never starts or stops the server. The address OMS keeps and shows has
+  no user name, password, query or fragment.
+- a run on it at the same address has succeeded before (`last_verified_at`): name it
+  once to start, and again after its `baseUrl` changes.
 - the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless
   it asks for `deep`, or a subtask or write run of the `fast` profile. `deep` work,
   verification and larger reviews stay on the plans.
@@ -424,15 +427,18 @@ these hold:
   context window; the rest is for its instructions, what it reads and its answer.
 
 For `fast` work it ranks first; for other light work it is the fallback after the
-plans, even past `max_fallbacks`, so a spent or limited plan hands the run to it
-instead of a wait for a reset. A recent failure moves it last like any other, and
+plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands
+the run to it instead of a wait for a reset. A recent failure moves it last like any other, and
 `on_quota_exhausted = "stop"` still stops. The route says why, as `local: up,
 verified 2h ago, a read-only question`, or why not, as `local models:
-vllm/qwen4: down (connection refused)`. Before it starts, the run looks again: an
-answer older than the minute is renewed, and a server that is down by then is passed
-over with `transport_error`. A failed run falls back as usual
-and is recorded. Its server takes 2 runs at once, named or not, since it is
-usually one GPU. `[local] auto = false` turns the unnamed choice off.
+vllm/qwen4: down (connection refused)`. When the run reaches it after another choice
+failed or after a wait, it asks the server again, and one that is down by then is
+passed over with `transport_error`. A failed run falls back as usual and is
+recorded. Its server takes 2 runs at once, named or not, since it is usually one
+GPU; `localhost`, `127.0.0.1` and `[::1]` on one port are one server. When both are
+taken, a run OMS picked it for moves on to its next choice (`limit_reached` in its
+attempts) and waits only when it is the last. `[local] auto = false` turns the
+unnamed choice off.
 
 agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
 exists, but Google ranks it beside Neon, not above it, both draw on the same
