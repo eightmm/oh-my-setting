@@ -415,7 +415,9 @@ impl Server {
                 "allow_main_providers": manager.cfg.billing.allow_main_providers,
             },
             "recovered": recovered,
-            "hud": manager.cfg.hud,
+            "hud": manager.cfg.hud.mode,
+            "hud_height": manager.cfg.hud.height,
+            "hud_mouse": manager.cfg.hud.mouse,
             "bash": manager.cfg.bash,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))

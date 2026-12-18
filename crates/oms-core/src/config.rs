@@ -289,6 +289,68 @@ pub enum Hud {
     Off,
 }
 
+/// The height of the pane above Pi: its content's, or as many rows as given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Height {
+    Rows(u16),
+    Word(Follow),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Follow {
+    Auto,
+}
+
+/// `hud = "auto"` names only the mode; a `[hud]` table can say more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HudSettings {
+    pub mode: Hud,
+    pub height: Height,
+    /// Mouse mode in OMS's own tmux server, so that the pane's border can be dragged;
+    /// `false` leaves tmux's setting alone.
+    pub mouse: bool,
+}
+
+impl Default for HudSettings {
+    fn default() -> Self {
+        Self {
+            mode: Hud::Auto,
+            height: Height::Word(Follow::Auto),
+            mouse: true,
+        }
+    }
+}
+
+fn hud_settings<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> std::result::Result<HudSettings, D::Error> {
+    use serde::de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
+    struct Either;
+    impl<'de> Visitor<'de> for Either {
+        type Value = HudSettings;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a mode such as \"auto\", or a table with mode, height and mouse")
+        }
+        fn visit_str<E: serde::de::Error>(self, mode: &str) -> std::result::Result<Self::Value, E> {
+            let mode = Hud::deserialize(mode.into_deserializer())?;
+            Ok(HudSettings {
+                mode,
+                ..HudSettings::default()
+            })
+        }
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            HudSettings::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    from.deserialize_any(Either)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -301,7 +363,8 @@ pub struct Config {
     /// Open Pi inside tmux, so that it outlives its terminal.
     pub tmux: bool,
     /// How Pi shows the workspace when it starts.
-    pub hud: Hud,
+    #[serde(deserialize_with = "hud_settings")]
+    pub hud: HudSettings,
     /// Let Pi's `bash` run commands in the background and shorten long output.
     pub bash: bool,
     pub providers: BTreeMap<String, Provider>,
@@ -320,7 +383,7 @@ impl Default for Config {
             order: ["codex", "claude", "agy"].map(String::from).to_vec(),
             pass_env: Vec::new(),
             tmux: true,
-            hud: Hud::Auto,
+            hud: HudSettings::default(),
             bash: true,
             providers: BTreeMap::new(),
             accounts: BTreeMap::new(),
@@ -350,6 +413,11 @@ impl Config {
     fn checked(mut self, state: &Path) -> std::result::Result<Self, String> {
         if self.billing.strict_no_overage && self.billing.allow_credit_overage {
             return Err("strict_no_overage and allow_credit_overage exclude each other".into());
+        }
+        if let Height::Rows(rows) = self.hud.height
+            && !(2..=60).contains(&rows)
+        {
+            return Err("hud.height: \"auto\" or 2 to 60 rows".into());
         }
         for (id, provider) in &mut self.providers {
             if Kind::parse(id).is_none() {
@@ -711,5 +779,35 @@ mod tests {
     #[test]
     fn a_misspelled_key_is_an_error_not_a_silent_default() {
         assert!(toml::from_str::<Config>("[billing]\nsubscripton_only = false").is_err());
+        assert!(toml::from_str::<Config>("[hud]\nheigth = 9").is_err());
+    }
+
+    #[test]
+    fn the_hud_is_a_mode_or_a_table() {
+        let hud = |text: &str| toml::from_str::<Config>(text).map(|c| c.hud);
+        let given = HudSettings {
+            mode: Hud::Sidebar,
+            ..HudSettings::default()
+        };
+        assert_eq!(hud("hud = \"sidebar\"").unwrap(), given);
+        assert_eq!(hud("[hud]\nmode = \"sidebar\"").unwrap(), given);
+        let table = hud("[hud]\nheight = 12\nmouse = false").unwrap();
+        assert_eq!(
+            (table.mode, table.height, table.mouse),
+            (Hud::Auto, Height::Rows(12), false)
+        );
+        assert_eq!(
+            hud("[hud]\nheight = \"auto\"").unwrap().height,
+            Height::Word(Follow::Auto)
+        );
+        assert!(hud("hud = \"tall\"").is_err() && hud("[hud]\nheight = \"tall\"").is_err());
+        let state = std::env::temp_dir();
+        let checked = |text: &str| toml::from_str::<Config>(text).unwrap().checked(&state);
+        assert!(
+            checked("[hud]\nheight = 1")
+                .unwrap_err()
+                .contains("2 to 60")
+        );
+        assert!(checked("[hud]\nheight = 60").is_ok());
     }
 }

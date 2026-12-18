@@ -113,8 +113,13 @@ What you need to know stays in view: uncommitted work, the checks of your commit
 plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
 it in a pane that follows the shape of the window: beside Pi in a wide one (from 140
 columns), above it, as high as its content, in a tall one (from 80 by 50). A smaller window gets one to four
-lines above the input. Drag the pane's border for another size, or close it like any
-tmux pane; Pi goes on.
+lines above the input. Drag the pane's border for another size, which it then keeps, or close it like any
+tmux pane; Pi goes on. `/oms hud height auto` makes it follow its content again, `/oms hud height 12`
+keeps 12 rows; `[hud]` in the [settings](docs/providers.md#settings) sets either for every session.
+`/oms hud MODE` gives a dragged pane back the height of its content, or the one you set.
+To drag, OMS turns on tmux's mouse mode for Pi's session in its own server while the HUD is on, and
+gives the session its own setting back after `/oms hud off` and when Pi ends (`mouse = false` leaves
+tmux's setting alone); with mouse mode most terminals select text with Shift held while you drag.
 
 | | |
 |---|---|
@@ -123,6 +128,7 @@ tmux pane; Pi goes on.
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
+| `/oms hud height auto`, `/oms hud height N` | the pane above Pi follows its content again, or keeps N rows |
 | `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
 
 ## On the command line

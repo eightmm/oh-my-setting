@@ -246,6 +246,7 @@ run("a core of another revision is told once and goes on; one of another protoco
 	writeFileSync(older, `#!/bin/sh\nread -r _\necho '${hello}'\ncat >/dev/null\n`, { mode: 0o755 });
 	const before = new Core({ ...options, command: older, revision: "000000000000" });
 	assert.equal(await before.policy().then(() => before.revision), undefined);
+	assert.deepEqual(await before.hud(), { mode: "auto", height: "auto", mouse: true }, "and no [hud] table");
 	await before.close();
 	assert.deepEqual(told, ["OMS: this Pi has the extension of 000000000000 and a core of an earlier version. Type /reload to use what is installed."]);
 
@@ -777,6 +778,14 @@ function tui(r: Rig) {
 	return { seen, render, text: (width = 200) => render(width).join("\n"), up: () => seen.widget !== undefined };
 }
 
+run("a [hud] table in the settings reaches Pi as written", async (r) => {
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), '[hud]\nmode = "minimal"\nheight = 12\nmouse = false\n');
+	const core = new Core({ onNotice() {}, onRecovered() {}, onLost() {}, onSkew() {}, command: binary });
+	assert.deepEqual(await core.hud(), { mode: "minimal", height: 12, mouse: false });
+	await core.close();
+});
+
 run("the HUD is up from the start, can be switched and asks no model", async (r) => {
 	const { seen, render, text, up } = tui(r);
 	await r.emit("session_start");
@@ -799,6 +808,12 @@ run("the HUD is up from the start, can be switched and asks no model", async (r)
 		await r.command(bad);
 		assert.match(r.notes.at(-1) ?? "", new RegExp(`Unknown: /oms ${bad}\\..*hud auto\\|compact\\|minimal\\|sidebar\\|off`));
 	}
+	await r.command("hud height 12");
+	assert.match(r.notes.at(-1) ?? "", /keeps 12 rows/);
+	await r.command("hud height 1");
+	assert.match(r.notes.at(-1) ?? "", /Unknown: \/oms hud height 1\./);
+	await r.command("hud height auto");
+	assert.match(r.notes.at(-1) ?? "", /follows its content again/);
 	assert.deepEqual([...new Set(seen.keys)], ["oms-hud"]);
 	assert.deepEqual(r.calls(), []);
 	assert.deepEqual(r.messages, []);
