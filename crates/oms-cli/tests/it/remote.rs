@@ -1044,4 +1044,27 @@ fn no_run_takes_a_copy_while_anything_of_an_earlier_one_there_may_matter() {
     );
     rig.put("far/go2", "");
     assert!(within.wait_with_output().unwrap().status.success());
+
+    // A run forgotten here long ago no longer vouches for what it left.
+    fs::write(rig.repo.join("a.txt"), "old\n").unwrap();
+    let old = id(&rig.cli(&["on", "lab", "--", "true"]));
+    assert!(rig.cli(&["attach", &old, "--forget"]).status.success());
+    let offered = || copies(&rig, &["cleanup"]);
+    assert_eq!(used_by(&offered(), &old)["keep"], Value::Null);
+    let mark = rig
+        .home
+        .join(format!(".local/state/oms-v2/remote/{old}.read"));
+    let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(91 * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(&mark)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
+    let kept = offered();
+    let kept = used_by(&kept, &old)["keep"].clone();
+    assert!(
+        kept.as_str().unwrap().starts_with("nobody here can tell"),
+        "{kept}"
+    );
 }

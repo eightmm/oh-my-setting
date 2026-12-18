@@ -13,6 +13,9 @@ use crate::{
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// How long a run whose record was dropped still counts as read.
+const FORGOTTEN: std::time::Duration = std::time::Duration::from_secs(90 * 86_400);
+
 pub struct Asked<'a> {
     pub machine: Option<&'a str>,
     /// A repository's directory name.
@@ -130,15 +133,19 @@ async fn one(
     asked: &Asked<'_>,
     note: &mut (dyn FnMut(&str) + Send),
 ) -> Place {
-    let all = records(store);
-    let known: BTreeSet<_> = all.iter().map(|r| r.id.clone()).collect();
-    let mine: BTreeMap<String, Record> = all
+    let mine: BTreeMap<String, Record> = records(store)
         .into_iter()
         .filter(|r| r.machine == link.name)
         .map(|r| (r.id.clone(), r))
         .collect();
     let read = |id: &str| store.remote().join(format!("{id}.read")).exists();
-    let done = done(store);
+    let done = done(store, link.name, |place| match want {
+        None => true,
+        Some(w) => {
+            place.len() == w.len() + 9 && place.starts_with(w) && place[w.len()..].starts_with('-')
+        }
+    });
+    let vouched: BTreeSet<&str> = done.split(' ').collect();
     let vars = [
         ("DO", "storage"),
         ("PROJECT", "-"),
@@ -165,7 +172,8 @@ async fn one(
                     return;
                 };
                 let record = mine.get(id);
-                let dropped = record.is_none() && !known.contains(id);
+                // Its record was dropped, and what it says still counts.
+                let dropped = record.is_none() && vouched.contains(id);
                 let at = at.and_then(|a| a.parse().ok()).unwrap_or(0);
                 copy.last_used = copy.last_used.max(Some(at));
                 copy.runs.push(Use {
@@ -218,23 +226,35 @@ async fn one(
 
 /// The runs that have ended and whose output reached the user here, of every
 /// machine: only what they left may be removed, or taken by another run.
-pub(super) fn done(store: &Store) -> String {
+pub(super) fn done(store: &Store, machine: &str, of: impl Fn(&str) -> bool) -> String {
+    let here = |m: &str, place: &str| m == machine && of(place);
     let all = records(store);
     let known: BTreeSet<_> = all.iter().map(|r| r.id.clone()).collect();
     let read = |id: &str| store.remote().join(format!("{id}.read")).exists();
     let mut done: Vec<String> = all
         .iter()
-        .filter(|r| local(r, read(&r.id)) == Stage::Read)
+        .filter(|r| here(&r.machine, &r.place) && local(r, read(&r.id)) == Stage::Read)
         .map(|r| r.id.clone())
         .collect();
-    // Read once, and its record dropped since: it was over, and that stays true.
+    // Read once, and its record dropped since: it was over, and that stays true. After
+    // a while what it left counts as unknown again, so the list stays short.
     let files = std::fs::read_dir(store.remote())
         .into_iter()
         .flatten()
         .flatten();
-    let names = files.filter_map(|f| f.file_name().into_string().ok());
-    let marked = names.filter_map(|n| n.strip_suffix(".read").map(String::from));
-    done.extend(marked.filter(|id| !known.contains(id)));
+    for file in files {
+        let name = file.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".read").filter(|id| !known.contains(*id)) else {
+            continue;
+        };
+        let age = file.metadata().and_then(|m| m.modified()).ok();
+        let age = age.and_then(|t| t.elapsed().ok()).unwrap_or(FORGOTTEN);
+        let text = std::fs::read_to_string(file.path()).unwrap_or_default();
+        let (m, place) = text.split_once(' ').unwrap_or_default();
+        if age < FORGOTTEN && here(m, place) {
+            done.push(id.into());
+        }
+    }
     done.join(" ")
 }
 

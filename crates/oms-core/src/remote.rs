@@ -612,7 +612,7 @@ pub async fn start(
     };
     let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());
-    let done = storage::done(store);
+    let done = storage::done(store, asked.machine, |place| place == record.place);
     let vars = [
         ("DONE", done.as_str()),
         ("COMMIT", code.as_ref().map_or("", |c| &c.commit)),
@@ -958,7 +958,7 @@ async fn outlast(
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
     let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
-        seen(link.store, &record.id);
+        seen(link.store, record);
         return Ok(());
     };
     let vars = [
@@ -978,15 +978,20 @@ async fn outlast(
         true
     };
     if let Ok(Contact::Said) = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await {
-        seen(link.store, &record.id);
+        seen(link.store, record);
     }
     Ok(())
 }
 
 /// Its output, or the end of a job's, reached the user here: what it left there
 /// may go once its files are as they came.
-fn seen(store: &Store, id: &str) {
-    let _ = write_atomic(&store.remote().join(format!("{id}.read")), b"");
+/// It names where the run was, as it outlives the record.
+fn seen(store: &Store, record: &Record) {
+    let what = format!("{} {}", record.machine, record.place);
+    let _ = write_atomic(
+        &store.remote().join(format!("{}.read", record.id)),
+        what.as_bytes(),
+    );
 }
 
 /// The record as it stands now: one look if it may still run.
@@ -1285,7 +1290,7 @@ async fn follow(
             }
             (Contact::Said, Some(Word::End(code))) => {
                 record.progress = Progress::Ended(code);
-                seen(link.store, &id);
+                seen(link.store, record);
                 return Ok(());
             }
             (Contact::Said, Some(Word::Job(job))) => {
@@ -1301,7 +1306,7 @@ async fn follow(
                     let hint = "see with squeue whether it is there before you submit it again";
                     return no(format!("sbatch gave no job number; {hint}"));
                 }
-                seen(link.store, &id);
+                seen(link.store, record);
                 return Ok(());
             }
             (Contact::Said, Some(Word::Never)) => {
