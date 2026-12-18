@@ -40,6 +40,9 @@ impl Desk {
             let path = rig.home.join("bin").join(name);
             fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         }
+        // Sessions follow Git worktrees: none of the directories above this one counts.
+        let above = rig.home.parent().unwrap().display().to_string();
+        rig.env.push(("GIT_CEILING_DIRECTORIES".into(), above));
         for (name, value) in [("TERM", "xterm"), ("SHELL", "/bin/sh")] {
             rig.env.push((name.into(), value.into()));
         }
@@ -292,6 +295,70 @@ fn no_second_pi_starts_unseen() {
     let said = desk.refused("exec $oms --view sessions");
     assert!(said.contains("oms-v2 cli --view ACCOUNT"), "{said}");
     assert_eq!(count(), 2, "{}", opened());
+    tmux(&["kill-server"]);
+
+    // In a repository a session belongs to its top: it starts where it was asked for, and
+    // the next terminal joins it from anywhere in the worktree, and is told where it runs.
+    let deep = rig.repo.join("crates/deep");
+    fs::create_dir_all(&deep).unwrap();
+    let mut started = desk.shell("deep", "exec $oms");
+    let started = started.current_dir(&deep).spawn().unwrap();
+    eventually("it is named after the top", || shown() == "repo 1\n");
+    let listed = rig.json(&["sessions"]);
+    assert_eq!(listed[0]["directory"], deep.display().to_string());
+    let mut top = desk.shell("top", "exec $oms 2>\"$HOME/joined\"");
+    let top = top.current_dir(&rig.repo).spawn().unwrap();
+    eventually("both show it", || shown() == "repo 2\n");
+    let joined = rig.read("joined");
+    let line = format!("joined session repo, which runs in {}", deep.display());
+    assert!(joined.contains(&line), "{joined}");
+    assert_eq!(count(), 3, "{}", opened());
+    [started, top].into_iter().for_each(close);
+    // Another worktree, and a repository inside this one as a submodule is, are apart.
+    rig.git(&["worktree", "add", "-q", "--detach", "../tree"]);
+    let inner = rig.repo.join("crates/inner");
+    fs::create_dir_all(&inner).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&inner)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let apart = [rig.home.join("tree"), inner].map(|dir| {
+        let mut terminal = desk.shell("apart", "exec $oms");
+        terminal.current_dir(dir).spawn().unwrap()
+    });
+    eventually("each has its own", || {
+        shown() == "inner 1\nrepo 0\ntree 1\n"
+    });
+    apart.into_iter().for_each(close);
+    // One that an earlier version keyed by this directory alone is still found from here.
+    for name in ["=inner", "=tree", "=repo"] {
+        tmux(&["kill-session", "-t", name]);
+    }
+    let at = fs::metadata(&deep).unwrap();
+    let place = format!(
+        "{}:{}:",
+        std::os::unix::fs::MetadataExt::dev(&at),
+        std::os::unix::fs::MetadataExt::ino(&at)
+    );
+    let made = Command::new("tmux")
+        .args(["-L", "oms-v2", "new-session", "-ds", "deep", "cat", ";"])
+        .args(["set-option", "-t", "=deep:", "@oms-place", &place, ";"])
+        .args(["set-option", "-Ft", "=deep:", "@oms-pane", "#{pane_id}"])
+        .env("TMUX_TMPDIR", &desk.tmux.tmp)
+        .env_remove("TMUX")
+        .current_dir(&deep)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let mut again = desk.shell("again", "exec $oms");
+    let again = again.current_dir(&deep).spawn().unwrap();
+    eventually("the old one is shown", || shown() == "deep 1\n");
+    assert_eq!(count(), 5, "{}", opened());
+    close(again);
     tmux(&["kill-server"]);
 
     // Two directories of one name, and two that both want a new one, at the same moment.

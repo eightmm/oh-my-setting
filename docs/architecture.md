@@ -143,8 +143,13 @@ the last one used. So there is no server, port or database of OMS for this.
 
 A session is made detached and then entered: attached, nested when you are in a tmux of
 your own, or switched to inside ours. So none runs where the next device cannot find it.
+A session belongs to a directory, and inside a Git worktree to its top
+(`git rev-parse --show-toplevel`): `oms-v2` in any subdirectory joins it and says where it
+runs, and a new one starts where it was asked for but is named after the top. Another
+worktree, or a submodule, is a place of its own; one an earlier version made for a
+subdirectory alone is still found there.
 tmux itself stores what it belongs to, as options of the session: the device and inode of
-the directory, the account, and the pane of the program. A renamed session or directory is
+that directory, the account, and the pane of the program. A renamed session or directory is
 therefore still found, and a directory that was deleted and made again is a new place. The
 session names are unique, and that settles who was first when two terminals start one at
 the same moment. Where Pi ended and only a shell of yours is left, the next start makes a

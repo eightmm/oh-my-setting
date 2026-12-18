@@ -39,7 +39,7 @@ mod session;
     version = oms_core::LONG_VERSION,
     about = "Run other coding agents as supervised workers",
     after_help = "Without a command, oms-v2 opens Pi with the OMS extension, inside tmux if there is one. \
-                  It then goes on when the terminal closes; run oms-v2 in the same directory, on any \
+                  It then goes on when the terminal closes; run oms-v2 in the same directory or Git worktree, on any \
                   terminal or device, to return."
 )]
 struct Cli {

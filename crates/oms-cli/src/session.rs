@@ -17,7 +17,8 @@ use std::{
 };
 
 /// Which session to open. Without any of these: the one of this directory, also
-/// while another terminal shows it, or a new one if there is none.
+/// while another terminal shows it, or a new one if there is none. Inside a Git
+/// worktree the directory is its top, wherever in it you are.
 #[derive(Args, Default)]
 pub struct Open {
     /// Start another session beside the one of this directory.
@@ -182,7 +183,18 @@ fn become_kept(
             _ => None,
         };
         if let Some(session) = found {
-            return Ok(failed(&mut enter(&session.id, open)));
+            let mut enter = enter(&session.id, open);
+            let cwd = here.as_ref().map(|h| h.cwd.as_path());
+            if open.session.is_none() && cwd.is_some_and(|c| Path::new(&session.directory) != c) {
+                let line = format!(
+                    "joined session {}, which runs in {}",
+                    session.name, session.directory
+                );
+                eprintln!("oms-v2: {line}");
+                // Also where the terminal shows tmux, which the line above may be hidden by.
+                enter.args([";", "display-message", &line.replace('#', "##")]);
+            }
+            return Ok(failed(&mut enter));
         }
         let (Some(here), false) = (&here, open.existing()) else {
             let what = open.session.as_deref().unwrap_or("for this directory");
@@ -290,37 +302,54 @@ fn on_path(program: &OsStr) -> bool {
 /// Where a session belongs.
 struct Here {
     cwd: std::path::PathBuf,
-    /// The directory itself and the account. Its number stays with it when it is renamed,
-    /// and no other gets that while a program works in it.
+    /// The directory and the account: the top of the Git worktree, else this directory.
+    /// Its number stays with it when it is renamed, and no other gets that while a
+    /// program works in it.
     place: String,
     name: String,
+    /// This directory itself, as sessions were keyed before they belonged to a worktree.
+    own: String,
+    own_name: String,
 }
 
 impl Here {
     fn find(label: &str) -> Option<Self> {
         let cwd = std::env::current_dir().ok()?;
-        let at = std::fs::metadata(&cwd).ok()?;
+        let key = |dir: &Path| -> Option<String> {
+            let at = std::fs::metadata(dir).ok()?;
+            Some(format!("{}:{}:{label}", at.dev(), at.ino()))
+        };
+        let own = key(&cwd)?;
+        let top = worktree(&cwd).and_then(|top| Some((key(&top)?, name(&top, label))));
+        let (place, top_name) = top.unwrap_or_else(|| (own.clone(), name(&cwd, label)));
         Some(Self {
-            place: format!("{}:{}:{label}", at.dev(), at.ino()),
-            name: name(&cwd, label),
+            place,
+            name: top_name,
+            own,
+            own_name: name(&cwd, label),
             cwd,
         })
     }
 
     /// The last used session of this place, and one with nothing but the user's shells left
-    /// only if `ended`. Versions before this one stored no place: there name and path count.
+    /// only if `ended`. One of the worktree comes before one of only this directory.
+    /// Versions before places stored none: there name and path count.
     fn pick<'a>(&self, sessions: &'a [Session], ended: bool) -> Option<&'a Session> {
         let numbered = |rest: &str| rest.is_empty() || rest.starts_with('+');
-        let here = |s: &&Session| {
+        let rank = |s: &Session| {
             if s.place.is_empty() {
-                s.name.strip_prefix(&*self.name).is_some_and(numbered)
-                    && Path::new(&s.directory) == self.cwd
+                let named = s.name.strip_prefix(&*self.own_name).is_some_and(numbered);
+                (named && Path::new(&s.directory) == self.cwd).then_some(2)
+            } else if s.place == self.place {
+                Some(0)
             } else {
-                s.place == self.place
+                (s.place == self.own).then_some(1)
             }
         };
-        let mine = sessions.iter().filter(here);
-        mine.filter(|s| ended || !s.ended).min_by_key(|s| s.ended)
+        let mine = sessions.iter().filter_map(|s| Some((rank(s)?, s)));
+        let mine = mine.filter(|(_, s)| ended || !s.ended);
+        mine.min_by_key(|(rank, s)| (s.ended, *rank))
+            .map(|(_, s)| s)
     }
 
     /// Starts this binary with `args` in a new session and returns tmux's id of it.
@@ -363,6 +392,19 @@ impl Here {
             Ok(id.trim().into())
         }
     }
+}
+
+/// The top of the Git worktree this directory is in. A submodule is a repository of its own.
+fn worktree(cwd: &Path) -> Option<std::path::PathBuf> {
+    let mut git = Command::new("git");
+    git.args(["rev-parse", "--show-toplevel"]).current_dir(cwd);
+    let out = git
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let top = out.stdout.strip_suffix(b"\n")?;
+    (out.status.success() && !top.is_empty()).then(|| OsStr::from_bytes(top).into())
 }
 
 /// The names tmux takes over from this process. The server would hand out those it was
@@ -489,9 +531,16 @@ mod tests {
         let all = parse(list);
         let at = |cwd: &str, place: &str, label: &str| {
             let cwd = Path::new(cwd);
-            let (place, name) = (place.into(), name(cwd, label));
+            let (place, name): (String, _) = (place.into(), name(cwd, label));
             let cwd = cwd.into();
-            let here = Here { cwd, place, name };
+            let (own, own_name) = (place.clone(), name.clone());
+            let here = Here {
+                cwd,
+                place,
+                name,
+                own,
+                own_name,
+            };
             here.pick(&all, true).map(|s| &*s.id)
         };
         assert_eq!(at("/w/renamed", "1:5:", ""), Some("$2"));
@@ -499,6 +548,19 @@ mod tests {
         assert_eq!(at("/w/app", "1:7:", ""), Some("$0"));
         assert_eq!(at("/other/app", "1:8:", ""), Some("$1"));
         assert_eq!(at("/w/ap", "1:9:", ""), None);
+
+        // In a subdirectory of a worktree: one of the top first, then one of the directory.
+        let list = "$7 0 90 1:11: %7 [%7] sub:/w/app/sub\n$8 0 30 1:10: %8 [%8] app:/w/app/sub\n";
+        let all = parse(list);
+        let here = Here {
+            cwd: "/w/app/sub".into(),
+            place: "1:10:".into(),
+            name: "app".into(),
+            own: "1:11:".into(),
+            own_name: "sub".into(),
+        };
+        assert_eq!(here.pick(&all, false).map(|s| &*s.id), Some("$8"));
+        assert_eq!(here.pick(&all[..1], false).map(|s| &*s.id), Some("$7"));
         assert_eq!(name(Path::new("/w/my.app:1"), "x"), "my-app-1@x");
     }
 }
