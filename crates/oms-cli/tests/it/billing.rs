@@ -1046,7 +1046,7 @@ fn a_broken_config_is_an_error_everywhere() {
     );
     let mut c = rig.serve_raw();
     let error = c
-        .call("initialize", json!({"protocol_version": 4}))
+        .call("initialize", json!({"protocol_version": 3}))
         .unwrap_err();
     assert!(error["message"].as_str().unwrap().contains("allow_metered"));
 }
