@@ -3,20 +3,13 @@ use crate::rig::{Rig, alive, eventually};
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
 fn stub(rig: &Rig, name: &str, body: &str) {
-    let path = rig.home.join("bin").join(name);
-    let _ = fs::remove_file(&path);
-    fs::write(
-        &path,
-        format!("#!/bin/sh\necho \"{name} $*\" >>\"$HOME/probes\"\n{body}\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let text = format!("#!/bin/sh\necho \"{name} $*\" >>\"$HOME/probes\"\n{body}\n");
+    rig.program(&format!("bin/{name}"), &text);
 }
 
 /// PATH holds the stand-ins and a few plain tools: no real pi, gh, ssh, tailscale or Slurm.
@@ -274,9 +267,7 @@ fn doctor_compares_the_installed_revisions_with_every_running_core() {
         let text = format!(
             "#!/bin/sh\necho ran >\"$HOME/ran\"\n\0oms-v2 build 2.0.0-alpha.1 {revision}\0\n"
         );
-        rig.put(".local/bin/oms-v2", &text);
-        let path = rig.home.join(".local/bin/oms-v2");
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        rig.program(".local/bin/oms-v2", &text);
     };
     installed("0123456789ab");
     rig.put(".local/share/oms-v2/pi/revision", "0123456789ab\n");
@@ -343,9 +334,7 @@ esac"#,
     drop(core);
 
     // A core whose file was replaced since it started is older, whatever it says.
-    let file = rig.home.join("old/oms-v2");
-    fs::create_dir_all(file.parent().unwrap()).unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_oms-v2"), &file).unwrap();
+    let file = rig.copy_of_oms("old/oms-v2");
     let env = rig.command();
     let env = env.get_envs().filter_map(|(k, v)| Some((k, v?)));
     let mut old = std::process::Command::new(&file);

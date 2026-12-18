@@ -36,9 +36,7 @@ impl Desk {
                     exec cat >>\"$HOME/keys\"\n";
         for name in ["pi", "codex"] {
             rig.uninstall(name);
-            rig.put(&format!("bin/{name}"), shim);
-            let path = rig.home.join("bin").join(name);
-            fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            rig.program(&format!("bin/{name}"), shim);
         }
         // Sessions follow Git worktrees: none of the directories above this one counts.
         let above = rig.home.parent().unwrap().display().to_string();
