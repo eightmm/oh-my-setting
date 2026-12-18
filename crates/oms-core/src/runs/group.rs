@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{mpsc, watch};
@@ -919,12 +922,27 @@ impl Manager {
         let refs: Vec<&Path> = taken.iter().map(|(_, p, _)| p.as_path()).collect();
         let dir = self.store.group_dir(&group.id);
         let file = dir.join("combined.patch");
+        // Readers of a group its core left combine it too: each works on files of
+        // its own and renames the patch into place, so all they can write is the same.
+        static SERIAL: AtomicU32 = AtomicU32::new(0);
+        let own = format!(
+            "{}-{}",
+            std::process::id(),
+            SERIAL.fetch_add(1, Ordering::Relaxed)
+        );
+        let temp = dir.join(format!("combined.patch.tmp-{own}"));
         let stacked = base
-            .stack(Path::new(root), &refs, &dir.join("index"), &file)
+            .stack(
+                Path::new(root),
+                &refs,
+                &dir.join(format!("index-{own}")),
+                &temp,
+            )
             .await;
         let misfits = match stacked {
             Ok((_, misfits)) => misfits,
             Err(e) => {
+                let _ = std::fs::remove_file(&temp);
                 out.conflicts.push(format!(
                     "the patches could not be put together: {}",
                     e.message
@@ -964,10 +982,10 @@ impl Manager {
                 }
             }
         }
-        if out.conflicts.is_empty() && file.exists() {
+        if out.conflicts.is_empty() && temp.exists() && std::fs::rename(&temp, &file).is_ok() {
             out.patch = Some(file.display().to_string());
         } else {
-            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(&temp);
         }
         out
     }
