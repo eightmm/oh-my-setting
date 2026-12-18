@@ -84,7 +84,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             remote::attach(&store, &cfg, &id, every.max(1), &mut tell).await?
         }
         Command::Machines { name: Some(name) } => {
-            let machine = machines::known(&cfg, &name)?;
+            let machine = machines::allowed(&cfg, &name, false)?;
             let lines = Link::new(&store, &name, machine).describe().await?;
             say!("{name}: {}", lines.join("\n  "));
             return Ok(ExitCode::SUCCESS);

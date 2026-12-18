@@ -168,6 +168,20 @@ async function work({ core, owner }: StatusHost, ctx: ExtensionContext): Promise
 	].join("\n");
 }
 
+/** Only read: OMS never touches a job it did not submit. */
+async function clusters(
+	{ core }: StatusHost,
+	asked: { machine?: string; failed?: boolean; since_hours?: number; gpus?: number; gpu_type?: string; hours?: number },
+): Promise<string> {
+	const { machine, failed, since_hours, gpus, gpu_type, hours } = asked;
+	const reply = gpus
+		? core.call("machines.fit", { gpus, gpu_type, hours, refresh: true })
+		: core.call("machines.jobs", { machine, failed, since_secs: since_hours && Math.round(since_hours * 3600), refresh: true });
+	// A core of an older version does not know these.
+	const { text } = await reply.catch((error: Error) => ({ text: orUnknown(error) }));
+	return text || "No machine has scheduler = \"slurm\" in the configuration.";
+}
+
 const WORKERS = new Set(["oms_delegate", "oms_result"]);
 
 /** The parts add up to what Pi would send, but only Pi's total is counted. */
@@ -224,25 +238,34 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 }
 
 export function status(pi: ExtensionAPI, host: StatusHost): void {
-	const abouts = ["work", "models", "context"] as const;
+	const abouts = ["work", "models", "context", "clusters"] as const;
 	pi.registerTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
 			"See how things stand. work (default): repository, its checks and pull request, running and ended agents and jobs, failures, the user's other computers and clusters with what runs there and how to use them, what is left of each plan, context use. " +
-			"models: providers with their models and efforts. context: what fills the context window.",
+			"models: providers with their models and efforts. context: what fills the context window. " +
+			"clusters: all the user's Slurm jobs on every cluster, also those OMS did not submit (machine, failed, since_hours narrow it); with gpus (and gpu_type, hours), where such a job could go instead.",
 		promptSnippet: "State of the project, running work, plan limits and context",
 		promptGuidelines: ["Call oms_status yourself when the user asks about progress, limits or the state of the project; never send them to a command."],
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
+			machine: Type.Optional(Type.String()),
+			failed: Type.Optional(Type.Boolean()),
+			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
+			gpus: Type.Optional(Type.Integer({ minimum: 1 })),
+			gpu_type: Type.Optional(Type.String()),
+			hours: Type.Optional(Type.Integer({ minimum: 1 })),
 		}),
-		async execute(_id, { about }, _signal, _onUpdate, ctx) {
+		async execute(_id, { about, ...asked }, _signal, _onUpdate, ctx) {
 			const text =
 				about === "context"
 					? context(pi, ctx)
 					: about === "models"
 						? (await host.core.call("providers.list", {})).providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n")
-						: await work(host, ctx);
+						: about === "clusters"
+							? await clusters(host, asked)
+							: await work(host, ctx);
 			return { content: [{ type: "text", text }], details: {} };
 		},
 	});

@@ -323,6 +323,24 @@ state)
 	[ -z "$SLURM" ] || queue
 	say end $?
 	;;
+mine)
+	# Every job of the user, also those OMS did not submit; only read. The accounting
+	# only for the last SINCE seconds.
+	queue
+	code=$?
+	if [ $code = 0 ]; then
+		if rows=$(quiet sacct -X -n -P --delimiter=$'\x1f' -u "$(id -un)" --starttime "now-$SINCE" --endtime now \
+			-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,ExitCode,WorkDir,JobName); then
+			say history
+			printf '%s\n' "$rows" | tail -n 3000
+		else
+			case $rows in *"storage is disabled"*) say unaccounted ;; *) say blind "$(printf '%s' "$rows" | tail -n 1)" ;; esac
+		fi
+		[ -z "$NODES" ] || say nodes
+		[ -z "$NODES" ] || quiet sinfo --noheader -N -O "$(fields Partition StateLong Gres GresUsed Time)"
+	fi
+	say end $code
+	;;
 tail)
 	found
 	[ -e "$FILE" ] || no "there is no $FILE"
