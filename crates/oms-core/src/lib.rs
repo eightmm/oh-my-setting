@@ -19,6 +19,7 @@ pub mod remote;
 pub mod routing;
 pub mod rpc;
 pub mod runs;
+pub mod sandbox;
 pub mod scrub;
 pub mod served;
 pub mod slurm;

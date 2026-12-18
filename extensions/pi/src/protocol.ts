@@ -162,6 +162,8 @@ export interface Provider {
 	} | null;
 	/** What OMS can do with it, by capability: see `Support`. Absent from a core built before they were added. */
 	capabilities?: Record<string, Support>;
+	/** The bwrap that confines the write runs of a CLI without a sandbox of its own. */
+	sandbox: string | null;
 	notes: string[];
 	checked_at: number;
 }

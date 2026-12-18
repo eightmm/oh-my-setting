@@ -16,7 +16,7 @@ type Row = [id: string, group: string | null, used: number, resets: number | nul
 
 const provider = (id: string, rows?: Row[], extra: Partial<Provider> = {}, at = now): Provider => ({
 	id, provider: id, vendor: id, transport: "cli", program: `/bin/${id}`, version: "1", auth: "ok", auth_method: null, plan: null, account: null, state: "available",
-	billing: "subscription", models: [], models_source: "", notes: [], checked_at: now,
+	billing: "subscription", models: [], models_source: "", sandbox: null, notes: [], checked_at: now,
 	quota: rows
 		? { windows: rows.map(([w, group, used_percent, resets_at]) => ({ id: w, group, used_percent, resets_at })), overage: "disabled", observed_at: at, source: "test" }
 		: null,
@@ -302,10 +302,16 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	const tall = column(view, theme, 38, 200, now).join("\n");
 	assert.doesNotMatch(tall, /shows the rest/);
 	assert.match(tall, /^ now\n needs you · [^]*\n main · 한글 · 명령어 · 12s\n goal [^]*\n agents · 6 running · 4 failed\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n limits\n /);
-	// Not more than eight agents, the rest counted; without a request or runs "now" says only that nothing runs.
-	const twelve = column({ ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) }, theme, 38, 200, now).join("\n");
-	assert.equal(twelve.match(/● /g)?.length, 8);
-	assert.match(twelve, /\n \+4 more\n/);
+	// As many agents as there are rows for, the rest counted with where to see them; without a request or runs "now" says only that nothing runs.
+	const many = { ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) };
+	const twelve = column(many, theme, 38, 200, now).join("\n");
+	assert.equal(twelve.match(/● /g)?.length, 12);
+	assert.doesNotMatch(twelve, /more/);
+	const cut = column(many, theme, 38, 16, now).join("\n");
+	assert.ok((cut.match(/● /g)?.length ?? 0) < 12);
+	assert.match(cut, /\/oms (agents|shows the rest)$/m, "what is cut says where to see it");
+	const now12 = band(many, theme, 140, 16, now).join("\n");
+	assert.match(now12, /\+\d+ more · \/oms agents/);
 	// Pi's own agent leads, without its model, which Pi's footer shows; an agent shows the model that answered, else the one chosen.
 	const runs = [
 		run(1, { provider: "claude", model: "opus", served_model: "claude-opus-5-5", action: "review" }),
@@ -326,7 +332,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.match(column(named, marked, 60, 200, now).join("\n"), /\n <success>✓<\/> <dim>codex gpt-6 · ask<\/> · <muted>1m<\/>\n/);
 	// A low pane above Pi keeps Pi's own line and counts the agents it has no row for.
 	const crowded = band({ ...named, runs: Array.from({ length: 8 }, (_, i) => run(i)) }, theme, 140, 6, now).join("\n");
-	assert.match(crowded, /main · thinking[^]*agents · 8 running[^]*● agent0[^]*\+\d+ more$/);
+	assert.match(crowded, /main · thinking[^]*agents · 8 running[^]*● agent0[^]*\+\d+ more · \/oms agents$/);
 	assert.doesNotMatch(crowded, /shows the rest\s*$/);
 	const calm = column({ ...view, elsewhere: undefined, attention: [], runs: [], objective: undefined, doing: undefined, settled: now - 1320 }, theme, 38, 200, now).join("\n");
 	assert.match(calm, /^ now\n main · idle · 22m\n \n work\n/);
@@ -390,7 +396,7 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 	// A low pane keeps it, ahead of what needs the user, also at the height the pane above takes for it.
 	const short = { ...paid, attention: ["CI failed on main"] };
 	for (const width of [60, 80, 120, 160]) {
-		for (const height of [above(needed(short, theme, width, now)), 5, 6, 8, 12]) {
+		for (const height of [above(needed(short, theme, width, now), 130), 5, 6, 8, 12]) {
 			const text = band(short, theme, width, height, now).join("\n");
 			assert.match(text, /pays for codex-api[^]*needs you/, `${width}x${height}: ${text}`);
 		}

@@ -76,7 +76,9 @@ tools and their rules grows.
    recently, the main model's own vendor (for opinions) and nearly full plans go
    last. Routing happens again when a queued run starts.
 3. **Execution.** The official CLI runs in its own process group with the task
-   on stdin. Its JSON stream becomes a few common events.
+   on stdin. Its JSON stream becomes a few common events. A write run works in a
+   disposable Git worktree inside the CLI's sandbox; Pi, which has none, gets
+   one from OMS ([providers](providers.md)).
 4. **Outcome.** Success needs the provider's end marker, an answer and exit
    code 0. Anything else is a named failure with the partial text kept.
 5. **Fallback.** Only for an unnamed provider, only on login, limit, model or
@@ -258,7 +260,7 @@ pane keeps. Then comes Pi's own agent, `main` and what it does or how long it ha
 idle, with the goal below; its model and effort are in Pi's footer. Under an `agents` line follow the runs it started: running ones first, then those
 that ended in the last five minutes (dim when they went well). Each shows its provider, the
 model that answered (else the one chosen), its kind and its time; work on other computers
-follows. Rows that find no room are counted (`+3 more`). Above Pi the parts stand side by
+follows. Rows that find no room are counted, with where to see them (`+3 more · /oms agents`). Above Pi the parts stand side by
 side in fixed shares of the width, beside Pi below each other. The lines above the input
 put the goal and what Pi does on one line and count the agents (`● agents 2 running`,
 `✓ 1 done`, `✗ 1 failed`). Who pays for Pi's model is shown only when it is not
@@ -270,10 +272,31 @@ header scrolls away with it. So the pane is tmux's own. `oms-v2 pane` copies
 frames from a private socket to its terminal and reports its size; it reads no
 state and no credential, and it ends with Pi. `place` in `pane.ts` decides from the
 size of the whole window whether it stands beside Pi or above it. Above, it is as high as
-its content, four to eight rows, and grows or shrinks with it at most every three seconds.
-A new window size moves the running pane; a size the user gave it stays until then, and
-above Pi it then no longer follows its content. A pane kept over /reload runs the new
+its content: four rows at least, 16 and 40% of the window at most, and Pi keeps 40 lines.
+It grows at once and shrinks only after its content has needed fewer rows for ten
+seconds, so content that comes and goes does not make it jump; `[hud] height = N` or
+`/oms hud height N` gives it N rows instead. A height that differs from the one OMS gave
+it, still so a second later in a window of the same size, is the user's: from then on it
+no longer follows its content and keeps that height in another window size, as far as
+Pi keeps its lines, until `/oms hud height auto|N` or any `/oms hud MODE`, which gives a
+dragged pane back the height of its content, or the one `height` sets. tmux may give
+another size than asked for; the one it gave counts as OMS's. A new window size otherwise
+moves the running pane. A pane kept over /reload runs the new
 code, and a height an earlier version gave it is not taken for the user's. Closing it changes nothing for Pi.
+
+In its own server OMS turns on tmux's mouse mode for Pi's session while the HUD is on
+(`[hud] mouse`, on by default), so that the border can be dragged. It does so once the core
+has given the settings, and notes the session's own setting in the session option
+`@oms-mouse-was`, so that `/oms hud off` and the end of Pi give it back, also after /reload;
+`mouse = false` leaves tmux's setting alone. Pi asks for mouse reports itself, so it then
+gets the clicks and the wheel it wants; without mouse mode tmux sends it none. The pane
+asks for them too and ignores them, as the wheel over it would otherwise put tmux in copy
+mode there and stop it. Selecting the pane, by a click or by keys, gives the keyboard back
+to the pane selected before, Pi's: the pane carries the option `@oms-hud`, and one hook of
+the session runs `select-pane -l` for a pane that has it. tmux 3.4 keeps a hook set on a
+pane in its session, so a hook per pane would replace that of a Pi in another window. The
+pane that closes last removes the hook, if it is still OMS's. With mouse mode most
+terminals select text with Shift held while dragging.
 Automatic panes open only in the tmux server `oms-v2` made, never in yours. There the pane
 stands apart from Pi: a heavy border line in the theme's border colour (tmux 3.2 and later;
 earlier ones keep a thin line) and the background of a pending tool (tmux 3.1 and later).
