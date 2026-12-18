@@ -2,6 +2,7 @@
 //! no model and no network; a missing optional tool is normal, never an error.
 use oms_core::{
     PROTOCOL_VERSION, VERSION,
+    cluster::span,
     config::Paths,
     process::{self, Spec},
     provider::find_program,
@@ -494,15 +495,6 @@ fn age(pid: u32) -> Option<u64> {
     Some((uptime - started as f64 / 100.0).max(0.0) as u64)
 }
 
-fn ago(secs: u64) -> String {
-    match secs {
-        0..120 => format!("{secs} s"),
-        120..7200 => format!("{} min", secs / 60),
-        7200..172_800 => format!("{} h", secs / 3600),
-        _ => format!("{} days", secs / 86_400),
-    }
-}
-
 async fn core(
     c: Serving,
     session: Option<String>,
@@ -521,7 +513,7 @@ async fn core(
     };
     let mut note = format!("revision {its}");
     if let Some(secs) = c.secs {
-        note += &format!(", started {} ago", ago(secs));
+        note += &format!(", started {} ago", span(secs as i64));
     }
     if let Some(cwd) = &c.cwd {
         note += &format!(" in {}", cwd.display());
