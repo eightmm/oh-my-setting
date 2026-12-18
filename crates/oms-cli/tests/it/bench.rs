@@ -1,6 +1,6 @@
 //! `bench`: a number, the code that gave it, and the earlier numbers.
 use crate::rig::Rig;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
@@ -70,7 +70,8 @@ fn a_number_is_recorded_with_its_code_and_compared_with_the_earlier_ones() {
     // Other conditions give no verdict; a failure or a missing number gives no value.
     let other = run(&["echo rate: 1"]);
     assert!(
-        err(&other).contains("not comparable with 90 at ") && err(&other).contains("other command"),
+        err(&other).contains("incomparable against 90 at ")
+            && err(&other).contains("other command"),
         "{other:?}"
     );
     let failed = run(&["echo rate: 5; exit 3"]);
@@ -237,6 +238,19 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         "{last}"
     );
     assert!(out(&bench(&rig, &["fit"])).contains("(the files here now)"));
+    // A file here may be any run's: of a run elsewhere only its conditions count.
+    let file = rig.home.join("fetched.json");
+    fs::write(&file, r#"{"loss": 0.1, "dataset": "casf"}"#).unwrap();
+    let path = file.to_str().unwrap();
+    let words = [
+        "fit", "--metric", "loss", "--lower", "--from", &ids[1], "--meta", path,
+    ];
+    assert!(bench(&rig, &words).status.success());
+    let last = &records(&rig, "fit")[2];
+    assert_eq!(
+        (&last["value"], &last["conditions"]["dataset"]),
+        (&json!(0.4), &json!("casf"))
+    );
     // Once the code here changes, an old run's number is not the current code's.
     fs::write(rig.repo.join("a.txt"), "changed\n").unwrap();
     let old = go(&ids[0]);
@@ -311,14 +325,13 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
     let other = data.replace("casf", "pdbbind");
     let text = err(&quality(&[], &format!("{{{other}, \"auc\": 0.95}}")));
     assert!(
-        text.contains("not comparable with 0.9 at ") && text.contains("other dataset (casf)"),
+        text.contains("incomparable against 0.9 at ") && text.contains("other dataset (casf)"),
         "{text}"
     );
     let unknown = data.replace(r#", "evaluation_budget": 100"#, "");
     let text = err(&quality(&[], &format!("{{{unknown}, \"auc\": 0.95}}")));
     assert!(
-        text.contains("unknown whether comparable")
-            && text.contains("evaluation_budget unknown for this run"),
+        text.contains("unknown against") && text.contains("evaluation_budget unknown for this run"),
         "{text}"
     );
 

@@ -62,10 +62,12 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
     let cwd = std::env::current_dir()?;
     let (project, key) = bench::project(&cwd).await?;
     let listed = async |name| {
-        let here = bench::identify(&cwd, &store)
-            .await
-            .ok()
-            .map(|(.., tree)| tree);
+        // The JSON holds the tree of each run; the reader compares.
+        let here = match json {
+            true => None,
+            false => bench::identify(&cwd, &store).await.ok(),
+        };
+        let here = here.map(|(.., tree)| tree);
         list(&bench::load(&store, &key), name, here.as_deref(), json)
     };
     let Some(name) = args.name.clone() else {
@@ -100,7 +102,9 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         None => None,
     };
     let meta = args.meta.as_ref().filter(|_| record.exit == 0);
-    let meta = meta.map(|path| bench::meta(path, &metric, &picks, record.started_at));
+    // A file here says nothing about which run elsewhere wrote it.
+    let since = args.from.is_none().then_some(record.started_at);
+    let meta = meta.map(|path| bench::meta(path, &metric, &picks, since));
     let (value, exit, note) = match meta {
         Some(Err(why)) => (None, 1, Some(why)),
         Some(Ok((found, Some(value)))) => {

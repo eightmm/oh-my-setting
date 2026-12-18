@@ -123,14 +123,15 @@ from it, and the tree of the files as they were. `--from` reads the end
 of the output as `attach` does; a job that left no output file says so.
 
 Conditions are optional. `--set KEY=VALUE` gives them by hand, and `--meta FILE` reads a JSON
-file the command writes once it has ended; with `--from`, get it first with `attach ID --get PATH`.
-That file can hold the metric, at the top or under `metrics`; its number is used before the
-output's. It can also hold the conditions OMS knows: `dataset`, `dataset_version`, `split`, `dataset_fingerprint`,
-`gpu_model`, `gpu_count`, `cpu_model`, `cuda`, `driver`, `precision`, `seed`, `batch_size` and
-`evaluation_budget`. Each can sit at the top or under `dataset`, `hardware`, `runtime` or
-`configuration`. `--pick KEY=a.b.c` takes any other field. Values are compared as text, with case
-ignored. A file that is empty, cut off or holds `NaN`, or one older than the run that should have
-written its number, gives no value and exit code 1.
+file the command writes once it has ended. That file can hold the metric, at the top or under
+`metrics`; its number is used before the output's. It can also hold the conditions OMS knows:
+`dataset`, `dataset_version`, `split`, `dataset_fingerprint`, `gpu_model`, `gpu_count`,
+`cpu_model`, `cuda`, `driver`, `precision`, `seed`, `batch_size` and `evaluation_budget`, each at
+the top or under `dataset`, `hardware`, `runtime` or `configuration`. `--pick KEY=a.b.c` takes any
+other field. Values are compared as text, with case ignored. A file that is empty, cut off or
+holds `NaN`, or one older than the run that should have written its number, gives no value and
+exit code 1. With `--from`, fetch the file first with `attach ID --get PATH`; only its conditions
+count then, since OMS cannot tell which run wrote it.
 
 ```bash
 oms-v2 bench docking --metric auc --kind quality --meta out/results.json -- python eval.py
@@ -149,8 +150,9 @@ Each earlier run is judged against the new one as `comparable`, `partially_compa
 
 A condition one side lacks makes the result `unknown`, never the same. The GPU count Slurm reports
 is used when none is given. The GPU model of a job is never guessed from the machine's login node.
-Any other condition that differs makes the result partially comparable. Runs with no kind and no
-conditions on either side need only the same command, machine and computer, as before.
+Any other condition that differs makes the result `partially_comparable`. Runs with no kind and no
+conditions need the same command, machine and computer, as before. Slurm does not say which kind of
+GPU a job had, so two jobs give a verdict only with `--kind` or `gpu_model` on both.
 
 The same files under the same conditions are repeats. For this code and for the latest other code
 that can be compared, OMS gives n, mean, median, min, max and standard deviation, and how much

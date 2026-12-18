@@ -68,8 +68,7 @@ pub enum Kind {
 }
 
 /// How far two runs can be compared; worst first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
     Incomparable,
     Unknown,
@@ -80,9 +79,9 @@ pub enum Level {
 impl Level {
     fn words(self) -> &'static str {
         match self {
-            Level::Incomparable => "not comparable",
-            Level::Unknown => "unknown whether comparable",
-            Level::PartiallyComparable => "partially comparable",
+            Level::Incomparable => "incomparable",
+            Level::Unknown => "unknown",
+            Level::PartiallyComparable => "partially_comparable",
             Level::Comparable => "comparable",
         }
     }
@@ -255,12 +254,13 @@ pub fn read_meta(
     Ok((found, value))
 }
 
-/// `read_meta` of a file, which must have been written since `since` if its value counts.
+/// `read_meta` of a file. Its value counts only when it was written since `since`;
+/// without `since`, who wrote it is unknown and only the conditions are taken.
 pub fn meta(
     path: &Path,
     metric: &str,
     picks: &[(String, String)],
-    since: i64,
+    since: Option<i64>,
 ) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
     let shown = path.display();
     let text = std::fs::read_to_string(path)
@@ -272,6 +272,9 @@ pub fn meta(
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64);
+    let Some(since) = since else {
+        return Ok((found, None));
+    };
     if value.is_some() && written.is_some_and(|t| t < since) {
         return Err(format!(
             "{shown} is older than this run: its {metric} is no number of this run"
@@ -555,7 +558,7 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
         let closest = seen.iter().filter(|s| !usable(s.2.0)).max_by_key(|s| s.2.0);
         if let Some((then, r, (level, why))) = closest {
             let what = format!(
-                "{} with {then} at {}: {}",
+                "{} against {then} at {}: {}",
                 level.words(),
                 which(r),
                 why.join(", ")
@@ -752,7 +755,7 @@ mod tests {
         now.lower = true;
         assert!(
             compare(&before[..1], &now)
-                .contains("not comparable with 1200 at 77aa01cd: other direction")
+                .contains("incomparable against 1200 at 77aa01cd: other direction")
         );
         now.lower = false;
         assert!(first(&compare(&before, &rec(1500.0, "x"))).ends_with(", the best so far"));
@@ -780,7 +783,7 @@ mod tests {
         assert!(text.contains("other gpu_count (4)"), "{text}");
         let text = compare(&[job(4)], &job(4));
         assert!(
-            text.contains("unknown whether comparable") && text.contains("Slurm chose"),
+            text.contains("unknown against") && text.contains("Slurm chose"),
             "{text}"
         );
         assert_eq!(compare(&[], &now), "b 1250 at 3f2a91bc+2 files");
@@ -915,7 +918,7 @@ mod tests {
         let text = compare(&[at(80.0, "aaaaaaaa1", "1")], &at(90.0, "bbbbbbbb1", "2"));
         assert!(
             text.contains("12.5% better than the last (80 at aaaaaaaa)")
-                && text.contains("\npartially comparable: other seed, with one run on a side\n"),
+                && text.contains("\npartially_comparable: other seed, with one run on a side\n"),
             "{text}"
         );
         let before = [
