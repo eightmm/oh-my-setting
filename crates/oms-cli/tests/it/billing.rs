@@ -601,6 +601,16 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     );
     let route = fast["route"].to_string();
     assert!(route.contains("local: up, verified"), "{route}");
+    // A local run whose failure lets another try passes the run on, and says why.
+    let failed = c.finish("FAKE=quota@pi", json!({"profile": "fast"}));
+    assert_eq!(failed["status"], "succeeded", "{failed}");
+    assert_ne!(failed["provider"], "pi", "{failed}");
+    let first = &failed["attempts"][0];
+    assert_eq!(
+        (&first["provider"], &first["model"]),
+        (&json!("pi"), &json!("ollama/qwen-9-coder")),
+        "{failed}"
+    );
     // Its server takes two runs at once, named or not: it is usually one GPU.
     let calls = || {
         rig.model_calls()

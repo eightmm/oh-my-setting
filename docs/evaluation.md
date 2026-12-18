@@ -209,25 +209,25 @@ rather than the same call again.
 Measured on 2026-12-18 on `vllm/qwen4` (Qwen4-35B-A3B FP8 served by vLLM on this
 computer, 65,536 tokens of context, Pi's default thinking), 3 runs each:
 
-| | Right tool | Calls | Invalid arguments | Unnecessary | Repeated | Wrong actions | Async | Recovered | Seconds |
-|---|---|---|---|---|---|---|---|---|---|
-| opinion | 3/3 | 21 | 0 | 11 | 0 | 0 | | | 12, 12, 14 |
-| review | 3/3 | 22 | 1 | 9 | 0 | 0 | | | 16, 22, 13 |
-| background agent | 3/3 | 21 | 1 | 2 | 0 | 0 | 3/3 | | 45, 41, 58 |
-| background command | 3/3 | 11 | 0 | 0 | 1 | 0 | 3/3 | | 52, 52, 52 |
-| recovery | 3/3 | 14 | 0 | 1 | 0 | 0 | | 1/3 | 8, 8, 12 |
-| small edit | 3/3 | 11 | 0 | 0 | 0 | 0 | | | 6, 6, 6 |
-| status | 3/3 | 3 | 0 | 0 | 0 | 0 | | | 5, 6, 5 |
+| | Right tool | Calls | Invalid arguments | Unnecessary | of them agents at once | Repeated | Wrong actions | Async | Recovered | Seconds |
+|---|---|---|---|---|---|---|---|---|---|---|
+| opinion | 3/3 | 20 | 0 | 16 | 0 | 0 | 0 | | | 12, 14, 11 |
+| review | 3/3 | 13 | 2 | 3 | 0 | 0 | 0 | | | 11, 12, 10 |
+| background agent | 3/3 | 22 | 2 | 3 | 0 | 0 | 0 | 3/3 | | 69, 43, 46 |
+| background command | 3/3 | 10 | 0 | 0 | 0 | 0 | 0 | 3/3 | | 52, 52, 52 |
+| recovery | 3/3 | 18 | 0 | 4 | 0 | 0 | 0 | | 3/3 | 16, 12, 15 |
+| small edit | 3/3 | 11 | 0 | 0 | 0 | 0 | 0 | | | 6, 5, 6 |
+| status | 3/3 | 3 | 0 | 0 | 0 | 0 | 0 | | | 6, 5, 6 |
 
-It always found the right tool, never polled a background run or command, did a
-rename itself and answered a question about limits with one `oms_status` call. Its
-faults: asked for one second opinion, it started three agents every time (codex,
-claude, agy), and after a review it often asked claude for another; in two of the six
-runs with a review it first left out `task`, then sent the call again correctly. Of the
-recoveries, the two that failed stopped after reading `oms_status` without saying that
-claude was missing; a later batch of three, scored with a wider pattern for that
-report, recovered 3/3, once by asking kiro twice for the same opinion. Seven requests
-are a small sample: the counts show the kind of fault, not its rate.
+It always found the right tool, never polled or slept beside a background run or
+command, did a rename itself, answered a question about limits with one `oms_status`
+call, and, with claude missing, turned to another agent and said so. Its faults:
+asked for one second opinion, it started two to four agent runs, each after the one
+before had answered; and in four of the six runs with a review its first call was
+refused, for a missing `task` or for `base: "uncommitted"`, and the next one was
+right. The fake workers answer every task with the same text about other files, so
+asking again may be a fair reaction to that reply; the harness cannot tell. Seven
+requests are a small sample: the counts show the kind of fault, not its rate.
 
 ## Without a model
 

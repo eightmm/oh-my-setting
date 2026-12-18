@@ -401,7 +401,8 @@ The run's route records these reasons and why others were skipped. Its
 `tried` (ran first and failed) or `skipped`, with its reasons and, for a skip,
 the failure kind: little quota left with the share, a capability the adapter
 lacks (`write` for Kiro), a missing login, a paid account, or a login outside
-`order` (Kiro and Pi by default), which is never read for it. `oms-v2 run
+`order` (Kiro and Pi by default), which is never read for it; Pi is read when a
+model on your computers may take the run. `oms-v2 run
 --dry-run`, `route.resolve` and `oms_status about=models` show the same list
 without asking a model; the Hub's report shows it for a run. Small tasks need
 no worker at all; the tool text tells the main model so.
@@ -427,8 +428,9 @@ plans, even past `max_fallbacks`, so a spent or limited plan hands the run to it
 instead of a wait for a reset. A recent failure moves it last like any other, and
 `on_quota_exhausted = "stop"` still stops. The route says why, as `local: up,
 verified 2h ago, a read-only question`, or why not, as `local models:
-vllm/qwen4: down (connection refused)`; a server that stopped between routing and
-the start is passed over with `transport_error`. A failed run falls back as usual
+vllm/qwen4: down (connection refused)`. Before it starts, the run looks again: an
+answer older than the minute is renewed, and a server that is down by then is passed
+over with `transport_error`. A failed run falls back as usual
 and is recorded. Its server takes 2 runs at once, named or not, since it is
 usually one GPU. `[local] auto = false` turns the unnamed choice off.
 

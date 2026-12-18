@@ -30,7 +30,7 @@ const provider: any = JSON.parse(readFileSync(flags.models, "utf8")).providers?.
 if (!provider?.models?.some((m: { id: string }) => m.id === modelId)) throw new Error(`${flags.models} defines no ${flags.model}`);
 const host = new URL(provider.baseUrl).hostname.replace(/^\[|\]$/g, "");
 // Anything else may be a plan's allowance or paid per token.
-if (!(host === "localhost" || host === "::1" || host.startsWith("127."))) throw new Error(`${flags.model} is not on this computer (${host})`);
+if (!(host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host))) throw new Error(`${flags.model} is not on this computer (${host})`);
 const root = resolve(import.meta.dirname, "../../..");
 if (!existsSync(join(root, "target/debug/oms-v2")) && !process.env.OMS_V2_TEST_BIN) throw new Error("build the core first: cargo build");
 
@@ -41,6 +41,8 @@ interface Call {
 	error?: string;
 	/** Before the first background result arrived. */
 	early: boolean;
+	/** Which reply of the model it came in. */
+	reply: number;
 }
 interface Scenario {
 	name: string;
@@ -138,6 +140,7 @@ function calls(out: string): { calls: Call[]; final: string } {
 	const found: Call[] = [];
 	const errors = new Map<string, string>();
 	let arrived = false;
+	let replies = 0;
 	let final = "";
 	for (const line of out.split("\n")) {
 		if (!line.startsWith("{")) continue;
@@ -148,8 +151,9 @@ function calls(out: string): { calls: Call[]; final: string } {
 			errors.set(event.toolCallId, text.slice(0, 300));
 		}
 		if (event.type !== "message_end" || event.message?.role !== "assistant") continue;
+		replies++;
 		for (const part of event.message.content ?? []) {
-			if (part.type === "toolCall") found.push({ id: part.id, name: part.name, args: part.arguments ?? {}, early: !arrived });
+			if (part.type === "toolCall") found.push({ id: part.id, name: part.name, args: part.arguments ?? {}, early: !arrived, reply: replies });
 			if (part.type === "text" && part.text.trim()) final = part.text;
 		}
 	}
@@ -158,7 +162,7 @@ function calls(out: string): { calls: Call[]; final: string } {
 }
 
 const begun = (c: Call) => agents(c, "ask", "delegate", "review", "verify") && !c.error;
-const invalid = (c: Call) => /^(Invalid arguments|Validation failed|Tool \S+ not found)|needs (task|id)/.test(c.error ?? "");
+const invalid = (c: Call) => /^(Invalid arguments|Validation failed|Tool \S+ not found)|needs (task|id)|is not a commit or branch/.test(c.error ?? "");
 
 async function once(s: Scenario): Promise<Record<string, unknown>> {
 	const r = rig();
@@ -208,6 +212,8 @@ async function once(s: Scenario): Promise<Record<string, unknown>> {
 				right: s.right(all),
 				invalid: all.filter(invalid).length,
 				unnecessary: all.filter((c) => !s.allowed(c)).length + Math.max(0, all.filter(begun).length - (s.runs ?? Infinity)),
+				// Of those runs, started together in one reply, before any of them answered.
+				fanout: [...Map.groupBy(all.filter(begun), (c) => c.reply).values()].reduce((n, g) => n + g.length - 1, 0),
 				repeated: [...seen.values()].reduce((sum, n) => sum + n - 1, 0),
 				wrong: all.filter(s.wrong).length,
 				...(s.async ? { async: s.right(all) && !all.some((c) => c.early && polls(c)) } : {}),
@@ -245,11 +251,11 @@ const of = (name: string) => rows.filter((r) => r.scenario === name);
 const sum = (rs: Record<string, unknown>[], key: string) => rs.reduce((n, r) => n + Number(r[key] ?? 0), 0);
 const yes = (rs: Record<string, unknown>[], key: string) => `${rs.filter((r) => r[key] === true).length}/${rs.length}`;
 console.log(`${flags.model}, ${runs} run(s) each, ${new Date().toISOString().slice(0, 10)}`);
-console.log("| | Right tool | Calls | Invalid arguments | Unnecessary | Repeated | Wrong actions | Async | Recovered | Seconds |");
-console.log("|---|---|---|---|---|---|---|---|---|---|");
+console.log("| | Right tool | Calls | Invalid arguments | Unnecessary | of them agents at once | Repeated | Wrong actions | Async | Recovered | Seconds |");
+console.log("|---|---|---|---|---|---|---|---|---|---|---|");
 for (const name of new Set(rows.map((r) => String(r.scenario)))) {
 	const rs = of(name);
 	const maybe = (key: string) => (rs.some((r) => key in r) ? yes(rs, key) : "");
 	const seconds = rs.map((r) => r.seconds).join(", ");
-	console.log(`| ${name} | ${yes(rs, "right")} | ${sum(rs, "calls")} | ${sum(rs, "invalid")} | ${sum(rs, "unnecessary")} | ${sum(rs, "repeated")} | ${sum(rs, "wrong")} | ${maybe("async")} | ${maybe("recovered")} | ${seconds} |`);
+	console.log(`| ${name} | ${yes(rs, "right")} | ${sum(rs, "calls")} | ${sum(rs, "invalid")} | ${sum(rs, "unnecessary")} | ${sum(rs, "fanout")} | ${sum(rs, "repeated")} | ${sum(rs, "wrong")} | ${maybe("async")} | ${maybe("recovered")} | ${seconds} |`);
 }
