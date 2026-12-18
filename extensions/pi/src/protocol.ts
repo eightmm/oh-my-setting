@@ -94,6 +94,8 @@ export interface Run {
 	error: Failure | null;
 	usage: { input_tokens: number; output_tokens: number; cached_tokens: number; credits?: number } | null;
 	route: string[];
+	/** Every login routing looked at, and why it ran, waited or did not; absent from a core built before it was added. */
+	candidates?: Candidate[];
 	attempts: { provider: string; model: string | null; error: Failure }[];
 	provider_session: string | null;
 	verdict: (typeof VERDICTS)[number] | null;
@@ -107,7 +109,20 @@ export interface Run {
 	};
 	/** What the caller added while it was queued or at work, and how far each got; absent from a core built before they were added, which Pi can keep over /reload. */
 	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
+	/** The `seq` of the last entry of its event log; absent from a core built before the log. */
+	seq?: number;
 }
+
+export const EVENT_KINDS = ["status", "activity", "instruction", "recovered", "truncated"] as const;
+
+/** One entry of a run's event log (`agent.events`). */
+export type TaskEvent = { seq: number; at: number } & (
+	| { kind: "status"; from?: RunStatus; to: RunStatus; error?: Failure; exit_code?: number }
+	| { kind: "activity"; text: string }
+	| { kind: "instruction"; key: string; delivery: Delivery }
+	| { kind: "recovered"; facts: string[] }
+	| { kind: "truncated" }
+);
 
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
 export type Billing = "subscription" | "metered" | "unknown" | "local";
@@ -312,8 +327,20 @@ export interface MainPolicy {
 	allow_main_providers: string[];
 }
 
+/** One login routing looked at: `tried` ran before the chosen one and failed. */
+export interface Candidate {
+	provider: string;
+	outcome: "chosen" | "fallback" | "tried" | "skipped";
+	model?: string;
+	effort?: string;
+	kind?: string;
+	reasons: string[];
+}
+
 export interface Methods {
 	"providers.list": [{ refresh?: boolean }, { providers: Provider[] }];
+	/** A dry run: who would run, and why, with no model asked. */
+	"route.resolve": [RunRequest, { candidates: Candidate[] }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string }, { run: Run }];
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
@@ -322,6 +349,8 @@ export interface Methods {
 		{ run: Run; text: string; workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded" },
 	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
+	/** Its event log after `after`, oldest first, and its `seq` now. */
+	"agent.events": [{ id: string; after?: number; limit?: number }, { events: TaskEvent[]; seq: number }];
 	"agent.patch": [{ id: string }, Patch];
 	/** `key`: the same instruction is delivered once; `why` says why it was not. */
 	"agent.steer": [
@@ -375,7 +404,7 @@ export interface Methods {
 
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
-	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus } }
+	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus; seq?: number } }
 	| { method: "agent.finished"; params: { run: Run } };
 
 export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);

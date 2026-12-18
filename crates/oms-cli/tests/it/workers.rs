@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     fs,
+    io::Write,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -68,7 +69,39 @@ fn every_method_and_notification_keeps_its_contract() {
     assert_eq!(keys(&started), names(&contract["methods"]["agent.run"]));
     assert_eq!(keys(&started["run"]), names(&contract["run"]));
     let id = json!({"id": started["run"]["id"]});
-    c.wait(id["id"].as_str().unwrap());
+    let done = c.wait(id["id"].as_str().unwrap());
+    // Its log holds each status in order, the last one as it ended.
+    let log = c.call("agent.events", id.clone()).unwrap();
+    let events = log["events"].as_array().unwrap();
+    let kinds = names(&contract["event_kinds"]);
+    assert!(
+        events
+            .iter()
+            .all(|e| kinds.contains(e["kind"].as_str().unwrap()))
+    );
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64())
+    );
+    let moves: Vec<_> = events.iter().filter(|e| e["kind"] == "status").collect();
+    assert_eq!(
+        (moves[0]["from"].clone(), moves[0]["to"].clone()),
+        (Value::Null, json!("queued"))
+    );
+    let statuses: Vec<_> = moves.iter().map(|e| e["to"].as_str().unwrap()).collect();
+    assert_eq!(statuses, ["queued", "starting", "running", "succeeded"]);
+    assert_eq!(log["seq"], done["seq"]);
+    assert_eq!(events.last().unwrap()["seq"], done["seq"]);
+    let later = json!({"id": id["id"], "after": moves[2]["seq"]});
+    let later = c.call("agent.events", later).unwrap();
+    let later = later["events"].as_array().unwrap();
+    assert!(
+        later
+            .iter()
+            .all(|e| e["seq"].as_u64() > moves[2]["seq"].as_u64())
+    );
+    assert_eq!(later.last().unwrap()["to"], "succeeded");
     let mut judged = id.clone();
     judged["verdict"] = json!("accepted");
     for (method, params) in [
@@ -83,6 +116,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ("agent.get", id.clone()),
         ("agent.result", id.clone()),
         ("agent.output", id.clone()),
+        ("agent.events", id.clone()),
         ("agent.cancel", id.clone()),
         ("agent.verdict", judged),
         ("workspace.status", json!({"cwd": cwd})),
@@ -744,8 +778,8 @@ fn parallel_runs_respect_the_limit_and_finish_once_each() {
     // Nothing ends before the gate opens, so a fourth start would show here.
     eventually("three workers are up", || rig.model_calls().len() >= 3);
     c.drain(Duration::from_millis(300));
-    let list = c.call("agent.list", json!({})).unwrap();
-    let count = |s: &str| {
+    let mut list = json!({});
+    let count = |list: &Value, s: &str| {
         list["runs"]
             .as_array()
             .unwrap()
@@ -753,7 +787,11 @@ fn parallel_runs_respect_the_limit_and_finish_once_each() {
             .filter(|r| r["status"] == s)
             .count()
     };
-    assert_eq!((count("running"), count("queued")), (3, 2));
+    // A worker turns running at its first word, which a slow host delays.
+    eventually("three run and two wait", || {
+        list = c.call("agent.list", json!({})).unwrap();
+        (count(&list, "running"), count(&list, "queued")) == (3, 2)
+    });
     // A queued run can be cancelled without ever starting its provider.
     c.call("agent.cancel", json!({"id": ids[4]})).unwrap();
     rig.put("open", "");
@@ -935,10 +973,10 @@ fn a_waiting_follow_up_ends_with_a_run_that_has_no_result() {
     let waiting = c.run("b", json!({"continue_run": first}));
     c.call("agent.cancel", json!({"id": stopped})).unwrap();
     assert_eq!(c.wait(&stopped)["error"]["message"], "cancelled on request");
-    assert_eq!(
-        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"],
-        "running"
-    );
+    // It turns running at its worker's first word, which a slow host delays.
+    eventually("the first run goes on", || {
+        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"] == "running"
+    });
     c.call("agent.cancel", json!({"id": first})).unwrap();
     let run = c.wait(&waiting);
     assert_eq!(
@@ -1011,6 +1049,28 @@ fn a_claude_worker_takes_instructions_while_it_works() {
     );
     assert_eq!(run["usage"]["output_tokens"], 10);
     assert_eq!(run["instructions"][0]["delivery"], "acknowledged");
+    // The change was collected after the worker ended: its record keeps what the live
+    // copy learned meanwhile, and the log numbers each entry once.
+    let log = c.call("agent.events", json!({"id": id})).unwrap();
+    let seqs: Vec<_> = log["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+    assert_eq!(
+        (seqs.last(), run["seq"].as_u64()),
+        (Some(&log["seq"].as_u64().unwrap()), log["seq"].as_u64())
+    );
+    let told: Vec<_> = log["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "instruction")
+        .map(|e| e["delivery"].clone())
+        .collect();
+    assert_eq!(told, [json!("sent"), json!("acknowledged")]);
     let ended = steer(&mut c, &id, "late").unwrap();
     assert_eq!(ended["delivery"], "rejected");
     assert!(ended["why"].as_str().unwrap().contains("has ended"));
@@ -1048,10 +1108,9 @@ fn a_cancel_from_another_process_reaches_a_waiting_follow_up() {
         .unwrap();
     let run = c.wait(&waiting);
     assert_eq!(kind(&run), "cancelled");
-    assert_eq!(
-        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"],
-        "running"
-    );
+    eventually("the first run goes on", || {
+        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"] == "running"
+    });
     c.call("agent.cancel", json!({"id": first})).unwrap();
 }
 
@@ -1317,6 +1376,29 @@ fn a_killed_core_keeps_the_work_of_a_second_attempt() {
     let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
     assert_eq!(run["status"], "interrupted");
     assert_eq!(run["changed_files"], json!(["M\ta.txt"]));
+    // Its log says what the core that took over found.
+    let log = c.call("agent.events", json!({"id": id})).unwrap();
+    let events = log["events"].as_array().unwrap();
+    let last: Vec<_> = events[events.len() - 3..]
+        .iter()
+        .map(|e| e["kind"].clone())
+        .collect();
+    assert_eq!(last, ["status", "recovered", "status"]);
+    let tail = &events[events.len() - 3..];
+    assert_eq!(
+        (&tail[0]["to"], &tail[2]["to"]),
+        (&json!("orphaned"), &json!("interrupted"))
+    );
+    let facts = tail[1]["facts"].to_string();
+    for fact in [
+        "had ended",
+        "worker still ran and was stopped",
+        "change, which was kept",
+        "no end",
+    ] {
+        assert!(facts.contains(fact), "{fact}: {facts}");
+    }
+    assert_eq!(log["seq"], tail[2]["seq"]);
 }
 
 #[test]
@@ -1547,11 +1629,44 @@ fn a_bad_transcript_does_not_block_run_recovery() {
         rig.read("detached").ends_with('\n')
     });
     let bad = c.run("FAKE=hang", json!({"provider": "claude"}));
+    let twice = c.run("FAKE=hang again", json!({"provider": "codex"}));
     c.child.kill().unwrap();
     c.child.wait().unwrap();
 
+    // A run whose owner logged its end, and died before it saved the record.
+    let runs = rig.home.join(".local/state/oms-v2/runs");
+    let ended = r#"{"seq":99,"at":1,"kind":"status","from":"running","to":"failed","error":{"kind":"quota_exhausted","message":"limit"}}"#;
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(runs.join(&good).join("events.jsonl"))
+        .unwrap();
+    writeln!(log, "{ended}").unwrap();
+    // Then a crash cut the next line.
+    write!(log, r#"{{"seq":100,"#).unwrap();
+    // A recovery that logged its work and died before it saved the record.
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(runs.join(&twice).join("events.jsonl"))
+        .unwrap();
+    for line in [
+        r#"{"seq":97,"at":1,"kind":"status","from":"running","to":"orphaned"}"#,
+        r#"{"seq":98,"at":1,"kind":"recovered","facts":["its worker had ended"]}"#,
+        r#"{"seq":99,"at":1,"kind":"status","from":"orphaned","to":"interrupted"}"#,
+    ] {
+        writeln!(log, "{line}").unwrap();
+    }
+    // A success that its result does not back counts for nothing.
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(runs.join(&bad).join("events.jsonl"))
+        .unwrap();
+    writeln!(
+        log,
+        r#"{{"seq":99,"at":1,"kind":"status","to":"succeeded"}}"#
+    )
+    .unwrap();
     // A transcript can be unreadable even though its run record is intact.
-    let path = rig.home.join(".local/state/oms-v2/runs").join(&bad);
+    let path = runs.join(&bad);
     fs::create_dir(path.join("transcript.txt")).unwrap();
     let mut c = rig.serve();
     let get =
@@ -1562,7 +1677,25 @@ fn a_bad_transcript_does_not_block_run_recovery() {
         step.as_str()
             .is_some_and(|text| text.contains("could not read the recovery transcript"))
     }));
-    assert_eq!(get(&mut c, &good)["status"], "interrupted");
+    let log = c.call("agent.events", json!({"id": good})).unwrap();
+    let good = get(&mut c, &good);
+    assert_eq!(
+        (kind(&good), &good["status"]),
+        ("quota_exhausted", &json!("failed"))
+    );
+    // Numbered on from the log, which was ahead of the record; the end it logged is
+    // not logged again, and the cut line is passed over.
+    let events = log["events"].as_array().unwrap();
+    let seqs: Vec<_> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+    assert_eq!((seqs.last(), good["seq"].as_u64()), (Some(&100), Some(100)));
+    assert_eq!(events.last().unwrap()["kind"], "recovered");
+    // What the first recovery logged stands; the second only saves the record.
+    let twice = get(&mut c, &twice);
+    assert_eq!(
+        (&twice["status"], &twice["seq"]),
+        (&json!("interrupted"), &json!(99))
+    );
 }
 
 #[test]
@@ -1611,4 +1744,33 @@ fn a_model_of_another_vendor_is_flagged_and_fails_only_when_it_was_named() {
         ),
         (Some("succeeded"), &json!(false), &Value::Null)
     );
+}
+
+#[test]
+fn an_end_that_cannot_be_logged_is_tried_again_before_anyone_hears_of_it() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=hang", json!({"provider": "codex"}));
+    c.until(|n| n["params"]["status"] == "running");
+    let dir = rig.home.join(format!(".local/state/oms-v2/runs/{id}"));
+    let log = dir.join("events.jsonl");
+    fs::rename(&log, dir.join("events.kept")).unwrap();
+    fs::create_dir(&log).unwrap();
+    c.call("agent.cancel", json!({"id": id})).unwrap();
+    // The record is saved; the log is not, so nobody is told yet.
+    eventually("its record says it ended", || {
+        fs::read_to_string(dir.join("run.json")).is_ok_and(|r| r.contains("\"cancelled\""))
+    });
+    c.drain(std::time::Duration::from_millis(1500));
+    assert!(!c.notices.iter().any(|n| n["method"] == "agent.finished"));
+    fs::remove_dir(&log).unwrap();
+    let run = c.wait(&id);
+    assert_eq!(run["status"], "cancelled");
+    let events = c.call("agent.events", json!({"id": id})).unwrap();
+    let last = events["events"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (&last["kind"], &last["to"]),
+        (&json!("status"), &json!("cancelled"))
+    );
+    assert_eq!(events["seq"], run["seq"]);
 }

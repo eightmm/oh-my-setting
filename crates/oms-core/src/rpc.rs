@@ -27,6 +27,7 @@ pub const METHODS: &[&str] = &[
     "agent.get",
     "agent.result",
     "agent.output",
+    "agent.events",
     "agent.patch",
     "agent.steer",
     "agent.cancel",
@@ -159,6 +160,15 @@ struct Output {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Events {
+    id: String,
+    /// Entries after this `seq`; all of them without it.
+    after: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Long {
     text: String,
 }
@@ -232,9 +242,10 @@ fn notification(notice: Notice) -> Value {
             id,
             activity,
             status,
+            seq,
         } => (
             "agent.progress",
-            json!({"id": id, "activity": activity, "status": status}),
+            json!({"id": id, "activity": activity, "status": status, "seq": seq}),
         ),
         Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
     };
@@ -431,7 +442,7 @@ impl Server {
             }
             "route.resolve" => {
                 let req: RunRequest = parse(params)?;
-                json!(manager.route(&req).await?.0)
+                manager.route(&req).await?.0.json()
             }
             "agent.run" => {
                 let req: RunRequest = parse(params)?;
@@ -468,6 +479,12 @@ impl Server {
                 let limit = if p.offset.is_some() { PART } else { PAGE };
                 let (text, next) = manager.store.transcript(&p.id, p.offset, limit)?;
                 json!({"text": text, "next": next})
+            }
+            "agent.events" => {
+                let p: Events = parse(params)?;
+                let limit = p.limit.unwrap_or(200).clamp(1, 1000);
+                let (events, seq) = manager.events(&p.id, p.after.unwrap_or(0), limit)?;
+                json!({"events": events, "seq": seq})
             }
             "agent.patch" => {
                 let p: Id = parse(params)?;

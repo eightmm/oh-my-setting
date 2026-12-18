@@ -1,7 +1,7 @@
 // Asks the user before a run that costs money. The core decides which runs need
 // that and refuses them until a request carries the answer, which is kept here.
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { clean } from "./format.ts";
+import { clean, flat } from "./format.ts";
 import type { Paid, RunRequest } from "./protocol.ts";
 
 /** A yes to every run on an account, for one session and, if the config says so, some minutes. */
@@ -126,7 +126,7 @@ export class Consent {
 		const always = `Yes, pay for every run on ${account} ${minutes ? `for ${minutes} minutes` : "in this session"}`;
 		// The model writes the task, and can write the name of a model: OMS's own
 		// words come first, theirs are short and on one line.
-		const short = (text: string) => clean(text).replace(/\s+/g, " ").trim().slice(0, 160);
+		const short = (text: string) => flat(text).slice(0, 160);
 		const title = `Pay for an agent on ${account}?\nIt is ${cost}. ${provider}, model ${short(model)}\nTask: ${short(task)}`;
 		// The first option is preselected: a stray Enter must not spend money.
 		const picked = await ctx.ui.select(title, ["No", once, always], { blockedKind: "permission", ...(signal ? { signal } : {}) });
