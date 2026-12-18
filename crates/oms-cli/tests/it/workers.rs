@@ -186,13 +186,13 @@ fn every_method_and_notification_keeps_its_contract() {
         last["environment"][0],
         format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
     );
+    // A slow machine may already count a second or two.
+    let line = found["text"].as_str().unwrap().lines().last().unwrap();
     assert!(
-        found["text"]
-            .as_str()
-            .unwrap()
-            .contains("last run passed 0s ago on these files"),
+        line.starts_with("  `make check`  [full; Makefile:1; last run passed "),
         "{found}"
     );
+    assert!(line.contains("s ago on these files; takes 0m0"), "{found}");
     fs::write(rig.repo.join("Makefile"), "check:\n\texit 1\n").unwrap();
     let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
     assert_eq!(found["checks"][0]["last"]["state"], "stale", "{found}");
