@@ -1177,8 +1177,10 @@ impl Manager {
                 "\n\nFiles that Git ignores, such as installed dependencies and build output, are \
                  not in your copy.",
             );
-            // A CLI's sandbox may leave the temporary directory writable.
-            if !repo.starts_with(std::env::temp_dir()) && !repo.starts_with("/tmp") {
+            // A CLI's sandbox may leave the temporary directory writable. Pi's
+            // tools see only the copy, since files left out of it can be secrets.
+            let shown = call.login.kind != Kind::Pi;
+            if shown && !repo.starts_with(std::env::temp_dir()) && !repo.starts_with("/tmp") {
                 let at = repo.display();
                 prompt.push_str(&format!(
                     " The original is {at}; read it there, never change it."
@@ -1198,6 +1200,12 @@ impl Manager {
             );
             prompt.push_str(&files.map_or(".".into(), |list| format!("; these exist:\n{list}")));
         }
+        let sandbox = call
+            .cached
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.sandbox.clone());
         let command = call.login.kind.command(&Job {
             program: call.program,
             prompt: &prompt,
@@ -1206,10 +1214,15 @@ impl Manager {
             mode,
             resume: call.resume,
             cfg: &self.cfg,
+            paths: &self.paths,
+            cwd: &cwd,
+            copy: checkout.as_ref().map(|copy| copy.path.as_path()),
+            sandbox: sandbox.as_deref(),
         });
         let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
         env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
         env.push((process::RUN_ENV.into(), call.id.into()));
+        env.extend(command.env);
         let limit = call
             .req
             .timeout_secs
@@ -1332,9 +1345,20 @@ impl Manager {
             // A core that dies while it removes the copy leaves half of it.
             self.store.collected(run)?;
             copy.remove().await;
-        } else {
-            run.left_out = change.left_out;
-            run.kept = Some(copy.path.display().to_string());
+            return Ok(());
+        }
+        // The rest goes beside the patch, and the copy goes: a repository the
+        // worker made there would run its settings on the user's `git status`.
+        // A core that dies meanwhile finds the copy with the rest and collects again.
+        let shelf = self.store.dir(&run.id).join("left-out");
+        run.left_out = change.left_out;
+        let path = copy.path.clone();
+        match copy.shelve(&run.left_out, &shelf).await {
+            Ok(()) => {
+                run.kept = Some(shelf.display().to_string());
+                self.store.collected(run)?;
+            }
+            Err(_) => run.kept = Some(path.display().to_string()),
         }
         Ok(())
     }
