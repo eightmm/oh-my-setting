@@ -1,6 +1,6 @@
 // One tool that answers "how is everything going?", so that nobody has to type
 // a command for it. Everything is read, nothing is started.
-import { estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
@@ -90,7 +90,7 @@ export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 
 	const use =
 		"Other computers (`oms-v2 on NAME -- COMMAND` runs on this project's code as it is now; `oms-v2 on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; `oms-v2 machines NAME` tells what is free; `oms-v2 attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms-v2 bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms-v2.toml keeps a project off them):";
 	return [
-		how ? use : "Other computers (about machines: how to use them):",
+		how ? use : "Other computers (oms_machines: how to use them):",
 		...machines.slice(0, 12).map(machine),
 		...(work.length ? ["Started there, newest first:", ...work.slice(0, 10).map(job)] : []),
 	];
@@ -142,9 +142,11 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 		core.call("agent.list", { session: here, limit: 200 }),
 		core.call("agent.list", { limit: 200 }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
-		// A core of an older version does not know this.
-		core.call("github.status", { cwd: ctx.cwd, refresh: true }).then(({ reading }) => hosted(reading), () => []),
-		core.call("machines.status", { cwd: ctx.cwd, refresh: true }).then(({ machines, work }) => elsewhere(machines, work)).catch(() => []),
+		core.call("github.status", { cwd: ctx.cwd, refresh: true }).then(({ reading }) => hosted(reading), (error: Error) => [`GitHub: ${orUnknown(error)}`]),
+		core.call("machines.status", { cwd: ctx.cwd, refresh: true }).then(
+			({ machines, work }) => elsewhere(machines, work),
+			(error: Error) => [`Other computers: ${orUnknown(error)}`],
+		),
 		core.call("providers.list", {}).then(
 			({ providers }) => providers.filter((p) => p.program).map((p) => `  ${plan(p)}`).join("\n") || "  no provider is installed",
 			(error: Error) => `  ${orUnknown(error)}`,
@@ -206,9 +208,9 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 	const mine = runs.filter((r) => owner(r) === here);
 	const waiting = mine.filter((r) => r.patch && !r.verdict && !isLive(r)).map((r) => r.id);
 	const approved = paid.describe();
-	const done = goal?.items.filter((i) => i.done).length;
+	const said = goal?.checks?.at(-1)?.said;
 	return [
-		...(goal ? [`Goal (${goal.state}): ${oneLine(goal.condition, 300)}${goal.items.length ? `; ${done} of ${goal.items.length} parts done` : ""}${goal.last ? `; last check: ${oneLine(goal.last, 160)}` : ""}`] : []),
+		...(goal ? [`Goal (${goal.state}, turn ${goal.turns}${goal.max_turns ? `/${goal.max_turns}` : ""}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, 160)}` : ""}`] : []),
 		...(goal === null ? ["No goal is set."] : []),
 		...handed(ctx),
 		`Repository: ${repo}`,
@@ -223,7 +225,7 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 	].join("\n");
 }
 
-async function machines({ core }: StatusHost, ctx: ExtensionContext): Promise<string> {
+async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const { machines, work } = await core.call("machines.status", { cwd: ctx.cwd, refresh: true });
 	return elsewhere(machines, work, undefined, true).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md).";
 }
@@ -237,19 +239,19 @@ async function clusters(
 	const reply = gpus
 		? core.call("machines.fit", { gpus, gpu_type, hours, refresh: true })
 		: core.call("machines.jobs", { machine, failed, since_secs: since_hours && Math.round(since_hours * 3600), refresh: true });
-	// A core of an older version does not know these.
-	const { text } = await reply.catch((error: Error) => ({ text: orUnknown(error) }));
+	const { text } = await reply;
 	return text || "No machine has scheduler = \"slurm\" in the configuration.";
 }
 
-const WORKERS = new Set(["oms_delegate", "oms_result"]);
+const WORKERS = new Set(["oms_agents"]);
 
 /** A goal as the core keeps it; only what a recap shows. */
 interface Goal {
-	condition: string;
+	objective: string;
 	state: string;
-	items: { done: boolean }[];
-	last: string | null;
+	turns: number;
+	max_turns?: number | null;
+	checks?: { said: string }[];
 }
 
 /** The parts add up to what Pi would send, but only Pi's total is counted. */
@@ -319,34 +321,37 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 	].join("\n");
 }
 
-export function status(pi: ExtensionAPI, host: StatusHost): void {
-	const abouts = ["work", "recap", "models", "context", "machines", "clusters"] as const;
-	pi.registerTool({
+/**
+ * How the model learns of the tools that Pi's `tool_search` loads, with the rules they carry.
+ * Each is named with a word that finds it alone: a search for a name finds all, by "oms".
+ */
+export const later = (machines: boolean): string =>
+	`tool_search finds oms_changes by "undo" (earlier turns' changes and agents' patches: look there, not in Git), ` +
+	`oms_handoff by "handoff" (go on in a new session or on another model; propose it when the context is nearly full)${
+		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
+	}.`;
+
+export function status(pi: ExtensionAPI, host: StatusHost) {
+	const abouts = ["work", "recap", "models", "context"] as const;
+	const status = defineTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"All in one call: Git, CI and pull request, agents and jobs, other computers, plan limits, paid approvals, context use. " +
-			"recap: where work stands, after /resume, handoff, model switch or compaction. " +
-			"models: providers, models, efforts. context: what fills the context window. machines: how to use other computers. " +
-			"clusters: the user's Slurm jobs, OMS's or not (filter: machine, failed, since_hours); with gpus (gpu_type, hours): where such a job could go.",
+			"All in one call, read only: Git, CI and pull request, agents and jobs, other computers, plan limits, paid approvals, context use. " +
+			"recap: where work stands, after a resume, handoff or compaction. " +
+			"models: providers, models, efforts. context: what fills the context window. revoke_paid: withdraw the user's paid approvals, when they ask.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
 		],
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
-			revoke_paid: Type.Optional(Type.Boolean({ description: "Withdraw paid approvals" })),
-			machine: Type.Optional(Type.String()),
-			failed: Type.Optional(Type.Boolean()),
-			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
-			gpus: Type.Optional(Type.Integer({ minimum: 1 })),
-			gpu_type: Type.Optional(Type.String()),
-			hours: Type.Optional(Type.Integer({ minimum: 1 })),
+			revoke_paid: Type.Optional(Type.Boolean()),
 		}),
-		async execute(_id, { about, revoke_paid, ...asked }, _signal, _onUpdate, ctx) {
+		async execute(_id, { about, revoke_paid }, _signal, _onUpdate, ctx) {
 			if (revoke_paid) {
 				const gone = host.paid.revoke();
 				const text = gone.length ? host.paid.withdrawn(gone) : "No paid account was approved.";
-				return { content: [{ type: "text", text }], details: {} };
+				return { content: [{ type: "text", text }], details: { about: "paid" } };
 			}
 			const text =
 				about === "context"
@@ -355,12 +360,33 @@ export function status(pi: ExtensionAPI, host: StatusHost): void {
 						? await recap(host, ctx)
 					: about === "models"
 						? (await host.core.call("providers.list", {})).providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n")
-						: about === "clusters"
-							? await clusters(host, asked)
-							: about === "machines"
-								? await machines(host, ctx)
-								: await work(host, ctx);
-			return { content: [{ type: "text", text }], details: {} };
+						: await work(host, ctx);
+			return { content: [{ type: "text", text }], details: { about: about ?? "work" } };
 		},
 	});
+	const kinds = ["machines", "clusters"] as const;
+	const machines = defineTool({
+		name: "oms_machines",
+		label: "OMS machines",
+		description:
+			"The user's other computers and Slurm clusters, read only. machines: each one, what this project has there, and how to run, submit or benchmark there. " +
+			"clusters: the user's Slurm jobs, OMS's or not (filter: machine, failed, since_hours); with gpus (gpu_type, hours): where such a job could go.",
+		parameters: Type.Object({
+			about: Type.Optional(Type.Unsafe<(typeof kinds)[number]>({ type: "string", enum: kinds })),
+			machine: Type.Optional(Type.String()),
+			failed: Type.Optional(Type.Boolean()),
+			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
+			gpus: Type.Optional(Type.Integer({ minimum: 1 })),
+			gpu_type: Type.Optional(Type.String()),
+			hours: Type.Optional(Type.Integer({ minimum: 1 })),
+		}),
+		async execute(_id, { about, ...asked }, _signal, _onUpdate, ctx) {
+			const clustered = about === "clusters" || Object.values(asked).some((value) => value !== undefined);
+			const text = clustered ? await clusters(host, asked) : await elsewhereNow(host, ctx);
+			return { content: [{ type: "text", text }], details: { about: clustered ? "clusters" : "machines" } };
+		},
+	});
+	pi.registerTool(status);
+	pi.registerTool({ ...machines, exposure: "deferred" });
+	return { status, machines };
 }

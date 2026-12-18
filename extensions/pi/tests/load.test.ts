@@ -1,90 +1,10 @@
 // The extension inside the real Pi, pinned in package.json. Set PI_TEST_BIN to
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
-import { rig, until } from "./rig.ts";
-
-const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
-const entry = join(import.meta.dirname, "../src/oms.ts");
-
-type Call = readonly [name: string, args: object];
-// biome-ignore lint: request bodies are only inspected here.
-type Request = any;
-
-/**
- * Local models that answer each request with text or with tool calls. Each
- * provider has an address of its own: any but the first counts as remote.
- */
-async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Promise<string | Call[]>, ids: Record<string, string[]> = { local: ["local"] }) {
-	const requests: Request[] = [];
-	const listen = async (request: IncomingMessage, response: ServerResponse) => {
-		let body = "";
-		for await (const chunk of request) body += chunk;
-		const sent = JSON.parse(body);
-		requests.push(sent);
-		const said = await answer(requests.length, sent);
-		const calls = (said: Call[]) =>
-			said.map(([name, args], index) => ({
-				index,
-				id: `call-${requests.length}-${index}`,
-				type: "function",
-				function: { name, arguments: JSON.stringify(args) },
-			}));
-		const delta = typeof said === "string" ? { content: said } : { tool_calls: calls(said) };
-		const row = { id: "c", object: "chat.completion.chunk", created: 1, model: sent.model };
-		const reason = typeof said === "string" ? "stop" : "tool_calls";
-		response.writeHead(200, { "content-type": "text/event-stream" });
-		for (const choice of [{ delta: { role: "assistant", ...delta } }, { delta: {}, finish_reason: reason }]) {
-			response.write(`data: ${JSON.stringify({ ...row, choices: [{ index: 0, ...choice }] })}\n\n`);
-		}
-		response.end("data: [DONE]\n\n");
-	};
-	const servers = Object.entries(ids).map(([name, models], i) => ({ name, models, host: `127.0.0.${i + 1}`, server: createServer(listen) }));
-	const providers = await Promise.all(
-		servers.map(async ({ name, models, host, server }) => {
-			await new Promise<void>((done) => server.listen(0, host, done));
-			const baseUrl = `http://${host}:${(server.address() as AddressInfo).port}/v1`;
-			return [name, { baseUrl, api: "openai-completions", apiKey: "none", models: models.map((id) => ({ id })) }];
-		}),
-	);
-	mkdirSync(join(home, ".pi/agent"), { recursive: true });
-	writeFileSync(join(home, ".pi/agent/models.json"), JSON.stringify({ providers: Object.fromEntries(providers) }));
-	const close = () => {
-		for (const { server } of servers) server.close();
-	};
-	return { requests, close };
-}
-
-function start(cwd: string, ...args: string[]) {
-	const keep = args.includes("--session-dir") ? [] : ["--no-session"];
-	const all = ["--mode", "rpc", ...keep, "--offline", "--no-extensions", "-e", entry, ...args];
-	const child = spawn(process.execPath, [pi, ...all], { cwd });
-	const closed = new Promise((r) => child.once("close", r));
-	const seen = { out: "", err: "" };
-	child.stdout.on("data", (chunk) => {
-		seen.out += chunk;
-	});
-	child.stderr.on("data", (chunk) => {
-		seen.err += chunk;
-	});
-	return {
-		seen,
-		send: (message: object) => child.stdin.write(`${JSON.stringify(message)}\n`),
-		until: (what: RegExp) =>
-			until(`${what}`, () => what.test(seen.out)).catch((error) => {
-				throw new Error(`${error.message}\n${seen.err}\n${seen.out.slice(-3000)}`);
-			}),
-		async stop() {
-			child.kill();
-			await closed;
-		},
-	};
-}
+import { type Call, model, onCluster, type Request, rig, start, until } from "./rig.ts";
 
 test("the real Pi loads the extension, runs its command and needs no core to start", async () => {
 	const r = rig({ bin: "/no/such/oms-v2" });
@@ -106,7 +26,7 @@ test("the real Pi loads the extension, runs its command and needs no core to sta
 
 test("Pi's own agent loop delegates, reads the report and is woken by a background result", async () => {
 	const r = rig();
-	const call = (args: object) => ["oms_delegate", args] as const;
+	const call = (args: object) => ["oms_agents", args] as const;
 	const { requests, close } = await model(r.home, (turn) =>
 		turn === 1
 			? [
@@ -130,12 +50,9 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		await session.until(/slow answer/);
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
-		const ours = ["oms_delegate", "oms_status", "oms_result", "oms_cancel", "oms_handoff", "oms_changes"];
-		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ours);
-		// What OMS adds to every request of the main model may not grow unnoticed; see docs/evaluation.md.
-		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => t.function.name.startsWith("oms_")));
+		// Without Pi's tool_search the tools that would wait for it are declared; machines' is gone while there are none.
+		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff"]);
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 5_400, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /keep short commands in the foreground[^]*outlast Pi as a detached process or cluster job/);
 		assert.match(JSON.stringify(requests[0].tools.find((t: { function: { name: string } }) => t.function.name === "bash")), /record_workspace[^}]*omit for ordinary jobs/);
@@ -150,11 +67,53 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 	}
 });
 
+test("Pi's tool_search finds the tools that wait for it, and OMS's part of each request stays small", async () => {
+	const r = rig();
+	const search = (query: string): Call => ["tool_search", { query }];
+	const turns: Record<number, Call[]> = {
+		1: [search("slurm cluster machines"), search("undo")],
+		2: [["oms_changes", {}]],
+		4: [search("machines")],
+	};
+	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? "done");
+	let session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+	try {
+		session.send({ id: "1", type: "prompt", message: "undo that" });
+		await session.until(/"type":"agent_end"/);
+		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
+		const declared = names(requests[0]).filter((name) => /^(oms_|tool_search)/.test(name));
+		assert.deepEqual(declared.sort(), ["oms_agents", "oms_status", "tool_search"]);
+		// The word the rule gives finds that tool alone.
+		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status"]);
+		// No machine is configured, so its tool cannot be found.
+		assert.ok(!names(requests[2]).includes("oms_machines"));
+		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
+		assert.match(answers, /No matching tools found[^]*oms_changes[^]*No changes are recorded yet/);
+		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
+		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
+		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
+		assert.ok(schemas.length + rules.join("\n").length <= 3_700, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\)\.$/m);
+		await session.stop();
+		// With a machine its tool can be found.
+		onCluster(r);
+		session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+		session.send({ id: "1", type: "prompt", message: "my jobs?" });
+		await session.until(/"type":"agent_end"/);
+		assert.match(requests[3].messages[0].content, /, oms_machines by "machines" \(/);
+		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_machines", "oms_status"]);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("a handoff opens a new session on the chosen model and its agents follow", async () => {
 	const r = rig();
 	/** What the model calls when the last message says so. */
 	const calls: Record<string, Call> = {
-		"OLD-TALK start": ["oms_delegate", { action: "ask", task: "look FAKE=gate", background: true }],
+		"OLD-TALK start": ["oms_agents", { action: "ask", task: "look FAKE=gate", background: true }],
 		"to the paid one": ["oms_handoff", { goal: "g", next: "n", model: "paid" }],
 		"to any": ["oms_handoff", { goal: "g", next: "n", model: "local" }],
 		"to the second": ["oms_handoff", { goal: "GOAL-1", constraints: "no new files", next: "NEXT-1", model: "two" }],
@@ -257,7 +216,7 @@ test("the real Pi's turns are recorded, and its agent loop undoes one", async ()
 		() => [["write", { path: "made.txt", content: "one\n" }]],
 		() => "first done",
 		() => [["oms_changes", {}]],
-		() => [["oms_changes", { id: /(c[0-9a-f]{8}) 0m ago/.exec(seen)?.[1], undo: true }]],
+		() => [["oms_changes", { id: /(c[0-9a-f]{8}) 0m ago/.exec(seen)?.[1], action: "undo" }]],
 		() => "second done",
 	];
 	const { close } = await model(r.home, (_turn, request) => {
@@ -357,7 +316,7 @@ test("without Pi's own bash there is none from OMS either", async () => {
 	const r = rig();
 	const { requests, close } = await model(r.home, () => "done");
 	try {
-		for (const args of [["--no-builtin-tools"], ["--tools", "read,oms_result"]]) {
+		for (const args of [["--no-builtin-tools"], ["--tools", "read,oms_agents"]]) {
 			const before = requests.length;
 			const session = start(r.repo, "--model", "local/local", ...args);
 			session.send({ id: "1", type: "prompt", message: "go" });
@@ -375,7 +334,7 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 	const r = rig();
 	const { requests, close } = await model(
 		r.home,
-		(_turn, { model }) => (model === "free" ? [["oms_delegate", { action: "ask", task: "FAKE=slow" }]] : "paid answer"),
+		(_turn, { model }) => (model === "free" ? [["oms_agents", { action: "ask", task: "FAKE=slow" }]] : "paid answer"),
 		{ free: ["free"], paid: ["paid", "one"] },
 	);
 	const seen = () => requests.map((sent) => sent.model);

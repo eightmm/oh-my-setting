@@ -23,6 +23,49 @@ Pi starts one core per Pi process, on first use. It outlives `/new`, `/resume`,
 asked for it, or the one a handoff passed it to. Quitting Pi stops them. Without a core Pi works as usual
 and the tools return an error that says what is missing.
 
+## The model's tools
+
+Features are tools that the model calls when the user asks in plain words; `/oms` is
+for the user's own looks and switches (agents, limits, settings, accounts, paid
+approvals, diagnosis), not one command per feature. Tools are few and grouped by
+what they are about; each takes an `action` or `about` from a short list, with flat
+parameters, so that every provider's models can fill them in.
+
+| Tool | Actions | Declared |
+|---|---|---|
+| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
+| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `models`, `context`; `revoke_paid` | always |
+| `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
+| `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
+| `oms_handoff` | a new session from a brief, or another model in this one | on demand |
+| `oms_machines` | `machines`, `clusters` (Slurm jobs, or where a job of `gpus` could go) | on demand, and gone without machines |
+
+"On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
+`tool_search` finds it, from then on for the rest of that branch. OMS switches
+`tool_search` on at the start of each session, since Pi leaves it off unless an
+MCP server needs it (the user's own deferred MCP tools become loadable too). A rule of
+`oms_status` names each of these tools with the word that finds it alone (a search
+for a name finds all of them, by "oms") and the rules they carry: earlier changes
+are found there and not in Git, and a handoff is proposed when the context is nearly
+full. A rule of a deferred tool would reach the model only once it is loaded. A
+user's `--tools` still decides what is declared. Where Pi has no
+`tool_search` (`pi -ne`), these tools are declared like the others. `oms_machines` is
+hidden when the core, if it already runs at the start of a session, reports no
+machine; while that is unknown it stays findable, but is not named. A tool that `tool_search` loads
+changes the tools of the following requests, which a provider's prompt cache then
+reads anew once.
+
+A tool's text is what the model reads: it names the run, its state and what to do
+next. Its `details`, which Pi keeps in the session but never sends to the model,
+hold the same for other clients: of `oms_agents` the `id`, `state`, `next_actions`
+(each a tool, its arguments and why) and the `run`; of the others what they did
+(`state`, or the `about` read). Long output stays behind an offset: `result`
+pages a report by 24,000 characters and a transcript by the core's byte offsets.
+
+`node tests/context.ts` in `extensions/pi` measures what OMS adds to each request
+([numbers](evaluation.md#what-each-request-carries)); a test fails if the text of these
+tools and their rules grows.
+
 ## A run
 
 1. **Admission.** Depth limit, duplicate check, resumable session.
@@ -88,14 +131,14 @@ edits or writes a file inside the directory of a running job, or starts another
 background command there, that tool result says once per job that the job is
 still running in this tree. The job's own result names the files of its directory
 that changed while it ran, by it or by other work, from `workspace.changes`.
-`oms-v2 result ID --transcript [--offset N]` shows its output as `oms_result` does.
+`oms-v2 result ID --transcript [--offset N]` shows its output as `oms_agents` `result` does.
 
 Other extensions and `bash`:
 
 - A `tool_call` handler for `bash` sees and can block a background command. A
   `tool_result` handler for `bash` sees only that it started. Its output reaches
   the model as a message with the `customType` `oms-result`, which the `context`
-  event shows, or as the result of `oms_result`.
+  event shows, or as the result of `oms_agents` `result`.
 - OMS does not touch a `bash` that another extension has registered by the end of
   `session_start`. Of one registered later Pi tells nobody, and it uses the one
   of the extension it loaded first. Such a `bash` therefore works only if its
@@ -115,7 +158,7 @@ and after the command, using the existing history snapshot rules and disposable
 Git storage. This does not update the repository's index or keep new objects.
 Missing readings are unknown; a difference means the recorded content changed.
 Matching endpoints do not prove that all inputs were seen or unchanged between
-the readings. `oms_result` with `check_workspace: true` can compare the current
+the readings. `oms_agents` `result` with `check_workspace: true` can compare the current
 Git content against matching job snapshots on demand; a later difference does
 not alter the recorded command exit status or output.
 
@@ -135,7 +178,8 @@ prompt cache is lost, and the result names the file with the whole.
 
 `oms_status` with `about: "recap"` tells where the work stands, to pick it up after `/resume`,
 a handoff, another model or a compaction. It is made of what is already kept and asks no
-model: the session's goal, where the core keeps one; the goal, what is left and the next step
+model: the session's goal, where the core keeps one (its objective, state, turns and last
+check); the goal, what is left and the next step
 of the last handoff brief on this branch; the repository and its uncommitted files, GitHub's last answer
 for the commit, this session's running, failed and finished agents and jobs (a few of each),
 patches and paid approvals that wait for the user, and the last record of each benchmark.
@@ -148,7 +192,7 @@ tool results, agents' reports and summaries, with the five largest items. The to
 left are Pi's count from the provider's last reply plus its estimate since; the parts are
 estimates of characters/4.
 
-The end of a background command's output that `oms_result` shows goes through `output.digest`
+The end of a background command's output that `oms_agents` `result` shows goes through `output.digest`
 like foreground output; a read from an offset is word for word.
 
 ## The HUD
@@ -342,8 +386,10 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 2, since `agent.run` needs consent for paid accounts), which changes only when an existing
-field changes meaning.
+and carries `protocol_version` (now 3, since the extension no longer works around older cores that lack
+methods), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
+type `/reload` once they have finished.
 
 | Method | Parameters | Result |
 |---|---|---|
