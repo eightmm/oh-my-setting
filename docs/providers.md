@@ -431,9 +431,8 @@ plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan ha
 the run to it instead of a wait for a reset. A recent failure moves it last like any other, and
 `on_quota_exhausted = "stop"` still stops. The route says why, as `local: up,
 verified 2h ago, a read-only question`, or why not, as `local models:
-vllm/qwen4: down (connection refused)`. When the run reaches it after another choice
-failed or after a wait, it asks the server again, and one that is down by then is
-passed over with `transport_error`. A failed run falls back as usual and is
+vllm/qwen4: down (connection refused)`. Before the run starts on it, OMS asks the
+server again, and one that is down by then is passed over with `transport_error`. A failed run falls back as usual and is
 recorded. Its server takes 2 runs at once, named or not, since it is usually one
 GPU; `localhost`, `127.0.0.1` and `[::1]` on one port are one server. When both are
 taken, a run OMS picked it for moves on to its next choice (`limit_reached` in its

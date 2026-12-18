@@ -1057,12 +1057,18 @@ impl Manager {
             }
         }
         // Refuse an impossible request now instead of through a failed run.
-        if req.base.is_some() {
-            if req.action != Action::Review {
-                return Err(Failure::invalid("`base` belongs to a review"));
-            }
-            workspace::diff(&cwd, req.base.as_deref()).await?;
+        if req.base.is_some() && req.action != Action::Review {
+            return Err(Failure::invalid("`base` belongs to a review"));
         }
+        let diff = match req.action {
+            Action::Review => workspace::diff(&cwd, req.base.as_deref()).await,
+            _ => Ok(None),
+        };
+        let size = match diff {
+            Ok(diff) => Some(diff.map_or(0, |d| d.len())),
+            Err(e) if req.base.is_some() => return Err(e),
+            Err(_) => None,
+        };
         if let Some(command) = &req.verify {
             if req.mode() != Mode::Write {
                 return Err(Failure::invalid("`verify` belongs to a write run"));
@@ -1109,7 +1115,7 @@ impl Manager {
         }
         // Only plans that are used up keep it from starting: then it waits in the queue
         // for their reset, as a queued run would. A refusal that offers to pay is told.
-        if let Err(mut e) = self.route(&req).await
+        if let Err(mut e) = self.route_sized(&req, size).await
             && (e.paid.is_some()
                 || self
                     .resumes(&req, &mut e, parked.map_or_else(crate::now, |p| p.0))
@@ -1585,10 +1591,10 @@ impl Manager {
                     .iter()
                     .find(|s| s.id == name)
                     .is_none_or(|s| s.read.is_none_or(|at| at < placed));
-                // A server of the user's that OMS picked may have stopped while others ran
-                // or the run waited; routing has just looked otherwise.
+                // A server of the user's that OMS picked may have stopped since the answer
+                // routing went by, which can be a minute old.
                 let down = match req.provider {
-                    None if choice.model.endpoint.is_some() && (at > 0 || waited) => {
+                    None if choice.model.endpoint.is_some() => {
                         let health = crate::provider::pi::health(&self.store, &choice.model, true);
                         health.await.filter(|h| !h.up).map(|h| {
                             let why = h.why.unwrap_or_default();

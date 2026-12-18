@@ -864,9 +864,11 @@ mod tests {
         let good = serve(|s| {
             let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"data\":[{\"id\":\"m\"}]}");
         });
+        // The thread that reads is free again too, not only the run that waited for it.
         let began = std::time::Instant::now();
-        let slow = served(&drip).await.unwrap_err();
-        assert!(began.elapsed() < Duration::from_millis(1500), "{slow}");
+        let until = began + ANSWER;
+        let slow = ask(&address(&drip).unwrap(), until).unwrap_err();
+        assert!(began.elapsed() < Duration::from_millis(1300), "{slow}");
         let long = served(&huge).await.unwrap_err();
         assert!(long.contains("longer than 256 KiB"), "{long}");
         assert_eq!(served(&good).await.unwrap(), ["m"]);

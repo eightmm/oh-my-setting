@@ -667,14 +667,32 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
         review.contains("pi skipped: local models: deep work stays"),
         "{review}"
     );
-    // A server that stops while the plans before it fail is passed over at the start.
-    rig.cli(&["run", "--dry-run", "x"]);
+    let fast = || {
+        String::from_utf8(
+            rig.cli(&["run", "--dry-run", "--profile", "fast", "x"])
+                .stdout,
+        )
+    };
+    // Off: as before.
+    let config = rig.read(".config/oms-v2/config.toml");
+    assert!(fast().unwrap().contains("local: up"));
+    rig.config(&format!("{config}\n[local]\nauto = false\n"));
+    assert!(!fast().unwrap().contains("local"));
+    let mut off = rig.serve();
+    let run = off.finish("look", json!({"profile": "fast"}));
+    assert_eq!(run["provider"], "codex", "{run}");
+    assert_eq!(run["attempts"], json!([]), "{run}");
+    rig.config(&config);
+    // A server that stopped after routing last asked it is passed over at the start.
+    assert!(fast().unwrap().starts_with("pi ollama/qwen-9-coder"));
     stopped.store(true, std::sync::atomic::Ordering::SeqCst);
-    let spent = "FAKE=quota@codex FAKE=quota@claude FAKE=quota@agy";
-    let down = c.finish(spent, json!({}));
-    assert_eq!(kind(&down), "transport_error", "{down}");
-    let said = down["error"]["message"].as_str().unwrap_or_default();
-    assert!(said.contains("ollama/qwen-9-coder is down"), "{down}");
+    let passed = c.finish("look", json!({"profile": "fast"}));
+    assert_eq!(passed["provider"], "codex", "{passed}");
+    let first = &passed["attempts"][0];
+    assert_eq!(first["provider"], "pi", "{passed}");
+    assert_eq!(first["error"]["kind"], "transport_error", "{passed}");
+    let said = first["error"]["message"].as_str().unwrap_or_default();
+    assert!(said.contains("ollama/qwen-9-coder is down"), "{passed}");
     stopped.store(false, std::sync::atomic::Ordering::SeqCst);
     // The same model at another address has not worked there yet.
     let moved = catalog
@@ -689,19 +707,8 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
         .iter()
         .find(|m| m["id"] == "ollama/qwen-9-coder");
     assert_eq!(at.unwrap()["last_verified_at"], Value::Null, "{models}");
-    let away = c.finish("look", json!({"profile": "fast"}));
-    assert_eq!(away["provider"], "codex", "{away}");
-    // Off: as before.
-    let config = rig.read(".config/oms-v2/config.toml");
-    rig.config(&format!("{config}\n[local]\nauto = false\n"));
-    let mut c = rig.serve();
-    let off = c.finish("look", json!({"profile": "fast", "provider": null}));
-    assert_eq!(off["provider"], "codex", "{off}");
-    let plan = String::from_utf8(
-        rig.cli(&["run", "--dry-run", "--profile", "fast", "x"])
-            .stdout,
-    );
-    assert!(!plan.unwrap().contains("local"));
+    let plan = fast().unwrap();
+    assert!(plan.starts_with("codex"), "{plan}");
 }
 
 #[test]
