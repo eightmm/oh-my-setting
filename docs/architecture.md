@@ -124,7 +124,11 @@ prompt cache is lost, and the result names the file with the whole.
 or the pane. It costs no model call and no extra provider call: limits come from the
 core's cache, Git is read after a tool, a turn or a run may have changed files
 and once a minute, and only running work redraws each second. Nothing of it
-enters the conversation.
+enters the conversation. The goal is the first sentence of the request (or its
+`Goal:` line, as a handoff brief has); a reply that only says to go on ("계속", "yes",
+"go on" and a few more) keeps the one before, and any other request, however short, is
+the new goal; beside it stand the tool that runs now and the last tool or run that
+succeeded. There is no progress figure, because nothing knows one.
 
 Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
 header scrolls away with it. So the pane is tmux's own. `oms-v2 pane` copies
@@ -291,6 +295,7 @@ field changes meaning.
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons |
 | `agent.run` | `action`, `task`, `cwd`, options | `run`, `duplicate`; returns at once |
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
+| `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
 | `agent.list` | `session`, `limit` | `runs`, newest first |
 | `agent.result` | `id` | `run`, full `text` |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
@@ -313,7 +318,13 @@ field changes meaning.
 
 An error carries `kind`. If only the user's consent to pay is missing it also has
 `paid` with `account`, `provider`, `model` and `cost`; the client asks the user and
-sends the request again with `paid` set to that account.
+sends the request again with `paid` set to that account. When that rests on a yes to
+every run on the account, the request also carries `standing`: `given_ms`, when the
+user gave that yes, and `until` if it ends at a set time. Such a run that has not
+started when the yes ends, or when `agent.withdraw` names its session and account,
+fails as `billing_blocked` without starting. The core keeps the time of the last
+withdrawal, so a request sent on an older yes that arrives after it never starts
+either. Runs already started go on.
 
 Notifications: `agent.started` (one per attempt), `agent.progress` and
 `agent.finished` (exactly one per run the core settles; a run settled by a later

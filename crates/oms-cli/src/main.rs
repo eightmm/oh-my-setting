@@ -578,6 +578,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         base: args.base,
         accounts: Vec::new(),
         paid: None,
+        standing: None,
         main_provider: None,
         session: Some("cli".into()),
     };

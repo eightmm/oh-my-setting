@@ -65,6 +65,44 @@ OMS added 422 tokens to each request of the main model then. With the six tools 
 background commands of today it is 1,105 (1,353 to 2,458, one pair of runs), 0.4% of
 a window of 272,000. The HUD adds none.
 
+### What each request carries
+
+On 2026-12-18 the first request of the real Pi 1.10.0 to a local stand-in model was
+recorded (prompt "hi", `--mode rpc`) and counted with tiktoken `o200k_base`. That is an
+estimate: each vendor counts its own way, and the 1,105 above was a provider's count.
+Characters are those of the messages and tools as sent.
+
+| | Characters | Tokens | Added by OMS |
+|---|---|---|---|
+| A. Pi alone | 5,628 | 1,375 | |
+| B. Pi and OMS, before the cut | 12,205 | 3,009 | 1,634 |
+| B. Pi and OMS, now | 10,999 | 2,748 | 1,373 |
+| C. B and pi-lsp | 19,469 | 4,979 | pi-lsp: 2,231 |
+| D. B and pi-mobile | 10,999 | 2,748 | pi-mobile: none while `/remote` is off |
+| E. all | 19,469 | 4,979 | |
+
+After this count the accounts came back into `provider` of `oms_delegate`, and three
+guidance lines into `bash` (keep short commands in the foreground, start what must
+outlast Pi as a detached process or cluster job, `record_workspace` only for
+verification): 148 characters more, about 35 tokens by estimate, not counted again.
+
+OMS's part, before and now, in tokens: rules in Pi's system prompt 277 and 148,
+`background`, `wake` and `record_workspace` of `bash` 93 and 76, `oms_delegate` 394 and
+360, `oms_status` 125 and 136 (it can now withdraw a paid approval), `oms_result` 193
+and 161, `oms_cancel` 57, `oms_handoff` 288 and 270, `oms_changes` 200 and 161. The
+cut took out the tool list lines that repeated the descriptions, joined rules that said
+one thing twice, and shortened descriptions. These stayed: the paid-use, undo/apply and
+handoff consent rules, the warnings not to poll background commands, every parameter,
+and the parameters of the handoff brief, which shape what the next session gets. The
+tool text was not tried on a model after the cut. A test now fails if it grows past
+5,300 characters: 4,896 after the cut, then 5,274 with the cluster view of `oms_status`
+(about 95 tokens more by estimate).
+
+Nothing is added per turn: a second prompt adds only itself and the answer before it,
+and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
+its report, of which OMS's frame is about 90 tokens; the worker gets about 90 tokens of
+instructions before its task.
+
 They also showed faults that tests had not, now fixed. The worst: codex starts the
 user's plugins and ChatGPT apps even without the user's config, so a read-only
 worker had tools for mail, GitHub and Slack. Closing them also took a worker from

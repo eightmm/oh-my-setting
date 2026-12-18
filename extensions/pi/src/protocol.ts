@@ -112,6 +112,8 @@ export interface RunRequest {
 	accounts?: string[];
 	/** The account the user agreed to pay for, from a dialog and never from a model. */
 	paid?: string;
+	/** Set when `paid` rests on the user's yes to every run on that account; `until` is when that yes ends, in seconds since the epoch, `given_ms` when the user gave it. */
+	standing?: { until?: number; given_ms?: number };
 	main_provider?: string;
 	session?: string;
 }
@@ -261,6 +263,7 @@ export interface Methods {
 	"agent.patch": [{ id: string }, Patch];
 	"agent.steer": [{ id: string; text: string }, { run: Run }];
 	"agent.cancel": [{ id: string }, { run: Run }];
+	"agent.withdraw": [{ session: string; account?: string }, { runs: Run[] }];
 	"job.start": [
 		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean },
 		{ run: Run },

@@ -201,12 +201,29 @@ pub struct RunRequest {
     /// the user's answer only, never from what a model asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid: Option<String>,
+    /// Set when `paid` rests on the user's yes to every run on that account, not
+    /// to this one: a run that has not started when that yes ends never starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standing: Option<Standing>,
     /// Provider id of the calling model, so a second opinion can differ from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_provider: Option<String>,
     /// Opaque caller label that links a run to the session that asked for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Standing {
+    /// When the yes ends, in seconds since the epoch; without it, it holds until
+    /// it is withdrawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+    /// When the user gave it, in milliseconds since the epoch: a withdrawal after
+    /// that stops the run, even one that came before the run itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_ms: Option<i64>,
 }
 
 impl RunRequest {

@@ -30,6 +30,7 @@ pub const METHODS: &[&str] = &[
     "agent.patch",
     "agent.steer",
     "agent.cancel",
+    "agent.withdraw",
     "agent.verdict",
     "job.start",
     "output.digest",
@@ -125,6 +126,13 @@ struct List {
 #[serde(deny_unknown_fields)]
 struct Id {
     id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Withdraw {
+    session: String,
+    account: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -370,6 +378,7 @@ impl Server {
             "recovered": recovered,
             "hud": manager.cfg.hud,
             "bash": manager.cfg.bash,
+            "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
     }
 
@@ -431,6 +440,11 @@ impl Server {
             "agent.cancel" => {
                 let p: Id = parse(params)?;
                 json!({"run": view(&manager.cancel(&p.id)?)})
+            }
+            "agent.withdraw" => {
+                let p: Withdraw = parse(params)?;
+                let runs = manager.withdraw(&p.session, p.account.as_deref());
+                json!({"runs": runs.iter().map(view).collect::<Vec<_>>()})
             }
             "agent.verdict" => {
                 let p: Judge = parse(params)?;
