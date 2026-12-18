@@ -381,8 +381,10 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 3, since a run has more states and `agent.steer` answers with a delivery instead of an error), which changes only when an existing
-field changes meaning.
+and carries `protocol_version` (now 4, since a run has more states and `agent.steer` answers with a delivery instead
+of an error), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
+type `/reload` once they have finished.
 
 | Method | Parameters | Result |
 |---|---|---|
