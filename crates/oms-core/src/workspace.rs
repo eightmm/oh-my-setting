@@ -66,7 +66,7 @@ pub(crate) async fn git_with(
 /// The output and what Git said on stderr although it succeeded.
 async fn git_full(
     cwd: &Path,
-    args: &[&str],
+    args: &[impl AsRef<std::ffi::OsStr>],
     env: &[(&str, &Path)],
     stdin: Vec<u8>,
 ) -> Result<(String, String)> {
@@ -93,7 +93,7 @@ async fn git_full(
     ]
     .map(Into::into)
     .into();
-    full.extend(args.iter().map(OsString::from));
+    full.extend(args.iter().map(|a| a.as_ref().to_owned()));
     let (code, out, err) = process::capture(Spec {
         program: "git".into(),
         args: full,
@@ -110,7 +110,12 @@ async fn git_full(
     } else {
         Err(Failure::new(
             FailureKind::InvalidRequest,
-            format!("git {}: {}", args.first().unwrap_or(&""), err.trim()),
+            format!(
+                "git {}: {}",
+                args.first()
+                    .map_or("".into(), |a| a.as_ref().to_string_lossy()),
+                err.trim()
+            ),
         ))
     }
 }
@@ -132,17 +137,31 @@ pub async fn files(cwd: &Path) -> Option<String> {
     let all = list(&["--cached", "--others", "--exclude-standard"]).await?;
     let gone = list(&["--deleted"]).await?;
     let gone: std::collections::HashSet<&str> = gone.lines().collect();
-    let all: Vec<&str> = all.lines().filter(|file| !gone.contains(file)).collect();
+    let (private, all): (Vec<&str>, Vec<&str>) = all
+        .lines()
+        .filter(|file| !gone.contains(file))
+        .partition(|file| private(file));
     let shown = all[..all.len().min(300)].join("\n") + "\n";
     let mut shown = crate::scrub::head(&shown, 8 * 1024).to_string();
     if shown.lines().count() < all.len() {
         shown.push_str("\n[more files are not listed]\n");
     }
+    shown.push_str(&secret_note(&private));
     Some(shown)
 }
 
 fn plain<'a>(args: &[&'a str]) -> Vec<&'a str> {
     [&PLAIN_NAMES[..], args].concat()
+}
+
+/// What a worker is told about files that stay out of its brief.
+fn secret_note(names: &[&str]) -> String {
+    if names.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = names.iter().map(|n| readable(n)).collect();
+    let names = crate::scrub::head(&names.join(", "), 4 * 1024).to_string();
+    format!("\nLeft out because they may hold secrets; do not read them: {names}\n")
 }
 
 /// The change under review, for a reviewer that has no shell: what is not
@@ -179,32 +198,46 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
         }
     };
     let range: Vec<&str> = [from.as_str()].into_iter().chain(upto.as_deref()).collect();
-    let names = [&["diff", "--name-only", "--no-renames"][..], &range].concat();
-    let names = git(&root, &plain(&names), &[]).await?;
+    // Names as Git quotes them, which keeps any name exact, renames with their source.
+    let names = [&["diff", "--name-status", "--find-renames"][..], &range].concat();
+    let names = git(&root, &names, &[]).await?;
     let new = match upto {
         Some(_) => String::new(),
         None => {
             let args = ["ls-files", "--others", "--exclude-standard"];
-            git(&root, &plain(&args), &[]).await?
+            git(&root, &args, &[]).await?
         }
     };
-    let private: Vec<&str> = (names.lines().chain(new.lines()))
-        .filter(|name| is_private(name))
-        .collect();
-    let skip: Vec<String> = private
-        .iter()
-        .map(|name| format!(":(top,literal,exclude){name}"))
-        .collect();
-    let skip: Vec<&str> = ["--"]
-        .into_iter()
-        .chain(skip.iter().map(String::as_str))
-        .collect();
+    let mut private: Vec<&str> = Vec::new();
+    for line in names.lines() {
+        // A renamed or copied secret is one under the new name too.
+        let pair: Vec<&str> = line.split('\t').skip(1).collect();
+        if pair.iter().any(|name| self::private(name)) {
+            private.extend(pair);
+        }
+    }
+    let (secret_new, new): (Vec<&str>, Vec<&str>) = new.lines().partition(|n| self::private(n));
+    private.extend(secret_new);
+    let mut skip: Vec<OsString> = vec!["--".into()];
+    for name in &private {
+        let mut spec = OsString::from(":(top,literal,exclude)");
+        spec.push(unquote(name));
+        skip.push(spec);
+    }
+    let range: Vec<OsString> = range.iter().map(OsString::from).collect();
+    let args = |what: &[&str]| -> Vec<OsString> {
+        let mut all: Vec<OsString> = plain(what).into_iter().map(Into::into).collect();
+        // A submodule's own changes would show its files, secrets and all.
+        all.push("--submodule=short".into());
+        all.extend(range.iter().cloned());
+        all.extend(skip.iter().cloned());
+        all
+    };
     let show = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
-    let show = [&show[..], &range, &skip].concat();
-    let mut diff = git(&root, &plain(&show), &[]).await?;
+    let mut diff = git_full(&root, &args(&show), &[], Vec::new()).await?.0;
     if diff.len() > MAX_DIFF {
-        let stat = [&["diff", "--stat=1000"][..], &range, &skip].concat();
-        let stat = git(&root, &plain(&stat), &[]).await?;
+        let stat = args(&["diff", "--stat=1000"]);
+        let stat = git_full(&root, &stat, &[], Vec::new()).await?.0;
         let stat = crate::scrub::head(&stat, 16 * 1024);
         let cut = crate::scrub::head(&diff, MAX_DIFF.saturating_sub(stat.len())).len();
         diff = format!(
@@ -228,17 +261,14 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
         }
     }
     text.push_str(&diff);
-    let new: Vec<&str> = new.lines().filter(|n| !private.contains(n)).collect();
     if !new.is_empty() {
+        let new: Vec<String> = new.iter().map(|n| readable(n)).collect();
         text.push_str("\nUntracked files (read them directly):\n");
         text.push_str(crate::scrub::head(&(new.join("\n") + "\n"), 8 * 1024));
     }
-    if !private.is_empty() {
-        let names = crate::scrub::head(&private.join(", "), 4 * 1024).to_string();
-        text.push_str(&format!(
-            "\nLeft out because they may hold secrets; do not read them: {names}\n"
-        ));
-    }
+    let mut seen = std::collections::HashSet::new();
+    private.retain(|name| seen.insert(*name));
+    text.push_str(&secret_note(&private));
     Ok((!text.trim().is_empty()).then_some(text))
 }
 
@@ -588,10 +618,20 @@ pub struct Sendable {
     pub inside: PathBuf,
 }
 
+/// `is_private` for a name as Git prints it, quoted or not.
+fn private(name: &str) -> bool {
+    is_private(&unquote(name).to_string_lossy())
+}
+
 /// Names that hold secrets more often than code. Only new files are judged by
 /// them: one that is in Git already is everywhere the project is.
 fn is_private(name: &str) -> bool {
-    let file = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+    let lower = name.to_lowercase();
+    let mut dirs = lower.split('/').rev().skip(1);
+    if dirs.any(|dir| dir == ".ssh" || dir == ".gnupg") {
+        return true;
+    }
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
     let ending = [
         ".pem",
         ".key",
@@ -607,6 +647,9 @@ fn is_private(name: &str) -> bool {
         ".envrc",
         ".pypirc",
         ".git-credentials",
+        ".ppk",
+        ".tfstate",
+        ".tfstate.backup",
     ];
     let start = [
         "id_rsa",
@@ -618,6 +661,8 @@ fn is_private(name: &str) -> bool {
         "service_account",
         "secrets",
         ".npmrc",
+        ".vault-token",
+        "kubeconfig",
     ];
     let env = file.starts_with(".env.") && !file.ends_with(".example");
     env || ending.iter().any(|e| file.ends_with(e)) || start.iter().any(|s| file.starts_with(s))
@@ -640,7 +685,7 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
     let names = git(&repo, &args, &[]).await?;
     let mut changed = names.lines().count();
     let new = names.lines().filter_map(|l| l.strip_prefix("A\t"));
-    let private: Vec<_> = new.filter(|name| is_private(&readable(name))).collect();
+    let private: Vec<_> = new.filter(|name| private(name)).collect();
     let mut sent = commit;
     if !private.is_empty() {
         let env = [("GIT_INDEX_FILE", index)];
@@ -1137,6 +1182,27 @@ impl Checkout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_that_hold_secrets_are_known_also_quoted_or_in_a_key_directory() {
+        for name in [
+            "a/.env",
+            "\"q\\\"d/.env\"",
+            "\"caf\\351/.env\"",
+            "x.ppk",
+            "infra/terraform.tfstate",
+            "k8s/kubeconfig",
+            ".vault-token",
+            ".ssh/config",
+            "home/.gnupg/pubring.kbx",
+            ".netrc",
+        ] {
+            assert!(private(name), "{name}");
+        }
+        for name in [".env.example", "src/env.rs", "ssh/config", "notes.txt"] {
+            assert!(!private(name), "{name}");
+        }
+    }
 
     /// A copy is named after its run, and one run's end stops what carries its name.
     fn own(tmp: &Path) -> PathBuf {

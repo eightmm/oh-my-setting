@@ -209,6 +209,87 @@ fn a_review_gets_the_diff_and_another_vendor() {
     );
 }
 
+#[test]
+fn a_review_shows_no_secret_however_it_is_named_moved_or_nested() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let rig = Rig::new();
+    let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    let commit = |message: &str| {
+        rig.git(&["add", "-A"]);
+        rig.git(&[&id[..], &["commit", "-qm", message]].concat());
+        rig.git(&["rev-parse", "HEAD"]).trim().to_string()
+    };
+    // Names Git quotes, and a submodule that has a secret of its own.
+    let odd = ["q\"d/.env", "k\\ey.pem", "tab\td/secrets.toml"];
+    for name in odd {
+        let path = rig.repo.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "first\n").unwrap();
+    }
+    fs::write(rig.repo.join(".env"), "kept-out-moved\n").unwrap();
+    let sub = rig.home.join("subsrc");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join(".env"), "first\n").unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output();
+        assert!(out.unwrap().status.success(), "{args:?}");
+    };
+    git(&sub, &["init", "-q"]);
+    git(&sub, &["add", "."]);
+    git(&sub, &[&id[..], &["commit", "-qm", "s"]].concat());
+    let from = sub.display().to_string();
+    let add = [
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        &from,
+        "sm",
+    ];
+    rig.git(&add);
+    let before = commit("secrets");
+    // A name that is no UTF-8, added between two commits.
+    let latin = rig.repo.join(OsStr::from_bytes(b"caf\xe9"));
+    fs::create_dir_all(&latin).unwrap();
+    fs::write(latin.join(".env"), "kept-out-range\n").unwrap();
+    let after = commit("latin");
+    let mut c = rig.serve();
+    let review = |c: &mut crate::rig::Client, base: Option<String>| {
+        let ask = json!({"action": "review", "provider": "codex", "base": base});
+        assert_eq!(c.finish("review it", ask)["status"], "succeeded");
+        given(&rig, "codex")
+    };
+    let prompt = review(&mut c, Some(format!("{before}..{after}")));
+    assert!(!prompt.contains("kept-out"), "{prompt}");
+    assert!(
+        prompt.contains(r#"do not read them: "caf\351/.env""#),
+        "{prompt}"
+    );
+
+    for (n, name) in odd.iter().enumerate() {
+        fs::write(rig.repo.join(name), format!("kept-out-{n}\n")).unwrap();
+    }
+    rig.git(&["mv", ".env", "notes.txt"]);
+    fs::write(rig.repo.join("sm/.env"), "kept-out-sub\n").unwrap();
+    // Whoever likes to see into submodules.
+    rig.put(".gitconfig", "[diff]\n\tsubmodule = diff\n");
+    let prompt = review(&mut c, None);
+    assert!(!prompt.contains("kept-out"), "{prompt}");
+    for name in [
+        r#""q\"d/.env""#,
+        r#""k\\ey.pem""#,
+        r#""tab\td/secrets.toml""#,
+        ".env, notes.txt",
+    ] {
+        assert!(prompt.contains(name), "{name}: {prompt}");
+    }
+    assert!(prompt.contains("Subproject commit"), "{prompt}");
+}
+
 /// What a worker was given, whether it reads plain text or Claude's messages.
 fn given(rig: &Rig, provider: &str) -> String {
     let text = rig.read(&format!("task.{provider}"));
@@ -278,6 +359,13 @@ fn every_reviewer_is_given_the_same_change_without_its_secrets_and_stays_read_on
         assert!(
             more.is_empty() || *provider == "agy" && more.contains("Shell commands are refused")
         );
+        // Its list leaves the same files out, and says so.
+        let listed: Vec<&str> = more.lines().collect();
+        assert!(
+            !listed.contains(&".env") && !listed.contains(&"deploy.key"),
+            "{more}"
+        );
+        assert!(more.is_empty() || more.contains("do not read them: .env, deploy.key"));
         assert!(calls[at].contains(read_only), "{provider}: {}", calls[at]);
     }
 
