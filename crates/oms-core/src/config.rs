@@ -599,6 +599,16 @@ impl Config {
             account.metered = false;
         }
     }
+
+    /// Whether this config lets no run be paid, as after [`Config::never_paying`].
+    pub fn pays_nothing(&self) -> bool {
+        let b = &self.billing;
+        b.subscription_only
+            && !b.allow_metered_api
+            && !b.allow_paid_fallback
+            && !b.allow_credit_overage
+            && !self.accounts.values().any(|a| a.metered)
+    }
 }
 
 fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {

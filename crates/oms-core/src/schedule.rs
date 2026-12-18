@@ -743,6 +743,16 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
             Op::Resume => return Err(wrong("resume")),
             Op::Cancel if matches!(state, State::Active | State::Paused) => {
                 s.end(State::Cancelled, "cancelled", now);
+                // A run of it that has not begun, as one waiting for a reset, goes too.
+                for f in s.history.iter().filter(|f| f.outcome == Outcome::Started) {
+                    let Some(run) = &f.run else { continue };
+                    let waits = going(store, run).is_some_and(|g| {
+                        g.live && matches!(g.status, RunStatus::Queued | RunStatus::Waiting)
+                    });
+                    if waits {
+                        let _ = store.request_cancel(run);
+                    }
+                }
             }
             Op::Cancel => return Err(wrong("be cancelled")),
             Op::Delivered => {

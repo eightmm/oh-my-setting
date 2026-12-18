@@ -78,7 +78,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	const search = (query: string): Call => ["tool_search", { query }];
 	const turns: Record<number, Call[]> = {
 		1: [search("slurm cluster machines"), search("undo"), search("parallel")],
-		2: [["oms_changes", {}]],
+		2: [["oms_changes", {}], search("schedule")],
 		4: [search("machines"), search("persistent")],
 	};
 	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? "done");
@@ -93,6 +93,8 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status", "oms_team"]);
 		// No machine is configured, so its tool cannot be found.
 		assert.ok(!names(requests[2]).includes("oms_machines"));
+		// And "schedule" adds that one alone.
+		assert.deepEqual(names(requests[2]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_schedule", "oms_status", "oms_team"]);
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
 		assert.match(answers, /No matching tools found[^]*oms_changes[^]*No changes are recorded yet/);
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.

@@ -463,7 +463,8 @@ impl Manager {
 
     /// Starts a run that waited for a reset when its core ended once more, as it was
     /// asked, if that reset is still within [`PARK_LIMIT`]; returns the new id. It
-    /// carries no consent to pay, which belonged to its first start.
+    /// carries no consent to pay, which belonged to its first start. One held where
+    /// nothing could be paid, as a schedule's, is restarted only where that holds too.
     async fn repark(self: &Arc<Self>, id: &str, at: i64) -> Option<String> {
         if at - crate::now() > PARK_LIMIT {
             return None;
@@ -473,13 +474,19 @@ impl Manager {
             request: RunRequest,
             since: i64,
             parks: u32,
+            #[serde(default)]
+            unpaid: bool,
         }
         let text = std::fs::read_to_string(self.store.dir(id).join("request.json")).ok()?;
         let Kept {
             mut request,
             since,
             parks,
+            unpaid,
         } = serde_json::from_str(&text).ok()?;
+        if unpaid && !self.cfg.pays_nothing() {
+            return None;
+        }
         (request.paid, request.standing) = (None, None);
         Some(
             self.launch(request, None, Some((since, parks)))
@@ -877,7 +884,9 @@ impl Manager {
         }
         *times += 1;
         // A core that ends meanwhile starts it again from this, with the waits so far.
-        let kept = serde_json::json!({"request": req, "since": since, "parks": times});
+        let unpaid = self.cfg.pays_nothing();
+        let kept =
+            serde_json::json!({"request": req, "since": since, "parks": times, "unpaid": unpaid});
         let _ = self.store.put(id, "request.json", &kept.to_string());
         let activity = "waiting for reset".to_string();
         let parked = self.update(id, |run| {

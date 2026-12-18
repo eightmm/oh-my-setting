@@ -735,7 +735,9 @@ What the core enforces:
 - A fire starts its run only as `agent.run` would, with the session of the schedule and through
   a manager whose config may pay nothing (`never_paying`: subscriptions only, whatever
   metered, fallback, overage or confirmation settings say). A run that a used-up plan
-  refuses waits for the reset as every queued run does; it is never paid instead. A
+  refuses waits for the reset as every queued run does; it is never paid instead. If the
+  process that holds such a run ends, a core whose config could pay does not start it again:
+  it ends as interrupted, and the session is told. A
   remote job is only read from its record, which the existing follows update: a fire opens no
   connection of its own.
 - The task is the stored words only. What an event said (check names, logs, comments) is never
@@ -770,7 +772,8 @@ A fire is told to the session that set it as a message that starts a turn. One o
 whose core has gone (each core records in `schedules/open/` the session it serves) goes to
 the next session opened in the same directory, quoted as data and with the next prompt. The
 Agent Hub lists schedules under `schedules`, with their last fires and what was not told yet;
-`p` pauses or resumes, `x` cancels after `y`. `oms-v2 schedule` lists them, `oms-v2 schedule
+`p` pauses or resumes, `x` cancels after `y`. Cancelling also cancels a run of the schedule
+that has not begun, such as one waiting for a reset; a run at work goes on. `oms-v2 schedule` lists them, `oms-v2 schedule
 cancel ID` ends one.
 
 Not yet: shell commands as actions, and "GPU free", "machine back" and benchmark-regression

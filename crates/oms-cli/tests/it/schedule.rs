@@ -248,51 +248,50 @@ fn a_used_up_plan_holds_scheduled_work_until_its_reset_and_nothing_is_paid() {
     );
     rig.env
         .push(("MY_KEY".into(), format!("{}{}", "not-a-real-", "key-1234")));
+    let mut c = rig.serve();
+    let ask = json!({"session": "s1", "cwd": cwd(&rig), "every_minutes": 60, "task": "go on with it", "provider": "codex", "approved": true});
+    let id = c.call("schedule.set", ask).unwrap()["schedule"]["id"].clone();
     let clock = || {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         at.unwrap().as_secs()
     };
-    let limits = |used: u32, reset: u64| {
-        json!({"id": 3, "result": {"rateLimits": {
-            "primary": {"usedPercent": used, "windowDurationMins": 300, "resetsAt": reset},
-            "credits": {"hasCredits": true}}}})
-        .to_string()
-    };
-    let reset = clock() + 8;
-    rig.put("codex.limits", &limits(100, reset));
-    let mut c = rig.serve();
-    let ask = json!({"session": "s1", "cwd": cwd(&rig), "in_minutes": 30, "task": "go on with it", "provider": "codex", "approved": true});
-    c.call("schedule.set", ask).unwrap();
-    rig.due(5);
-    std::thread::scope(|scope| {
-        let tick = scope.spawn(|| rig.cli(&["schedule", "tick"]));
+    let parked = |c: &mut crate::rig::Client, fire: usize| {
+        rig.due(5);
+        let reset = clock() + 60;
+        let limits = json!({"id": 3, "result": {"rateLimits": {
+            "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": reset},
+            "credits": {"hasCredits": true}}}});
+        rig.put("codex.limits", &limits.to_string());
+        let tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
         // The run it started waits for the reset, as every queued run does.
         let run = || {
-            rig.schedules()[0]["history"][0]["run"]
+            rig.schedules()[0]["history"][fire]["run"]
                 .as_str()
                 .map(String::from)
         };
         eventually("the run starts", || run().is_some());
-        let id = run().unwrap();
+        let run = run().unwrap();
         eventually("it waits for the reset", || {
-            c.call("agent.get", json!({"id": id})).unwrap()["run"]["resume_at"] == json!(reset)
+            c.call("agent.get", json!({"id": run})).unwrap()["run"]["resume_at"] == json!(reset)
         });
-        assert!(rig.model_calls().is_empty(), "{:?}", rig.model_calls());
-        assert!(clock() < reset);
-        rig.put("codex.limits", &limits(10, reset + 3600));
-        assert!(tick.join().unwrap().status.success());
-        let done = c.call("agent.get", json!({"id": id})).unwrap()["run"].clone();
-        assert_eq!(
-            (&done["status"], &done["provider"]),
-            (&json!("succeeded"), &json!("codex")),
-            "{done}"
-        );
-    });
-    let s = &rig.schedules()[0];
-    assert_eq!(
-        (&s["history"][0]["outcome"], &s["state"]),
-        (&json!("ended"), &json!("done")),
-        "{s}"
-    );
-    assert!(!rig.read("env.codex").contains("not-a-real-"));
+        (tick, run)
+    };
+    let (mut tick, first) = parked(&mut c, 0);
+    // Its tick is gone: a core that may pay does not start it again.
+    tick.kill().unwrap();
+    tick.wait().unwrap();
+    drop(c);
+    let mut c = rig.serve();
+    let left = c.call("agent.get", json!({"id": first})).unwrap()["run"].clone();
+    assert_eq!(left["status"], "interrupted", "{left}");
+    let runs = c.call("agent.list", json!({})).unwrap()["runs"].clone();
+    assert_eq!(runs.as_array().unwrap().len(), 1, "{runs}");
+    // Cancelling the schedule takes a run of it that still waits along.
+    let (tick, second) = parked(&mut c, 1);
+    c.call("schedule.set", json!({"id": id, "op": "cancel"}))
+        .unwrap();
+    assert!(tick.wait_with_output().unwrap().status.success());
+    let gone = c.call("agent.get", json!({"id": second})).unwrap()["run"].clone();
+    assert_eq!(gone["status"], "cancelled", "{gone}");
+    assert!(rig.model_calls().is_empty(), "{:?}", rig.model_calls());
 }
