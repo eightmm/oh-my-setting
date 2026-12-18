@@ -143,6 +143,13 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	assert.match(body(result), /Nothing is applied yet\. Patch: .*change\.patch[^]*To adopt it: oms_changes with id r\w+ and action apply/);
 	assert.deepEqual(result.details.next_actions[0], { tool: "oms_changes", args: { id: result.details.id, action: "apply" }, why: "adopt its patch" });
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+	// What a verify of it writes is a by-product: shown, never offered or applied.
+	const tried = await r.tool("oms_agents", { action: "verify", task: "FAKE=put PUT=tried.txt", id: result.details.id });
+	assert.match(body(tried), /tried\.txt[^]*a by-product of the check, not a change to adopt\./);
+	assert.doesNotMatch(body(tried), /To adopt it/);
+	assert.ok(!tried.details.next_actions.some((n: { tool: string }) => n.tool === "oms_changes"));
+	assert.match(body(await r.tool("oms_changes", { id: tried.details.id })), /tried\.txt/);
+	await assert.rejects(r.tool("oms_changes", { id: tried.details.id, action: "apply" }), /a by-product of the check/);
 	const idle = await r.tool("oms_agents", { action: "delegate", task: "claim it", write: true });
 	assert.match(body(idle), /No file was changed/);
 	// Its verify command runs code the worker wrote, so only in the OMS sandbox, in the copy.

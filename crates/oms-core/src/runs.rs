@@ -686,7 +686,12 @@ impl Manager {
     }
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
-        self.author_of(req).await?;
+        // As `start` would run it: a verify of a run with a patch writes.
+        let mut req = req.clone();
+        if self.author_of(&req).await?.is_some_and(|a| a.patch.is_some()) {
+            req.mode = Some(Mode::Write);
+        }
+        let req = &req;
         let (ids, wanted) = self.wanted(req)?;
         let statuses = self.statuses(&wanted, false).await;
         let plan = self.plan(req, ids, &wanted, &statuses)?;

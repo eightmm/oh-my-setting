@@ -870,6 +870,13 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
         "{checked}"
     );
     assert_eq!(checked["mode"], "write");
+    let labels = |run: &Value| -> Vec<String> {
+        let notes = run["route"].as_array().unwrap().iter();
+        let notes = notes
+            .filter_map(|n| n.as_str())
+            .filter(|n| n.contains("independen"));
+        notes.map(String::from).collect()
+    };
     let seen = checked["summary"].as_str().unwrap();
     assert!(
         seen.contains("a.txt: changed made: made-by-codex"),
@@ -991,6 +998,19 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
     let second = c.try_run("FAKE=slow same claim", second).unwrap();
     let second = second["run"]["id"].as_str().unwrap();
     assert_ne!(second, first);
+    // Where the first choice runs out, the note is of the one that ran, once.
+    let fell = c.finish("FAKE=quota@agy check it again", verify(json!({})));
+    assert_eq!(
+        (&fell["status"], &fell["provider"]),
+        (&json!("succeeded"), &json!("claude")),
+        "{fell}"
+    );
+    assert_eq!(
+        labels(&fell),
+        [format!(
+            "independent of {of}: another vendor than its author"
+        )]
+    );
     // A run still working has no result to check yet.
     let mut early = verify(json!({}));
     early["of"] = json!(first);
@@ -1026,6 +1046,8 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
             failed["status"] == "failed" && error.contains(said),
             "{failed}"
         );
+        // No worker ran, so nothing says who checked.
+        assert_eq!(labels(&failed), Vec::<String>::new());
         fs::remove_file(dir.join("base")).unwrap_or_default();
     }
     c.call("shutdown", json!({})).unwrap();
