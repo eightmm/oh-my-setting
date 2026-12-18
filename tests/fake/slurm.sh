@@ -5,8 +5,10 @@
 # A seventh line `other` makes it a job of another user; a file N_T is task T of
 # array N. With N.bare the accounting names no GPU of it. An eighth line is when it
 # was submitted. With scancel.later a cancel takes effect only later. `squeue -o`
-# names only jobs that wait or run, as Slurm does without -t. N.start says when it
-# last started, for `sacct -o JobID,Start,Submit`.
+# names only jobs that wait or run, as Slurm does without -t, and with `-t all` also
+# those that ended, with their submit time. N.start says when it last started, for
+# `sacct -o JobID,Start,Submit,State`; N.lag holds the submit time and state that
+# the accounting still names, as before it has recorded a rerun.
 cd "$HOME/slurm" || exit 1
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
 [ ! -f "fail.${0##*/}" ] || { cat "fail.${0##*/}"; exit 1; }
@@ -26,13 +28,14 @@ sbatch)
 	echo "$id$where"
 	;;
 squeue)
-	# `-o '%i %T'`: what lives, by its number and state.
+	# `-o '%i %T %V'`: what lives, by its number, state and submit time.
 	case " $* " in *" -o "*)
 		for id in $(ls | grep '^[0-9_]*$'); do
 			[ ! -e "$id.gone" ] || continue
 			row "$id"
 			[ "$owner" != other ] || continue
-			case $state in PENDING | RUNNING | SUSPENDED | COMPLETING | CONFIGURING | REQUEUED) echo "$id $state" ;; esac
+			case " $* " in *" -t all "*) echo "$id $state $submitted"; continue ;; esac
+			case $state in PENDING | RUNNING | SUSPENDED | COMPLETING | CONFIGURING | REQUEUED) echo "$id $state $submitted" ;; esac
 		done
 		exit 0
 		;;
@@ -50,11 +53,12 @@ squeue)
 	printf 'broken\nname\n'
 	;;
 sacct)
-	case " $* " in *" -o JobID,Start,Submit "*)
+	case " $* " in *" -o JobID,Start,Submit,State "*)
 		for id in $(echo "$5" | tr , ' '); do
 			for one in $(ls | grep -e "^$id\$" -e "^${id}_[0-9]*\$"); do
 				row "$one"
-				echo "$one|$(cat "$one.start" 2>/dev/null || echo Unknown)|$submitted"
+				[ ! -e "$one.lag" ] || { read -r submitted; read -r state; } <"$one.lag"
+				echo "$one|$(cat "$one.start" 2>/dev/null || echo Unknown)|$submitted|$state"
 			done
 		done
 		exit 0
