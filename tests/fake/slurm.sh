@@ -2,11 +2,14 @@
 # A stand-in for Slurm's programs, by the name it is called with. ~/slurm/N holds one
 # job: state, reason, GPUs, time limit, exit code, one a line. A job with a file
 # N.gone is known to the accounting only. fail.squeue makes squeue say what is in it.
+# A seventh line `other` makes it a job of another user; a file N_T is task T of
+# array N.
 cd "$HOME/slurm" || exit 1
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
 [ ! -f "fail.${0##*/}" ] || { cat "fail.${0##*/}"; exit 1; }
 row() {
-	{ read -r state; read -r reason; read -r gpus; read -r limit; read -r code; read -r dir; } <"$1"
+	owner=
+	{ read -r state; read -r reason; read -r gpus; read -r limit; read -r code; read -r dir; read -r owner; } <"$1"
 	tres=cpu=2,mem=1G,node=1,billing=2,gres/gpu=$gpus,gres/gpu:a100=$gpus
 }
 case ${0##*/} in
@@ -19,17 +22,24 @@ sbatch)
 	echo "$id$where"
 	;;
 squeue)
-	for id in $(ls | grep '^[0-9]*$'); do
+	for id in $(ls | grep '^[0-9_]*$'); do
 		[ ! -e "$id.gone" ] || continue
 		row "$id"
-		printf '%s\037' "$id" N/A "$id" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" 1797000000 "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
+		case " $* " in *" --me "*) [ "$owner" != other ] || continue ;; esac
+		task=${id#*_} raw=$id
+		[ "$task" != "$id" ] || task=N/A
+		[ "$task" = N/A ] || raw=${id%_*}0$task
+		printf '%s\037' "${id%_*}" "$task" "$raw" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" 1797000000 "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
 		echo
 	done
 	printf 'broken\nname\n'
 	;;
 sacct)
-	for id in $(ls | sed -n 's/\.gone$//p'); do
+	# Asked for a time, it also names what waits and runs.
+	case " $* " in *" --starttime "*) all=$(ls | grep '^[0-9_]*$') ;; *) all=$(ls | sed -n 's/\.gone$//p') ;; esac
+	for id in $all; do
 		row "$id"
+		case " $* " in *" -u "*) [ "$owner" != other ] || continue ;; esac
 		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\0371797000000\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$code" "$dir"
 	done
 	;;

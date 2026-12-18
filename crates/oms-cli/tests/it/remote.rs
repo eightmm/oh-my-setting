@@ -684,3 +684,352 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         "{look:?}"
     );
 }
+
+/// Slurm's programs in `dir`, as `cluster` puts them in `far`.
+fn slurm_in(rig: &Rig, dir: &str) {
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/slurm.sh");
+    let fake = fs::canonicalize(fake).unwrap();
+    rig.put(
+        &format!("{dir}/.bash_profile"),
+        "PATH=$HOME/modules:$PATH\n",
+    );
+    fs::create_dir_all(rig.home.join(dir).join("slurm")).unwrap();
+    fs::create_dir_all(rig.home.join(dir).join("modules")).unwrap();
+    for name in ["sbatch", "squeue", "sacct", "scancel", "scontrol", "sinfo"] {
+        symlink(&fake, rig.home.join(dir).join("modules").join(name)).unwrap();
+    }
+}
+/// A job as the fake keeps it: state, reason, GPUs, limit, exit code, directory, owner.
+fn job(rig: &Rig, dir: &str, id: &str, lines: &[&str]) {
+    rig.put(&format!("{dir}/slurm/{id}"), &(lines.join("\n") + "\n"));
+}
+/// What Slurm was asked since `from` calls, on every cluster.
+fn asked(rig: &Rig, from: &[usize; 2]) -> Vec<String> {
+    let all = ["far", "far-gpu-a"].map(|d| rig.read(&format!("{d}/slurm/calls")));
+    let lines = all
+        .iter()
+        .zip(from)
+        .flat_map(|(text, n)| text.lines().skip(*n));
+    lines.map(String::from).collect()
+}
+fn counted(rig: &Rig) -> [usize; 2] {
+    ["far", "far-gpu-a"].map(|d| rig.read(&format!("{d}/slurm/calls")).lines().count())
+}
+
+#[test]
+fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
+    let rig = rig();
+    cluster(&rig);
+    let limits = "[machines.lab.submit]\nmax_gpus = 4\nmax_hours = 4\n";
+    rig.config(&format!(
+        "[machines.lab]\nscheduler = \"slurm\"\n{limits}\
+         [machines.gpu]\nhost = \"gpu-a\"\nscheduler = \"slurm\"\n\
+         [machines.down]\nscheduler = \"slurm\"\n[machines.down.submit]\nmax_gpus = 8\nmax_hours = 9\n\
+         [machines.slow]\nscheduler = \"slurm\"\n\
+         [machines.old]\nscheduler = \"slurm\"\nuntil = \"2020-01-31\"\n[machines.old.submit]\nmax_gpus = 8\nmax_hours = 9\n\
+         [machines.box]\nhost = \"lab\""
+    ));
+    // One job of OMS, 101 on lab; the same number on the other cluster is another job.
+    let sent = rig.cli(&[
+        "on",
+        "lab",
+        "--submit",
+        "--",
+        "--gpus=1",
+        "--time=1:00:00",
+        "job.sh",
+    ]);
+    assert!(out(&sent).contains("as job 101"), "{sent:?}");
+    let oms = out(&sent)
+        .split("attach ")
+        .nth(1)
+        .unwrap()
+        .split('`')
+        .next()
+        .unwrap()
+        .to_string();
+    let w = "/work";
+    job(
+        &rig,
+        "far",
+        "150",
+        &["RUNNING", "None", "2", "2:00:00", "0:0", w],
+    );
+    job(
+        &rig,
+        "far",
+        "160",
+        &["RUNNING", "None", "8", "2:00:00", "0:0", w, "other"],
+    );
+    job(
+        &rig,
+        "far",
+        "170",
+        &["FAILED", "NonZeroExitCode", "1", "1:00:00", "3:0", w],
+    );
+    job(
+        &rig,
+        "far",
+        "171",
+        &["TIMEOUT", "TimeLimit", "1", "1:00:00", "0:0", w],
+    );
+    job(
+        &rig,
+        "far",
+        "180",
+        &["PENDING", "QOSMaxGRESPerUser", "4", "4:00:00", "0:0", w],
+    );
+    job(
+        &rig,
+        "far",
+        "200_1",
+        &["RUNNING", "None", "1", "1:00:00", "0:0", w],
+    );
+    job(
+        &rig,
+        "far",
+        "200_2",
+        &["PENDING", "Priority", "1", "1:00:00", "0:0", w],
+    );
+    for gone in ["170", "171"] {
+        rig.put(&format!("far/slurm/{gone}.gone"), "");
+    }
+    slurm_in(&rig, "far-gpu-a");
+    job(
+        &rig,
+        "far-gpu-a",
+        "101",
+        &["RUNNING", "None", "1", "UNLIMITED", "0:0", w],
+    );
+    // Its accounting is out of reach, another machine does not answer, a third is slow.
+    rig.put(
+        "far-gpu-a/slurm/fail.sacct",
+        "sacct: error: Connection refused\n",
+    );
+    slurm_in(&rig, "far-down");
+    rig.put(
+        "far-down.fail",
+        "ssh: connect to host down port 22: Connection timed out",
+    );
+    slurm_in(&rig, "far-slow");
+    rig.put("far-slow.slow", "6");
+
+    let before = (counted(&rig), connections(&rig));
+    let started = std::time::Instant::now();
+    let all = rig.json(&["jobs", "--wait", "2"]);
+    assert!(
+        started.elapsed().as_secs() < 6,
+        "one slow machine holds up the rest"
+    );
+    let status: Vec<_> = all["clusters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["name"].as_str().unwrap().to_string(),
+                c["status"].as_str().unwrap().to_string(),
+                c["accounting"].clone(),
+            )
+        })
+        .collect();
+    let want = [
+        ("down", "unreachable", Value::Null),
+        ("gpu", "ok", json!("no_answer")),
+        ("lab", "ok", json!("answered")),
+        ("old", "expired", Value::Null),
+        ("slow", "slow", Value::Null),
+    ];
+    let want: Vec<_> = want
+        .iter()
+        .map(|(n, s, a)| (n.to_string(), s.to_string(), a.clone()))
+        .collect();
+    assert_eq!(status, want, "{all:#}");
+    let jobs = all["jobs"].as_array().unwrap();
+    let find = |machine: &str, id: &str, task: Value| {
+        let found = jobs
+            .iter()
+            .find(|j| j["machine"] == machine && j["id"] == id && j["task"] == task);
+        found
+            .unwrap_or_else(|| panic!("{machine} {id}: {all:#}"))
+            .clone()
+    };
+    assert_eq!(find("lab", "101", Value::Null)["oms"], oms.as_str());
+    assert_eq!(find("gpu", "101", Value::Null)["oms"], Value::Null);
+    let own = find("lab", "150", Value::Null);
+    assert_eq!(
+        (&own["phase"], &own["gpus"], &own["gpu_type"], &own["left"]),
+        (&json!("running"), &json!(2), &json!("a100"), &json!(7195))
+    );
+    assert_eq!(own["output"], "/work/slurm-150.out");
+    assert!(jobs.iter().all(|j| j["id"] != "160"), "another user's job");
+    let failed = find("lab", "170", Value::Null);
+    assert_eq!(
+        (&failed["phase"], &failed["exit"]),
+        (&json!("failed"), &json!([3, 0]))
+    );
+    assert_eq!(find("lab", "171", Value::Null)["state"], "TIMEOUT");
+    assert_eq!(
+        find("lab", "180", Value::Null)["reason"],
+        "QOSMaxGRESPerUser"
+    );
+    assert_eq!(find("lab", "200", json!("1"))["phase"], "running");
+    assert_eq!(find("lab", "200", json!("2"))["reason"], "Priority");
+    for row in jobs {
+        assert_eq!(keys(row), names(&contract()["cluster_job"]));
+    }
+    assert_eq!(keys(&all["clusters"][0]), names(&contract()["cluster"]));
+    // Only read, and the accounting only for the window.
+    let calls = asked(&rig, &before.0);
+    assert!(
+        calls
+            .iter()
+            .all(|c| c.starts_with("squeue --me ") || c.starts_with("sacct ")),
+        "{calls:?}"
+    );
+    let sacct = calls.iter().filter(|c| c.starts_with("sacct"));
+    assert!(
+        sacct.clone().all(|c| c.contains("--starttime now-86400 ")),
+        "{calls:?}"
+    );
+    assert_eq!(sacct.count(), 2);
+    let ssh = rig.read("ssh-calls");
+    assert!(
+        !ssh.contains("-- old ") && !ssh.contains("-- box "),
+        "{ssh}"
+    );
+
+    // Shared and patient: nobody asks a cluster again within the minute, nor soon one
+    // that did not answer.
+    let text = out(&rig.cli(&["jobs", "--wait", "2"]));
+    assert_eq!(asked(&rig, &before.0).len(), calls.len(), "{text}");
+    let new: Vec<_> = rig
+        .read("ssh-calls")
+        .lines()
+        .skip(before.1)
+        .map(String::from)
+        .collect();
+    assert!(
+        new.iter().filter(|c| c.contains("-- down ")).count() == 1,
+        "{new:?}"
+    );
+    for line in [
+        "gpu: ok, 1 running; its accounting did not answer, so ended jobs are missing",
+        "lab: ok, 2 running, 3 waiting, 2 failed (ended: last 24 h)",
+        "old: not asked: its use ended on 2020-01-31",
+        &format!("  lab 101 a job PENDING (Priority), gpu, 1 a100 GPU, OMS {oms}, log "),
+        "  lab 200_2 a job PENDING (Priority), gpu, 1 a100 GPU, log /work/slurm-20002.out",
+        "  lab 170 a job FAILED, gpu, 1 a100 GPU, 00:00:05, exit 3\n",
+    ] {
+        assert!(text.contains(line), "{line}\n{text}");
+    }
+    assert!(
+        text.contains("down: unreachable (ssh: connect to host down"),
+        "{text}"
+    );
+    let failed = out(&rig.cli(&["jobs", "--failed", "--machine", "lab"]));
+    let rows: Vec<_> = failed.lines().filter(|l| l.starts_with("  ")).collect();
+    assert_eq!(rows.len(), 2, "{failed}");
+    assert!(
+        rows.iter()
+            .all(|r| r.contains("FAILED") || r.contains("TIMEOUT")),
+        "{failed}"
+    );
+
+    // A cluster without accounting says so.
+    rig.put(
+        "far/slurm/fail.sacct",
+        "sacct: error: Slurm accounting storage is disabled\n",
+    );
+    let none = rig.json(&["jobs", "--machine", "lab", "--since", "2h"]);
+    assert_eq!(none["clusters"][0]["accounting"], "off", "{none:#}");
+    assert!(
+        none["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|j| j["id"] != "170")
+    );
+    fs::remove_file(rig.home.join("far/slurm/fail.sacct")).unwrap();
+
+    // Where 2 GPUs could go: limits first, then what the nodes have. Machines that the
+    // limits rule out are not asked.
+    let before = (counted(&rig), connections(&rig));
+    let fit = out(&rig.cli(&[
+        "jobs",
+        "--gpus",
+        "2",
+        "--gpu-type",
+        "a100",
+        "--hours",
+        "2",
+        "--wait",
+        "2",
+    ]));
+    for line in [
+        "lab: eligible; gpu: 3 of 8 a100 GPUs free on 2 nodes, at most 3 on one, limit 1-00:00:00; you have 2 running and 3 waiting there",
+        "gpu: not eligible: OMS may not submit there: no [machines.gpu.submit]",
+        "down: not eligible: unreachable (ssh: connect",
+        "old: not eligible: its use ended on 2020-01-31",
+        "slow: not eligible: OMS may not submit there",
+    ] {
+        assert!(fit.contains(line), "{line}\n{fit}");
+    }
+    let new: Vec<_> = rig
+        .read("ssh-calls")
+        .lines()
+        .skip(before.1)
+        .map(String::from)
+        .collect();
+    assert!(
+        new.iter()
+            .all(|c| c.contains("-- lab ") || c.contains("-- down ")),
+        "{new:?}"
+    );
+    let calls = asked(&rig, &before.0);
+    assert!(
+        calls.iter().all(|c| ["squeue --me ", "sacct ", "sinfo "]
+            .iter()
+            .any(|p| c.starts_with(p))),
+        "{calls:?}"
+    );
+    let other = out(&rig.cli(&["jobs", "--gpus", "2", "--gpu-type", "h100"]));
+    assert!(
+        other.contains("lab: not eligible: no h100 GPUs in any partition; seen: a100"),
+        "{other}"
+    );
+    let much = out(&rig.cli(&["jobs", "--gpus", "4", "--hours", "5"]));
+    assert!(
+        much.contains("lab: not eligible: over max_hours = 4; OMS jobs there hold 1 GPUs"),
+        "{much}"
+    );
+    // What an agent gets: the same, short.
+    let mut server = rig.serve();
+    let fit = server.call("machines.fit", json!({"gpus": 2})).unwrap();
+    assert_eq!(keys(&fit["machines"][0]), names(&contract()["fit"]));
+    let text = fit["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("Where a job of 2 GPUs could go.") && text.lines().count() == 6,
+        "{text}"
+    );
+    let mine = server
+        .call("machines.jobs", json!({"failed": true}))
+        .unwrap();
+    assert!(
+        mine["text"]
+            .as_str()
+            .unwrap()
+            .contains("  lab 171 a job TIMEOUT"),
+        "{mine}"
+    );
+    drop(server);
+    // Nothing was ever done to a job.
+    let all = asked(&rig, &[0, 0]).join("\n");
+    assert_eq!(all.matches("sbatch").count(), 1, "{all}");
+    assert!(!all.contains("scancel"), "{all}");
+    assert_eq!(
+        all.matches("scontrol").count(),
+        1,
+        "only the release of its own job: {all}"
+    );
+}

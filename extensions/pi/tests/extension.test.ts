@@ -694,6 +694,13 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	await r.emit("agent_settled", {});
 	await told();
 	assert.equal(looks(), before, "a look is shared for a while");
+	// All the user's jobs there, and where 2 GPUs could go: read, and short.
+	const clusters = body(await r.tool("oms_status", { about: "clusters" }));
+	assert.match(clusters, /^lab: ok, 1 waiting \(ended: last 24 h\)\n {2}lab 101 a job PENDING \(Priority\), gpu, 1 a100 GPU, OMS m\w+, log \S+slurm-101\.out$/);
+	const fit = body(await r.tool("oms_status", { about: "clusters", gpus: 2, gpu_type: "a100" }));
+	assert.match(fit, /^Where a job of 2 a100 GPUs could go\. [^\n]*\n {2}lab: not eligible: OMS jobs there hold 1 GPUs, and max_gpus = 2$/);
+	const calls = readFileSync(join(r.home, "far/slurm/calls"), "utf8");
+	assert.doesNotMatch(calls.split("release 101")[1] ?? "", /scancel|scontrol|sbatch/);
 });
 
 run("the HUD follows the checks of the commit here, and hears of a push", async (r) => {

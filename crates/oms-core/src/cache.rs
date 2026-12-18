@@ -128,6 +128,12 @@ pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
     Ok(reading)
 }
 
+/// The kept reading as it is, for whoever cannot wait for a new one.
+pub fn kept<T: DeserializeOwned>(store: &Store, name: &str) -> Option<Reading<T>> {
+    let file = store.cache().join(format!("{name}.json"));
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
 /// Readings of commits and branches that are gone. The words beside them, which have
 /// no `.json`, are small and say what was told already.
 fn prune(dir: PathBuf) {

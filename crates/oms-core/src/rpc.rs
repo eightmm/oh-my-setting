@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, digest, github, machines,
+    PROTOCOL_VERSION, VERSION, cluster, digest, github, machines,
     process::Lines,
     remote,
     runs::{Manager, Notice},
@@ -37,6 +37,8 @@ pub const METHODS: &[&str] = &[
     "workspace.status",
     "github.status",
     "machines.status",
+    "machines.jobs",
+    "machines.fit",
     "history.list",
     "history.record",
     "history.show",
@@ -50,6 +52,8 @@ const OUTBOX: usize = 256;
 /// Requests answered at once. More are refused, so that input is always read
 /// and a cancel always gets through.
 const CONCURRENT: usize = 64;
+/// How long an agent waits for each cluster.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// How long the first answer waits for the work of a lost core.
 const RECOVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -59,6 +63,27 @@ struct Initialize {
     protocol_version: u32,
     #[allow(dead_code)] // Accepted so that a client can name itself in captures.
     client: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mine {
+    machine: Option<String>,
+    #[serde(default)]
+    failed: bool,
+    since_secs: Option<i64>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fit {
+    gpus: u64,
+    gpu_type: Option<String>,
+    hours: Option<u64>,
+    #[serde(default)]
+    refresh: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -454,6 +479,30 @@ impl Server {
                 let started = work.iter().map(|r| r.machine.clone()).collect();
                 let all = machines::list(store, cfg, Some(&project), &started).await;
                 json!({"machines": all, "work": work, "again_secs": again})
+            }
+            "machines.jobs" => {
+                let p: Mine = parse(params)?;
+                let ask = cluster::Ask {
+                    machine: p.machine.as_deref(),
+                    since: p.since_secs.unwrap_or(cluster::DAY),
+                    refresh: p.refresh,
+                    wait: WAIT,
+                };
+                let all = cluster::jobs(&manager.store, &manager.cfg, &ask).await?;
+                let text = all.lines(p.failed, 25).join("\n");
+                json!({"clusters": all.clusters, "jobs": all.jobs, "text": text})
+            }
+            "machines.fit" => {
+                let p: Fit = parse(params)?;
+                let want = cluster::Want {
+                    gpus: p.gpus,
+                    gpu_type: p.gpu_type,
+                    hours: p.hours,
+                };
+                let (store, cfg) = (&manager.store, &manager.cfg);
+                let all = cluster::fit(store, cfg, &want, p.refresh, WAIT).await;
+                let text = cluster::verdicts(&want, &all).join("\n");
+                json!({"machines": all, "text": text})
             }
             "history.list" => {
                 let p: Place = parse(params)?;

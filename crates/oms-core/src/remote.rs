@@ -229,7 +229,7 @@ const EATEN: &str = "a login file there reads what is meant for OMS";
 
 /// How one connection ended.
 #[derive(Debug, PartialEq)]
-enum Contact {
+pub(crate) enum Contact {
     /// The script said its last word.
     Said,
     /// `ssh` never got in, so nothing can have run there.
@@ -275,7 +275,7 @@ impl<'a> Link<'a> {
     }
 
     /// Runs the script there. `said` gets its words, `bytes` what comes between.
-    async fn contact(
+    pub(crate) async fn contact(
         &self,
         vars: &[(&str, &str)],
         paths: &[String],
