@@ -1084,16 +1084,25 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     let stop = rig.cli(&["attach", &oms, "--stop"]);
     assert!(err(&stop).contains("it is another job"), "{stop:?}");
     oms_job(&[(6, &dir)]);
-    // Its own job again: then it is ended.
+    // Its own job again: then it is ended, and said to be so only once Slurm shows it.
+    rig.put("far/slurm/scancel.later", "");
     let stop = rig.cli(&["attach", &oms, "--stop"]);
-    assert!(stop.status.success(), "{stop:?}");
+    let said = format!("[{oms}: job 101 on lab: cancel requested; Slurm still shows PENDING]\n");
+    assert_eq!(out(&stop), said, "{stop:?}");
+    fs::remove_file(rig.home.join("far/slurm/scancel.later")).unwrap();
+    let stop = rig.cli(&["attach", &oms, "--stop"]);
+    assert_eq!(
+        out(&stop),
+        format!("[{oms}: job 101 on lab: CANCELLED]\n"),
+        "{stop:?}"
+    );
     assert!(rig.read("far/slurm/101").starts_with("CANCELLED"));
     // Nothing else was ever done to a job.
     let all = asked(&rig, &[0, 0]).join("\n");
     assert_eq!(all.matches("sbatch").count(), 1, "{all}");
     assert_eq!(
         all.matches("scancel").count(),
-        1,
+        2,
         "only its own job, when asked: {all}"
     );
     assert_eq!(

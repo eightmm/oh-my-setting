@@ -4,7 +4,7 @@
 # N.gone is known to the accounting only. fail.squeue makes squeue say what is in it.
 # A seventh line `other` makes it a job of another user; a file N_T is task T of
 # array N. With N.bare the accounting names no GPU of it. An eighth line is when it
-# was submitted.
+# was submitted. With scancel.later a cancel takes effect only later.
 cd "$HOME/slurm" || exit 1
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
 [ ! -f "fail.${0##*/}" ] || { cat "fail.${0##*/}"; exit 1; }
@@ -46,7 +46,7 @@ sacct)
 		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\037%s\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$submitted" "$code" "$dir"
 	done
 	;;
-scancel) [ "$1" != -M ] || shift 2; sed -i 1s/.*/CANCELLED/ "$1" ;;
+scancel) [ "$1" != -M ] || shift 2; [ -e scancel.later ] || sed -i 1s/.*/CANCELLED/ "$1" ;;
 scontrol) sed -i 2s/.*/Priority/ "$2" ;;
 sinfo) printf 'gpu\037mixed\037gpu:a100:4\037gpu:a100:1(IDX:0)\0371-00:00:00\037\ngpu\037down*\037gpu:a100:4\037gpu:a100:0(IDX:N/A)\0371-00:00:00\037\n' ;;
 esac

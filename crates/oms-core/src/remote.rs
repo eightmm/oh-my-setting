@@ -1054,7 +1054,16 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     if let Some(job) = record.slurm.as_ref().and_then(|s| s.job.clone()) {
         mine(&link, &record, &job).await?;
         control(&link, &record, "scancel").await?;
-        // What became of it is seen at the next look.
+        // Said as Slurm shows it after the cancel, not as it was before.
+        let seen = look(&link, true, 0).await;
+        let mut record = load(store, id)?;
+        let live = record.live();
+        if let Some(slurm) = record.slurm.as_mut().filter(|_| live) {
+            slurm.state = match seen.ok().filter(|s| s.error.is_none()) {
+                Some(_) => format!("cancel requested; Slurm still shows {}", slurm.state),
+                None => "cancel requested; nobody could check yet".into(),
+            };
+        }
         return Ok(record);
     }
     let mut heard = None;
