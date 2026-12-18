@@ -129,11 +129,20 @@ on a model. The `recap` view of `oms_status` then added 73 characters, about 18 
 `oms_memory` then became a deferred tool as well: the `oms_status` rule names it
 with 74 characters, 18 tokens with `o200k_base`, in every request; loaded, its declaration
 adds 1,017 characters, 228 tokens. The limit became 3,750, with 3,743 used.
-`oms_goal`'s place in that rule (`oms_goal by "persistent" (work until a check passes)`)
-and `verify` of `oms_agents`, which runs in the OMS sandbox, made it 3,884; shorter
-wording of `oms_agents` and of the `oms_goal` and `oms_handoff` rules brought it back to
-3,810, now the limit (`node tests/context.ts`: 4,162). `oms_goal` itself, 1,339
-characters or about 335 tokens, is declared only while a goal is set.
+The `checks` view of `oms_status` was first paid for by shorter wording elsewhere in the
+same tool and its rule ("All in one call" dropped, "CI, pull request, agents, jobs",
+"withdraw paid approvals when the user asks", "when context is nearly full"). Saying that the
+list is named by project files and not run ("checks: tests project files name, not run,
+with last results") then added 30 characters, 7 tokens with `o200k_base`; the limit became
+3,780, with 3,779 used. `node tests/context.ts` measures 4,129 characters (1,032 tokens)
+added by OMS, against 4,093 before the view. No model has tried the new wording.
+
+`oms_goal`'s place in that rule (`oms_goal by "persistent" (work until checked)`) and
+`verify` of `oms_agents`, which runs in the OMS sandbox, made it 3,857 over 3,779;
+shorter wording of `oms_agents` (review, base, result, workers, verify, id, provider,
+check_workspace), of `revoke_paid` and of the `oms_goal` and `oms_handoff` rules
+brought it to 3,797 under a limit of 3,810 (`node tests/context.ts`: 4,149). `oms_goal`
+itself, 1,339 characters or about 335 tokens, is declared only while a goal is set.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

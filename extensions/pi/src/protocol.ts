@@ -28,6 +28,34 @@ export type Verdict = (typeof VERDICTS)[number];
 /** What `oms_agents` does: start one of `ACTIONS`, or read or stop a run. */
 export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 
+export const CHECK_KINDS = ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"] as const;
+export const CHECK_SCOPES = ["affected", "full"] as const;
+export const RESULT_STATES = ["passed", "failed", "blocked", "inconclusive", "stale"] as const;
+/** A check named by one of the project's files, with the last result of the job that ran it. */
+export interface Check {
+	command: string;
+	dir: string;
+	kind: (typeof CHECK_KINDS)[number] | null;
+	scope: (typeof CHECK_SCOPES)[number] | null;
+	declared: boolean;
+	sources: string[];
+	last_seconds: number | null;
+	last: {
+		state: (typeof RESULT_STATES)[number];
+		run: string;
+		command: string;
+		cwd: string;
+		commit: string | null;
+		tree: string | null;
+		machine: string | null;
+		started_at: number | null;
+		finished_at: number | null;
+		exit_code: number | null;
+		summary: string;
+		log: string | null;
+		environment: string[];
+	} | null;
+}
 export const SCOPES = ["user", "machine", "project", "task", "experiment"] as const;
 export const KINDS = ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"] as const;
 export const SOURCES = ["explicit_user_instruction", "user_confirmed", "inferred"] as const;
@@ -105,8 +133,10 @@ export interface Run {
 	exit_code: number | null;
 	log: string | null;
 	workspace_observation?: {
-		before: { tree: string; omitted: number } | null;
-		after: { tree: string; omitted: number } | null;
+		before: { tree: string; omitted: number; head?: string } | null;
+		after: { tree: string; omitted: number; head?: string } | null;
+		machine?: string;
+		environment?: string[];
 	};
 	/** A queued run that waits until then for its plan to reset. */
 	resume_at?: number | null;
@@ -468,6 +498,8 @@ export interface Methods {
 	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
+	/** The checks the project's files name, none run; `text` frames them for the model. */
+	"verify.discover": [{ cwd: string }, { checks: Check[]; skipped: string[]; text: string }];
 }
 
 export type Notice =

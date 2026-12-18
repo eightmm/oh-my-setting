@@ -309,17 +309,27 @@ pub struct JobRequest {
     pub sandbox: bool,
 }
 
-/// Git snapshots at the endpoints, not a guarantee about every input read.
+/// Git snapshots at the endpoints, not a guarantee about every input read, and
+/// where the command ran: what a verification result names.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkspaceObservation {
     pub before: Option<WorkspacePoint>,
     pub after: Option<WorkspacePoint>,
+    /// The host name: a state directory may be shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The system and the versions of the known programs the command names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspacePoint {
     pub tree: String,
     pub omitted: usize,
+    /// The commit checked out; the tree holds the files as they were, changes included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
