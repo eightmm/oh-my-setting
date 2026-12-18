@@ -102,8 +102,8 @@ export function jobs(
 		if (event.isError) return undefined;
 		const input = event.input as { path?: unknown; background?: unknown };
 		const edits = (event.toolName === "edit" || event.toolName === "write") && typeof input.path === "string";
-		const where = real(edits ? resolve(ctx.cwd, String(input.path).replace(/^@/, "").replace(/^~(?=\/)/, homedir())) : ctx.cwd);
 		if (!edits && !(event.toolName === "bash" && input.background === true)) return undefined;
+		const where = real(edits ? resolve(ctx.cwd, String(input.path).replace(/^@/, "").replace(/^~(?=\/)/, homedir())) : ctx.cwd);
 		const mine = own.get(event.toolCallId);
 		own.delete(event.toolCallId);
 		const hit = running().filter((job) => job.id !== mine && !told.has(job.id) && (inside(job.cwd, where) || (!edits && inside(where, job.cwd))));

@@ -113,20 +113,19 @@ export default function oms(pi: ExtensionAPI): void {
 	const older = kept && !stale ? keptNotice(kept.core.revision) : undefined;
 	if (older) warn(older);
 
-	let holding = false;
-	/** An ended run that was not told yet is news for the next session too. */
-	function pass(run: Run, kind: Told): void {
-		ended.delete(run.id);
-		live.set(run.id, run);
-		background.set(run.id, kind);
-		missed.push((next) => next.onNotice({ method: "agent.finished", params: { run } }));
-	}
 	function hold(): void {
-		holding = true;
+		// What has ended but was not told yet is news for the next one too.
 		clearTimeout(soon);
 		soon = undefined;
-		for (const { run, kind } of ready.values()) pass(run, kind);
+		for (const { run, kind } of ready.values()) {
+			ended.delete(run.id);
+			live.set(run.id, run);
+			background.set(run.id, kind);
+			missed.push((next) => next.onNotice({ method: "agent.finished", params: { run } }));
+		}
 		ready.clear();
+		notes.clear();
+		looks.clear();
 		core.attach({
 			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
 			onLost: (reason) => missed.push((next) => next.onLost(reason)),
@@ -137,7 +136,6 @@ export default function oms(pi: ExtensionAPI): void {
 	function release(): void {
 		// A session that has ended leaves the news to the next one.
 		if (!context) return;
-		holding = false;
 		core.attach(listener);
 		for (const tell of missed.splice(0)) tell(listener);
 	}
@@ -216,8 +214,9 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** The files of a job's repository when it began, to say at its end what changed meanwhile. */
 	const trees = new Map<string, string>();
-	/** What OMS adds to a result, by run. */
+	/** What OMS adds to a result, by run, and the looks that may add it. */
 	const notes = new Map<string, string>();
+	const looks = new Map<string, Promise<void>>();
 	jobs(
 		pi,
 		stale ? undefined : core,
@@ -276,19 +275,21 @@ export default function oms(pi: ExtensionAPI): void {
 			pi.sendMessage(message([run]), { deliverAs: "nextTurn" });
 			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
 		} else if (run.status !== "cancelled") {
-			const queue = () => {
-				// A handoff began while its files were looked at.
-				if (holding) return pass(run, kind);
-				ready.set(run.id, { run, kind });
-				soon ??= setTimeout(flush, TOGETHER_MS, false).unref();
-			};
-			if (!tree) return queue();
-			// A slow look must not hold the result back for long.
-			const late = new Promise<undefined>((done) => setTimeout(() => done(undefined), 2000).unref());
-			void Promise.race([during(run, tree), late])
-				.then((note) => note && notes.set(run.id, note), () => {})
-				.then(queue);
+			ready.set(run.id, { run, kind });
+			if (tree) {
+				// A slow look must not hold the result back for long.
+				const late = new Promise<void>((done) => setTimeout(done, 2000).unref());
+				const look = during(run, tree).then((note) => void (note && notes.set(run.id, note)), () => {});
+				looks.set(run.id, Promise.race([look, late]));
+			}
+			soon ??= setTimeout(due, TOGETHER_MS).unref();
 		}
+	}
+
+	/** The regular end of a wait for company: with what the looks found, unless the session went first. */
+	function due(): void {
+		const timer = soon;
+		void Promise.all(looks.values()).then(() => soon === timer && flush(false));
 	}
 
 	/** A session that is being left gets them without a turn. */
@@ -300,7 +301,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!all.length) return;
 		const wakes = !leaving && all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
 		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
-		for (const { run } of all) notes.delete(run.id);
+		for (const { run } of all) forget(run.id);
 		if (wakes) return;
 		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
 		context?.ui.notify(what.join("; "), "info");
@@ -310,6 +311,11 @@ export default function oms(pi: ExtensionAPI): void {
 	function known(id: string): void {
 		background.delete(id);
 		ready.delete(id);
+		forget(id);
+	}
+	function forget(id: string): void {
+		notes.delete(id);
+		looks.delete(id);
 	}
 
 	const message = (runs: Run[]) => ({
