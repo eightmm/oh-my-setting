@@ -1032,14 +1032,16 @@ fn no_run_takes_a_copy_while_anything_of_an_earlier_one_there_may_matter() {
     assert_ne!(json!(place(&after)), dir);
     assert_eq!(out(&rig.cli(&["attach", unread])), "said\n");
 
-    // A command in a directory that is a link to a copy uses that copy.
+    // A command in a directory of a copy, through a link, uses that copy. An empty
+    // directory is nothing that Git sees.
     symlink(dir.as_str().unwrap(), rig.home.join("far/link")).unwrap();
+    fs::create_dir(Path::new(dir.as_str().unwrap()).join("sub")).unwrap();
     let mut within = rig.command();
     within.args([
         "on",
         "lab",
         "--in",
-        "~/link",
+        "~/link/sub",
         "--",
         "until [ -e ~/go2 ]; do sleep 0.1; done",
     ]);
@@ -1055,6 +1057,19 @@ fn no_run_takes_a_copy_while_anything_of_an_earlier_one_there_may_matter() {
     );
     rig.put("far/go2", "");
     assert!(within.wait_with_output().unwrap().status.success());
+
+    // A copy whose state Git could not tell in time is no clean copy.
+    fs::write(rig.repo.join("a.txt"), "slow\n").unwrap();
+    let clean = rig.cli(&["on", "lab", "--", "true"]);
+    tool(
+        &rig,
+        "git",
+        "#!/bin/sh\ncase \" $* \" in *' status '*) exit 124 ;; esac\nPATH=${PATH#*:} exec git \"$@\"\n",
+    );
+    let slow = rig.cli(&["on", "lab", "--", "true"]);
+    fs::remove_file(rig.home.join("far/bin/git")).unwrap();
+    assert!(slow.status.success(), "{slow:?}");
+    assert_ne!(place(&slow), place(&clean));
 
     // A run forgotten here long ago no longer vouches for what it left.
     fs::write(rig.repo.join("a.txt"), "old\n").unwrap();
@@ -1495,4 +1510,65 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         1,
         "only the release of its own job: {all}"
     );
+}
+
+#[test]
+fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
+    let rig = rig();
+    cluster(&rig);
+    let submit = || {
+        let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+        assert!(sent.status.success(), "{sent:?}");
+        let text = out(&sent);
+        let id = text.split("attach ").nth(1).unwrap().split('`').next();
+        id.unwrap().to_string()
+    };
+    let first = submit();
+    let seen = |words: &[&str]| copies(&rig, words);
+    let stage = |all: &[Value], id: &str| {
+        let runs = used_by(all, id)["runs"].as_array().unwrap().clone();
+        runs.into_iter().find(|r| r["id"] == id).unwrap()["stage"].clone()
+    };
+    assert_eq!(stage(&seen(&["storage"]), &first), "pending");
+    // What Slurm says now, not what was last learned here.
+    set(&rig, "101", 1, "RUNNING");
+    assert_eq!(stage(&seen(&["storage"]), &first), "running");
+    set(&rig, "101", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &first]).status.success());
+    // Ended and read, it gives its copy to the next job of that code.
+    let second = submit();
+    let all = seen(&["storage"]);
+    assert_eq!(
+        used_by(&all, &first)["path"],
+        used_by(&all, &second)["path"]
+    );
+    set(&rig, "102", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &second]).status.success());
+    // Requeued, it waits again: its copy stays.
+    set(&rig, "101", 1, "PENDING");
+    let kept = seen(&["cleanup", "--yes"]);
+    let copy = used_by(&kept, &first);
+    assert!(
+        there(copy) && copy["keep"] == format!("{first} waits in the queue"),
+        "{copy}"
+    );
+    // Nobody can read the queue: nobody can tell.
+    set(&rig, "101", 1, "COMPLETED");
+    rig.put(
+        "far/slurm/fail.squeue",
+        "slurm_load_jobs error: Unable to contact slurm controller\n",
+    );
+    let kept = seen(&["cleanup", "--yes"]);
+    let copy = used_by(&kept, &first);
+    assert!(
+        there(copy)
+            && copy["keep"]
+                .as_str()
+                .unwrap()
+                .starts_with("nobody here can tell"),
+        "{copy}"
+    );
+    fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    let gone = seen(&["cleanup", "--yes"]);
+    assert!(!there(used_by(&gone, &first)), "{gone:?}");
 }

@@ -27,8 +27,9 @@ claim() {
 # was read on the workstation (DONE), and no file differs from the commit or is new.
 # What Git ignores, such as build caches, stays for the next run, as in any checkout.
 free() {
+	local words
 	[ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] && ! busy "$1" &&
-		[ -z "$(changes "$1" 2>&1)" ]
+		words=$(changes "$1" 2>&1) && [ -z "$words" ]
 }
 # What differs from the commit, also where the user's settings would hide new files.
 # A minute at most.
@@ -36,8 +37,8 @@ changes() {
 	GIT_OPTIONAL_LOCKS=0 timeout 60 git -c core.fsmonitor=false -c status.showUntrackedFiles=normal \
 		-C "$1" status --porcelain --untracked-files=normal "${@:2}"
 }
-# The runs that name this copy, of every project: a run with --in may name one too.
-# One that cannot be read counts as one of them.
+# The runs that name this copy or a directory in it, of every project: a run with
+# --in may name one too. One that cannot be read counts as one of them.
 users() {
 	local phys one line
 	phys=$(cd "$1" 2>/dev/null && pwd -P) || phys=$1
@@ -45,14 +46,27 @@ users() {
 		[ -e "$one" ] || continue
 		line=
 		{ IFS= read -r line || [ -n "$line" ]; } 2>/dev/null <"$one" || line=$1
-		[ "$line" != "$1" ] && [ "$line" != "$phys" ] || printf '%s\n' "$one"
+		case $line in "$1" | "$1"/* | "$phys" | "$phys"/*) printf '%s\n' "$one" ;; esac
 	done
 }
 busy() {
-	! users "$1" | while IFS= read -r one; do
+	local one
+	while IFS= read -r one; do
 		one=${one%/tree}
-		[ -e "$one/exit" ] && case " $DONE " in *" ${one##*/} "*) ;; *) false ;; esac || exit 1
-	done
+		case " $DONE " in *" ${one##*/} "*) ;; *) return 0 ;; esac
+		[ ! -e "$one/exit" ] || continue
+		# A job ends with no exit code there: it has ended when Slurm no longer has it.
+		[ -s "$one/slurm" ] && slurmed && [ "$(how "$one")" = job ] || return 0
+	done < <(users "$1")
+	return 1
+}
+# The user's jobs that Slurm has, as `ID STATE` lines, asked once per connection.
+# Not read, every job counts as one that may still run.
+slurmed() {
+	[ -z "$jobs_asked" ] || return 0
+	jobs_asked=1
+	jobs_now=$(quiet squeue --me -h -o '%i %T') && jobs_known=1
+	return 0
 }
 # A full disk is said before a copy is begun, not in the middle of one.
 room() {
@@ -296,14 +310,26 @@ found() {
 	tree=$(cat "$run/tree" 2>/dev/null) || no "it is only just starting"
 }
 
-# How a run that used a copy stands: its exit code, or job, refused, run, gone,
-# elsewhere (on another computer of this cluster), or - while it starts.
+# How a run that used a copy stands: its exit code, or job (Slurm has it no more),
+# refused, run, gone, elsewhere (on another computer of this cluster), or - while it
+# starts. Of a job, `slurmed` must have asked Slurm before.
 how() {
 	local run=$1
 	if [ -e "$run/exit" ]; then
 		cat "$run/exit"
 	elif [ -s "$run/slurm" ]; then
-		echo job
+		# Slurm may have it again, requeued: then it is slurm-STATE. Unknown: job?.
+		local id state
+		id=$(cat "$run/slurm")
+		state=$(printf '%s\n' "$jobs_now" | awk -v id="$id" \
+			'$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { print $2; exit }')
+		if [ -z "$jobs_known" ]; then
+			echo 'job?'
+		elif [ -n "$state" ]; then
+			echo "slurm-$state"
+		else
+			echo job
+		fi
 	elif [ -s "$run/refused" ]; then
 		echo refused
 	elif [ ! -e "$run/pid" ]; then
@@ -350,6 +376,7 @@ copy() {
 	[ $own = 1 ] || return 0
 	while IFS= read -r one; do
 		one=${one%/tree}
+		[ ! -s "$one/slurm" ] || slurmed
 		state=$(how "$one")
 		say used "$place" "$name" "${one##*/}" "$state" "$(stat -c %Y "$one/tree" 2>/dev/null || echo 0)"
 		why=${why:-$(held "$state" "${one##*/}")}
@@ -369,6 +396,7 @@ remove() {
 	[ "$(git -C "$t" rev-parse HEAD 2>/dev/null | cut -c 1-12)" = "${name:0:12}" ] || why="its checkout is at another commit"
 	while IFS= read -r one; do
 		one=${one%/tree}
+		[ ! -s "$one/slurm" ] || slurmed
 		why=${why:-$(held "$(how "$one")" "${one##*/}")}
 	done < <(users "$t")
 	if [ -z "$why" ]; then

@@ -314,8 +314,21 @@ fn local(record: &Record, read: bool) -> Stage {
 fn stage(record: Option<&Record>, there: &str, read: bool, dropped: bool) -> Stage {
     let ended = there.parse::<i32>().is_ok() || there == "gone";
     let settled = ended || ["job", "refused"].contains(&there);
+    // What Slurm says now counts more than what was last learned here: a job may
+    // have been requeued.
+    let queued = there.strip_prefix("slurm-");
+    let working = [
+        "RUNNING",
+        "COMPLETING",
+        "CONFIGURING",
+        "SUSPENDED",
+        "STAGE_OUT",
+    ];
     match record.map(|r| local(r, read)) {
         _ if there == "run" => Stage::Running,
+        _ if queued.is_some_and(|s| working.contains(&s)) => Stage::Running,
+        _ if queued.is_some() => Stage::Pending,
+        _ if there == "job?" => Stage::Unknown,
         None if dropped && read && ended => Stage::Read,
         None => Stage::Unknown,
         Some(Stage::Read) if !settled => Stage::Unknown,
@@ -341,13 +354,11 @@ fn keep(copy: &Copy) -> Option<String> {
         Some((0, _)) => return Some("only ignored files (caches or results)".into()),
         Some((n, _)) => {
             let files = if n == 1 {
-                "file differs"
+                "file differs from its commit or is new"
             } else {
-                "files differ"
+                "files differ from its commit or are new"
             };
-            return Some(format!(
-                "{n} {files} from its commit or are new: results, checkpoints or edits"
-            ));
+            return Some(format!("{n} {files}: results, checkpoints or edits"));
         }
     }
     let run = copy.runs.iter().find(|u| u.stage != Stage::Read)?;

@@ -83,11 +83,14 @@ oms-v2 cleanup --yes                                    # removes those, and say
 ```
 
 A copy may go only if OMS made it, its files are exactly those of its commit, and every run that
-used it has ended and its output was read here (`on` or `attach` to its end). One that holds only
-ignored files is kept and shown as such, with its size under `--size`, for you to decide. A run still running
-or waiting, one whose state nobody can tell, a run started from another computer, results,
-checkpoints, edits, whatever OMS did not make there, your own directories and a machine that
-cannot be reached are always kept. Just before it removes a copy, the machine checks its runs,
+used it has ended and its output was read here (`on` or `attach` to its end; `attach --stop` shows
+no output, so `attach` it once more). One that holds only ignored files is kept and shown as such,
+with its size under `--size`, for you to decide. A job has ended when Slurm no longer lists it, so
+a requeued job keeps its copy; while the queue cannot be read, every copy with a job is kept. A run
+still running or waiting, one whose state nobody can tell, a copy whose files Git cannot list
+within a minute, a run started from another computer, results, checkpoints, edits, whatever OMS
+did not make there, your own directories and a machine that cannot be reached are always kept,
+and the same holds for giving a copy to another run. Just before it removes a copy, the machine checks its runs,
 its commit and its files again under the lock that every start takes there, so a start and a
 removal never meet; removing is Git's `worktree remove`, and the commits stay in the repository
 there. Where that lock holds only on one computer (Lustre with `localflock`, NFS with
