@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
-import { report } from "../src/format.ts";
+import { HANDED, report } from "../src/format.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
@@ -528,18 +528,35 @@ run("the status names what waits, other sessions and what fills the context", as
 	const call = { type: "toolCall", id: "c1", name: "bash", arguments: { command: "cargo test" } };
 	r.ctx.sessionManager.buildSessionProjection = () => ({
 		messages: [
-			said("system", "s".repeat(9000)),
+			said("system", "s".repeat(9000), { sections: { project_context: "p".repeat(80), skills: "k".repeat(40) } }),
+			said("system", "", { sections: { skills: "k".repeat(120) } }),
 			said("user", "u".repeat(40)),
 			said("assistant", [call]),
 			said("toolResult", [{ type: "text", text: "x".repeat(8000) }], { toolName: "bash", toolCallId: "c1" }),
 			said("custom", "w".repeat(4000), { customType: "oms-result" }),
+			said("custom", "j".repeat(2000), { customType: "oms-result", details: { runs: [{ action: "job" }] } }),
 			said("bashExecution", undefined, { command: "cat big", output: "z".repeat(40_000), excludeFromContext: true }),
 		],
 	});
 	r.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 400_000, percent: null });
 	const parts = body(await r.tool("oms_status", { about: "context" }));
-	assert.match(parts, /context use unknown of 400k tokens[^]*Estimate[^]*system prompt: 100\n {2}schemas of 7 tools: [\d.]+k?\n {2}user: 10\n/);
-	assert.match(parts, /tool results: 2k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
+	assert.match(parts, /context use unknown of 400k tokens[^]*Estimated parts[^]*system prompt: 50\n {2}project instructions: 20\n {2}skills: 30\n {2}schemas of 7 tools: [\d.]+k?\n {2}user: 10\n/);
+	assert.match(parts, /command output: 2.5k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
+});
+
+run("a recap gathers the brief, the work, the files and the benchmarks without asking a model", async (r) => {
+	await r.tool("oms_delegate", { action: "delegate", task: "FAKE=edit", write: true });
+	await r.tool("oms_delegate", { action: "ask", task: "FAKE=crash" }).catch(() => {});
+	writeFileSync(join(r.repo, "new.txt"), "x");
+	execFileSync(binary, ["bench", "speed", "--metric", "ms", "--", "echo ms: 4"], { cwd: r.repo, stdio: "ignore" });
+	const brief = `${HANDED}; its conversation is not here.\n\nGoal: port the parser\n\nDone: half\n\nNext: the tests`;
+	r.ctx.sessionManager.buildSessionProjection = () => ({ messages: [{ role: "user", content: brief, timestamp: 1 }] });
+	const providers = r.calls().length;
+	const text = body(await r.tool("oms_status", { about: "recap" }));
+	assert.match(text, /^From the last handoff brief:\n {2}Goal: port the parser\n {2}Next: the tests\nRepository: [^\n]*1 untracked\nFiles not committed: new\.txt\n/);
+	assert.match(text, /Failed, newest first:\n {2}r\w+ failed ask [^]*Finished, newest first:\n {2}r\w+ succeeded delegate [^]*\[patch waits for a decision\]\nPatches waiting for the user's decision: r\w+\nBenchmarks of this project:\n {2}speed: 1 runs, last \d+s ago 4 ms \w{8}\+1 file local/);
+	assert.doesNotMatch(text, /Done: half|Goal \(/, "only what is left; an older core has no goals");
+	assert.equal(r.calls().length, providers, "no agent was started");
 });
 
 test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {

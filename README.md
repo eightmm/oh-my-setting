@@ -89,6 +89,7 @@ Ask in plain words; the agent finds and uses the right tool itself:
   everything done since stays.
 - "Run the benchmark on the lab server", "submit this with 2 GPUs where I need not wait long",
   "how is my job?": on [computers you registered](docs/machines.md), within limits you set.
+- "Where were we?": goal, agents, files, checks, benchmarks and what waits, without a model call.
 - "Continue in a new session", "continue with another model": it writes a short
   brief and takes its running agents along. What it only proposed waits for your yes
   there too. `/resume` goes back.

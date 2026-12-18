@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, cluster, digest, github, machines,
+    PROTOCOL_VERSION, VERSION, bench, cluster, digest, github, machines,
     process::Lines,
     remote,
     runs::{Manager, Notice},
@@ -44,6 +44,7 @@ pub const METHODS: &[&str] = &[
     "history.record",
     "history.show",
     "history.undo",
+    "bench.recent",
     "shutdown",
 ];
 
@@ -537,6 +538,14 @@ impl Server {
             "history.record" => json!(manager.record_turn(&parse(params)?).await?),
             "history.show" => json!(manager.show_change(&parse(params)?).await?),
             "history.undo" => json!(manager.revert(&parse(params)?).await?),
+            "bench.recent" => {
+                let p: Place = parse(params)?;
+                let Ok((_, key)) = bench::project(Path::new(&p.cwd)).await else {
+                    return Ok(json!({"text": ""}));
+                };
+                let all = bench::load(&manager.store, &key);
+                json!({"text": bench::recent(&all, crate::now(), 5).join("\n")})
+            }
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
     }
