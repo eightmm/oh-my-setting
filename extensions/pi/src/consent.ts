@@ -17,8 +17,8 @@ export interface ConsentHost {
 	session(): string | undefined;
 	/** How long an approval holds; 0 is the whole session. */
 	minutes(): Promise<number>;
-	/** Tells the core that a session's yes to every run on an account ended: its runs that wait then do not start. Absent for a core kept from an older version. */
-	withdraw?(session: string, account: string): void;
+	/** Tells the core that a session's yes to every run on an account ended: its runs that wait then do not start. */
+	withdraw(session: string, account: string): void;
 }
 
 export class Consent {
@@ -57,10 +57,7 @@ export class Consent {
 
 	/** What a withdrawal of these accounts means for the runs on them. */
 	withdrawn(gone: string[]): string {
-		const waiting = this.host.withdraw
-			? "runs still waiting do not start"
-			: "runs still waiting on the core that Pi kept from before an update may still start until Pi starts the core again";
-		return `Withdrawn: ${gone.join(", ")}. OMS asks again before a paid run; ${waiting}, runs already started go on.`;
+		return `Withdrawn: ${gone.join(", ")}. OMS asks again before a paid run; runs still waiting do not start, runs already started go on.`;
 	}
 
 	/** Withdraws the approval of one account, or of all; returns the accounts. */
@@ -72,7 +69,7 @@ export class Consent {
 
 	private end(account: string, session: string): void {
 		this.granted.delete(account);
-		this.host.withdraw?.(session, account);
+		this.host.withdraw(session, account);
 	}
 
 	/** What holds, one part per account, such as `codex-api for 25m`. */
@@ -108,7 +105,7 @@ export class Consent {
 			}
 			// A run on the yes to every run is marked, so that the core does not start it once that yes has ended.
 			// The core stops it if the yes is withdrawn before the run starts, even before the core has it.
-			const grant = said === "every" && this.host.withdraw ? this.granted.get(account) : undefined;
+			const grant = said === "every" ? this.granted.get(account) : undefined;
 			const standing = grant && {
 				...(grant.until === undefined ? {} : { until: Math.floor(grant.until) }),
 				...(grant.given === undefined ? {} : { given_ms: Math.floor(grant.given) }),
