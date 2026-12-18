@@ -129,9 +129,11 @@ on a model. The `recap` view of `oms_status` then added 73 characters, about 18 
 `oms_memory` then became a deferred tool as well: the `oms_status` rule names it
 with 74 characters, 18 tokens with `o200k_base`, in every request; loaded, its declaration
 adds 1,017 characters, 228 tokens. The limit became 3,750, with 3,743 used.
-The `checks` view of `oms_status` added 38 characters, 7 tokens with `o200k_base`, to every
-request, after "All in one call, " was cut from its description; the limit became 3,790,
-with 3,781 used (`node tests/context.ts`: 4,093 characters before, 4,131 after).
+The `checks` view of `oms_status` was paid for by shorter wording elsewhere in the same tool
+and its rule ("All in one call" dropped, "CI, pull request, agents, jobs", "withdraw paid
+approvals when the user asks", "when context is nearly full"); no model has tried the new
+wording. The limit stays 3,750, with 3,749 used; `node tests/context.ts` measures 4,099
+characters (1,025 tokens) added by OMS, against 4,093 before.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

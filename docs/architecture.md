@@ -221,29 +221,35 @@ runs none of them: the model picks what to run, as a job. The core's `verify.dis
 from Git's tracked and new files up to three directories deep (outside Git, the directory
 itself and `.github/workflows`):
 
-- the top `Cargo.toml` (`cargo fmt --check`, `cargo clippy`, `cargo test`) and each workspace
-  member (`cargo test -p NAME`);
+- each Cargo project (`cargo fmt --check`, `cargo clippy`, `cargo test`) and each member of
+  its workspace, `crates/*` patterns included (`cargo test -p NAME`); a nested `Cargo.toml`
+  that is not a member is left alone;
 - each `package.json`'s scripts named like a check, with the runner its lock file names;
 - `pyproject.toml` (`pytest` when the file or a `conftest.py` mentions it, `ruff`, `mypy`,
   through `uv run` or `poetry run` when there is a lock file);
 - Makefile targets and justfile recipes named like a check;
-- the `run:` steps of GitHub workflows that look like checks, a `run: |` block as one;
-- commands in backticks or code blocks of `AGENTS.md` and `PROJECT.md`, when they start with
-  a known runner and, for a path, name one of the project's files.
+- each command of a GitHub workflow's `run:` steps that looks like a check, in the step's
+  `working-directory` and after a plain `cd`, a `\` continuation joined;
+- commands in backticks or code blocks of `AGENTS.md` and `PROJECT.md`.
 
-Each check has a level: `quick` (formatting, linting, type checks), `affected` (one package
-of several, or what the project calls a check of changed files, such as `--affected`) or
-`full` (the whole suite, a CI step, a gate). `declared` says whether the file names the kind
-(a script or target name, a CI step, words such as "must pass" or "quick" around the command)
-or the level was guessed from the command's words. Each check names every `path:line` that
-mentions it and where to run it. Its cost is measured, not estimated: the seconds the same
-command took when it last ran as a job in the same place, or nothing.
+A command counts, in a workflow or instructions, only when it starts with a program that
+runs checks (`cargo`, `npm`, `pytest`, `make` with a target and so on) or with a project
+file that can run (or that `bash`/`sh` runs), so that prose naming a file is not taken for
+a command. Each check has a level, from whole words: `quick` (formatting, linting, type
+checks), `affected` (one package of several, or a command with `--affected` or
+`--changed`) or `full` (the whole suite, a CI step, a gate). `declared` says that a file
+names it as a check (a script or target named like one, a CI step, or an instruction that
+says when to run it); otherwise it was inferred from a manifest or a bare mention, and what
+a file declares wins over what a manifest implies. Each check names the `path:line` of up to
+eight mentions and where to run it. Its cost is measured, not estimated: the seconds the
+same command took when it last ran as a job in the same place, or nothing.
 
 The files are the project's text, so the commands are data: secrets are hidden with
 `scrub::redact` where they are read, control characters dropped, a command over 300
-characters is skipped rather than cut, a file behind a link is not followed, and a file over
-256 KiB or not UTF-8 is listed as not read. At most 200 files and 60 checks; `node_modules`,
-`fixtures`, `testdata`, `vendor`, `examples` and `target` are not searched.
+characters is skipped rather than cut, and a file behind a link is not followed. At most
+200 files are read and 60 checks listed, declared ones first; a file over 256 KiB or not
+UTF-8 and whatever was cut are listed as left out. `node_modules`, `fixtures`, `testdata`,
+`vendor`, `examples` and `target` are not searched.
 
 ## The HUD
 
