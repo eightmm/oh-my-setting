@@ -176,6 +176,57 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 	].join("\n");
 }
 
+/** A core of another version may not know a method; its absence is no error here. */
+type Loose = (method: string, params: object) => Promise<Record<string, unknown>>;
+
+/** One paragraph of the last handoff brief of this branch, by its label. */
+function handed(ctx: ExtensionContext): string[] {
+	const words = (content: unknown) => (typeof content === "string" ? content : Array.isArray(content) ? content.map((c) => c.text ?? "").join(" ") : "");
+	const brief = ctx.sessionManager
+		.buildSessionProjection()
+		.messages.filter((m) => m.role === "user")
+		.map((m) => words(m.content))
+		.findLast((text) => text.startsWith(format.HANDED));
+	if (!brief) return [];
+	const labels = ["Goal", "Asked and not finished", "Proposed, not approved by the user", "Next"];
+	const parts = brief.split("\n\n").filter((part) => labels.some((label) => part.startsWith(`${label}: `)));
+	return ["From the last handoff brief:", ...parts.map((part) => `  ${oneLine(part, 300)}`)];
+}
+
+/** What to know to pick up the work, from what OMS and Git already hold; no model is asked. */
+async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
+	const here = ctx.sessionManager.getSessionId();
+	const changed = ({ files }: { files: { path: string }[] }) =>
+		files.length ? `${files.slice(0, 20).map((f) => f.path).join(", ")}${files.length > 20 ? ` and ${files.length - 20} more` : ""}` : "none";
+	const [goal, { runs }, repo, files, remote, benches] = await Promise.all([
+		// Kept by the core where it has goals; older cores answer that they do not know the method.
+		(core.call as unknown as Loose)("goal.get", { session: here }).then(({ goal }) => goal as Goal | null, () => undefined),
+		core.call("agent.list", { session: here, limit: 50 }),
+		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
+		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(changed, orUnknown),
+		core.call("github.status", { cwd: ctx.cwd }).then(({ reading }) => hosted(reading), () => []),
+		core.call("bench.recent", { cwd: ctx.cwd }).then(({ text }) => (text ? ["Benchmarks of this project:", ...text.split("\n").map((l) => `  ${oneLine(l, 200)}`)] : []), () => []),
+	]);
+	const mine = runs.filter((r) => owner(r) === here);
+	const waiting = mine.filter((r) => r.patch && !r.verdict && !isLive(r)).map((r) => r.id);
+	const approved = paid.describe();
+	const said = goal?.checks?.at(-1)?.said;
+	return [
+		...(goal ? [`Goal (${goal.state}, turn ${goal.turns}${goal.max_turns ? `/${goal.max_turns}` : ""}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, 160)}` : ""}`] : []),
+		...(goal === null ? ["No goal is set."] : []),
+		...handed(ctx),
+		`Repository: ${repo}`,
+		`Files not committed: ${format.clean(files)}`,
+		...remote,
+		...list("Running:", mine.filter(isLive), 5),
+		...list("Failed, newest first:", mine.filter((r) => r.error), 3),
+		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 3),
+		...(waiting.length ? [`Patches waiting for the user's decision: ${waiting.join(", ")}`] : []),
+		...(approved.length ? [`The user agreed to pay for every run on ${approved.join("; ")}.`] : []),
+		...benches,
+	].join("\n");
+}
+
 async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const { machines, work } = await core.call("machines.status", { cwd: ctx.cwd, refresh: true });
 	return elsewhere(machines, work, undefined, true).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md).";
@@ -196,19 +247,39 @@ async function clusters(
 
 const WORKERS = new Set(["oms_agents"]);
 
+/** A goal as the core keeps it; only what a recap shows. */
+interface Goal {
+	objective: string;
+	state: string;
+	turns: number;
+	max_turns?: number | null;
+	checks?: { said: string }[];
+}
+
 /** The parts add up to what Pi would send, but only Pi's total is counted. */
 function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 	const active = new Set(pi.getActiveTools());
 	const tools = pi.getAllTools().filter((t) => active.has(t.name));
 	const schemas = JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters })));
+	const { messages } = ctx.sessionManager.buildSessionProjection();
+	// Pi keeps its prompt in named sections, and a later system message replaces one by name.
+	const sections = new Map<string, string>();
+	for (const m of messages) {
+		if (m.role !== "system") continue;
+		for (const [name, text] of Object.entries(m.sections ?? {})) text === null ? sections.delete(name) : sections.set(name, text);
+	}
+	const project = (sections.get("project_context")?.length ?? 0) / 4;
+	const skills = (sections.get("skills")?.length ?? 0) / 4;
 	const parts = new Map<string, number>([
-		["system prompt", ctx.getSystemPrompt().length / 4],
+		["system prompt", Math.max(0, ctx.getSystemPrompt().length / 4 - project - skills)],
+		["project instructions", project],
+		["skills", skills],
 		[`schemas of ${tools.length} tools`, schemas.length / 4],
 	]);
 	const items: { tokens: number; what: string }[] = [];
 	const calls = new Map<string, string>();
 	// The branch as Pi sends it: after the last compaction, with later edits.
-	for (const message of ctx.sessionManager.buildSessionProjection().messages) {
+	for (const message of messages) {
 		if (message.role === "system") continue; // The prompt and the tools, counted above.
 		const tokens = estimateTokens(message);
 		let part = "summaries";
@@ -223,16 +294,19 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 				if (what === "assistant") what = `call of ${calls.get(block.id)}`;
 			}
 		} else if (message.role === "toolResult") {
-			part = WORKERS.has(message.toolName) ? "worker reports" : "tool results";
+			part = WORKERS.has(message.toolName) ? "worker reports" : message.toolName === "bash" ? "command output" : "tool results";
 			what = calls.get(message.toolCallId) ?? message.toolName;
 		} else if (message.role === "bashExecution") {
 			if (message.excludeFromContext) continue; // Pi drops it before it sends anything.
-			[part, what] = ["user", `user's shell: ${message.command}`];
+			[part, what] = ["command output", `user's shell: ${message.command}`];
 		} else if (message.role === "user" || message.role === "custom") {
 			const { content } = message;
 			const said = typeof content === "string" ? content : content.map((c) => (c.type === "text" ? c.text : "[image]")).join(" ");
 			const kind = message.role === "user" ? "user" : message.customType;
-			part = kind === "user" ? "user" : kind === "oms-result" ? "worker reports" : "other messages";
+			// A background command reports like an agent, but what it brings is its output.
+			const details = message.role === "custom" ? (message.details as { runs?: Run[] } | undefined) : undefined;
+			const jobs = kind === "oms-result" && details?.runs?.every((r) => r.action === "job");
+			part = kind === "user" ? "user" : jobs ? "command output" : kind === "oms-result" ? "worker reports" : "other messages";
 			what = `${kind}: ${said}`;
 		}
 		parts.set(part, (parts.get(part) ?? 0) + tokens);
@@ -241,8 +315,8 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 	const largest = items.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
 	const main = inspect(ctx);
 	return [
-		`${main?.model ?? "no model"}: ${used(ctx)} (Pi's count at the last reply, plus its estimate of what came after)`,
-		"Estimate of the parts, characters/4:",
+		`${main?.model ?? "no model"}: ${used(ctx)} (exact: the provider's count at the last reply; estimated: what came after)`,
+		"Estimated parts, characters/4:",
 		...[...parts].map(([name, tokens]) => `  ${name}: ${size(tokens)}`),
 		...(largest.length ? ["Largest items, same estimate:"] : []),
 		...largest.map(({ tokens, what }) => `  ${size(tokens)} ${oneLine(what, 80)}`),
@@ -260,12 +334,13 @@ export const later = (machines: boolean): string =>
 	}.`;
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
-	const abouts = ["work", "models", "context"] as const;
+	const abouts = ["work", "recap", "models", "context"] as const;
 	const status = defineTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
 			"All in one call, read only: Git, CI and pull request, agents and jobs, other computers, plan limits, paid approvals, context use. " +
+			"recap: where work stands, after a resume, handoff or compaction. " +
 			"models: providers, models, efforts. context: what fills the context window. revoke_paid: withdraw the user's paid approvals, when they ask.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
@@ -283,6 +358,8 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 			const text =
 				about === "context"
 					? context(pi, ctx)
+					: about === "recap"
+						? await recap(host, ctx)
 					: about === "models"
 						? (await host.core.call("providers.list", {})).providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n")
 						: await work(host, ctx);

@@ -124,7 +124,8 @@ two loaded a request carries 1,319, a little more than before. Without `tool_sea
 them. Switching `tool_search` on also lets the model load the user's own deferred MCP
 tools. The test's limit is now 3,600 characters of `oms_` tools, `tool_search` and their
 rules (3,596 measured), for the `tool_search` case only; the regrouped text was not tried
-on a model.
+on a model. The `recap` view of `oms_status` then added 73 characters, about 18 tokens with
+`o200k_base`, to every request; the limit became 3,700, with 3,668 used.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

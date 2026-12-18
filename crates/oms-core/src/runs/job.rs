@@ -59,7 +59,7 @@ impl Manager {
             })?;
             let name = job.name.as_deref().and_then(|n| n.trim().lines().next());
             run.name = name.map(|n| scrub::head(&scrub::redact(n), 80).to_string());
-            run.status = RunStatus::Running;
+            run.enter(RunStatus::Running);
             run.workspace_observation = job.record_workspace.then(WorkspaceObservation::default);
             run.started_at = Some(run.created_at);
             live.insert(
@@ -340,8 +340,12 @@ impl Output<'_> {
         self.manager
             .update(self.id, |run| run.activity = Some(activity.clone()));
         if let Some(tx) = &self.manager.notices {
-            let id = self.id.into();
-            let _ = tx.try_send(Notice::Progress { id, activity });
+            let (id, status) = (self.id.into(), RunStatus::Running);
+            let _ = tx.try_send(Notice::Progress {
+                id,
+                activity,
+                status,
+            });
         }
     }
 }

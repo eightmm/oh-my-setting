@@ -2,14 +2,23 @@
 // sides to it; policy such as routing and billing lives in the core only.
 export const PROTOCOL_VERSION = 3;
 
-export type RunStatus =
-	| "queued"
-	| "running"
-	| "succeeded"
-	| "failed"
-	| "timed_out"
-	| "cancelled"
-	| "interrupted";
+export const RUN_STATUSES = [
+	"queued",
+	"waiting",
+	"starting",
+	"running",
+	"succeeded",
+	"failed",
+	"timed_out",
+	"cancelled",
+	"interrupted",
+	"orphaned",
+] as const;
+export type RunStatus = (typeof RUN_STATUSES)[number];
+const LIVE: readonly RunStatus[] = ["queued", "waiting", "starting", "running", "orphaned"];
+/** How far an instruction to a run got; nothing claims more than the provider showed. */
+export const DELIVERIES = ["queued", "in_prompt", "sent", "acknowledged", "rejected", "unsupported"] as const;
+export type Delivery = (typeof DELIVERIES)[number];
 export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
 export const PROFILES = ["fast", "balanced", "deep"] as const;
 export const VERDICTS = ["accepted", "partially_accepted", "rejected", "superseded"] as const;
@@ -20,6 +29,8 @@ export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 export interface Failure {
 	kind: string;
 	message: string;
+	/** When the usage limit that refused the run resets, in seconds since the epoch, if the provider said so. */
+	resets_at?: number;
 }
 
 /** What a refused run would cost money on; only the user's yes is missing. */
@@ -74,6 +85,8 @@ export interface Run {
 		before: { tree: string; omitted: number } | null;
 		after: { tree: string; omitted: number } | null;
 	};
+	/** What the caller added while it was queued or at work, and how far each got; absent from a core built before they were added, which Pi can keep over /reload. */
+	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
 }
 
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
@@ -114,10 +127,14 @@ export interface Provider {
 		observed_at: number;
 		source: string;
 	} | null;
-	supports: { streaming: boolean; resume: boolean; read_only: boolean; write: boolean };
+	/** What OMS can do with it, by capability: see `Support`. Absent from a core built before they were added. */
+	capabilities?: Record<string, Support>;
 	notes: string[];
 	checked_at: number;
 }
+
+/** `verified`: seen working with the installed version; `unavailable`: not here and now. */
+export type Support = "supported" | "unsupported" | "experimental" | "unknown" | "unavailable" | "verified";
 
 export interface RunRequest {
 	action: (typeof ACTIONS)[number];
@@ -284,7 +301,11 @@ export interface Methods {
 	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
 	"agent.patch": [{ id: string }, Patch];
-	"agent.steer": [{ id: string; text: string }, { run: Run }];
+	/** `key`: the same instruction is delivered once; `why` says why it was not. */
+	"agent.steer": [
+		{ id: string; text: string; key?: string; session?: string },
+		{ run: Run; delivery: Delivery; why: string | null; duplicate: boolean },
+	];
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"agent.withdraw": [{ session: string; account?: string }, { runs: Run[] }];
 	"job.start": [
@@ -318,11 +339,13 @@ export interface Methods {
 		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
+	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
+	"bench.recent": [{ cwd: string }, { text: string }];
 }
 
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
-	| { method: "agent.progress"; params: { id: string; activity: string } }
+	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus } }
 	| { method: "agent.finished"; params: { run: Run } };
 
-export const isLive = (run: Run): boolean => run.status === "queued" || run.status === "running";
+export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);

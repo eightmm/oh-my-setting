@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, cluster, digest, github, machines,
+    PROTOCOL_VERSION, VERSION, bench, cluster, digest, github, machines,
     process::Lines,
     remote,
     runs::{Manager, Notice},
@@ -44,6 +44,7 @@ pub const METHODS: &[&str] = &[
     "history.record",
     "history.show",
     "history.undo",
+    "bench.recent",
     "shutdown",
 ];
 
@@ -164,6 +165,10 @@ struct Long {
 struct Steer {
     id: String,
     text: String,
+    /// The same key is delivered once.
+    key: Option<String>,
+    /// The caller's session; a run of another session is not told.
+    session: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -198,9 +203,14 @@ pub fn view(run: &RunRecord) -> Value {
 fn notification(notice: Notice) -> Value {
     let (method, params) = match notice {
         Notice::Started { run } => ("agent.started", json!({"run": view(&run)})),
-        Notice::Progress { id, activity } => {
-            ("agent.progress", json!({"id": id, "activity": activity}))
-        }
+        Notice::Progress {
+            id,
+            activity,
+            status,
+        } => (
+            "agent.progress",
+            json!({"id": id, "activity": activity, "status": status}),
+        ),
         Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
     };
     json!({"jsonrpc": "2.0", "method": method, "params": params})
@@ -438,7 +448,10 @@ impl Server {
             }
             "agent.steer" => {
                 let p: Steer = parse(params)?;
-                json!({"run": view(&manager.steer(&p.id, &p.text)?)})
+                let (key, session) = (p.key.as_deref(), p.session.as_deref());
+                let steered = manager.steer(&p.id, &p.text, key, session).await?;
+                json!({"run": view(&steered.run), "delivery": steered.delivery,
+                    "why": steered.why, "duplicate": steered.duplicate})
             }
             "agent.cancel" => {
                 let p: Id = parse(params)?;
@@ -537,6 +550,14 @@ impl Server {
             "history.record" => json!(manager.record_turn(&parse(params)?).await?),
             "history.show" => json!(manager.show_change(&parse(params)?).await?),
             "history.undo" => json!(manager.revert(&parse(params)?).await?),
+            "bench.recent" => {
+                let p: Place = parse(params)?;
+                let Ok((_, key)) = bench::project(Path::new(&p.cwd)).await else {
+                    return Ok(json!({"text": ""}));
+                };
+                let all = bench::load(&manager.store, &key);
+                json!({"text": bench::recent(&all, crate::now(), 5).join("\n")})
+            }
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
     }
