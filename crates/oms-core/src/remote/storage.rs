@@ -154,6 +154,7 @@ async fn one(
         ("SIZE", if asked.size { "1" } else { "" }),
         ("REMOVE", if asked.remove { "1" } else { "" }),
         ("DONE", &done),
+        ("READ", &read_ago(store, &done)),
     ];
     let mut copies: Vec<Copy> = Vec::new();
     let (mut removed, mut kept) = (BTreeSet::new(), BTreeMap::new());
@@ -172,13 +173,23 @@ async fn one(
                     return;
                 };
                 let record = mine.get(id);
+                // Requeued: it lives again, and what was read of it is not its end.
+                let queued = there.strip_prefix("slurm-").filter(|_| record.is_some());
+                if let Some(state) = queued {
+                    let _ = super::reopen(store, id, state);
+                }
+                // Slurm started it again after it was read here, or nobody can tell.
+                let again = w.next();
                 // Its record was dropped, and what it says still counts.
                 let dropped = record.is_none() && vouched.contains(id);
                 let at = at.and_then(|a| a.parse().ok()).unwrap_or(0);
                 copy.last_used = copy.last_used.max(Some(at));
                 copy.runs.push(Use {
                     id: id.into(),
-                    stage: stage(record, there, read(id), dropped),
+                    stage: match again {
+                        Some("unknown") => Stage::Unknown,
+                        again => stage(record, there, read(id) && again != Some("again"), dropped),
+                    },
                     at,
                     command: record.map(|r| r.command.clone()),
                 });
@@ -247,15 +258,40 @@ pub(super) fn done(store: &Store, machine: &str, of: impl Fn(&str) -> bool) -> S
         let Some(id) = name.strip_suffix(".read").filter(|id| !known.contains(*id)) else {
             continue;
         };
-        let age = file.metadata().and_then(|m| m.modified()).ok();
-        let age = age.and_then(|t| t.elapsed().ok()).unwrap_or(FORGOTTEN);
+        let age = crate::store::age(&file).unwrap_or(FORGOTTEN);
         let text = std::fs::read_to_string(file.path()).unwrap_or_default();
-        let (m, place) = text.split_once(' ').unwrap_or_default();
+        let mut words = text.split(' ');
+        let (m, place) = (
+            words.next().unwrap_or_default(),
+            words.next().unwrap_or_default(),
+        );
         if age < FORGOTTEN && here(m, place) {
             done.push(id.into());
         }
     }
     done.join(" ")
+}
+
+/// How many seconds ago each run of `done` was read here, for those read at all, and
+/// of a job when Slurm had last submitted it then: the machine tells whether Slurm
+/// started one again since.
+pub(super) fn read_ago(store: &Store, done: &str) -> String {
+    let ago = |id: &str| {
+        let path = store.remote().join(format!("{id}.read"));
+        let file = std::fs::metadata(&path).ok()?;
+        let ago = file.modified().ok()?.elapsed().map_or(0, |d| d.as_secs());
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let submitted = text
+            .split(' ')
+            .nth(2)
+            .and_then(|t| t.trim().parse::<i64>().ok());
+        Some(match submitted {
+            Some(at) => format!("{id}@{ago}@{at}"),
+            None => format!("{id}@{ago}"),
+        })
+    };
+    let all: Vec<_> = done.split(' ').filter_map(ago).collect();
+    all.join(" ")
 }
 
 /// `place name own head made changed ignored size path`, the path last as it may
@@ -312,8 +348,9 @@ fn local(record: &Record, read: bool) -> Stage {
 
 /// With what the machine says: a process it sees, or one it cannot settle.
 fn stage(record: Option<&Record>, there: &str, read: bool, dropped: bool) -> Stage {
-    let ended = there.parse::<i32>().is_ok() || there == "gone";
-    let settled = ended || ["job", "refused"].contains(&there);
+    // A job that Slurm no longer has has ended too.
+    let ended = there.parse::<i32>().is_ok() || there == "gone" || there == "job";
+    let settled = ended || there == "refused";
     // What Slurm says now counts more than what was last learned here: a job may
     // have been requeued.
     let queued = there.strip_prefix("slurm-");
@@ -333,7 +370,7 @@ fn stage(record: Option<&Record>, there: &str, read: bool, dropped: bool) -> Sta
         None => Stage::Unknown,
         Some(Stage::Read) if !settled => Stage::Unknown,
         // It ended there while nobody here followed it.
-        Some(Stage::Running | Stage::Unknown) if ended => Stage::Unread,
+        Some(Stage::Running | Stage::Pending | Stage::Unknown) if ended => Stage::Unread,
         Some(stage) => stage,
     }
 }

@@ -5,7 +5,8 @@
 # A seventh line `other` makes it a job of another user; a file N_T is task T of
 # array N. With N.bare the accounting names no GPU of it. An eighth line is when it
 # was submitted. With scancel.later a cancel takes effect only later. `squeue -o`
-# names only jobs that wait or run, as Slurm does without -t.
+# names only jobs that wait or run, as Slurm does without -t. N.start says when it
+# last started, for `sacct -o JobID,Start,Submit`.
 cd "$HOME/slurm" || exit 1
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
 [ ! -f "fail.${0##*/}" ] || { cat "fail.${0##*/}"; exit 1; }
@@ -49,6 +50,16 @@ squeue)
 	printf 'broken\nname\n'
 	;;
 sacct)
+	case " $* " in *" -o JobID,Start,Submit "*)
+		for id in $(echo "$5" | tr , ' '); do
+			for one in $(ls | grep -e "^$id\$" -e "^${id}_[0-9]*\$"); do
+				row "$one"
+				echo "$one|$(cat "$one.start" 2>/dev/null || echo Unknown)|$submitted"
+			done
+		done
+		exit 0
+		;;
+	esac
 	# Asked for a time, it also names what waits and runs.
 	case " $* " in *" --starttime "*) all=$(ls | grep '^[0-9_]*$') ;; *) all=$(ls | sed -n 's/\.gone$//p') ;; esac
 	for id in $all; do
