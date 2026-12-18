@@ -293,7 +293,7 @@ function agent(run: Run, theme: Paint, now: number, width: number): string {
 	const tail = `${SEP}${span(seconds(run, now))}${run.exit_code ? ` exit ${run.exit_code}` : ""}`;
 	const head = (text: string) => truncateToWidth(text, Math.max(1, width - 2 - visibleWidth(tail)), "…");
 	const done = theme.fg("muted", span(seconds(run, now))) + (run.exit_code ? theme.fg("error", ` exit ${run.exit_code}`) : "");
-	if (run.action === "job") return `${theme.fg(color, icon)} ${head(`job ${flat(who(run))}`)}${SEP}${done}`;
+	if (run.action === "job" || run.action === "remote") return `${theme.fg(color, icon)} ${head(`${run.action} ${flat(who(run))}`)}${SEP}${done}`;
 	const model = run.served_model ?? run.model;
 	const words = flat(run.task).split(" ").slice(0, 3).join(" ");
 	const kind = run.action === "delegate" && words ? truncateToWidth(words, 24, "…") : run.action;

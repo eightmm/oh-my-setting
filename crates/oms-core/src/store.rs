@@ -2,7 +2,7 @@
 //! `result.md`, `transcript.txt` and `change.patch`. Files are private to the user.
 use crate::{
     process,
-    types::{Failure, FailureKind, Happened, Result, RunRecord, TaskEvent},
+    types::{Action, Failure, FailureKind, Happened, Result, RunRecord, TaskEvent},
 };
 use std::{
     fs,
@@ -115,6 +115,13 @@ impl Store {
         ))
     }
 
+    /// The directory of a run whose id was given elsewhere, as a remote job's.
+    pub(crate) fn make_dir(&self, id: &str) -> Result<()> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Failure::invalid(format!("not a run id: `{id}`")));
+        }
+        private_dir(&self.dir(id))
+    }
     pub fn dir(&self, id: &str) -> PathBuf {
         self.root.join("runs").join(id)
     }
@@ -162,13 +169,14 @@ impl Store {
         }
     }
 
-    /// Newest first. An unreadable record is skipped, not fatal.
+    /// Newest first. An unreadable record is skipped, not fatal. Ids of remote
+    /// jobs are of another kind, so the order is by creation.
     pub fn list(&self) -> Result<Vec<RunRecord>> {
-        let mut ids: Vec<_> = fs::read_dir(self.root.join("runs"))?
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .collect();
-        ids.sort_unstable_by(|a, b| b.cmp(a));
-        Ok(ids.iter().filter_map(|id| self.load(id).ok()).collect())
+        let ids = fs::read_dir(self.root.join("runs"))?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok());
+        let mut runs: Vec<_> = ids.filter_map(|id| self.load(&id).ok()).collect();
+        runs.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        Ok(runs)
     }
 
     /// Appends to a run's event log and advances `seq` past what it wrote. Only
@@ -262,10 +270,11 @@ impl Store {
         self.dir(id).join("cancel").exists()
     }
 
-    /// Live runs whose owner is gone.
+    /// Live runs whose owner died. A remote job has no owner here: it runs there.
     pub fn orphans(&self) -> Result<Vec<RunRecord>> {
         let mut runs = self.list()?;
-        runs.retain(|r| r.status.is_live() && !r.owner.as_ref().is_some_and(process::is_alive));
+        runs.retain(|r| r.status.is_live() && r.action != Action::Remote);
+        runs.retain(|r| !r.owner.as_ref().is_some_and(process::is_alive));
         Ok(runs)
     }
 
@@ -373,7 +382,8 @@ impl Store {
     /// that cannot be removed must not stop anything else.
     pub fn prune(&self, keep: usize) {
         let mut runs = self.list().unwrap_or_default();
-        runs.retain(|r| !r.status.is_live());
+        // Remote jobs keep to a count of their own.
+        runs.retain(|r| !r.status.is_live() && r.action != Action::Remote);
         // The records count in seconds, in which many short runs can end.
         runs.sort_by_cached_key(|r| {
             let saved = fs::metadata(self.dir(&r.id).join("run.json"));
