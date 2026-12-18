@@ -85,6 +85,7 @@ this machine, not with a live model.
   worker's own [account](#several-accounts), and a login variable goes
   only to the CLI it belongs to. `oms-v2 doctor` lists what was kept back.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
+  `local`, a model on a computer of yours that Pi reaches, runs when it is named.
 - A plan login and its remaining quota are separate questions, and so are
   credits. Status shows each one, or says that it is not known.
 
@@ -220,6 +221,35 @@ models for one. A second real login and a paid run were not tried.
 
 `home` under `[providers.codex]` replaces the CLI's own login instead of adding one.
 
+### Pi's providers
+
+Pi reaches models through logins of its own, API keys and custom providers in its
+`models.json`. OMS asks Pi which models it can use now (RPC `get_available_models`,
+offline) and, for each provider among them, which kind of credential it has
+(`auth check --no-refresh`); it reads no credential and calls no model. Each model gets
+its class, its maker (`vendor`) where the id tells it, and where it computes
+(`execution_location`):
+
+| Class | What | Runs |
+|---|---|---|
+| `subscription` | a sign-in Pi documents as a plan, at that plan's own address | also picked by OMS, where `[providers.pi]` lists name fragments |
+| `unknown` | another sign-in, such as OpenAI's at api.openai.com (an API organization may pay for it per token, which OMS cannot tell), or a plan sign-in sent to another address | only when named, with `subscription_only = false`, as a paid run |
+| `metered` | an API key | only when named, as a [paid run](#paid-runs) |
+| `local` | an endpoint on this computer (`localhost`, `127.*`, `[::1]`) or on one listed in `own_hosts` | only when named; whether it answers is not checked yet |
+
+```toml
+[providers.pi]
+own_hosts = ["gpu-box"]             # computers of yours that serve models to Pi
+```
+
+Pi's Anthropic sign-in is not used for workers: Anthropic keeps plan logins in its own
+client, and `claude` is there. A Google sign-in in Pi that does not work concerns Pi
+alone; agy has its own. One model through several routes stays several routes, each
+with its own account and limits; `vendor` says that they are one model. Each model
+also carries `last_verified_at`, when a run of that account on it last succeeded,
+taken from the run records. In the pane each provider in Pi has a row, such as
+`github-copilot  available · limits unknown` or `ollama  local · qwen… · not checked`.
+
 ### Pi's own model
 
 Workers are checked by the core. The main model belongs to Pi, so the extension
@@ -230,7 +260,7 @@ checks it, from the kind of login only. `/oms quota` shows the result:
 | `verified subscription` | a plan login of a provider Pi documents as one; sent |
 | `local` | an endpoint on this machine; sent |
 | `verified metered` | an API key, or a Claude login, which Anthropic bills per token in Pi; stopped |
-| `unknown billing` | virtual models, unknown logins, keys that may belong to a plan; stopped |
+| `unknown billing` | virtual models, unknown logins (OpenAI's sign-in at api.openai.com among them), keys that may belong to a plan; stopped |
 
 Pi cannot refuse a model switch, so the request is stopped before it is sent:
 prompts, follow-ups, retries, compaction and cache warming. Not covered: Pi
@@ -257,6 +287,32 @@ need no worker at all; the tool text tells the main model so.
 agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
 exists, but Google ranks it beside Neon, not above it, both draw on the same
 quota, and it has no `xhigh`. Name it if you want it.
+
+agy's own `3p` allowance also covers its Claude models (Opus, Sonnet), with
+buckets apart from Gemini's. Automatic choice takes Gemini first; once Gemini's
+group is at 95% used or more and `3p` has room, agy's Claude model stands in
+(Opus for deep work, otherwise Sonnet, at the catalog's default effort), and the
+run's route says why. For reviews these count as Anthropic, so a Claude main
+model ranks them below another vendor. Argon and the orchestrators stay out of
+automatic choice. Naming a model still works as before.
+
+agy's allowance and login are its own entitlement. `agy usage --json` names
+groups of models (Gemini; Claude and GPT) with a weekly and a five-hour limit and
+says no tier, so OMS shows the plan as "tier not reported" and never as Ultra or
+Pro. A Google AI Ultra login elsewhere (Gemini web, Pi) has nothing to do with
+it, and OMS never copies agy's credentials into Pi. Each model's quota group is
+the one whose usage listing names it; the model-id prefix only stands in when
+usage says nothing.
+
+agy reports the model it served, with an effort suffix (`claude-sonnet-5-5-low`).
+OMS strips the suffix, a `provider/` prefix and a date stamp, then compares with
+the model it asked for. The same model says nothing. Another model of the same
+vendor adds a note ("served X instead of Y") to the run record and result. A model
+of another vendor (asked for Gemini, served Claude) sets `served_mismatch`, is
+said plainly in the result, shows as `≠model` in the Agent Hub, and does not clear
+the provider's recent failures. If you named the model, the run fails with
+`model_substituted` and keeps the text; without a named model it stays a success of
+what ran, never of Gemini. The check applies to every provider that reports a served model.
 
 Efforts come from each CLI's own catalog, per model. An effort a model lacks is
 an error. Pi would lower it silently, so OMS asks Pi for its model map first.

@@ -125,6 +125,29 @@ pub fn agy(usage: &Value) -> Option<Quota> {
     })
 }
 
+/// Which quota group (the prefix of its bucket ids) each model name belongs to,
+/// as `agy usage --json` lists them: "Models within this group: A, B".
+pub fn agy_groups(usage: &Value) -> Vec<(String, Vec<String>)> {
+    let Some(groups) = usage
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    groups
+        .iter()
+        .filter_map(|g| {
+            let bucket = g.pointer("/buckets/0/id")?.as_str()?;
+            let (group, _) = bucket.rsplit_once('-')?;
+            let list = g.get("description")?.as_str()?.split_once(": ")?.1;
+            Some((
+                group.to_string(),
+                list.split(", ").map(str::to_string).collect(),
+            ))
+        })
+        .collect()
+}
+
 /// The `get_usage` reply of Claude Code.
 pub fn claude_usage(reply: &Value) -> Option<Quota> {
     let limits = reply.get("rate_limits")?;

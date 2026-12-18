@@ -56,7 +56,7 @@ case "$me $*" in
     [ -z "${OPENROUTER_API_KEY-}" ] || { echo '{"status":"ready","authType":"api_key"}'; exit; }
     echo '{"status":"not_ready"}'
     exit 1 ;;
-"pi auth check"*) echo '{"status":"not_ready"}'; exit 1 ;;
+"pi auth check"*) answer "pi.auth.$4" '{"status":"not_ready"}'; [ -f "$HOME/pi.auth.$4" ] || exit 1; exit ;;
 "pi --mode rpc"*" -e "*)
     # Lists the command of the worker extension, unless it is missing or broken.
     read -r _
@@ -80,11 +80,16 @@ env >"$HOME/env.$me"
 if [ "$me" = claude ]; then IFS= read -r task; else task=$(cat); fi
 printf '%s\n' "$task" >"$HOME/task.$me"
 
+# SERVED=model in the task: what agy says it served.
+served=$(printf '%s\n' "$task" | grep -o 'SERVED=[A-Za-z0-9.-]*' | head -1)
+served=${served#SERVED=}
+served=${served:-served}
+
 begin() {
     case $me in
     codex) echo '{"type":"thread.started","thread_id":"s-codex"}' ;;
     claude) echo '{"type":"system","subtype":"init","session_id":"s-claude"}' ;;
-    agy) echo '{"event":"init","conversation_id":"s-agy","init":{"model":"served"}}' ;;
+    agy) printf '{"event":"init","conversation_id":"s-agy","init":{"model":"%s"}}\n' "$served" ;;
     kiro-cli) ;;
     pi) echo '{"type":"session","id":"s-pi"}' ;;
     esac

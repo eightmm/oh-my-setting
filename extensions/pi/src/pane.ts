@@ -72,6 +72,22 @@ export async function area(id?: string): Promise<{ width: number; height: number
 	return undefined;
 }
 
+/** How the pane stands apart from Pi: tmux colours for its border line and its background. */
+export interface Look {
+	border?: string;
+	tint?: string;
+}
+
+/** A colour of Pi's theme as tmux names it, from its escape sequence; nothing for one tmux has no name for. */
+export function tmuxColour(ansi: string | undefined): string | undefined {
+	const rgb = /^\x1b\[[34]8;2;(\d+);(\d+);(\d+)m/.exec(ansi ?? "");
+	if (rgb) return `#${rgb.slice(1).map((n) => Number(n).toString(16).padStart(2, "0")).join("")}`;
+	const indexed = /^\x1b\[[34]8;5;(\d+)m/.exec(ansi ?? "")?.[1];
+	if (indexed) return `colour${indexed}`;
+	const basic = /^\x1b\[(3|4|9|10)([0-7])m/.exec(ansi ?? "");
+	return basic ? `colour${Number(basic[2]) + (basic[1] === "9" || basic[1] === "10" ? 8 : 0)}` : undefined;
+}
+
 const quoted = (word: string) => `'${word.replaceAll("'", "'\\''")}'`;
 
 export class Pane {
@@ -94,6 +110,8 @@ export class Pane {
 	private placed: Place | undefined;
 	private following: NodeJS.Timeout | undefined;
 	private followed = 0;
+	/** Its colours, from Pi's theme. */
+	look: Look = {};
 
 	constructor(draw: Pane["draw"], ended: Pane["ended"]) {
 		this.draw = draw;
@@ -137,9 +155,30 @@ export class Pane {
 		this.id = await tmux(...split, "-P", "-F", "#{pane_id}", `exec ${quoted(findCore())} pane ${quoted(path)}`);
 		// Keys typed there by mistake go nowhere.
 		await tmux("select-pane", "-d", "-t", this.id);
+		await this.mark();
 		setTimeout(() => {
 			if (!this.socket) this.close(false);
 		}, 5000).unref();
+	}
+
+	/**
+	 * Sets the pane apart from Pi, on OMS's own tmux server only: a heavy line in the
+	 * theme's border colour between the panes of its window and a tinted background. tmux
+	 * before 3.2 keeps a thin line, before 3.1 the background: there only `select-pane`
+	 * sets it, which takes the keyboard from Pi. A title on the border would cost Pi a row.
+	 */
+	async mark(): Promise<void> {
+		if (inTmux() !== "ours" || !this.id) return;
+		const { border, tint } = this.look;
+		const set = (...args: string[]) => tmux(...args).catch(() => "");
+		const option = (scope: string, name: string, value: string) => set("set-option", scope, "-t", this.id, name, value);
+		await Promise.all([
+			option("-w", "pane-border-lines", "heavy"),
+			border && option("-w", "pane-border-style", `fg=${border}`),
+			border && option("-w", "pane-active-border-style", `fg=${border}`),
+			tint && option("-p", "window-style", `bg=${tint}`),
+			tint && option("-p", "window-active-style", `bg=${tint}`),
+		]);
 	}
 
 	private attach(socket: Socket): void {

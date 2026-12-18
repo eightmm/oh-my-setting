@@ -39,7 +39,7 @@
   "run": [
     "action", "activity", "attempts", "changed_files", "created_at", "cwd", "effort", "error",
     "evidence", "exit_code", "findings", "finished_at", "id", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
-    "provider_session", "root", "route", "served_model", "session", "started_at", "status", "summary",
+    "provider_session", "root", "route", "served_mismatch", "served_model", "served_note", "session", "started_at", "status", "summary",
     "task", "tools", "usage", "verdict"
   ],
   "provider": [

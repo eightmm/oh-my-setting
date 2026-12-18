@@ -3,7 +3,7 @@
 use crate::{
     billing,
     config::{Config, OnExhausted, Project},
-    provider::{Auth, Billing, ModelInfo, Status},
+    provider::{Auth, Billing, ModelInfo, Status, vendor},
     types::{Action, Failure, FailureKind, Mode, Profile, Result},
 };
 use serde::Serialize;
@@ -51,18 +51,6 @@ pub struct Excluded {
     pub reason: Failure,
 }
 
-/// Vendor behind a harness, provider or model id, to tell opinions apart.
-fn vendor(id: &str) -> Option<&'static str> {
-    let id = id.to_ascii_lowercase();
-    let named = |words: &[&str]| words.iter().any(|w| id.contains(w));
-    match () {
-        () if named(&["openai", "codex", "gpt"]) => Some("openai"),
-        () if named(&["anthropic", "claude"]) => Some("anthropic"),
-        () if named(&["google", "agy", "gemini"]) => Some("google"),
-        () => None,
-    }
-}
-
 /// Looks at `ids` in this order.
 pub fn plan(
     want: &Want<'_>,
@@ -86,7 +74,7 @@ pub fn plan(
                 // An independent view is worth more from another vendor.
                 let same = matches!(want.action, Action::Ask | Action::Review | Action::Verify)
                     && main.is_some()
-                    && main == vendor(&choice.model.id).or(vendor(&status.vendor));
+                    && main == choice.model.vendor.as_deref().or(vendor(&status.vendor));
                 let now = crate::now();
                 let window = status
                     .quota
@@ -275,7 +263,7 @@ fn candidate(
     }
     let effort = pick_effort(want, &model, &mut reasons)?;
     billing::admit(cfg, status, &model, fallback, want.agreed())?;
-    reasons.extend(billing::cost(status).map(Into::into));
+    reasons.extend(billing::cost(status, &model).map(Into::into));
     reasons.extend(billing::caveat(cfg, status, &model).map(Into::into));
     Ok(Choice {
         provider: id.into(),
@@ -315,7 +303,14 @@ fn pick_model(
         ));
     }
     let excluded = settings.exclude.clone().unwrap_or_default();
-    let usable = |m: &&ModelInfo| !excluded.iter().any(|x| m.id.contains(x.as_str()));
+    // A model paid for otherwise than the account, or on the user's own computers, runs
+    // only when it is named.
+    let own = |m: &ModelInfo| {
+        m.billing.is_none_or(|b| {
+            b == status.billing && matches!(b, Billing::Subscription | Billing::Metered)
+        })
+    };
+    let usable = |m: &&ModelInfo| own(m) && !excluded.iter().any(|x| m.id.contains(x.as_str()));
     for fragment in settings.fragments(want.profile) {
         let hit = status
             .models
@@ -323,6 +318,14 @@ fn pick_model(
             .filter(usable)
             .find(|m| m.id.contains(fragment.as_str()));
         if let Some(model) = hit {
+            if let Some(other) = elsewhere(want, status, model, &usable) {
+                let why = format!(
+                    "{} is spent, so {} uses its other allowance",
+                    model.quota_group.as_deref().unwrap_or("its quota group"),
+                    status.id
+                );
+                return Ok((other.clone(), vec![why]));
+            }
             let why = format!("{:?} profile matches `{fragment}`", want.profile).to_lowercase();
             return Ok((model.clone(), vec![why]));
         }
@@ -334,6 +337,43 @@ fn pick_model(
             status.id
         ),
     ))
+}
+
+/// Used up, or near enough that a run would hit the limit.
+const SPENT: f64 = 95.0;
+
+/// Where the default model's quota group is spent and another group of the same
+/// provider has room, a model of that group stands in: agy's Claude models draw
+/// on their own allowance. Only agy splits its quota into groups that serve
+/// different vendors.
+fn elsewhere<'a>(
+    want: &Want<'_>,
+    status: &'a Status,
+    model: &ModelInfo,
+    usable: &dyn Fn(&&ModelInfo) -> bool,
+) -> Option<&'a ModelInfo> {
+    let (quota, group) = (status.quota.as_ref()?, model.quota_group.as_deref()?);
+    if status.provider != "agy" {
+        return None;
+    }
+    let now = crate::now();
+    let used = |g: Option<&str>| quota.fullest(g, now).map_or(0.0, |w| w.used_percent);
+    if used(Some(group)) < SPENT {
+        return None;
+    }
+    // Opus for the deepest work, otherwise the cheaper Sonnet.
+    let prefer = if want.profile == Profile::Deep {
+        "opus"
+    } else {
+        "sonnet"
+    };
+    status
+        .models
+        .iter()
+        .filter(|m| usable(m))
+        .filter(|m| m.quota_group.as_deref().is_some_and(|g| g != group))
+        .filter(|m| used(m.quota_group.as_deref()) < SPENT)
+        .min_by_key(|m| !m.id.contains(prefer))
 }
 
 fn pick_effort(
@@ -685,5 +725,91 @@ mod tests {
         assert_eq!(error.kind, FailureKind::QuotaExhausted);
         assert!(error.message.contains("leave the provider out"), "{error}");
         assert!(error.message.contains("resets in 5h"), "{error}");
+    }
+
+    fn agy_with_groups(gemini_used: f64, third_party_used: f64) -> Status {
+        let mut s = status(
+            "agy",
+            "google",
+            &["gemini-4-neon", "claude-opus-5-5", "claude-sonnet-5-5"],
+        );
+        for m in &mut s.models {
+            m.quota_group = Some(
+                if m.id.starts_with("gemini") {
+                    "gemini"
+                } else {
+                    "3p"
+                }
+                .into(),
+            );
+            m.default_effort = Some("medium".into());
+        }
+        let window = |group: &str, used| Window {
+            id: format!("{group}-weekly"),
+            group: Some(group.into()),
+            used_percent: used,
+            resets_at: Some(crate::now() + 86_400),
+        };
+        s.quota = Some(Quota {
+            windows: vec![
+                window("gemini", gemini_used),
+                window("3p", third_party_used),
+            ],
+            overage: crate::quota::Overage::Unknown,
+            observed_at: crate::now(),
+            source: "test".into(),
+        });
+        s
+    }
+
+    fn agy_only(w: &Want<'_>, s: Status) -> Plan {
+        let w = Want {
+            provider: Some("agy"),
+            ..w.clone()
+        };
+        go(&w, &[s]).unwrap()
+    }
+
+    #[test]
+    fn agy_claude_is_chosen_when_its_gemini_allowance_is_spent_and_not_otherwise() {
+        let ask = want(Action::Ask);
+        let fine = agy_only(&ask, agy_with_groups(10.0, 0.0));
+        assert_eq!(fine.choices[0].model.id, "gemini-4-neon");
+        let spent = agy_only(&ask, agy_with_groups(100.0, 9.0));
+        assert_eq!(spent.choices[0].model.id, "claude-sonnet-5-5");
+        assert_eq!(spent.choices[0].effort.as_deref(), Some("medium"));
+        // Both spent: nothing else to turn to, so Gemini stays the pick.
+        let both = go(
+            &Want {
+                provider: Some("agy"),
+                ..ask.clone()
+            },
+            &[agy_with_groups(100.0, 100.0)],
+        );
+        assert!(both.is_err() || both.unwrap().choices[0].model.id == "gemini-4-neon");
+        let deep = Want {
+            profile: Profile::Deep,
+            ..ask
+        };
+        assert_eq!(
+            agy_only(&deep, agy_with_groups(99.0, 0.0)).choices[0]
+                .model
+                .id,
+            "claude-opus-5-5"
+        );
+    }
+
+    #[test]
+    fn a_review_by_a_claude_main_ranks_agy_claude_below_another_vendor() {
+        let w = Want {
+            main_provider: Some("claude"),
+            ..want(Action::Review)
+        };
+        let mut s = all();
+        s[2] = agy_with_groups(100.0, 0.0);
+        let p = go(&w, &s).unwrap();
+        let at = |id| ids(&p).iter().position(|x| *x == id).unwrap();
+        assert_eq!(p.choices[at("agy")].model.id, "claude-opus-5-5");
+        assert!(at("codex") < at("agy"), "{:?}", ids(&p));
     }
 }

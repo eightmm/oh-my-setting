@@ -914,6 +914,7 @@ fn provider_line(p: &Status, wide: usize) -> String {
         Billing::Subscription => "subscription",
         Billing::Metered => "METERED API",
         Billing::Unknown => "billing unknown",
+        Billing::Local => "local",
     };
     let state = match p.state {
         State::Exhausted => ", PLAN USED UP",
