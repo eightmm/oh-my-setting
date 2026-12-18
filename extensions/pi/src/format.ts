@@ -138,7 +138,9 @@ export function provider(p: Provider, notes = false): string {
 	const plan = p.plan ? ` (${p.plan})` : "";
 	const quota = p.quota
 		? `left ${p.quota.windows.map((w) => (REFUSALS[w.id] ? `none: ${REFUSALS[w.id]?.why}, ${REFUSALS[w.id]?.until}` : `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`)).join(", ")}`
-		: "quota unknown";
+		: p.provider === "pi"
+			? "Pi reports no plan limits"
+			: "quota unknown";
 	const credits = p.quota ? { disabled: ", credits off", enabled: ", account has credits", unknown: ", credits unknown" }[p.quota.overage] : "";
 	const refused = p.quota?.windows.some((w) => REFUSALS[w.id]);
 	const state = { exhausted: refused ? "" : ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
