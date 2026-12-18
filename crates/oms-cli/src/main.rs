@@ -110,6 +110,14 @@ enum Command {
         /// Go on after that until a review brings something new, or the pull request is closed.
         #[arg(long)]
         reviews: bool,
+        /// Look once, without waiting: the checks, failed logs, and every remark and open
+        /// thread of the pull request. Ends with 0 only when checks passed and nothing
+        /// needs a look; without checks, as in a repository without CI, with 1.
+        #[arg(long, conflicts_with = "reviews")]
+        now: bool,
+        /// A pull request instead: its number here, or https://github.com/OWNER/REPO/pull/N.
+        #[arg(long, value_name = "PR")]
+        pr: Option<String>,
         #[arg(long, value_name = "MINUTES", default_value_t = 180)]
         timeout: u64,
         /// Seconds between two looks.
@@ -266,7 +274,8 @@ struct Run {
     /// Follow up on an earlier read-only run.
     #[arg(long = "continue", value_name = "RUN")]
     continue_run: Option<String>,
-    /// Review everything since this commit or branch, not only uncommitted changes.
+    /// Review everything since this commit or branch, not only uncommitted changes;
+    /// `A..B` between two states, `A...B` for B since it parted from A.
     #[arg(long, value_name = "REF")]
     base: Option<String>,
     /// With --write: run this command in the copy afterwards and mark the patch.
@@ -463,6 +472,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
     }
     if let Command::Ci {
         reviews,
+        now,
+        pr,
         timeout,
         every,
     } = command
@@ -473,6 +484,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             every: Duration::from_secs(every.max(1)),
             reviews,
             timeout,
+            now,
+            pr,
         };
         // Dropped, it takes a `gh` that still waits with it.
         return tokio::select! {

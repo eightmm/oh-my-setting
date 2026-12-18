@@ -64,6 +64,7 @@ run("a review goes to another vendor and reports progress", async (r) => {
 	const result = await r.tool("oms_agents", { action: "review", task: "look" }, undefined, (u) => seen.push(body(u)));
 	assert.match(body(result), /^\[r\w+ · review · claude opus high · succeeded · \d+s\]\nSelected model: opus\nProvider-reported model: served\nIt used no tool[^]*\nText of another agent[^]*\nThe change is fine/);
 	assert.equal(result.details.run.findings[0].severity, "high");
+	assert.match(body(result), /\nFindings, worst first in its report: 1 high, 1 low\.\n/);
 	assert.ok(seen.length > 0);
 	await until("an empty footer", () => r.status.at(-1) === undefined);
 	assert.equal(r.messages.length, 0, "a foreground result is not sent twice");
