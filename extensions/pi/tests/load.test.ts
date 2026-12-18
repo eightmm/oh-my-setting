@@ -178,6 +178,7 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		{ local: ["one", "two"], paid: ["paid", "one"] },
 	);
 	writeFileSync(join(r.repo, "a.txt"), "edited\n");
+	writeFileSync(join(r.home, "AGENTS.md"), `${"Keep the rules of this project. ".repeat(20)}\n`);
 
 	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/one");
 	const settled = () => session.seen.out.split('"type":"agent_settled"').length - 1;
@@ -222,7 +223,7 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		assert.equal(second.model, "two");
 		assert.match(users(second).join(), /GOAL-2/);
 		const [, filled] = await say("what fills it");
-		assert.match(words(filled.messages.at(-1)), /^local\/two: context [^]*system prompt: [1-9][^]*schemas of \d+ tools: [1-9][^]*user: Go on with this work/);
+		assert.match(words(filled.messages.at(-1)), /^local\/two: context [^]*system prompt: [1-9][^\n]*\n {2}project instructions: [1-9][^]*schemas of \d+ tools: [1-9][^]*user: Go on with this work/);
 		const [, kept] = await say("only the model");
 		assert.equal(kept.model, "one");
 		assert.match(users(kept).join(), /GOAL-2[^]*only the model/);

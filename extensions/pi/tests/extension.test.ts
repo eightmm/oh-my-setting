@@ -553,7 +553,8 @@ run("a recap gathers the brief, the work, the files and the benchmarks without a
 	r.ctx.sessionManager.buildSessionProjection = () => ({ messages: [{ role: "user", content: brief, timestamp: 1 }] });
 	const providers = r.calls().length;
 	const text = body(await r.tool("oms_status", { about: "recap" }));
-	assert.match(text, /^From the last handoff brief:\n {2}Goal: port the parser\n {2}Next: the tests\nRepository: [^\n]*1 untracked\nFiles not committed: new\.txt\n/);
+	// A core with goals says first that none is set.
+	assert.match(text, /^(No goal is set\.\n)?From the last handoff brief:\n {2}Goal: port the parser\n {2}Next: the tests\nRepository: [^\n]*1 untracked\nFiles not committed: new\.txt\n/);
 	assert.match(text, /Failed, newest first:\n {2}r\w+ failed ask [^]*Finished, newest first:\n {2}r\w+ succeeded delegate [^]*\[patch waits for a decision\]\nPatches waiting for the user's decision: r\w+\nBenchmarks of this project:\n {2}speed: 1 runs, last \d+s ago 4 ms \w{8}\+1 file local/);
 	assert.doesNotMatch(text, /Done: half|Goal \(/, "only what is left; an older core has no goals");
 	assert.equal(r.calls().length, providers, "no agent was started");
