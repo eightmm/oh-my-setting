@@ -130,7 +130,7 @@ pub struct Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cause {
-    /// No other cause was found: the code or its tests.
+    /// A test or the compiler reported a failure of the code or its tests.
     Code,
     /// A program, an interpreter or a system library is missing or does not fit.
     Environment,
@@ -144,6 +144,8 @@ pub enum Cause {
     Flaky,
     /// The commit without the changes failed with the same exit code.
     PreExisting,
+    /// Nothing said which.
+    Unknown,
 }
 
 #[derive(Debug, Serialize)]
@@ -1217,9 +1219,27 @@ const CAUSES: [(Cause, &[&str]); 4] = [
     ),
 ];
 
+/// Lines a compiler or a test runner prints for a failure of the code or its tests.
+const CODE: [&str; 13] = [
+    "error[e",
+    "error ts",
+    "panicked at",
+    "assertion",
+    "assert ",
+    "test result: failed",
+    "failed tests/",
+    "--- fail:",
+    "not ok ",
+    "syntaxerror",
+    "typeerror",
+    "tests failed",
+    "error: could not compile",
+];
+
 /// Why a job that did not pass failed, and the run or log line that says so. What was
-/// seen of the same files comes first, then the log, then the exit code. The log is the
-/// command's own output, so its line is cleaned and shown as data.
+/// seen of the same files comes first, then the log, then the exit code, then a failure
+/// line of the code; without one it stays unknown. The log is the command's own output,
+/// so its line is cleaned and shown as data.
 fn cause(e: &Evidence) -> Option<(Cause, Option<String>)> {
     let run = &e.last;
     match run.status {
@@ -1258,13 +1278,16 @@ fn cause(e: &Evidence) -> Option<(Cause, Option<String>)> {
         return Some((Cause::PreExisting, Some(said)));
     }
     let text = format!("{}\n{}", e.tail, run.summary);
-    for (cause, words) in CAUSES {
+    let line = |words: &[&str]| {
         let found = text.lines().find(|l| {
             let l = l.to_ascii_lowercase();
             words.iter().any(|w| l.contains(w))
         });
-        if let Some(l) = found {
-            return Some((cause, Some(clean(l.trim(), 160).replace('`', "'"))));
+        found.map(|l| clean(l.trim(), 160).replace('`', "'"))
+    };
+    for (cause, words) in CAUSES {
+        if let Some(l) = line(words) {
+            return Some((cause, Some(l)));
         }
     }
     // Killed by the system, most often for memory; a shell's codes for a program missing
@@ -1280,7 +1303,10 @@ fn cause(e: &Evidence) -> Option<(Cause, Option<String>)> {
             said("a program is missing or cannot run (exit 126 or 127)"),
         ),
         None => (Cause::Environment, said("it did not start")),
-        _ => (Cause::Code, None),
+        _ => match line(&CODE) {
+            Some(l) => (Cause::Code, Some(l)),
+            None => (Cause::Unknown, None),
+        },
     })
 }
 
@@ -1480,11 +1506,12 @@ pub fn text(found: &Found, now: i64) -> String {
             });
             if let Some(cause) = last.cause {
                 let word = words_of(cause).replace('_', "-");
-                notes.push(match &last.evidence {
-                    Some(evidence) => format!("likely {word}: {evidence}"),
-                    None => format!("likely {word}"),
+                notes.push(match (&last.evidence, cause) {
+                    (_, Cause::Unknown) => "cause unknown: read its log".into(),
+                    (Some(evidence), _) => format!("likely {word}: {evidence}"),
+                    (None, _) => format!("likely {word}"),
                 });
-                elsewhere |= cause != Cause::Code;
+                elsewhere |= !matches!(cause, Cause::Code | Cause::Unknown);
             }
         }
         if let Some(s) = c.last_seconds {
@@ -1782,11 +1809,14 @@ mod tests {
                 tail: tail.into(),
             })
         };
-        let code = Some((Cause::Code, None));
+        let code = Some((Cause::Unknown, None));
         // Words a test prints of its own: a bad import, a refused port, a denied file.
         let own =
             "ModuleNotFoundError: No module named 'app'\nconnection refused\npermission denied";
         assert_eq!(judge(failed(1), vec![], own), code);
+        let own = format!("{own}\nthread 'a' panicked at src/lib.rs:3:5:");
+        let said = Some("thread 'a' panicked at src/lib.rs:3:5:".to_string());
+        assert_eq!(judge(failed(101), vec![], &own), Some((Cause::Code, said)));
         let line = "error: could not resolve host: example.invalid";
         assert_eq!(
             judge(failed(1), vec![], &format!("ok\n  {line}\n")),
@@ -1881,6 +1911,7 @@ mod tests {
             Timeout,
             Flaky,
             PreExisting,
+            Unknown,
         ];
         assert_eq!(
             contract["failure_causes"],

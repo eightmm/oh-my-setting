@@ -31,8 +31,8 @@ export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 export const CHECK_KINDS = ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"] as const;
 export const CHECK_SCOPES = ["affected", "full"] as const;
 export const RESULT_STATES = ["passed", "failed", "blocked", "inconclusive", "stale"] as const;
-/** Why a check did not pass, as its files, log and earlier jobs suggest; only `code` is fixed by editing. */
-export const FAILURE_CAUSES = ["code", "environment", "dependency", "network", "resources", "timeout", "flaky", "pre_existing"] as const;
+/** Why a check did not pass, as its files, log and earlier jobs suggest; only `code` is fixed by editing; `unknown` when nothing said. */
+export const FAILURE_CAUSES = ["code", "environment", "dependency", "network", "resources", "timeout", "flaky", "pre_existing", "unknown"] as const;
 /** A check named by one of the project's files, with the last result of the job that ran it. */
 export interface Check {
 	command: string;

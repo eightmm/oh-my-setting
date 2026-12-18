@@ -305,8 +305,11 @@ be resolved, an outdated lock file) and `environment` (a bad interpreter, a syst
 of another version). Words a test may print itself, such as a missing module, a refused
 connection or a denied file, are not read as a cause. Then the exit: `timeout` for a job
 that ran out of time, `resources` for exit 137, `environment` for 126 or 127 or a job that
-did not start; and otherwise `code`. A log line given as evidence is cleaned like any other
-command output. A remote job is a run of its own (see Other computers), not a check's result, so
+did not start. Then `code` when a compiler or test runner reported a failure (a Rust error
+code, a panic, an assertion, a failed test line), and otherwise `unknown`: no cause is
+guessed. A log line given as evidence is redacted, made one line and cut to 160 characters,
+like any other command output the model is shown. Nothing reruns on its own: the model
+decides whether to fix, rerun or report. A remote job is a run of its own (see Other computers), not a check's result, so
 no check waits in a queue.
 
 The files are text anyone may have written, so the commands are untrusted data, and the

@@ -233,18 +233,23 @@ fn a_failed_check_names_the_commit_or_an_earlier_pass_before_the_code() {
         |more: &str| fs::write(rig.repo.join("Makefile"), format!("{recipe}{more}")).unwrap();
     // A new file is a change too: what failed beside it is not the commit's failure.
     fs::write(rig.repo.join("new_test.txt"), "draft\n").unwrap();
-    let (first, _) = check(&mut c);
+    // make's own line names no cause, so none is guessed.
+    let (first, text) = check(&mut c);
     assert_eq!(
         (first["state"].as_str(), first["cause"].as_str()),
-        (Some("failed"), Some("code")),
+        (Some("failed"), Some("unknown")),
         "{first}"
     );
+    assert!(
+        text.contains("; cause unknown: read its log]") && !text.contains("A failure whose"),
+        "{text}"
+    );
     edit("# changed\n");
-    assert_eq!(check(&mut c).0["cause"], "code");
+    assert_eq!(check(&mut c).0["cause"], "unknown");
     fs::remove_file(rig.repo.join("new_test.txt")).unwrap();
     edit("");
     let (base, _) = check(&mut c);
-    assert_eq!(base["cause"], "code", "{base}");
+    assert_eq!(base["cause"], "unknown", "{base}");
     edit("# changed\n");
     let (again, text) = check(&mut c);
     assert_eq!(again["cause"], "pre_existing", "{again}");
