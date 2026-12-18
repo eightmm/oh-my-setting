@@ -15,7 +15,9 @@ type Model = NonNullable<ExtensionContext["model"]>;
 
 /** Characters of one part of a brief. */
 const PART = 2000;
-const PARTS = ["goal", "constraints", "done", "verified", "remaining", "decisions", "rejected", "files", "next"] as const;
+const PARTS = ["goal", "constraints", "done", "verified", "remaining", "proposed", "decisions", "rejected", "files", "next"] as const;
+/** What the user asked for and what was only suggested stay apart: a new session took a suggestion for a request. */
+const LABELS: Partial<Record<(typeof PARTS)[number], string>> = { remaining: "Asked and not finished", proposed: "Proposed, not approved by the user" };
 
 export interface HandoffHost {
 	core: Pick<Core, "call" | "policy">;
@@ -102,7 +104,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 		name: "oms_handoff",
 		label: "OMS handoff",
 		description:
-			"Go on in a new session from a brief you write, on this or another model; fresh=false only switches the model and keeps the conversation. " +
+			"Go on in a new session from your brief, on this or another model; fresh=false only switches the model. " +
 			"Only when the user asked or agreed; propose it when the context is nearly full. " +
 			"The brief must stand alone; OMS adds Git state and running agents. Call it last and alone.",
 		parameters: Type.Object({
@@ -110,11 +112,12 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			constraints: Type.Optional(Type.String({ description: "What the user asked to keep or avoid" })),
 			done: Type.Optional(Type.String()),
 			verified: Type.Optional(Type.String({ description: "What was checked, how, what failed" })),
-			remaining: Type.Optional(Type.String()),
+			remaining: Type.Optional(Type.String({ description: "Asked by the user, not done" })),
+			proposed: Type.Optional(Type.String({ description: "Suggested, not approved by the user" })),
 			decisions: Type.Optional(Type.String()),
 			rejected: Type.Optional(Type.String({ description: "Approaches not to retry, and why" })),
 			files: Type.Optional(Type.String()),
-			next: Type.String({ description: "The next useful step" }),
+			next: Type.String({ description: "Next step of what was asked" }),
 			model: Type.Optional(Type.String({ description: "provider/id or a unique part" })),
 			fresh: Type.Optional(Type.Boolean()),
 		}),
@@ -138,11 +141,11 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 				return { content: [{ type: "text", text: `${name(model)} goes on from here. Next: ${params.next}` }], details: {} };
 			}
 			const brief = [
-				"Go on with this work. An earlier session handed it over with this brief; its conversation is not here.",
+				"Go on with this work. An earlier session handed it over with this brief; its conversation is not here. Do what the user asked; a proposal needs their yes first.",
 				...PARTS.flatMap((part) => {
 					// The model may have read hostile text; the brief reaches the next session as the user's words.
 					const text = format.clean(params[part] ?? "").trim();
-					return text ? [`${part[0]?.toUpperCase()}${part.slice(1)}: ${text}`] : [];
+					return text ? [`${LABELS[part] ?? `${part[0]?.toUpperCase()}${part.slice(1)}`}: ${text}`] : [];
 				}),
 			].join("\n\n");
 			// From here on results wait for the new session; the old one would lose them.

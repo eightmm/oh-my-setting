@@ -560,7 +560,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 });
 
 run("news of the agents waits while a handoff is under way and comes after the brief", async (r) => {
-	const brief = { goal: "GOAL", next: "NEXT" };
+	const brief = { goal: "GOAL", remaining: "TESTS", proposed: "REFACTOR", next: "NEXT" };
 	await assert.rejects(r.tool("oms_handoff", brief), /needs a running Pi session.*print mode/);
 	r.ctx.mode = "rpc";
 	await assert.rejects(r.tool("oms_handoff", { ...brief, done: "x".repeat(2001) }), /Too long: done/);
@@ -616,7 +616,9 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	assert.match(sent.join(), /Files not committed: a\.txt/, "Git is read at the switch, not when the tool queued it");
 	await until("the result in the new session", () => r.messages.length === 3);
 	assert.equal(r.messages[2]?.message.details.run.id, id);
-	assert.match(sent.join(), /Goal: GOAL\n\nNext: NEXT\n\nKnown to OMS[^]*Earlier session, only if something is missing: \/x\/old\.jsonl$/);
+	// What was only suggested is not passed on as a request.
+	assert.match(sent.join(), /^Go on with this work\.[^\n]* Do what the user asked; a proposal needs their yes first\.\n\n/);
+	assert.match(sent.join(), /Goal: GOAL\n\nAsked and not finished: TESTS\n\nProposed, not approved by the user: REFACTOR\n\nNext: NEXT\n\nKnown to OMS[^]*Earlier session, only if something is missing: \/x\/old\.jsonl$/);
 	await r.emit("agent_start");
 	await new Promise((next) => setTimeout(next, 600));
 	assert.equal(r.messages.length, 3, "told once");
@@ -827,7 +829,9 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	await r.emit("tool_execution_end", { toolCallId: "a", toolName: "bash" });
 	await until("the job", () => /○ lab job 101 pending 1 GPU \d+s/.test(text()));
 	const state = await told();
-	assert.match(state, /\nOther computers \(`oms-v2 on NAME -- COMMAND`[^]*\n {2}lab: development; available \(seen \d+s ago\); jobs up to 2 GPUs and 4 h each, 4 at once\nStarted there, newest first:\n {2}m\w+ on lab: job 101, PENDING; seen \d+s ago; commit \w{8}: --gpus=1 --time=1:00:00 job\.sh\nLeft of each plan:/);
+	assert.match(state, /\nOther computers \(about machines: how to use them\):\n {2}lab: development; available \(seen \d+s ago\); OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once\nStarted there, newest first:\n {2}m\w+ on lab: job 101, PENDING; seen \d+s ago; commit \w{8}: --gpus=1 --time=1:00:00 job\.sh\nLeft of each plan:/);
+	assert.doesNotMatch(state, /oms-v2 on NAME/, "how to use them is asked for separately");
+	assert.match(body(await r.tool("oms_status", { about: "machines" })), /^Other computers \(`oms-v2 on NAME -- COMMAND`[^]*\n {2}lab: development; [^\n]*\nStarted there, newest first:\n {2}m\w+ on lab: job 101/);
 	const looks = () => readFileSync(join(r.home, "far/slurm/calls"), "utf8").split("squeue").length - 1;
 	const before = looks();
 	await r.emit("agent_settled", {});

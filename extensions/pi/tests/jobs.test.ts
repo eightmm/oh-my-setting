@@ -47,6 +47,27 @@ run("commands that end together share one message; success alone starts no turn"
 	assert.equal(r.status.at(-1), undefined);
 });
 
+run("work in the tree of a running job is told once per job, and so is its result", async (r) => {
+	const wait = "while [ ! -e ../open ]; do sleep 0.05; done";
+	const first = await start(r, `${wait}; cat a.txt`);
+	const result = (toolName: string, input: object, toolCallId = "t") =>
+		r.emit("tool_result", { toolName, toolCallId, input, content: [{ type: "text", text: "ok" }], details: undefined, isError: false });
+	const told = (id: string) => new RegExp(`^\\[job ${id} \\(while [^)]*\\) is still running in this tree; its result may not reflect these edits\\]$`);
+	assert.equal(await result("edit", { path: "/elsewhere/x.rs" }), undefined, "outside its tree");
+	assert.equal(await result("read", { path: "a.txt" }), undefined);
+	// A second job there hears of the first, not of itself.
+	const second = await start(r, wait);
+	assert.match((await result("bash", { command: wait, background: true }, "call")).content[1].text, told(first));
+	assert.match((await result("edit", { path: "a.txt" })).content[1].text, told(second));
+	assert.equal(await result("write", { path: "sub/b.txt" }), undefined, "once per job");
+	await new Promise((done) => setTimeout(done, 300));
+	writeFileSync(join(r.repo, "a.txt"), "edited while it ran\n");
+	writeFileSync(join(r.home, "open"), "");
+	await until("the message", () => r.messages.length > 0);
+	const { content } = r.messages[0]?.message ?? {};
+	assert.match(content, new RegExp(`${first}[^]*\\[While it ran, files in its directory changed, by it or by other work: a\\.txt\\. Its result may not reflect them\\.\\]`));
+});
+
 run("after a push the model hears once how to wait for the checks", async (r) => {
 	const result = (command: string, more: object = {}) =>
 		r.emit("tool_result", { toolName: "bash", toolCallId: "t", input: { command }, content: [{ type: "text", text: "ok" }], details: undefined, isError: false, ...more });

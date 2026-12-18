@@ -8,7 +8,7 @@ use oms_core::{
     rpc,
     runs::Manager,
     scrub,
-    store::PAGE,
+    store::{PAGE, PART},
     types::{
         Action, Failure, FailureKind, Mode, Profile, Result, RunRecord, RunRequest, RunStatus,
         Verdict,
@@ -87,6 +87,12 @@ enum Command {
         /// Print the patch of a write run instead.
         #[arg(long)]
         patch: bool,
+        /// Print its output instead, the end so far or from `--offset`.
+        #[arg(long, conflicts_with = "patch")]
+        transcript: bool,
+        /// Byte of the output to read on from, as the last part says.
+        #[arg(long, requires = "transcript")]
+        offset: Option<u64>,
     },
     Cancel {
         id: String,
@@ -539,7 +545,29 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             }
         }
         Command::Watch { id } => watch(&manager, id).await?,
-        Command::Result { id, patch } => {
+        Command::Result {
+            id,
+            transcript: true,
+            offset,
+            ..
+        } => {
+            let run = manager.get(&id)?;
+            let (text, next) = manager.store.transcript(&id, offset, PART)?;
+            if json {
+                show(json!({"run": rpc::view(&run), "text": text, "next": next}));
+            } else {
+                say!("{}", run_line(&run));
+                say!(
+                    "{}",
+                    match offset {
+                        None => format!("{text}\n[the end so far; --offset 0 is the beginning]"),
+                        Some(_) if text.is_empty() => "[nothing after this offset]".into(),
+                        Some(_) => format!("{text}\n[continue with --offset {next}]"),
+                    }
+                );
+            }
+        }
+        Command::Result { id, patch, .. } => {
             let run = manager.get(&id)?;
             let text = manager.store.result(&id)?;
             match &run.patch {

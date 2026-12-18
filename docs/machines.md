@@ -55,7 +55,7 @@ oms-v2 attach m6b1f… --stop            # ends exactly this command or job
 oms-v2 attach m6b1f… --forget          # drops only the record here
 ```
 
-In Pi you just say so; the agent finds the machines, limits and commands in `oms_status`.
+In Pi you just say so; the agent finds the machines, limits and commands in `oms_status` (`machines`).
 
 **The code is the code here, as it is now.** Uncommitted changes are put into a commit of
 their own, which no branch sees, and sent straight to the machine with Git. It runs in a clean copy of

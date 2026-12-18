@@ -113,16 +113,19 @@ export default function oms(pi: ExtensionAPI): void {
 	const older = kept && !stale ? keptNotice(kept.core.revision) : undefined;
 	if (older) warn(older);
 
+	let holding = false;
+	/** An ended run that was not told yet is news for the next session too. */
+	function pass(run: Run, kind: Told): void {
+		ended.delete(run.id);
+		live.set(run.id, run);
+		background.set(run.id, kind);
+		missed.push((next) => next.onNotice({ method: "agent.finished", params: { run } }));
+	}
 	function hold(): void {
-		// What has ended but was not told yet is news for the next one too.
+		holding = true;
 		clearTimeout(soon);
 		soon = undefined;
-		for (const { run, kind } of ready.values()) {
-			ended.delete(run.id);
-			live.set(run.id, run);
-			background.set(run.id, kind);
-			missed.push((next) => next.onNotice({ method: "agent.finished", params: { run } }));
-		}
+		for (const { run, kind } of ready.values()) pass(run, kind);
 		ready.clear();
 		core.attach({
 			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
@@ -134,6 +137,7 @@ export default function oms(pi: ExtensionAPI): void {
 	function release(): void {
 		// A session that has ended leaves the news to the next one.
 		if (!context) return;
+		holding = false;
 		core.attach(listener);
 		for (const tell of missed.splice(0)) tell(listener);
 	}
@@ -210,10 +214,31 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!live.has(run.id) && !ended.has(run.id)) live.set(run.id, run);
 	}
 
-	jobs(pi, stale ? undefined : core, (run, wake) => {
-		track(run);
-		announce(run.id, wake ? "result" : "quiet");
-	});
+	/** The files of a job's directory when it began, to say at its end what changed meanwhile. */
+	const trees = new Map<string, Promise<string | null>>();
+	/** What OMS adds to a result, by run. */
+	const notes = new Map<string, string>();
+	jobs(
+		pi,
+		stale ? undefined : core,
+		(run, wake) => {
+			trees.set(run.id, core.call("workspace.changes", { cwd: run.cwd }).then(({ tree }) => tree, () => null));
+			track(run);
+			announce(run.id, wake ? "result" : "quiet");
+		},
+		() => [...live.values()].filter((run) => run.action === "job" && isLive(run)),
+	);
+
+	/** Files under a job's directory that changed while it ran, by it or by other work. */
+	async function during(run: Run, tree: Promise<string | null>): Promise<string | undefined> {
+		const since = await tree;
+		if (!since) return undefined;
+		const { files } = await core.call("workspace.changes", { cwd: run.cwd, since });
+		if (!files.length) return undefined;
+		const named = files.slice(0, 8).map((f) => f.path).join(", ");
+		const more = files.length > 8 ? ` and ${files.length - 8} more` : "";
+		return `[While it ran, files in its directory changed, by it or by other work: ${format.clean(named)}${more}. Its result may not reflect them.]`;
+	}
 
 	/** Hands a follow-up to its run if that still works and takes instructions; it starts as a run of its own otherwise. */
 	async function tell({ continue_run: id, task, provider, model, effort, profile, base }: Partial<RunRequest>): Promise<Run | undefined> {
@@ -233,6 +258,8 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	function deliver(run: Run): void {
+		const tree = trees.get(run.id);
+		trees.delete(run.id);
 		const kind = background.get(run.id);
 		if (!kind || !background.delete(run.id)) return;
 		// Asked for in a session that is not open any more.
@@ -251,8 +278,18 @@ export default function oms(pi: ExtensionAPI): void {
 			pi.sendMessage(message([run]), { deliverAs: "nextTurn" });
 			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
 		} else if (run.status !== "cancelled") {
-			ready.set(run.id, { run, kind });
-			soon ??= setTimeout(flush, TOGETHER_MS, false).unref();
+			const queue = () => {
+				// A handoff began while its files were looked at.
+				if (holding) return pass(run, kind);
+				ready.set(run.id, { run, kind });
+				soon ??= setTimeout(flush, TOGETHER_MS, false).unref();
+			};
+			if (!tree) return queue();
+			// A slow look must not hold the result back for long.
+			const late = new Promise<undefined>((done) => setTimeout(() => done(undefined), 2000).unref());
+			void Promise.race([during(run, tree), late])
+				.then((note) => note && notes.set(run.id, note), () => {})
+				.then(queue);
 		}
 	}
 
@@ -265,6 +302,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!all.length) return;
 		const wakes = !leaving && all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
 		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
+		for (const { run } of all) notes.delete(run.id);
 		if (wakes) return;
 		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
 		context?.ui.notify(what.join("; "), "info");
@@ -278,7 +316,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const message = (runs: Run[]) => ({
 		customType: "oms-result",
-		content: runs.map(format.report).join("\n\n"),
+		content: runs.map((run) => [format.report(run), notes.get(run.id)].filter(Boolean).join("\n")).join("\n\n"),
 		display: true,
 		details: { run: runs[0], runs },
 	});
@@ -383,7 +421,7 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "oms_result",
 		label: "OMS result",
-		description: "Full report, transcript or patch path of an agent or background command; can record your verdict.",
+		description: "Report, transcript or patch of an agent or job; can record your verdict.",
 		parameters: Type.Object({
 			id: Type.String(),
 			transcript: Type.Optional(Type.Boolean({ description: "Its output so far, or from offset" })),
@@ -421,7 +459,7 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "oms_cancel",
 		label: "OMS cancel",
-		description: "Stop a running agent or background command.",
+		description: "Stop a running agent or job.",
 		parameters: Type.Object({ id: Type.String() }),
 		async execute(_id, { id }) {
 			const { run } = await core.call("agent.cancel", { id });

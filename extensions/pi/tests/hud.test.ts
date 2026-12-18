@@ -383,7 +383,10 @@ test("work on another computer shows its last known state, and never a guess", (
 		assert.match(column(view, theme, 70, 60, now).join("\n"), new RegExp(`on other computers\n ${want.replace(/[()]/g, "\\$&")}`));
 	}
 	const told = elsewhere([machine({ state: "offline", uses: ["train"], notes: "shared" })], [job("RUNNING")], now).join("\n");
-	assert.match(told, /\n {2}lab: slurm-login; offline \(seen 1m ago\); jobs up to 2 GPUs and 4 h each, 4 at once; this project's train\. shared\n/);
+	assert.match(told, /^Other computers \(about machines: how to use them\):\n {2}lab: slurm-login; offline \(seen 1m ago\); OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once; this project's train\. shared\n/);
+	// Its limits are about what OMS sends, not what runs there.
+	const cpu = machine({ submit: { max_gpus: 0, max_hours: 1, max_jobs: 2, partitions: [], account: null } });
+	assert.match(elsewhere([cpu], [], now, true).join("\n"), /^Other computers \(`oms-v2 on NAME[^\n]*\n {2}lab: [^\n]*OMS may submit CPU-only jobs, ≤ 1 h, ≤ 2 at once$/);
 	assert.match(told, /\n {2}m1 on lab: job 101, RUNNING; seen 1m ago, the machine is offline now, which says nothing about the work; commit abc1234d and 2 uncommitted files: job\.sh$/);
 	assert.deepEqual(elsewhere([], []), []);
 });

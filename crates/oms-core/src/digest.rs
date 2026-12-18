@@ -119,6 +119,8 @@ static FAILED: LazyLock<Regex> = LazyLock::new(|| {
         r"|\w(Error|Exception)\b|^E {2,}|\bFAIL\b|^\s*[✖✗×] |^Traceback |^---- .+ ----$",
     ))
 });
+/// Up to the next blank line, what follows such a failure is what was expected and what came.
+static ASSERTED: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bassertion\b|AssertionError"));
 static WARNED: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bwarn(ing)?s?\b|Warning\b"));
 /// Totals that count no failure.
 static NONE_FAILED: LazyLock<Regex> = LazyLock::new(|| {
@@ -348,7 +350,7 @@ impl<'a> Output<'a> {
         }
         room += end;
         let mut seen = HashSet::new();
-        for (pattern, before, after) in [(&FAILED, 3, 5), (&WARNED, 0, 2)] {
+        for (pattern, before, after, sides) in [(&FAILED, 3, 5, 60), (&WARNED, 0, 2, 2)] {
             for at in 0..lines.len() {
                 let line = settled(lines[at]).0;
                 if noise[at]
@@ -360,6 +362,11 @@ impl<'a> Output<'a> {
                 if !take(at, &mut room, &mut chosen) {
                     break;
                 }
+                let after = if ASSERTED.is_match(line) {
+                    sides
+                } else {
+                    after
+                };
                 for near in at + 1..=at + after {
                     if lines.get(near).is_none_or(|l| l.trim().is_empty()) {
                         break;
@@ -650,6 +657,45 @@ mod tests {
             + "step 100 | loss 1.0 | gnorm 3.1 | clipped\n"
             + &rows(100, "step 1§ | loss 1.0");
         has(&reduce(&mixed).text, &["gnorm 3.1 | clipped"]);
+    }
+
+    #[test]
+    fn an_assertion_keeps_both_sides_whatever_comes_around() {
+        let side = |name: &str, last: &str| {
+            format!("{name}: Pose {{\n")
+                + &rows(20, "    field_§: 1.0,")
+                + &format!("    last: {last},\n}}\n")
+        };
+        // What the program says itself, before and after, as in a workspace run that goes on.
+        let said = |from: usize| -> String {
+            (from..from + 120)
+                .map(|n| {
+                    let [a, b, c] = [
+                        ["index", "about", "login", "search", "cart"][n % 5],
+                        ["anna", "bert", "cara", "dirk", "emil", "fran", "gus"][n % 7],
+                        ["get", "put", "head", "post"][n % 4],
+                    ];
+                    format!("[server] {c} /{a} for {b} served from the cache\n")
+                })
+                .collect()
+        };
+        let log = said(0)
+            + "running 2 tests\ntest pose::turns ... FAILED\ntest pose::moves ... ok\n\nfailures:\n\n---- pose::turns stdout ----\n\
+               thread 'pose::turns' panicked at src/pose.rs:9:5:\nassertion `left == right` failed\n"
+            + &side("  left", "1.0")
+            + &side(" right", "99.0")
+            + "\n"
+            + &said(120);
+        let short = summary(&log, 2500);
+        has(
+            &short,
+            &[
+                "assertion `left == right` failed",
+                "    last: 1.0,",
+                " right: Pose {",
+                "    last: 99.0,",
+            ],
+        );
     }
 
     #[test]

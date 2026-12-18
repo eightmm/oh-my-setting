@@ -2,10 +2,10 @@
 // Whatever watches or blocks the call of `bash` therefore sees these commands
 // too, but not their output. Long output of any bash call is shortened by the
 // core before it enters the context.
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import {
 	type BashOperations,
 	type BashToolDetails,
@@ -21,6 +21,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
+import { clean } from "./format.ts";
 import type { Run } from "./protocol.ts";
 
 /** Shorter output is not worth a second look. */
@@ -58,11 +59,16 @@ function keep(text: string): string {
 	return path;
 }
 
+const inside = (dir: string, path: string): boolean => {
+	const rel = relative(dir, path);
+	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+};
+
 /**
  * Without a core Pi's `bash` stays as it is. `started` hears of each new job and
- * whether its success should go on by itself.
+ * whether its success should go on by itself; `running` lists the jobs that still run.
  */
-export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Run, wake: boolean) => void): void {
+export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Run, wake: boolean) => void, running: () => Run[] = () => []): void {
 	pi.on("session_shutdown", (event) => {
 		if (event.reason !== "quit" || !shelf[OUTPUTS]) return;
 		rmSync(shelf[OUTPUTS].dir, { recursive: true, force: true });
@@ -71,6 +77,31 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 	if (!core) return;
 
 	let [builtin, ours] = [false, false];
+	/** The job a call of bash started, so that it is not told of itself. */
+	const own = new Map<string, string>();
+	/** Jobs whose tree the model was told it changes; once each. */
+	const told = new Set<string>();
+
+	/** A test that runs while its files change tests neither version; the model did not notice that on its own. */
+	function overlap(event: ToolResultEvent, ctx: ExtensionContext): string | undefined {
+		if (event.isError) return undefined;
+		const input = event.input as { path?: unknown; background?: unknown };
+		let here = ctx.cwd;
+		try {
+			here = realpathSync(here);
+		} catch {
+			// As Pi has it, then.
+		}
+		const edits = (event.toolName === "edit" || event.toolName === "write") && typeof input.path === "string";
+		const where = edits ? resolve(here, String(input.path).replace(/^@/, "").replace(/^~(?=\/)/, homedir())) : here;
+		if (!edits && !(event.toolName === "bash" && input.background === true)) return undefined;
+		const mine = own.get(event.toolCallId);
+		own.delete(event.toolCallId);
+		const hit = running().filter((job) => job.id !== mine && !told.has(job.id) && (inside(job.cwd, where) || (!edits && inside(where, job.cwd))));
+		for (const job of hit) told.add(job.id);
+		const what = (job: Run) => clean(job.name ?? job.task).replace(/\s+/g, " ").slice(0, 60);
+		return hit.map((job) => `[job ${job.id} (${what(job)}) is still running in this tree; its result may not reflect these edits]`).join("\n") || undefined;
+	}
 	const ask = () => pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo.source === "builtin" && pi.getActiveTools().includes("bash");
 
 	const extend = async (ctx: ExtensionContext): Promise<void> => {
@@ -119,6 +150,7 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 						...(timeout ? { timeout_secs: Math.ceil(timeout) } : {}),
 						...(record_workspace ? { record_workspace: true } : {}),
 					});
+					own.set(id, run.id);
 					started(run, wake ?? false);
 					const then = wake ? "you go on then" : "only a failure starts a new turn";
 					text = `Started in the background: ${run.id}. Do not poll; its end arrives as a message (${then}).`;
@@ -145,9 +177,11 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 
 	pi.on("tool_result", async (event, ctx) => {
 		// A script that calls bash decides itself what the model sees.
-		if (!builtin || event.parentToolCallId) return undefined;
-		const [short, hint] = await Promise.all([within(PATIENCE, shorten(event, core)), within(HINT, ours ? checks(event, ctx, core) : undefined)]);
-		return hint ? { ...short, content: [...(short?.content ?? event.content), { type: "text", text: hint }] } : short;
+		if (event.parentToolCallId) return undefined;
+		const busy = overlap(event, ctx);
+		const [short, hint] = builtin ? await Promise.all([within(PATIENCE, shorten(event, core)), within(HINT, ours ? checks(event, ctx, core) : undefined)]) : [];
+		const notes = [hint, busy].filter((note) => note !== undefined);
+		return notes.length ? { ...short, content: [...(short?.content ?? event.content), ...notes.map((text) => ({ type: "text" as const, text }))] } : short;
 	});
 }
 
