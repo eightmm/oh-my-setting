@@ -5,7 +5,6 @@
 //! their patches put together only where they fit.
 use super::{Manager, Member, Notice, lock};
 use crate::{
-    config::OnExhausted,
     provider, served,
     types::*,
     workspace::{self, Base},
@@ -53,6 +52,8 @@ pub enum PartState {
     /// A part it needs did not succeed, or their changes do not fit together.
     Blocked,
     Cancelled,
+    /// The core that drove it ended before it did.
+    Interrupted,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,13 +75,23 @@ pub struct Part {
     pub outside: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Omitted {
+    pub part: String,
+    pub why: String,
+}
+
 /// The parts' patches put together, or why they cannot be.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Combined {
-    /// All of them as one patch, only if every part's fits.
+    /// The patches of the parts it holds as one, only if all of them fit.
     pub patch: Option<String>,
     /// The parts whose patches it holds.
     pub parts: Vec<String>,
+    /// Parts it leaves out, each with why: never silently partial.
+    pub omitted: Vec<Omitted>,
+    /// Parts that succeeded without changing a file.
+    pub unchanged: Vec<String>,
     /// What keeps them from being applied together.
     pub conflicts: Vec<String>,
     pub notes: Vec<String>,
@@ -149,14 +160,15 @@ pub struct Task {
     pub after: Vec<usize>,
 }
 
-/// Failures that say nothing about a part's task, so it is tried once more.
-fn worth_retry(kind: FailureKind, stop_on_quota: bool) -> bool {
+/// Failures that say nothing about a part's task, so it is tried once more at
+/// once. A limit is not among them: routing already tried the other accounts, and
+/// a second try right away would meet the same limit.
+fn worth_retry(kind: FailureKind) -> bool {
     use FailureKind::*;
-    match kind {
-        RateLimited | TransportError | ProviderCrashed | MalformedOutput | Interrupted => true,
-        QuotaExhausted => !stop_on_quota,
-        _ => false,
-    }
+    matches!(
+        kind,
+        TransportError | ProviderCrashed | MalformedOutput | Interrupted
+    )
 }
 
 /// The parts in an order where each comes after those it needs; why not, if
@@ -261,11 +273,19 @@ fn place(text: &str) -> Option<String> {
     if let Some(found) = super::PLACE.find(text) {
         return Some(found.as_str().to_string());
     }
+    // Else a path as the text begins: with a folder, or a file with an extension.
     let word = text
         .split_whitespace()
         .next()?
-        .trim_matches(|c: char| "`*:,".contains(c));
-    (word.contains('/') || word.contains('.') && word.len() > 2).then(|| word.to_string())
+        .trim_matches(|c: char| "`*,:'\"()".contains(c));
+    let file = word.split(':').next().unwrap_or(word);
+    let extension = file.rsplit_once('.').is_some_and(|(name, ext)| {
+        !name.is_empty()
+            && (1..=6).contains(&ext.len())
+            && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    });
+    let pathlike = file.contains('/') && file.len() > 1 || extension;
+    (word.len() <= 120 && pathlike).then(|| word.to_string())
 }
 
 /// What sets the answers apart, from their structure: the findings each names
@@ -427,6 +447,13 @@ impl Manager {
                 "a group starts new runs; follow up on one of its runs instead",
             ));
         }
+        // A yes to pay is given for one run of one account, never for a group.
+        if req.paid.is_some() || req.standing.is_some() {
+            return Err(Failure::new(
+                FailureKind::BillingBlocked,
+                "a group runs no paid account; ask it alone, where the user can agree to pay",
+            ));
+        }
         let cwd = std::fs::canonicalize(&req.cwd)
             .ok()
             .filter(|p| p.is_dir())
@@ -507,10 +534,10 @@ impl Manager {
         let (stop, stopped) = watch::channel(false);
         lock(&self.groups).insert(id.clone(), stop);
         tokio::spawn(async move { me.answers(group, stopped).await });
-        self.group(&id)
+        self.group(&id).await
     }
 
-    async fn answers(self: Arc<Self>, mut group: Group, _stopped: watch::Receiver<bool>) {
+    async fn answers(self: Arc<Self>, mut group: Group, stopped: watch::Receiver<bool>) {
         let ids: Vec<_> = group
             .parts
             .iter()
@@ -518,19 +545,10 @@ impl Manager {
             .collect();
         // Cancelling the group cancels each run, so waiting for them is enough.
         super::together(ids.iter().map(|id| self.wait(id))).await;
-        let mut cancelled = false;
-        for part in &mut group.parts {
-            let Some(run) = part.runs.last().and_then(|id| self.get(id).ok()) else {
-                continue;
-            };
-            part.state = match run.status {
-                RunStatus::Succeeded => PartState::Succeeded,
-                RunStatus::Cancelled => PartState::Cancelled,
-                _ => PartState::Failed,
-            };
-            cancelled |= run.status == RunStatus::Cancelled;
-            part.error = run.error;
-        }
+        settle(&mut group.parts, |id| self.get(id).ok());
+        // Only a cancel of the group ends it cancelled; one of its runs is its own.
+        let cancelled =
+            *stopped.borrow() || self.store.group_dir(&group.id).join("cancel").exists();
         self.end_group(group, cancelled).await;
     }
 
@@ -546,7 +564,7 @@ impl Manager {
         }
         lock(&self.groups).remove(&group.id);
         self.store.prune_groups(self.cfg.limits.keep_runs);
-        if let (Some(tx), Ok(report)) = (&self.notices, self.group(&group.id)) {
+        if let (Some(tx), Ok(report)) = (&self.notices, self.group(&group.id).await) {
             let _ = tx
                 .send(Notice::GroupFinished {
                     report: Box::new(report),
@@ -664,7 +682,7 @@ impl Manager {
         let (stop, stopped) = watch::channel(false);
         lock(&self.groups).insert(id.clone(), stop);
         tokio::spawn(async move { me.drive_batch(group, req, order, stopped).await });
-        self.group(&id)
+        self.group(&id).await
     }
 
     async fn drive_batch(
@@ -675,7 +693,6 @@ impl Manager {
         mut stopped: watch::Receiver<bool>,
     ) {
         let (done, mut ended) = mpsc::channel::<usize>(MAX_PARTS * 2);
-        let stop_on_quota = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
         let mut cancelled = false;
         loop {
             cancelled |=
@@ -725,10 +742,16 @@ impl Manager {
                 _ = tokio::time::sleep(Duration::from_secs(1)) => None,
             };
             let Some(at) = at else { continue };
-            let Some(run) = group.parts[at].runs.last().and_then(|id| self.get(id).ok()) else {
-                continue;
-            };
             let part = &mut group.parts[at];
+            let run = match part.runs.last().map(|id| self.get(id)) {
+                Some(Ok(run)) => run,
+                Some(Err(e)) => {
+                    part.state = PartState::Failed;
+                    part.error = Some(e);
+                    continue;
+                }
+                None => continue,
+            };
             if run.status == RunStatus::Succeeded {
                 part.state = PartState::Succeeded;
                 part.outside = paths(&run.changed_files)
@@ -742,7 +765,7 @@ impl Manager {
                 && part.runs.len() < 2
                 && run.changed_files.is_empty()
                 && run.kept.is_none()
-                && worth_retry(kind, stop_on_quota);
+                && worth_retry(kind);
             part.error = run.error;
             part.state = match run.status {
                 _ if again => PartState::Waiting,
@@ -851,42 +874,48 @@ impl Manager {
     }
 
     /// Puts the patches of the parts that succeeded on the batch's files, in the
-    /// order of their needs. Only if every one fits is there a patch of all.
+    /// order of their needs. A part that did not succeed, strayed out of its
+    /// scope or builds on one left out is left out by name; a patch of the rest
+    /// is there only if every one of them fits.
     async fn combine(&self, group: &Group, order: &[usize]) -> Combined {
         let mut out = Combined::default();
         let (Some(base), Some(root)) = (&group.base, &group.root) else {
             return out;
         };
         let mut taken: Vec<(usize, PathBuf, BTreeSet<String>)> = Vec::new();
+        let mut left: Vec<usize> = Vec::new();
         for &at in order {
             let part = &group.parts[at];
-            match part.state {
-                PartState::Succeeded => {}
-                PartState::Failed | PartState::Blocked | PartState::Cancelled => {
-                    out.notes.push(
-                        format!("part {} is not in it: {:?}", part.label, part.state)
-                            .to_lowercase(),
-                    );
-                    continue;
-                }
-                _ => continue,
-            }
-            let Some(run) = part.runs.last().and_then(|id| self.get(id).ok()) else {
-                continue;
-            };
-            if !part.outside.is_empty() {
-                out.conflicts.push(format!(
-                    "part {} changed files outside its scope: {}",
-                    part.label,
+            let why = if part.state != PartState::Succeeded {
+                Some(format!("{:?}", part.state).to_lowercase())
+            } else if let Some(b) = left.iter().find(|b| needs(&group.parts, at, **b)) {
+                Some(format!("builds on part {}", group.parts[*b].label))
+            } else if !part.outside.is_empty() {
+                Some(format!(
+                    "changed files outside its scope: {}",
                     listed(&part.outside)
-                ));
-                continue;
-            }
-            match run.patch {
-                Some(patch) => taken.push((at, PathBuf::from(patch), paths(&run.changed_files))),
-                None => out
-                    .notes
-                    .push(format!("part {} changed no file", part.label)),
+                ))
+            } else {
+                match part.runs.last().map(|id| self.get(id)) {
+                    Some(Ok(run)) => {
+                        match run.patch {
+                            Some(patch) => {
+                                taken.push((at, PathBuf::from(patch), paths(&run.changed_files)))
+                            }
+                            None => out.unchanged.push(part.label.clone()),
+                        }
+                        None
+                    }
+                    Some(Err(e)) => Some(format!("its run cannot be read: {}", e.message)),
+                    None => Some("it has no run".into()),
+                }
+            };
+            if let Some(why) = why {
+                out.omitted.push(Omitted {
+                    part: part.label.clone(),
+                    why,
+                });
+                left.push(at);
             }
         }
         let refs: Vec<&Path> = taken.iter().map(|(_, p, _)| p.as_path()).collect();
@@ -947,13 +976,28 @@ impl Manager {
 
     /// A group with its runs as they are now, and for answers their comparison
     /// once all have ended.
-    pub fn group(&self, id: &str) -> Result<Report> {
+    pub async fn group(&self, id: &str) -> Result<Report> {
         let mut group = self.load_group(id)?;
         let driven = lock(&self.groups).contains_key(id);
         if group.status == GroupStatus::Running
             && !driven
             && !group.owner.as_ref().is_some_and(crate::process::is_alive)
         {
+            // Its runs were settled on their own; what finished still counts.
+            settle(&mut group.parts, |id| self.get(id).ok());
+            if group.kind == GroupKind::Batch {
+                let tasks: Vec<Task> = group
+                    .parts
+                    .iter()
+                    .map(|p| Task {
+                        task: String::new(),
+                        scope: Vec::new(),
+                        after: p.after.clone(),
+                    })
+                    .collect();
+                let order = order(&tasks)?;
+                group.combined = Some(self.combine(&group, &order).await);
+            }
             group.status = GroupStatus::Interrupted;
             group.finished_at = Some(crate::now());
             self.save_group(&group)?;
@@ -979,7 +1023,7 @@ impl Manager {
     /// Waits until the group has ended.
     pub async fn wait_group(&self, id: &str) -> Result<Report> {
         loop {
-            let report = self.group(id)?;
+            let report = self.group(id).await?;
             if report.group.status != GroupStatus::Running {
                 return Ok(report);
             }
@@ -988,7 +1032,7 @@ impl Manager {
     }
 
     /// Stops what still runs of a group, also one driven by another core.
-    pub fn cancel_group(&self, id: &str) -> Result<Report> {
+    pub async fn cancel_group(&self, id: &str) -> Result<Report> {
         let group = self.load_group(id)?;
         if group.status == GroupStatus::Running {
             std::fs::write(self.store.group_dir(id).join("cancel"), "")?;
@@ -999,14 +1043,14 @@ impl Manager {
                 let _ = self.cancel(run);
             }
         }
-        self.group(id)
+        self.group(id).await
     }
 
     /// The step behind a batch's combined patch, for `history`.
     pub(crate) fn combined(&self, id: &str) -> Result<(String, String, PathBuf)> {
         let group = self.load_group(id)?;
         let combined = group.combined.clone().unwrap_or_default();
-        let (Some(base), Some(patch)) = (group.base, combined.patch) else {
+        let (Some(base), Some(patch)) = (group.base, combined.patch.clone()) else {
             let why = match (group.status, combined.conflicts.is_empty()) {
                 (GroupStatus::Running, _) => "it is still at work".to_string(),
                 (_, false) => format!(
@@ -1019,34 +1063,61 @@ impl Manager {
                 "group {id} has no combined patch: {why}"
             )));
         };
-        // Never silently partial: the change's label names what it leaves out.
-        let label = format!("{} ({})", group.task, holds(&group.parts, &combined.parts));
+        // Never silently partial: the change's label names first what it leaves out.
+        let label = format!("{}: {}", holds(&combined, group.parts.len()), group.task);
         Ok((label, base.commit, PathBuf::from(patch)))
     }
 }
 
-/// Which parts a combined patch holds and, by name and why, which it leaves out.
-fn holds(parts: &[Part], taken: &[String]) -> String {
-    let out: Vec<String> = parts
+/// Which parts a combined patch holds and, by name and why, which it leaves out:
+/// "Parts 1, 2 of 4 (not 3: failed; no changes: 4)".
+fn holds(combined: &Combined, all: usize) -> String {
+    let mut text = match combined.parts.len() {
+        n if n == all => format!("All {all} parts"),
+        _ => format!("Parts {} of {all}", combined.parts.join(", ")),
+    };
+    let mut out: Vec<String> = combined
+        .omitted
         .iter()
-        .filter(|p| !taken.contains(&p.label))
-        .map(|p| match p.state {
-            PartState::Succeeded if !p.outside.is_empty() => {
-                format!("{} changed files outside its scope", p.label)
-            }
-            PartState::Succeeded => format!("{} changed no file", p.label),
-            state => format!("{} {}", p.label, format!("{state:?}").to_lowercase()),
-        })
+        .map(|o| format!("not {}: {}", o.part, o.why))
         .collect();
-    let all = parts.len();
-    if out.is_empty() {
-        return format!("all {all} parts");
+    if !combined.unchanged.is_empty() {
+        out.push(format!("no changes: {}", combined.unchanged.join(", ")));
     }
-    format!(
-        "parts {} of {all}; left out: part {}",
-        taken.join(", "),
-        out.join(", part ")
-    )
+    if !out.is_empty() {
+        text.push_str(&format!(" ({})", out.join("; ")));
+    }
+    text
+}
+
+/// The state of each part that has not ended, from its last run as it is now.
+fn settle(parts: &mut [Part], get: impl Fn(&str) -> Option<RunRecord>) {
+    for part in parts {
+        if !matches!(part.state, PartState::Waiting | PartState::Running) {
+            continue;
+        }
+        let Some(run) = part.runs.last().and_then(|id| get(id)) else {
+            part.state = PartState::Interrupted;
+            part.error = Some(Failure::new(
+                FailureKind::Interrupted,
+                "the core that drove its group ended before it started",
+            ));
+            continue;
+        };
+        part.state = match run.status {
+            RunStatus::Succeeded => PartState::Succeeded,
+            RunStatus::Cancelled => PartState::Cancelled,
+            RunStatus::Failed | RunStatus::TimedOut => PartState::Failed,
+            _ => PartState::Interrupted,
+        };
+        if part.state == PartState::Succeeded {
+            part.outside = paths(&run.changed_files)
+                .into_iter()
+                .filter(|p| !within(p, &part.scope))
+                .collect();
+        }
+        part.error = run.error;
+    }
 }
 
 #[cfg(test)]
@@ -1170,6 +1241,20 @@ mod tests {
             !all.contains("most") && !all.contains("majority") && !all.contains("2 of"),
             "{all}"
         );
+    }
+
+    #[test]
+    fn a_finding_without_a_line_is_placed_only_at_a_path() {
+        for (text, at) in [
+            ("src/lib.rs leaks the handle", Some("src/lib.rs")),
+            ("`Cargo.toml`: the edition is old", Some("Cargo.toml")),
+            ("Overall, it is fine.", None),
+            ("e.g. the second call", None),
+            ("Note: nothing else", None),
+        ] {
+            assert_eq!(place(text).as_deref(), at, "{text}");
+        }
+        assert_eq!(place(&format!("{}/x.rs is long", "a".repeat(130))), None);
     }
 
     #[test]

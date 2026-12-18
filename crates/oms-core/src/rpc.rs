@@ -562,9 +562,9 @@ impl Server {
             "agent.group" => {
                 let p: GroupAsk = parse(params)?;
                 report(&match (p.cancel, p.wait) {
-                    (true, _) => manager.cancel_group(&p.id)?,
+                    (true, _) => manager.cancel_group(&p.id).await?,
                     (_, true) => manager.wait_group(&p.id).await?,
-                    _ => manager.group(&p.id)?,
+                    _ => manager.group(&p.id).await?,
                 })
             }
             "job.start" => {

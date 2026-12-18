@@ -258,11 +258,11 @@ export function group({ group: g, runs, comparison }: GroupReport): string {
 	return clean(out.join("\n"));
 }
 
-/** Which parts a batch's combined patch holds, and every one it leaves out, with why. */
+/** Which parts a batch's combined patch holds and, by name and why, every one it leaves out. */
 export function holds(g: GroupReport["group"]): string {
-	const taken = g.combined?.parts ?? [];
-	const why = (p: GroupReport["group"]["parts"][number]) =>
-		p.state !== "succeeded" ? p.state : p.outside.length ? "changed files outside its scope" : "changed no file";
-	const out = g.parts.filter((p) => !taken.includes(p.label)).map((p) => `part ${p.label} (${why(p)})`);
-	return out.length ? `Parts ${taken.join(", ")} of ${g.parts.length}, without ${out.join(", ")},` : `All ${g.parts.length} parts`;
+	const c = g.combined;
+	const taken = c?.parts ?? [];
+	const all = g.parts.length;
+	const out = [...(c?.omitted ?? []).map((o) => `not ${o.part}: ${o.why}`), ...(c?.unchanged.length ? [`no changes: ${c.unchanged.join(", ")}`] : [])];
+	return (taken.length === all ? `All ${all} parts` : `Parts ${taken.join(", ")} of ${all}`) + (out.length ? ` (${out.join("; ")})` : "");
 }

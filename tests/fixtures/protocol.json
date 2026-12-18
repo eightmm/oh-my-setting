@@ -55,6 +55,10 @@
     "base", "combined", "created_at", "cwd", "finished_at", "id", "kind", "main_provider", "notes", "parts", "root",
     "session", "status", "task"
   ],
+  "group_part": ["after", "error", "label", "outside", "runs", "scope", "state", "task"],
+  "group_combined": ["conflicts", "notes", "omitted", "parts", "patch", "unchanged"],
+  "group_comparison": ["answers", "differences", "notes"],
+  "group_answer": ["evidence", "label", "model", "run", "same_model_as", "same_vendor_as_caller", "tools"],
   "provider": [
     "account", "auth", "auth_method", "billing", "capabilities", "checked_at", "id", "models", "models_source", "notes",
     "plan", "program", "provider", "quota", "sandbox", "state", "transport", "vendor", "version"

@@ -128,12 +128,12 @@ export interface Group {
 		scope: string[];
 		after: number[];
 		runs: string[];
-		state: "waiting" | "running" | "succeeded" | "failed" | "blocked" | "cancelled";
+		state: "waiting" | "running" | "succeeded" | "failed" | "blocked" | "cancelled" | "interrupted";
 		error: Failure | null;
 		outside: string[];
 	}[];
-	/** A batch's parts put together: `patch` only when all fit. */
-	combined: { patch: string | null; parts: string[]; conflicts: string[]; notes: string[] } | null;
+	/** A batch's parts put together: `patch` when those that changed files fit, naming every part left out. */
+	combined: { patch: string | null; parts: string[]; omitted: { part: string; why: string }[]; unchanged: string[]; conflicts: string[]; notes: string[] } | null;
 	notes: string[];
 }
 

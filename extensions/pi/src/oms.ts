@@ -536,6 +536,10 @@ export default function oms(pi: ExtensionAPI): void {
 			...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 		};
 		if (action === "independent" && !task && !review) throw new Error("independent needs task: the question each account answers.");
+		const given = { accounts: named, review, base: since, parts, provider };
+		const other = action === "independent" ? ["parts", "provider"] : ["accounts", "review", "base"];
+		const stray = other.filter((key) => given[key as keyof typeof given] !== undefined);
+		if (stray.length) throw new Error(`${action} takes no ${stray.join(", ")}.`);
 		const started =
 			action === "independent"
 				? await core.call("agent.independent", { request: { ...request, action: review ? "review" : "ask", base: since }, accounts: named ?? [] })

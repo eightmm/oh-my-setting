@@ -96,6 +96,8 @@ run("independent answers come back labelled, with where they differ and no vote"
 	assert.match(text, /^\[g\w+ · independent · 2 answers · done\]\n\nAnswer of codex\n\[r\w+ · ask · codex [^]*\n\nAnswer of claude\n\[r\w+ · ask · claude /);
 	assert.match(text, /Where they differ, by the places their findings name \(no vote; weigh the evidence\):\n- a\.txt:1: severity differs, codex \(high\), claude \(low\)\n- b\.txt:3: named by claude \(high\); not by codex\n/);
 	assert.equal(r.messages.length, 0, "the members send no messages of their own");
+	await assert.rejects(r.tool("oms_team", { action: "independent", task: "x", accounts: ["codex", "claude"], parts: [{ task: "y" }] }), /independent takes no parts/);
+	await assert.rejects(r.tool("oms_team", { action: "batch", accounts: ["codex"], base: "main", parts: [{ task: "y" }, { task: "z" }] }), /batch takes no accounts, base/);
 });
 
 run("a background batch arrives as one message and its parts go in together, naming any left out", async (r) => {
@@ -108,12 +110,12 @@ run("a background batch arrives as one message and its parts go in together, nam
 	await r.tool("oms_status", {});
 	assert.equal(r.messages.length, 1);
 	const told = r.messages[0]?.message.content;
-	assert.match(told, new RegExp(`Part 1: succeeded\n[^]*Part 2: failed, tried 2 times\n[^]*Part 3: succeeded\n[^]*Parts 1, 3 of 3, without part 2 \\(failed\\), fit together: oms_changes apply ${id} adopts them at once`));
+	assert.match(told, new RegExp(`Part 1: succeeded\n[^]*Part 2: failed, tried 2 times\n[^]*Part 3: succeeded\n[^]*Parts 1, 3 of 3 \\(not 2: failed\\) fit together: oms_changes apply ${id} adopts them at once`));
 	assert.equal(existsSync(join(r.repo, "x")), false, "nothing is applied before it is asked for");
-	assert.match(body(await r.tool("oms_changes", { id })), /^Parts 1, 3 of 3, without part 2 \(failed\), are in this patch\.\n[^]*apply would fit/);
-	assert.match(body(await r.tool("oms_changes", { id, action: "apply" })), /^Parts 1, 3 of 3, without part 2 \(failed\), are in this patch\.\nApplied/);
+	assert.match(body(await r.tool("oms_changes", { id })), /^Parts 1, 3 of 3 \(not 2: failed\) are in this patch\.\n[^]*apply would fit/);
+	assert.match(body(await r.tool("oms_changes", { id, action: "apply" })), /^Parts 1, 3 of 3 \(not 2: failed\) are in this patch\.\nApplied/);
 	assert.ok(existsSync(join(r.repo, "x")) && existsSync(join(r.repo, "y")));
-	assert.match(body(await r.tool("oms_changes", {})), /left out: part 2 failed/);
+	assert.match(body(await r.tool("oms_changes", {})), /Parts 1, 3 of 3 \(not 2: failed\): /);
 	assert.match(body(await r.tool("oms_team", { action: "result", id })), /· done\]/);
 });
 

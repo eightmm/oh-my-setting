@@ -1307,5 +1307,31 @@ fn a_group_keeps_the_billing_rules_of_each_run() {
         );
     }
     assert_eq!(done["group"]["combined"]["patch"], Value::Null);
+    // A yes to pay is for one run alone: a group that brings one is refused whole.
+    let mut paid = json!({"action": "ask", "task": "x", "cwd": rig.repo, "paid": "codex"});
+    let accounts = json!(["codex", "claude"]);
+    let mut standing = write.clone();
+    standing["paid"] = json!("codex");
+    standing["standing"] = json!({});
+    for (method, params) in [
+        (
+            "agent.independent",
+            json!({"request": paid.clone(), "accounts": accounts}),
+        ),
+        ("agent.batch", json!({"request": standing, "tasks": tasks})),
+    ] {
+        let refused = c.call(method, params).unwrap_err();
+        assert_eq!(
+            refused["data"]["kind"], "billing_blocked",
+            "{method}: {refused}"
+        );
+    }
+    paid.as_object_mut().unwrap().remove("paid");
+    paid["standing"] = json!({});
+    let refused = c.call(
+        "agent.independent",
+        json!({"request": paid, "accounts": ["agy", "claude"]}),
+    );
+    assert_eq!(refused.unwrap_err()["data"]["kind"], "billing_blocked");
     assert_eq!(rig.model_calls().len(), 1, "only agy answered");
 }
