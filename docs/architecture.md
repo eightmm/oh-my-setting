@@ -549,7 +549,7 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 4, since the extension uses methods that cores of protocol 3 lack), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 5, since the extension uses the group methods that cores of protocol 4 lack), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 
@@ -600,8 +600,7 @@ either. Runs already started go on.
 Notifications: `agent.started` (one per attempt), `agent.progress` (with the
 run's `status` and `seq`) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
-core is only in the list), and `agent.group_finished` with what `agent.group` returns. The group methods came within
-protocol 4, before any core of it was released. At most 64 requests are open at once; more are
+core is only in the list), and `agent.group_finished` with what `agent.group` returns. At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;
 replies and results are not. `tests/fixtures/protocol.json` is the contract that
 Rust and TypeScript tests both check.
