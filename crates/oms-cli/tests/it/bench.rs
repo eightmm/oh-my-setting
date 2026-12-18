@@ -1,6 +1,6 @@
 //! `bench`: a number, the code that gave it, and the earlier numbers.
 use crate::rig::Rig;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
@@ -70,7 +70,8 @@ fn a_number_is_recorded_with_its_code_and_compared_with_the_earlier_ones() {
     // Other conditions give no verdict; a failure or a missing number gives no value.
     let other = run(&["echo rate: 1"]);
     assert!(
-        err(&other).contains("not comparable with 90 at ") && err(&other).contains("other command"),
+        err(&other).contains("incomparable against 90 at ")
+            && err(&other).contains("other command"),
         "{other:?}"
     );
     let failed = run(&["echo rate: 5; exit 3"]);
@@ -202,6 +203,8 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/ssh.sh");
     symlink(fs::canonicalize(fake).unwrap(), rig.home.join("bin/ssh")).unwrap();
     rig.config("[machines.lab]\nhost = \"lab.invalid\"");
+    // A private file stays here, and the code is the same without it.
+    fs::write(rig.repo.join(".env"), "A=1\n").unwrap();
     let command = "echo loss: $(cat ~/val) epochs";
     let mut ids = Vec::new();
     for value in ["0.5", "0.4"] {
@@ -214,14 +217,22 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     let go = |id: &str| bench(&rig, &["fit", "--metric", "loss", "--lower", "--from", id]);
     let first = go(&ids[0]);
     assert!(
-        first.status.success() && err(&first).contains("[fit 0.5 at "),
+        first.status.success()
+            && err(&first).contains("[fit 0.5 at ")
+            && !err(&first).contains("not on the files here now"),
         "{first:?}"
     );
+    // The same code twice: repeats, not a change.
     let second = go(&ids[1]);
     assert!(
-        err(&second).contains("20.0% better than the last (0.5 at "),
+        err(&second).contains(": this code: n=2, mean 0.45, median 0.45, min 0.4, max 0.5, sd "),
         "{second:?}"
     );
+    // One run read again is still one run.
+    go(&ids[1]);
+    let again = go(&ids[1]);
+    assert!(err(&again).contains(": this code: n=2, "), "{again:?}");
+    assert_eq!(records(&rig, "fit").len(), 2);
     let last = &records(&rig, "fit")[1];
     assert_eq!(
         (
@@ -232,12 +243,195 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         (Some("lab"), Some(0), Value::Null)
     );
     assert!(
-        last["computer"].is_string() && last["commit"].is_string(),
+        last["computer"].is_string() && last["commit"].is_string() && last["workspace"].is_string(),
         "{last}"
     );
+    assert!(out(&bench(&rig, &["fit"])).contains("(the files here now)"));
+    // A file here may be any run's: of a run elsewhere only its conditions count.
+    let file = rig.home.join("fetched.json");
+    fs::write(&file, r#"{"loss": 0.1, "dataset": {"name": "casf"}}"#).unwrap();
+    let path = file.to_str().unwrap();
+    let words = [
+        "fit", "--metric", "loss", "--lower", "--from", &ids[1], "--meta", path,
+    ];
+    assert!(bench(&rig, &words).status.success());
+    let last = &records(&rig, "fit")[1];
+    assert_eq!(
+        (&last["value"], &last["conditions"]["dataset"]),
+        (&json!(0.4), &json!("casf"))
+    );
+    // One run read into another benchmark leaves this one's reading alone.
+    let other = bench(&rig, &["epochs", "--metric", "loss", "--from", &ids[1]]);
+    assert!(other.status.success(), "{other:?}");
+    assert_eq!(
+        (records(&rig, "fit").len(), records(&rig, "epochs").len()),
+        (2, 1)
+    );
+    // A reading again that fails keeps the one with a value.
+    let words = [
+        "fit",
+        "--metric",
+        "loss",
+        "--lower",
+        "--from",
+        &ids[1],
+        "--meta",
+        "/nonexistent.json",
+    ];
+    let failed = bench(&rig, &words);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(
+        err(&failed).contains(&format!(
+            "the earlier reading of {} has a value and stays",
+            ids[1]
+        )),
+        "{failed:?}"
+    );
+    let kept: Vec<_> = records(&rig, "fit")
+        .iter()
+        .map(|r| r["value"].clone())
+        .collect();
+    assert_eq!(kept, [json!(0.5), json!(0.4)]);
+    // Once the code here changes, an old run's number is not the current code's.
+    fs::write(rig.repo.join("a.txt"), "changed\n").unwrap();
+    let old = go(&ids[0]);
+    assert!(
+        err(&old).contains("not on the files here now: its number is not the current code's"),
+        "{old:?}"
+    );
+    assert!(!out(&bench(&rig, &["fit"])).contains("(the files here now)"));
     let unknown = go("mnothing");
     assert!(
         err(&unknown).contains("no command `mnothing` was started"),
         "{unknown:?}"
+    );
+}
+
+#[test]
+fn conditions_from_flags_and_a_results_file_decide_what_compares() {
+    let rig = Rig::new();
+    let file = rig.home.join("results.json");
+    let path = file.to_str().unwrap();
+    let source = rig.home.join("source.json");
+    let run = format!("cp {} {path}", source.display());
+    // Each run is of other code, which writes what it is given.
+    let quality = |extra: &[&str], json: &str| {
+        fs::write(&source, json).unwrap();
+        fs::write(rig.repo.join("a.txt"), json).unwrap();
+        let words = [
+            &[
+                "acc", "--metric", "auc", "--kind", "quality", "--meta", path,
+            ],
+            extra,
+            &["--", &run],
+        ];
+        bench(&rig, &words.concat())
+    };
+    let data = r#""dataset": {"name": "casf", "version": "2016", "split": "test"}, "configuration": {"evaluation_budget": 100}"#;
+    let first = quality(
+        &["--set", "gpu_model=A100"],
+        &format!("{{{data}, \"metrics\": {{\"auc\": 0.8}}}}"),
+    );
+    assert!(
+        first.status.success() && err(&first).contains("[acc 0.8 at "),
+        "{first:?}"
+    );
+    let kept = &records(&rig, "acc")[0];
+    assert_eq!(
+        (
+            &kept["kind"],
+            &kept["conditions"]["split"],
+            &kept["conditions"]["gpu_model"],
+            &kept["repository"]
+        ),
+        (
+            &Value::from("quality"),
+            &Value::from("test"),
+            &Value::from("A100"),
+            &Value::from("repo")
+        ),
+        "{kept}"
+    );
+    // Another GPU does not change what an accuracy means.
+    let other_gpu = quality(
+        &["--set", "gpu_model=H100"],
+        &format!("{{{data}, \"auc\": 0.9}}"),
+    );
+    assert!(
+        err(&other_gpu).contains("12.5% better than the last (0.8 at "),
+        "{other_gpu:?}"
+    );
+    assert!(err(&other_gpu).contains("[comparable]\n"), "{other_gpu:?}");
+    // Another dataset, or a budget nobody wrote down, does.
+    let other = data.replace("casf", "pdbbind");
+    let text = err(&quality(&[], &format!("{{{other}, \"auc\": 0.95}}")));
+    assert!(
+        text.contains("incomparable against 0.9 at ") && text.contains("other dataset (casf)"),
+        "{text}"
+    );
+    let unknown = data.replace(r#", "configuration": {"evaluation_budget": 100}"#, "");
+    let text = err(&quality(&[], &format!("{{{unknown}, \"auc\": 0.95}}")));
+    assert!(
+        text.contains("unknown against") && text.contains("evaluation_budget unknown for this run"),
+        "{text}"
+    );
+
+    // Incomplete or not finite: no value, exit 1, and why.
+    for (json, why) in [
+        (r#"{"auc": 0.9"#, "ends too early: the output is incomplete"),
+        (r#"{"auc": NaN}"#, "has auc = NaN, not a finite number"),
+        (r#"{"auc": "Infinity"}"#, "not a finite number"),
+    ] {
+        let bad = quality(&[], json);
+        assert_eq!(bad.status.code(), Some(1), "{bad:?}");
+        assert!(
+            err(&bad).contains(why) && err(&bad).contains("no value recorded"),
+            "{bad:?}"
+        );
+    }
+    // NaN elsewhere in the file is no matter, and a metric at the top named like a
+    // condition is no condition.
+    let fine = quality(
+        &[],
+        &format!("{{{data}, \"curve\": [NaN, 1], \"precision\": 0.83, \"auc\": 0.97}}"),
+    );
+    assert!(fine.status.success(), "{fine:?}");
+    let kept = records(&rig, "acc").pop().unwrap();
+    assert!(kept["conditions"].get("precision").is_none(), "{kept}");
+    let inf = bench(&rig, &["acc", "--metric", "auc", "--", "echo auc: inf"]);
+    assert!(
+        err(&inf).contains("auc is inf, not a finite number"),
+        "{inf:?}"
+    );
+    // A file this run did not write, even one written the moment before, gives
+    // neither a number nor conditions of this run.
+    for (json, command) in [
+        (r#"{"auc": 0.99}"#, "true"),
+        (r#"{"dataset": {"name": "old"}}"#, "echo auc: 0.5"),
+    ] {
+        fs::write(&file, json).unwrap();
+        let words = ["acc", "--metric", "auc", "--meta", path, "--", command];
+        let stale = bench(&rig, &words);
+        assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+        assert!(
+            err(&stale).contains("was not written by this run: neither its auc nor its conditions"),
+            "{stale:?}"
+        );
+        let kept = records(&rig, "acc").pop().unwrap();
+        assert!(kept["value"].is_null() && kept["conditions"].get("dataset").is_none());
+    }
+    let wrong = bench(
+        &rig,
+        &["acc", "--metric", "auc", "--set", "gpu", "--", "true"],
+    );
+    assert!(err(&wrong).contains("`gpu` is no KEY=VALUE"), "{wrong:?}");
+    let listed = out(&bench(&rig, &["acc"]));
+    assert!(
+        listed
+            .lines()
+            .next()
+            .unwrap()
+            .contains("quality dataset=casf "),
+        "{listed}"
     );
 }
