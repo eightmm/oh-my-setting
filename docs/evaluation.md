@@ -154,11 +154,15 @@ recall before asking again`) cost 7 characters, paid for by shorter wording of t
 (`node tests/context.ts`: 4,215). The lines it adds to `oms_memory`'s own description
 (no note for one task's instruction; propose keeping a correction made twice), 111
 characters, are read only once `tool_search` loads it.
+Saying that a review takes a follow-up (`review` in `id`) and `A...B` in `base` then added
+13 characters, about 3 tokens; the limit became 3,876, v2's 3,863 plus these 13, with 3,874
+used. Whatever else a pull request needs is in `oms-v2 ci --now`, which costs nothing until
+it is run.
 
 `oms_status about=all_models` (every model, where `models` shows the newest of each
 family) adds 13 characters to the schema; "pull request" written "PR" and "the context
-window" written "the context" in the same tool pay for them, so 3,857 are used under the
-same limit.
+window" written "the context" in the same tool pay for them and 4 more, so 3,870 are used
+under the same limit.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
