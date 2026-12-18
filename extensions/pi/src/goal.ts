@@ -2,7 +2,7 @@
 // model starts it with `oms_goal` when the user asks for such work; the core keeps it
 // and applies the limits. When a turn has settled this side checks it and goes on with
 // a message the user sees. The user stops it in words or in the Agent Hub.
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
@@ -81,10 +81,11 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	let queued: number | undefined;
 
 	const session = () => context?.sessionManager.getSessionId() ?? "";
-	/** Its schema costs every request: declared while a goal runs, or where nothing else can find it. */
+	/** Where `tool_search` finds it, it is declared only while a goal runs: its schema costs every request. */
 	const declare = () => {
+		if (!pi.getAllTools().some((tool) => tool.name === "tool_search")) return;
 		const tools = pi.getActiveTools();
-		const wanted = goal?.state === "active" || goal?.state === "paused" || !tools.includes("tool_search");
+		const wanted = goal?.state === "active" || goal?.state === "paused";
 		if (tools.includes(NAME) !== wanted) pi.setActiveTools(wanted ? [...tools, NAME] : tools.filter((name) => name !== NAME));
 	};
 	const show = (next: Goal | null | undefined, doing?: string) => {
@@ -230,12 +231,11 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		failure = message.stopReason === "error" ? (message.errorMessage ?? "an error") : undefined;
 	});
 
-	pi.registerTool({
+	const tool = defineTool({
 		name: NAME,
 		label: "OMS goal",
-		exposure: "deferred",
 		description:
-			"A goal OMS keeps you working on across turns, checking it after each, until it is met or a limit stops it. " +
+			"A persistent goal: OMS keeps you working on it across turns, checking it after each, until it is met or a limit stops it. " +
 			'Only when the user asks for many-turn work with a checkable end ("fix until the tests pass", "improve it for 12 hours", ' +
 			'"go on after the usage limit resets"), never for an ordinary request. Met needs evidence: a passing check, or every criterion ticked with evidence. ' +
 			"Pause or stop it when the user says so.",
@@ -282,8 +282,11 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			return { content: [{ type: "text", text: `${report(goal)}\n${next}` }], details: {} };
 		},
 	});
+	pi.registerTool({ ...tool, exposure: "deferred" });
 
 	return {
+		tool,
+		declare,
 		line: (): string | undefined => goal && describe(goal, note),
 
 		/** For the Agent Hub: pause or resume, and stop. */

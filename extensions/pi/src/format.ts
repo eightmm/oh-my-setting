@@ -82,7 +82,7 @@ export function facts(run: Run): string {
 		if (checked && !checked.passed) out.push("So it is not offered for applying; the user can still apply it in the Agent Hub (/oms).");
 		else if (run.root) {
 			out.push(
-				`To adopt it: oms_changes with id ${run.id} and apply, from ${run.root}.`,
+				`To adopt it: oms_changes with id ${run.id} and action apply, from ${run.root}.`,
 				"If it does not fit, nothing is changed; merge by hand from the patch.",
 			);
 		}
@@ -105,7 +105,7 @@ export function facts(run: Run): string {
 		if (run.log && !run.summary) out.push("It printed nothing.");
 		if (run.log) out.push(`Full output, with the same line numbers: ${run.log}`);
 		// The core was lost; the next one finds the log.
-		else if (!isLive(run)) out.push("What it printed until then: oms_result with its id.");
+		else if (!isLive(run)) out.push("What it printed until then: oms_agents result with its id.");
 	} else if (run.status === "succeeded" && !run.tools) out.push("It used no tool: it read no file and ran nothing.");
 	for (const note of run.route.filter((r) => /^(no diff|overlap: )/.test(r))) out.push(note);
 	return clean(out.join("\n"));

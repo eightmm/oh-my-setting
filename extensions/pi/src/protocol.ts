@@ -1,6 +1,6 @@
 // The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export type RunStatus =
 	| "queued"
@@ -13,6 +13,9 @@ export type RunStatus =
 export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
 export const PROFILES = ["fast", "balanced", "deep"] as const;
 export const VERDICTS = ["accepted", "partially_accepted", "rejected", "superseded"] as const;
+export type Verdict = (typeof VERDICTS)[number];
+/** What `oms_agents` does: start one of `ACTIONS`, or read or stop a run. */
+export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 
 export interface Failure {
 	kind: string;

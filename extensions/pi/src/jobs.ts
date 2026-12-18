@@ -221,7 +221,7 @@ export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContex
 }
 
 /** Nothing when it fails or takes too long: without the core the output stays as it is. */
-async function within<T>(ms: number, work: Promise<T> | undefined): Promise<T | undefined> {
+export async function within<T>(ms: number, work: Promise<T> | undefined): Promise<T | undefined> {
 	let timer: NodeJS.Timeout | undefined;
 	const patience = new Promise<undefined>((resolve) => {
 		timer = setTimeout(resolve, ms, undefined);
