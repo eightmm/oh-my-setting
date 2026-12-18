@@ -1,14 +1,13 @@
 // Keeps the HUD up to date. It listens to what happens anyway; limits come from
 // the core's cache and Git is read after something may have changed a file.
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import type { Component } from "@earendil-works/pi-tui";
+import { type Component, visibleWidth } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import { allowed, describe, inspect } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
 import { area, inTmux, Pane, place } from "./pane.ts";
 import { HUDS, isLive, type Machine, type Run, type Work } from "./protocol.ts";
 import { band, compact, lives, type View } from "./view.ts";
-import { visibleWidth } from "@earendil-works/pi-tui";
 
 export type HudMode = (typeof HUDS)[number];
 

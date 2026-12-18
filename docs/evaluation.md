@@ -76,14 +76,14 @@ Characters are those of the messages and tools as sent.
 |---|---|---|---|
 | A. Pi alone | 5,628 | 1,375 | |
 | B. Pi and OMS, before the cut | 12,205 | 3,009 | 1,634 |
-| B. Pi and OMS, now | 10,972 | 2,741 | 1,366 |
-| C. B and pi-lsp | 19,442 | 4,972 | pi-lsp: 2,231 |
-| D. B and pi-mobile | 10,972 | 2,741 | pi-mobile: none while `/remote` is off |
-| E. all | 19,442 | 4,972 | |
+| B. Pi and OMS, now | 10,999 | 2,748 | 1,373 |
+| C. B and pi-lsp | 19,469 | 4,979 | pi-lsp: 2,231 |
+| D. B and pi-mobile | 10,999 | 2,748 | pi-mobile: none while `/remote` is off |
+| E. all | 19,469 | 4,979 | |
 
 OMS's part, before and now, in tokens: rules in Pi's system prompt 277 and 148,
 `background`, `wake` and `record_workspace` of `bash` 93 and 76, `oms_delegate` 394 and
-353, `oms_status` 125 and 136 (it can now withdraw a paid approval), `oms_result` 193
+360, `oms_status` 125 and 136 (it can now withdraw a paid approval), `oms_result` 193
 and 161, `oms_cancel` 57, `oms_handoff` 288 and 270, `oms_changes` 200 and 161. The
 cut took out the tool list lines that repeated the descriptions, joined rules that said
 one thing twice, and shortened descriptions. These stayed: the paid-use, undo/apply and

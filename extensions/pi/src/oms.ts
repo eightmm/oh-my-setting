@@ -304,7 +304,7 @@ export default function oms(pi: ExtensionAPI): void {
 			action: choice(ACTIONS),
 			task: Type.String({ description: "Goal, paths, constraints, what to report" }),
 			provider: Type.Optional(
-				Type.String({ description: "Omit to let OMS choose. A paid account only if the user asked" }),
+				Type.String({ description: "Omit to let OMS choose; or an account from oms_status. A paid one only if the user asked" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
