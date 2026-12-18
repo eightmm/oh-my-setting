@@ -37,6 +37,8 @@ refute env PATH="$home/stub:$PATH" oms-v2 </dev/null >/dev/null 2>&1
 # Packages, with a stand-in npm: the user's own stay untouched, ours are recorded.
 ln -s "$root/tests/fake/npm.sh" "$home/.local/bin/npm"
 settings=$home/.pi/agent/settings.json owned=$home/.local/state/oms-v2/packages
+# By its path: a node wrapper may put the real npm first on Pi's PATH.
+node -e 'const f=process.argv[1],j=require(f);j.npmCommand=[process.argv[2]];require("fs").writeFileSync(f,JSON.stringify(j))' "$settings" "$home/.local/bin/npm"
 installs() { grep -c '^npm install' "$home/calls" || true; }
 pi install npm:mine@1.0.0 >/dev/null
 pi install npm:pi-mobile@0.3.0 >/dev/null
