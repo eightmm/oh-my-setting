@@ -92,6 +92,84 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
 }
 
 #[test]
+fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
+    let rig = Rig::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let limits = |used: u32, at: u64| {
+        format!(
+            r#"{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":{used},"windowDurationMins":300,"resetsAt":{at}}},"credits":{{"hasCredits":false}}}}}}}}"#
+        )
+    };
+    let mut c = rig.serve();
+    // A follow-up that its run's last tokens left without a plan: beyond a day it fails.
+    let first = c.run("look FAKE=gate", json!({"provider": "codex"}));
+    let late = c.run("and why?", json!({"continue_run": first}));
+    crate::rig::eventually("the first one is up", || rig.model_calls().len() == 1);
+    rig.put("codex.limits", &limits(100, now + 2 * 86400));
+    rig.put("open", "");
+    let late = c.wait(&late);
+    assert_eq!(late["error"]["kind"], "quota_exhausted");
+    assert!(
+        late["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("after the 24 h"),
+        "{late}"
+    );
+    // Within it the run waits, takes no place meanwhile, and the plan is read again.
+    fs::remove_file(rig.home.join("open")).unwrap();
+    rig.put("codex.limits", &limits(10, now + 3600));
+    let first = c.run("look again FAKE=gate", json!({"provider": "codex"}));
+    let next = c.run("and then?", json!({"continue_run": first}));
+    crate::rig::eventually("the second one is up", || rig.model_calls().len() == 2);
+    let soon = now + 3;
+    rig.put("codex.limits", &limits(100, soon));
+    rig.put("open", "");
+    let parked = c.until(|n| n["params"]["id"] == next && !n["params"]["resume_at"].is_null());
+    assert_eq!(
+        (
+            &parked["params"]["resume_at"],
+            &parked["params"]["activity"]
+        ),
+        (&json!(soon), &json!("waiting for reset"))
+    );
+    assert_eq!(
+        c.finish("meanwhile", json!({"provider": "claude"}))["status"],
+        "succeeded"
+    );
+    // A goal paused on the plan behind Pi's own model waits for the same reset.
+    let cwd = rig.repo.display().to_string();
+    let set =
+        json!({"session": "s1", "op": "set", "cwd": cwd, "condition": "done", "check": "true"});
+    c.call("goal.update", set).unwrap();
+    let pause = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "main_provider": "openai-codex/gpt-9-sol"});
+    let paused = c.call("goal.update", pause).unwrap();
+    assert_eq!(
+        (&paused["goal"]["state"], &paused["goal"]["until"]),
+        (&json!("paused"), &json!(soon))
+    );
+    let run = c.wait(&next);
+    assert_eq!(
+        (&run["status"], &run["provider"], &run["resume_at"]),
+        (&json!("succeeded"), &json!("codex"), &Value::Null)
+    );
+    assert_eq!(rig.model_calls().len(), 4);
+    // A reset that is not known, or too far, leaves the goal to the user.
+    let pause = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "main_provider": "anthropic/claude-9"});
+    let paused = c.call("goal.update", pause).unwrap();
+    assert_eq!(paused["goal"]["until"], Value::Null);
+    assert!(
+        paused["goal"]["reason"]
+            .as_str()
+            .unwrap()
+            .ends_with("when its plan resets is not known")
+    );
+}
+
+#[test]
 fn metered_and_unknown_billing_are_never_used_by_default() {
     let rig = Rig::new();
     rig.put(

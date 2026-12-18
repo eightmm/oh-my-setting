@@ -75,6 +75,8 @@ fn every_method_and_notification_keeps_its_contract() {
         ("history.list", json!({"cwd": cwd})),
         ("history.show", change.clone()),
         ("history.undo", change),
+        ("goal.get", json!({"session": "s1"})),
+        ("goal.update", json!({"session": "s1", "op": "clear"})),
     ] {
         let reply = c.call(method, params).unwrap();
         assert_eq!(
@@ -445,16 +447,37 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
 
 #[test]
 fn parallel_writers_return_separate_patches_and_touch_nothing() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    rig.env.push(("OPENAI_API_KEY".into(), "do-not-use".into()));
     fs::write(rig.repo.join("dirty.txt"), "mine\n").unwrap();
     let before = rig.git(&["status", "--porcelain"]);
     let mut c = rig.serve();
-    let write = |p: &str| json!({"provider": p, "mode": "write", "action": "delegate"});
-    let a = c.run("FAKE=edit", write("codex"));
-    let b = c.run("FAKE=edit", write("claude"));
+    let write = |p: &str, verify: &str| json!({"provider": p, "mode": "write", "action": "delegate", "verify": verify});
+    // Each checks its own copy, which gets what it builds but not the patch.
+    let check = "grep -q changed a.txt && test -z \"${OPENAI_API_KEY-}\" && pwd >\"$HOME/checked\" && echo built >built.txt";
+    let a = c.run("FAKE=edit", write("codex", check));
+    let b = c.run("FAKE=edit", write("claude", "echo it broke; exit 3"));
     let (a, b) = (c.wait(&a), c.wait(&b));
     assert_eq!(a["changed_files"], json!(["M\ta.txt", "A\tmade-by-codex"]));
     assert_eq!(b["changed_files"], json!(["M\ta.txt", "A\tmade-by-claude"]));
+    assert_eq!(
+        (&a["status"], &a["verified"]["passed"]),
+        (&json!("succeeded"), &json!(true))
+    );
+    assert_ne!(rig.read("checked").trim(), rig.repo.display().to_string());
+    let failed = &b["verified"];
+    assert_eq!(
+        (&b["status"], &failed["passed"], &failed["exit_code"]),
+        (&json!("succeeded"), &json!(false), &json!(3))
+    );
+    assert_eq!(failed["tail"], "it broke");
+    let refused = c.try_run("x", json!({"verify": "true"})).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("belongs to a write run")
+    );
     assert_eq!(rig.git(&["status", "--porcelain"]), before);
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
     assert_eq!(a["root"], rig.repo.display().to_string());

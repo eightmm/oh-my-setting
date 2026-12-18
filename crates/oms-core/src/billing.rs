@@ -310,6 +310,17 @@ pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'stat
     }
 }
 
+/// When a plan that is used up for `model` has room again: the reset of the window
+/// that binds. None while it has room, or when no reset time is known.
+pub fn resets(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<i64> {
+    let now = crate::now();
+    if state_for(cfg, status, model, now) != State::Exhausted {
+        return None;
+    }
+    let quota = status.quota.as_ref()?;
+    quota.fullest(model.quota_group.as_deref(), now)?.resets_at
+}
+
 /// How a run that no known plan covers is paid for.
 pub fn cost(status: &Status, model: &ModelInfo) -> Option<&'static str> {
     match source(status, model) {

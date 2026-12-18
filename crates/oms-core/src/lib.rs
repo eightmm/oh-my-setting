@@ -8,6 +8,7 @@ pub mod cluster;
 pub mod config;
 pub mod digest;
 pub mod github;
+pub mod goal;
 pub mod history;
 pub mod machines;
 pub mod patches;

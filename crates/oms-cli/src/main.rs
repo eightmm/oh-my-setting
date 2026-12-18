@@ -243,6 +243,9 @@ struct Run {
     /// Review everything since this commit or branch, not only uncommitted changes.
     #[arg(long, value_name = "REF")]
     base: Option<String>,
+    /// With --write: run this command in the copy afterwards and mark the patch.
+    #[arg(long, value_name = "COMMAND", requires = "write")]
+    verify: Option<String>,
     /// You agree to pay for this run; for your own scripts, where no question can be
     /// asked. An agent has to leave this to the user.
     #[arg(long)]
@@ -745,6 +748,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         timeout_secs: args.timeout,
         continue_run: args.continue_run,
         base: args.base,
+        verify: args.verify,
         accounts: Vec::new(),
         paid: None,
         standing: None,
@@ -952,8 +956,21 @@ fn report(run: &RunRecord, text: &str) {
             "\nchanged: {}\npatch:   {patch}",
             run.changed_files.join(", ")
         );
-        if let Some(root) = &run.root {
-            say!("apply:   git -C '{root}' apply '{patch}'");
+        match (&run.verified, &run.root) {
+            (Some(v), _) if !v.passed => say!(
+                "verify:  failed ({}): {}\n{}\nNot offered for applying.",
+                v.exit_code
+                    .map_or("no exit code".into(), |c| format!("exit {c}")),
+                v.command,
+                v.tail
+            ),
+            (verified, Some(root)) => {
+                if let Some(v) = verified {
+                    say!("verify:  passed: {}", v.command);
+                }
+                say!("apply:   git -C '{root}' apply '{patch}'");
+            }
+            _ => {}
         }
     }
     if let Some(log) = &run.log {

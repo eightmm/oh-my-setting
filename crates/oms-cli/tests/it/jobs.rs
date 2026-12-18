@@ -139,6 +139,92 @@ fn a_job_can_record_the_git_tree_at_both_ends() {
 }
 
 #[test]
+fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let cwd = rig.repo.display().to_string();
+    let get = |c: &mut Client, session: &str| {
+        c.call("goal.get", json!({"session": session})).unwrap()["goal"].take()
+    };
+    assert_eq!(get(&mut c, "s1"), Value::Null);
+    let tick = |item: u32, run: &Value| json!({"session": "s1", "op": "tick", "item": item, "evidence": "ran it", "run": run["id"]});
+    let refused = c.call("goal.update", tick(1, &Value::Null)).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("only the user sets one")
+    );
+    let set = json!({"session": "s1", "op": "set", "cwd": cwd, "condition": "port it; tests pass", "turns": 5});
+    let set = c.call("goal.update", set).unwrap();
+    assert_eq!(
+        (
+            set["goal"]["items"].as_array().unwrap().len(),
+            &set["goal"]["max_turns"]
+        ),
+        (2, &json!(5))
+    );
+    // A command that failed is no evidence; one that succeeded since the goal was set is.
+    let failed = finish(&mut c, &rig, "exit 1", json!({}));
+    let refused = c.call("goal.update", tick(1, &failed)).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("did not succeed")
+    );
+    let passed = finish(&mut c, &rig, "true", json!({}));
+    let ticked = c.call("goal.update", tick(1, &passed)).unwrap();
+    assert_eq!(ticked["goal"]["items"][0]["verified"], true);
+    let settle =
+        json!({"session": "s1", "op": "settle", "tools": 2, "tokens": 100, "continued": true});
+    let after = c.call("goal.update", settle).unwrap();
+    let goal = &after["goal"];
+    assert_eq!(
+        (&after["next"], &goal["turns"], &goal["last"]),
+        (&json!("continue"), &json!(1), &json!("1 of 2 items ticked"))
+    );
+    // A handoff takes it along; a tick without a run is only claimed.
+    c.call(
+        "goal.update",
+        json!({"session": "s1", "op": "move", "to": "s2"}),
+    )
+    .unwrap();
+    assert_eq!(get(&mut c, "s1"), Value::Null);
+    let claim = json!({"session": "s2", "op": "tick", "item": 2, "evidence": "the tests pass"});
+    assert_eq!(
+        c.call("goal.update", claim).unwrap()["goal"]["items"][1]["verified"],
+        false
+    );
+    let met = c
+        .call(
+            "goal.update",
+            json!({"session": "s2", "op": "settle", "tools": 1, "tokens": 0}),
+        )
+        .unwrap();
+    assert_eq!(
+        (&met["next"], &met["goal"]["state"]),
+        (&json!("met"), &json!("met"))
+    );
+    // A new core still knows it: /reload with nothing running starts one.
+    drop(c);
+    let mut c = rig.serve();
+    assert_eq!(get(&mut c, "s2")["state"], "met");
+    let resumed = c
+        .call("goal.update", json!({"session": "s2", "op": "resume"}))
+        .unwrap_err();
+    assert!(
+        resumed["message"]
+            .as_str()
+            .unwrap()
+            .contains("set a new one")
+    );
+    c.call("goal.update", json!({"session": "s2", "op": "clear"}))
+        .unwrap();
+    assert_eq!(get(&mut c, "s2"), Value::Null);
+}
+
+#[test]
 fn what_cannot_be_a_job_is_refused() {
     let rig = Rig::new();
     let mut c = rig.serve();

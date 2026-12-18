@@ -195,6 +195,10 @@ pub struct RunRequest {
     /// `A..B`, instead of only the uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// For a write run: a command run in its copy once the worker has finished,
+    /// whose outcome marks the patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<String>,
     /// Accounts the user switched to: each takes the place of its provider's own
     /// login, also where the request names the provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -326,6 +330,15 @@ pub enum Verdict {
     Superseded,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Verified {
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    /// The end of what it printed.
+    pub tail: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRecord {
     pub id: String,
@@ -384,6 +397,12 @@ pub struct RunRecord {
     pub workspace_observation: Option<WorkspaceObservation>,
     #[serde(default)]
     pub log: Option<String>,
+    /// A queued run that waits for its plan to reset, until this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<i64>,
+    /// How the `verify` command of a write run ended in its copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<Verified>,
     pub owner: Option<ProcessId>,
     pub child: Option<ProcessId>,
 }

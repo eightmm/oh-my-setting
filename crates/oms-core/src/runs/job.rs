@@ -51,6 +51,7 @@ impl Manager {
                 timeout_secs: None,
                 continue_run: None,
                 base: None,
+                verify: None,
                 accounts: Vec::new(),
                 main_provider: None,
                 paid: None,
@@ -341,7 +342,11 @@ impl Output<'_> {
             .update(self.id, |run| run.activity = Some(activity.clone()));
         if let Some(tx) = &self.manager.notices {
             let id = self.id.into();
-            let _ = tx.try_send(Notice::Progress { id, activity });
+            let _ = tx.try_send(Notice::Progress {
+                id,
+                activity,
+                resume_at: None,
+            });
         }
     }
 }

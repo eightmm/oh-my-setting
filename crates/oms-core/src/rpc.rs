@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, cluster, digest, github, machines,
+    PROTOCOL_VERSION, VERSION, cluster, digest, github, goal, machines,
     process::Lines,
     remote,
     runs::{Manager, Notice},
@@ -44,6 +44,8 @@ pub const METHODS: &[&str] = &[
     "history.record",
     "history.show",
     "history.undo",
+    "goal.get",
+    "goal.update",
     "shutdown",
 ];
 
@@ -161,6 +163,12 @@ struct Long {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Session {
+    session: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Steer {
     id: String,
     text: String,
@@ -198,9 +206,14 @@ pub fn view(run: &RunRecord) -> Value {
 fn notification(notice: Notice) -> Value {
     let (method, params) = match notice {
         Notice::Started { run } => ("agent.started", json!({"run": view(&run)})),
-        Notice::Progress { id, activity } => {
-            ("agent.progress", json!({"id": id, "activity": activity}))
-        }
+        Notice::Progress {
+            id,
+            activity,
+            resume_at,
+        } => (
+            "agent.progress",
+            json!({"id": id, "activity": activity, "resume_at": resume_at}),
+        ),
         Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
     };
     json!({"jsonrpc": "2.0", "method": method, "params": params})
@@ -537,6 +550,14 @@ impl Server {
             "history.record" => json!(manager.record_turn(&parse(params)?).await?),
             "history.show" => json!(manager.show_change(&parse(params)?).await?),
             "history.undo" => json!(manager.revert(&parse(params)?).await?),
+            "goal.get" => {
+                let p: Session = parse(params)?;
+                json!({"goal": goal::get(manager, &p.session)})
+            }
+            "goal.update" => {
+                let (goal, next) = goal::update(manager, parse(params)?).await?;
+                json!({"goal": goal, "next": next})
+            }
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
     }

@@ -5,7 +5,7 @@ use crate::{
     config::{Config, Login, OnExhausted, Paths, Project},
     history::{self, History},
     process::{self, End, Spec},
-    provider::{Auth, Billing, Event, Job, Kind, Status, classify},
+    provider::{Auth, Billing, Event, Job, Kind, ModelInfo, Status, classify},
     quota::Overage,
     routing::{self, Choice, Plan, Want},
     scrub, served,
@@ -44,13 +44,24 @@ const UNREAD: usize = 8;
 const MAX_ADDED: usize = 32;
 /// Turn starts the core remembers: one per session, and a few turns more.
 const LOOKS: usize = 16;
+/// The longest a refused run, or a paused goal, waits for its plan to reset.
+pub const PARK_LIMIT: i64 = 24 * 3600;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Notice {
-    Started { run: Box<RunRecord> },
-    Progress { id: String, activity: String },
-    Finished { run: Box<RunRecord> },
+    Started {
+        run: Box<RunRecord>,
+    },
+    Progress {
+        id: String,
+        activity: String,
+        /// Set while a queued run waits for its plan to reset.
+        resume_at: Option<i64>,
+    },
+    Finished {
+        run: Box<RunRecord>,
+    },
 }
 
 struct Live {
@@ -207,7 +218,7 @@ impl Manager {
                 let base = self.store.base(&run.id);
                 let kept = match base.filter(|_| !self.store.is_collected(&run.id)) {
                     Some(base) => {
-                        self.keep_change(&mut run, Checkout::reopen(&copy, base))
+                        self.keep_change(&mut run, Checkout::reopen(&copy, base), None)
                             .await
                     }
                     // No worker ran in it yet, or its change is already kept.
@@ -455,22 +466,7 @@ impl Manager {
         if req.model.is_some() && req.provider.is_none() {
             return Err(Failure::invalid("name the provider together with a model"));
         }
-        let ids = match &req.provider {
-            Some(id) => std::slice::from_ref(id),
-            None => &self.cfg.order,
-        };
-        let mut wanted: Vec<&str> = Vec::new();
-        for id in ids {
-            // A follow-up stays with the account that holds its session.
-            let id = match req.continue_run {
-                Some(_) => id,
-                None => self.switched(id, &req.accounts)?,
-            };
-            self.cfg.login(id)?;
-            if !wanted.contains(&id) {
-                wanted.push(id);
-            }
-        }
+        let wanted = self.wanted(req)?;
         let statuses = self.statuses(&wanted, false).await;
         let want = Want {
             action: req.action,
@@ -492,6 +488,109 @@ impl Manager {
         };
         let plan = routing::plan(&want, &wanted, &statuses, &self.cfg, &project, &shaky)?;
         Ok((plan, statuses))
+    }
+
+    /// The logins a request may use, in order.
+    fn wanted<'a>(&'a self, req: &'a RunRequest) -> Result<Vec<&'a str>> {
+        let ids = match &req.provider {
+            Some(id) => std::slice::from_ref(id),
+            None => &self.cfg.order,
+        };
+        let mut wanted: Vec<&str> = Vec::new();
+        for id in ids {
+            // A follow-up stays with the account that holds its session.
+            let id = match req.continue_run {
+                Some(_) => id,
+                None => self.switched(id, &req.accounts)?,
+            };
+            self.cfg.login(id)?;
+            if !wanted.contains(&id) {
+                wanted.push(id);
+            }
+        }
+        Ok(wanted)
+    }
+
+    /// When the first used-up plan among the logins of a request resets, as the
+    /// last readings say; they are read anew after it.
+    async fn reset(&self, req: &RunRequest) -> Option<i64> {
+        let wanted = self.wanted(req).ok()?;
+        let statuses = self.statuses(&wanted, false).await;
+        let model = |s: &Status| {
+            let named = req.model.as_deref().unwrap_or_default();
+            let found = s.models.iter().find(|m| m.id == named);
+            found.cloned().unwrap_or_else(|| ModelInfo::named(named))
+        };
+        let at = statuses
+            .iter()
+            .filter_map(|s| billing::resets(&self.cfg, s, &model(s)))
+            .min();
+        for (_, cached) in wanted.iter().filter_map(|id| self.login(id)) {
+            if let Some(status) = &mut *cached.lock().await {
+                status.checked_at = 0;
+            }
+        }
+        at
+    }
+
+    /// Holds a queued run that a used-up plan refused until that plan resets, within
+    /// [`PARK_LIMIT`] of its first refusal. Ok(true): try again; Ok(false): end it with
+    /// the refusal; Err: it was cancelled meanwhile.
+    async fn park(
+        &self,
+        id: &str,
+        req: &RunRequest,
+        refused: &mut Failure,
+        first: &mut Option<i64>,
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> std::result::Result<bool, ()> {
+        if refused.kind != FailureKind::QuotaExhausted {
+            return Ok(false);
+        }
+        let Some(at) = self.reset(req).await else {
+            return Ok(false);
+        };
+        let since = *first.get_or_insert_with(crate::now);
+        if at - since > PARK_LIMIT {
+            let hours = PARK_LIMIT / 3600;
+            refused.message.push_str(&format!(
+                "; that is after the {hours} h that OMS waits for a reset"
+            ));
+            return Ok(false);
+        }
+        let activity = "waiting for reset".to_string();
+        let parked = self.update(id, |run| {
+            run.activity = Some(activity.clone());
+            run.resume_at = Some(at);
+        });
+        if let Some(run) = parked {
+            let _ = self.store.save(&run);
+        }
+        if let Some(tx) = &self.notices {
+            let notice = Notice::Progress {
+                id: id.into(),
+                activity,
+                resume_at: Some(at),
+            };
+            let _ = tx.send(notice).await;
+        }
+        // A moment after the reset, so that the provider counts it too.
+        let wake = (at - crate::now()).max(0) as u64 + 5;
+        let sleep = tokio::time::sleep(Duration::from_secs(wake));
+        tokio::pin!(sleep);
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        loop {
+            tokio::select! {
+                () = &mut sleep => break,
+                _ = cancelled.wait_for(|c| *c) => return Err(()),
+                _ = tick.tick() => if self.store.cancel_requested(id) { return Err(()) },
+            }
+        }
+        self.update(id, |run| {
+            run.activity = None;
+            run.resume_at = None;
+        });
+        Ok(true)
     }
 
     /// The account the user switched this provider to, or the provider itself.
@@ -555,6 +654,16 @@ impl Manager {
             }
             workspace::diff(&cwd, req.base.as_deref()).await?;
         }
+        if let Some(command) = &req.verify {
+            if req.mode() != Mode::Write {
+                return Err(Failure::invalid("`verify` belongs to a write run"));
+            }
+            if command.trim().is_empty() || command.len() > MAX_TASK {
+                return Err(Failure::invalid(format!(
+                    "`verify` must be 1 to {MAX_TASK} bytes"
+                )));
+            }
+        }
         let key = serde_json::json!([
             asked.action,
             asked.mode(),
@@ -565,6 +674,7 @@ impl Manager {
             asked.effort,
             asked.continue_run,
             asked.base,
+            asked.verify,
             asked.accounts
         ])
         .to_string();
@@ -745,6 +855,8 @@ impl Manager {
             exit_code: None,
             workspace_observation: None,
             log: None,
+            resume_at: None,
+            verified: None,
             owner: self.me.clone(),
             child: None,
         })
@@ -796,201 +908,230 @@ impl Manager {
             }
             self.update(id, |run| run.activity = None);
         }
-        let permit = tokio::select! {
-            permit = self.slots.acquire() => permit,
-            _ = cancelled.wait_for(|c| *c) => {
-                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
-            }
-        };
-        if permit.is_err() || self.store.cancel_requested(id) {
-            return finish(snapshot(), RunStatus::Cancelled, Some(stop));
-        }
-        let placed = std::time::Instant::now();
-        // Routed again here because limits can change while a run is queued.
-        let (plan, statuses) = match self.route(&req).await {
-            Ok(found) => found,
-            Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
-        };
-        let review = req.action == Action::Review;
-        let diff = if review {
-            workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
-        } else {
-            Ok(None)
-        };
-        let diff = match diff {
-            Ok(found) => found,
-            Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
-        };
-        let prompt = prompt(&req, diff.as_deref(), resume.is_some());
-        let total = plan.choices.len();
-        let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
-        for (at, choice) in plan.choices.iter().enumerate() {
-            let name = choice.provider.as_str();
-            let (login, cached) = self.login(name).expect("routing returns known logins");
-            if self.store.cancel_requested(id) {
-                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
-            }
-            // Every session of this user draws on the same plans.
-            let mut waited = false;
-            let _slots = loop {
-                match self.take_slots(name) {
-                    Ok(Some(slots)) => break slots,
-                    Ok(None) => {}
-                    Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
-                }
-                if !waited {
-                    waited = true;
-                    let text = format!("waiting: all places for {name} are taken");
-                    self.update(id, |run| run.activity = Some(text.clone()));
-                    let _ = self.store.save(&snapshot());
-                    if let Some(tx) = &self.notices {
-                        let id = id.into();
-                        let _ = tx.send(Notice::Progress { id, activity: text }).await;
-                    }
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                    _ = cancelled.wait_for(|c| *c) => {}
-                }
-                if *cancelled.borrow() || self.store.cancel_requested(id) {
+        // Once more after a wait for a used-up plan to reset.
+        let mut parked = None;
+        'admit: loop {
+            let permit = tokio::select! {
+                permit = self.slots.acquire() => permit,
+                _ = cancelled.wait_for(|c| *c) => {
                     return finish(snapshot(), RunStatus::Cancelled, Some(stop));
                 }
             };
-            // A reading older than the run's place can predate a new login or a full plan.
-            let old = statuses
-                .iter()
-                .find(|s| s.id == name)
-                .is_none_or(|s| s.read.is_none_or(|at| at < placed));
-            if at > 0 || waited || old {
-                let fresh = self.statuses(&[name], true).await;
-                let paid = req.consent();
-                let admitted = fresh
-                    .first()
-                    .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0, paid));
-                if let Some(Err(e)) = admitted {
-                    if at + 1 == total || stay && e.kind == FailureKind::QuotaExhausted {
-                        return finish(snapshot(), RunStatus::Failed, Some(e));
-                    }
-                    self.update(id, |run| {
-                        run.attempts.push(Attempt {
-                            provider: choice.provider.clone(),
-                            model: Some(choice.model.id.clone()),
-                            error: e,
-                        });
-                    });
-                    continue;
-                }
+            if permit.is_err() || self.store.cancel_requested(id) {
+                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
             }
-            let program = statuses.iter().find(|s| s.id == name);
-            let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
-            let began = self.begin(id, &req, |run| {
-                run.status = RunStatus::Running;
-                run.started_at = run.started_at.or(Some(crate::now()));
-                run.provider = Some(choice.provider.clone());
-                run.model = Some(choice.model.id.clone());
-                run.effort = choice.effort.clone();
-                run.route = choice.reasons.clone();
-                let skipped = plan.excluded.iter();
-                run.route
-                    .extend(skipped.map(|e| format!("skipped {}: {}", e.provider, e.reason)));
-                if review && diff.is_none() {
-                    run.route
-                        .push("no diff attached: nothing has changed".into());
+            let placed = std::time::Instant::now();
+            // Routed again here because limits can change while a run is queued.
+            let (plan, statuses) = match self.route(&req).await {
+                Ok(found) => found,
+                Err(mut e) => {
+                    drop(permit);
+                    match self
+                        .park(id, &req, &mut e, &mut parked, &mut cancelled)
+                        .await
+                    {
+                        Ok(true) => continue 'admit,
+                        Ok(false) => return finish(snapshot(), RunStatus::Failed, Some(e)),
+                        Err(()) => return finish(snapshot(), RunStatus::Cancelled, Some(stop)),
+                    }
                 }
-                run.tools = 0;
-                run.served_model = None;
-                run.served_mismatch = false;
-                run.served_note = None;
-                run.provider_session = None;
-                run.activity = None;
-            });
-            let began = match began {
-                Ok(run) => run,
-                Err(e) if e.kind == FailureKind::Cancelled => {
-                    return finish(snapshot(), RunStatus::Cancelled, Some(e));
-                }
+            };
+            let review = req.action == Action::Review;
+            let diff = if review {
+                workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
+            } else {
+                Ok(None)
+            };
+            let diff = match diff {
+                Ok(found) => found,
                 Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
             };
-            let _ = self.store.save(&began);
-            if let Some(tx) = &self.notices {
-                let _ = tx
-                    .send(Notice::Started {
-                        run: Box::new(began),
-                    })
-                    .await;
-            }
-            let mut prompt = prompt.clone();
-            for text in lock(&self.live).get(id).iter().flat_map(|l| &l.added) {
-                prompt.push_str(&format!("\n\n{text}"));
-            }
-            let call = Call {
-                id,
-                login,
-                cached,
-                program: &program,
-                choice,
-                prompt: &prompt,
-                resume: resume.as_deref(),
-                req: &req,
-            };
-            let mut failure = self.execute(call, cancelled.clone()).await.err();
-            let mut mismatch = false;
-            if let Some(served) = snapshot().served_model {
-                let verdict = served::check(&choice.model.id, &served);
-                if verdict != served::Served::Same {
-                    let note = served::note(&choice.model.id, &served, verdict);
-                    mismatch = verdict == served::Served::OtherVendor;
-                    self.update(id, |run| {
-                        run.served_mismatch = mismatch;
-                        run.served_note = Some(note.clone());
-                    });
-                    // A named model that another vendor's silently replaced is a
-                    // failure, with the text kept; an unnamed choice is only flagged.
-                    if mismatch && failure.is_none() && named {
-                        let note = snapshot().served_note.unwrap_or_default();
-                        failure = Some(Failure::new(FailureKind::ModelSubstituted, note));
+            let prompt = prompt(&req, diff.as_deref(), resume.is_some());
+            let total = plan.choices.len();
+            let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
+            for (at, choice) in plan.choices.iter().enumerate() {
+                let name = choice.provider.as_str();
+                let (login, cached) = self.login(name).expect("routing returns known logins");
+                if self.store.cancel_requested(id) {
+                    return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+                }
+                // Every session of this user draws on the same plans.
+                let mut waited = false;
+                let _slots = loop {
+                    match self.take_slots(name) {
+                        Ok(Some(slots)) => break slots,
+                        Ok(None) => {}
+                        Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
+                    }
+                    if !waited {
+                        waited = true;
+                        let text = format!("waiting: all places for {name} are taken");
+                        self.update(id, |run| run.activity = Some(text.clone()));
+                        let _ = self.store.save(&snapshot());
+                        if let Some(tx) = &self.notices {
+                            let id = id.into();
+                            let (activity, resume_at) = (text, None);
+                            let _ = tx
+                                .send(Notice::Progress {
+                                    id,
+                                    activity,
+                                    resume_at,
+                                })
+                                .await;
+                        }
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        _ = cancelled.wait_for(|c| *c) => {}
+                    }
+                    if *cancelled.borrow() || self.store.cancel_requested(id) {
+                        return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+                    }
+                };
+                // A reading older than the run's place can predate a new login or a full plan.
+                let old = statuses
+                    .iter()
+                    .find(|s| s.id == name)
+                    .is_none_or(|s| s.read.is_none_or(|at| at < placed));
+                if at > 0 || waited || old {
+                    let fresh = self.statuses(&[name], true).await;
+                    let paid = req.consent();
+                    let admitted = fresh
+                        .first()
+                        .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0, paid));
+                    if let Some(Err(mut e)) = admitted {
+                        if at + 1 == total || stay && e.kind == FailureKind::QuotaExhausted {
+                            drop((_slots, permit));
+                            return match self
+                                .park(id, &req, &mut e, &mut parked, &mut cancelled)
+                                .await
+                            {
+                                Ok(true) => continue 'admit,
+                                Ok(false) => finish(snapshot(), RunStatus::Failed, Some(e)),
+                                Err(()) => finish(snapshot(), RunStatus::Cancelled, Some(stop)),
+                            };
+                        }
+                        self.update(id, |run| {
+                            run.attempts.push(Attempt {
+                                provider: choice.provider.clone(),
+                                model: Some(choice.model.id.clone()),
+                                error: e,
+                            });
+                        });
+                        continue;
                     }
                 }
-            }
-            let status = match failure.as_ref().map(|f| f.kind) {
-                None => RunStatus::Succeeded,
-                Some(FailureKind::Cancelled) => RunStatus::Cancelled,
-                Some(FailureKind::Timeout) => RunStatus::TimedOut,
-                Some(_) => RunStatus::Failed,
-            };
-            // A run of another vendor's model says nothing of this one's health.
-            if !(mismatch && failure.is_none()) {
-                self.note_health(name, failure.as_ref());
-            }
-            if status == RunStatus::Succeeded
-                && !mismatch
-                && let Some(seen) = &mut *lock(&self.verified)
-            {
-                seen.insert((name.to_string(), choice.model.id.clone()), crate::now());
-            }
-            // The run changed this provider's quota; look again before routing.
-            if let Some(status) = &mut *cached.lock().await {
-                status.checked_at = 0;
-            }
-            let run = snapshot();
-            let next = failure.as_ref().is_some_and(|f| {
-                f.kind.allows_fallback() && !(stay && f.kind == FailureKind::QuotaExhausted)
-            }) && req.provider.is_none()
-                && run.changed_files.is_empty()
-                && run.kept.is_none()
-                && at + 1 < total;
-            if !next {
-                return finish(run, status, failure);
-            }
-            self.update(id, |run| {
-                run.attempts.push(Attempt {
-                    provider: choice.provider.clone(),
-                    model: Some(choice.model.id.clone()),
-                    error: failure.expect("checked above"),
+                let program = statuses.iter().find(|s| s.id == name);
+                let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
+                let began = self.begin(id, &req, |run| {
+                    run.status = RunStatus::Running;
+                    run.started_at = run.started_at.or(Some(crate::now()));
+                    run.provider = Some(choice.provider.clone());
+                    run.model = Some(choice.model.id.clone());
+                    run.effort = choice.effort.clone();
+                    run.route = choice.reasons.clone();
+                    let skipped = plan.excluded.iter();
+                    run.route
+                        .extend(skipped.map(|e| format!("skipped {}: {}", e.provider, e.reason)));
+                    if review && diff.is_none() {
+                        run.route
+                            .push("no diff attached: nothing has changed".into());
+                    }
+                    run.tools = 0;
+                    run.served_model = None;
+                    run.served_mismatch = false;
+                    run.served_note = None;
+                    run.provider_session = None;
+                    run.activity = None;
                 });
-            });
+                let began = match began {
+                    Ok(run) => run,
+                    Err(e) if e.kind == FailureKind::Cancelled => {
+                        return finish(snapshot(), RunStatus::Cancelled, Some(e));
+                    }
+                    Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
+                };
+                let _ = self.store.save(&began);
+                if let Some(tx) = &self.notices {
+                    let _ = tx
+                        .send(Notice::Started {
+                            run: Box::new(began),
+                        })
+                        .await;
+                }
+                let mut prompt = prompt.clone();
+                for text in lock(&self.live).get(id).iter().flat_map(|l| &l.added) {
+                    prompt.push_str(&format!("\n\n{text}"));
+                }
+                let call = Call {
+                    id,
+                    login,
+                    cached,
+                    program: &program,
+                    choice,
+                    prompt: &prompt,
+                    resume: resume.as_deref(),
+                    req: &req,
+                };
+                let mut failure = self.execute(call, cancelled.clone()).await.err();
+                let mut mismatch = false;
+                if let Some(served) = snapshot().served_model {
+                    let verdict = served::check(&choice.model.id, &served);
+                    if verdict != served::Served::Same {
+                        let note = served::note(&choice.model.id, &served, verdict);
+                        mismatch = verdict == served::Served::OtherVendor;
+                        self.update(id, |run| {
+                            run.served_mismatch = mismatch;
+                            run.served_note = Some(note.clone());
+                        });
+                        // A named model that another vendor's silently replaced is a
+                        // failure, with the text kept; an unnamed choice is only flagged.
+                        if mismatch && failure.is_none() && named {
+                            let note = snapshot().served_note.unwrap_or_default();
+                            failure = Some(Failure::new(FailureKind::ModelSubstituted, note));
+                        }
+                    }
+                }
+                let status = match failure.as_ref().map(|f| f.kind) {
+                    None => RunStatus::Succeeded,
+                    Some(FailureKind::Cancelled) => RunStatus::Cancelled,
+                    Some(FailureKind::Timeout) => RunStatus::TimedOut,
+                    Some(_) => RunStatus::Failed,
+                };
+                // A run of another vendor's model says nothing of this one's health.
+                if !(mismatch && failure.is_none()) {
+                    self.note_health(name, failure.as_ref());
+                }
+                if status == RunStatus::Succeeded
+                    && !mismatch
+                    && let Some(seen) = &mut *lock(&self.verified)
+                {
+                    seen.insert((name.to_string(), choice.model.id.clone()), crate::now());
+                }
+                // The run changed this provider's quota; look again before routing.
+                if let Some(status) = &mut *cached.lock().await {
+                    status.checked_at = 0;
+                }
+                let run = snapshot();
+                let next = failure.as_ref().is_some_and(|f| {
+                    f.kind.allows_fallback() && !(stay && f.kind == FailureKind::QuotaExhausted)
+                }) && req.provider.is_none()
+                    && run.changed_files.is_empty()
+                    && run.kept.is_none()
+                    && at + 1 < total;
+                if !next {
+                    return finish(run, status, failure);
+                }
+                self.update(id, |run| {
+                    run.attempts.push(Attempt {
+                        provider: choice.provider.clone(),
+                        model: Some(choice.model.id.clone()),
+                        error: failure.expect("checked above"),
+                    });
+                });
+            }
+            unreachable!("a plan has at least one choice")
         }
-        unreachable!("a plan has at least one choice")
     }
 
     fn ended(&self, mut run: RunRecord, status: RunStatus, error: Option<Failure>) -> RunRecord {
@@ -1129,6 +1270,23 @@ impl Manager {
             .req
             .timeout_secs
             .unwrap_or(self.cfg.limits.timeout_secs);
+        // Worker-written code: it gets what the worker had, and the copy.
+        let verify = call
+            .req
+            .verify
+            .as_ref()
+            .zip(checkout.as_ref())
+            .map(|(cmd, copy)| Spec {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), cmd.into()],
+                env: env.clone(),
+                merged: true,
+                cwd: copy.cwd.clone(),
+                stdin: Vec::new(),
+                hold_stdin: false,
+                timeout: Duration::from_secs(limit.clamp(1, 7 * 24 * 3600)),
+            });
+        let stop = cancelled.clone();
         let spec = Spec {
             program: call.program.into(),
             args: command.args,
@@ -1213,8 +1371,9 @@ impl Manager {
         }
         run.child = None;
         describe(&mut run, &text);
+        let verify = verify.filter(|_| outcome.is_ok()).map(|spec| (spec, stop));
         let kept = match checkout {
-            Some(copy) => self.keep_change(&mut run, copy).await,
+            Some(copy) => self.keep_change(&mut run, copy, verify).await,
             None => Ok(()),
         };
         run.route.retain(|note| !note.starts_with("overlap: "));
@@ -1226,9 +1385,14 @@ impl Manager {
         kept.and(outcome)
     }
 
-    /// Stores what a write worker changed, finished or not, then drops its copy.
-    /// A copy whose changes cannot be read stays where it is.
-    async fn keep_change(&self, run: &mut RunRecord, copy: Checkout) -> Result<()> {
+    /// Stores what a write worker changed, finished or not, then runs `verify` in its
+    /// copy and drops it. A copy whose changes cannot be read stays where it is.
+    async fn keep_change(
+        &self,
+        run: &mut RunRecord,
+        copy: Checkout,
+        verify: Option<(Spec, watch::Receiver<bool>)>,
+    ) -> Result<()> {
         let patch = self.store.patch(&run.id);
         let change = copy.change(&patch).await.map_err(|e| {
             let at = copy.path.display();
@@ -1242,13 +1406,20 @@ impl Manager {
             run.patch = Some(patch.display().to_string());
         }
         // What a verifier writes is a by-product, but work must not vanish.
-        if run.action == Action::Verify || change.left_out.is_empty() {
-            // A core that dies while it removes the copy leaves half of it.
+        let done = run.action == Action::Verify || change.left_out.is_empty();
+        if done {
+            // A core that dies while it removes the copy leaves half of it. Marked before
+            // `verify`, too, so that nothing it builds can come into the patch.
             self.store.collected(run)?;
-            copy.remove().await;
         } else {
             run.left_out = change.left_out;
             run.kept = Some(copy.path.display().to_string());
+        }
+        if let Some((spec, stop)) = verify {
+            run.verified = Some(verified(spec, stop).await);
+        }
+        if done {
+            copy.remove().await;
         }
         Ok(())
     }
@@ -1675,6 +1846,7 @@ impl Collector<'_> {
             let _ = tx.try_send(Notice::Progress {
                 id: self.call.id.into(),
                 activity,
+                resume_at: None,
             });
         }
     }
@@ -1835,6 +2007,46 @@ static FINDING: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PLACE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\w./+-]*\w\.\w+:\d+").expect("static pattern"));
+
+/// Runs the `verify` command of a write run in its copy, as a background command
+/// would run but with the worker's environment. What it prints comes from code the
+/// worker wrote, so only its redacted end is kept.
+async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verified {
+    const TAIL: usize = 2000;
+    let command = spec
+        .args
+        .last()
+        .map_or(String::new(), |c| c.to_string_lossy().into());
+    let limit = spec.timeout.as_secs();
+    let mut out = String::new();
+    let exit = process::run(
+        spec,
+        stop,
+        |_| {},
+        |line| {
+            out.push_str(line);
+            out.push('\n');
+            if out.len() > 16 * TAIL {
+                out = scrub::tail(&out, TAIL).to_string();
+            }
+            true
+        },
+    )
+    .await;
+    let (exit_code, note) = match exit.map(|e| e.end) {
+        Ok(End::Exited(code)) => (Some(code), None),
+        Ok(End::TimedOut) => (None, Some(format!("stopped after {limit} s"))),
+        Ok(_) => (None, Some("cancelled".to_string())),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    out.extend(note.map(|n| format!("[{n}]")));
+    Verified {
+        command: scrub::redact(&command).into_owned(),
+        passed: exit_code == Some(0),
+        exit_code,
+        tail: scrub::redact(scrub::tail(out.trim_end(), TAIL)).into_owned(),
+    }
+}
 
 /// Derives the short fields from the report. The full text stays available.
 fn describe(run: &mut RunRecord, text: &str) {

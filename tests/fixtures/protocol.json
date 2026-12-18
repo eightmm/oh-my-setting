@@ -29,11 +29,13 @@
     "history.record": ["entry", "files", "tree"],
     "history.show": ["files", "left_out", "text", "total"],
     "history.undo": ["already", "conflicts", "entry", "files", "left_out", "new_modes", "total"],
+    "goal.get": ["goal"],
+    "goal.update": ["goal", "next"],
     "shutdown": []
   },
   "notifications": {
     "agent.started": ["run"],
-    "agent.progress": ["activity", "id"],
+    "agent.progress": ["activity", "id", "resume_at"],
     "agent.finished": ["run"]
   },
   "run": [
