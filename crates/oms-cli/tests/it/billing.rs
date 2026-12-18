@@ -1043,9 +1043,60 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
     ]);
     let shown = String::from_utf8(doctor.output().unwrap().stdout).unwrap();
     assert!(
-        shown.contains("by a Pi session") && !shown.contains("not read yet"),
+        shown.contains("min ago") && !shown.contains("not read yet"),
         "{shown}"
     );
+    // `status` asks anew whatever is kept, and `doctor`, from another terminal, shows
+    // what it read without asking.
+    let alone = Rig::new();
+    let oms = |vars: &[(&str, &str)], verb: &str| {
+        let out = alone
+            .command()
+            .arg(verb)
+            .envs(vars.iter().copied())
+            .output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    let shell = [
+        ("TMUX", "/tmp/tmux-1/default,7,0"),
+        ("LC_TERMINAL", "x"),
+        ("USER", "someone"),
+    ];
+    assert!(oms(&shell, "doctor").contains("not read yet"));
+    oms(&shell, "status");
+    let asked = probes(&alone);
+    assert!(asked > 0);
+    oms(&shell, "status");
+    assert!(probes(&alone) > asked, "status asks anew");
+    let asked = probes(&alone);
+    // A login shell hands on the same variables in another order: HOME comes last here.
+    let doctor = std::process::Command::new("env")
+        .env_clear()
+        .envs(
+            alone
+                .command()
+                .get_envs()
+                .filter_map(|(k, v)| Some((k, v?)))
+                .filter(|(k, _)| *k != "HOME"),
+        )
+        .envs([
+            ("SSH_TTY", "/dev/pts/2"),
+            ("LANG", "C.UTF-8"),
+            ("USER", "someone"),
+        ])
+        .arg(format!("HOME={}", alone.home.display()))
+        .args([env!("CARGO_BIN_EXE_oms-v2"), "doctor"])
+        .current_dir(&alone.home)
+        .output();
+    let read = String::from_utf8(doctor.unwrap().stdout).unwrap();
+    assert!(
+        read.contains("min ago") && !read.contains("not read yet"),
+        "{read}"
+    );
+    // Only its own look at Pi as a tool.
+    let calls = alone.read("calls");
+    let new: Vec<_> = calls.lines().skip(asked).collect();
+    assert_eq!(new, ["pi --version"]);
     // Another CODEX_HOME is another login, of codex only.
     let codex = rig.home.join("other-codex").display().to_string();
     rig.env.push(("CODEX_HOME".into(), codex));

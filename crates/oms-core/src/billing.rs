@@ -170,7 +170,9 @@ pub fn probe_key(cfg: &Config, login: &Login) -> Option<String> {
         serde_json::to_string(&(&cfg.billing, &cfg.pass_env, &login.account)).ok()?,
         serde_json::to_string(&cfg.provider(login.kind.id())).ok()?,
     ];
-    let env = worker_env(cfg, login, crate::process::own_env().into_iter());
+    let mut env = worker_env(cfg, login, crate::process::own_env().into_iter());
+    // Each shell hands on its variables in an order of its own.
+    env.sort();
     let unrelated = |name: &str| SESSION_ENV.iter().any(|p| matches(p, name));
     for (name, value) in env.iter().filter(|(n, _)| !unrelated(n)) {
         let upper = name.to_uppercase();

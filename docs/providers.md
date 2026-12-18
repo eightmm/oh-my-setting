@@ -79,7 +79,8 @@ with a key or any credential in the environment is never shared. Missing, metere
 are shared for 15 seconds only. A run still reads fresh before it starts, so billing
 checks are as strict as without sharing; what sharing can show is the state of up to
 5 minutes ago, also after a new login or logout in another terminal. Commands such as
-`oms-v2 status` do not share. The file holds what `providers.list` shows, without
+`oms-v2 status` always ask the CLIs themselves and keep what they read, for the sessions
+and for `oms-v2 doctor`, which only shows the last reading. The file holds what `providers.list` shows, without
 notes that contain an address.
 
 ### Paid runs

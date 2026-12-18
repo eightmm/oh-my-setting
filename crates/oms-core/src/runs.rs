@@ -312,8 +312,10 @@ impl Manager {
             let settled = s.auth == Auth::Ok && s.billing == Billing::Subscription;
             age <= if settled { STATUS_TTL } else { 15 }
         };
-        // Only a core that serves a session shares; a command asks the CLIs itself.
-        let key = billing::probe_key(&self.cfg, login).filter(|_| self.notices.is_some());
+        // A command such as `status` asks the CLIs itself, and keeps what it read for
+        // the sessions and for `doctor`.
+        let ask = ask || self.notices.is_none();
+        let key = billing::probe_key(&self.cfg, login);
         let name = key.map(|k| cache::name("provider", &[&k]));
         let shared = match &name {
             Some(name) => {
