@@ -428,6 +428,7 @@ impl Server {
             "hud_height": manager.cfg.hud.height,
             "hud_mouse": manager.cfg.hud.mouse,
             "bash": manager.cfg.bash,
+            "notify": manager.cfg.notify,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
     }

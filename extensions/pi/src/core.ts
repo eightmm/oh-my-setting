@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { HudSettings } from "./hud.ts";
+import type { NotifySettings } from "./notify.ts";
 import { type MainPolicy, type Methods, type Notice, type Paid, PROTOCOL_VERSION } from "./protocol.ts";
 
 const MAX_BUFFER = 32 * 1024 * 1024;
@@ -44,6 +45,7 @@ interface Connection {
 	ended: Promise<void>;
 	policy: MainPolicy;
 	hud: HudSettings;
+	notify: NotifySettings;
 	bash: boolean;
 	/** Minutes a yes to every paid run on an account holds; 0 is the whole session. */
 	approval: number;
@@ -52,6 +54,8 @@ interface Connection {
 /** What applies while no core has answered. */
 const STRICT: MainPolicy = { subscription_only: true, metered_allowed: false, allow_main_providers: [] };
 const HUD: HudSettings = { mode: "auto", height: "auto", mouse: true };
+/** A core that does not say: no notice leaves Pi. */
+const NOTIFY: NotifySettings = { desktop: false, via: "auto" };
 
 export interface CoreOptions {
 	command?: string;
@@ -111,11 +115,13 @@ export class Core {
 	policy = (): Promise<MainPolicy> => this.setting("policy", STRICT);
 	/** How the user wants the HUD. */
 	hud = (): Promise<HudSettings> => this.setting("hud", HUD);
+	/** Where long work that ended, or waits for the user, is told besides Pi. */
+	notify = (): Promise<NotifySettings> => this.setting("notify", NOTIFY);
 	/** Whether Pi's `bash` may be extended. Not while that is unknown. */
 	bash = (): Promise<boolean> => this.setting("bash", false);
 	approval = (): Promise<number> => this.setting("approval", 0);
 
-	private async setting<K extends "policy" | "hud" | "bash" | "approval">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
+	private async setting<K extends "policy" | "hud" | "notify" | "bash" | "approval">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
 		try {
 			this.connecting ??= this.connect();
 			return (await this.connecting)[key];
@@ -186,7 +192,7 @@ export class Core {
 		);
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
-		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, bash: false, approval: 0 };
+		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, notify: NOTIFY, bash: false, approval: 0 };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
 			client: "oms-v2-pi",
@@ -199,13 +205,14 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered, hud, hud_height, hud_mouse, bash, protocol_version, paid_approval_minutes, revision } = reply as {
+			const { main_policy, recovered, hud, hud_height, hud_mouse, notify, bash, protocol_version, paid_approval_minutes, revision } = reply as {
 				main_policy?: MainPolicy;
 				paid_approval_minutes?: number;
 				recovered?: number;
 				hud?: HudSettings["mode"];
 				hud_height?: HudSettings["height"];
 				hud_mouse?: boolean;
+				notify?: NotifySettings;
 				bash?: boolean;
 				protocol_version?: number;
 				revision?: string;
@@ -217,6 +224,7 @@ export class Core {
 			}
 			connection.policy = main_policy ?? STRICT;
 			connection.hud = { mode: hud ?? HUD.mode, height: hud_height ?? HUD.height, mouse: hud_mouse ?? HUD.mouse };
+			connection.notify = { ...NOTIFY, ...notify };
 			connection.bash = bash ?? false;
 			connection.approval = paid_approval_minutes ?? 0;
 			this.problem = undefined;

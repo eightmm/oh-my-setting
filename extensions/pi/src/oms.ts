@@ -15,6 +15,7 @@ import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
+import { detached, focused, Notifier } from "./notify.ts";
 import { later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
@@ -54,7 +55,7 @@ const KEPT = Symbol.for("oms-v2.kept");
 const CHOSEN = Symbol.for("oms-v2.chosen");
 const shelf = globalThis as {
 	[KEPT]?: Kept;
-	[CHOSEN]?: { advisor: Mode; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval> };
+	[CHOSEN]?: { advisor: Mode; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
 };
 
 const ADVISOR: Record<Mode, string> = {
@@ -115,10 +116,31 @@ export default function oms(pi: ExtensionAPI): void {
 	let told = false;
 	// A core of another protocol, kept over /reload, only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
+	const notifier = new Notifier(
+		{
+			settings: () => core.notify(),
+			pi: (text, level) => context?.ui.notify(text, level),
+			watching: (id) => hub?.watching(id) ?? false,
+			focused,
+			get write() {
+				return context?.mode === "tui" && process.stdout.isTTY ? (text: string) => void process.stdout.write(text) : undefined;
+			},
+			run: detached,
+		},
+		// Kept until Pi quits: a run's end can be told again to the next session.
+		(chosen.told ??= new Set()),
+	);
+	let asked = 0;
 	const consent = new Consent((chosen.approvals ??= new Map()), {
 		session: () => context?.sessionManager.getSessionId(),
 		minutes: () => core.approval(),
 		withdraw: (session, account) => void core.call("agent.withdraw", { session, account }).catch(() => {}),
+		asking: (account) =>
+			notifier.notify({
+				key: `paid:${process.pid}:${++asked}`,
+				title: "OMS: a paid run waits for your answer",
+				text: `Pay for an agent on ${account}? Answer in Pi; this notice answers nothing.`,
+			}),
 	});
 	pi.on("input", (event) => {
 		if (event.source !== "extension") consent.heard();
@@ -196,6 +218,8 @@ export default function oms(pi: ExtensionAPI): void {
 		else {
 			live.delete(run.id);
 			ended.set(run.id, run);
+			// The advisor's reviews are no work the user waits for.
+			if (owner(run) === context?.sessionManager.getSessionId() && background.get(run.id) !== "advice") notifier.ended(run);
 			const [oldest] = ended.keys();
 			if (ended.size > 50 && oldest) ended.delete(oldest);
 			deliver(run);

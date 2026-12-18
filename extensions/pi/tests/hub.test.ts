@@ -98,11 +98,15 @@ test("selection, report and escape", async () => {
 	await h.press(UP as string, ENTER as string);
 	assert.match(h.text(), /deep profile matches[^]*Full report text/);
 	assert.match(h.text(), /History: queued → starting → succeeded \+12s\n\s*Recovered: the process that ran it had ended\./);
+	// What the Hub shows needs no notice elsewhere.
+	assert.equal(h.hub.watching("r1"), true);
+	assert.equal(h.hub.watching("r9"), false);
 	await h.press(ESC as string);
 	assert.equal(h.closed(), false);
 	await h.press(ESC as string);
 	assert.equal(h.closed(), true);
 	h.hub.dispose();
+	assert.equal(h.hub.watching("r1"), false);
 });
 
 test("Hub can scope recent runs on the core to the session that started them", async (t) => {
