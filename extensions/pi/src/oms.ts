@@ -9,13 +9,13 @@ import { type Approval, Consent } from "./consent.ts";
 import { Core, type CoreError, type CoreOptions, kept as keptNotice } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
-import { jobs, type Told } from "./jobs.ts";
-import { ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS } from "./protocol.ts";
+import { jobs, type Told, within } from "./jobs.ts";
+import { AGENT_ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
 import { Hud, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
-import { status } from "./status.ts";
+import { later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
@@ -56,9 +56,17 @@ const ADVISOR: Record<Mode, string> = {
 	always: "another model reviews every turn that changes files, on its subscription.",
 };
 
-const text = (body: string, run?: Run): AgentToolResult<{ run?: Run }> => ({
+/** A call that can follow a result: the tool and its arguments. */
+interface Next {
+	tool: string;
+	args: Record<string, unknown>;
+	why: string;
+}
+
+/** The text is what the model reads; `details` stay with Pi's session and its clients. */
+const text = (body: string, run?: Run, next: Next[] = []): AgentToolResult<{ id?: string; state?: string; next_actions?: Next[]; run?: Run }> => ({
 	content: [{ type: "text", text: body }],
-	details: run ? { run } : {},
+	details: run ? { id: run.id, state: run.status, next_actions: next, run } : {},
 });
 
 export default function oms(pi: ExtensionAPI): void {
@@ -345,35 +353,55 @@ export default function oms(pi: ExtensionAPI): void {
 		...(ctx.model ? { main_provider: `${ctx.model.provider}/${ctx.model.id}` } : {}),
 	});
 
+	/** What to call next about a run, for clients that read `details`; the model reads the same in the text. */
+	function next(run: Run): Next[] {
+		if (isLive(run)) return [{ tool: "oms_agents", args: { action: "cancel", id: run.id }, why: "stop it" }];
+		const steps: Next[] = [];
+		if (run.patch && run.root && !run.verdict) steps.push({ tool: "oms_changes", args: { id: run.id, action: "apply" }, why: "adopt its patch" });
+		if (run.action !== "job" && !run.verdict) steps.push({ tool: "oms_agents", args: { action: "result", id: run.id }, why: "record your verdict" });
+		return steps;
+	}
+	const reply = (body: string, run?: Run, steps = run ? next(run) : []) => text(body, run, steps);
+
 	pi.registerTool({
-		name: "oms_delegate",
-		label: "OMS agent",
+		name: "oms_agents",
+		label: "OMS agents",
 		description:
-			"Another coding agent (codex, claude, agy, kiro, pi) does one bounded task and reports. " +
-			"ask: an opinion. delegate: a subtask. review: the uncommitted diff, or changes since base. verify: test a claim. " +
-			"It sees only the task and the working directory. Several calls run in parallel.",
-		promptGuidelines: ["Use oms_delegate only when an independent view or parallel work is worth its cost, not for small tasks; its reports are claims to check."],
+			"Other coding agents (codex, claude, agy, kiro, pi), in parallel. ask: an opinion. delegate: a subtask. " +
+			"review: the uncommitted diff, or changes since base. verify: test a claim. result: a run's report, transcript or verdict. " +
+			"cancel: stop a run or background command. Workers see only the task and the directory; reports are claims to check. " +
+			"Not for small tasks. With background the result arrives as a message; never poll. write returns a patch for oms_changes.",
 		parameters: Type.Object({
-			action: choice(ACTIONS),
-			task: Type.String({ description: "Goal, paths, constraints, what to report" }),
+			action: choice(AGENT_ACTIONS),
+			task: Type.Optional(Type.String({ description: "Goal, paths, constraints, what to report" })),
+			id: Type.Optional(Type.String({ description: "result, cancel: the run. ask, delegate: follow up on it" })),
 			provider: Type.Optional(
 				Type.String({ description: "Omit to let OMS choose; or an account from oms_status. A paid one only if the user asked" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
-			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy; returns a patch to apply only if you agree" })),
-			background: Type.Optional(Type.Boolean({ description: "Return now; the result arrives as a message" })),
-			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on" })),
+			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy" })),
+			background: Type.Optional(Type.Boolean({ description: "Return now" })),
 			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B to compare with" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
+			transcript: Type.Optional(Type.Boolean({ description: "result: output so far, or from offset" })),
+			offset: Type.Optional(Type.Number({ minimum: 0 })),
+			verdict: Type.Optional(choice(VERDICTS)),
+			check_workspace: Type.Optional(Type.Boolean({ description: "result: compare Git with a recorded verification command" })),
 		}),
 		executionMode: "parallel",
 		async execute(_id, params, signal, onUpdate, ctx) {
 			// Field by field: Pi lets arguments pass that the schema does not offer.
-			const { action, task, provider, model, effort, profile, continue_run, base: since } = params;
+			const { action, task, id, provider, model, effort, profile, base: since } = params;
 			const { write, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
+			if (action === "result" || action === "cancel") {
+				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
+				if (action === "cancel") return cancel(id);
+				return result(id, params);
+			}
+			if (!task) throw new Error(`${action} needs task: the goal, paths, constraints and what to report.`);
 			const request = {
 				...base(ctx),
 				action,
@@ -382,33 +410,34 @@ export default function oms(pi: ExtensionAPI): void {
 				model,
 				effort,
 				profile,
-				continue_run,
+				continue_run: id,
 				base: since,
 				...(write ? { mode: "write" as const } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};
 			const told = !write && (await tell(request));
-			if (told) return text(`${told.id} is still working and takes this along; its result will cover it.`, told);
+			if (told) return reply(`${told.id} is still working and takes this along; its result will cover it.`, told);
 			const { run, duplicate } = await consent.start(ctx, request, start, signal);
 			if (detached) {
 				if (!duplicate) announce(run.id, "result");
 				const note = duplicate ? "An identical run is already working" : "Started";
 				const wait = run.activity ? `, ${run.activity}` : "";
-				return text(`${note}: ${run.id}${wait}. Go on with other work; its result will arrive as a message.`, run);
+				return reply(`${note}: ${run.id}${wait}. Go on with other work; its result will arrive as a message.`, run);
 			}
-			const cancel = () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
-			signal?.addEventListener("abort", cancel, { once: true });
-			if (signal?.aborted) cancel();
+			const stop = () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
+			signal?.addEventListener("abort", stop, { once: true });
+			if (signal?.aborted) stop();
 			progress.set(run.id, (activity) => onUpdate?.(text(activity, run)));
 			try {
 				const { run: done } = await core.call("agent.wait", { id: run.id });
-				return text(format.report(done), done);
+				return reply(format.report(done), done);
 			} finally {
 				progress.delete(run.id);
-				signal?.removeEventListener("abort", cancel);
+				signal?.removeEventListener("abort", stop);
 			}
 		},
 		renderCall: (args, theme) => {
+			if (args.action === "result" || args.action === "cancel") return new Text(`${theme.bold(`oms ${args.action}`)} ${args.id ?? ""}`, 0, 0);
 			const target = [args.provider, args.model, args.effort].filter(Boolean).join(" ") || "auto";
 			const task = format.clean(args.task ?? "").split("\n", 1)[0] ?? "";
 			return new Text(`${theme.bold(`oms ${args.action ?? ""}`)} ${target} ${theme.fg("muted", task)}`, 0, 0);
@@ -421,56 +450,42 @@ export default function oms(pi: ExtensionAPI): void {
 		},
 	});
 
-	status(pi, { core, owner, paid: consent });
+	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent });
 
-	pi.registerTool({
-		name: "oms_result",
-		label: "OMS result",
-		description: "Full report, transcript or patch path of an agent or job; can record your verdict.",
-		parameters: Type.Object({
-			id: Type.String(),
-			transcript: Type.Optional(Type.Boolean({ description: "Its output so far, or from offset" })),
-			offset: Type.Optional(Type.Number({ minimum: 0 })),
-			verdict: Type.Optional(choice(VERDICTS)),
-			check_workspace: Type.Optional(Type.Boolean({ description: "Compare Git now with a recorded verification job" })),
-		}),
-		async execute(_id, { id, transcript, offset, verdict, check_workspace }) {
-			if (verdict) await core.call("agent.verdict", { id, verdict });
-			const { run, text: full, workspace_comparison } = await core.call("agent.result", { id, ...(check_workspace ? { check_workspace } : {}) });
-			// The session that takes over has not read it.
-			if (!isLive(run) && !passing.waiting) known(id);
-			if (transcript) return text(`${format.line(run)}\n${await output(run, offset)}`, run);
-			if (isLive(run)) {
-				const how = background.has(id) ? "Its result will arrive as a message; do not ask again." : "Ask again later.";
-				return text(`${format.line(run)}\nStill working. ${how}`, run);
-			}
-			const from = offset ?? 0;
-			const body = format.clean(full || run.summary);
-			const rest = body.length - from - PAGE;
-			const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${from + PAGE}]` : "";
-			const comparison = format.workspaceComparison(workspace_comparison);
-			return text(`${format.facts(run)}${comparison ? `\n${comparison}` : ""}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run);
-		},
-	});
-
-	/** A part of a transcript; offsets are bytes, as the core counts them. */
-	async function output(run: Run, offset?: number): Promise<string> {
-		const { text: page, next } = await core.call("agent.output", { id: run.id, ...(offset === undefined ? {} : { offset }) });
-		if (offset === undefined) return `${format.quote(page.slice(-PAGE), run)}\n[the end so far; offset 0 is the beginning]`;
-		if (!page) return "[nothing after this offset]";
-		return `${format.quote(page, run)}\n[continue with offset ${next}]`;
+	async function result(id: string, { transcript, offset, verdict, check_workspace }: { transcript?: boolean; offset?: number; verdict?: Verdict; check_workspace?: boolean }) {
+		if (verdict) await core.call("agent.verdict", { id, verdict });
+		const { run, text: full, workspace_comparison } = await core.call("agent.result", { id, ...(check_workspace ? { check_workspace } : {}) });
+		// The session that takes over has not read it.
+		if (!isLive(run) && !passing.waiting) known(id);
+		if (transcript) {
+			const { page, more } = await output(run, offset);
+			return reply(`${format.line(run)}\n${page}`, run, more === undefined ? next(run) : [{ tool: "oms_agents", args: { action: "result", id, transcript: true, offset: more }, why: "the next part" }]);
+		}
+		if (isLive(run)) {
+			const how = background.has(id) ? "Its result will arrive as a message; do not ask again." : "Ask again later.";
+			return reply(`${format.line(run)}\nStill working. ${how}`, run);
+		}
+		const from = offset ?? 0;
+		const body = format.clean(full || run.summary);
+		const rest = body.length - from - PAGE;
+		const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${from + PAGE}]` : "";
+		const comparison = format.workspaceComparison(workspace_comparison);
+		const steps = rest > 0 ? [{ tool: "oms_agents", args: { action: "result", id, offset: from + PAGE }, why: "the next page" }, ...next(run)] : next(run);
+		return reply(`${format.facts(run)}${comparison ? `\n${comparison}` : ""}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run, steps);
 	}
 
-	pi.registerTool({
-		name: "oms_cancel",
-		label: "OMS cancel",
-		description: "Stop a running agent or job.",
-		parameters: Type.Object({ id: Type.String() }),
-		async execute(_id, { id }) {
-			const { run } = await core.call("agent.cancel", { id });
-			return text(isLive(run) ? `Cancelling ${id}.` : `${id} had already ended: ${run.status}.`);
-		},
-	});
+	/** A part of a transcript; offsets are bytes, as the core counts them. */
+	async function output(run: Run, offset?: number): Promise<{ page: string; more?: number }> {
+		const { text: page, next: after } = await core.call("agent.output", { id: run.id, ...(offset === undefined ? {} : { offset }) });
+		if (offset === undefined) return { page: `${format.quote(page.slice(-PAGE), run)}\n[the end so far; offset 0 is the beginning]` };
+		if (!page) return { page: "[nothing after this offset]" };
+		return { page: `${format.quote(page, run)}\n[continue with offset ${after}]`, more: after };
+	}
+
+	async function cancel(id: string) {
+		const { run } = await core.call("agent.cancel", { id });
+		return reply(isLive(run) ? `Cancelling ${id}.` : `${id} had already ended: ${run.status}.`, run, []);
+	}
 
 	const passing = handoff(pi, { core, live, background, owner, give: (run, to) => owners.set(run, to), hold, release });
 
@@ -595,6 +610,8 @@ export default function oms(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		context = ctx;
+		arrange();
+		await gate(ctx);
 		const gone = consent.arrive();
 		if (gone.length) ctx.ui.notify(`Your yes to pay for every run on ${gone.join(", ")} stayed with the earlier session; OMS asks again here.`, "warning");
 		if (skew) warn(skew);
@@ -611,8 +628,34 @@ export default function oms(pi: ExtensionAPI): void {
 		refresh();
 	});
 	// Its hooks come before the advisor's below, which then shares its looks.
-	const { look } = changes(pi, core);
-	memory(pi, core);
+	const { look, tool: changesTool } = changes(pi, core);
+	const { tool: memoryTool } = memory(pi, core);
+
+	/** Whether the user has other computers; while that is unknown their tool stays findable. */
+	let machinesHere: boolean | undefined;
+	/**
+	 * Tools that few requests need wait until Pi's `tool_search` loads them, so that
+	 * they are not in every request. Without that tool they are declared as usual.
+	 */
+	function arrange(): void {
+		const search = pi.getAllTools().some((tool) => tool.name === "tool_search");
+		const exposure = search ? "deferred" : "direct";
+		pi.registerTool({ ...changesTool, exposure });
+		pi.registerTool({ ...passing.tool, exposure });
+		pi.registerTool({ ...memoryTool, exposure });
+		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
+		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere === true)] : [])] });
+		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
+	}
+	/** Asks only a core that runs already: nothing starts one for this. */
+	async function gate(ctx: ExtensionContext): Promise<void> {
+		if (!core.started || stale) return;
+		const reply = await within(1500, core.call("machines.status", { cwd: ctx.cwd }).catch(() => undefined));
+		if (!reply || reply.machines.length > 0 === machinesHere) return;
+		machinesHere = reply.machines.length > 0;
+		arrange();
+	}
+	pi.on("resources_discover", (_event, ctx) => gate(ctx));
 
 	/** Asks for a review whose result waits for the next prompt. It starts no turn, so it cannot repeat itself. */
 	async function advise(ctx: ExtensionContext, range?: string): Promise<void> {

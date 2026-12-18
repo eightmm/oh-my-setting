@@ -123,7 +123,7 @@ run("verification output distinguishes exit success from later Git edits", async
 	await assert.rejects(r.tool("bash", { command: "true", record_workspace: true }), /requires background: true/);
 	const id = await start(r, "true", { record_workspace: true });
 	await until("the job result", () => r.messages.some(({ message }) => String(message.content).includes(id)));
-	const checked = () => r.tool("oms_result", { id, check_workspace: true }).then(body);
+	const checked = () => r.tool("oms_agents", { action: "result", id, check_workspace: true }).then(body);
 	assert.match(await checked(), /exit code 0[^]*Current recorded Git content matches/);
 	writeFileSync(join(r.repo, "a.txt"), "later edit\n");
 	assert.match(await checked(), /exit code 0[^]*Current recorded Git content differs[^]*rerun/);
@@ -132,14 +132,14 @@ run("verification output distinguishes exit success from later Git edits", async
 run("what was cancelled or already read is not told again", async (r) => {
 	const id = await start(r, "echo begun; sleep 60", { wake: true });
 	await until("output", () => r.status.some((s) => s?.includes("begun")));
-	const early = body(await r.tool("oms_result", { id, transcript: true }));
+	const early = body(await r.tool("oms_agents", { action: "result", id, transcript: true }));
 	assert.match(early, /^r\w+ running job echo begun; sleep 60 \ds begun\n[^]*\nbegun\n/);
-	assert.match(body(await r.tool("oms_result", { id })), /Still working.*do not ask again/);
-	assert.match(body(await r.tool("oms_cancel", { id })), /Cancelling/);
+	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /Still working.*do not ask again/);
+	assert.match(body(await r.tool("oms_agents", { action: "cancel", id })), /Cancelling/);
 	const second = await start(r, "echo no; exit 1");
 	let read = "";
 	await until("its end", () => {
-		void r.tool("oms_result", { id: second }).then((result) => (read = body(result)));
+		void r.tool("oms_agents", { action: "result", id: second }).then((result) => (read = body(result)));
 		return /exit code 1\]/.test(read);
 	});
 	await quiet();
@@ -152,12 +152,12 @@ run("any part of a log can be read by its offset", async (r) => {
 	const note = /\[lines \d+-\d+ left out\]/;
 	assert.match(r.messages[0]?.message.content, note);
 	assert.ok(r.messages[0]?.message.content.length < 3200);
-	const report = body(await r.tool("oms_result", { id }));
+	const report = body(await r.tool("oms_agents", { action: "result", id }));
 	assert.ok(report.length > 10_000 && note.test(report) && report.includes("line 9000 of"));
-	assert.match(body(await r.tool("oms_result", { id, transcript: true })), /line 9000 of the log\n[^]*offset 0 is the beginning\]$/);
+	assert.match(body(await r.tool("oms_agents", { action: "result", id, transcript: true })), /line 9000 of the log\n[^]*offset 0 is the beginning\]$/);
 	let [offset, seen] = [0, ""];
 	for (let page = 0; page < 20; page++) {
-		const shown = body(await r.tool("oms_result", { id, transcript: true, offset }));
+		const shown = body(await r.tool("oms_agents", { action: "result", id, transcript: true, offset }));
 		const next = /continue with offset (\d+)\]$/.exec(shown)?.[1];
 		if (!next) break;
 		seen += (shown.split("user's words.\n")[1] ?? "").replace(/\n?\n\[end \w{8}\][^]*$/, "\n");
@@ -171,7 +171,7 @@ run("reading on gets past the part that was not kept", async (r) => {
 	await until("the end", () => r.messages.length > 0);
 	let [offset, seen] = [3 * 1024 * 1024 - 60_000, ""];
 	for (let page = 0; page < 60; page++) {
-		const shown = body(await r.tool("oms_result", { id, transcript: true, offset }));
+		const shown = body(await r.tool("oms_agents", { action: "result", id, transcript: true, offset }));
 		seen += shown;
 		const next = Number(/continue with offset (\d+)\]$/.exec(shown)?.[1]);
 		if (!next) break;
@@ -268,7 +268,7 @@ run("a handoff takes along what runs and what has just ended, and tells each onc
 	await until("its end", () => /^oms while/.test(r.status.at(-1) ?? "") && r.status.some((s) => s === "oms 2 jobs"));
 	assert.equal(r.messages.length, 0);
 	await r.tool("oms_handoff", { goal: "GOAL", next: "NEXT" });
-	assert.match(body(await r.tool("oms_result", { id: early })), /exit code 5/);
+	assert.match(body(await r.tool("oms_agents", { action: "result", id: early })), /exit code 5/);
 	writeFileSync(join(r.home, "open"), "");
 	await quiet();
 	assert.equal(r.messages.length, 0, "nothing goes to the session that is left");
@@ -289,7 +289,7 @@ run("a handoff takes along what runs and what has just ended, and tells each onc
 	assert.equal(r.messages.length, 1);
 	assert.deepEqual(new Set(r.messages[0]?.message.details.runs.map((run: { id: string }) => run.id)), new Set([working, early]));
 	assert.match(brief, new RegExp(`results will arrive here as messages:\\n- ${working} job while .*; echo built\\n- ${early} job echo early; exit 5\\n`));
-	const refused = r.tool("oms_delegate", { action: "ask", task: "why?", continue_run: working });
+	const refused = r.tool("oms_agents", { action: "ask", task: "why?", id: working });
 	await assert.rejects(refused, /is a command, no agent/);
 });
 
@@ -342,9 +342,9 @@ run("a script is refused, and what a lost core does not know is not made up", as
 	execFileSync("pkill", ["-KILL", "-P", `${process.pid}`, "-x", "oms-v2"]);
 	await until("the message", () => r.messages.length === 1);
 	const { content, details } = r.messages[0]?.message ?? {};
-	assert.match(content, /the OMS core stopped[^]*What it printed until then: oms_result with its id\.$/);
+	assert.match(content, /the OMS core stopped[^]*What it printed until then: oms_agents result with its id\.$/);
 	assert.doesNotMatch(content, /printed nothing/);
-	assert.match(body(await r.tool("oms_result", { id: details.run.id })), /\nbuilding\n/);
+	assert.match(body(await r.tool("oms_agents", { action: "result", id: details.run.id })), /\nbuilding\n/);
 });
 
 run("`bash = false` leaves Pi's bash alone", async (r) => {

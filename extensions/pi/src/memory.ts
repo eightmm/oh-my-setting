@@ -3,13 +3,13 @@
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { KINDS, type Note, SCOPES, SOURCES } from "./protocol.ts";
 
-const ACTIONS = ["remember", "recall", "forget", "obsolete"] as const;
+const ACTIONS = ["remember", "recall", "forget", "update"] as const;
 const OFFER = "oms-memory";
 /** Milliseconds the first request waits for the notes. */
 const WAIT = 1500;
@@ -24,14 +24,14 @@ function kept(): boolean {
 
 const said = (n: Note) => `"${format.clean(n.content)}" (${n.scope} ${n.kind.replace("_", " ")}, ${n.id})`;
 
-export function memory(pi: ExtensionAPI, core: Pick<Core, "call">): void {
+export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 	const text = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
-	pi.registerTool({
+	const tool = defineTool({
 		name: "oms_memory",
 		label: "OMS memory",
 		description:
 			"Notes kept across sessions for the user, this machine or project (default). remember only what the user asked or agreed to keep, " +
-			"never your guesses; recall (text: words) before asking again. Correct one: remember with its id. obsolete: code or user now say otherwise (they win). forget deletes. key: topic, e.g. package-manager.",
+			"never your guesses; recall (text: words) before asking again. update id with text corrects it; update id alone marks it obsolete, when code or user now say otherwise (they win). forget deletes. key: topic, e.g. package-manager.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof ACTIONS)[number]>({ type: "string", enum: ACTIONS }),
 			text: Type.Optional(Type.String()),
@@ -41,15 +41,19 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">): void {
 			source: one(SOURCES),
 			key: Type.Optional(Type.String()),
 		}),
-		async execute(_id, { action, text: words, id, scope = "project", kind, source, key }, _signal, _onUpdate, ctx) {
+		async execute(_id, { action, text: words, id, scope: given, kind, source, key }, _signal, _onUpdate, ctx) {
+			const scope = given ?? (action === "remember" && !id ? "project" : undefined);
 			const { cwd } = ctx;
 			if (action === "recall") {
 				const { text: notes } = await core.call("memory.recall", { cwd, ...(words ? { query: words } : {}), limit: 30 });
 				return text(notes ? `Notes; the code, config and the user's words win over them:\n${notes}` : "No note fits.");
 			}
-			if (action === "remember") {
-				if (!words || !kind || !source) throw new Error("remember needs text, kind and source.");
-				const { entry, known } = await core.call("memory.save", { cwd, scope, kind, source, content: words, ...(key ? { key } : {}), ...(id ? { replace: id } : {}) });
+			if (action === "update" && !id) throw new Error("update needs the id of a note.");
+			if (action === "remember" || (action === "update" && words)) {
+				if (!words || (action === "remember" && (!kind || !source))) throw new Error("remember needs text, kind and source.");
+				// A correction keeps the scope, kind, source and key it does not change.
+				const keep = { ...(scope ? { scope } : {}), ...(kind ? { kind } : {}), ...(source ? { source } : {}), ...(key ? { key } : {}) };
+				const { entry, known } = await core.call("memory.save", { cwd, ...keep, content: words, ...(id ? { replace: id } : {}) });
 				// The user sees every note that is kept, and how to take it back.
 				if (!known) ctx.ui.notify(`OMS will remember ${said(entry)}. Ask to forget it, or remove it under memory in /oms.`, "info");
 				return text(known ? `Already kept as ${entry.id}.` : `Kept as ${entry.id}${id ? `; ${id} is obsolete` : ""}.`);
@@ -60,6 +64,8 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">): void {
 			return text(`${action === "forget" ? "Forgotten" : "Obsolete"}: ${entry.id}.`);
 		},
 	});
+	// Found through Pi's tool_search; oms.ts declares it outright when that is missing.
+	pi.registerTool({ ...tool, exposure: "deferred" });
 
 	// Once per session, before its first request: the closest notes, so that nobody has to repeat them.
 	const offered = new Set<string>();
@@ -87,4 +93,5 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">): void {
 		const head = "Notes the user asked OMS to keep, from earlier sessions. The code, config and the user's words now win; oms_memory recalls more or corrects one.";
 		return { message: { customType: OFFER, content: `${head}\n${found.text}`, display: false } };
 	});
+	return { tool };
 }

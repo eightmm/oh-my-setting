@@ -1,6 +1,8 @@
 // The real core binary with the fake provider CLIs, and a stand-in for Pi's API.
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -175,4 +177,86 @@ export async function until(what: string, test: () => boolean): Promise<void> {
 		if (Date.now() > end) throw new Error(`timed out: ${what}`);
 		await new Promise((r) => setTimeout(r, 20));
 	}
+}
+
+const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
+const entry = join(import.meta.dirname, "../src/oms.ts");
+
+export type Call = readonly [name: string, args: object];
+// biome-ignore lint: request bodies are only inspected here.
+export type Request = any;
+
+/**
+ * Local models that answer each request with text or with tool calls. Each
+ * provider has an address of its own: any but the first counts as remote.
+ */
+export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Promise<string | Call[]>, ids: Record<string, string[]> = { local: ["local"] }) {
+	const requests: Request[] = [];
+	const listen = async (request: IncomingMessage, response: ServerResponse) => {
+		let body = "";
+		for await (const chunk of request) body += chunk;
+		const sent = JSON.parse(body);
+		requests.push(sent);
+		const said = await answer(requests.length, sent);
+		const calls = (said: Call[]) =>
+			said.map(([name, args], index) => ({
+				index,
+				id: `call-${requests.length}-${index}`,
+				type: "function",
+				function: { name, arguments: JSON.stringify(args) },
+			}));
+		const delta = typeof said === "string" ? { content: said } : { tool_calls: calls(said) };
+		const row = { id: "c", object: "chat.completion.chunk", created: 1, model: sent.model };
+		const reason = typeof said === "string" ? "stop" : "tool_calls";
+		response.writeHead(200, { "content-type": "text/event-stream" });
+		for (const choice of [{ delta: { role: "assistant", ...delta } }, { delta: {}, finish_reason: reason }]) {
+			response.write(`data: ${JSON.stringify({ ...row, choices: [{ index: 0, ...choice }] })}\n\n`);
+		}
+		response.end("data: [DONE]\n\n");
+	};
+	const servers = Object.entries(ids).map(([name, models], i) => ({ name, models, host: `127.0.0.${i + 1}`, server: createServer(listen) }));
+	const providers = await Promise.all(
+		servers.map(async ({ name, models, host, server }) => {
+			await new Promise<void>((done) => server.listen(0, host, done));
+			const baseUrl = `http://${host}:${(server.address() as AddressInfo).port}/v1`;
+			return [name, { baseUrl, api: "openai-completions", apiKey: "none", models: models.map((id) => ({ id })) }];
+		}),
+	);
+	mkdirSync(join(home, ".pi/agent"), { recursive: true });
+	writeFileSync(join(home, ".pi/agent/models.json"), JSON.stringify({ providers: Object.fromEntries(providers) }));
+	const close = () => {
+		for (const { server } of servers) server.close();
+	};
+	return { requests, close };
+}
+
+/** The real Pi in RPC mode with the extension, or without it if `oms` is false. */
+export function start(cwd: string, ...args: string[]) {
+	return launch(cwd, args);
+}
+
+export function launch(cwd: string, args: string[], { oms = true } = {}) {
+	const keep = args.includes("--session-dir") ? [] : ["--no-session"];
+	const all = ["--mode", "rpc", ...keep, "--offline", "--no-extensions", ...(oms ? ["-e", entry] : []), ...args];
+	const child = spawn(process.execPath, [pi, ...all], { cwd });
+	const closed = new Promise((r) => child.once("close", r));
+	const seen = { out: "", err: "" };
+	child.stdout.on("data", (chunk) => {
+		seen.out += chunk;
+	});
+	child.stderr.on("data", (chunk) => {
+		seen.err += chunk;
+	});
+	return {
+		seen,
+		send: (message: object) => child.stdin.write(`${JSON.stringify(message)}\n`),
+		until: (what: RegExp) =>
+			until(`${what}`, () => what.test(seen.out)).catch((error) => {
+				throw new Error(`${error.message}\n${seen.err}\n${seen.out.slice(-3000)}`);
+			}),
+		async stop() {
+			child.kill();
+			await closed;
+		},
+	};
 }
