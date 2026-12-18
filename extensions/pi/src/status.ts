@@ -6,7 +6,7 @@ import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { describe, inspect } from "./main.ts";
 import { type Candidate, type GitState, type Hosted, isLive, type Reading, type Machine, type Provider, type Run, type RunRequest, type Work } from "./protocol.ts";
-import { flat, lives, OLD, silent, span } from "./view.ts";
+import { lives, OLD, silent, span } from "./view.ts";
 
 export interface StatusHost {
 	core: Pick<Core, "call">;
@@ -21,7 +21,7 @@ export interface StatusHost {
 const size = (tokens: number): string => (tokens < 1000 ? `${Math.round(tokens)}` : `${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}k`);
 
 const oneLine = (text: string, length: number): string => {
-	const line = flat(text);
+	const line = format.flat(text);
 	return line.length > length ? `${line.slice(0, length)}…` : line;
 };
 

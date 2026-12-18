@@ -19,6 +19,9 @@ export const why = (candidates: Candidate[]): string[] =>
 		return clean(`${c.provider}${model} ${c.outcome}: ${c.reasons.filter((r) => !SAID.has(r)).join("; ")}`);
 	});
 
+/** Untrusted text as a single line. */
+export const flat = (text: string): string => clean(text).replace(/\s+/g, " ").trim();
+
 export function seconds(run: Run, now = Date.now() / 1000): number {
 	return Math.max(0, Math.round((run.finished_at ?? now) - (run.started_at ?? run.created_at)));
 }
@@ -170,12 +173,16 @@ export function left(used: number): string {
 	return rest > 0 && rest < 1 ? "<1%" : `${Math.floor(rest)}%`;
 }
 
+/** A time in whole minutes, hours or days: `40m`, `5h`, `3d`. */
+export function rough(secs: number): string {
+	const minutes = Math.max(0, Math.round(secs / 60));
+	if (minutes < 60) return `${minutes}m`;
+	return minutes > 48 * 60 ? `${Math.round(minutes / 1440)}d` : `${Math.round(minutes / 60)}h`;
+}
+
 /** The time left until `at` with a leading space, or nothing when unknown. */
 export function until(at: number | null, now: number): string {
-	if (!at) return "";
-	const minutes = Math.max(0, Math.round((at - now) / 60));
-	if (minutes < 60) return ` ${minutes}m`;
-	return minutes > 48 * 60 ? ` ${Math.round(minutes / 1440)}d` : ` ${Math.round(minutes / 60)}h`;
+	return at ? ` ${rough(at - now)}` : "";
 }
 
 /** Models with the same efforts and context share a line; a catalog can be long. */
