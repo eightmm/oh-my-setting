@@ -293,7 +293,7 @@ fn main() -> ExitCode {
         .enable_all()
         .build();
     let outcome = match &runtime {
-        Ok(runtime) => runtime.block_on(run(command, cli.json)),
+        Ok(runtime) => runtime.block_on(guarded(command, cli.json)),
         Err(e) => Err(Failure::invalid(e.to_string())),
     };
     if let Ok(runtime) = runtime {
@@ -321,6 +321,47 @@ async fn stop_signal() {
         _ = int.recv() => {}
         _ = hup.recv() => {}
     }
+}
+
+/// A command that is not the core: a stop signal first ends the probes and helpers
+/// it started, which run in groups of their own and would outlive it. The command
+/// itself is not dropped, so runs and jobs it supervises are left as they were. The
+/// signals are awaited on a thread of their own, which a command that blocks its
+/// thread does not hold up. The core stops on
+/// these signals, and the runtime drops what it was still asking, groups and all.
+async fn guarded(command: Command, json: bool) -> Result<ExitCode> {
+    if !matches!(command, Command::Serve | Command::Pane { .. }) {
+        let (ready, listening) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let watch = async move {
+                let signals = (
+                    signal(SignalKind::terminate()),
+                    signal(SignalKind::interrupt()),
+                    signal(SignalKind::hangup()),
+                );
+                let (Ok(mut term), Ok(mut int), Ok(mut hup)) = signals else {
+                    let _ = ready.send(());
+                    return;
+                };
+                let _ = ready.send(());
+                let number = tokio::select! {
+                    _ = term.recv() => 15,
+                    _ = int.recv() => 2,
+                    _ = hup.recv() => 1,
+                };
+                oms_core::process::end_helpers();
+                std::process::exit(128 + number);
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            if let Ok(runtime) = runtime {
+                runtime.block_on(watch);
+            }
+        });
+        let _ = listening.recv();
+    }
+    run(command, json).await
 }
 
 async fn run(command: Command, json: bool) -> Result<ExitCode> {
@@ -446,6 +487,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             let wide = providers.iter().map(|p| p.id.len()).max().unwrap_or(0);
             for p in &providers {
                 say!("{}", provider_line(p, wide.max(8)));
+                if let Some(note) = unanswered(p).filter(|_| !full) {
+                    say!("         note: {note}");
+                }
                 if full {
                     match (&p.program, &p.version) {
                         (Some(path), Some(version)) => {
@@ -779,6 +823,14 @@ async fn watch(manager: &Manager, id: Option<String>) -> Result<()> {
 
 fn views(runs: &[RunRecord]) -> Vec<serde_json::Value> {
     runs.iter().map(rpc::view).collect()
+}
+
+/// Why a provider shows nothing: `status` has no room for other notes.
+fn unanswered(p: &Status) -> Option<&str> {
+    p.notes
+        .iter()
+        .map(String::as_str)
+        .find(|n| n.contains("did not answer within"))
 }
 
 fn provider_line(p: &Status, wide: usize) -> String {

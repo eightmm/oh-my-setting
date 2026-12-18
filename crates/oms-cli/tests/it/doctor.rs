@@ -1,7 +1,12 @@
 //! The Tools part of `doctor`, with stand-ins for every program it asks.
-use crate::rig::Rig;
-use serde_json::Value;
-use std::{fs, os::unix::fs::PermissionsExt, time::Instant};
+use crate::rig::{Rig, alive, eventually};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 fn stub(rig: &Rig, name: &str, body: &str) {
     let path = rig.home.join("bin").join(name);
@@ -360,4 +365,114 @@ esac"#,
     );
     old.kill().unwrap();
     old.wait().unwrap();
+}
+
+/// Every provider CLI as a stand-in that never answers and has a child of its own.
+/// Returns the file where each writes its own and its child's process id.
+fn hanging(rig: &Rig) -> std::path::PathBuf {
+    let pids = rig.home.join("pids");
+    let body = format!(
+        "echo $$ >>'{0}'\nsleep 300 &\necho $! >>'{0}'\nwait",
+        pids.display()
+    );
+    for name in ["codex", "claude", "agy", "kiro-cli", "pi"] {
+        stub(rig, name, &body);
+    }
+    pids
+}
+
+fn left(pids: &std::path::Path) -> Vec<String> {
+    let all = fs::read_to_string(pids).unwrap_or_default();
+    all.lines().filter(|p| alive(p)).map(Into::into).collect()
+}
+
+#[test]
+fn status_ends_within_its_bound_when_no_cli_answers_and_leaves_none_running() {
+    let rig = Rig::new();
+    let pids = hanging(&rig);
+    let start = Instant::now();
+    let shown = String::from_utf8(rig.cli(&["status"]).stdout).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(22),
+        "{:?}",
+        start.elapsed()
+    );
+    let late = shown
+        .matches("note: its CLI did not answer within 15 s")
+        .count();
+    assert_eq!(late, 5, "{shown}");
+    eventually("no probe is left", || left(&pids).is_empty());
+}
+
+#[test]
+fn a_stop_signal_ends_the_probes_of_a_command_and_of_the_core() {
+    use std::os::unix::process::ExitStatusExt;
+    let rig = Rig::new();
+    let pids = hanging(&rig);
+    let started = || {
+        fs::read_to_string(&pids)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let term = |pid: u32| {
+        let sent = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        assert!(sent.unwrap().success());
+    };
+    let mut status = rig.command();
+    status
+        .arg("status")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut status = status.spawn().unwrap();
+    // Each of the five asks for its version first.
+    eventually("the probes run", || started() >= 10);
+    term(status.id());
+    let ended = status.wait().unwrap();
+    assert_eq!(ended.code().or(ended.signal().map(|s| 128 + s)), Some(143));
+    eventually("no probe of status is left", || left(&pids).is_empty());
+    fs::remove_file(&pids).unwrap();
+    // The core, asked by a session.
+    let mut core = rig.serve();
+    core.send("providers.list", json!({"refresh": true}));
+    eventually("the core's probes run", || started() >= 10);
+    term(core.child.id());
+    assert!(core.child.wait().unwrap().success());
+    eventually("no probe of the core is left", || left(&pids).is_empty());
+}
+
+#[test]
+fn a_cli_that_stops_answering_is_shown_unknown_and_its_last_reading_stays() {
+    let rig = Rig::new();
+    let first = rig.json(&["status"]);
+    let claude = |all: &Value| {
+        let rows = all["providers"].as_array().unwrap();
+        rows.iter().find(|p| p["id"] == "claude").unwrap().clone()
+    };
+    assert_eq!(claude(&first)["auth"], "ok", "{first}");
+    rig.put("hang.claude", "");
+    let start = Instant::now();
+    let late = claude(&rig.json(&["status"]));
+    assert!(
+        start.elapsed() < Duration::from_secs(22),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(
+        late["notes"]
+            .to_string()
+            .contains("did not answer within 15 s"),
+        "{late}"
+    );
+    assert_ne!(late["auth"], "ok", "{late}");
+    eventually("no probe is left", || {
+        left(&rig.home.join("hung")).is_empty()
+    });
+    // `doctor` shows what was read before; nothing new was kept.
+    let kept = claude(&rig.json(&["doctor"]));
+    assert_eq!(kept["auth"], "ok", "{kept}");
+    assert!(kept["checked_at"].as_i64() > Some(0), "{kept}");
+    assert_eq!(kept["checked_at"], claude(&first)["checked_at"], "{kept}");
 }
