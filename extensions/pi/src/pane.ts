@@ -74,7 +74,7 @@ export function inTmux(): "ours" | "theirs" | undefined {
 	return ours !== undefined && real(process.env.TMUX.split(",")[0] ?? "") === ours ? "ours" : "theirs";
 }
 
-const tmux = (...args: string[]): Promise<string> =>
+export const tmux = (...args: string[]): Promise<string> =>
 	new Promise((resolve, reject) => {
 		execFile("tmux", args, { timeout: 5000 }, (error, out) => (error ? reject(error) : resolve(out.trim())));
 	});
