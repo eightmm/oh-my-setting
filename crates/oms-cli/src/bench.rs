@@ -1,7 +1,7 @@
 //! `oms-v2 bench`: ties a measured number to the code that gave it.
-use clap::Args;
+use clap::{Args, ValueEnum};
 use oms_core::{
-    bench::{self, Record, Tail},
+    bench::{self, Kind, Record, Tail},
     config::{Config, Paths},
     remote::{self, Event, Progress},
     scrub, slurm,
@@ -27,6 +27,22 @@ pub struct Bench {
     /// A smaller number is better.
     #[arg(long, requires = "metric")]
     lower: bool,
+    /// What decides the conditions that must match: `speed` needs the same GPU model,
+    /// GPU count and precision; `quality` the same dataset, version, split and
+    /// evaluation budget. Without it every condition and the computer must match.
+    #[arg(long, requires = "metric")]
+    kind: Option<KindArg>,
+    /// A condition of this run, such as `gpu_model=A100` or `seed=3`; again for more.
+    #[arg(long, value_name = "KEY=VALUE", requires = "metric")]
+    set: Vec<String>,
+    /// A JSON file the command writes, read when it has ended: the metric, and
+    /// conditions such as dataset.name, dataset.split, hardware.gpu_model,
+    /// runtime.precision or configuration.seed. A file the run did not write is not read.
+    #[arg(long, value_name = "FILE", requires = "metric")]
+    meta: Option<std::path::PathBuf>,
+    /// A condition at a dotted path of the --meta file, such as `data=eval.set.name`.
+    #[arg(long, value_name = "KEY=PATH", requires = "meta")]
+    pick: Vec<String>,
     /// Read the output of a command or job on another computer that has ended.
     #[arg(
         long,
@@ -40,19 +56,50 @@ pub struct Bench {
     command: Vec<String>,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum KindArg {
+    Speed,
+    Quality,
+}
+
 pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
     let paths = Paths::from_env()?;
     let store = Store::open(&paths.state)?;
     let cwd = std::env::current_dir()?;
     let (project, key) = bench::project(&cwd).await?;
+    let listed = async |name| {
+        // The JSON holds the tree of each run; the reader compares.
+        let here = match json {
+            true => None,
+            false => bench::identify(&cwd, &store).await.ok(),
+        };
+        let here = here.map(|(.., tree)| tree);
+        list(&bench::load(&store, &key), name, here.as_deref(), json)
+    };
     let Some(name) = args.name.clone() else {
-        return list(&bench::load(&store, &key), None, json);
+        return listed(None).await;
     };
     let Some(metric) = args.metric.clone().filter(|m| !m.is_empty()) else {
-        return list(&bench::load(&store, &key), Some(&name), json);
+        return listed(Some(&name)).await;
     };
+    let pairs = |all: &[String]| {
+        all.iter()
+            .map(|p| bench::pair(p))
+            .collect::<Result<Vec<_>>>()
+    };
+    let (set, picks) = (pairs(&args.set)?, pairs(&args.pick)?);
+    let mut notes = Vec::new();
+    // Whether the command wrote the file shows in it, not in a clock's seconds.
+    let before = args
+        .meta
+        .as_deref()
+        .filter(|_| args.from.is_none())
+        .map(bench::stamp);
     let (mut record, tail) = match &args.from {
-        Some(id) => elsewhere(&paths, &store, &project, id, &name, &metric, args.lower).await?,
+        Some(id) => {
+            let at = (cwd.as_path(), &paths, &store, project.as_str(), id.as_str());
+            elsewhere(at, &name, &metric, args.lower, &mut notes).await?
+        }
         None if args.command.is_empty() => {
             return Err(Failure::invalid(
                 "--metric needs a command after -- or --from ID",
@@ -60,23 +107,79 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         }
         None => here(&cwd, &store, &args, &name, &metric).await?,
     };
-    let (value, exit, note) = bench::settle(&tail.text(), &metric, record.exit);
+    record.repository = Some(project);
+    record.from = args.from.clone();
+    record.kind = args.kind.map(|k| match k {
+        KindArg::Speed => Kind::Speed,
+        KindArg::Quality => Kind::Quality,
+    });
+    let meta = args.meta.as_ref().filter(|_| record.exit == 0).map(|path| {
+        let after = bench::stamp(path);
+        match &before {
+            Some(before @ Some(_)) if *before == after => Err(format!(
+                "{} was not written by this run: neither its {metric} nor its conditions \
+                 are taken, no value recorded",
+                path.display()
+            )),
+            // A file here says nothing about which run elsewhere wrote it.
+            _ => bench::meta(path, &metric, &picks)
+                .map(|(found, value)| (found, value.filter(|_| args.from.is_none()))),
+        }
+    });
+    let (value, exit, note) = match meta {
+        Some(Err(why)) => (None, 1, Some(why)),
+        Some(Ok((found, Some(value)))) => {
+            record.conditions.extend(found);
+            (Some(value), 0, None)
+        }
+        Some(Ok((found, None))) => {
+            record.conditions.extend(found);
+            bench::settle(&tail.text(), &metric, record.exit)
+        }
+        None => bench::settle(&tail.text(), &metric, record.exit),
+    };
+    record.conditions.extend(set);
+    if let (Some(n), Some(given)) = (record.gpus, record.conditions.get("gpu_count"))
+        && *given != n.to_string()
+    {
+        notes.push(format!(
+            "gpu_count {given} was given; Slurm counted {n} for one task of the job"
+        ));
+    }
     (record.value, record.exit) = (value, exit);
-    let earlier = bench::load(&store, &key);
-    bench::save(&store, &key, &record)?;
-    for note in note.into_iter().chain([bench::compare(&earlier, &record)]) {
-        eprintln!("[{note}]");
+    // The same run read again is no repeat of it.
+    let mut earlier = bench::load(&store, &key);
+    earlier.retain(|r| !bench::same_reading(r, &record));
+    if !bench::save(&store, &key, &record)? {
+        notes.push(format!(
+            "the earlier reading of {} has a value and stays",
+            record.from.as_deref().unwrap_or_default()
+        ));
+    }
+    let compared = bench::compare(&earlier, &record);
+    for line in notes
+        .iter()
+        .chain(&note)
+        .map(String::as_str)
+        .chain(compared.lines())
+    {
+        eprintln!("[{line}]");
     }
     Ok(ExitCode::from(u8::try_from(exit).unwrap_or(1)))
 }
 
-fn list(all: &[Record], name: Option<&str>, json: bool) -> Result<ExitCode> {
+/// `here` is the tree of the files as they are now.
+fn list(all: &[Record], name: Option<&str>, here: Option<&str>, json: bool) -> Result<ExitCode> {
     let now = oms_core::now();
+    let line = |r: &Record| match here.is_some() && r.tree.as_deref() == here {
+        true => line(r, now) + "  (the files here now)",
+        false => line(r, now),
+    };
     if let Some(name) = name {
         let all: Vec<_> = all.iter().filter(|r| r.name == name).collect();
         match json {
             true => say!("{:#}", serde_json::json!(all)),
-            false => all.iter().for_each(|r| say!("{}", line(r, now))),
+            false => all.iter().for_each(|r| say!("{}", line(r))),
         }
         return Ok(ExitCode::SUCCESS);
     }
@@ -90,7 +193,7 @@ fn list(all: &[Record], name: Option<&str>, json: bool) -> Result<ExitCode> {
     }
     let wide = names.keys().map(|n| n.len()).max().unwrap_or(0);
     for (name, (runs, last)) in &names {
-        say!("{name:<wide$}  {runs} runs, last {}", line(last, now));
+        say!("{name:<wide$}  {runs} runs, last {}", line(last));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -149,6 +252,11 @@ async fn here(
         started_at,
         secs: i64::try_from(clock.elapsed().as_secs()).unwrap_or(i64::MAX),
         exit,
+        kind: None,
+        conditions: BTreeMap::new(),
+        repository: None,
+        workspace: None,
+        from: None,
     };
     Ok((record, tail.into_inner()))
 }
@@ -163,15 +271,14 @@ async fn pump(mut from: impl AsyncRead + Unpin, mut to: impl Write, tail: &RefCe
     }
 }
 
-/// The output of a command or job that has ended, the way `attach` gets it.
+/// The output of a command or job that has ended, the way `attach` gets it, and
+/// whether it ran on the files that are here now.
 async fn elsewhere(
-    paths: &Paths,
-    store: &Store,
-    project: &str,
-    id: &str,
+    (cwd, paths, store, project, id): (&std::path::Path, &Paths, &Store, &str, &str),
     name: &str,
     metric: &str,
     lower: bool,
+    notes: &mut Vec<String>,
 ) -> Result<(Record, Tail)> {
     let before = remote::load(store, id)?;
     if before.project != project {
@@ -201,7 +308,34 @@ async fn elsewhere(
     if tail.is_empty() && record.slurm.is_some() {
         eprintln!("[the job has no output to read]");
     }
-    Ok((from_remote(name, metric, lower, &record, code), tail))
+    let mut found = from_remote(name, metric, lower, &record, code);
+    let Some(commit) = found.tree.clone() else {
+        notes.push(match record.changed_there {
+            0 => format!("the code {id} ran on is unknown"),
+            n => format!(
+                "{id} ran on {n} files that differ from its commit there: its code is unknown"
+            ),
+        });
+        return Ok((found, tail));
+    };
+    let Some(tree) = bench::tree_of(cwd, &commit).await else {
+        notes.push(format!(
+            "the commit {id} ran on is not here: whether it is the code here now is unknown"
+        ));
+        return Ok((found, tail));
+    };
+    let now = bench::identify(cwd, store)
+        .await
+        .ok()
+        .map(|(.., tree)| tree);
+    if now.as_ref() != Some(&tree) {
+        notes.push(format!(
+            "{id} ran on {}, not on the files here now: its number is not the current code's",
+            bench::at(&found)
+        ));
+    }
+    found.tree = Some(tree);
+    Ok((found, tail))
 }
 
 /// What a command that was started elsewhere left, as far as it is known.
@@ -220,12 +354,18 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         computer: r.slurm.is_none().then(|| r.computer.clone()).flatten(),
         job: r.slurm.as_ref().and_then(|s| s.job.clone()),
         gpus: rows().find_map(|j| j.gpus),
-        commit: r.head.clone(),
-        changed: r.changed,
-        tree: r.commit.clone(),
+        // A command in a directory there has no commit here.
+        commit: r.head.clone().or(r.commit.clone()),
+        changed: r.changed + r.changed_there,
+        tree: r.commit.clone().filter(|_| r.changed_there == 0),
         started_at: r.started_at,
         secs: secs.max(0),
         exit,
+        kind: None,
+        conditions: BTreeMap::new(),
+        repository: None,
+        workspace: r.directory.clone(),
+        from: Some(r.id.clone()),
     }
 }
 
@@ -246,8 +386,11 @@ fn line(r: &Record, now: i64) -> String {
     };
     let command = scrub::head(r.command.lines().next().unwrap_or_default(), 60);
     let place = format!("{} {}s", r.machine, r.secs);
+    let kind = r.kind.map(|k| format!("{k:?} ").to_lowercase());
+    let given = r.conditions.iter().map(|(k, v)| format!("{k}={v} "));
+    let given: String = kind.into_iter().chain(given).collect();
     format!(
-        "{} ago  {value}  {}  {place}  {command}",
+        "{} ago  {value}  {}  {place}  {given}{command}",
         ago(now - r.started_at),
         bench::at(r)
     )
