@@ -147,9 +147,11 @@ export function rig(options: { bin?: string } = {}): Rig {
 			rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 		},
 	};
+	const active = new Set(["bash"]);
 	const api = {
 		registerTool: (tool: Any) => {
 			self.tools[tool.name] = tool;
+			if (tool.defaultActive ?? !["deferred", "codemode", "hidden"].includes(tool.exposure)) active.add(tool.name);
 		},
 		registerCommand: (name: string, command: Any) => {
 			commands[name] = command;
@@ -158,7 +160,11 @@ export function rig(options: { bin?: string } = {}): Rig {
 		on: (event: string, handler: Any) => {
 			(handlers[event] ??= []).push(handler);
 		},
-		getActiveTools: () => Object.keys({ bash: 1, ...self.tools }),
+		getActiveTools: () => [...active],
+		setActiveTools: (names: string[]) => {
+			active.clear();
+			for (const name of names) active.add(name);
+		},
 		getAllTools: () => Object.values({ bash: { name: "bash" }, ...self.tools }).map((t) => ({ ...t, sourceInfo: { source: self.bash } })),
 		getSettings: () => self.settings,
 		sendMessage: (message: Any, options: Any) => self.messages.push({ message, options }),
@@ -171,8 +177,9 @@ export function rig(options: { bin?: string } = {}): Rig {
 	return self;
 }
 
+/** The deadline only ends a wait that failed, so it leaves room for a busy two-CPU CI runner. */
 export async function until(what: string, test: () => boolean): Promise<void> {
-	const end = Date.now() + 15_000;
+	const end = Date.now() + 60_000;
 	while (!test()) {
 		if (Date.now() > end) throw new Error(`timed out: ${what}`);
 		await new Promise((r) => setTimeout(r, 20));

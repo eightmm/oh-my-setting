@@ -138,6 +138,10 @@ export interface Run {
 		machine?: string;
 		environment?: string[];
 	};
+	/** A queued run that waits until then for its plan to reset. */
+	resume_at?: number | null;
+	/** How the `verify` command of a write run ended in its copy. */
+	verified?: { command: string; passed: boolean; exit_code: number | null; tail: string };
 	/** What the caller added while it was queued or at work, and how far each got; absent from a core built before they were added, which Pi can keep over /reload. */
 	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
 	/** The `seq` of the last entry of its event log; absent from a core built before the log. */
@@ -188,6 +192,62 @@ export interface Part {
 	scope?: string[];
 	after?: number[];
 }
+
+/** The goal of a session, as the core keeps it. */
+export interface Goal {
+	objective: string;
+	check: string | null;
+	ci: boolean;
+	items: { text: string; command: string | null; done: boolean; evidence: string | null; verified: boolean }[];
+	stop_when: string | null;
+	cwd: string;
+	state: "active" | "paused" | "met" | "stopped";
+	reason: string | null;
+	until: number | null;
+	turns: number;
+	max_turns: number;
+	tokens: number;
+	max_tokens: number | null;
+	deadline: number | null;
+	max_workers: number | null;
+	idle: number;
+	same: number;
+	limits: number;
+	prefix: string | null;
+	check_secs: number;
+	checks: { at: number; said: string; passed: boolean }[];
+	progress: string | null;
+	started_at: number;
+}
+
+export type GoalOp =
+	| {
+			op: "start";
+			cwd: string;
+			objective: string;
+			check?: string;
+			ci?: boolean;
+			/** A criterion with a command is verified by a run of it; without one it can only be claimed. */
+			criteria?: { text: string; command?: string }[];
+			stop_when?: string;
+			turns?: number;
+			tokens?: number;
+			hours?: number;
+			workers?: number;
+			/** The user approved `check` and the commands of the criteria. */
+			approved?: boolean;
+			/** The user asked in this turn, so a paused or stopped goal may be replaced. */
+			replace?: boolean;
+			/** Pi's shell prefix, a line before each command of its bash. */
+			prefix?: string;
+	  }
+	| { op: "pause"; reason: string; limit?: boolean; until?: number; main_provider?: string }
+	| { op: "resume"; model?: boolean }
+	| { op: "clear"; model?: boolean }
+	| { op: "stop"; reason: string }
+	| { op: "move"; to: string }
+	| { op: "update"; progress?: string; item?: number; evidence?: string; run?: string }
+	| { op: "settle"; tools: number; tokens: number; continued: boolean; met: boolean; said: string; signature: string };
 
 export const EVENT_KINDS = ["status", "activity", "instruction", "recovered", "truncated"] as const;
 
@@ -261,6 +321,8 @@ export interface RunRequest {
 	timeout_secs?: number;
 	continue_run?: string;
 	base?: string;
+	/** For a write run: a command run in its copy afterwards. */
+	verify?: string;
 	/** Accounts that take the place of their provider's own login. */
 	accounts?: string[];
 	/** The account the user agreed to pay for, from a dialog and never from a model. */
@@ -419,6 +481,7 @@ export interface Methods {
 	"route.resolve": [RunRequest, { candidates: Candidate[] }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string }, { run: Run }];
+	"agent.get": [{ id: string }, { run: Run }];
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
 	"agent.result": [
 		{ id: string; check_workspace?: boolean },
@@ -436,7 +499,7 @@ export interface Methods {
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"agent.withdraw": [{ session: string; account?: string }, { runs: Run[] }];
 	"job.start": [
-		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean },
+		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean },
 		{ run: Run },
 	];
 	/** The text without routine lines, and how many of those there were. */
@@ -470,6 +533,8 @@ export interface Methods {
 	"agent.batch": [{ request: RunRequest; tasks: Part[] }, GroupReport];
 	/** `wait` until it ends; `cancel` stops what still runs. */
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
+	"goal.get": [{ session: string }, { goal: Goal | null }];
+	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
 	/** The notes seen from `cwd`, closest first; `text` has a line for each that fits. */
 	"memory.recall": [{ cwd: string; query?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
 	/** `known`: the same note was kept already. A new note needs scope, kind and source; a correction (`replace`) keeps those it omits. */
@@ -486,7 +551,7 @@ export interface Methods {
 
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
-	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus; seq?: number } }
+	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus; resume_at?: number | null; seq?: number } }
 	| { method: "agent.finished"; params: { run: Run } }
 	| { method: "agent.group_finished"; params: GroupReport };
 

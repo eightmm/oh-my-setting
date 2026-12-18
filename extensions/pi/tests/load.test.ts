@@ -57,7 +57,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
 		// Without Pi's tool_search the tools that would wait for it are declared; machines' is gone while there are none.
-		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_memory", "oms_team"]);
+		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_goal", "oms_memory", "oms_team"]);
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /keep short commands in the foreground[^]*outlast Pi as a detached process or cluster job/);
@@ -79,7 +79,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	const turns: Record<number, Call[]> = {
 		1: [search("slurm cluster machines"), search("undo"), search("parallel")],
 		2: [["oms_changes", {}]],
-		4: [search("machines")],
+		4: [search("machines"), search("persistent")],
 	};
 	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? "done");
 	let session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
@@ -98,7 +98,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_845, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_863, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\), oms_team by "parallel" \([^\n]*\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -107,7 +107,48 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		session.send({ id: "1", type: "prompt", message: "my jobs?" });
 		await session.until(/"type":"agent_end"/);
 		assert.match(requests[3].messages[0].content, /, oms_machines by "machines" \(/);
-		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_machines", "oms_status"]);
+		// Its word finds oms_goal alone; "goal" would load the handoff too, whose brief has a goal.
+		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_goal", "oms_machines", "oms_status"]);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("in the real Pi a goal the model starts goes on by itself until a command verified its criteria", async () => {
+	const r = rig();
+	const goal = (args: object): Call => ["oms_goal", args];
+	const tick = (item: number, run: string): Call => goal({ action: "tick", item, evidence: `part ${item} done`, run });
+	const turns: Record<number, Call[]> = {
+		1: [["tool_search", { query: "persistent" }]],
+		// One run verifies both, which share the command.
+		2: [goal({ action: "set", objective: "two parts", criteria: [{ text: "part one", command: "true" }, { text: "part two", command: "true" }] })],
+		4: [["bash", { command: "true", background: true }]],
+	};
+	const { requests, close } = await model(r.home, (turn, request) => {
+		// The id of the command the model started, from what bash said.
+		const id = /Started in the background: (r\w+)/.exec(JSON.stringify(request.messages.at(-1)))?.[1];
+		return turn === 5 && id ? [tick(1, id), tick(2, id)] : (turns[turn] ?? `turn ${turn}`);
+	});
+	const session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+	try {
+		session.send({ id: "1", type: "prompt", message: "do both parts, keep going until they are done" });
+		// The user approves the commands that verify the criteria.
+		await session.until(/"method":"confirm"[^\n]*\n/);
+		const dialog = session.seen.out.split("\n").find((l) => l.includes('"method":"confirm"')) as string;
+		assert.match(dialog, /Run these commands for the goal\?[^\n]*for \\"part one\\": true\\nfor \\"part two\\": true/);
+		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, confirmed: true });
+		await until("the end of the goal", () => requests.some((request) => JSON.stringify(request.messages.at(-1)).includes("goal met")));
+		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
+		const last = (request: Request) => JSON.stringify(request.messages.at(-1));
+		// The goal is declared as long as it runs, and goes on with a message of its own.
+		assert.match(last(requests[3] as Request), /goal: not met yet; continue toward: two parts\. Turn 2 of at most 20\. Criteria not verified: part one \(true\); part two \(true\)/);
+		assert.ok(names(requests[3] as Request).includes("oms_goal"));
+		assert.match(JSON.stringify(requests[6]?.messages), /\[x\] 2\. part two \(run: true\) \(verified: part 2 done \(run r\w+\)\)/);
+		assert.match(last(requests[6] as Request), /goal met: two parts\. Tell the user what was done/);
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.equal(requests.length, 7, "nothing goes on after it was met");
 	} finally {
 		await session.stop();
 		close();
@@ -509,8 +550,9 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		// Its own folder for long outputs goes with it.
 		assert.deepEqual(readdirSync(tmpdir()).filter((name) => name.startsWith(`oms-pi-${child.pid}-`)), []);
 	};
-	// What a worker that was killed left behind.
-	const left = join(tmpdir(), "oms-pi-2147483646-left");
+	// What a worker that was killed left behind: no process has a number above the
+	// kernel's limit, and this run's own number keeps another run of the suite apart.
+	const left = join(tmpdir(), `oms-pi-${2147483646 - process.pid}-left`);
 	mkdirSync(left, { recursive: true });
 	const names = (sent: Request) => sent.tools?.map((t: { function: { name: string } }) => t.function.name).sort() ?? [];
 	const answers = (sent: Request | undefined) => {

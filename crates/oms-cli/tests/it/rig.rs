@@ -441,8 +441,10 @@ impl Drop for Client {
     }
 }
 
+/// Waits for `test`; the deadline only ends a wait that failed, so it leaves room for a
+/// busy two-CPU CI runner.
 pub fn eventually(what: &str, mut test: impl FnMut() -> bool) {
-    let until = Instant::now() + Duration::from_secs(15);
+    let until = Instant::now() + Duration::from_secs(60);
     while !test() {
         assert!(Instant::now() < until, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(20));

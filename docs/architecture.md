@@ -38,6 +38,7 @@ parameters, so that every provider's models can fill them in.
 | `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
+| `oms_goal` | `set` a goal worked on over many turns, `update` its progress (or go on after its plan reset), `tick` a criterion, `clear`, `status` | on demand, and while a goal is set or paused |
 | `oms_machines` | `machines`, `clusters` (Slurm jobs, or where a job of `gpus` could go) | on demand, and gone without machines |
 | `oms_memory` | `remember`, `recall`, `forget`, `update` notes kept across sessions ([Memory](#memory)) | on demand |
 | `oms_team` | `independent` answers of several accounts, compared; a `batch` of parts that write in parallel; `result`, `cancel` of such a group ([Groups](#groups-of-runs)) | on demand |
@@ -87,7 +88,34 @@ tools and their rules grows.
    before each one.
 
 A follow-up to a run that still works waits (`waiting`) and starts when that run
-succeeds; if it ends otherwise, so does the follow-up. A Claude worker can take
+succeeds; if it ends otherwise, so does the follow-up. A queued run that every
+account it may use refuses as used up waits, as `waiting` with the activity `waiting for reset` and
+`resume_at`, until the earliest reset its plans report, plus 5 s, and is then
+routed and admitted again from the start; a named provider stays named and it can
+be cancelled while it waits. A reset further than 24 h away, or none known, fails
+it as before, and the message says so. A new run waits the same way when that is the
+only refusal (accounts that are missing aside): it is queued instead of refused. An
+account that wants a login is a refusal the user can mend, so it fails at once, as
+does any other refusal, or one that offers to pay. A reset that is past, or less than
+5 s away, did not help and is not waited for; a run waits at most 3 times. After the
+wait only the plans that refused are read again. The request of a waiting run is kept
+in its directory, with its waits so far: a core that ends meanwhile leaves the run
+`interrupted`, and the next one starts it anew as a run of its own (its route says
+which), without the consent to pay, if the reset is still within 24 h; the 3 waits
+count across these restarts.
+
+A write run may carry `verify` (`agent.run`, `oms-v2 run --verify`, `oms_agents`), a
+command to check its copy with once the worker has succeeded and its patch is taken. It
+runs code the worker wrote, so it runs only inside the OMS sandbox of a Pi worker's
+commands (`sandbox.rs`), around the copy: no network, an empty home, the copy the only
+writable place, and what it writes stays out of the patch. A goal's check command runs
+in the same sandbox around its repository, with `/bin/sh` and the sandbox's own
+environment, where it can be made (`job.start` with `sandbox`, which fails the job
+rather than run it outside), still only once the user approved it. Where that sandbox
+cannot be made the run returns its patch with the route note `verify did not run: …` and why, and
+`verified` stays empty. Where a `verified` record says the command
+failed, the extension leaves the patch out of what it offers the model, and the
+Agent Hub asks once more before applying it. A Claude worker can take
 an instruction at once, because its stdin stays open until its final event. One
 that arrives after the last answer gets a turn of its own, and the report keeps
 both answers.
@@ -420,6 +448,88 @@ Both are options of that window and pane only, set again after /reload. A title 
 border would take a row from Pi beside it, so there is none. A pane you ask for in your
 own tmux keeps your look.
 
+## A goal
+
+The main model sets a goal with `oms_goal` when the user asks for work over many
+turns with a checkable end, and clears it when the user drops it; there is no
+command for it. Setting one tells the user and puts it in the HUD. The user pauses
+or resumes it (`g`) and ends it (`e`, a second `e` confirms) in the Agent Hub;
+Escape pauses it too. The model may resume only a goal its plan's limit paused, and
+only once that plan has reset; every other pause is the user's to end. The model
+neither clears a paused or stopped goal nor sets a new one over it (which would
+reset its limits), unless the user began this turn: a new message of theirs allows
+one such `set`. A check command runs after every turn outside the guards of a tool
+call, in the OMS sandbox around its repository when `[goal] check_sandbox` (on by
+default) asks for it and it can be made, which `initialize` says (`goal_check_sandbox`),
+and else with the session's shell and environment, so once the core would take the
+goal `set` shows the command, and the command of each criterion, exactly as they run,
+to the user in one question, which says when the check runs in the sandbox (with
+`/bin/sh`, no network, an empty home, so an install or a download in it fails), and the
+core takes them only as approved and only as given: a command that trimming or
+redaction would change, or of more than one line or with invisible or direction
+characters, is refused; so are a command with tabs, or one where no question can be
+shown, as in print mode, and CI or criteria without
+commands are left. The core keeps one goal per Pi session (`goal.update`), so it
+survives `/reload`, and a handoff moves an active goal to the new session; a paused or
+stopped one stays, for the user to resume or end (the new session says so, and the
+core, which notes it, lets it set no other goal until the user asks in a message of
+their own, also after a reload), and the handoff's brief
+does not count as the user's message. Pi's shell prefix is kept redacted, as runs keep
+commands. It holds the objective, the
+check (a command, or CI) or criteria, one of which it needs, when to give up, the
+limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
+`agent.run` enforces for the session), the last 10 check results and the model's
+progress.
+A criterion is `{text, command}`, the command optional. A tick is `verified` by a run
+of exactly that command (behind Pi's shell prefix, if one is set), started by the same session (a background `bash`) where the
+goal works, since the second the goal was set, that exited 0; one run verifies every
+criterion of the same command, and a tick that names a run still going waits for it.
+Agents' answers, other commands and words alone count as claimed, and a criterion
+without a command can only be claimed, so criteria without commands never meet a
+goal by themselves. Criteria alone meet the goal only when all are verified; one
+that is only claimed keeps it going to its limit, and the last message names it. With
+a check, only the check meets the goal. Only an active goal takes ticks. These rules
+stop an overeager model, not a hostile one that can write to the state folder. A goal
+file that cannot be read is an error, not no goal: `set` and the model's clear refuse
+over it, the session says so at its start and in the Agent Hub, where `e e` clears it.
+Goal files left
+untouched for 30 days are removed when a goal is set. Changes to goals are made one at
+a time, so a pause in the Agent Hub is not lost to a turn's settling, and a handoff
+does not move a goal over one the new session has.
+
+`oms_goal` is on demand: `tool_search` finds it by "persistent" ("goal" would load
+`oms_handoff` too, whose brief has a goal), and while a goal is
+set or paused OMS declares it itself, so that every continuation can tick and report.
+Loaded it adds about 335 tokens to a request, also where Pi has no `tool_search` and it is declared from the start. Its check command runs only where OMS's background `bash` does.
+
+When a turn has settled, and nothing is queued, no background work of the
+session is out and no handoff waits, the extension checks the goal: it runs the
+check command as a background command of OMS, which nobody is told of, for at most
+`limits.timeout_secs` (30 minutes unless set) and never past the goal's time, so a check
+that hangs cannot outlast its deadline, or reads
+`github.status` for CI (a pending check waits on a timer, not a turn, until the
+deadline). A result that arrives after another turn began is dropped, a turn is
+settled once even when it is asked for twice, and pausing, clearing, stopping or
+leaving the session cancels a check command that runs. The core then applies the
+rules in `goal.rs`: count the turn and its tokens; met; 3 continuations in a row
+without a tool call; the same failed check (its result and the end of its output,
+numbers aside) 6 times in a row; the turn, token or time limit. The extension goes on with a message
+the user sees (`goal: not met yet (cargo test: exit 1); continue toward: …`), which
+names the criteria not verified, each with its command, and warns of a coming stop. When the goal ends the
+model is asked once to report. A turn that ended in an error pauses the goal; for a
+usage or rate limit until Pi's "try again in" time, or else the reset of the one OMS
+account whose vendor matches Pi's model, if there is one, its reset is ahead and within
+24 h; never sooner than a minute, and longer for each limit in a row (1, 5, 15, 60
+minutes). An error of billing or quota (`insufficient_quota`, "billing hard limit", "billing
+details", "payment required") that
+does not say when to try again ends the
+goal with that error, since waiting does not mend it. That turn counts, so a plan
+that never resets as said cannot wake the goal forever; Pi's own retry that worked
+does not pause it. A timer resumes it while the session is open; a session that starts
+after that time says so, and the model may resume it when the user asks. An ended
+goal stays through the user's next request, so that the Agent Hub can still resume
+it, and is cleared when that turn ends.
+
 ## Sessions
 
 `oms-v2` keeps Pi in a tmux server of its own, so options it sets do not reach yours.
@@ -645,7 +755,7 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 5, since the extension uses methods that cores of protocol 4 lack), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 5, since the extension uses methods that cores of protocol 4 lack, such as `goal.*`), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 
@@ -666,7 +776,7 @@ type `/reload` once they have finished.
 | `agent.independent` | `request` (as `agent.run`, without `model`), `accounts` | `group`, its `runs`, `comparison` once it has ended; returns at once |
 | `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after` | as `agent.independent` |
 | `agent.group` | `id`, `wait`, `cancel` | as `agent.independent` |
-| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell` | `run`; returns at once |
+| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
@@ -678,6 +788,8 @@ type `/reload` once they have finished.
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
+| `goal.get` | `session` | its `goal` or null |
+| `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear`, `move`, `settle`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
 | `memory.recall` | `cwd`, `query`, `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, and a `text` line for each that fits |
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
@@ -696,7 +808,7 @@ withdrawal, so a request sent on an older yes that arrives after it never starts
 either. Runs already started go on.
 
 Notifications: `agent.started` (one per attempt), `agent.progress` (with the
-run's `status` and `seq`) and
+run's `status` and `seq`, and `resume_at` while it waits for a reset) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
 core is only in the list), and `agent.group_finished` with what `agent.group` returns. At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;

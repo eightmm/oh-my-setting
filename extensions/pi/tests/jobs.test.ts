@@ -32,7 +32,8 @@ const quiet = () => new Promise((r) => setTimeout(r, 700));
 run("commands that end together share one message; success alone starts no turn", async (r) => {
 	const began = Date.now();
 	const ids = [await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo first done"), await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo second done")];
-	assert.ok(Date.now() - began < 2000);
+	// Both commands wait for ../open, so any bound shows that the start did not wait for them.
+	assert.ok(Date.now() - began < 10_000);
 	assert.match(body(await r.tool("oms_status", {})), /Running:\n( {2}r\w+ running job while .*\n){2}Left/);
 	await until("the footer", () => r.status.at(-1) === "oms 2 jobs");
 	writeFileSync(join(r.home, "open"), "");
@@ -131,7 +132,8 @@ run("verification output distinguishes exit success from later Git edits", async
 
 run("what was cancelled or already read is not told again", async (r) => {
 	const id = await start(r, "echo begun; sleep 60", { wake: true });
-	await until("output", () => r.status.some((s) => s?.includes("begun")));
+	// The footer names the command, which holds the word too: wait for it as the activity.
+	await until("output", () => r.status.some((s) => s?.endsWith(": begun")));
 	const early = body(await r.tool("oms_agents", { action: "result", id, transcript: true }));
 	assert.match(early, /^r\w+ running job echo begun; sleep 60 \ds begun\n[^]*\nbegun\n/);
 	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /Still working.*do not ask again/);

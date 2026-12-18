@@ -2,7 +2,7 @@
 // the same state gives the lines above the editor and the side pane.
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { clean, flat, left, REFUSALS, seconds, until, who } from "./format.ts";
+import { clean, clock, flat, left, REFUSALS, seconds, until, who } from "./format.ts";
 import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
@@ -19,6 +19,8 @@ export interface View {
 	settled?: number;
 	/** The user's request; the HUD shows its first line. */
 	objective?: string;
+	/** The goal of the session (`oms_goal`), in a few words; it takes the request's place. */
+	goal?: string;
 	/** What the main agent does now (a tool and its first argument), and since when. */
 	doing?: { text: string; at: number };
 	/** Accounts the user agreed to pay every run on, with how long. */
@@ -296,7 +298,8 @@ function agent(run: Run, theme: Paint, now: number, width: number): string {
 	if (run.action === "job" || run.action === "remote") return `${theme.fg(color, icon)} ${head(`${run.action} ${flat(who(run))}`)}${SEP}${done}`;
 	const model = run.served_model ?? run.model;
 	const words = flat(run.task).split(" ").slice(0, 3).join(" ");
-	const kind = run.action === "delegate" && words ? truncateToWidth(words, 24, "…") : run.action;
+	const parked = run.resume_at && isLive(run) ? `waiting for reset ${clock(run.resume_at, now)}` : "";
+	const kind = parked || (run.action === "delegate" && words ? truncateToWidth(words, 24, "…") : run.action);
 	const by = flat(run.provider ?? "…");
 	// A model of another vendor than asked for shows as such, and is never calm.
 	const short = model ? `${run.served_mismatch ? "≠" : ""}${middle(flat(model), 24)}` : "";
@@ -415,7 +418,8 @@ function nowRows(view: View, theme: Paint, inner: number, now: number, room = Nu
 	const out = urgent(view, theme, inner);
 	const fit = (text: string) => truncateToWidth(text, inner, "…");
 	out.push(fit(mainRow(view, theme, now)));
-	if (view.objective) out.push(fit(`${theme.fg("dim", "goal")} ${goal(view.objective)}`));
+	if (view.goal) out.push(fit(`${theme.fg("dim", "goal")}${SEP}${flat(view.goal)}`));
+	else if (view.objective) out.push(fit(`${theme.fg("dim", "goal")} ${goal(view.objective)}`));
 	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
 	// As many as the pane has rows for; a pane is never as high as this.
 	const rows = [...view.runs.slice(0, 50).map((run) => agent(run, theme, now, inner)), ...afar.slice(0, 50).map((work) => away(work, machines, theme, now))];
@@ -467,8 +471,8 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	} else {
 		const most = alerts.length ? 1 : 2;
 		// The goal and what happens now, one line, while there is a request.
-		const aim = view.objective
-			? [`${theme.fg("accent", "▸")} ${goal(view.objective)}${view.doing ? theme.fg("muted", `${SEP}${activity(view.doing.text)}`) : ""}`]
+		const aim = view.goal || view.objective
+			? [`${theme.fg("accent", "▸")} ${view.goal ? `goal${SEP}${flat(view.goal)}` : goal(view.objective ?? "")}${view.doing ? theme.fg("muted", `${SEP}${activity(view.doing.text)}`) : ""}`]
 			: [];
 		const room = 4 - most - alerts.slice(0, 1).length - aim.length;
 		lines = [...alerts.slice(0, 1), ...aim, ...flow([paid, changes, ...running], width, most), ...flow(shares, width, room)];

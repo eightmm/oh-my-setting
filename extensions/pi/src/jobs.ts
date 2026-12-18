@@ -119,9 +119,7 @@ export function jobs(
 		if (!builtin || ctx.mode === "print" || ctx.mode === "json" || !(await core.bash())) return;
 		builtin = ask(); // One may have come meanwhile.
 		if (!builtin) return;
-		const { shellPath: path, shellCommandPrefix: commandPrefix } = pi.getSettings();
-		const shellPath = path?.replace(/^~(?=\/|$)/, homedir());
-		const options = { ...(shellPath ? { shellPath } : {}), ...(commandPrefix ? { commandPrefix } : {}) };
+		const { shellPath, options } = shell(pi);
 		// Without renderers of its own the tool keeps Pi's.
 		const { renderCall: _call, renderResult: _result, ...bash } = createBashToolDefinition(ctx.cwd, options);
 		ours = true;
@@ -197,6 +195,39 @@ export function jobs(
 		const notes = [hint, busy].filter((note) => note !== undefined);
 		return notes.length ? { ...short, content: [...(short?.content ?? event.content), ...notes.map((text) => ({ type: "text" as const, text }))] } : short;
 	});
+}
+
+/** Pi's shell settings, as its own `bash` takes them. */
+function shell(pi: ExtensionAPI) {
+	const { shellPath: path, shellCommandPrefix: commandPrefix } = pi.getSettings();
+	const shellPath = path?.replace(/^~(?=\/|$)/, homedir());
+	return { shellPath, options: { ...(shellPath ? { shellPath } : {}), ...(commandPrefix ? { commandPrefix } : {}) } };
+}
+
+/** Starts `line` in the background for OMS itself, in the OMS sandbox where it can be made unless `[goal] check_sandbox = false`, else as `bash` would: nobody is told of its end. */
+export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContext, line: string, timeout?: number): Promise<Run> {
+	const sandbox = await core.sandbox();
+	const { shellPath, options } = shell(pi);
+	let started: Run | undefined;
+	const exec: BashOperations["exec"] = async (text, cwd, { env = process.env }) => {
+		const session = ctx.sessionManager.getSessionId();
+		({ run: started } = await core.call("job.start", {
+			command: text,
+			cwd,
+			env,
+			name: line,
+			session,
+			shell: getShellConfig(shellPath).shell,
+			sandbox,
+			...(timeout ? { timeout_secs: timeout } : {}),
+		}));
+		return { exitCode: 0 };
+	};
+	const bash = createBashToolDefinition(ctx.cwd, { ...options, operations: { exec } });
+	// It reads only the directory, model and session of the context, which every context has.
+	await bash.execute("oms", { command: line }, undefined, undefined, ctx as Parameters<typeof bash.execute>[4]);
+	if (!started) throw new Error(`${line} did not start`);
+	return started;
 }
 
 /** Nothing when it fails or takes too long: without the core the output stays as it is. */
