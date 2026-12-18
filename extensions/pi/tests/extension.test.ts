@@ -618,6 +618,11 @@ run("a note is kept, recalled, corrected, made obsolete and forgotten, with the 
 	const first = /m[0-9a-f]{6}/.exec(r.notes.at(-1) ?? "")?.[0] as string;
 	assert.match(r.notes.at(-1) ?? "", /OMS will remember "Use uv" \(project preference, m[0-9a-f]{6}\)\. Ask to forget it/);
 	assert.match(body(await keep("use UV")), /^Already kept as /);
+	// Half its words kept already: a hint to update that note instead, never a refusal.
+	const like = body(await memo({ action: "remember", text: "Use uv here", kind: "fact" }));
+	const extra = /^Kept as (m\w+) \(inferred\)\./.exec(like)?.[1] as string;
+	assert.match(like, new RegExp(`^Kept as ${extra} \\(inferred\\)\\. Already kept as "Use uv" \\(project preference, ${first}\\)\\? Then update that one and forget ${extra}\\.$`));
+	assert.match(body(await memo({ action: "forget", id: extra })), /^Forgotten: /);
 	await assert.rejects(keep("Use pip"), new RegExp(`${first} says otherwise about \`pm\``));
 	answer = false;
 	assert.equal(body(await memo({ action: "update", id: first, text: "Use pip" })), "The user said no; nothing was saved.");

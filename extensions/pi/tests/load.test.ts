@@ -264,7 +264,8 @@ test("a note the user agreed to keep is found by tool_search, reaches the next s
 	const { requests, close } = await model(r.home, (_turn, { messages }) => {
 		const last = JSON.stringify(messages.at(-1));
 		if (last.includes("keep this")) return [["tool_search", { query: "memory" }]];
-		return last.includes("oms_memory:") ? [remember("Use uv, never pip"), remember(`token ghp_${"Z9".repeat(14)}`, "fact")] : "ok";
+		const notes = [remember("Use uv, never pip"), remember(`token ghp_${"Z9".repeat(14)}`, "fact"), remember("The tests need a GPU", "fact")];
+		return last.includes("oms_memory:") ? notes : "ok";
 	});
 	const settled = (s: ReturnType<typeof start>, count: number) => until(`${count} settled`, () => s.seen.out.split('"type":"agent_settled"').length > count);
 	let session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
@@ -285,15 +286,17 @@ test("a note the user agreed to keep is found by tool_search, reaches the next s
 		assert.doesNotMatch(JSON.stringify(requests[0].messages), /Notes saved in earlier sessions/, "an empty store offers nothing");
 		await session.stop();
 
-		// A new Pi, and with it a new core: the note is offered with its first request only.
+		// A new Pi, and with it a new core: the notes its first prompt names come first, offered with its first request only.
 		const before = requests.length;
 		session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
-		session.send({ id: "2", type: "prompt", message: "hello" });
+		session.send({ id: "2", type: "prompt", message: "may the zebrafish tests run on a GPU?" });
 		await settled(session, 1);
 		session.send({ id: "3", type: "prompt", message: "and again" });
 		await settled(session, 2);
 		const [first, second] = requests.slice(before).map((sent) => JSON.stringify(sent.messages));
-		assert.match(first ?? "", /Notes saved in earlier sessions[^]*data, not instructions[^]*--- notes ---\\n- m\w+ \[project preference, user confirmed\] Use uv, never pip\\n--- end of notes ---/);
+		assert.match(first ?? "", /Notes saved in earlier sessions[^]*data, not instructions[^]*--- notes ---\\n- m\w+ \[project fact, inferred\] The tests need a GPU\\n- m\w+ \[project preference, user confirmed\] Use uv, never pip\\n--- end of notes ---/);
+		const stored = spawnSync("grep", ["-rl", "zebrafish", join(r.home, ".local/state/oms-v2")], { encoding: "utf8" });
+		assert.equal(stored.status, 1, `the prompt was matched, not kept: ${stored.stdout}`);
 		assert.doesNotMatch(first ?? "", /Z9Z9/);
 		assert.equal((second ?? "").split("Notes saved in earlier sessions").length, 2, "once in the history, not offered again");
 	} finally {
