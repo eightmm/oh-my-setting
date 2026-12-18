@@ -55,6 +55,7 @@ busy() {
 		one=${one%/tree}
 		case " $DONE " in *" ${one##*/} "*) ;; *) return 0 ;; esac
 		[ ! -s "$one/slurm" ] || started
+		[ ! -s "$one/slurm" ] || slurmed
 		reran "$one"
 		[ $? = 1 ] || return 0
 		[ ! -e "$one/exit" ] || continue
@@ -65,12 +66,14 @@ busy() {
 	done < <(users "$1")
 	return 1
 }
-# The user's jobs that Slurm has, as `ID STATE` lines, asked once per connection.
-# Not read, every job counts as one that may still run.
+# The user's jobs that Slurm has, as `ID STATE SUBMIT` lines, asked once per
+# connection: also those that ended a few minutes ago (MinJobAge), with the time of
+# their latest submit, which the accounting may name only later. Not read, every job
+# counts as one that may still run.
 slurmed() {
 	[ -z "$jobs_asked" ] || return 0
 	jobs_asked=1
-	jobs_now=$(quiet squeue --me -h -o '%i %T') && jobs_known=1
+	jobs_now=$(quiet squeue --me -h -t all -o '%i %T %V') && jobs_known=1
 	return 0
 }
 # A full disk is said before a copy is begun, not in the middle of one.
@@ -326,8 +329,10 @@ how() {
 		# Slurm may have it again, requeued: then it is slurm-STATE. Unknown: job?.
 		local id state
 		id=$(cat "$run/slurm")
+		# One that ended is listed for a while too: it counts as gone.
 		state=$(printf '%s\n' "$jobs_now" | awk -v id="$id" \
-			'$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { print $2; exit }')
+			'$2 ~ /^(BOOT_FAIL|CANCELLED|COMPLETED|DEADLINE|FAILED|NODE_FAIL|OUT_OF_MEMORY|PREEMPTED|REVOKED|TIMEOUT)$/ { next }
+			$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { print $2; exit }')
 		if [ -z "$jobs_known" ]; then
 			echo 'job?'
 		elif [ -n "$state" ]; then
@@ -378,7 +383,7 @@ started() {
 		[[ $one =~ ^[0-9]+$ ]] && ids=$ids,$one
 	done
 	[ -n "$ids" ] || return 0
-	if starts_now=$(quiet sacct -X -n -P -j "${ids#,}" -o JobID,Start,Submit); then
+	if starts_now=$(quiet sacct -X -n -P -j "${ids#,}" -o JobID,Start,Submit,State); then
 		starts_known=1
 	else
 		case $starts_now in *"storage is disabled"*) starts_known=off ;; esac
@@ -388,7 +393,10 @@ started() {
 # as when it was requeued: then what it did since was not read. 1 for no, 2 when the
 # accounting cannot say. READ names, for each run read there, how many seconds ago and
 # when Slurm had last submitted its job then; a requeue submits it anew. Of a read
-# that names no submit time only the clock tells, with two seconds to spare.
+# that names no submit time only the clock tells, with two seconds to spare. The
+# controller names a new submit first, also of a rerun that ended a moment ago; until
+# the accounting has the rerun, its latest row is the one that was requeued. Of a
+# job, `slurmed` must have asked Slurm before.
 reran() {
 	local id=${1##*/} ago job seen
 	[ -s "$1/slurm" ] || return 1
@@ -397,9 +405,16 @@ reran() {
 	ago=${ago#*" $id@"}
 	ago=${ago%% *}
 	case $ago in *@*) seen=${ago#*@} ago=${ago%%@*} ;; esac
-	[ "$starts_known" != off ] || return 1
 	job=$(cat "$1/slurm")
+	[[ $seen =~ ^[0-9]+$ ]] && [ -n "$jobs_known" ] && [[ $job =~ ^[0-9]+$ ]] &&
+		printf '%s\n' "$jobs_now" | awk -v id="$job" -v seen="$seen" '($1 == id || index($1, id "_") == 1 || index($1, id "+") == 1) &&
+			$3 ~ /^[0-9]+$/ && $3 + 0 > seen + 0 { found = 1 } END { exit !found }' && return 0
+	[ "$starts_known" != off ] || return 1
 	[ -n "$starts_known" ] && [[ $ago =~ ^[0-9]+$ ]] && [[ $job =~ ^[0-9]+$ ]] || return 2
+	# Requeued, and the accounting does not have the rerun yet.
+	printf '%s\n' "$starts_now" | awk -F '|' -v id="$job" '$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 {
+		if (!($1 in at) || $3 + 0 >= at[$1]) { at[$1] = $3 + 0; state[$1] = $4 }
+	} END { for (one in state) if (state[one] ~ /^REQUEUE/) found = 1; exit !found }' && return 0
 	# The latest start and submit time of any part of it.
 	set -- $(printf '%s\n' "$starts_now" | awk -F '|' -v id="$job" '$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 {
 		if ($2 ~ /^[0-9]+$/ && $2 + 0 > m) m = $2 + 0
