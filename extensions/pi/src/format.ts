@@ -112,10 +112,11 @@ export function provider(p: Provider, notes = false): string {
 	const login = { ok: "logged in", required: "login required", unknown: "login unknown" }[p.auth];
 	const plan = p.plan ? ` (${p.plan})` : "";
 	const quota = p.quota
-		? `left ${p.quota.windows.map((w) => `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`).join(", ")}`
+		? `left ${p.quota.windows.map((w) => (REFUSALS[w.id] ? `none: ${REFUSALS[w.id]?.why}, ${REFUSALS[w.id]?.until}` : `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`)).join(", ")}`
 		: "quota unknown";
 	const credits = p.quota ? { disabled: ", credits off", enabled: ", account has credits", unknown: ", credits unknown" }[p.quota.overage] : "";
-	const state = { exhausted: ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
+	const refused = p.quota?.windows.some((w) => REFUSALS[w.id]);
+	const state = { exhausted: refused ? "" : ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
 	const text = `${p.id}: ${login}, ${p.billing}${plan}, ${quota}${credits}${state}`;
 	return clean(notes ? [text, `  ${p.program} ${p.version ?? ""}${p.account ? ` account #${p.account}` : ""}`, ...p.notes.map((n) => `  ${n}`)].join("\n") : text);
 }
@@ -124,6 +125,25 @@ function reset(at: number | null): string {
 	const left = until(at, Date.now() / 1000);
 	return left && ` (resets in${left})`;
 }
+
+/**
+ * Windows by which the core reports that a provider refuses plan use (`Window::cause`):
+ * no share of a plan, and no reset that is known.
+ */
+export const REFUSALS: Record<string, { short: string; note: string; why: string; until: string }> = {
+	spend_limit: {
+		short: "spend limit reached",
+		note: "the admin's setting, not 5h/weekly",
+		why: "workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply",
+		until: "until the admin raises it",
+	},
+	ordinary_usage_off: {
+		short: "plan usage off",
+		note: "only credits would run",
+		why: "plan usage not allowed now; only credits would run",
+		until: "reset unknown",
+	},
+};
 
 /** What is left of a window, never rounded up: the core's `billing::left`. */
 export function left(used: number): string {

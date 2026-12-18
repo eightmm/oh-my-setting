@@ -62,6 +62,13 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
         String::from_utf8_lossy(&out.stderr).contains("quota_exhausted"),
         "{out:?}"
     );
+    // A workspace's spend control is named as such, without a reset of the plan's windows.
+    let spent = limits(20, true).replace(r#""credits""#, r#""spendControlReached":true,"credits""#);
+    rig.put("codex.limits", &spent);
+    let out = rig.cli(&["run", "--provider", "codex", "x"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("workspace spend limit is reached"), "{said}");
+    assert!(!said.contains("resets in"), "{said}");
 
     // With credits on the account the plan limit alone would not stop the CLI.
     rig.put("codex.limits", &limits(99, true));

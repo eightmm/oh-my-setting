@@ -59,6 +59,18 @@ this machine, not with a live model.
 | kiro | not reported | refuses from 98% |
 | pi | accounts, limits and credits are not reported | runs when you name it, and says so in the route |
 
+**Refusals beside the limits.** Codex can refuse plan use while its 5-hour and weekly
+windows have room. OMS refuses then too, because it cannot tell whether a run would
+spend the workspace's credits or fail, and names the cause instead of a window:
+
+| Codex reports | Shown as | Ends |
+|---|---|---|
+| `spendControlReached` | workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply | when the admin raises it; no reset time is known |
+| `ordinaryUsageAllowed: false` | plan usage not allowed now; only credits would run | unknown |
+
+Neither borrows the reset of another window, and neither expires by itself: it holds
+until a later reading no longer reports it.
+
 **What this cannot promise.** 98% is a margin, not a limit: percentages are
 rounded, arrive late, and one long request can use more than 2%. What was used
 before a stop is spent, possibly from credits. Only the provider's own account
