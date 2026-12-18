@@ -778,8 +778,8 @@ fn parallel_runs_respect_the_limit_and_finish_once_each() {
     // Nothing ends before the gate opens, so a fourth start would show here.
     eventually("three workers are up", || rig.model_calls().len() >= 3);
     c.drain(Duration::from_millis(300));
-    let list = c.call("agent.list", json!({})).unwrap();
-    let count = |s: &str| {
+    let mut list = json!({});
+    let count = |list: &Value, s: &str| {
         list["runs"]
             .as_array()
             .unwrap()
@@ -787,7 +787,11 @@ fn parallel_runs_respect_the_limit_and_finish_once_each() {
             .filter(|r| r["status"] == s)
             .count()
     };
-    assert_eq!((count("running"), count("queued")), (3, 2));
+    // A worker turns running at its first word, which a slow host delays.
+    eventually("three run and two wait", || {
+        list = c.call("agent.list", json!({})).unwrap();
+        (count(&list, "running"), count(&list, "queued")) == (3, 2)
+    });
     // A queued run can be cancelled without ever starting its provider.
     c.call("agent.cancel", json!({"id": ids[4]})).unwrap();
     rig.put("open", "");
@@ -969,10 +973,10 @@ fn a_waiting_follow_up_ends_with_a_run_that_has_no_result() {
     let waiting = c.run("b", json!({"continue_run": first}));
     c.call("agent.cancel", json!({"id": stopped})).unwrap();
     assert_eq!(c.wait(&stopped)["error"]["message"], "cancelled on request");
-    assert_eq!(
-        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"],
-        "running"
-    );
+    // It turns running at its worker's first word, which a slow host delays.
+    eventually("the first run goes on", || {
+        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"] == "running"
+    });
     c.call("agent.cancel", json!({"id": first})).unwrap();
     let run = c.wait(&waiting);
     assert_eq!(
@@ -1104,10 +1108,9 @@ fn a_cancel_from_another_process_reaches_a_waiting_follow_up() {
         .unwrap();
     let run = c.wait(&waiting);
     assert_eq!(kind(&run), "cancelled");
-    assert_eq!(
-        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"],
-        "running"
-    );
+    eventually("the first run goes on", || {
+        c.call("agent.get", json!({"id": first})).unwrap()["run"]["status"] == "running"
+    });
     c.call("agent.cancel", json!({"id": first})).unwrap();
 }
 
