@@ -368,7 +368,7 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
     }
 }
 
-fn ago(secs: i64) -> String {
+pub(crate) fn ago(secs: i64) -> String {
     match secs.max(0) {
         s if s < 120 => format!("{s}s"),
         s if s < 7200 => format!("{}min", s / 60),

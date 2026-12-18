@@ -22,16 +22,79 @@ claim() {
 	(umask 077 && mkdir -p "$home/runs" "$home/trees") || no "cannot write to $home"
 	(umask 077 && mkdir "$run") 2>/dev/null
 }
-clean() {
-	[ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] &&
-		[ -z "$(git -C "$1" status --porcelain --untracked-files=no 2>&1)" ]
+
+# A copy may take another run when every run that used it has ended and its output
+# was read on the workstation (DONE), and no file differs from the commit or is new.
+# What Git ignores, such as build caches, stays for the next run, as in any checkout.
+free() {
+	local words
+	[ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] && ! busy "$1" &&
+		words=$(changes "$1" 2>&1) && [ -z "$words" ]
+}
+# What differs from the commit, also where the user's settings would hide new files.
+# A minute at most.
+changes() {
+	GIT_OPTIONAL_LOCKS=0 timeout 60 git -c core.fsmonitor=false -c status.showUntrackedFiles=normal \
+		-C "$1" status --porcelain --untracked-files=normal "${@:2}"
+}
+# The runs that name this copy or a directory in it, of every project: a run with
+# --in may name one too. One that cannot be read counts as one of them.
+users() {
+	local phys one line
+	phys=$(cd "$1" 2>/dev/null && pwd -P) || phys=$1
+	for one in "$base"/*/runs/*/tree; do
+		[ -e "$one" ] || continue
+		line=
+		{ IFS= read -r line || [ -n "$line" ]; } 2>/dev/null <"$one" || line=$1
+		case $line in "$1" | "$1"/* | "$phys" | "$phys"/*) printf '%s\n' "$one" ;; esac
+	done
+}
+busy() {
+	local one
+	while IFS= read -r one; do
+		one=${one%/tree}
+		case " $DONE " in *" ${one##*/} "*) ;; *) return 0 ;; esac
+		[ ! -e "$one/exit" ] || continue
+		# A job ends with no exit code there: it has ended when Slurm no longer has it.
+		[ -s "$one/slurm" ] && slurmed && [ "$(how "$one")" = job ] || return 0
+	done < <(users "$1")
+	return 1
+}
+# The user's jobs that Slurm has, as `ID STATE` lines, asked once per connection.
+# Not read, every job counts as one that may still run.
+slurmed() {
+	[ -z "$jobs_asked" ] || return 0
+	jobs_asked=1
+	jobs_now=$(quiet squeue --me -h -o '%i %T') && jobs_known=1
+	return 0
+}
+# A full disk is said before a copy is begun, not in the middle of one.
+room() {
+	local need free
+	need=$(git -C "$1" ls-tree -r -l --full-tree "$COMMIT" 2>/dev/null | awk '$4 ~ /^[0-9]+$/ { n += $4 } END { print int(n / 1024) + 1 }')
+	free=$(df -Pk "$home/trees" 2>/dev/null | awk 'NR == 2 { print $4 }')
+	[[ ! $free =~ ^[0-9]+$ ]] || [ "${need:-0}" -le "$free" ] ||
+		no "the disk there is full: $home/trees has $((free >> 10)) MB free, and this commit needs $(((need >> 10) + 1)) MB; \`oms-v2 cleanup\` shows what may go"
+}
+# What a failed copy left: its directory was not there before. Only under the lock
+# is it surely not another start's copy.
+unmade() {
+	command -v flock >/dev/null && flock -n 9 2>/dev/null || return 0
+	[ ! -e "$tree" ] || rm -rf -- "$tree"
+	git -C "$1" worktree prune 2>/dev/null
+}
+# A start that fails after its run named its copy does not keep that copy for ever.
+unused() {
+	rm -f "$run/tree"
+	no "$@"
 }
 
 prepare() {
 	if [ -n "$IN" ]; then
 		tree=$(place "$IN")
 		cd "$tree" 2>/dev/null || no "there is no directory $tree"
-		tree=$PWD changed=0
+		# As it really is: a link to a copy of OMS names that copy.
+		tree=$(pwd -P) changed=0
 		rev=$(git rev-parse HEAD 2>/dev/null) || rev=-
 		[ "$rev" = - ] || changed=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain 2>/dev/null | wc -l)
 		return
@@ -57,14 +120,17 @@ prepare() {
 	fi
 	at=1
 	tree=$home/trees/${COMMIT:0:12}
-	while [ -e "$tree" ] && ! clean "$tree"; do
+	while [ -e "$tree" ] && ! free "$tree"; do
 		at=$((at + 1))
 		tree=$home/trees/${COMMIT:0:12}-$at
 	done
+	[ -e "$tree" ] || room "$repo"
 	# -f: whoever deleted a copy by hand did not tell Git.
 	[ -e "$tree" ] || words=$(GIT_LFS_SKIP_SMUDGE=1 git -C "$repo" worktree add -f -q --detach "$tree" "$COMMIT" 2>&1) ||
-		no "cannot make a working copy in $home/trees: $(printf '%s' "$words" | tail -n 3 | tr '\n' ' ')"
-	exec 9>&-
+		{
+			unmade "$repo"
+			no "cannot make a working copy in $home/trees: $(printf '%s' "$words" | tail -n 3 | tr '\n' ' ')"
+		}
 	rev=$COMMIT changed=0
 }
 
@@ -76,8 +142,10 @@ enter() {
 	printf '%s\n' "$me" >"$run/host" &&
 		printf '%s' "$tree" >"$run/tree" &&
 		printf '%s' "$rev $changed" >"$run/code" &&
-		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || no "cannot write to $run"
-	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || no "cannot enter $tree/$SUB"
+		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || unused "cannot write to $run"
+	# Until here no cleanup can take the copy: its run says now that it uses it.
+	exec 9>&-
+	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || unused "cannot enter $tree/$SUB"
 	export OMS_RUN=$ID
 	[ -z "$DATA" ] || export OMS_DATA=$(place "$DATA")
 	[ -z "$SCRATCH" ] || export OMS_SCRATCH=$(place "$SCRATCH")
@@ -240,6 +308,106 @@ found() {
 		exit 0
 	}
 	tree=$(cat "$run/tree" 2>/dev/null) || no "it is only just starting"
+}
+
+# How a run that used a copy stands: its exit code, or job (Slurm has it no more),
+# refused, run, gone, elsewhere (on another computer of this cluster), or - while it
+# starts. Of a job, `slurmed` must have asked Slurm before.
+how() {
+	local run=$1
+	if [ -e "$run/exit" ]; then
+		cat "$run/exit"
+	elif [ -s "$run/slurm" ]; then
+		# Slurm may have it again, requeued: then it is slurm-STATE. Unknown: job?.
+		local id state
+		id=$(cat "$run/slurm")
+		state=$(printf '%s\n' "$jobs_now" | awk -v id="$id" \
+			'$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { print $2; exit }')
+		if [ -z "$jobs_known" ]; then
+			echo 'job?'
+		elif [ -n "$state" ]; then
+			echo "slurm-$state"
+		else
+			echo job
+		fi
+	elif [ -s "$run/refused" ]; then
+		echo refused
+	elif [ ! -e "$run/pid" ]; then
+		echo -
+	elif elsewhere && ! anew; then
+		echo elsewhere
+	elif group && alive; then
+		echo run
+	else
+		echo gone
+	fi
+}
+# Why a run there keeps its copy, if it does: given how it stands and its id.
+held() {
+	case $1 in [0-9]* | job | refused | gone) ;; *)
+		echo "a run there has not ended"
+		return
+		;;
+	esac
+	case " $DONE " in *" $2 "*) ;; *) echo "a run there was not read on the workstation" ;; esac
+}
+# One copy of a project: what it is and who used it. Unless something speaks against
+# it, OMS made it, no file differs from its commit or is new, and every run that used
+# it has ended and was read on the workstation, it is named for removal.
+copy() {
+	local t=$1 name=${1##*/} own=0 head=- changed=? ignored=? size=- made=0 one state why= words phys
+	phys=$(cd "$t" 2>/dev/null && pwd -P) || phys=$t
+	if [ -d "$t" ] && [ ! -L "$t" ] && [[ $name =~ ^[0-9a-f]{12}(-[0-9]+)?$ ]] &&
+		printf '%s\n' "$listed" | grep -qFx -e "$t" -e "$phys"; then
+		own=1
+		head=$(git -C "$t" rev-parse HEAD 2>/dev/null) || head=-
+		made=$(stat -c %Y "$t/.git" 2>/dev/null) || made=0
+		# Ignored files too: results and checkpoints often are.
+		words=$(changes "$t" --ignored 2>/dev/null) && {
+			changed=$(printf '%s' "$words" | grep -vc '^!! ')
+			ignored=$(printf '%s' "$words" | grep -c '^!! ')
+		}
+		[ -z "$SIZE" ] || {
+			size=$(timeout 60 du -sk -- "$t" 2>/dev/null | cut -f1)
+			size=${size:-?}
+		}
+	fi
+	say copy "$place" "$name" "$own" "$head" "$made" "$changed" "$ignored" "$size" "$t"
+	[ $own = 1 ] || return 0
+	while IFS= read -r one; do
+		one=${one%/tree}
+		[ ! -s "$one/slurm" ] || slurmed
+		state=$(how "$one")
+		say used "$place" "$name" "${one##*/}" "$state" "$(stat -c %Y "$one/tree" 2>/dev/null || echo 0)"
+		why=${why:-$(held "$state" "${one##*/}")}
+	done < <(users "$t")
+	[ "${head:0:12}" = "${name:0:12}" ] || why="its checkout is at another commit"
+	[ "$changed" = 0 ] && [ "$ignored" = 0 ] || why="files there differ from its commit or are new"
+	if [ -n "$why" ]; then
+		[ -z "$REMOVE" ] || say kept "$place" "$name" "$why"
+	else
+		going+=("$t")
+	fi
+}
+# A copy named for removal, again and only by what is quick to learn, under the
+# lock of the starts: none of them can take it meanwhile.
+remove() {
+	local t=$1 name=${1##*/} one why= words
+	[ "$(git -C "$t" rev-parse HEAD 2>/dev/null | cut -c 1-12)" = "${name:0:12}" ] || why="its checkout is at another commit"
+	while IFS= read -r one; do
+		one=${one%/tree}
+		[ ! -s "$one/slurm" ] || slurmed
+		why=${why:-$(held "$(how "$one")" "${one##*/}")}
+	done < <(users "$t")
+	if [ -z "$why" ]; then
+		words=$(changes "$t" --ignored 2>&1) && [ -z "$words" ] ||
+			why="files there differ from its commit or are new"
+	fi
+	if [ -z "$why" ] && words=$(git -C "$home/repo.git" worktree remove "$t" 2>&1); then
+		say removed "$place" "$name"
+	else
+		say kept "$place" "$name" "${why:-git: $(printf '%s' "$words" | tail -n 1)}"
+	fi
 }
 
 # The login is over and this runs; what follows may take long.
@@ -405,6 +573,46 @@ get)
 	say files
 	tar -chf - -- "${kept[@]}"
 	say end $?
+	;;
+storage)
+	command -v git >/dev/null || no "git is not installed there"
+	# A removal that has begun ends as it should, also when nobody listens any more.
+	[ -z "$REMOVE" ] || finish
+	for home in "$base"/*/; do
+		home=${home%/} going=()
+		place=${home##*/}
+		[ -d "$home/trees" ] || continue
+		[ -z "$WANT" ] || case $place in "$WANT"-????????) ;; *) continue ;; esac
+		listed=$(git -C "$home/repo.git" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+		for t in "$home"/trees/*; do
+			[ ! -e "$t" ] && [ ! -L "$t" ] || copy "$t"
+		done
+		[ -n "$REMOVE" ] && [ ${#going[@]} != 0 ] || continue
+		# The lock of the starts, only for the removal itself.
+		nolock=
+		if ! command -v flock >/dev/null || ! exec 8>"$home/lock"; then
+			nolock="no lock can be taken there, so nothing is removed"
+		else
+			flock -n 8 2>/dev/null
+			case $? in
+			0) ;;
+			1)
+				say note "waits for a start of $place"
+				flock -w 60 8 2>/dev/null || nolock="a start held its lock for a minute"
+				;;
+			*) nolock="this file system has no locks, so nothing is removed" ;;
+			esac
+		fi
+		for t in "${going[@]}"; do
+			if [ -n "$nolock" ]; then
+				say kept "$place" "${t##*/}" "$nolock"
+			else
+				remove "$t"
+			fi
+		done
+		exec 8>&-
+	done
+	say end 0
 	;;
 look)
 	mkdir -p "$base" 2>/dev/null && [ -w "$base" ] && room=$(df -Pk "$base" | awk 'NR == 2 { print $4 }')

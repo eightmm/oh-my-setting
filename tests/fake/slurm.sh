@@ -4,7 +4,8 @@
 # N.gone is known to the accounting only. fail.squeue makes squeue say what is in it.
 # A seventh line `other` makes it a job of another user; a file N_T is task T of
 # array N. With N.bare the accounting names no GPU of it. An eighth line is when it
-# was submitted. With scancel.later a cancel takes effect only later.
+# was submitted. With scancel.later a cancel takes effect only later. `squeue -o`
+# names only jobs that wait or run, as Slurm does without -t.
 cd "$HOME/slurm" || exit 1
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
 [ ! -f "fail.${0##*/}" ] || { cat "fail.${0##*/}"; exit 1; }
@@ -24,6 +25,17 @@ sbatch)
 	echo "$id$where"
 	;;
 squeue)
+	# `-o '%i %T'`: what lives, by its number and state.
+	case " $* " in *" -o "*)
+		for id in $(ls | grep '^[0-9_]*$'); do
+			[ ! -e "$id.gone" ] || continue
+			row "$id"
+			[ "$owner" != other ] || continue
+			case $state in PENDING | RUNNING | SUSPENDED | COMPLETING | CONFIGURING | REQUEUED) echo "$id $state" ;; esac
+		done
+		exit 0
+		;;
+	esac
 	for id in $(ls | grep '^[0-9_]*$'); do
 		[ ! -e "$id.gone" ] || continue
 		row "$id"

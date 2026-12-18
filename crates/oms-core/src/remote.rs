@@ -29,6 +29,8 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
+pub mod storage;
+
 const SCRIPT: &str = include_str!("remote.sh");
 /// Nothing may ask, forward, or join a connection that has other settings. `ssh`
 /// decides about host keys as the user has set it.
@@ -626,7 +628,9 @@ pub async fn start(
     };
     let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());
+    let done = storage::done(store, asked.machine, |place| place == record.place);
     let vars = [
+        ("DONE", done.as_str()),
         ("COMMIT", code.as_ref().map_or("", |c| &c.commit)),
         ("IN", asked.within.unwrap_or_default()),
         ("SUB", inside.as_deref().unwrap_or_default()),
@@ -980,6 +984,7 @@ async fn outlast(
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
     let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
+        seen(link.store, record);
         return Ok(());
     };
     let vars = [
@@ -998,8 +1003,21 @@ async fn outlast(
         on(Event::Output(b));
         true
     };
-    let _ = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await;
+    if let Ok(Contact::Said) = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await {
+        seen(link.store, record);
+    }
     Ok(())
+}
+
+/// Its output, or the end of a job's, reached the user here: what it left there
+/// may go once its files are as they came.
+/// It names where the run was, as it outlives the record.
+fn seen(store: &Store, record: &Record) {
+    let what = format!("{} {}", record.machine, record.place);
+    let _ = write_atomic(
+        &store.remote().join(format!("{}.read", record.id)),
+        what.as_bytes(),
+    );
 }
 
 /// The record as it stands now: one look if it may still run.
@@ -1343,6 +1361,7 @@ async fn follow(
             }
             (Contact::Said, Some(Word::End(code))) => {
                 record.progress = Progress::Ended(code);
+                seen(link.store, record);
                 return Ok(());
             }
             (Contact::Said, Some(Word::Job(job))) => {
@@ -1358,6 +1377,7 @@ async fn follow(
                     let hint = "see with squeue whether it is there before you submit it again";
                     return no(format!("sbatch gave no job number; {hint}"));
                 }
+                seen(link.store, record);
                 return Ok(());
             }
             (Contact::Said, Some(Word::Never)) => {

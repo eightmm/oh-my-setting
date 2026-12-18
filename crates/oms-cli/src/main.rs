@@ -33,6 +33,7 @@ mod doctor;
 mod on;
 mod pane;
 mod session;
+mod storage;
 
 #[derive(Parser)]
 #[command(
@@ -155,6 +156,35 @@ enum Command {
     Machines {
         /// Connect to this one now and say what it has, also of GPUs.
         name: Option<String>,
+    },
+    /// The copies of projects that runs left on your machines, and who used them.
+    ///
+    /// Nothing there is deleted by itself, since results may lie in them.
+    Storage {
+        #[arg(long)]
+        machine: Option<String>,
+        /// A repository's directory name.
+        #[arg(long)]
+        project: Option<String>,
+        /// Also measure each copy, a minute at most for one.
+        #[arg(long)]
+        size: bool,
+    },
+    /// Which copies on your machines may go, and why the others stay; --yes removes them.
+    ///
+    /// A copy may go only if OMS made it, its files are as in its commit, and every
+    /// run that used it has ended and its output was read here. The machine checks
+    /// that again under the lock of the starts before it removes anything.
+    Cleanup {
+        #[arg(long)]
+        machine: Option<String>,
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        size: bool,
+        /// Remove them, instead of only saying which.
+        #[arg(long)]
+        yes: bool,
     },
     /// Your Slurm jobs on every registered cluster, also those OMS did not submit; only read.
     ///
@@ -322,6 +352,31 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             () = stop_signal() => Ok(ExitCode::from(130)),
         };
     }
+    if let Command::Storage {
+        machine,
+        project,
+        size,
+    }
+    | Command::Cleanup {
+        machine,
+        project,
+        size,
+        ..
+    } = &command
+    {
+        let plan = matches!(command, Command::Cleanup { .. });
+        let asked = oms_core::remote::storage::Asked {
+            machine: machine.as_deref(),
+            project: project.as_deref(),
+            size: *size,
+            remove: matches!(command, Command::Cleanup { yes: true, .. }),
+        };
+        // Dropped, it closes the connection; a removal there finishes by itself.
+        return tokio::select! {
+            done = storage::run(asked, plan, json) => done,
+            () = stop_signal() => Ok(ExitCode::from(130)),
+        };
+    }
     if let Command::Jobs(args) = command {
         return tokio::select! {
             done = clusters::run(args, json) => done,
@@ -352,6 +407,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         | Command::On { .. }
         | Command::Attach { .. }
         | Command::Machines { .. }
+        | Command::Storage { .. }
+        | Command::Cleanup { .. }
         | Command::Jobs(_)
         | Command::Sessions => {
             unreachable!("handled above")

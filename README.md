@@ -128,6 +128,7 @@ oms-v2 agents | watch | result ID [--patch] | cancel ID
 oms-v2 ci                                           # waits for GitHub's checks of this commit
 oms-v2 on lab [--submit] -- make bench              # on another computer of yours, on the code as it is here
 oms-v2 machines [NAME] | attach ID                  # those computers; what was started there
+oms-v2 storage | cleanup [--yes]                    # the copies of the code there; which may go
 oms-v2 bench NAME --metric M -- make bench          # records M with the code, compares it with earlier runs
 ```
 
