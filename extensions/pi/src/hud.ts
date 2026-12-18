@@ -344,7 +344,7 @@ export class Hud {
 		const { ctx } = this;
 		if (!ctx) return;
 		clearTimeout(this.afar.timer);
-		// A core of an older version does not know this.
+		// A failed look keeps the last one.
 		const reply = await this.host.core.call("machines.status", { cwd: ctx.cwd }).catch(() => undefined);
 		if (!reply || this.ctx !== ctx) return;
 		clearTimeout(this.afar.timer);
