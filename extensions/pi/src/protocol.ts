@@ -306,6 +306,14 @@ export type TaskEvent = { seq: number; at: number } & (
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
 export type Billing = "subscription" | "metered" | "unknown" | "local";
 
+/** An account's models: `lines` the newest of each family, `all` every one; `hidden` are in `all` only. */
+export interface Shelf {
+	id: string;
+	lines: string[];
+	all: string[];
+	hidden: number;
+}
+
 export interface Provider {
 	/** The account; for a CLI's own login this is the provider. */
 	id: string;
@@ -519,7 +527,8 @@ export interface Candidate {
 }
 
 export interface Methods {
-	"providers.list": [{ refresh?: boolean }, { providers: Provider[] }];
+	/** `models`: each account's models as the core shows them; absent from a core built before it. */
+	"providers.list": [{ refresh?: boolean }, { providers: Provider[]; models?: Shelf[] }];
 	/** A dry run: who would run, and why, with no model asked. */
 	"route.resolve": [RunRequest, { candidates: Candidate[] }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];

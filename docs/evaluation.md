@@ -159,6 +159,11 @@ Saying that a review takes a follow-up (`review` in `id`) and `A...B` in `base` 
 used. Whatever else a pull request needs is in `oms-v2 ci --now`, which costs nothing until
 it is run.
 
+`oms_status about=all_models` (every model, where `models` shows the newest of each
+family) adds 13 characters to the schema; "pull request" written "PR" and "the context
+window" written "the context" in the same tool pay for them and 4 more, so 3,870 are used
+under the same limit.
+
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
 its report, of which OMS's frame is about 90 tokens; the worker gets about 90 tokens of

@@ -66,9 +66,13 @@ enum Command {
         #[arg(long)]
         deep: bool,
     },
-    /// Models and efforts each provider offers now.
+    /// Models and efforts each provider offers now: the newest of each family,
+    /// with older versions, dated snapshots and variants counted behind it.
     Models {
         provider: Option<String>,
+        /// Every model, a row each; hidden ones still run when named.
+        #[arg(long)]
+        all: bool,
     },
     /// Run one agent and print its result.
     Run(Run),
@@ -659,7 +663,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 tools.iter().for_each(|t| say!("{}", t.line()));
             }
         }
-        Command::Models { provider } => {
+        Command::Models { provider, all } => {
             let wanted = match &provider {
                 Some(id) => {
                     manager.cfg.login(id)?;
@@ -678,11 +682,23 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 ));
                 return Ok(ExitCode::SUCCESS);
             }
+            let shelves = oms_core::catalog::shelves(&providers, &manager.cfg, oms_core::now());
+            let wide = providers.iter().map(|p| p.id.len()).max().unwrap_or(0);
             for p in &providers {
-                say!("{} ({})", p.id, p.models_source);
-                for m in &p.models {
-                    say!("  {:<44} {}", m.id, m.efforts.join(" "));
+                say!("{}", provider_line(p, wide));
+                if let Some(shelf) = shelves.iter().find(|s| s.id == p.id) {
+                    let lines = if all { &shelf.all } else { &shelf.lines };
+                    lines.iter().for_each(|l| say!("{l}"));
                 }
+            }
+            let hidden: usize = shelves.iter().map(|s| s.hidden).sum();
+            let fewer = shelves.iter().any(|s| s.lines.len() < s.all.len());
+            if !all && hidden > 0 {
+                say!(
+                    "\n+{hidden} older hidden: `oms-v2 models --all` lists every model; a hidden one still runs when named."
+                );
+            } else if !all && fewer {
+                say!("\n`oms-v2 models --all` lists every model.");
             }
         }
         Command::Run(args) => return start(&manager, args, json).await,

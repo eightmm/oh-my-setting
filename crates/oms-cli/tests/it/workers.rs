@@ -143,6 +143,7 @@ fn every_method_and_notification_keeps_its_contract() {
         );
         if method == "providers.list" {
             assert_eq!(keys(&reply["providers"][0]), names(&contract["provider"]));
+            assert_eq!(keys(&reply["models"][0]), names(&contract["shelf"]));
         }
         if method == "agent.list" {
             assert_eq!(reply["runs"].as_array().unwrap().len(), 1);

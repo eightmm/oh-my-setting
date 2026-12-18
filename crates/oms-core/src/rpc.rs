@@ -505,7 +505,9 @@ impl Server {
         Ok(match method {
             "providers.list" => {
                 let p: Providers = parse(params)?;
-                json!({"providers": manager.statuses(&manager.ids(), p.refresh).await})
+                let providers = manager.statuses(&manager.ids(), p.refresh).await;
+                let models = crate::catalog::shelves(&providers, &manager.cfg, crate::now());
+                json!({"providers": providers, "models": models})
             }
             "route.resolve" => {
                 let req: RunRequest = parse(params)?;

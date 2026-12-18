@@ -1,7 +1,7 @@
 // Plain text for the model, the footer and non-TUI modes.
 import { randomBytes } from "node:crypto";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { type Candidate, type GroupReport, isLive, type Methods, type Provider, type Run, type TaskEvent } from "./protocol.ts";
+import { type Candidate, type GroupReport, isLive, type Methods, type Provider, type Run, type Shelf, type TaskEvent } from "./protocol.ts";
 
 /** Worker text is untrusted: no escape sequence of it may reach the terminal. */
 export const clean = (text: string): string =>
@@ -219,15 +219,29 @@ export function until(at: number | null, now: number): string {
 	return at ? ` ${rough(at - now)}` : "";
 }
 
-/** Models with the same efforts and context share a line; a catalog can be long. */
-export function models(p: Provider): string {
+/** An account's models as the core shows them, the newest of each family or `all`; from a core without that view, models with the same efforts and context share a line. */
+export function shelf(p: Provider, shelves: Shelf[] | undefined, all = false): string[] {
+	const view = shelves?.find((s) => s.id === p.id);
+	if (view) return all ? view.all : view.lines;
 	const groups = new Map<string, string[]>();
 	for (const m of p.models) {
 		const size = m.context_window ? ` ${Math.round(m.context_window / 1000)}k` : "";
 		const key = `${m.efforts.length ? `[${m.efforts.join(" ")}]` : "[no effort setting]"}${size}`;
 		groups.set(key, [...(groups.get(key) ?? []), m.id]);
 	}
-	return [`${p.id}:`, ...[...groups].map(([key, ids]) => `  ${key}: ${ids.join(", ")}`), ...capabilities(p)].join("\n");
+	return [...groups].map(([key, ids]) => `  ${key}: ${ids.join(", ")}`);
+}
+
+/** An account under its heading of login, plan and limits. */
+export function models(p: Provider, shelves?: Shelf[], all = false): string {
+	return [provider(p), ...shelf(p, shelves, all), ...capabilities(p)].join("\n");
+}
+
+/** The line after a view that shows fewer models than there are, with `how` to see them all. */
+export function hidden(shelves: Shelf[] | undefined, how: string): string[] {
+	const count = (shelves ?? []).reduce((sum, s) => sum + s.hidden, 0);
+	if (count) return [`+${count} older hidden: ${how} lists every model; a hidden one still runs when named.`];
+	return (shelves ?? []).some((s) => s.lines.length < s.all.length) ? [`${how} lists every model.`] : [];
 }
 
 /** What OMS can do with it, by level; unsupported is left out, never shown as more. */

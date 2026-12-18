@@ -1546,3 +1546,75 @@ fn a_group_keeps_the_billing_rules_of_each_run() {
     assert_eq!(refused.unwrap_err()["data"]["kind"], "billing_blocked");
     assert_eq!(rig.model_calls().len(), 1, "only agy answered");
 }
+
+#[test]
+fn the_model_view_keeps_the_newest_of_each_family_and_a_hidden_model_still_runs() {
+    let rig = Rig::new();
+    let levels = r#"[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]"#;
+    let slugs = [
+        "gpt-9.2-sol",
+        "gpt-9.2-sol-healthcare",
+        "gpt-9.1-sol",
+        "gpt-9-luna",
+        "gpt-8-luna",
+        "gpt-9-astra",
+        "gpt-9-astra-2026-01-02",
+    ];
+    let models: Vec<String> = slugs
+        .iter()
+        .map(|s| {
+            format!(r#"{{"slug":"{s}","visibility":"list","supported_reasoning_levels":{levels}}}"#)
+        })
+        .collect();
+    rig.put(
+        "codex.models",
+        &format!(r#"{{"models":[{}]}}"#, models.join(",")),
+    );
+    let text = |args: &[&str]| String::from_utf8(rig.cli(args).stdout).unwrap();
+    let view = text(&["models", "codex"]);
+    let rows: Vec<_> = view.lines().skip(1).take(4).collect();
+    let words = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        rows.iter().map(|l| words(l)).collect::<Vec<_>>(),
+        [
+            "gpt-9.2-sol low…high default, +healthcare",
+            "gpt-9-luna low…high fast",
+            "gpt-9-astra low…high deep",
+            "+3 older hidden",
+        ],
+        "{view}"
+    );
+    assert!(
+        view.contains("+3 older hidden: `oms-v2 models --all`"),
+        "{view}"
+    );
+    let all = text(&["models", "codex", "--all"]);
+    assert_eq!(all.lines().count(), 1 + slugs.len(), "{all}");
+    assert!(!all.contains("hidden"), "{all}");
+    // The server sends the same view beside the catalog, which stays whole.
+    let mut c = rig.serve();
+    let listed = c.call("providers.list", json!({})).unwrap();
+    let codex = |v: &Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "codex")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(
+        codex(&listed["providers"])["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        slugs.len()
+    );
+    assert_eq!(codex(&listed["models"])["hidden"], 3);
+    // Hidden is only out of sight: named, it runs.
+    let run = c.finish("x", json!({"provider": "codex", "model": "gpt-9.1-sol"}));
+    assert_eq!(
+        (run["status"].as_str(), run["model"].as_str()),
+        (Some("succeeded"), Some("gpt-9.1-sol")),
+        "{run}"
+    );
+}

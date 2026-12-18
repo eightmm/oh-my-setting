@@ -54,6 +54,8 @@ export class Hub implements Component {
 	private readonly cancelling = new Set<string>();
 	private selected: string | undefined;
 	private pages: Partial<Record<Tab, string>> = {};
+	/** The models tab lists every model, not the newest of each family. */
+	private all = false;
 	private message = "Loading…";
 	/** The first e of two that end the goal. */
 	private ending = false;
@@ -85,9 +87,11 @@ export class Hub implements Component {
 	private again = false;
 	private closed = false;
 
-	constructor(host: HubHost, tab: Tab = "agents") {
+	/** `all`: the models tab starts with every model. */
+	constructor(host: HubHost, tab: Tab = "agents", all = false) {
 		this.host = host;
 		this.tab = tab;
+		this.all = all;
 		void this.load();
 	}
 
@@ -125,10 +129,11 @@ export class Hub implements Component {
 				this.note = Math.min(this.note, Math.max(0, this.notes.length - 1));
 				this.message = "No notes. Ask the agent to remember something for later sessions.";
 			} else if (!this.pages[this.tab]) {
-				const { providers } = await this.host.core.call("providers.list", {});
+				const { providers, models } = await this.host.core.call("providers.list", {});
 				const main = await this.host.main();
 				this.pages.providers = [...(main ? [main] : []), ...providers.map((p) => format.provider(p, true))].join("\n");
-				this.pages.models = providers.filter((p) => p.program).map(format.models).join("\n");
+				const shown = providers.filter((p) => p.program).map((p) => format.models(p, models, this.all));
+				this.pages.models = [...shown, ...(this.all ? [] : format.hidden(models, "pressing a"))].join("\n");
 			}
 		} catch (error) {
 			this.message = this.problem = (error as Error).message;
@@ -349,6 +354,11 @@ export class Hub implements Component {
 			if (this.current?.patch) void this.load();
 		} else if (key("end", "shift+g")) {
 			this.follow = true;
+		} else if (key("a") && this.tab === "models") {
+			this.all = !this.all;
+			delete this.pages.models;
+			this.top = 0;
+			void this.load();
 		} else if (key("tab") && !this.reader) {
 			this.tab = TABS[(TABS.indexOf(this.tab) + 1) % TABS.length] ?? "agents";
 			this.top = 0;
@@ -415,7 +425,9 @@ export class Hub implements Component {
 						? "↑↓ · enter its runs · tab next · esc close"
 						: this.tab === "memory"
 						? "↑↓ · o obsolete · x delete · tab next · esc close"
-						: "↑↓ scroll · tab next · esc close";
+						: this.tab === "models"
+							? `↑↓ scroll · a ${this.all ? "newest only" : "all models"} · tab next · esc close`
+							: "↑↓ scroll · tab next · esc close";
 		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
 		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}  ${theme.fg("dim", "g pause/resume · e end")}`, ""] : [];
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
