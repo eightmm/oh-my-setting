@@ -22,6 +22,10 @@ pub struct Job {
     pub cpus: u64,
     /// Of one task. None when the cluster does not count them.
     pub gpus: Option<u64>,
+    /// The kind Slurm names, as `a100`; none where it names none. Records written
+    /// before it was kept have none.
+    #[serde(default)]
+    pub gpu_type: Option<String>,
     pub memory: Option<String>,
     pub elapsed: String,
     /// Seconds; none for no limit.
@@ -212,6 +216,7 @@ pub fn queue(text: &str) -> Result<(Vec<Job>, usize), String> {
             nodes,
             cpus: cpus.parse().unwrap_or(0),
             gpus: gpus.or((!asked).then_some(0)),
+            gpu_type: gpu_type(&[tres, node, whole, each]),
             memory: counted(tres, "mem").map(plain),
             elapsed: plain(elapsed),
             limit: seconds(limit),
@@ -267,6 +272,7 @@ pub fn history(text: &str) -> Vec<Job> {
             nodes: nodes.parse().unwrap_or(0),
             cpus: cpus.parse().unwrap_or(0),
             gpus: counted(tres, "gres/gpu").and_then(|n| n.parse().ok()),
+            gpu_type: gpu_type(&[tres]),
             memory: counted(tres, "mem").map(plain),
             elapsed: plain(elapsed),
             limit: seconds(limit),
@@ -370,6 +376,140 @@ pub fn partitions(text: &str) -> Vec<String> {
     all.iter().map(line).collect()
 }
 
+/// A row of the user's own view: a job with the part of a heterogeneous job, where
+/// it is one.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Listed {
+    pub job: Job,
+    pub part: Option<String>,
+}
+
+/// The first kind of GPU named, as in `gres/gpu:a100=2`, `gres/gpu:a100:1`,
+/// `gres:gpu:a100:2` or `gres/gpu:6000ada`. `gres/gpu=2` and `gres/gpu:2` name none.
+fn gpu_type(texts: &[&str]) -> Option<String> {
+    let items = texts.iter().flat_map(|t| t.split(','));
+    items
+        .filter_map(|item| {
+            let rest = ["gres/gpu:", "gres:gpu:", "gpu:"]
+                .iter()
+                .find_map(|p| item.strip_prefix(p))?;
+            let kind = rest.split(['=', ':', '(']).next()?;
+            let count = kind.bytes().all(|b| b.is_ascii_digit());
+            (!count).then(|| plain(kind))
+        })
+        .next()
+}
+
+/// The rows of `squeue` as [`queue`] reads them, each with what [`Listed`] adds.
+pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
+    if let Some(error) = text.lines().find(|l| l.starts_with("squeue: ")) {
+        return Err(plain(error));
+    }
+    let (mut all, mut odd) = (Vec::new(), 0);
+    for line in text.lines() {
+        let (jobs, bad) = queue(line)?;
+        odd += bad;
+        let Some(job) = jobs.into_iter().next() else {
+            continue;
+        };
+        let parts: Vec<_> = line.split(SEPARATOR).collect();
+        // The parts of a heterogeneous job are numbered on from its first.
+        let part = match (parts[2].parse::<u64>(), parts[3].parse::<u64>()) {
+            (Ok(raw), Ok(first)) if first != 0 && raw >= first => Some((raw - first).to_string()),
+            _ => None,
+        };
+        all.push(Listed { job, part });
+    }
+    Ok((all, odd))
+}
+
+/// The rows of `sacct` as [`history`] reads them, each with what [`Listed`] adds:
+/// only jobs that ended. What waits and runs is the queue's to say; a requeued task
+/// of an array waits in both, and only `squeue` knows the range it belongs to.
+pub fn accounted(text: &str) -> Vec<Listed> {
+    let mut all = BTreeMap::new();
+    for line in text.lines() {
+        let Some(job) = history(line).pop() else {
+            continue;
+        };
+        let ended = matches!(
+            job.phase(),
+            Phase::Done | Phase::Failed | Phase::Broken | Phase::Cancelled
+        );
+        if !ended {
+            continue;
+        }
+        let parts: Vec<_> = line.split(SEPARATOR).collect();
+        // `7+1` is a part of a heterogeneous job, `7_1` a task of an array.
+        let (task, part) = match parts[0].contains('+') {
+            true => (None, job.task.clone()),
+            false => (job.task.clone(), None),
+        };
+        // What was given to it, and no GPU among it.
+        let gpus = job.gpus.or((!parts[5].is_empty()).then_some(0));
+        let job = Job { task, gpus, ..job };
+        let key = (job.id.clone(), job.task.clone(), part.clone());
+        all.insert(key, Listed { job, part });
+    }
+    all.into_values().collect()
+}
+
+/// GPUs of one kind in one partition, as `sinfo -N` shows its nodes. Free is what is
+/// not given to a job on a node that takes jobs; whether a job starts is up to Slurm.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gpus {
+    pub partition: String,
+    pub kind: String,
+    pub nodes: u64,
+    pub total: u64,
+    pub free: u64,
+    /// The most that are free on one node.
+    pub most_on_one: u64,
+    pub limit: String,
+}
+
+pub fn gpus(text: &str) -> Vec<Gpus> {
+    let mut all: BTreeMap<(String, String), Gpus> = BTreeMap::new();
+    let count = |text: &str| -> u64 {
+        let gpus = text.split(',').filter(|g| g.starts_with("gpu"));
+        let gpus =
+            gpus.filter_map(|g| g.split('(').next()?.rsplit(':').next()?.parse::<u64>().ok());
+        gpus.sum()
+    };
+    for line in text.lines() {
+        let parts: Vec<_> = line.split(SEPARATOR).collect();
+        let &[name, state, gres, used, limit, ""] = &parts[..] else {
+            continue;
+        };
+        let kind = gres.split(',').find(|g| g.starts_with("gpu:"));
+        let kind = kind.and_then(|g| g.split(':').nth(1)).unwrap_or("");
+        // `gpu:4` names no kind.
+        let kind = match kind.bytes().all(|b| b.is_ascii_digit()) {
+            true => "",
+            false => kind,
+        };
+        let up = ["idle", "mixed", "allocated", "completing"];
+        let usable = up.contains(&state.trim_end_matches(['*', '~', '#', '+', '-', '$', '@']))
+            && !state.ends_with(['*', '-', '$', '@']);
+        let name = plain(name.trim_end_matches('*'));
+        let place = all.entry((name.clone(), plain(kind))).or_insert(Gpus {
+            partition: name,
+            kind: plain(kind),
+            ..Gpus::default()
+        });
+        let free = match usable {
+            true => count(gres).saturating_sub(count(used)),
+            false => 0,
+        };
+        place.nodes += 1;
+        place.total += count(gres);
+        place.free += free;
+        place.most_on_one = place.most_on_one.max(free);
+        place.limit = plain(limit);
+    }
+    all.into_values().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,6 +580,162 @@ mod tests {
         let limits: Submit = toml::from_str("max_gpus = 4\nmax_hours = 4").unwrap();
         let long = beyond(&limits, "126", &[first, second]).unwrap();
         assert!(long.contains("time limit"), "{long}");
+    }
+
+    /// As 23.11 shows an array whose tasks 0 and 1 were requeued: `sacct -X` lists them
+    /// as waiting, without anything given to them, and `squeue` as part of its range.
+    /// Each waiting task is shown once, by the queue.
+    #[test]
+    fn requeued_tasks_of_an_array_wait_in_the_queue_only() {
+        let queue = "147015~0-1,4-6~147015~0~PENDING~gpu~1~0~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1~gres/gpu:6000ada:1~N/A~N/A~0:00~1-00:00:00~1797000000~0:0~acct~JobArrayTaskLimit~/w~/w/slurm-%A_%a.out~sweep~";
+        let (rows, odd) = listed(&queue.replace('~', "\u{1f}")).unwrap();
+        assert_eq!(odd, 0);
+        let row = &rows[0].job;
+        let seen = (
+            row.task.as_deref(),
+            row.gpus,
+            row.gpu_type.as_deref(),
+            row.tasks(),
+        );
+        assert_eq!(seen, (Some("0-1,4-6"), Some(1), Some("6000ada"), 5));
+        assert_eq!(row.reason.as_deref(), Some("JobArrayTaskLimit"));
+        let accounts = [
+            "147015_0~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
+            "147015_1~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
+            "147015_2~RUNNING~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~02:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
+            "147015_3~COMPLETED~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~03:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
+            "147015_[4-6]~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
+            "147016~PREEMPTED~gpu~1~4~cpu=4,gres/gpu=1,gres/gpu:6000ada=1~00:10:00~1-00:00:00~1797000000~0:0~/w~other",
+        ];
+        let ended = accounted(&accounts.join("\n").replace('~', "\u{1f}"));
+        let ended: Vec<_> = ended
+            .iter()
+            .map(|l| (&*l.job.id, l.job.task.as_deref(), l.job.gpu_type.as_deref()))
+            .collect();
+        assert_eq!(
+            ended,
+            [
+                ("147015", Some("3"), Some("6000ada")),
+                ("147016", None, Some("6000ada"))
+            ]
+        );
+    }
+
+    /// As 23.11 and 24.11 write the GPUs given to a job; a bare count names no kind.
+    #[test]
+    fn the_kind_of_gpu_is_kept_where_slurm_names_it() {
+        let kinds = [
+            (
+                "cpu=8,mem=64G,node=1,billing=8,gres/gpu=4,gres/gpu:tesla=4",
+                Some("tesla"),
+            ),
+            ("gres/gpu:a100:1", Some("a100")),
+            ("cpu=2,gres/gpu:6000ada", Some("6000ada")),
+            ("cpu=2,mem=1G,node=1,gres/gpu=2", None),
+            ("gres/gpu:2", None),
+            ("cpu=2,mem=1G", None),
+        ];
+        for (tres, kind) in kinds {
+            assert_eq!(gpu_type(&[tres]).as_deref(), kind, "{tres}");
+        }
+        let row = "7~COMPLETED~gpu~1~8~cpu=8,gres/gpu=4,gres/gpu:tesla=4~00:10:00~01:00:00~1797000000~0:0~/w~x";
+        let job = &history(&row.replace('~', "\u{1f}"))[0];
+        assert_eq!(
+            (job.gpus, job.gpu_type.as_deref()),
+            (Some(4), Some("tesla"))
+        );
+        // A record kept before the kind was.
+        let old: Job = serde_json::from_str(r#"{"id":"7","task":null,"name":"x","state":"RUNNING","reason":null,"partition":"gpu","nodes":1,"cpus":1,"gpus":2,"memory":null,"elapsed":"0:01","limit":null,"submitted_at":null,"exit":null,"account":null,"directory":"/w","output":null}"#).unwrap();
+        assert_eq!((old.gpus, old.gpu_type), (Some(2), None));
+    }
+
+    /// The user's own view: parts of a heterogeneous job, tasks of an array, kinds of GPU.
+    #[test]
+    fn every_row_of_the_user_is_told_apart() {
+        let rows = [
+            "126~N/A~126~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2,gres/gpu:a100=2~gres:gpu:a100:2~N/A~N/A~1:00~5:00~1797524594~0:0~acct~None~/home/u/t~/home/u/t/slurm-126.out~het~",
+            "127~N/A~127~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=1~gres/gpu:1~N/A~N/A~1:00~5:00~1797524594~0:0~acct~None~/home/u/t~/home/u/t/slurm-127.out~het~",
+            "300~4~304~0~PENDING~gpu~1~0~1~cpu=1,mem=1G,node=1~N/A~gres/gpu:v100:1~N/A~0:00~1:00:00~1797524594~0:0~acct~QOSMaxGRESPerUser~/w~/w/%x_%A_%a.out~sweep~",
+        ];
+        let (all, odd) = listed(&rows.join("\n").replace('~', "\u{1f}")).unwrap();
+        assert_eq!(odd, 0);
+        let parts: Vec<_> = all
+            .iter()
+            .map(|l| (&*l.job.id, l.part.as_deref(), l.job.gpu_type.as_deref()))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("126", Some("0"), Some("a100")),
+                ("126", Some("1"), None),
+                ("300", None, Some("v100"))
+            ]
+        );
+        assert_eq!(all[2].job.reason.as_deref(), Some("QOSMaxGRESPerUser"));
+        assert_eq!(all[2].job.output.as_deref(), Some("/w/sweep_300_4.out"));
+
+        let rows = [
+            "40+0~COMPLETED~gpu~1~2~cpu=2,gres/gpu=1,gres/gpu:a100=1~00:10:00~01:00:00~1797000000~0:0~/w~het",
+            "40+1~FAILED~cpu~1~2~cpu=2~00:10:00~01:00:00~1797000000~1:0~/w~het",
+            "41_[6-10]~PENDING~gpu~1~1~~00:00:00~01:00:00~1797000000~0:0~/w~arr",
+            "41_5~TIMEOUT~gpu~1~1~cpu=1,gres/gpu=1~01:00:12~01:00:00~1797000000~0:15~/w~arr",
+            "42~OUT_OF_MEMORY~gpu~1~1~cpu=1~00:00:30~01:00:00~1797000000~0:125~/w~big",
+        ];
+        let all = accounted(&rows.join("\n").replace('~', "\u{1f}"));
+        let seen: Vec<_> = all
+            .iter()
+            .map(|l| {
+                (
+                    &*l.job.id,
+                    l.job.task.as_deref(),
+                    l.part.as_deref(),
+                    l.job.phase(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("40", None, Some("0"), Phase::Done),
+                ("40", None, Some("1"), Phase::Failed),
+                ("41", Some("5"), None, Phase::Failed),
+                ("42", None, None, Phase::Failed),
+            ]
+        );
+        assert_eq!(all[0].job.gpu_type.as_deref(), Some("a100"));
+        let counts: Vec<_> = all.iter().map(|l| l.job.gpus).collect();
+        assert_eq!(counts, [Some(1), Some(0), Some(1), Some(0)]);
+
+        // As 23.11 prints `sinfo -N`: a node drained, one without GPUs, a partition of two kinds.
+        let nodes = [
+            "gpu*~mixed~gpu:a100:4(S:0-1)~gpu:a100:1(IDX:0)~1-00:00:00~",
+            "gpu*~idle~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
+            "gpu*~drained~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
+            "gpu*~idle~gpu:v100:2~gpu:v100:0(IDX:N/A)~1-00:00:00~",
+            "cpu~idle~(null)~gpu:0~7-00:00:00~",
+        ];
+        let all = gpus(&nodes.join("\n").replace('~', "\u{1f}"));
+        let seen: Vec<_> = all
+            .iter()
+            .map(|g| {
+                (
+                    &*g.partition,
+                    &*g.kind,
+                    g.nodes,
+                    g.total,
+                    g.free,
+                    g.most_on_one,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("cpu", "", 1, 0, 0, 0),
+                ("gpu", "a100", 3, 12, 7, 4),
+                ("gpu", "v100", 1, 2, 2, 2)
+            ]
+        );
     }
 
     #[test]
