@@ -1,7 +1,7 @@
 {
   "protocol_version": 3,
   "methods": {
-    "initialize": ["bash", "hud", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
+    "initialize": ["bash", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["providers"],
     "route.resolve": ["choices", "excluded"],
     "agent.run": ["duplicate", "run"],

@@ -5,11 +5,20 @@ import type { Component } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
-import { area, inTmux, type Look, Pane, place, tmuxColour } from "./pane.ts";
+import { above, area, inTmux, type Look, mouse, Pane, place, tmuxColour } from "./pane.ts";
 import { HUDS, isLive, type Machine, type Run, type Work } from "./protocol.ts";
 import { band, compact, lives, needed, type View } from "./view.ts";
 
 export type HudMode = (typeof HUDS)[number];
+/** The height of the pane above Pi: its content's, or as many rows. */
+export type HudHeight = "auto" | number;
+
+/** What the user set under `[hud]`. */
+export interface HudSettings {
+	mode: HudMode;
+	height: HudHeight;
+	mouse: boolean;
+}
 
 /** How often limits are asked for; the core caches them too. */
 const LIMITS_MS = 5 * 60_000;
@@ -51,6 +60,8 @@ export interface HudHost {
 
 export class Hud {
 	mode: HudMode;
+	height: HudHeight = "auto";
+	mouse = true;
 	private readonly host: HudHost;
 	private ctx: ExtensionContext | undefined;
 	private theme: Theme | undefined;
@@ -94,6 +105,7 @@ export class Hud {
 		this.view.cwd = ctx.cwd;
 		if (this.mode === "off") return;
 		ctx.ui.setStatus("oms", undefined);
+		void mouse(this.mouse);
 		const line: Component = { render: (width) => this.lines(width), invalidate: () => {} };
 		ctx.ui.setWidget("oms-hud", (tui, theme) => {
 			this.theme = theme;
@@ -130,15 +142,23 @@ export class Hud {
 		this.pane = undefined;
 	}
 
-	async set(ctx: ExtensionContext, mode: HudMode): Promise<string | undefined> {
+	/** Also gives a pane above Pi the height of its content, or `height`, again after the user dragged it. */
+	async set(ctx: ExtensionContext, mode: HudMode, height = this.height): Promise<string | undefined> {
 		this.mode = mode;
+		this.height = height;
 		this.shut = false;
 		if (mode !== "auto" && mode !== "sidebar") this.drop();
 		this.start(ctx);
+		await this.placed;
+		if (this.pane) this.pane.fixed = this.fixed;
+		await this.pane?.unpin();
 		if (mode !== "sidebar") return undefined;
 		if (!inTmux()) return "A pane needs tmux: start Pi with oms-v2. Until then the lines above the input stay.";
-		await this.placed;
 		return this.pane ? undefined : "This window is too small for a pane; it opens when there is room.";
+	}
+
+	private get fixed(): number | undefined {
+		return this.height === "auto" ? undefined : this.height;
 	}
 
 	/** Opens, moves or closes the pane for the size and shape of the room it has. */
@@ -157,6 +177,7 @@ export class Hud {
 			this.pane = Pane.adopt(this.pane);
 			this.pane.draw = this.side;
 			this.pane.need = this.need;
+			this.pane.fixed = this.fixed;
 			this.pane.ended = this.closed;
 			// One from an older version gets this version's look.
 			this.pane.look = this.colours();
@@ -173,7 +194,7 @@ export class Hud {
 		if (this.pane && !this.pane.id) return;
 		const found = await area(this.pane?.id).catch(() => undefined);
 		if (!found || turn !== this.turn || !this.ctx || this.shut) return;
-		const to = place(found.width, found.height, asked, this.need(found.width));
+		const to = place(found.width, found.height, asked, this.need(found.width), this.fixed);
 		const now = `${found.width} ${found.height}`;
 		const { pane } = this;
 		pane?.claim(found);
@@ -181,14 +202,19 @@ export class Hud {
 		else if (!pane) {
 			const opening = new Pane(this.side, this.closed);
 			opening.need = this.need;
+			opening.fixed = this.fixed;
 			opening.look = this.colours();
 			opening.area = now;
+			opening.window = found.height;
 			this.pane = opening;
 			opening.open(to).then(this.resized, () => opening.close(false));
 		} else if (pane.area !== now && found.at) {
-			// In the same area another size or side is the user's choice.
+			// In the same area another size or side is the user's choice. A height the user
+			// dragged it to stays in another window, as far as Pi keeps its lines.
 			pane.area = now;
-			await pane.moveTo(found.at, to).catch(() => {});
+			pane.window = found.height;
+			const kept = to.at === "above" && found.at === "above" && pane.pinned ? { at: to.at, size: above(0, found.height, pane.pinned) } : to;
+			await pane.moveTo(found.at, kept).catch(() => {});
 		}
 		this.paint();
 	}

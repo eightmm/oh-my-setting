@@ -14,11 +14,30 @@ export interface Place {
 	size: number;
 }
 
-/** The height above Pi for content of `rows` rows: no more than it needs, and never a tall strip. */
-export const above = (rows: number): number => Math.min(8, Math.max(4, rows));
-/** A pane above follows its content at most this often, and after this pause. */
-const FOLLOW_MS = 3000;
+/**
+ * The height above Pi in a window `window` rows high: as many rows as its content needs,
+ * from 4 to 16 and no more than 40% of the window, or the `fixed` height the user set.
+ * Either way Pi keeps 40 lines.
+ */
+export function above(rows: number, window: number, fixed?: number): number {
+	const room = window - 41;
+	return fixed ? Math.max(2, Math.min(fixed, room)) : Math.max(4, Math.min(rows, 16, Math.floor(window * 0.4), room));
+}
+/** A pane above shrinks only after its content has needed fewer rows this long, so it does not flap. */
+export const SHRINK_MS = 10_000;
+/** A height the pane does not have where OMS put it, still so after this pause, is the user's. */
 const SETTLE_MS = 1000;
+
+/**
+ * When a pane above of `has` rows should take `want`: at once to grow, to shrink once
+ * it has needed fewer since `smaller`. Nothing is due at the height it has.
+ */
+export function due(has: number, want: number, smaller: number | undefined, now: number): { at?: number; smaller?: number } {
+	if (want > has) return { at: now };
+	if (want === has) return {};
+	const since = smaller ?? now;
+	return { at: since + SHRINK_MS, smaller: since };
+}
 const part = (total: number, least: number, most: number) => Math.min(most, Math.max(least, Math.floor(total)));
 
 /**
@@ -27,12 +46,12 @@ const part = (total: number, least: number, most: number) => Math.min(most, Math
  * `asked` is for a user who wants the pane rather than that. Above, not below: the
  * input stays at the end of the window, and the pane is as high as its `rows`.
  */
-export function place(width: number, height: number, asked = false, rows = 8): Place | undefined {
+export function place(width: number, height: number, asked = false, rows = 8, fixed?: number): Place | undefined {
 	const beside: Place = { at: "beside", size: part(width / 5, 38, 60) };
 	const roomy = width >= (asked ? 100 : 140) && height >= 20;
 	// A cell is about twice as high as it is wide.
 	if (roomy && width >= 1.4 * height) return beside;
-	if (width >= 80 && height >= 50) return { at: "above", size: above(rows) };
+	if (width >= 80 && height >= 50) return { at: "above", size: above(rows, height, fixed) };
 	return roomy ? beside : undefined;
 }
 
@@ -46,6 +65,15 @@ const tmux = (...args: string[]): Promise<string> =>
 	new Promise((resolve, reject) => {
 		execFile("tmux", args, { timeout: 5000 }, (error, out) => (error ? reject(error) : resolve(out.trim())));
 	});
+
+/**
+ * Mouse mode for Pi's session, on OMS's own tmux server only: then the pane's border can be
+ * dragged, and Pi gets the clicks and the wheel it asks for. Set either way, as the user wants.
+ */
+export async function mouse(on: boolean): Promise<void> {
+	if (inTmux() !== "ours") return;
+	await tmux("set-option", "-t", process.env.TMUX_PANE ?? "", "mouse", on ? "on" : "off").catch(() => "");
+}
 
 const SPLIT = { beside: ["-h"], above: ["-v", "-b"] };
 /**
@@ -97,6 +125,12 @@ export class Pane {
 	need: ((width: number) => number) | undefined;
 	/** The area it was last placed in. */
 	area = "";
+	/** The height of that area, a window's above Pi. */
+	window = 0;
+	/** The height the user set, if any; otherwise above Pi it follows its content. */
+	fixed: number | undefined;
+	/** The height the user dragged it to above Pi, which it keeps when the window changes. */
+	pinned: number | undefined;
 	id = "";
 	/** Told once, whether the user closed the pane or it never came up. */
 	ended: (byUser: boolean) => void;
@@ -109,7 +143,17 @@ export class Pane {
 	/** Where it was put last; a height the pane does not have there is the user's. */
 	private placed: Place | undefined;
 	private following: NodeJS.Timeout | undefined;
-	private followed = 0;
+	/** When the timer of `following` fires. */
+	private due = 0;
+	/** tmux has not answered a change yet. */
+	private busy = false;
+	/** Since when its content needs fewer rows than it has. */
+	private smaller: number | undefined;
+	private checking: NodeJS.Timeout | undefined;
+	/** The height last looked at for the user's. */
+	private checked = 0;
+	/** When OMS last changed its size or place. */
+	private moved = 0;
 	/** Its colours, from Pi's theme. */
 	look: Look = {};
 
@@ -121,7 +165,11 @@ export class Pane {
 	/** A pane kept over /reload, which may come from an older version: from now on it runs this version's code. */
 	static adopt(kept: Pane): Pane {
 		if (!(kept instanceof Pane)) Object.setPrototypeOf(kept, Pane.prototype);
-		kept.followed ??= 0;
+		kept.window ??= 0;
+		kept.due ??= 0;
+		kept.checked ??= 0;
+		kept.busy ??= false;
+		kept.moved ??= 0;
 		return kept;
 	}
 
@@ -153,6 +201,7 @@ export class Pane {
 		// Before tmux answers: the program in the pane may tell its size sooner.
 		this.placed = { at, size };
 		this.id = await tmux(...split, "-P", "-F", "#{pane_id}", `exec ${quoted(findCore())} pane ${quoted(path)}`);
+		await this.given(at);
 		// Keys typed there by mistake go nowhere.
 		await tmux("select-pane", "-d", "-t", this.id);
 		await this.mark();
@@ -166,13 +215,18 @@ export class Pane {
 	 * theme's border colour between the panes of its window and a tinted background. tmux
 	 * before 3.2 keeps a thin line, before 3.1 the background: there only `select-pane`
 	 * sets it, which takes the keyboard from Pi. A title on the border would cost Pi a row.
+	 * A click into the pane, or keys that select it, give the keyboard back to Pi, which the
+	 * pane would otherwise keep without doing anything with it. tmux 3.4 sets a hook of a
+	 * pane on its session, so the hook of Pi's session looks at which pane was selected.
 	 */
 	async mark(): Promise<void> {
 		if (inTmux() !== "ours" || !this.id) return;
 		const { border, tint } = this.look;
 		const set = (...args: string[]) => tmux(...args).catch(() => "");
 		const option = (scope: string, name: string, value: string) => set("set-option", scope, "-t", this.id, name, value);
+		const pi = process.env.TMUX_PANE ?? "";
 		await Promise.all([
+			pi && set("set-hook", "-t", pi, "after-select-pane", `if -F "#{==:#{pane_id},${this.id}}" "select-pane -t ${pi}"`),
 			option("-w", "pane-border-lines", "heavy"),
 			border && option("-w", "pane-border-style", `fg=${border}`),
 			border && option("-w", "pane-active-border-style", `fg=${border}`),
@@ -190,6 +244,9 @@ export class Pane {
 		socket.on("close", () => {
 			if (this.socket === socket) this.close(true);
 		});
+		// It asks for the mouse and does nothing with it: the wheel over it would otherwise
+		// put tmux in copy mode there, which stops the pane until the user leaves it.
+		socket.write("\x1b[?1000h\x1b[?1006h");
 		let text = "";
 		socket.setEncoding("utf8").on("data", (piece: string) => {
 			text = (text + piece).slice(-64);
@@ -205,6 +262,7 @@ export class Pane {
 	async moveTo(from: Place["at"], { at, size }: Place): Promise<void> {
 		const was = this.placed;
 		this.placed = { at, size };
+		this.moved = Date.now();
 		try {
 			if (at === from) await tmux("resize-pane", "-t", this.id, at === "beside" ? "-x" : "-y", String(size));
 			else await tmux("move-pane", "-d", ...SPLIT[at], "-l", String(size), "-s", this.id, "-t", process.env.TMUX_PANE ?? "");
@@ -212,26 +270,93 @@ export class Pane {
 			this.placed = was;
 			throw error;
 		}
+		if (at !== "above") this.pinned = undefined;
+		await this.given(at);
 	}
 
-	/** Above Pi the pane grows and shrinks with its content, but not once the user gave it a height. */
+	/** tmux can give a size other than the one asked for; that one is OMS's, not the user's. */
+	private async given(at: Place["at"]): Promise<void> {
+		const size = Number(await tmux("display", "-p", "-t", this.id, at === "beside" ? "#{pane_width}" : "#{pane_height}").catch(() => ""));
+		if (size && this.placed?.at === at) this.placed = { at, size };
+	}
+
+	/** Back to following its content, or to the `fixed` height, after the user gave it one. */
+	async unpin(): Promise<void> {
+		this.pinned = undefined;
+		this.smaller = undefined;
+		this.checked = 0;
+		const { placed, need, size } = this;
+		if (this.gone || !this.id || !need || placed?.at !== "above" || !this.window) return;
+		await this.moveTo("above", { at: "above", size: above(need(size[0]), this.window, this.fixed) }).catch(() => {});
+	}
+
+	/** Above Pi the pane grows with its content at once and shrinks when it has needed less for a while, but not once the user gave it a height. */
 	private follow(): void {
 		const { placed, need, size } = this;
-		if (!need || this.following || placed?.at !== "above" || size[1] !== placed.size || above(need(size[0])) === placed.size) return;
-		const wait = Math.max(SETTLE_MS, this.followed + FOLLOW_MS - Date.now());
-		this.following = setTimeout(() => void this.grow(), wait).unref();
+		if (!need || placed?.at !== "above") return;
+		if (size[1] !== placed.size) return this.check();
+		if (this.pinned || this.busy) return;
+		const now = Date.now();
+		// One kept over /reload from an older version learns its window there first.
+		if (!this.window) return this.following ? undefined : this.wake(now);
+		const { at, smaller } = due(placed.size, above(need(size[0]), this.window, this.fixed), this.smaller, now);
+		this.smaller = smaller;
+		if (at === undefined) {
+			clearTimeout(this.following);
+			this.following = undefined;
+			return;
+		}
+		// One that is due sooner looks again then.
+		if (this.following && this.due <= at) return;
+		this.wake(at);
+	}
+
+	private wake(at: number): void {
+		clearTimeout(this.following);
+		this.due = at;
+		this.following = setTimeout(() => void this.grow(), Math.max(0, at - Date.now())).unref();
 	}
 
 	private async grow(): Promise<void> {
-		this.following = undefined;
 		// Still above Pi, at the height it was given: the user moved or dragged neither.
 		const found = await area(this.id).catch(() => undefined);
 		const { placed, need, size } = this;
-		if (this.gone || !need || found?.at !== "above" || placed?.at !== "above" || size[1] !== placed.size) return;
-		const rows = above(need(size[0]));
-		if (rows === placed.size) return;
-		this.followed = Date.now();
+		this.following = undefined;
+		if (this.gone || this.pinned || !need || found?.at !== "above" || placed?.at !== "above" || size[1] !== placed.size) return;
+		this.window = found.height;
+		const rows = above(need(size[0]), found.height, this.fixed);
+		const { at, smaller } = due(placed.size, rows, this.smaller, Date.now());
+		this.smaller = smaller;
+		if (at === undefined) return;
+		if (at > Date.now()) return this.wake(at);
+		this.smaller = undefined;
+		this.busy = true;
 		await this.moveTo("above", { at: "above", size: rows }).catch(() => {});
+		this.busy = false;
+	}
+
+	/**
+	 * A height the pane above Pi does not have where OMS put it, still so a moment later
+	 * in the same area, is the user's: after a new window size OMS has placed it again.
+	 */
+	private check(): void {
+		const height = this.size[1];
+		if (this.checking || height === this.checked) return;
+		const asked = Date.now();
+		this.checking = setTimeout(() => {
+			void area(this.id)
+				.catch(() => undefined)
+				.then((found) => {
+					this.checking = undefined;
+					const { placed } = this;
+					if (this.gone || found?.at !== "above" || placed?.at !== "above" || found.size === placed.size) return;
+					// The height it told was one on the way to where OMS was putting it: look again.
+					if (this.busy || this.moved >= asked || found.size !== height) return this.check();
+					if (`${found.width} ${found.height}` !== this.area) return;
+					this.checked = height;
+					this.pinned = found.size;
+				});
+		}, SETTLE_MS).unref();
 	}
 
 	paint(): void {
@@ -251,6 +376,7 @@ export class Pane {
 		if (this.gone) return;
 		this.gone = true;
 		clearTimeout(this.following);
+		clearTimeout(this.checking);
 		this.socket?.destroy();
 		this.server?.close();
 		if (byUser !== undefined) this.ended(byUser);

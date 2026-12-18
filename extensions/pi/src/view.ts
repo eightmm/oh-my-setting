@@ -194,7 +194,7 @@ function limitRows(view: View, theme: Paint, inner: number, now: number, room: n
 		}
 	}
 	const rows = [...billing, ...all.map(row), ...(calm ? [calm] : [])];
-	if (rows.length > room) rows.splice(room - 1, Number.POSITIVE_INFINITY, theme.fg("muted", `+${rows.length - room + 1} more`));
+	if (rows.length > room) rows.splice(room - 1, Number.POSITIVE_INFINITY, theme.fg("muted", `+${rows.length - room + 1} more · /oms quota`));
 	return rows;
 }
 
@@ -427,7 +427,7 @@ function nowRows(view: View, theme: Paint, inner: number, now: number, room = Nu
 	const all = rows.length + (total > rows.length ? 1 : 0) <= space;
 	const shown = all ? rows : rows.slice(0, Math.max(1, space - 1));
 	out.push(agentsTitle(view, theme), ...shown.map(fit));
-	if (shown.length < total) out.push(theme.fg("muted", `+${total - shown.length} more`));
+	if (shown.length < total) out.push(theme.fg("muted", `+${total - shown.length} more · /oms agents`));
 	return out;
 }
 
