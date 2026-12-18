@@ -120,12 +120,13 @@ fn every_method_and_notification_keeps_its_contract() {
         assert_eq!(keys(&notice["params"]), names(fields), "{method}");
     }
     // A check the project names, and how long it took when it last ran as a job.
-    fs::write(rig.repo.join("Makefile"), "check:\n\ttrue\n").unwrap();
+    fs::write(rig.repo.join("Makefile"), "check:\n\texit 0\n").unwrap();
     let job = json!({"command": "make check", "cwd": cwd, "env": {}});
     let job = c.call("job.start", job).unwrap();
     assert_eq!(keys(&job), names(&contract["methods"]["job.start"]));
     assert_eq!(keys(&job["run"]), names(&contract["run"]));
-    c.wait(job["run"]["id"].as_str().unwrap());
+    let ended = c.wait(job["run"]["id"].as_str().unwrap());
+    assert_eq!(ended["status"], "succeeded", "{ended}");
     let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
     assert_eq!(keys(&found), names(&contract["methods"]["verify.discover"]));
     let check = &found["checks"][0];

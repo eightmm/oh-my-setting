@@ -50,7 +50,7 @@ pub struct Check {
     pub declared: bool,
     /// `path:line` of each file that names it, the first first.
     pub sources: Vec<String>,
-    /// Seconds the same command took when it last ran as a job here; unknown otherwise.
+    /// Seconds the same command took when it last succeeded as a job here; unknown otherwise.
     pub last_seconds: Option<i64>,
 }
 
@@ -86,9 +86,9 @@ fn kind(text: &str) -> Option<Level> {
         "style",
         "stylelint",
     ];
-    const FULL: [&str; 13] = [
+    const FULL: [&str; 14] = [
         "test", "tests", "pytest", "spec", "specs", "verify", "check", "checks", "e2e", "vitest",
-        "jest", "tox", "gate",
+        "jest", "tox", "nox", "gate",
     ];
     let all: Vec<String> = words(text).collect();
     let any = |set: &[&str]| all.iter().any(|w| set.contains(&w.as_str()));
@@ -546,21 +546,24 @@ impl Finder<'_> {
                 if span.contains(['[', '<']) || !self.command(dir, span) {
                     continue;
                 }
-                // The words around the command, not in it: `gate.sh` says nothing of its level.
+                // The command's own words first, then the sentence's: `npm install` before
+                // anything else is no check, `cargo fmt --check` before committing stays quick.
                 let around = line.replace(span, " ");
                 let around: Vec<String> = words(&around).collect();
                 let near = |set: &[&str]| around.iter().any(|w| set.contains(&w.as_str()));
-                let (level, declared) = if span.contains("--affected") || span.contains("--changed")
-                {
-                    (Level::Affected, true)
-                } else if near(&["quick", "fast"]) {
-                    (Level::Quick, true)
-                } else if near(&["full", "gate", "before"])
-                    || line.to_ascii_lowercase().contains("must pass")
-                {
-                    (Level::Full, true)
+                let must = line.to_ascii_lowercase().contains("must pass");
+                let scoped = span.contains("--affected") || span.contains("--changed");
+                let declared = scoped || must || near(&["quick", "fast", "full", "gate", "before"]);
+                let level = if scoped {
+                    Level::Affected
+                } else if let Some(level) = kind(span) {
+                    level
+                } else if must && near(&["quick", "fast"]) {
+                    Level::Quick
+                } else if must {
+                    Level::Full
                 } else {
-                    (kind(span).unwrap_or(Level::Full), false)
+                    continue;
                 };
                 self.add(dir, span, level, declared, format!("{path}:{}", n + 1));
             }
@@ -727,7 +730,8 @@ fn find(store: &Store, top: &Path, files: &[String]) -> Found {
         let (Some(start), Some(end)) = (run.started_at, run.finished_at) else {
             continue;
         };
-        if run.action != Action::Job {
+        // A failed or cancelled run says nothing of what a whole run costs.
+        if run.action != Action::Job || run.status != crate::types::RunStatus::Succeeded {
             continue;
         }
         let place = std::fs::canonicalize(&run.cwd).unwrap_or_else(|_| run.cwd.clone().into());
@@ -878,13 +882,16 @@ mod tests {
         );
         put("scripts/gate.sh", "");
         put("tests/data.json", "");
+        put("scripts/release.sh", "");
         put(
             "AGENTS.md",
-            "Before you finish, `scripts/gate.sh --affected` must pass.\nRun `./missing.sh` if you like, `scrub::redact` the text, read `justfile`, `tests/data.json` and `make`.\n```\n$ scripts/gate.sh\n```\n",
+            "Before you finish, `scripts/gate.sh --affected` must pass.\nRun `./missing.sh` if you like, `scrub::redact` the text, read `justfile`, `tests/data.json` and `make`.\nRun `npm install` before anything else; `make deploy` and `./scripts/release.sh` publish.\nRun `cargo fmt --check` before committing.\n```\n$ scripts/gate.sh\n```\n",
         );
         put("big/Makefile", &"#\n".repeat(200_000));
-        let gate = top.join("scripts/gate.sh");
-        std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for script in ["scripts/gate.sh", "scripts/release.sh"] {
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(top.join(script), mode).unwrap();
+        }
         // In Git's order: what a workflow declares comes before the manifest that implies it.
         files.sort();
         let store = Store::open(&top.join("state")).unwrap();
@@ -929,7 +936,7 @@ mod tests {
         };
         assert_eq!(
             source("cargo fmt --check"),
-            &[".github/workflows/ci.yml:9", "Cargo.toml:1"]
+            &[".github/workflows/ci.yml:9", "AGENTS.md:4", "Cargo.toml:1"]
         );
         assert_eq!(
             source("cargo test --workspace"),
@@ -949,7 +956,7 @@ mod tests {
         assert!(text.starts_with("Checks named by this project's files, none of them run"));
         assert!(
             text.contains(
-                "quick:\n  cargo fmt --check  [.github/workflows/ci.yml:9, also Cargo.toml:1]\n"
+                "quick:\n  cargo fmt --check  [.github/workflows/ci.yml:9, also AGENTS.md:4, Cargo.toml:1]\n"
             ),
             "{text}"
         );

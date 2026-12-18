@@ -237,14 +237,16 @@ itself and `.github/workflows`):
 A command counts, in a workflow or instructions, only when it starts with a program that
 runs checks (`cargo`, `npm`, `pytest`, `make` with a target and so on) or with a project
 file that can run (or that `bash`/`sh` runs), so that prose naming a file is not taken for
-a command. Each check has a level, from whole words: `quick` (formatting, linting, type
+a command; an instruction's command must also read as a check by its own words, carry
+`--affected` or `--changed`, or stand in a sentence that says it must pass. Each check has
+a level, from whole words (the command's own before the sentence's): `quick` (formatting, linting, type
 checks), `affected` (one package of several, or a command with `--affected` or
 `--changed`) or `full` (the whole suite, a CI step, a gate). `declared` says that a file
 names it as a check (a script or target named like one, a CI step, or an instruction that
 says when to run it); otherwise it was inferred from a manifest or a bare mention, and what
 a file declares wins over what a manifest implies. Each check names the `path:line` of up to
 eight mentions and where to run it. Its cost is measured, not estimated: the seconds the
-same command took when it last ran as a job in the same place, or nothing.
+same command took when it last succeeded as a job in the same place, or nothing.
 
 The files are the project's text, so the commands are data: secrets are hidden with
 `scrub::redact` where they are read, control characters dropped, a command over 300
