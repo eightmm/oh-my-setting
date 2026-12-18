@@ -196,12 +196,18 @@ impl Store {
         if size > 0 && last[0] != b'\n' {
             text.push('\n');
         }
+        // The marker is made once the entry that says so is written.
+        let marker = dir.join("events.truncated");
+        let mut cut = marker.exists();
+        let mut said_cut = false;
+        let mut next = *seq;
         for what in what {
             let kept = matches!(what, Happened::Status { .. } | Happened::Recovered { .. });
             sync |= kept;
             let what = if kept || size < EVENTS {
                 what
-            } else if fs::File::create_new(dir.join("events.truncated")).is_ok() {
+            } else if !cut {
+                (cut, said_cut) = (true, true);
                 Happened::Truncated
             } else {
                 continue;
@@ -209,9 +215,9 @@ impl Store {
             if size >= EVENTS + EVENTS_RESERVE {
                 break;
             }
-            *seq += 1;
+            next += 1;
             let event = TaskEvent {
-                seq: *seq,
+                seq: next,
                 at: crate::now(),
                 what,
             };
@@ -222,6 +228,11 @@ impl Store {
             text.push('\n');
         }
         file.write_all(text.as_bytes())?;
+        // Only what was written counts: a record never names an entry that is not there.
+        *seq = next;
+        if said_cut {
+            fs::File::create(marker)?;
+        }
         // A status is on disk before the record that follows it; activity need not be.
         if sync {
             file.sync_data()?;
@@ -350,9 +361,8 @@ impl Store {
     }
 
     /// Notes that nothing more is to be taken from a run's copy.
-    pub fn collected(&self, run: &RunRecord) -> Result<()> {
-        self.save(run)?;
-        self.put(&run.id, "collected", "")
+    pub fn collected(&self, id: &str) -> Result<()> {
+        self.put(id, "collected", "")
     }
     pub fn is_collected(&self, id: &str) -> bool {
         self.dir(id).join("collected").exists()
