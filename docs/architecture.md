@@ -266,9 +266,17 @@ The commit, tree, machine and environment are recorded only for a job with
 the files now differ from those it ran on, or nobody recorded them: an earlier result is
 never shown as one of the current files.
 
-The files are the project's text, so the commands are data: secrets are hidden with
-`scrub::redact` where they are read, control characters dropped, a command over 300
-characters is skipped rather than cut, and a file behind a link is not followed. At most
+The files are text anyone may have written, so the commands are untrusted data, and the
+model is told so. Every source passes one gate: a command is one program with plain
+arguments (letters, digits and `_./:=@+,%-`), with no shell syntax (`;`, `&&`, `|`, `$`,
+quotes, redirections, globs, new lines), no inline code (`sh -c`, `node -e`, `python -c`,
+`eval`), no fetched package (`npx`, `npm exec`, `go run`), no `..`, and `bash`/`sh` only
+with a project script. Script, target and package names that go into a command, and every
+directory (a step's `working-directory`, a `cd`, a file's place), are checked the same way;
+a directory must be plain and inside the project. What fails is counted as not taken.
+Secrets are hidden with `scrub::redact`, control characters in paths, sources and reasons
+are made spaces, a command over 300 characters is skipped rather than cut, and a file behind
+a link is not followed. Results come only from jobs that ran inside the project. At most
 200 files are read and 60 checks listed, the project's own first; a file over 256 KiB or not
 UTF-8 and whatever was cut are listed as left out. `node_modules`, `fixtures`, `testdata`,
 `vendor`, `examples` and `target` are not searched.

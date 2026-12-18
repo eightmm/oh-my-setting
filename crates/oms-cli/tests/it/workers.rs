@@ -162,6 +162,13 @@ fn every_method_and_notification_keeps_its_contract() {
     fs::write(rig.repo.join("Makefile"), "check:\n\texit 1\n").unwrap();
     let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
     assert_eq!(found["checks"][0]["last"]["state"], "stale", "{found}");
+    // The same command run as a job elsewhere, later, is not this project's result.
+    let home = rig.home.display().to_string();
+    let elsewhere = json!({"command": "make check", "cwd": home, "env": {}});
+    let elsewhere = c.call("job.start", elsewhere).unwrap();
+    c.wait(elsewhere["run"]["id"].as_str().unwrap());
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    assert_eq!(found["checks"][0]["last"]["run"], ended["id"], "{found}");
     let error = c.call("agent.get", json!({"id": "nope"})).unwrap_err();
     assert_eq!(keys(&error), names(&contract["error"]));
     c.call("shutdown", json!({})).unwrap();
