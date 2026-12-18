@@ -95,67 +95,183 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         read_only: true,
         ..Supports::default()
     };
-    if let Some(only) = &p.login.account.pi_provider {
-        let args = [
-            "auth",
-            "check",
-            "--provider",
-            only,
-            "--json",
-            "--no-refresh",
-        ];
-        let row = p.json(&args).await.unwrap_or_default();
-        if text(&row, "status") != "ready" {
-            s.auth = Auth::Required;
-            s.notes.push(format!("no login for {only} in Pi"));
-            return;
-        }
-        if text(&row, "authType") == "api_key" {
-            (s.auth, s.billing) = (Auth::Ok, Billing::Metered);
-            s.auth_method = Some(format!("{only} api key"));
-            return catalog(p, s, &[(only, None)]).await;
+    let only = p.login.account.pi_provider.as_deref();
+    s.models_source = "pi get_available_models".into();
+    let rows = catalog(p).await.unwrap_or_else(|e| {
+        s.notes.push(format!("model catalog: {e}"));
+        Vec::new()
+    });
+    let rows: Vec<_> = rows
+        .iter()
+        .filter(|row| only.is_none_or(|only| text(row, "provider") == only))
+        .collect();
+    let own = p.cfg.provider("pi").own_hosts.unwrap_or_default();
+    let place = |row: &Value| location(text(row, "baseUrl"), &own);
+    // Providers with a login or a custom provider in Pi; one asked for by name even without models.
+    let mut names: Vec<&str> = only.into_iter().collect();
+    for row in &rows {
+        let name = text(row, "provider");
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
+    if names.len() > MAX_PROVIDERS {
+        s.notes.push(format!(
+            "Pi has {} providers; the first {MAX_PROVIDERS} are shown",
+            names.len()
+        ));
+        names.truncate(MAX_PROVIDERS);
+    }
+    // Only an endpoint of the user's own needs no login to be counted.
+    let remote = |name: &&str| {
+        let mut of = rows.iter().filter(|r| text(r, "provider") == *name);
+        only.is_some_and(|only| only == *name) || of.any(|r| place(r) == Location::Cloud)
+    };
+    let asked: Vec<&str> = names.iter().copied().filter(remote).collect();
+    let mut logins: Vec<(String, String)> = Vec::new();
     // Three at a time: one CLI is not given more processes than that at once.
-    let only = p.login.account.pi_provider.as_deref();
-    let wanted: Vec<_> = PLANS
-        .iter()
-        .filter(|(id, _)| only.is_none_or(|only| only == *id))
-        .collect();
-    let mut plans = Vec::new();
-    for some in wanted.chunks(3) {
-        let check = async |(id, host): &(&'static str, &'static str)| {
+    for some in asked.chunks(3) {
+        let check = async |id: &&str| {
             // Only the kind of credential is read, never its value.
             let args = ["auth", "check", "--provider", id, "--json", "--no-refresh"];
-            let row = p.json(&args).await.ok()?;
-            let oauth = text(&row, "status") == "ready" && text(&row, "authType") == "oauth";
-            oauth.then_some((*id, Some(*host)))
+            let row = p.json(&args).await.unwrap_or_default();
+            (text(&row, "status") == "ready")
+                .then(|| (id.to_string(), text(&row, "authType").to_string()))
         };
-        let checked = crate::runs::together(some.iter().map(|plan| check(plan))).await;
-        plans.extend(checked.into_iter().flatten());
+        let checked = crate::runs::together(some.iter().map(check)).await;
+        logins.extend(checked.into_iter().flatten());
     }
-    if plans.is_empty() {
-        s.auth = Auth::Required;
-        s.notes.push("no subscription login in Pi".into());
-        return;
+    for name in &asked {
+        if !logins.iter().any(|(id, _)| id == name) {
+            s.notes.push(format!("no login for {name} in Pi"));
+        }
     }
-    (s.auth, s.billing) = (Auth::Ok, Billing::Subscription);
-    // Another tool's reading could be of another account.
-    s.notes
-        .push("Pi does not report accounts or plan limits".into());
-    s.auth_method = Some(
-        plans
+    let auth = |name: &str| {
+        logins
             .iter()
-            .map(|(id, _)| *id)
-            .collect::<Vec<_>>()
-            .join(", "),
-    );
-    catalog(p, s, &plans).await;
+            .find(|(id, _)| *id == name)
+            .map(|(_, kind)| kind.as_str())
+    };
+    for row in &rows {
+        let provider = text(row, "provider");
+        if !names.contains(&provider) {
+            continue;
+        }
+        let at = place(row);
+        let billing = match (at, auth(provider)) {
+            (Location::Local | Location::Remote, _) => Billing::Local,
+            (_, None) => continue,
+            (_, Some("oauth")) if provider == "anthropic" => {
+                let note = "Pi's Anthropic login is not used for workers; claude is".to_string();
+                if !s.notes.contains(&note) {
+                    s.notes.push(note);
+                }
+                continue;
+            }
+            (_, Some(kind)) => class(provider, kind, text(row, "baseUrl")),
+        };
+        if billing == Billing::Unknown && PLANS.iter().any(|(id, _)| *id == provider) {
+            let note = format!("{provider} points to another endpoint, so it is no plan");
+            if !s.notes.contains(&note) {
+                s.notes.push(note);
+            }
+        }
+        s.models.push(ModelInfo {
+            efforts: efforts(row),
+            quota_group: Some(provider.into()),
+            context_window: row.get("contextWindow").and_then(Value::as_u64),
+            billing: Some(billing),
+            execution_location: Some(at),
+            ..ModelInfo::named(format!("{provider}/{}", text(row, "id")))
+        });
+    }
+    let has = |b: Billing| s.models.iter().any(|m| m.billing == Some(b));
+    let Some(billing) = [
+        Billing::Subscription,
+        Billing::Local,
+        Billing::Metered,
+        Billing::Unknown,
+    ]
+    .into_iter()
+    .find(|b| has(*b)) else {
+        s.auth = Auth::Required;
+        if s.notes.iter().all(|n| !n.starts_with("no login for")) {
+            s.notes.push("no login in Pi".into());
+        }
+        return;
+    };
+    (s.auth, s.billing) = (Auth::Ok, billing);
+    let of = |b: Billing| {
+        let mut names: Vec<&str> = Vec::new();
+        for m in s.models.iter().filter(|m| m.billing == Some(b)) {
+            let name = m.quota_group.as_deref().unwrap_or_default();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names.join(", ")
+    };
+    let plans = of(Billing::Subscription);
+    let ways = [
+        (
+            Billing::Unknown,
+            "billing unknown, so they run only when named",
+        ),
+        (Billing::Metered, "API keys, paid per use"),
+        (
+            Billing::Local,
+            "on computers of yours, not checked yet; they run only when named",
+        ),
+    ];
+    let notes: Vec<_> = ways
+        .into_iter()
+        .filter(|(b, _)| has(*b))
+        .map(|(b, what)| format!("{what}: {}", of(b)))
+        .collect();
+    s.auth_method = Some(if plans.is_empty() { of(billing) } else { plans });
+    if has(Billing::Subscription) {
+        // Another tool's reading could be of another account.
+        s.notes
+            .push("Pi does not report accounts or plan limits".into());
+    }
+    s.notes.extend(notes);
 }
 
-/// Models of these providers in Pi; a plan counts only at its own endpoint.
-async fn catalog(p: &Probe<'_>, s: &mut Status, from: &[(&str, Option<&str>)]) {
-    s.models_source = "pi get_available_models".into();
+/// Providers whose logins are checked in one probe, a process each.
+const MAX_PROVIDERS: usize = 24;
+
+/// Who pays for a model behind a login of `kind` in the cloud. A plan counts only at
+/// its own endpoint.
+fn class(provider: &str, kind: &str, url: &str) -> Billing {
+    let plan = PLANS.iter().find(|(id, _)| *id == provider);
+    match kind {
+        "oauth" if plan.is_some_and(|(_, host)| is_at(url, host)) => Billing::Subscription,
+        "api_key" => Billing::Metered,
+        _ => Billing::Unknown,
+    }
+}
+
+/// Where an endpoint is: this computer, one the user named, or anywhere else.
+fn location(url: &str, own: &[String]) -> Location {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    }
+    .to_ascii_lowercase();
+    if host == "localhost" || host == "::1" || host.starts_with("127.") {
+        Location::Local
+    } else if !host.is_empty() && own.iter().any(|o| o.eq_ignore_ascii_case(&host)) {
+        Location::Remote
+    } else {
+        Location::Cloud
+    }
+}
+
+/// Every model Pi can use now, without asking a network.
+async fn catalog(p: &Probe<'_>) -> Result<Vec<Value>> {
     // Pi lowers an effort that a model lacks without a word, so it must be known.
     let args = [
         "--mode",
@@ -168,34 +284,13 @@ async fn catalog(p: &Probe<'_>, s: &mut Status, from: &[(&str, Option<&str>)]) {
         "--no-approve",
     ];
     let ask = "{\"id\":\"1\",\"type\":\"get_available_models\"}\n";
-    let reply = p.ask::<1>(&args, ask, |row| {
-        (text(row, "id") == "1").then(|| (0, row.get("data").cloned().unwrap_or_default()))
-    });
-    match reply.await {
-        Ok([data]) => {
-            let rows = data.get("models").and_then(Value::as_array);
-            for row in rows.into_iter().flatten() {
-                let provider = text(row, "provider");
-                let Some((_, host)) = from.iter().find(|(id, _)| *id == provider) else {
-                    continue;
-                };
-                if host.is_some_and(|host| !is_at(text(row, "baseUrl"), host)) {
-                    let note = format!("{provider} points to another endpoint, so it is not used");
-                    if !s.notes.contains(&note) {
-                        s.notes.push(note);
-                    }
-                    continue;
-                }
-                s.models.push(ModelInfo {
-                    efforts: efforts(row),
-                    quota_group: Some(provider.into()),
-                    context_window: row.get("contextWindow").and_then(Value::as_u64),
-                    ..ModelInfo::named(format!("{provider}/{}", text(row, "id")))
-                });
-            }
-        }
-        Err(e) => s.notes.push(format!("model catalog: {e}")),
-    }
+    let [data] = p
+        .ask::<1>(&args, ask, |row| {
+            (text(row, "id") == "1").then(|| (0, row.get("data").cloned().unwrap_or_default()))
+        })
+        .await?;
+    let rows = data.get("models").and_then(Value::as_array);
+    Ok(rows.cloned().unwrap_or_default())
 }
 
 /// Whether a URL is on `host` or below it, over TLS.
@@ -242,6 +337,59 @@ mod tests {
             json!({"low": "low", "medium": null, "high": "high", "xhigh": null, "max": "max"});
         assert_eq!(of(exaone), ["off", "minimal", "low", "high", "max"]);
         assert!(efforts(&json!({"reasoning": false})).is_empty());
+    }
+
+    /// Pi streams every provider alike; this one is made from the captured stream with the
+    /// provider and model of a Copilot login, which no live capture has yet.
+    #[test]
+    fn a_copilot_stream_decodes_with_the_model_it_served() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/streams");
+        let raw = std::fs::read_to_string(dir.join("pi-github-copilot.jsonl")).unwrap();
+        let events: Vec<_> = raw
+            .lines()
+            .flat_map(|l| events(&serde_json::from_str(l).unwrap()))
+            .collect();
+        assert!(
+            events.contains(&Event::Served("claude-sonnet-9".into())),
+            "{events:?}"
+        );
+        assert!(matches!(events.last(), Some(Event::Done(None))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Error(_))));
+    }
+
+    #[test]
+    fn where_an_endpoint_is_and_who_pays_for_it() {
+        let own = ["gpu-box".to_string()];
+        for (url, at) in [
+            ("http://localhost:11434/v1", Location::Local),
+            ("http://127.0.0.1:8080", Location::Local),
+            ("http://[::1]:8080/v1", Location::Local),
+            ("http://GPU-box:8000/v1", Location::Remote),
+            ("http://user@gpu-box/v1", Location::Remote),
+            ("https://gpu-box.evil.test/v1", Location::Cloud),
+            ("https://localhost.evil.test", Location::Cloud),
+            ("", Location::Cloud),
+        ] {
+            assert_eq!(location(url, &own), at, "{url}");
+        }
+        let copilot = "https://api.individual.githubcopilot.com";
+        assert_eq!(
+            class("github-copilot", "oauth", copilot),
+            Billing::Subscription
+        );
+        assert_eq!(
+            class("github-copilot", "oauth", "https://proxy.test"),
+            Billing::Unknown
+        );
+        assert_eq!(
+            class("github-copilot", "api_key", copilot),
+            Billing::Metered
+        );
+        assert_eq!(
+            class("minimax", "oauth", "https://api.minimax.test"),
+            Billing::Unknown
+        );
     }
 
     #[test]

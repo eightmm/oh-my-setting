@@ -36,6 +36,20 @@ pub enum Billing {
     Subscription,
     Metered,
     Unknown,
+    /// An endpoint on this computer or on one the user named: nobody bills it.
+    Local,
+}
+
+/// Where a model computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Location {
+    /// The vendor's or a service's servers.
+    Cloud,
+    /// This computer.
+    Local,
+    /// Another computer the user named in `own_hosts`.
+    Remote,
 }
 
 /// Where a provider stands before a run. Whether more than the plan can be spent
@@ -72,17 +86,47 @@ pub struct ModelInfo {
     pub quota_group: Option<String>,
     /// Tokens, where the catalog says so.
     pub context_window: Option<u64>,
+    /// Who made the model, the same through every route to it; unknown stays empty.
+    #[serde(default)]
+    pub vendor: Option<String>,
+    /// Who pays for it, where an account reaches models that are paid for in more than
+    /// one way, as Pi does. Empty for the account's own billing.
+    #[serde(default)]
+    pub billing: Option<Billing>,
+    #[serde(default)]
+    pub execution_location: Option<Location>,
+    /// When a run of this account on this model last succeeded, from the run records.
+    #[serde(default)]
+    pub last_verified_at: Option<i64>,
 }
 
 impl ModelInfo {
     pub fn named(id: impl Into<String>) -> Self {
+        let id = id.into();
         Self {
-            id: id.into(),
+            vendor: vendor(&id).map(Into::into),
+            id,
             efforts: Vec::new(),
             default_effort: None,
             quota_group: None,
             context_window: None,
+            billing: None,
+            execution_location: None,
+            last_verified_at: None,
         }
+    }
+}
+
+/// The vendor behind a harness, provider or model id, to tell opinions apart and to
+/// group the routes to one model.
+pub fn vendor(id: &str) -> Option<&'static str> {
+    let id = id.to_ascii_lowercase();
+    let named = |words: &[&str]| words.iter().any(|w| id.contains(w));
+    match () {
+        () if named(&["openai", "codex", "gpt"]) => Some("openai"),
+        () if named(&["anthropic", "claude"]) => Some("anthropic"),
+        () if named(&["google", "agy", "gemini"]) => Some("google"),
+        () => None,
     }
 }
 
@@ -345,6 +389,16 @@ impl Kind {
             Self::Agy => agy::probe(&probe, &mut status).await,
             Self::Kiro => kiro::probe(&probe, &mut status).await,
             Self::Pi => pi::probe(&probe, &mut status).await,
+        }
+        // A CLI of one vendor runs that vendor's models on its servers, unless the id says otherwise.
+        for model in &mut status.models {
+            model.vendor = model
+                .vendor
+                .take()
+                .or_else(|| vendor(kind.vendor()).map(Into::into));
+            if kind != Self::Pi {
+                model.execution_location = Some(Location::Cloud);
+            }
         }
         // `pass_env` can hand a CLI's own login a key as well. Codex answers for
         // the login then, but runs on the key.
