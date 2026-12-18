@@ -165,7 +165,8 @@ fn secret_note(names: &[&str]) -> String {
 }
 
 /// The change under review, for a reviewer that has no shell: what is not
-/// committed, everything since a commit or branch, or `A..B`.
+/// committed, everything since a commit or branch, `A..B`, or `A...B`: B since it
+/// parted from A, as a pull request is seen.
 pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
     let Some(root) = root(cwd).await else {
         return match base {
@@ -174,7 +175,24 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
         };
     };
     let mut upto = None;
+    let commit = async |name: &str| {
+        let wanted = format!("{name}^{{commit}}");
+        let args = ["rev-parse", "--verify", "-q", "--end-of-options", &wanted];
+        let found = git(&root, &args, &[])
+            .await
+            .map_err(|_| Failure::invalid(format!("base `{name}` is not a commit or branch here")));
+        found.map(|c| c.trim().to_string())
+    };
     let from = match base {
+        Some(range) if range.contains("...") => {
+            let (a, b) = range.split_once("...").unwrap_or_default();
+            let (a, b) = (commit(a).await?, commit(b).await?);
+            upto = Some(tree(&root, &b).await?);
+            git(&root, &["merge-base", &a, &b], &[])
+                .await?
+                .trim()
+                .to_string()
+        }
         // Two fixed states, such as before and after a turn.
         Some(range) if range.contains("..") => {
             let (a, b) = range.split_once("..").unwrap_or_default();
@@ -182,13 +200,8 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
             tree(&root, a).await?
         }
         Some(base) => {
-            let commit = format!("{base}^{{commit}}");
-            let args = ["rev-parse", "--verify", "-q", "--end-of-options", &commit];
-            let commit = git(&root, &args, &[]).await.map_err(|_| {
-                Failure::invalid(format!("base `{base}` is not a commit or branch here"))
-            })?;
             // Where the branches parted, so that others' later work stays out.
-            let args = ["merge-base", commit.trim(), "HEAD"];
+            let args = ["merge-base", &commit(base).await?, "HEAD"];
             git(&root, &args, &[]).await?.trim().to_string()
         }
         None => {

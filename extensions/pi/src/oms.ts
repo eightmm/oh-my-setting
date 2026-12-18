@@ -385,13 +385,13 @@ export default function oms(pi: ExtensionAPI): void {
 		label: "OMS agents",
 		description:
 			"Other coding agents (codex, claude, agy, kiro, pi), in parallel. ask: an opinion. delegate: a subtask. " +
-			"review: uncommitted changes, or since base. verify: test a claim. result: report, transcript, verdict. " +
+			"review: uncommitted changes, or since base; after a fix follow up. verify: test a claim. result: report, transcript, verdict. " +
 			"cancel: a run or background command. Workers see only the task and directory; reports are claims to check. " +
 			"Not for small tasks. background: the result comes as a message; never poll. write returns a patch for oms_changes.",
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String({ description: "Goal, paths, constraints, what to report" })),
-			id: Type.Optional(Type.String({ description: "result, cancel: the run; ask, delegate: to follow up" })),
+			id: Type.Optional(Type.String({ description: "result, cancel: the run; ask, delegate, review: to follow up" })),
 			provider: Type.Optional(
 				Type.String({ description: "Omit to let OMS choose, or an account from oms_status; paid only if the user asked" }),
 			),
@@ -401,7 +401,7 @@ export default function oms(pi: ExtensionAPI): void {
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy" })),
 			verify: Type.Optional(Type.String({ description: "write: test command" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
-			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B" })),
+			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, or A...B as a pull request" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			transcript: Type.Optional(Type.Boolean({ description: "result: output so far, or from offset" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),

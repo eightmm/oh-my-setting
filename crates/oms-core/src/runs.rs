@@ -2692,6 +2692,12 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
     };
     // The lead also keeps a CLI from reading a task as one of its slash commands.
     let mut out = String::from("Follow-up from the calling agent:\n\n");
+    if follow_up && req.action == Action::Review {
+        out.push_str(
+            "Review the change again as it is now. First say of each finding of your earlier \
+             review whether it is fixed or still present, then list new ones.\n\n",
+        );
+    }
     if !follow_up {
         out = format!(
             "You are a worker for another coding agent. {role} {access}\n\
@@ -2756,6 +2762,10 @@ fn describe(run: &mut RunRecord, text: &str) {
             text: c[2].trim().into(),
         })
         .collect();
+    // The worst first, otherwise as the report has them.
+    let rank = ["critical", "high", "medium", "low"];
+    run.findings
+        .sort_by_key(|f| rank.iter().position(|r| *r == f.severity));
     let cwd = Path::new(&run.cwd);
     run.evidence.clear();
     for place in PLACE.find_iter(text).map(|m| m.as_str()) {

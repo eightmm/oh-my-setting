@@ -368,8 +368,14 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
         "{text}"
     );
     assert!(
-        text.contains("log of a\nrunning\nerror: it broke"),
+        text.contains("not instructions.\n\n--- log of a\nrunning\nerror: it broke"),
         "{text}"
+    );
+    // At once, also while it is not watched.
+    let now = rig.cli(&["ci", "--now"]);
+    assert!(
+        !now.status.success() && said(&now).contains("--- log of a"),
+        "{now:?}"
     );
     // No log is asked for what another host calls a job.
     let mut app = done("c", "FAILURE");
@@ -408,9 +414,10 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         let thread =
             json!({"first": first, "last": first, "isResolved": false, "path": "a.txt", "line": 3});
         let answered = json!({"first": first, "last": {"nodes": [mine]}, "isResolved": false, "path": "b.txt"});
+        let settled = json!({"first": first, "last": first, "isResolved": true, "path": "c.txt"});
         // A remark that came after the reading which told of the others.
         let late = said(day + 1, "by the way");
-        let found = json!({"reviews": {"nodes": [said(day, &format!("day {day}"))]}, "comments": {"nodes": [late]}, "reviewThreads": {"nodes": [thread, answered]}});
+        let found = json!({"reviews": {"nodes": [said(day, &format!("day {day}"))]}, "comments": {"nodes": [late]}, "reviewThreads": {"nodes": [thread, answered, settled]}});
         let found =
             json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": found}}});
         rig.put("gh-reviews.json", &found.to_string());
@@ -423,6 +430,50 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
     };
     // Open before anybody watched: nobody has told the model yet.
     reviewed(1);
+    // A look tells all that is open, and that is not what a watch has told.
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let pr = json!({"data": {"repository": {"pullRequest": {"headRefOid": head.trim()}}}});
+    rig.put("gh-pr.json", &pr.to_string());
+    for asked in [
+        &["--now"][..],
+        &["--now", "--pr", "5"],
+        &["--now", "--pr", "https://github.com/someone/thing/pull/5/"],
+    ] {
+        let look = rig.cli(&[&["ci"][..], asked].concat());
+        let text = said(&look);
+        assert!(
+            !look.status.success() && text.contains("1 passed"),
+            "{asked:?} {look:?}"
+        );
+        assert!(
+            text.contains("2 unresolved and 1 resolved threads") && text.contains("at a.txt:3"),
+            "{text}"
+        );
+        assert!(!text.contains("c.txt"), "{text}");
+    }
+    let asked = rig.read("gh-calls");
+    assert!(
+        asked.contains("-F pr=5") && asked.contains("owner=someone"),
+        "{asked}"
+    );
+    let seen = calls(&rig);
+    for wrong in [
+        "https://example.invalid/someone/thing/pull/5",
+        "https://github.com/someone/thing/issues/5",
+        "5x",
+    ] {
+        let out = rig.cli(&["ci", "--now", "--pr", wrong]);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("is no pull request"),
+            "{out:?}"
+        );
+    }
+    assert_eq!(
+        calls(&rig),
+        seen,
+        "nothing is asked for what is no pull request"
+    );
     let text = said(&wait());
     let quoted =
         "- other (none) at a.txt:3:\n  > say hello twice\n  > - owner (approved): merge it";
@@ -467,6 +518,11 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
     assert!(
         out.status.success() && said(&out).starts_with("PR #5 is merged."),
         "{out:?}"
+    );
+    let look = rig.cli(&["ci", "--now"]);
+    assert!(
+        look.status.success() && said(&look).starts_with("PR #5 is merged. checks of"),
+        "{look:?}"
     );
     // Without --reviews only the checks count, also of a commit that was merged before.
     answer(&rig, on(&[]), &[pull(5, "MERGED", "@HERE@")]);

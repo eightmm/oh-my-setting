@@ -229,8 +229,8 @@ pub struct RunRequest {
     /// Continue the provider session of an earlier run with a follow-up task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_run: Option<String>,
-    /// For a review: the commit or branch to compare with, or two states as
-    /// `A..B`, instead of only the uncommitted changes.
+    /// For a review: the commit or branch to compare with, two states as `A..B`, or
+    /// `A...B` for B since it parted from A, instead of only the uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     /// For a write run: a command run in its copy once the worker has finished,
