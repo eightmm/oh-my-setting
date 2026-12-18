@@ -982,3 +982,66 @@ fn a_full_disk_stops_a_start_before_it_leaves_anything_half_made() {
     assert!(run().status.success());
     assert_eq!((trees().len(), rig.read("far/ran")), (2, "ran\n".into()));
 }
+
+#[test]
+fn no_run_takes_a_copy_while_anything_of_an_earlier_one_there_may_matter() {
+    let rig = rig();
+    // Settings that hide new files from `git status` hide no result.
+    rig.put("far/.gitconfig", "[status]\n\tshowUntrackedFiles = no\n");
+    let first = rig.cli(&["on", "lab", "--", "echo 1 > result"]);
+    let next = rig.cli(&["on", "lab", "--", "true"]);
+    assert_ne!(place(&first), place(&next));
+    let plan = copies(&rig, &["cleanup", "--yes"]);
+    let kept = used_by(&plan, &id(&first));
+    assert!(there(kept) && kept["differs"] == 1, "{kept}");
+    assert!(!there(used_by(&plan, &id(&next))), "{plan:?}");
+
+    // Nobody here has read what this one said: the next run gets another copy.
+    let mut left = rig.command();
+    left.args([
+        "on",
+        "lab",
+        "--",
+        "until [ -e ~/go ]; do sleep 0.1; done; echo said",
+    ]);
+    let mut left = left.spawn().unwrap();
+    let live = || rig.json(&["machines"])["running"].clone();
+    eventually("it runs", || live()[0]["progress"]["state"] == "running");
+    let record = live()[0].clone();
+    left.kill().unwrap();
+    left.wait().unwrap();
+    rig.put("far/go", "");
+    let (unread, dir) = (record["id"].as_str().unwrap(), record["directory"].clone());
+    let exit = format!(
+        "far/.oms-v2/{}/runs/{unread}/exit",
+        record["place"].as_str().unwrap()
+    );
+    eventually("it ends there", || rig.home.join(&exit).exists());
+    let after = rig.cli(&["on", "lab", "--", "true"]);
+    assert_ne!(json!(place(&after)), dir);
+    assert_eq!(out(&rig.cli(&["attach", unread])), "said\n");
+
+    // A command in a directory that is a link to a copy uses that copy.
+    symlink(dir.as_str().unwrap(), rig.home.join("far/link")).unwrap();
+    let mut within = rig.command();
+    within.args([
+        "on",
+        "lab",
+        "--in",
+        "~/link",
+        "--",
+        "until [ -e ~/go2 ]; do sleep 0.1; done",
+    ]);
+    let within = within.spawn().unwrap();
+    eventually("it runs within", || {
+        live()[0]["progress"]["state"] == "running"
+    });
+    let plan = copies(&rig, &["cleanup", "--yes"]);
+    let copy = plan.iter().find(|c| c["path"] == dir).unwrap();
+    assert!(
+        there(copy) && copy["keep"].as_str().unwrap().ends_with("runs there"),
+        "{copy}"
+    );
+    rig.put("far/go2", "");
+    assert!(within.wait_with_output().unwrap().status.success());
+}

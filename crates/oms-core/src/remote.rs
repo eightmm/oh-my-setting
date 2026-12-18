@@ -612,7 +612,9 @@ pub async fn start(
     };
     let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());
+    let done = storage::done(store);
     let vars = [
+        ("DONE", done.as_str()),
         ("COMMIT", code.as_ref().map_or("", |c| &c.commit)),
         ("IN", asked.within.unwrap_or_default()),
         ("SUB", inside.as_deref().unwrap_or_default()),

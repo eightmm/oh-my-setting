@@ -108,6 +108,15 @@ pub async fn survey(
     let mut all = Vec::new();
     for name in names {
         let machine = machines::known(cfg, &name)?;
+        if !machine.enabled {
+            all.push(Place {
+                machine: name,
+                reached: false,
+                problem: Some("switched off in the configuration, so it was not asked".into()),
+                copies: Vec::new(),
+            });
+            continue;
+        }
         let link = Link::new(store, &name, machine);
         all.push(one(&link, store, want.as_deref(), asked, note).await);
     }
@@ -129,20 +138,7 @@ async fn one(
         .map(|r| (r.id.clone(), r))
         .collect();
     let read = |id: &str| store.remote().join(format!("{id}.read")).exists();
-    let mut done: Vec<String> = mine
-        .values()
-        .filter(|r| local(r, read(&r.id)) == Stage::Read)
-        .map(|r| r.id.clone())
-        .collect();
-    // Read once, and its record dropped since: it was over, and that stays true.
-    let files = std::fs::read_dir(store.remote())
-        .into_iter()
-        .flatten()
-        .flatten();
-    let names = files.filter_map(|f| f.file_name().into_string().ok());
-    let marked = names.filter_map(|n| n.strip_suffix(".read").map(String::from));
-    done.extend(marked.filter(|id| !known.contains(id)));
-    let done = done.join(" ");
+    let done = done(store);
     let vars = [
         ("DO", "storage"),
         ("PROJECT", "-"),
@@ -218,6 +214,28 @@ async fn one(
         problem,
         copies,
     }
+}
+
+/// The runs that have ended and whose output reached the user here, of every
+/// machine: only what they left may be removed, or taken by another run.
+pub(super) fn done(store: &Store) -> String {
+    let all = records(store);
+    let known: BTreeSet<_> = all.iter().map(|r| r.id.clone()).collect();
+    let read = |id: &str| store.remote().join(format!("{id}.read")).exists();
+    let mut done: Vec<String> = all
+        .iter()
+        .filter(|r| local(r, read(&r.id)) == Stage::Read)
+        .map(|r| r.id.clone())
+        .collect();
+    // Read once, and its record dropped since: it was over, and that stays true.
+    let files = std::fs::read_dir(store.remote())
+        .into_iter()
+        .flatten()
+        .flatten();
+    let names = files.filter_map(|f| f.file_name().into_string().ok());
+    let marked = names.filter_map(|n| n.strip_suffix(".read").map(String::from));
+    done.extend(marked.filter(|id| !known.contains(id)));
+    done.join(" ")
 }
 
 /// `place name own head made changed ignored size path`, the path last as it may
