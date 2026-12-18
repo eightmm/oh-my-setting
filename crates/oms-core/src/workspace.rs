@@ -1169,6 +1169,33 @@ impl Checkout {
         let _ = std::fs::remove_file(at.with_extension("index"));
     }
 
+    /// Moves `names`, as a change names what it left out, into `to` at the same
+    /// places, then drops the copy. If one cannot move, those that did go back
+    /// and the copy stays as it was.
+    pub async fn shelve(self, names: &[String], to: &Path) -> std::result::Result<(), Box<Self>> {
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for name in names {
+            let place = unquote(name);
+            let (from, dest) = (self.path.join(&place), to.join(&place));
+            // A folder that moved took the names under it along.
+            if from.symlink_metadata().is_err() {
+                continue;
+            }
+            let made = dest
+                .parent()
+                .is_some_and(|p| std::fs::create_dir_all(p).is_ok());
+            if !made || std::fs::rename(&from, &dest).is_err() {
+                for (from, dest) in moved.iter().rev() {
+                    let _ = std::fs::rename(dest, from);
+                }
+                return Err(Box::new(self));
+            }
+            moved.push((from, dest));
+        }
+        self.remove().await;
+        Ok(())
+    }
+
     pub async fn remove(self) {
         let path = self.path.display().to_string();
         let args = ["worktree", "remove", "--force", &path];

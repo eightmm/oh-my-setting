@@ -33,6 +33,17 @@ pub fn own_env() -> Vec<(String, String)> {
     std::env::vars_os().filter_map(text).collect()
 }
 
+/// `PATH` without its empty and relative entries, which name folders by where a
+/// program starts: a program in a worker's copy would run outside its boundary.
+/// Other variables are left as they are.
+pub fn absolute_path((name, value): (String, String)) -> (String, String) {
+    if name != "PATH" {
+        return (name, value);
+    }
+    let dirs = value.split(':').filter(|dir| dir.starts_with('/'));
+    (name, dirs.collect::<Vec<_>>().join(":"))
+}
+
 /// The same for a program that only helps. The run's mark itself would end the
 /// command that asks together with this one.
 pub fn helper_env(also: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -119,7 +130,7 @@ pub async fn stream(
     command
         .args(&spec.args)
         .env_clear()
-        .envs(spec.env)
+        .envs(spec.env.into_iter().map(absolute_path))
         .current_dir(&spec.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

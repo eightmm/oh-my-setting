@@ -4,7 +4,7 @@
 // in them. Their names are not Pi's own, so a Pi that failed to load this file
 // has no tool at all.
 import { execFile, spawn } from "node:child_process";
-import { constants, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { constants, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { access, glob, readdir, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -63,13 +63,16 @@ export function sandboxed(wrap: string[], argv: string[], input = ""): Promise<v
 /** Files under `from` that match `pattern`, as Pi's own search finds them: hidden
  * ones too, not what Git ignores, links not followed. */
 async function files(pattern: string, from: string, ignore: string[]): Promise<string[]> {
-	const args = ["--no-config", "--files", "--hidden", `--glob=${pattern}`, ...ignore.map((g) => `--glob=!${g}`)];
-	const listed = await new Promise<string | Error>((done) =>
-		// ripgrep exits 1 when nothing matches, and 2 when a folder could not be read.
-		execFile("rg", args, { cwd: from, maxBuffer: 1 << 28 }, (error, stdout) => done(typeof error?.code === "number" || !error ? stdout : error)),
-	);
-	if (typeof listed === "string") return listed.split("\n").filter(Boolean);
-	if ((listed as NodeJS.ErrnoException).code !== "ENOENT") throw listed;
+	// The core found ripgrep; a bare name could find a program in the copy.
+	const rg = process.env.OMS_V2_RG;
+	if (rg) {
+		const args = ["--no-config", "--files", "--hidden", `--glob=${pattern}`, ...ignore.map((g) => `--glob=!${g}`)];
+		const listed = await new Promise<string>((done, fail) =>
+			// ripgrep exits 1 when nothing matches, and 2 when a folder could not be read.
+			execFile(rg, args, { cwd: from, maxBuffer: 1 << 28 }, (error, stdout) => (typeof error?.code === "number" || !error ? done(stdout) : fail(error))),
+		);
+		return listed.split("\n").filter(Boolean);
+	}
 	// Without ripgrep, Node's glob, which skips hidden files and reads no .gitignore.
 	const found: string[] = [];
 	for await (const path of glob(pattern.includes("/") ? pattern : `**/${pattern}`, { cwd: from, exclude: ignore })) found.push(path);
@@ -132,13 +135,21 @@ export default function worker(pi: ExtensionAPI): void {
 	process.env.TMPDIR = scratch;
 	process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
 	const roots = [...read, scratch].map(real);
+	const hide = (strings(process.env.OMS_V2_HIDE) ?? []).map(real);
 	// Every path arrives as Pi itself resolved it; links are followed here once,
 	// and the tools then use the real path. No command runs meanwhile: `shell`
 	// runs alone, and what it starts ends with it.
-	// Git's own files can hold keys, such as a remote's address.
+	// Git's own files can hold keys, such as a remote's address, and so can the
+	// files the core hides. A pipe or a device would hold a tool forever.
 	const seen = (path: string): string => {
 		const at = real(path);
-		if (!roots.some((root) => within(at, root)) || git(at)) throw new Error(`${path} is outside what this worker may read: ${read[0]} without Git's files, the system and toolchains`);
+		let kind: ReturnType<typeof statSync> | undefined;
+		try {
+			kind = statSync(at);
+		} catch {}
+		const special = kind && !kind.isFile() && !kind.isDirectory();
+		if (!roots.some((root) => within(at, root)) || git(at) || hide.includes(at) || special)
+			throw new Error(`${path} is outside what this worker may read: ${read[0]} without Git's files, the system and toolchains`);
 		return at;
 	};
 	const exists = (path: string) => access(seen(path)).then(

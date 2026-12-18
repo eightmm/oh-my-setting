@@ -391,9 +391,27 @@ fn every_reviewer_is_given_the_same_change_without_its_secrets_and_stays_read_on
 
 #[test]
 fn read_only_and_write_runs_get_the_matching_restrictions() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
     rig.put(".ssh/known_hosts", "");
     let writes = boundary();
+    // Folders in PATH named by where a program starts would run a program of
+    // the repository, or of a worker's copy, outside any boundary.
+    let path = format!("bin::{}:/usr/bin:/bin", rig.home.join("bin").display());
+    rig.env.push(("PATH".into(), path));
+    for program in ["git", "rg", "pi"] {
+        let planted = rig.repo.join("bin").join(program);
+        fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        fs::write(&planted, "#!/bin/sh\necho ran >>\"$HOME/planted\"\n").unwrap();
+        let mut mode = fs::metadata(&planted).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+        fs::set_permissions(&planted, mode).unwrap();
+        fs::copy(&planted, rig.repo.join(program)).unwrap();
+        fs::set_permissions(
+            rig.repo.join(program),
+            fs::metadata(&planted).unwrap().permissions(),
+        )
+        .unwrap();
+    }
     let mut c = rig.serve();
     for provider in ["codex", "claude", "agy", "pi"] {
         // Pi has no model of its own to fall back on.
@@ -407,6 +425,11 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
                 env.contains(&repo) && !env.contains("OMS_V2_SANDBOX"),
                 "{env}"
             );
+            let path = format!("PATH={}:/usr/bin:/bin\n", rig.home.join("bin").display());
+            assert!(env.contains(&path), "{env}");
+            if let Some(rg) = oms_core::provider::find_program(None, "rg") {
+                assert!(env.contains(&format!("OMS_V2_RG={}\n", rg.display())));
+            }
             if !writes {
                 break;
             }
@@ -467,18 +490,25 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         has(7, &[" -e ", tools]);
         let env = rig.read("env.pi");
         let home = format!("--tmpfs\",\"{}\"", rig.home.display());
+        let objects = format!("{}/.git/objects\"", rig.repo.display());
         for part in [
             "OMS_V2_COPY=",
-            "OMS_V2_SANDBOX=[\"/usr/bin/bwrap\"",
+            "OMS_V2_SANDBOX=[\"/bin/sh\"",
+            "sandbox-filter.bpf\",\"/usr/bin/bwrap\"",
+            "\"--seccomp\",\"3\"",
             "\"--tmpfs\",\"/run\"",
             &home,
+            &objects,
             "--unshare-net",
             "--clearenv",
         ] {
             assert!(env.contains(part), "{part}: {env}");
         }
-        // Nothing of the host is shown unless it is named.
+        // Nothing of the host is shown unless it is named, nor the whole of
+        // the repository's folder.
         assert!(!env.contains("\"--ro-bind\",\"/\",\"/\""), "{env}");
+        let git = format!("{}/.git\",", rig.repo.display());
+        assert!(!env.contains(&git), "{env}");
     }
     // Where that boundary cannot be made, a write run is refused and says why;
     // without the extension, Pi does not run at all.
@@ -517,6 +547,7 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
     assert!(
         rig.read("task.agy").contains("these exist:") && rig.read("task.agy").contains("a.txt")
     );
+    assert!(!rig.home.join("planted").exists());
 }
 
 #[test]
@@ -1277,6 +1308,11 @@ fn files_git_ignores_are_named_and_kept_until_the_run_is_pruned() {
         fs::read_to_string(kept.join("config/settings")).unwrap(),
         "made\n"
     );
+    // They wait beside the patch; the copy itself is gone.
+    assert!(kept.ends_with("left-out"), "{kept:?}");
+    let copies = fs::read_dir(rig.home.join(".local/state/oms-v2/worktrees"));
+    assert_eq!(copies.unwrap().count(), 0);
+    assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
     rig.config("[limits]\nkeep_runs = 1\n");
     rig.json(&["run", "--provider", "codex", "x"]);
     rig.json(&["agents"]);

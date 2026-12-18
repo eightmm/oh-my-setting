@@ -2,8 +2,9 @@
 //! is not named here does not exist for it. Its commands run under bwrap, on
 //! Linux: the system folders and the toolchains of the home directory
 //! read-only, the copy writable but not its `.git`, an empty home, `/tmp` and
-//! `/run` (so no socket of the host can be reached), no network, and only the
-//! environment named here. Its own file tools read only the same folders.
+//! `/run`, no network, a filter that refuses Unix sockets and the kernel's key
+//! store, and only the environment named here. Its own file tools read only the
+//! same folders. Needs bwrap 0.5 or later, for `--clearenv`.
 use crate::process::{self, Spec};
 use std::{
     ffi::OsString,
@@ -22,7 +23,8 @@ const TOOLCHAINS: &[&str] = &[
     ".cargo/registry",
     ".cargo/git",
     ".rustup",
-    ".nvm",
+    // Not `~/.nvm` itself, which can hold an `.npmrc`.
+    ".nvm/versions",
     ".local/bin",
     ".local/share/pnpm",
 ];
@@ -49,20 +51,58 @@ pub fn home() -> Option<PathBuf> {
 }
 
 /// What a worker may read besides its own folder, where it exists: the system,
-/// the toolchains of `home`, and `extra` from the config (absolute, or under `~/`).
+/// the toolchains of `home`, and `extra` from the config (absolute, or under
+/// `~/`) unless `refused`.
 pub fn readable(home: Option<&Path>, extra: &[String]) -> Vec<PathBuf> {
     let system = SYSTEM.iter().map(PathBuf::from);
     let tools = home
         .into_iter()
         .flat_map(|home| TOOLCHAINS.iter().map(move |t| home.join(t)));
-    let extra = extra.iter().filter_map(|p| match p.strip_prefix("~/") {
-        Some(rest) => home.map(|home| home.join(rest)),
-        None => Some(PathBuf::from(p)).filter(|p| p.is_absolute()),
-    });
+    let extra = extra.iter().filter_map(|p| shared(p, home).ok().flatten());
     let mut all: Vec<PathBuf> = system.chain(tools).chain(extra).collect();
     all.retain(|p| p.exists());
     all.dedup();
     all
+}
+
+/// Where a `sandbox_read` entry is: None if it names nothing; why not, if it
+/// would show the home directory whole, or the host's live state.
+fn shared(entry: &str, home: Option<&Path>) -> Result<Option<PathBuf>, &'static str> {
+    let path = match entry.strip_prefix("~/").or((entry == "~").then_some("")) {
+        Some(rest) => home.map(|home| home.join(rest)),
+        None => Some(PathBuf::from(entry)).filter(|p| p.is_absolute()),
+    };
+    let Some(path) = path.and_then(|p| std::fs::canonicalize(p).ok()) else {
+        return Ok(None);
+    };
+    let home = home.and_then(|h| std::fs::canonicalize(h).ok());
+    if home.is_some_and(|home| home.starts_with(&path)) {
+        return Err("it holds the whole home directory");
+    }
+    let live = ["/run", "/proc", "/sys", "/dev"]
+        .iter()
+        .any(|p| path.starts_with(p));
+    if live || path == Path::new("/tmp") {
+        return Err("it holds the live state of this computer");
+    }
+    Ok(Some(path))
+}
+
+/// The `sandbox_read` entries left out, each with why.
+pub fn refused(extra: &[String], home: Option<&Path>) -> Vec<String> {
+    let why = |e: &String| shared(e, home).err().map(|why| format!("{e}: {why}"));
+    extra.iter().filter_map(why).collect()
+}
+
+/// Files under the toolchains that a worker never sees: npm's own settings in a
+/// Node of `~/.nvm`, which can hold a registry's key.
+pub fn hidden(home: Option<&Path>) -> Vec<PathBuf> {
+    let Some(nodes) = home.and_then(|h| std::fs::read_dir(h.join(".nvm/versions/node")).ok())
+    else {
+        return Vec::new();
+    };
+    let files = nodes.flatten().map(|node| node.path().join("etc/npmrc"));
+    files.filter(|f| f.exists()).collect()
 }
 
 /// Git's folders for a worktree copy, its own and the repository's: its `.git`
@@ -76,13 +116,22 @@ fn repository(copy: &Path) -> Option<(PathBuf, PathBuf)> {
     Some((own, std::fs::canonicalize(common).ok()?))
 }
 
-/// Mounts that show a copy's commands the repository read-only, so that `git
-/// status`, `diff` and `log` work, with its settings cut to what reading needs: a
-/// remote's address, a credential helper or an included file can hold a key.
-/// None if the settings cannot be cut.
+/// What Git reads in a repository for `status`, `diff` and `log`; the rest of
+/// its folder, such as keys of other tools and their sockets, stays out.
+const GIT_READS: &[&str] = &["HEAD", "objects", "refs", "packed-refs", "shallow", "info"];
+
+/// Mounts that show a copy's commands what Git needs of the repository,
+/// read-only, with its settings cut to what reading needs: a remote's address, a
+/// credential helper or an included file can hold a key. None if the settings
+/// cannot be cut.
 fn git_view(copy: &Path) -> Option<Vec<(PathBuf, PathBuf)>> {
     let (own, common) = repository(copy)?;
-    let mut binds = vec![(common.clone(), common.clone())];
+    let reads = GIT_READS.iter().map(|name| common.join(name));
+    let mut binds: Vec<(PathBuf, PathBuf)> = std::iter::once(own.clone())
+        .chain(reads)
+        .filter(|path| path.exists())
+        .map(|path| (path.clone(), path))
+        .collect();
     let settings = [
         (common.join("config"), "oms-config"),
         (common.join("config.worktree"), "oms-config.common-worktree"),
@@ -125,14 +174,16 @@ fn reading_settings(config: &str) -> String {
 
 /// The environment commands keep, from this process's.
 pub fn env() -> Vec<(String, String)> {
-    std::env::vars()
-        .filter(|(name, _)| ENV.contains(&name.as_str()) || name.starts_with("LC_"))
-        .collect()
+    let env = std::env::vars()
+        .filter(|(name, _)| ENV.contains(&name.as_str()) || name.starts_with("LC_"));
+    env.map(process::absolute_path).collect()
 }
 
-/// The command that runs a program inside the boundary for `copy`, up to its `--`.
+/// The command that runs a program inside the boundary for `copy`, up to its
+/// `--`: a shell that hands bwrap the `filter` file, then bwrap.
 pub fn wrap(
     bwrap: &Path,
+    filter: &Path,
     copy: &Path,
     home: &Path,
     readable: &[PathBuf],
@@ -168,10 +219,19 @@ pub fn wrap(
     for (from, to) in git_view(copy).unwrap_or_default() {
         mount(&to, vec!["--ro-bind".into(), at(&from), at(&to)]);
     }
+    for file in hidden(Some(home)) {
+        mount(
+            &file,
+            vec!["--ro-bind".into(), "/dev/null".into(), at(&file)],
+        );
+    }
     mounts.sort_by_key(|(dest, _)| dest.components().count());
-    let mut args = vec![at(bwrap)];
+    let mut args = words(&["/bin/sh", "-c", "exec 3<\"$0\" && exec \"$@\""]);
+    args.extend([at(filter), at(bwrap)]);
     args.extend(mounts.into_iter().flat_map(|(_, words)| words));
     args.extend(words(&[
+        "--seccomp",
+        "3",
         "--unshare-net",
         "--unshare-pid",
         "--unshare-ipc",
@@ -193,7 +253,66 @@ const PROBE: &str = r#"echo ok >"$0/made" || exit 1
 if (echo x >"$1/out") 2>/dev/null; then echo "a folder outside the copy is writable"; exit 1; fi
 if [ -n "$(ls -A /run 2>/dev/null)" ]; then echo "the host's /run is shown"; exit 1; fi
 if [ "$(grep -c : /proc/net/dev)" != 1 ]; then echo "the network is shown"; exit 1; fi
+if ! grep -q "^Seccomp:[[:space:]]*2" /proc/self/status; then echo "no filter is set"; exit 1; fi
 echo sealed"#;
+
+/// A seccomp program, as bwrap reads it: refuses Unix sockets (whose paths a
+/// read-only folder does not guard), the kernel's key store (a session's keys)
+/// and io_uring (which would go around this filter), and kills a program of
+/// another architecture, whose calls have other numbers. None where it is not
+/// written for this architecture.
+fn filter() -> Option<Vec<u8>> {
+    // (audit architecture, socket, keyctl, add_key, request_key, io_uring_setup)
+    let (arch, socket, keyctl, add_key, request_key, uring): (u32, u32, u32, u32, u32, u32) =
+        match std::env::consts::ARCH {
+            "x86_64" => (0xc000_003e, 41, 250, 248, 249, 425),
+            "aarch64" => (0xc000_00b7, 198, 219, 217, 218, 425),
+            _ => return None,
+        };
+    const LOAD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
+    const JEQ: u16 = 0x15;
+    const JGE: u16 = 0x35;
+    const RET: u16 = 0x06;
+    const ALLOW: u32 = 0x7fff_0000;
+    const DENY: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM
+    const KILL: u32 = 0x8000_0000;
+    // (code, jump if true, jump if false, value); jumps count the steps skipped.
+    let program: [(u16, u8, u8, u32); 15] = [
+        (LOAD, 0, 0, 4), // the architecture
+        (JEQ, 0, 12, arch),
+        (LOAD, 0, 0, 0),           // the call
+        (JGE, 10, 0, 0x4000_0000), // x32
+        (JEQ, 5, 0, socket),
+        (JEQ, 7, 0, keyctl),
+        (JEQ, 6, 0, add_key),
+        (JEQ, 5, 0, request_key),
+        (JEQ, 4, 0, uring),
+        (RET, 0, 0, ALLOW),
+        (LOAD, 0, 0, 16), // socket's first argument, its family
+        (JEQ, 1, 0, 1),   // AF_UNIX
+        (RET, 0, 0, ALLOW),
+        (RET, 0, 0, DENY),
+        (RET, 0, 0, KILL),
+    ];
+    let mut bytes = Vec::new();
+    for (code, yes, no, value) in program {
+        bytes.extend(code.to_ne_bytes());
+        bytes.extend([yes, no]);
+        bytes.extend(value.to_ne_bytes());
+    }
+    Some(bytes)
+}
+
+/// The file of `filter` in `state`, written if it is not there as it should be.
+pub fn filter_file(state: &Path) -> Result<PathBuf, String> {
+    let bytes = filter().ok_or("write runs need an x86_64 or aarch64 computer")?;
+    let file = state.join("sandbox-filter.bpf");
+    if std::fs::read(&file).ok().as_ref() != Some(&bytes) {
+        std::fs::create_dir_all(state).map_err(|e| format!("sandbox filter: {e}"))?;
+        crate::store::write_atomic(&file, &bytes).map_err(|e| format!("sandbox filter: {e}"))?;
+    }
+    Ok(file)
+}
 
 /// Where bwrap is, if it can make the boundary here; why not otherwise. Runs
 /// the real boundary once in a scratch directory, and calls no model.
@@ -208,11 +327,13 @@ pub async fn check(
     let home = home.ok_or("write runs need HOME to be an absolute path")?;
     let bwrap = crate::provider::find_program(None, "bwrap")
         .ok_or("write runs need bwrap, which is not installed")?;
-    seal(bwrap, scratch, home, extra).await
+    let filter = filter_file(scratch)?;
+    seal(bwrap, &filter, scratch, home, extra).await
 }
 
 async fn seal(
     bwrap: PathBuf,
+    filter: &Path,
     scratch: &Path,
     home: &Path,
     extra: &[String],
@@ -221,12 +342,15 @@ async fn seal(
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let dir = scratch.join(format!("sandbox-check-{}-{nanos}", std::process::id()));
+    // Where the state folder is reached through a link, as on clusters.
+    let dir = std::fs::canonicalize(scratch)
+        .map_or(dir.clone(), |s| s.join(dir.file_name().unwrap_or_default()));
     let (copy, outside) = (dir.join("copy"), dir.join("outside"));
     for d in [&copy, &outside] {
         std::fs::create_dir_all(d).map_err(|e| format!("sandbox check: {e}"))?;
     }
     let readable = readable(Some(home), extra);
-    let mut args = wrap(&bwrap, &copy, home, &readable, &env());
+    let mut args = wrap(&bwrap, filter, &copy, home, &readable, &env());
     let program = PathBuf::from(args.remove(0));
     args.extend(["/bin/sh", "-c", PROBE].map(String::from));
     args.extend([&copy, &outside].map(|d| d.display().to_string()));
@@ -305,9 +429,13 @@ mod tests {
         std::fs::write(home.join(".cargo/bin/tool"), "tool\n").unwrap();
         std::fs::create_dir_all(home.join(".venv")).unwrap();
         std::fs::write(home.join(".venv/python"), "venv\n").unwrap();
-        // A socket of the host, as a desktop session or a container daemon has.
+        std::fs::create_dir_all(home.join(".nvm/versions/node/v1/etc")).unwrap();
+        std::fs::write(home.join(".nvm/versions/node/v1/etc/npmrc"), "private\n").unwrap();
+        // A socket of the host, as a desktop session or a container daemon has,
+        // outside what is shown and inside a folder that is.
         let socket = base.join("host.sock");
         let _listening = UnixListener::bind(&socket).unwrap();
+        let _shown = UnixListener::bind(home.join(".venv/shown.sock")).unwrap();
         let bwrap = match check(&base, Some(&home), &[]).await {
             Ok(bwrap) => bwrap,
             Err(why) => return required(&why),
@@ -320,20 +448,35 @@ mod tests {
             grep -c : /proc/net/dev
             cat "$2/.cargo/bin/tool" "$2/.venv/python"
             cat "$2/notes" "$2/.ssh/id_test" "$2/.cargo/credentials.toml" 2>/dev/null
+            cat "$2/.nvm/versions/node/v1/etc/npmrc"
             [ -e "$3" ] && echo socket-shown
-            find / -path /proc -prune -o -type s -print 2>/dev/null
             ls -A /run
+            python3 -c "$4" "$2/.venv/shown.sock"
+            ls /proc/self/fd | tr '\n' ' '
+            echo
             env | cut -d= -f1 | sort | tr '\n' ' '"#;
+        // A socket and the session's keys, as a program asks for them.
+        let ask = r#"import ctypes, platform, socket, sys
+try:
+    socket.socket(socket.AF_UNIX).connect(sys.argv[1])
+    print("connected")
+except OSError as e:
+    print("socket", e.errno)
+libc = ctypes.CDLL(None, use_errno=True)
+keyctl = {"x86_64": 250, "aarch64": 219}[platform.machine()]
+print("keys", libc.syscall(keyctl, 0, -3, 0), ctypes.get_errno())"#;
         // A folder from `sandbox_read`; a relative one means nothing.
         let extra = ["~/.venv".to_string(), "relative".to_string()];
         let readable = readable(Some(&home), &extra);
         let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
-        let mut args = wrap(&bwrap, &copy, &home, &readable, &env);
+        let filter = filter_file(&base).unwrap();
+        let mut args = wrap(&bwrap, &filter, &copy, &home, &readable, &env);
         let program = args.remove(0);
         let out = std::process::Command::new(program)
             .args(args)
             .args(["/bin/sh", "-c", script])
             .args([&copy, &outside, &home, &socket])
+            .arg(ask)
             .env("SECRET_TOKEN", "private")
             .output()
             .unwrap();
@@ -346,10 +489,21 @@ mod tests {
         );
         // A private /tmp, only the loopback device, the toolchain and nothing
         // else of home, no socket, and only the environment named.
+        // No socket of the host can be reached, no key is there, and no file
+        // is inherited beyond the three standard ones (`ls` opens the fourth).
         let lines = text.lines().collect::<Vec<_>>();
         assert_eq!(
             lines,
-            ["tmp", "1", "tool", "venv", "HOME PATH PWD TMPDIR "],
+            [
+                "tmp",
+                "1",
+                "tool",
+                "venv",
+                "socket 1",
+                "keys -1 1",
+                "0 1 2 3 ",
+                "HOME PATH PWD TMPDIR "
+            ],
             "{text}"
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -397,6 +551,15 @@ mod tests {
             &copy,
             &["config", "--worktree", "remote.origin.pushurl", &url],
         );
+        // Other tools keep keys and sockets in a repository's folder.
+        std::fs::create_dir_all(repo.join(".git/git-crypt/keys")).unwrap();
+        std::fs::write(repo.join(".git/git-crypt/keys/default"), &key).unwrap();
+        // A socket's path has a short limit; a link is not counted.
+        let short = std::env::temp_dir().join(format!("oms-git-{}", std::process::id()));
+        let _ = std::fs::remove_file(&short);
+        std::os::unix::fs::symlink(repo.join(".git"), &short).unwrap();
+        let _daemon = UnixListener::bind(short.join("fsmonitor--daemon.ipc")).unwrap();
+        std::fs::remove_file(&short).unwrap();
         std::fs::write(copy.join("a.txt"), "changed\n").unwrap();
         let script = r#"cd "$0" || exit 1
             git status --short
@@ -404,10 +567,12 @@ mod tests {
             git diff --stat | tail -1
             git config extensions.objectformat
             grep -rl "$1" "$2" 2>/dev/null | head -3
+            ls "$2/git-crypt" "$2/fsmonitor--daemon.ipc" 2>/dev/null
             git remote"#;
         let readable = readable(Some(&home), &[]);
         let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
-        let mut args = wrap(&bwrap, &copy, &home, &readable, &env);
+        let filter = filter_file(&base).unwrap();
+        let mut args = wrap(&bwrap, &filter, &copy, &home, &readable, &env);
         let program = args.remove(0);
         let out = std::process::Command::new(program)
             .args(args)
@@ -432,6 +597,26 @@ mod tests {
         // The repository itself keeps its settings.
         let kept = std::fs::read_to_string(repo.join(".git/config")).unwrap();
         assert!(kept.contains(&url) && kept.contains("worktreeConfig"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sandbox_read_never_shows_the_home_directory_or_live_state() {
+        let base = scratch("sandbox-read");
+        let home = base.join("home");
+        std::fs::create_dir_all(home.join("data")).unwrap();
+        let home = Some(home.as_path());
+        let base_text = base.display().to_string();
+        let entries = [
+            "/", "~", "~/", "~/data", "/run", "/tmp", "relative", &base_text,
+        ];
+        let entries = entries.map(String::from);
+        let left_out = refused(&entries, home);
+        assert_eq!(left_out.len(), 6, "{left_out:?}");
+        assert_eq!(
+            readable(home, &entries).last(),
+            Some(&base.join("home/data"))
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -461,7 +646,8 @@ mod tests {
         std::fs::set_permissions(&noop, mode).unwrap();
         let home = base.join("home");
         std::fs::create_dir_all(&home).unwrap();
-        let why = seal(noop, &base, &home, &[]).await.unwrap_err();
+        let filter = filter_file(&base).unwrap();
+        let why = seal(noop, &filter, &base, &home, &[]).await.unwrap_err();
         assert!(
             why.contains("a folder outside the copy is writable"),
             "{why}"

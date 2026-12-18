@@ -48,31 +48,49 @@ for the worker.
   `~`, look-alike spaces and all), follow its links once, and refuse it unless
   it lies in the run's folder (the repository, or the copy), the system
   (`/usr`, `/etc`, `/opt` and the like), the toolchains of the home directory
-  (`~/.cargo/bin`, `~/.cargo/registry`, `~/.cargo/git`, `~/.rustup`, `~/.nvm`,
-  `~/.local/bin`, `~/.local/share/pnpm`) or `sandbox_read`, and refuse Git's
-  own files (any path through a `.git` folder), whose settings can hold a key;
-  a search of a folder leaves them out. So no login of Pi, Codex, Claude or
-  `gh`, no `~/.ssh`, and no file the copy left out can be read. Pi's own file for a long command's whole
+  (`~/.cargo/bin`, `~/.cargo/registry`, `~/.cargo/git`, `~/.rustup`,
+  `~/.nvm/versions` without npm's own `etc/npmrc`, `~/.local/bin`,
+  `~/.local/share/pnpm`) or `sandbox_read`. They refuse Git's own files (any
+  path through a `.git` folder), whose settings can hold a key, and a search of
+  a folder leaves them out; they refuse pipes and devices, which would hold a
+  tool forever. So no login of Pi, Codex, Claude or `gh`, no `~/.ssh`, and no
+  file the copy left out can be read. Pi's own file for a long command's whole
   output is in a folder of the worker's own.
+- `sandbox_read` leaves out `/`, the home directory and its parents, and
+  folders under `/run`, `/proc`, `/sys` and `/dev`; Pi's status names each.
 - `edit_file` and `write_file` refuse a target whose real path is outside the
   copy or in its `.git`, then write under bwrap, so a link swapped in after
-  that check meets a read-only view.
+  that check meets a read-only view. The copy is named by its real path, also
+  where the home directory is a link.
 - `shell` runs each command under bwrap, in the same view: the system and
-  toolchains read-only, the copy writable but not its `.git`, the repository
-  read-only so that `git status`, `diff` and `log` work, with its settings
-  (`config`, `config.worktree`) cut to `[core]` and `[extensions]`, so no
-  remote's address, credential helper or included file, an empty home,
-  `/tmp` and `/run`, a fresh `/dev`, no network, and only `PATH`, `HOME`,
-  `TMPDIR`, the locale, `TERM`, `TZ` and the toolchains' own variables; keys,
-  even those `pass_env` gives Pi, stay out. No socket of the host is reachable,
-  neither a desktop bus nor a container daemon. It runs alone, never beside
-  another tool, and what it starts ends with it.
+  toolchains read-only, the copy writable but not its `.git`, of the
+  repository only what `git status`, `diff` and `log` read (`HEAD`, `objects`,
+  `refs`, `packed-refs`, `shallow`, `info` and the copy's own entry), with its
+  settings (`config`, `config.worktree`) cut to `[core]` and `[extensions]`,
+  an empty home, `/tmp` and `/run`, a fresh `/dev`, no network, and only
+  `PATH` (without folders named by where a program starts), `HOME`, `TMPDIR`,
+  the locale, `TERM`, `TZ` and the toolchains' own variables; keys, even those
+  `pass_env` gives Pi, stay out. A seccomp filter refuses Unix sockets, so no
+  socket of the host is reachable, even one in a folder that is shown, and the
+  kernel's key store, which holds the session's keys; it also refuses io_uring,
+  which would go around the filter, and kills 32-bit programs. A program that
+  needs a Unix socket of its own, as Python's `multiprocessing` can, fails
+  there. It runs alone, never beside another tool, and what it starts ends
+  with it.
 - The probe runs the real boundary once: the copy must be writable, a folder
-  outside it not, `/run` empty and only the loopback device there. Where that
-  fails (no bwrap, macOS, user namespaces refused, as by AppArmor on newer
-  Ubuntu or on many clusters, no absolute `HOME`) Pi stays read-only, and a
-  write run is refused with the reason. A write run uses the bwrap the probe
-  found.
+  outside it not, `/run` empty, only the loopback device there, and the filter
+  set. Where that fails (no bwrap or one older than 0.5, as on Ubuntu 20.04,
+  macOS, a computer other than x86_64 or aarch64, user namespaces refused, as
+  by AppArmor on newer Ubuntu or on many clusters, no absolute `HOME`) Pi stays
+  read-only, and a write run is refused with the reason. A write run uses the
+  bwrap the probe found.
+- Every worker, of any CLI, and every Git command of the core get a `PATH`
+  without empty or relative folders, which would find a program in the copy.
+- What a write run leaves out of its patch (files Git ignores, refuses or
+  converts, and repositories) moves next to the patch, in the run's
+  `left-out` folder, and the copy is removed: a repository the worker made in
+  it would apply its own settings when the user ran `git` there. If a move
+  fails, the copy stays and is named instead.
 
 **Instructions during a run.** Only Claude's headless input takes one that the
 running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has

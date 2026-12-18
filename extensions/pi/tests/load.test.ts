@@ -2,10 +2,10 @@
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as listenOn } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { sandboxed } from "../src/worker.ts";
 import { binary, type Call, model, onCluster, type Request, rig, start, until } from "./rig.ts";
@@ -375,8 +375,12 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 });
 
 /** The environment the core gives a Pi worker for `dir`; `--write` adds the boundary of its commands. */
-function given(dir: string, ...flags: string[]): Record<string, string> {
-	return JSON.parse(execFileSync(binary, ["sandbox", dir, ...flags], { encoding: "utf8" }));
+/** What the core gives a worker in `dir`, as for a user whose home is `home` and
+ * whose PATH also names folders by where a program starts. */
+function given(home: string, dir: string, ...flags: string[]): Record<string, string> {
+	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("XDG_")));
+	Object.assign(env, { HOME: home, PATH: `bin::${process.env.PATH}` });
+	return JSON.parse(execFileSync(binary, ["sandbox", dir, ...flags], { encoding: "utf8", env }));
 }
 const boundary = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
 const required = !!process.env.OMS_REQUIRE_BWRAP;
@@ -397,6 +401,12 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 	writeFileSync(join(keys, "key"), "PRIVATE-KEY\n");
 	writeFileSync(join(keys, "id_named_privately"), "");
 	writeFileSync(join(r.home, "notes"), "PRIVATE-NOTES\n");
+	// npm's own settings in a toolchain that is shown.
+	const npmrc = join(r.home, ".nvm/versions/node/v1/etc/npmrc");
+	mkdirSync(dirname(npmrc), { recursive: true });
+	writeFileSync(npmrc, "PRIVATE-NPM\n");
+	// The home directory through a link, as on clusters.
+	symlinkSync(r.home, join(r.home, "alias"));
 	symlinkSync(outside, join(copy, "link"));
 	symlinkSync(join(keys, "key"), join(copy, "x y"));
 	// A socket of the host, as a desktop session or a container daemon has.
@@ -404,7 +414,8 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 	const host = listenOn().listen(socket);
 	const probe = [
 		`[ -e ${socket} ] && echo socket-shown`,
-		`echo "sockets:[$(find / -path /proc -prune -o -type s -print 2>/dev/null | tr '\\n' ' ')]"`,
+		`echo "sockets:[$(find / \\( -path /proc -o -path /sys -o -path /usr -o -path /dev \\) -prune -o -type s -print 2>/dev/null | tr '\\n' ' ')]"`,
+		`echo "fds:[$(ls /proc/self/fd | tr '\\n' ' ')]"`,
 		`echo "run:[$(ls -A /run)]"`,
 		`echo "env:[$(env | cut -d= -f1 | sort | tr '\\n' ' ')]"`,
 		`echo x >${outside}/shell; echo y >by-shell`,
@@ -420,6 +431,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		["list_dir", { path: `file://${keys}` }],
 		["grep_files", { pattern: "PRIVATE", path: `file://${r.home}` }],
 		["find_files", { pattern: "*", path: keys }],
+		["read_file", { path: npmrc }],
 		// Searches from the copy whose patterns climb out list nothing there.
 		["find_files", { pattern: `${keys}/*` }],
 		["find_files", { pattern: "../.ssh/*" }],
@@ -454,7 +466,12 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 	const names = (sent: Request) => sent.tools?.map((t: { function: { name: string } }) => t.function.name).sort() ?? [];
 	const answers = (sent: Request) => JSON.stringify(sent.messages.filter((m: { role: string }) => m.role === "tool"));
 	try {
-		const env = given(copy, "--write");
+		const env = given(r.home, join(r.home, "alias/copy"), "--write");
+		assert.equal(env.OMS_V2_COPY, realpathSync(copy));
+		// Folders named by where a program starts would find one in the copy.
+		const boundaryArgs = JSON.parse(env.OMS_V2_SANDBOX ?? "");
+		const path: string = boundaryArgs[boundaryArgs.indexOf("PATH") + 1];
+		assert.ok(path && path.split(":").every((dir) => dir.startsWith("/")), path);
 		// A folder the check allows but the boundary does not shows where writes happen.
 		const wrap = JSON.parse(env.OMS_V2_SANDBOX ?? "");
 		wrap.splice(wrap.indexOf("--unshare-net"), 0, "--ro-bind", join(copy, "locked"), join(copy, "locked"));
@@ -476,6 +493,8 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 			[
 				["shell", { command: `rm -r swapped && ln -s ${keys} swapped` }],
 				["read_file", { path: "swapped/key" }],
+				["shell", { command: "mkfifo fifo" }],
+				["read_file", { path: "fifo" }],
 			],
 		];
 		await work({ ...env, OMS_V2_SANDBOX: JSON.stringify(wrap) });
@@ -493,13 +512,14 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		assert.match(said, /hello/);
 		assert.match(said, /sockets:\[\]/);
 		assert.match(said, /run:\[\]/);
+		assert.match(said, /fds:\[0 1 2 3 \]/);
 		const shown = said.match(/env:\[([^\]]*)\]/)?.[1]?.trim().split(" ") ?? [];
 		const kept = /^(_|HOME|PATH|PWD|SHLVL|TMPDIR|LANG|LANGUAGE|LC_\w+|TERM|TZ|CARGO_HOME|RUSTUP_HOME|NVM_DIR|VIRTUAL_ENV|CONDA_PREFIX)$/;
 		assert.deepEqual(shown.filter((name) => !kept.test(name)), [], said);
 		assert.ok(shown.includes("HOME") && shown.includes("TMPDIR"), said);
 		assert.match(said, /Read-only file system/);
 		assert.match(answers(requests[2]), /100000/);
-		assert.match(answers(requests[3]), /swapped\/key is outside what this worker may read/);
+		assert.match(answers(requests[3]), /swapped\/key is outside what this worker may read.*fifo is outside what this worker may read/);
 		assert.doesNotMatch(answers(requests[3]), /BEFORE-THE-SWAP/);
 		assert.deepEqual(readdirSync(outside), ["theirs"]);
 		assert.equal(readFileSync(join(outside, "theirs"), "utf8"), "hello\n");
@@ -522,7 +542,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 				["find_files", { pattern: "config" }],
 			],
 		];
-		await work(given(copy));
+		await work(given(r.home, copy));
 		assert.deepEqual(names(requests[4]), ["find_files", "grep_files", "list_dir", "read_file"]);
 		const reading = answers(requests[5]);
 		assert.match(reading, /changed.*is outside what this worker may read.*\.github\/ci\.yml.*nested\/\.git\/config is outside/);
@@ -564,7 +584,7 @@ test("a Pi worker writes inside its boundary, so a link swapped in after the che
 	mkdirSync(outside);
 	// What a folder of the copy checked a moment ago may have become.
 	symlinkSync(outside, join(copy, "was-a-folder"));
-	const wrap = JSON.parse(given(copy, "--write").OMS_V2_SANDBOX ?? "");
+	const wrap = JSON.parse(given(r.home, copy, "--write").OMS_V2_SANDBOX ?? "");
 	try {
 		await assert.rejects(sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "was-a-folder", "x")], "x"));
 		await assert.rejects(sandboxed(wrap, ["mkdir", "-p", "--", join(copy, "was-a-folder", "made")]));

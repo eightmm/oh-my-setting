@@ -426,11 +426,12 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Sandbox { dir, write } = &command {
-        let cfg = oms_core::config::Config::load(&Paths::from_env()?)?;
+        let paths = Paths::from_env()?;
+        let cfg = oms_core::config::Config::load(&paths)?;
         let bwrap = write
             .then(|| oms_core::provider::find_program(None, "bwrap"))
             .flatten();
-        let env = oms_core::provider::pi::worker_env(&cfg, dir, bwrap.as_deref());
+        let env = oms_core::provider::pi::worker_env(&cfg, &paths.state, dir, bwrap.as_deref());
         say!(
             "{}",
             json!(

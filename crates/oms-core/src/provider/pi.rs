@@ -26,21 +26,38 @@ pub fn worker(paths: &Paths) -> PathBuf {
     paths.data.join("pi/src/worker.ts")
 }
 
-/// What `worker.ts` gets: the folders its tools may read, `dir` first, and for
-/// a write run, confined by `bwrap`, the copy and the boundary of its commands.
-pub fn worker_env(cfg: &Config, dir: &Path, bwrap: Option<&Path>) -> Vec<(String, String)> {
+/// What `worker.ts` gets: the folders its tools may read, `dir` first, files in
+/// them it may not, ripgrep, and for a write run, confined by `bwrap`, the copy
+/// and the boundary of its commands, whose filter lives in `state`.
+pub fn worker_env(
+    cfg: &Config,
+    state: &Path,
+    dir: &Path,
+    bwrap: Option<&Path>,
+) -> Vec<(String, String)> {
     // A path that is not text leaves a value empty, and the extension then no tool.
     fn json(value: &impl serde::Serialize) -> String {
         serde_json::to_string(value).unwrap_or_default()
     }
+    // Writes are checked against real paths, as on a cluster whose home is a link.
+    let dir = &std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
     let home = crate::sandbox::home();
     let readable = crate::sandbox::readable(home.as_deref(), &cfg.sandbox_read);
-    let read: Vec<&Path> = std::iter::once(dir)
+    let read: Vec<&Path> = std::iter::once(dir.as_path())
         .chain(readable.iter().map(PathBuf::as_path))
         .collect();
-    let mut env = vec![("OMS_V2_READ".to_string(), json(&read))];
-    if let (Some(bwrap), Some(home)) = (bwrap, &home) {
-        let wrap = crate::sandbox::wrap(bwrap, dir, home, &readable, &crate::sandbox::env());
+    let hidden = crate::sandbox::hidden(home.as_deref());
+    let mut env = vec![
+        ("OMS_V2_READ".to_string(), json(&read)),
+        ("OMS_V2_HIDE".to_string(), json(&hidden)),
+    ];
+    if let Some(rg) = find_program(None, "rg") {
+        env.push(("OMS_V2_RG".into(), rg.display().to_string()));
+    }
+    let filter = crate::sandbox::filter_file(state).ok();
+    if let (Some(bwrap), Some(home), Some(filter)) = (bwrap, &home, filter) {
+        let shown = crate::sandbox::env();
+        let wrap = crate::sandbox::wrap(bwrap, &filter, dir, home, &readable, &shown);
         env.push(("OMS_V2_COPY".into(), dir.display().to_string()));
         env.push(("OMS_V2_SANDBOX".into(), json(&wrap)));
     }
@@ -64,8 +81,14 @@ pub fn command(job: &Job<'_>) -> Command {
         (Mode::Write, Some(_)) => job.sandbox,
         _ => None,
     };
-    let env = worker_env(job.cfg, job.copy.unwrap_or(job.cwd), bwrap);
-    let tools = if bwrap.is_some() {
+    let env = worker_env(
+        job.cfg,
+        &job.paths.state,
+        job.copy.unwrap_or(job.cwd),
+        bwrap,
+    );
+    // What the extension registers follows what it was given.
+    let tools = if env.iter().any(|(name, _)| name == "OMS_V2_SANDBOX") {
         WRITE_TOOLS
     } else {
         READ_TOOLS
@@ -143,6 +166,9 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         s.notes.push(format!("cannot run here: {why}"));
     } else {
         let home = crate::sandbox::home();
+        for why in crate::sandbox::refused(&p.cfg.sandbox_read, home.as_deref()) {
+            s.notes.push(format!("sandbox_read leaves out {why}"));
+        }
         match crate::sandbox::check(&p.paths.state, home.as_deref(), &p.cfg.sandbox_read).await {
             Ok(bwrap) => (s.supports.write, s.sandbox) = (true, Some(bwrap)),
             Err(why) => s.notes.push(format!("read-only here: {why}")),

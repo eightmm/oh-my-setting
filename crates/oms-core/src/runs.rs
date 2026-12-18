@@ -1259,9 +1259,20 @@ impl Manager {
             // A core that dies while it removes the copy leaves half of it.
             self.store.collected(run)?;
             copy.remove().await;
-        } else {
-            run.left_out = change.left_out;
-            run.kept = Some(copy.path.display().to_string());
+            return Ok(());
+        }
+        // The rest goes beside the patch, and the copy goes: a repository the
+        // worker made there would run its settings on the user's `git status`.
+        // A core that dies meanwhile finds the copy with the rest and collects again.
+        let shelf = self.store.dir(&run.id).join("left-out");
+        run.left_out = change.left_out;
+        let path = copy.path.clone();
+        match copy.shelve(&run.left_out, &shelf).await {
+            Ok(()) => {
+                run.kept = Some(shelf.display().to_string());
+                self.store.collected(run)?;
+            }
+            Err(_) => run.kept = Some(path.display().to_string()),
         }
         Ok(())
     }
