@@ -104,10 +104,11 @@ pub fn worker_env(
     env
 }
 
-/// What tells one shell, terminal or project from another, and nothing about the login.
-/// A probe asks about the login and the plan, never about a project, so the directory a
-/// session works in is left out too: otherwise sessions of two projects, or a terminal
-/// and a Pi in tmux, would never share a reading.
+/// What tells one shell, terminal or project from another, and nothing about the login;
+/// left out of a probe's key even where `pass_env` gives it to workers. A probe asks
+/// about the login and the plan, never about a project, so the directory is left out
+/// too: otherwise sessions of two projects, or `doctor` in a terminal and a Pi in tmux,
+/// would never share a reading.
 const SESSION_ENV: &[&str] = &[
     "PATH",
     "PWD",
