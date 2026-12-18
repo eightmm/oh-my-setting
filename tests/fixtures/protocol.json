@@ -22,6 +22,8 @@
     ],
     "github.status": ["again_secs", "reading"],
     "machines.status": ["again_secs", "machines", "work"],
+    "machines.jobs": ["clusters", "jobs", "text"],
+    "machines.fit": ["machines", "text"],
     "history.list": ["entries", "root"],
     "history.record": ["entry", "files", "tree"],
     "history.show": ["files", "left_out", "text", "total"],
@@ -58,9 +60,15 @@
     "seen_at", "slurm", "started_at"
   ],
   "job": [
-    "account", "cpus", "directory", "elapsed", "exit", "gpus", "id", "limit", "memory", "name", "nodes", "output", "partition",
+    "account", "cpus", "directory", "elapsed", "exit", "gpu_type", "gpus", "id", "limit", "memory", "name", "nodes", "output", "partition",
     "reason", "state", "submitted_at", "task"
   ],
+  "cluster": ["accounting", "detail", "name", "observed_at", "status"],
+  "cluster_job": [
+    "elapsed", "exit", "gpu_type", "gpus", "id", "left", "machine", "name", "oms", "output", "part", "partition", "phase",
+    "reason", "state", "submitted_at", "task"
+  ],
+  "fit": ["eligible", "free", "name", "unknown", "why"],
   "error": ["code", "data", "message"],
   "run_status": ["queued", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"],
   "actions": ["ask", "delegate", "review", "verify"],

@@ -4,6 +4,7 @@
 pub mod bench;
 pub mod billing;
 pub mod cache;
+pub mod cluster;
 pub mod config;
 pub mod digest;
 pub mod github;
