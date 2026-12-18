@@ -122,14 +122,10 @@ export function changes(pi: ExtensionAPI, core: Core): { look(ctx: ExtensionCont
 		name: "oms_changes",
 		label: "OMS changes",
 		description:
-			"The file changes of earlier turns, this one and agents' patches, to compare, undo or bring back. " +
-			"Without id: the list, newest first, with the request behind each. With id: its diff and whether undo fits. " +
-			"undo takes one change out of the working files and keeps all later work; undo of an undo is the redo. " +
-			"apply puts a change or an agent's patch (r… id) in. All or nothing: on a conflict nothing changes. Commits and the index stay.",
-		promptSnippet: "Show, undo or bring back what a turn or an agent's patch changed",
+			"Changes of earlier turns and agents' patches. No id: the list, newest first. id: its diff and whether undo fits. " +
+			"undo takes one change out and keeps later work (undo again redoes); apply puts a change or patch (r… id) in. All or nothing; commits and index stay.",
 		promptGuidelines: [
-			"To undo, compare or bring back earlier changes, find the right one with oms_changes yourself; do not ask the user for an id or restore files with Git.",
-			"Use undo or apply of oms_changes only when the user asked for it; if it is unclear which change is meant, or files may hold the user's own edits, show the diff and ask first.",
+			"Find earlier changes with oms_changes, not Git. Undo or apply only when the user asked; if the change meant is unclear or files may hold the user's own edits, show the diff and ask first.",
 		],
 		parameters: Type.Object({
 			id: Type.Optional(Type.String({ description: "From the list" })),

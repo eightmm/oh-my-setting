@@ -95,10 +95,16 @@ settled in this order, and the first rule that says no ends it:
 
 - `strict_no_overage = true` refuses all but the first row.
 - **Asking.** In Pi a dialog names the account, the model and the task: no, this
-  run, or every run on this account until Pi quits. After a no, the model cannot
-  ask again until you write something. `oms-v2 run` asks on a terminal. A
-  follow-up is asked for like any other run. Without anyone to ask, as in
-  `pi -p`, the run is refused; `oms-v2 run --paid` is for your own scripts.
+  run, or every run on this account in this session. `paid_approval_minutes` ends
+  that sooner; `/reload` keeps it, while `/new`, `/resume`, `/fork` and a handoff
+  do not, and say so. The HUD and "how is everything going?" show it; `/oms paid
+  off`, or asking the agent, withdraws it, and runs already started go on. After a
+  no, the model cannot ask again until you write something. A question that gets no
+  answer is a no as well: closed, aborted, or shown on a client that cannot answer it
+  (pi-mobile shows this one on the phone; dialogs of the Agent Hub stay in the
+  terminal). `oms-v2 run` asks on a terminal. A follow-up is asked for like any other
+  run. Without anyone to ask, as in `pi -p`, the run is refused; `oms-v2 run --paid`
+  is for your own scripts.
 - `require_paid_confirmation = false` takes the question away: "asks you" becomes
   "runs". The last two rows may then also be OMS's first choice, and its
   fallback with `allow_paid_fallback = true`. An `[accounts]` key never is.
@@ -227,6 +233,7 @@ subscription_only = true
 allow_metered_api = false           # needs subscription_only = false as well
 allow_paid_fallback = false
 require_paid_confirmation = true    # ask before each run that may be paid per use
+paid_approval_minutes = 0           # how long "every run on this account" holds; 0: the session
 allow_credit_overage = false
 strict_no_overage = false           # run only where nothing beyond the plan can be spent
 allow_main_providers = []           # Pi providers the main model may use anyway

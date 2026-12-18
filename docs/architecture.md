@@ -124,7 +124,10 @@ prompt cache is lost, and the result names the file with the whole.
 or the pane. It costs no model call and no extra provider call: limits come from the
 core's cache, Git is read after a tool, a turn or a run may have changed files
 and once a minute, and only running work redraws each second. Nothing of it
-enters the conversation.
+enters the conversation. The goal is the first sentence of the request (or its
+`Goal:` line, as a handoff brief has), and a one-line reply such as "go on" keeps the
+one before; beside it stand the tool that runs now and the last tool or run that
+succeeded. There is no progress figure, because nothing knows one.
 
 Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
 header scrolls away with it. So the pane is tmux's own. `oms-v2 pane` copies

@@ -8,6 +8,7 @@ import { PUBLISHES } from "./jobs.ts";
 import { area, inTmux, Pane, place } from "./pane.ts";
 import { HUDS, isLive, type Machine, type Run, type Work } from "./protocol.ts";
 import { band, compact, lives, type View } from "./view.ts";
+import { visibleWidth } from "@earendil-works/pi-tui";
 
 export type HudMode = (typeof HUDS)[number];
 
@@ -21,6 +22,8 @@ const RECENT = 60;
 const AFAR = /\boms-v2\s+(on|attach)\s/;
 /** New sizes often come in rows. */
 const RESIZE_MS = 100;
+/** A one-line request narrower than this, such as "go on", keeps the goal before it. */
+const REPLY = 16;
 
 /** The pane outlives /new and /reload, for which Pi builds the extension anew. */
 const PANES = Symbol.for("oms-v2.pane");
@@ -31,6 +34,8 @@ export interface HudHost {
 	/** This session's runs, newest last. */
 	runs(): Run[];
 	accounts(): string[];
+	/** Paid accounts the user agreed to, with how long. */
+	approvals(): string[];
 }
 
 export class Hud {
@@ -203,6 +208,10 @@ export class Hud {
 			lives(work) || work.seen_at > (work.progress.state === "ended" && work.progress.code === 0 ? now - RECENT : this.asked);
 		this.view.elsewhere = { work: this.afar.work.filter(told), machines: this.afar.machines };
 		this.view.using = this.host.accounts();
+		this.view.paid = this.host.approvals();
+		// A run that succeeded after the last tool counts as the last thing done.
+		const won = this.view.runs.filter((run) => run.status === "succeeded" && (run.finished_at ?? 0) > (this.view.done?.at ?? 0)).at(0);
+		if (won?.finished_at) this.view.done = { text: `${won.action} ${won.provider ?? ""}`.trim(), at: won.finished_at };
 		const used = this.ctx?.getContextUsage();
 		this.view.context = used && { percent: used.percent, window: used.contextWindow };
 		return this.view;
@@ -330,7 +339,8 @@ export class Hud {
 		const sent = new Set<string>();
 		pi.on("before_agent_start", (event) => {
 			if (event.messageType !== "custom") {
-				this.view.objective = event.prompt;
+				const reply = !event.prompt.includes("\n") && visibleWidth(event.prompt.trim()) < REPLY;
+				if (!reply || !this.view.objective) this.view.objective = event.prompt;
 				this.asked = Date.now() / 1000;
 			}
 			doing("thinking");
@@ -344,6 +354,8 @@ export class Hud {
 			doing(tools.get(event.toolCallId));
 		});
 		pi.on("tool_execution_end", (event) => {
+			const what = tools.get(event.toolCallId);
+			if (what && !event.isError) this.view.done = { text: what, at: Date.now() / 1000 };
 			tools.delete(event.toolCallId);
 			doing([...tools.values()].at(-1) ?? "thinking");
 			if (!["read", "grep", "find", "ls"].includes(event.toolName)) this.touched();

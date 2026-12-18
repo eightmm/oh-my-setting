@@ -5,7 +5,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
 import { changes } from "./changes.ts";
-import { Consent } from "./consent.ts";
+import { type Approval, Consent } from "./consent.ts";
 import { Core, type CoreError, type CoreOptions } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
@@ -43,7 +43,10 @@ interface Kept {
 const KEPT = Symbol.for("oms-v2.kept");
 /** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
 const CHOSEN = Symbol.for("oms-v2.chosen");
-const shelf = globalThis as { [KEPT]?: Kept; [CHOSEN]?: { advisor: Mode; hud?: HudMode; accounts?: Record<string, string>; paid?: Set<string> } };
+const shelf = globalThis as {
+	[KEPT]?: Kept;
+	[CHOSEN]?: { advisor: Mode; hud?: HudMode; accounts?: Record<string, string>; approvals?: Map<string, Approval>; paid?: unknown };
+};
 
 const ADVISOR: Record<Mode, string> = {
 	off: "no reviews.",
@@ -78,7 +81,12 @@ export default function oms(pi: ExtensionAPI): void {
 	const chosen = (shelf[CHOSEN] ??= { advisor: "off" });
 	/** The account to use instead of a provider's own login. */
 	const accounts = (chosen.accounts ??= {});
-	const consent = new Consent((chosen.paid ??= new Set()));
+	// What an older version kept counts for nothing: it would ask again.
+	delete chosen.paid;
+	const consent = new Consent((chosen.approvals ??= new Map()), {
+		session: () => context?.sessionManager.getSessionId(),
+		minutes: () => core.approval(),
+	});
 	pi.on("input", (event) => {
 		if (event.source !== "extension") consent.heard();
 	});
@@ -122,7 +130,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	guard(pi, core);
 	const hud = new Hud(
-		{ core, runs: () => [...ended.values(), ...live.values()].filter(ours), accounts: () => Object.values(accounts) },
+		{ core, runs: () => [...ended.values(), ...live.values()].filter(ours), accounts: () => Object.values(accounts), approvals: () => consent.describe() },
 		chosen.hud ?? "auto",
 	);
 	hud.listen(pi);
@@ -288,27 +296,23 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_delegate",
 		label: "OMS agent",
 		description:
-			"Run another coding agent (codex, claude, agy, kiro, pi) on one bounded task and get its report. " +
-			"ask: second opinion. delegate: subtask. review: check the uncommitted diff, or all changes since base. verify: test a claim. " +
-			"It sees only the task text and the working directory. Call it several times for parallel work.",
-		promptSnippet: "Get another model's review, opinion or parallel work",
-		promptGuidelines: [
-			"Use oms_delegate only when an independent view or parallel work is worth its cost; do small tasks yourself.",
-			"Treat oms_delegate reports as claims to check. A write run returns a patch; apply it only if you agree.",
-		],
+			"Another coding agent (codex, claude, agy, kiro, pi) does one bounded task and reports. " +
+			"ask: an opinion. delegate: a subtask. review: the uncommitted diff, or changes since base. verify: test a claim. " +
+			"It sees only the task and the working directory. Several calls run in parallel.",
+		promptGuidelines: ["Use oms_delegate only when an independent view or parallel work is worth its cost, not for small tasks; its reports are claims to check."],
 		parameters: Type.Object({
 			action: choice(ACTIONS),
-			task: Type.String({ description: "Goal, relevant paths, constraints and what to report" }),
+			task: Type.String({ description: "Goal, paths, constraints, what to report" }),
 			provider: Type.Optional(
-				Type.String({ description: "Or an account from oms_status; a metered one only if the user wants it, who is then asked to confirm. Omit to let OMS choose" }),
+				Type.String({ description: "Omit to let OMS choose. A paid account only if the user asked" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
-			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy and return a patch" })),
+			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy; returns a patch to apply only if you agree" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now; the result arrives as a message" })),
-			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on. If it still works, it gets the task now where its CLI can take it, else when it ends" })),
-			base: Type.Optional(Type.String({ description: "review: commit or branch to compare with, or A..B" })),
+			continue_run: Type.Optional(Type.String({ description: "Run id to follow up on" })),
+			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B to compare with" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 		}),
 		executionMode: "parallel",
@@ -364,18 +368,18 @@ export default function oms(pi: ExtensionAPI): void {
 		},
 	});
 
-	status(pi, { core, owner });
+	status(pi, { core, owner, paid: consent });
 
 	pi.registerTool({
 		name: "oms_result",
 		label: "OMS result",
-		description: "Read the full report, transcript or patch path of an agent or background command, and optionally record what you decided about it.",
+		description: "Full report, transcript or patch path of an agent or background command; can record your verdict.",
 		parameters: Type.Object({
 			id: Type.String(),
-			transcript: Type.Optional(Type.Boolean({ description: "What it printed, also while it runs: the end, or a part from offset" })),
-			offset: Type.Optional(Type.Number({ minimum: 0, description: "Where to go on; 0 is the beginning" })),
+			transcript: Type.Optional(Type.Boolean({ description: "Its output so far, or from offset" })),
+			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
-			check_workspace: Type.Optional(Type.Boolean({ description: "Compare the current Git state to a recorded verification job" })),
+			check_workspace: Type.Optional(Type.Boolean({ description: "Compare Git now with a recorded verification job" })),
 		}),
 		async execute(_id, { id, transcript, offset, verdict, check_workspace }) {
 			if (verdict) await core.call("agent.verdict", { id, verdict });
@@ -478,9 +482,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, hud auto|compact|minimal|sidebar|off, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "use", "advisor now", ...HUDS.map((m) => `hud ${m}`), ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -490,6 +494,8 @@ export default function oms(pi: ExtensionAPI): void {
 					await core.call("agent.cancel", { id: value });
 				} else if (verb === "use" && value) {
 					await use(ctx, value);
+				} else if (verb === "paid") {
+					paidCommand(ctx, value, args.trim().split(/\s+/)[2]);
 				} else if (verb === "hud" && HUDS.includes(value as HudMode)) {
 					const note = await hud.set(ctx, (chosen.hud = value as HudMode));
 					if (note) ctx.ui.notify(note, "info");
@@ -506,13 +512,25 @@ export default function oms(pi: ExtensionAPI): void {
 					if (TABS.includes(tab as Tab)) {
 						await open(ctx, tab as Tab);
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
 			}
 		},
 	});
+
+	/** `/oms paid` shows what the user agreed to pay for, `/oms paid off [account]` withdraws it. */
+	function paidCommand(ctx: ExtensionContext, verb?: string, account?: string): void {
+		if (verb === "off") {
+			const gone = consent.revoke(account);
+			hud.paint();
+			ctx.ui.notify(gone.length ? `Withdrawn: ${gone.join(", ")}. OMS asks again before a paid run; runs already started go on.` : "Nothing to withdraw.", "info");
+			return;
+		}
+		const held = consent.describe();
+		ctx.ui.notify(held.length ? `You agreed to pay for every run on ${held.join("; ")}. /oms paid off withdraws it.` : "No paid account is approved; OMS asks before each paid run.", "info");
+	}
 
 	pi.registerShortcut("alt+a", {
 		description: "Open the OMS Agent Hub",
@@ -521,6 +539,8 @@ export default function oms(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		context = ctx;
+		const gone = consent.arrive();
+		if (gone.length) ctx.ui.notify(`Your yes to pay for every run on ${gone.join(", ")} stayed with the earlier session; OMS asks again here.`, "warning");
 		if (ctx.mode === "tui") void core.hud().then((mode) => {
 			if (context !== ctx) return;
 			hud.mode = chosen.hud ??= mode;

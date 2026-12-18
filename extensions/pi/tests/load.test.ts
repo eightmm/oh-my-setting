@@ -132,8 +132,12 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
 		const ours = ["oms_delegate", "oms_status", "oms_result", "oms_cancel", "oms_handoff", "oms_changes"];
 		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ours);
+		// What OMS adds to every request of the main model may not grow unnoticed; see docs/evaluation.md.
+		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => t.function.name.startsWith("oms_")));
+		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
+		assert.ok(schemas.length + rules.join("\n").length <= 4_900, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		const answers = requests[1].messages.filter((m: { role: string }) => m.role === "tool");
-		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+[^]*user declined to pay for codex-api/);
+		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+[^]*Nobody answered whether to pay for codex-api/);
 		assert.equal(r.calls().length, 2);
 	} finally {
 		delete process.env.HOME_KEY;

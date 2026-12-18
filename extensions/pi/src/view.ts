@@ -20,9 +20,14 @@ export interface View {
 	context?: { percent: number | null; window: number };
 	/** Seconds since the epoch. */
 	since: number;
+	/** The user's request; the HUD shows its first line. */
 	objective?: string;
 	/** What the main agent does now, and since when. */
 	doing?: { text: string; at: number };
+	/** The last tool call or run that succeeded, and when it ended. */
+	done?: { text: string; at: number };
+	/** Accounts the user agreed to pay every run on, with how long. */
+	paid?: string[];
 	providers?: Provider[];
 	/** Accounts the user switched to. */
 	using: string[];
@@ -187,6 +192,18 @@ function away(work: Work, machines: Machine[], theme: Paint, now: number): strin
 	return [theme.fg(color, icon), middle(flat(work.machine), 16), what, ...tail].filter(Boolean).join(" ");
 }
 
+/**
+ * The goal in a few words: what a "Goal:" line says, as a handoff brief has
+ * one, or else the first sentence of the first line, without Markdown marks.
+ */
+export function goal(text: string): string {
+	const lines = clean(text).split("\n").map((line) => line.trim()).filter(Boolean);
+	const named = lines.slice(0, 40).find((line) => /^goal:\s*\S/i.test(line));
+	const first = (named?.replace(/^goal:\s*/i, "") ?? lines[0] ?? "").replace(/^(#+|>|[-*+]|\d+[.)])\s+/, "").replace(/\*\*|__|`/g, "");
+	const sentence = /^.+?[.!?。](?=\s|$)/u.exec(first)?.[0] ?? first;
+	return flat(sentence.length >= 12 ? sentence : first);
+}
+
 const note = (run: Run): string => clean((isLive(run) ? run.activity : run.exit_code ? "" : run.error?.kind) ?? "").split("\n", 1)[0] ?? "";
 
 /** Puts parts side by side as long as they fit, and counts those that found no line. */
@@ -234,22 +251,28 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	if (!view.providers) limits = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];
 	else if (limits.length) limits[0] = `${theme.fg("muted", "left")} ${limits[0]}`;
 	const changes = [work(view.git, theme).join(" "), hosted(view.hosted, theme).join(" ")].filter(Boolean).join(GAP);
+	const paid = view.paid?.length ? theme.fg("warning", `$ ${flat(view.paid.join(", "))}`) : "";
 	let lines: string[];
 	if (minimal || narrow) {
 		const live = view.runs.filter(isLive).length + afar.filter(lives).length;
 		const busy = live > 2 || (minimal && live) ? [theme.fg("accent", `● ${live} running`)] : minimal ? [] : running;
-		const first = [...alerts, ...busy, changes];
+		const first = [...alerts, paid, ...busy, changes];
 		lines = minimal ? flow([...first, ...limits], width, 1) : [...flow(first, width, 1), ...flow(limits, width, 1)];
 	} else {
 		const most = alerts.length ? 1 : 2;
-		lines = [...alerts.slice(0, 1), ...flow([changes, ...running], width, most), ...flow(limits, width, 4 - most - alerts.slice(0, 1).length)];
+		// The goal and what happens now, one line, while there is a request.
+		const aim = view.objective
+			? [`${theme.fg("accent", "▸")} ${goal(view.objective)}${view.doing ? theme.fg("muted", ` · ${flat(view.doing.text)}`) : ""}`]
+			: [];
+		const room = 4 - most - alerts.slice(0, 1).length - aim.length;
+		lines = [...alerts.slice(0, 1), ...aim, ...flow([paid, changes, ...running], width, most), ...flow(limits, width, room)];
 	}
 	return lines.map((line) => truncateToWidth(line, width));
 }
 
 /** The parts of the pane, by name; one with nothing to say is empty. */
 function sections(view: View, theme: Paint, inner: number, now: number) {
-	const all = { where: [] as string[], needs: [] as string[], remote: [] as string[], main: [] as string[], plans: [] as string[], now: [] as string[], agents: [] as string[] };
+	const all = { where: [] as string[], needs: [] as string[], now: [] as string[], remote: [] as string[], main: [] as string[], plans: [] as string[], agents: [] as string[] };
 	let out = all.where;
 	const title = (text: string, extra = "") => out.push(`${theme.fg("accent", theme.bold(text))}${theme.fg("muted", extra)}`);
 	const wrap = (text: string, max: number) => {
@@ -279,6 +302,7 @@ function sections(view: View, theme: Paint, inner: number, now: number) {
 	title("main", ` ${span(now - view.since)}`);
 	if (view.model) out.push(`${middle(flat(view.model), inner - 8)}${view.effort ? theme.fg("muted", ` ${view.effort}`) : ""}`);
 	if (view.billing) wrap(theme.fg(view.billing.ok ? "muted" : "error", view.billing.text), 2);
+	if (view.paid?.length) wrap(theme.fg("warning", `pays for ${flat(view.paid.join(", "))}; /oms paid off`), 2);
 	if (view.context) out.push(context(view));
 
 	out = all.plans;
@@ -298,10 +322,17 @@ function sections(view: View, theme: Paint, inner: number, now: number) {
 	}
 
 	out = all.now;
-	if (view.objective || view.doing) {
+	const alive = view.runs.filter(isLive);
+	const queued = alive.filter((run) => run.status === "queued").length;
+	const counts = [alive.length - queued && `${alive.length - queued} running`, queued && `${queued} waiting for a slot`].filter(Boolean).join(" · ");
+	if (view.objective || view.doing || view.done || counts) {
 		title("now", view.doing ? ` ${span(now - view.doing.at)}` : "");
-		if (view.objective) wrap(flat(view.objective), 3);
-		if (view.doing) wrap(theme.fg("muted", flat(view.doing.text)), 2);
+		const row = (label: string, text: string, color?: "muted" | "dim") =>
+			out.push(truncateToWidth(`${theme.fg("accent", label.padEnd(5))} ${color ? theme.fg(color, text) : text}`, inner, "…"));
+		if (view.objective) row("goal", goal(view.objective));
+		if (view.doing) row("doing", flat(view.doing.text), "muted");
+		if (view.done) row("done", `${flat(view.done.text)} ${span(now - view.done.at)} ago`, "dim");
+		if (counts) row("runs", counts);
 	}
 
 	out = all.agents;

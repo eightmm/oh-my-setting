@@ -36,6 +36,8 @@ interface Connection {
 	policy: MainPolicy;
 	hud: HudMode;
 	bash: boolean;
+	/** Minutes a yes to every paid run on an account holds; 0 is the whole session. */
+	approval: number;
 }
 
 /** What applies while no core has answered. */
@@ -94,8 +96,9 @@ export class Core {
 	hud = (): Promise<HudMode> => this.setting("hud", "auto");
 	/** Whether Pi's `bash` may be extended. Not while that is unknown. */
 	bash = (): Promise<boolean> => this.setting("bash", false);
+	approval = (): Promise<number> => this.setting("approval", 0);
 
-	private async setting<K extends "policy" | "hud" | "bash">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
+	private async setting<K extends "policy" | "hud" | "bash" | "approval">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
 		try {
 			this.connecting ??= this.connect();
 			return (await this.connecting)[key];
@@ -166,7 +169,7 @@ export class Core {
 		);
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
-		const connection: Connection = { child, pending, ended, policy: STRICT, hud: "auto", bash: false };
+		const connection: Connection = { child, pending, ended, policy: STRICT, hud: "auto", bash: false, approval: 0 };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
 			client: "oms-v2-pi",
@@ -179,8 +182,9 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered, hud, bash, protocol_version } = reply as {
+			const { main_policy, recovered, hud, bash, protocol_version, paid_approval_minutes } = reply as {
 				main_policy?: MainPolicy;
+				paid_approval_minutes?: number;
 				recovered?: number;
 				hud?: HudMode;
 				bash?: boolean;
@@ -190,6 +194,7 @@ export class Core {
 			connection.policy = main_policy ?? STRICT;
 			connection.hud = hud ?? "auto";
 			connection.bash = bash ?? false;
+			connection.approval = paid_approval_minutes ?? 0;
 			this.problem = undefined;
 			if (recovered) this.options.onRecovered(recovered);
 		} catch (error) {

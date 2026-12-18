@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
 import { elsewhere } from "../src/status.ts";
-import { band, column, compact, hosted, middle, NARROW, type Paint, quota, span, type View, work } from "../src/view.ts";
+import { band, column, compact, goal, hosted, middle, NARROW, type Paint, quota, span, type View, work } from "../src/view.ts";
 
 const now = 1_800_000_000;
 const theme: Paint = { fg: (_c, t) => t, bold: (t) => t };
@@ -261,7 +261,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.match(low.join("\n"), /needs you/, "what needs the user comes before the plans");
 	const tall = column(view, theme, 38, 200, now).join("\n");
 	assert.doesNotMatch(tall, /shows the rest/);
-	assert.match(tall, /left of each plan[^]*now[^]*agents 4 running/);
+	assert.match(tall, /needs you[^]*now[^]*left of each plan[^]*agents 4 running/);
 	// Not more than eight agents, and without a repository or runs the column is short.
 	assert.equal(column({ ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) }, theme, 38, 200, now).join("\n").match(/● /g)?.length, 8);
 	assert.doesNotMatch(column({ ...view, elsewhere: undefined, runs: [], objective: undefined, doing: undefined }, theme, 38, 200, now).join("\n"), /agents|now/);
@@ -282,6 +282,38 @@ test("above Pi the parts stand side by side, each in its place and within the si
 	assert.match(band(view, theme, 140, 20, now)[0] ?? "", /left of each plan +now/);
 	assert.match(band(view, theme, 80, 9, now)[0] ?? "", /agents/);
 	assert.deepEqual(band(view, theme, 60, 20, now), column(view, theme, 60, 20, now));
+});
+
+test("a long request shows as a short goal, with what happens now, and nothing made up", () => {
+	const spec = "You implement one part of the hardening round. Read the code first.\n\n## Tasks\n1. Measure the context.\n".repeat(20);
+	assert.equal(goal(spec), "You implement one part of the hardening round.");
+	assert.equal(goal("# 컨텍스트 줄이기\n\n긴 설명…"), "컨텍스트 줄이기");
+	assert.equal(goal("Go on with this work. An earlier session handed it over.\n\nGoal: ship the HUD\n\nNext: test"), "ship the HUD");
+	assert.equal(goal("- **fix** the `parser` in src/a.ts"), "fix the parser in src/a.ts");
+	const korean = "현재 전체 프로젝트 상태를 정리하고 테스트를 모두 통과시키는 것이 목표입니다. 자세한 내용은 아래와 같습니다.\n".repeat(30);
+	const view: View = {
+		...heavy(),
+		objective: korean,
+		doing: { text: "bash cargo test --workspace", at: now - 4 },
+		done: { text: "edit src/view.ts", at: now - 90 },
+		runs: [run(1), run(2, { status: "queued", started_at: null })],
+	};
+	for (const width of [60, 80, 120, 200]) {
+		const side = column(view, theme, width, 200, now);
+		for (const line of [...side, ...compact(view, theme, width, now), ...band(view, theme, width, 30, now)]) {
+			assert.ok(visibleWidth(line) <= width, `${width}: ${JSON.stringify(line)}`);
+		}
+		const text = side.join("\n");
+		assert.match(text, /now 4s\n goal +현재 전체 프로젝트[^\n]*\n doing bash cargo test[^\n]*\n done +edit src\/view\.ts 1m ago\n runs +1 running · 1 waiting for a slot/);
+		assert.doesNotMatch(text, /자세한 내용은/, "only the first sentence");
+		assert.doesNotMatch(text, /%[^ ]* done|progress/i);
+	}
+	const paid = { ...view, paid: ["codex-api for 25m"] };
+	assert.match(compact(paid, theme, 120, now).join("\n"), /\$ codex-api for 25m/);
+	assert.match(column(paid, theme, 60, 200, now).join("\n"), /pays for codex-api for 25m; \/oms paid off/);
+	// Above the editor on a wide screen: the goal and what happens now on one line.
+	assert.match(compact(view, theme, 120, now).join("\n"), /▸ 현재 전체 프로젝트[^\n]* · bash cargo test/);
+	assert.ok(compact(view, theme, 120, now).length <= 4);
 });
 
 test("middle cuts the middle and keeps both ends within the width", () => {
@@ -327,7 +359,7 @@ test("work on another computer shows its last known state, and never a guess", (
 		[job("", { slurm: null, command: "make", progress: { state: "lost" } }), machine(), "✗ lab make lost 9m"],
 	];
 	for (const [work, at, want] of cases) {
-		const view = { ...heavy(), runs: [], attention: [], git: null, hosted: null, providers: [], elsewhere: { work: [work], machines: [at] } };
+		const view = { ...heavy(), objective: undefined, runs: [], attention: [], git: null, hosted: null, providers: [], elsewhere: { work: [work], machines: [at] } };
 		assert.equal(compact(view, theme, 100, now).join("\n"), want);
 		assert.match(column(view, theme, 70, 60, now).join("\n"), new RegExp(`on other computers\n ${want.replace(/[()]/g, "\\$&")}`));
 	}
