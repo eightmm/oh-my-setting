@@ -220,6 +220,14 @@ agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbo
 exists, but Google ranks it beside Neon, not above it, both draw on the same
 quota, and it has no `xhigh`. Name it if you want it.
 
+agy's own `3p` allowance also covers its Claude models (Opus, Sonnet), with
+buckets apart from Gemini's. Automatic choice takes Gemini first; once Gemini's
+group is at 95% used or more and `3p` has room, agy's Claude model stands in
+(Opus for deep work, otherwise Sonnet, at the catalog's default effort), and the
+run's route says why. For reviews these count as Anthropic, so a Claude main
+model ranks them below another vendor. Argon and the orchestrators stay out of
+automatic choice. Naming a model still works as before.
+
 agy's allowance and login are its own entitlement. `agy usage --json` names
 groups of models (Gemini; Claude and GPT) with a weekly and a five-hour limit and
 says no tier, so OMS shows the plan as "tier not reported" and never as Ultra or
