@@ -1,6 +1,6 @@
 // The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 export const RUN_STATUSES = [
 	"queued",
@@ -20,12 +20,42 @@ const LIVE: readonly RunStatus[] = ["queued", "waiting", "starting", "running", 
 export const DELIVERIES = ["queued", "in_prompt", "sent", "acknowledged", "rejected", "unsupported"] as const;
 export type Delivery = (typeof DELIVERIES)[number];
 export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
+/** `job` is a shell command in the background, `remote` one on another computer; no agent does either. */
+export const RUN_ACTIONS = [...ACTIONS, "job", "remote"] as const;
 export const PROFILES = ["fast", "balanced", "deep"] as const;
 export const VERDICTS = ["accepted", "partially_accepted", "rejected", "superseded"] as const;
 export type Verdict = (typeof VERDICTS)[number];
 /** What `oms_agents` does: start one of `ACTIONS`, or read or stop a run. */
 export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 
+export const CHECK_KINDS = ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"] as const;
+export const CHECK_SCOPES = ["affected", "full"] as const;
+export const RESULT_STATES = ["passed", "failed", "blocked", "inconclusive", "stale"] as const;
+/** A check named by one of the project's files, with the last result of the job that ran it. */
+export interface Check {
+	command: string;
+	dir: string;
+	kind: (typeof CHECK_KINDS)[number] | null;
+	scope: (typeof CHECK_SCOPES)[number] | null;
+	declared: boolean;
+	sources: string[];
+	last_seconds: number | null;
+	last: {
+		state: (typeof RESULT_STATES)[number];
+		run: string;
+		command: string;
+		cwd: string;
+		commit: string | null;
+		tree: string | null;
+		machine: string | null;
+		started_at: number | null;
+		finished_at: number | null;
+		exit_code: number | null;
+		summary: string;
+		log: string | null;
+		environment: string[];
+	} | null;
+}
 export const SCOPES = ["user", "machine", "project", "task", "experiment"] as const;
 export const KINDS = ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"] as const;
 export const SOURCES = ["explicit_user_instruction", "user_confirmed", "inferred"] as const;
@@ -63,8 +93,7 @@ export interface Paid {
 
 export interface Run {
 	id: string;
-	/** `job` is a shell command in the background; no agent does it. */
-	action: (typeof ACTIONS)[number] | "job";
+	action: (typeof RUN_ACTIONS)[number];
 	mode: "read_only" | "write";
 	task: string;
 	cwd: string;
@@ -104,13 +133,17 @@ export interface Run {
 	exit_code: number | null;
 	log: string | null;
 	workspace_observation?: {
-		before: { tree: string; omitted: number } | null;
-		after: { tree: string; omitted: number } | null;
+		before: { tree: string; omitted: number; head?: string } | null;
+		after: { tree: string; omitted: number; head?: string } | null;
+		machine?: string;
+		environment?: string[];
 	};
 	/** What the caller added while it was queued or at work, and how far each got; absent from a core built before they were added, which Pi can keep over /reload. */
 	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
 	/** The `seq` of the last entry of its event log; absent from a core built before the log. */
 	seq?: number;
+	/** Of a `remote` run: what was last learned there. */
+	remote?: Work;
 }
 
 export const EVENT_KINDS = ["status", "activity", "instruction", "recovered", "truncated"] as const;
@@ -400,6 +433,8 @@ export interface Methods {
 	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
+	/** The checks the project's files name, none run; `text` frames them for the model. */
+	"verify.discover": [{ cwd: string }, { checks: Check[]; skipped: string[]; text: string }];
 }
 
 export type Notice =

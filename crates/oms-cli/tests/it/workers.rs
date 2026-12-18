@@ -107,7 +107,7 @@ fn every_method_and_notification_keeps_its_contract() {
     for (method, params) in [
         (
             "initialize",
-            json!({"protocol_version": 4, "client": "test"}),
+            json!({"protocol_version": 5, "client": "test"}),
         ),
         ("providers.list", json!({})),
         ("route.resolve", task),
@@ -146,17 +146,63 @@ fn every_method_and_notification_keeps_its_contract() {
         }
     }
     let hello = c
-        .call("initialize", json!({"protocol_version": 4}))
+        .call("initialize", json!({"protocol_version": 5}))
         .unwrap();
     assert_eq!(names(&hello["methods"]), keys(&contract["methods"]));
     for (method, fields) in contract["notifications"].as_object().unwrap() {
         let notice = c.until(|n| n["method"] == **method);
         assert_eq!(keys(&notice["params"]), names(fields), "{method}");
     }
+    // A check the project names, and its last result: passed on these files, stale on others.
+    fs::write(rig.repo.join("Makefile"), "check:\n\texit 0\n").unwrap();
     let job = json!({"command": "true", "cwd": cwd, "env": {}});
     let job = c.call("job.start", job).unwrap();
     assert_eq!(keys(&job), names(&contract["methods"]["job.start"]));
     assert_eq!(keys(&job["run"]), names(&contract["run"]));
+    let job = json!({"command": "make check", "cwd": cwd, "env": {}, "record_workspace": true});
+    let job = c.call("job.start", job).unwrap();
+    let ended = c.wait(job["run"]["id"].as_str().unwrap());
+    assert_eq!(ended["status"], "succeeded", "{ended}");
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    assert_eq!(keys(&found), names(&contract["methods"]["verify.discover"]));
+    let check = &found["checks"][0];
+    assert_eq!(keys(check), names(&contract["verify_check"]));
+    assert_eq!(keys(&check["last"]), names(&contract["verify_result"]));
+    let last = &check["last"];
+    assert_eq!(
+        (
+            check["command"].as_str(),
+            check["scope"].as_str(),
+            last["state"].as_str()
+        ),
+        (Some("make check"), Some("full"), Some("passed")),
+        "{found}"
+    );
+    assert!(
+        check["last_seconds"].is_i64() && last["tree"].is_string() && last["machine"].is_string(),
+        "{found}"
+    );
+    assert_eq!(
+        last["environment"][0],
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+    );
+    // A slow machine may already count a second or two.
+    let line = found["text"].as_str().unwrap().lines().last().unwrap();
+    assert!(
+        line.starts_with("  `make check`  [full; Makefile:1; last run passed "),
+        "{found}"
+    );
+    assert!(line.contains("s ago on these files; takes 0m0"), "{found}");
+    fs::write(rig.repo.join("Makefile"), "check:\n\texit 1\n").unwrap();
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    assert_eq!(found["checks"][0]["last"]["state"], "stale", "{found}");
+    // The same command run as a job elsewhere, later, is not this project's result.
+    let home = rig.home.display().to_string();
+    let elsewhere = json!({"command": "make check", "cwd": home, "env": {}});
+    let elsewhere = c.call("job.start", elsewhere).unwrap();
+    c.wait(elsewhere["run"]["id"].as_str().unwrap());
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    assert_eq!(found["checks"][0]["last"]["run"], ended["id"], "{found}");
     let error = c.call("agent.get", json!({"id": "nope"})).unwrap_err();
     assert_eq!(keys(&error), names(&contract["error"]));
     c.call("shutdown", json!({})).unwrap();
@@ -215,7 +261,7 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
         .call("initialize", json!({"protocol_version": 1}))
         .unwrap_err();
     assert!(old["message"].as_str().unwrap().contains("/reload"));
-    c.call("initialize", json!({"protocol_version": 4}))
+    c.call("initialize", json!({"protocol_version": 5}))
         .unwrap();
     c.send_line("{not json");
     assert_eq!(c.reply(Value::Null)["error"]["code"], -32700);
@@ -1176,18 +1222,15 @@ fn a_run_takes_only_so_many_instructions_each_once_and_from_its_session() {
 
 /// Tries until the worker has read the earlier ones; a burst can outrun its pipe.
 fn delivered(mut try_it: impl FnMut() -> Result<Value, Value>) {
-    for _ in 0..200 {
+    eventually("accepted", || {
         let reply = try_it().unwrap();
-        if reply["delivery"] != "rejected" {
-            return;
-        }
+        let rejected = reply["delivery"] == "rejected";
         assert!(
-            reply["why"].as_str().unwrap().contains("not read"),
+            !rejected || reply["why"].as_str().unwrap().contains("not read"),
             "{reply}"
         );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("never accepted");
+        !rejected
+    });
 }
 
 #[test]
@@ -1425,7 +1468,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     fs::write(rig.repo.join(format!(".git/worktrees/{id}/index.lock")), "").unwrap();
     let mut c = rig.serve_raw();
     let hello = c
-        .call("initialize", json!({"protocol_version": 4}))
+        .call("initialize", json!({"protocol_version": 5}))
         .unwrap();
     assert_eq!(hello["recovered"], 1);
     let get = |c: &mut Client| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
@@ -1443,7 +1486,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
 
     // The next one is told to end while it works, and finishes first.
     let mut c = rig.serve_raw();
-    c.call("initialize", json!({"protocol_version": 4}))
+    c.call("initialize", json!({"protocol_version": 5}))
         .unwrap();
     drop(c.stdin.take());
     std::thread::sleep(Duration::from_millis(500));

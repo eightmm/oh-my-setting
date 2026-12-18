@@ -34,7 +34,7 @@ parameters, so that every provider's models can fill them in.
 | Tool | Actions | Declared |
 |---|---|---|
 | `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
-| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `models`, `context`; `revoke_paid` | always |
+| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `recap`, `checks`, `models`, `context`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
@@ -113,7 +113,8 @@ written, never of one that failed, so a reader of `agent.list` sees when there i
 more and asks `agent.events` only then. Past 256 KB activity and instructions are
 left out after a `truncated` entry; status and recovery have 64 KB more, and
 `agent.events` reads the whole file, which that bounds. Only the core that owns a
-run writes to its log, or the one that recovers it. A recovery logs only what the
+run writes to its log, or the one that recovers it; a command on another computer
+is the exception below, so the log is locked while an entry is added. A recovery logs only what the
 log does not say yet, so one that dies before it saves the record and runs again
 adds nothing twice.
 
@@ -239,6 +240,71 @@ estimates of characters/4.
 
 The end of a background command's output that `oms_agents` `result` shows goes through `output.digest`
 like foreground output; a read from an offset is word for word.
+
+## Checks
+
+`oms_status` with `about: "checks"` lists the checks a project defines and the last result
+of each, and runs none of them: the model picks what to run, as a background job with
+`record_workspace`. The core's `verify.discover` reads, from Git's tracked and new files up to
+three directories deep (outside Git, the directory itself, `.github/workflows`, `scripts` and
+`tests`), the project's own procedures first:
+
+1. `AGENTS.md`, `PROJECT.md` and project skills (`.pi/skills/*/SKILL.md`,
+   `.claude/skills/*/SKILL.md`, `.agents/skills/*/SKILL.md`): commands in backticks or code
+   blocks;
+2. each command of a GitHub workflow's `run:` steps, in the step's `working-directory` and
+   after a plain `cd`, a `\` continuation joined;
+3. the top `README`'s commands;
+4. executable files directly in a `scripts` directory named like a check, and any in a
+   `tests` directory; Makefile targets and justfile recipes, `package.json` scripts (with the
+   runner its lock file names) and `pyproject.toml` tools named like a check; benchmarks OMS
+   recorded for the project;
+5. what manifests imply: `cargo fmt --check`, `cargo clippy`, `cargo test` (and `cargo bench`
+   with benchmarks) for each Cargo project, `cargo test -p NAME` for each member of its
+   workspace, `crates/*` patterns included; `pytest` where a file mentions it.
+
+A command from a workflow, instructions or a README counts only when it starts with a
+program that runs checks (`cargo`, `npm`, `pytest`, `make` with a target and so on) or with
+a project file that can run (or that `bash`/`sh` runs), and reads as a check by its own
+words; an instruction may instead say it must pass. So `npm install` before anything else,
+`make deploy` and a release script are not taken, nor prose naming a file or a usage line
+with `[...]` or `<...>`.
+
+Each check has a `kind` from whole words of its name, command or sentence, the narrower
+first: `benchmark`, `regression`, `integration`, `runtime`, `unit`, `build` or `static`;
+none for a gate (`check`, `verify`, `gate`) that runs several. Its `scope` is `affected`
+for one package of several or a command with `--affected` or `--changed`, `full` for a gate
+or what a sentence calls full or must pass, and otherwise unknown. `declared` says the
+project defines it rather than a manifest implying it; what the project defines wins
+whichever file came first. Each check names the `path:line` of up to eight mentions and
+where to run it. Its cost is measured, not estimated: `last_seconds` is how long the same
+command took when it last succeeded as a job in the same place.
+
+`last` is the verification result of the latest job that ran the same command in the same
+place, read from the job's own record: its run id, command and directory, the commit and
+the tree of the files as they were (changes included), the machine, start and end, exit
+code, summary and log, and the environment: the system and the versions of the known
+programs the command names, asked in its directory with its environment before it ran.
+The commit, tree, machine and environment are recorded only for a job with
+`record_workspace`. Its `state` is `passed`, `failed`, `blocked` (it could not start) or
+`inconclusive` (timed out, cancelled, or the files changed while it ran), and `stale` when
+the files now differ from those it ran on, or nobody recorded them: an earlier result is
+never shown as one of the current files.
+
+The files are text anyone may have written, so the commands are untrusted data, and the
+model is told so. Every source passes one gate: a command is one program with plain
+arguments (letters, digits and `_./:=@+,%-`), with no shell syntax (`;`, `&&`, `|`, `$`,
+quotes, redirections, globs, new lines), no inline code (`sh -c`, `node -e`, `python -c`,
+`eval`), no fetched package (`npx`, `npm exec`, `go run`), no `..`, and `bash`/`sh` only
+with a project script. Script, target and package names that go into a command, and every
+directory (a step's `working-directory`, a `cd`, a file's place), are checked the same way;
+a directory must be plain and inside the project. What fails is counted as not taken.
+Secrets are hidden with `scrub::redact`, control characters in paths, sources and reasons
+are made spaces, a command over 300 characters is skipped rather than cut, and a file behind
+a link is not followed. Results come only from jobs that ran inside the project. At most
+200 files are read and 60 checks listed, the project's own first; a file over 256 KiB or not
+UTF-8 and whatever was cut are listed as left out. `node_modules`, `fixtures`, `testdata`,
+`vendor`, `examples` and `target` are not searched.
 
 ## The HUD
 
@@ -388,6 +454,18 @@ What they do for you is in [machines.md](machines.md). `remote.rs` runs one scri
 through your `ssh`; there is no daemon and nothing to install on the other side. Each
 connection starts with words behind a random mark, so a login banner cannot pass for an
 answer, and each ends with a word that says how. Without that word nothing is concluded.
+Such a command is a run with the action `remote`, whose `cwd` names the project: `run.json` keeps what was last
+learned there under `remote`, and its log each change of status. Every process that
+looks writes it, and a later look can take an end back, as when Slurm requeues a job.
+No process here owns it, so no core takes it for the work of one that died; neither
+`agent.cancel`, an instruction nor a verdict reaches it, only `attach --stop` by the user,
+and `agent.wait` returns it at once as it was last seen. The
+records an older version kept in `remote/<id>.json` are taken over under the same id.
+The old file stays, so an older binary still attached to the job goes on; what it
+writes there later and newer is taken over again. A start in a later process removes
+it once its run holds it all and nothing wrote it for a week; forgetting the run removes
+it at once, and leaves a mark that keeps a look under way from writing it again. An older
+binary cannot attach to a job the new one started: it knows no file for it.
 A run is a directory there, made by whoever comes first: the start, or the first look for it, which then marks it as never
 started. So a start that arrives late cannot run twice. The command has a process group of its own and writes
 output and exit code to files; `on` follows those files.
@@ -400,9 +478,10 @@ look per machine (`cache.rs`).
 ## State
 
 `~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `events.jsonl`
-(appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay. `cache/` holds
-the last answers of GitHub, of clusters and of provider logins, `remote/` a record of each command started
-elsewhere (the last 200; none that still runs is dropped), `machines/` how the last
+(appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay, and
+apart from them the last 200 commands started elsewhere (none that still runs is dropped). `cache/` holds
+the last answers of GitHub, of clusters and of provider logins, `remote/` what a start or fetch
+there keeps meanwhile, `machines/` how the last
 connection to each went, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data; V1
 files are never read.
@@ -533,7 +612,7 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 4, since the extension uses methods that cores of protocol 3 lack), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 5, since the extension uses methods that cores of protocol 4 lack), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 
@@ -567,6 +646,7 @@ type `/reload` once they have finished.
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
+| `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `kind`, `scope`, `declared`, `sources`, `last_seconds` and its `last` result; what was `skipped` and why; `text` for the model |
 | `shutdown` | | cancels what runs, then exits |
 
 An error carries `kind`. If only the user's consent to pay is missing it also has

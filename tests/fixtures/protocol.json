@@ -1,5 +1,5 @@
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "methods": {
     "initialize": ["bash", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "notify", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["providers"],
@@ -34,6 +34,7 @@
     "memory.save": ["entry", "known"],
     "memory.forget": ["entry"],
     "bench.recent": ["text"],
+    "verify.discover": ["checks", "skipped", "text"],
     "shutdown": []
   },
   "notifications": {
@@ -85,8 +86,15 @@
   ],
   "deliveries": ["queued", "in_prompt", "sent", "acknowledged", "rejected", "unsupported"],
   "actions": ["ask", "delegate", "review", "verify"],
+  "run_actions": ["ask", "delegate", "review", "verify", "job", "remote"],
+  "remote_run": ["remote"],
   "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"],
   "memory_scopes": ["user", "machine", "project", "task", "experiment"],
   "memory_kinds": ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"],
-  "memory_sources": ["explicit_user_instruction", "user_confirmed", "inferred"]
+  "memory_sources": ["explicit_user_instruction", "user_confirmed", "inferred"],
+  "verify_check": ["command", "declared", "dir", "kind", "last", "last_seconds", "scope", "sources"],
+  "verify_result": ["command", "commit", "cwd", "environment", "exit_code", "finished_at", "log", "machine", "run", "started_at", "state", "summary", "tree"],
+  "check_kinds": ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"],
+  "check_scopes": ["affected", "full"],
+  "result_states": ["passed", "failed", "blocked", "inconclusive", "stale"]
 }

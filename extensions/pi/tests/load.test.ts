@@ -98,7 +98,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_750, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_780, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -509,8 +509,9 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		// Its own folder for long outputs goes with it.
 		assert.deepEqual(readdirSync(tmpdir()).filter((name) => name.startsWith(`oms-pi-${child.pid}-`)), []);
 	};
-	// What a worker that was killed left behind.
-	const left = join(tmpdir(), "oms-pi-2147483646-left");
+	// What a worker that was killed left behind: no process has a number above the
+	// kernel's limit, and this run's own number keeps another run of the suite apart.
+	const left = join(tmpdir(), `oms-pi-${2147483646 - process.pid}-left`);
 	mkdirSync(left, { recursive: true });
 	const names = (sent: Request) => sent.tools?.map((t: { function: { name: string } }) => t.function.name).sort() ?? [];
 	const answers = (sent: Request | undefined) => {
