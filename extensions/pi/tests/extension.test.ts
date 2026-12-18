@@ -965,18 +965,26 @@ run("the HUD shows a live run, keeps a failure until the next prompt and never s
 	await r.emit("thinking_level_select", {});
 	await r.emit("agent_settled", {});
 	await r.emit("user_bash", {});
-	assert.match(text(), /▸ 한글로 된 목표 🚀/);
+	assert.match(text(), /▸ request · 한글로 된 목표 🚀/);
 	await r.emit("before_agent_start", { prompt: `# 상태 정리\n\n${"긴 명세입니다. ".repeat(200)}`, messageType: "user" });
 	for (const reply of ["계속", "응", "go on.", "OK", "네 계속해줘", "yes, go ahead"]) {
 		await r.emit("before_agent_start", { prompt: reply, messageType: "user" });
-		assert.match(text(), /▸ 상태 정리 · thinking/, `${reply} keeps the goal`);
+		assert.match(text(), /▸ request · 상태 정리 · thinking/, `${reply} keeps the request`);
 	}
 	assert.doesNotMatch(text(), /긴 명세/);
-	// A short request is a new goal all the same.
+	// A short request is a new one all the same.
 	for (const request of ["fix the tests", "배포해줘"]) {
 		await r.emit("before_agent_start", { prompt: request, messageType: "user" });
-		assert.match(text(), new RegExp(`▸ ${request} · thinking`));
+		assert.match(text(), new RegExp(`▸ request · ${request} · thinking`));
 	}
+	// A goal stands above the request; its own turns and a reply that says to go on keep the request.
+	await r.tool("oms_goal", { action: "set", objective: "ship it", criteria: [{ text: "shipped" }] });
+	assert.match(text(), /^◆ goal · ship it · turn 0\/\d+ · active · req: 배포해줘 · thinking$/m);
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
+	await r.emit("before_agent_start", { prompt: "계속", messageType: "user" });
+	assert.match(text(), /^◆ goal · ship it · [^\n]* · req: 배포해줘 · thinking$/m);
+	await r.tool("oms_goal", { action: "clear" });
+	assert.doesNotMatch(text(), /goal/);
 	assert.equal(r.messages.length, before, "no HUD event sends a message or a prompt");
 	assert.ok(!r.notes.some((note) => note.startsWith("sent ")));
 	assert.deepEqual(r.calls().filter((c) => !c.startsWith("claude")), [], "and asks no model of its own");

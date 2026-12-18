@@ -427,10 +427,12 @@ UTF-8 and whatever was cut are listed as left out. `node_modules`, `fixtures`, `
 or the pane. It costs no model call and no extra provider call: limits come from the
 core's cache, Git is read after a tool, a turn or a run may have changed files
 and once a minute, and only running work redraws each second. Nothing of it
-enters the conversation. The goal is the first sentence of the request (or its
-`Goal:` line, as a handoff brief has); a reply that only says to go on ("계속", "yes",
-"go on" and a few more) keeps the one before, and any other request, however short, is
-the new goal; beside it stands what runs now as a program and its target (`ssh · lab`,
+enters the conversation. Two things stand apart: the goal (`◆ goal`), only while
+`oms_goal` has one, with its turns, state and last check kept at the end of the line;
+and the latest request (`▸ request`), its first sentence (or its `Goal:` line, as a
+handoff brief has). A reply that only says to go on ("계속", "yes", "go on" and a few
+more) keeps the request before, and any other request, however short, is the new one;
+beside it stands what runs now as a program and its target (`ssh · lab`,
 `edit · view.ts`), never the whole command. There is no progress figure, because nothing
 knows one.
 
@@ -438,12 +440,13 @@ The pane has three parts under one-word names: work (repository, branch, changes
 limits (one row per account: the limit that binds first, in plain words such as
 `Fable · week`), and now. Now starts with paid approvals and what needs you, which a low
 pane keeps. Then comes Pi's own agent, `main` and what it does or how long it has been
-idle, with the goal below; its model and effort are in Pi's footer. Under an `agents` line follow the runs it started: running ones first, then those
+idle, with the goal and the request below, the goal first (one line, the request shortened
+after `req:`, where the pane has no row to spare); its model and effort are in Pi's footer. Under an `agents` line follow the runs it started: running ones first, then those
 that ended in the last five minutes (dim when they went well). Each shows its provider, the
 model that answered (else the one chosen), its kind and its time; work on other computers
 follows. Rows that find no room are counted, with where to see them (`+3 more · /oms agents`). Above Pi the parts stand side by
 side in fixed shares of the width, beside Pi below each other. The lines above the input
-put the goal and what Pi does on one line and count the agents (`● agents 2 running`,
+put the goal, the request and what Pi does on one line and count the agents (`● agents 2 running`,
 `✓ 1 done`, `✗ 1 failed`). Who pays for Pi's model is shown only when it is not
 a known plan. Colour stands for state only, and a
 word goes with it: `low` at a tenth left, `used up` at none.

@@ -33,12 +33,18 @@ const AGAIN = /try again in ~?(\d+) ?min/i;
 const NAME = "oms_goal";
 const ACTIONS = ["set", "update", "tick", "clear", "status"] as const;
 
-/** The goal in a few words for the HUD: what it is, how far, how it stands. */
-export function describe(goal: Goal, note?: string): string {
-	const what = goal.objective.replace(/\s+/g, " ");
+/** How far the goal is and how it stands: turns, state, and its last check while none runs. */
+export function standing(goal: Goal, note?: string): string {
 	const state =
 		goal.state === "paused" && goal.until ? `paused until ${format.clock(goal.until)}` : goal.state === "active" && note ? note : goal.state;
-	return `${what.length > 60 ? `${what.slice(0, 59)}…` : what} · turn ${goal.turns}/${goal.max_turns} · ${state}`;
+	const last = note ? undefined : goal.checks.at(-1);
+	return [`turn ${goal.turns}/${goal.max_turns}`, state, last ? `check ${last.passed ? "passed" : "failed"}` : ""].filter(Boolean).join(" · ");
+}
+
+/** The goal in a few words: what it is, how far, how it stands. */
+export function describe(goal: Goal, note?: string): string {
+	const what = goal.objective.replace(/\s+/g, " ");
+	return `${what.length > 60 ? `${what.slice(0, 59)}…` : what} · ${standing(goal, note)}`;
 }
 
 /** All of it, for the model and the user. */
@@ -378,6 +384,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		tool,
 		declare,
 		line: (): string | undefined => (goal ? describe(goal, note) : unreadable),
+		/** For the HUD: the objective and how it stands apart, so that a short line keeps the standing. */
+		aim: (): { text: string; state?: string } | undefined =>
+			goal ? { text: goal.objective, state: standing(goal, note) } : unreadable ? { text: unreadable } : undefined,
 
 		/** For the Agent Hub: pause or resume, and stop. */
 		async toggle(): Promise<void> {

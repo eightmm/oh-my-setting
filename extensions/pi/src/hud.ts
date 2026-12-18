@@ -38,7 +38,7 @@ const RESIZE_MS = 100;
 const WORD = "(계속(해|하자|해줘|해 ?주세요)?|응|어|네|예|그래|좋아|ㅇㅇ|ㄱㄱ|진행(해|해줘|하자|해 ?주세요)?|ok(ay)?|yes|yep|yeah|sure|go( on| ahead)?|continue|proceed|carry on|keep going|do it|please do)";
 const GO_ON = new RegExp(`^${WORD}([\\s.,!?~]+${WORD})*[\\s.,!?~]*$`, "i");
 
-/** Whether a prompt only says to go on, which keeps the goal before it; any other request is the goal. */
+/** Whether a prompt only says to go on, which keeps the request before it; any other prompt is the new request. */
 export function goesOn(prompt: string): boolean {
 	const text = prompt.trim();
 	return text.length <= 40 && GO_ON.test(text);
@@ -58,8 +58,8 @@ export interface HudHost {
 	accounts(): string[];
 	/** Paid accounts the user agreed to, with how long. */
 	approvals(): string[];
-	/** The goal of the session (`oms_goal`) in a few words, if one is set. */
-	goal?(): string | undefined;
+	/** The goal of the session (`oms_goal`) and how it stands, if one is set. */
+	goal?(): View["goal"];
 }
 
 export class Hud {

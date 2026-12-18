@@ -188,7 +188,7 @@ export default function oms(pi: ExtensionAPI): void {
 			runs: () => [...ended.values(), ...live.values()].filter(ours),
 			accounts: () => Object.values(accounts),
 			approvals: () => consent.describe(),
-			goal: () => goal.line(),
+			goal: () => goal.aim(),
 		},
 		chosen.hud ?? "auto",
 	);

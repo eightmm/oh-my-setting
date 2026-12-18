@@ -17,10 +17,10 @@ export interface View {
 	billing?: { text: string; ok: boolean };
 	/** When the main agent last ended a turn, in seconds since the epoch. */
 	settled?: number;
-	/** The user's request; the HUD shows its first line. */
+	/** The user's latest request; the HUD shows its first sentence. */
 	objective?: string;
-	/** The goal of the session (`oms_goal`), in a few words; it takes the request's place. */
-	goal?: string;
+	/** The goal of the session (`oms_goal`) and how it stands (turns, state, check); shown above the request. */
+	goal?: { text: string; state?: string };
 	/** What the main agent does now (a tool and its first argument), and since when. */
 	doing?: { text: string; at: number };
 	/** Accounts the user agreed to pay every run on, with how long. */
@@ -344,10 +344,10 @@ function away(work: Work, machines: Machine[], theme: Paint, now: number): strin
 }
 
 /**
- * The goal in a few words: what a "Goal:" line says, as a handoff brief has
+ * A request in a few words: what a "Goal:" line says, as a handoff brief has
  * one, or else the first sentence of the first line, without Markdown marks.
  */
-export function goal(text: string): string {
+export function request(text: string): string {
 	const lines = clean(text).split("\n").map((line) => line.trim()).filter(Boolean);
 	const named = lines.slice(0, 40).find((line) => /^goal:\s*\S/i.test(line));
 	const first = (named?.replace(/^goal:\s*/i, "") ?? lines[0] ?? "").replace(/^(#+|>|[-*+]|\d+[.)])\s+/, "").replace(/\*\*|__|`/g, "");
@@ -410,19 +410,44 @@ function agentsTitle(view: View, theme: Paint): string {
 	return theme.fg("dim", ["agents", live && `${live} running`, done && `${done} done`, failed && `${failed} failed`].filter(Boolean).join(SEP));
 }
 
+/** Cuts `head` so that `tail` stays, while the head keeps a few columns. */
+function keep(head: string, tail: string, width: number): string {
+	const room = width - visibleWidth(tail);
+	return room < 12 ? truncateToWidth(head + tail, width, "…") : truncateToWidth(head, room, "…") + tail;
+}
+
+/** The goal and the request look apart: another glyph and colour, and a name each. */
+const GOAL = (theme: Paint) => theme.fg("accent", "◆ goal");
+const REQUEST = (theme: Paint) => theme.fg("muted", "▸ request");
+
 /**
- * Rows of the now part: what spends money or needs the user, then Pi's own agent and
- * its goal, then the agents it started, running ones first; `room` rows at most.
+ * The goal, how it stands kept at the end, and after it what is passed: the request,
+ * shortened, when it has no line of its own, and what the agent does.
+ */
+function aim(view: View, theme: Paint, width: number, after: string[]): string {
+	const goal = view.goal;
+	if (!goal) return keep(`${REQUEST(theme)}${SEP}${request(view.objective ?? "")}`, after.map((text) => theme.fg("muted", `${SEP}${text}`)).join(""), width);
+	const asked = view.objective ? [`req: ${truncateToWidth(request(view.objective), 24, "…")}`] : [];
+	const tail = [goal.state ?? "", ...asked, ...after].filter(Boolean).map((text) => theme.fg("muted", `${SEP}${text}`)).join("");
+	return keep(`${GOAL(theme)}${SEP}${flat(goal.text)}`, tail, width);
+}
+
+/**
+ * Rows of the now part: what spends money or needs the user, then Pi's own agent, the
+ * session's goal and the latest request, then the agents it started, running ones
+ * first; `room` rows at most.
  */
 function nowRows(view: View, theme: Paint, inner: number, now: number, room = Number.POSITIVE_INFINITY): string[] {
 	const out = urgent(view, theme, inner);
 	const fit = (text: string) => truncateToWidth(text, inner, "…");
 	out.push(fit(mainRow(view, theme, now)));
-	if (view.goal) out.push(fit(`${theme.fg("dim", "goal")}${SEP}${flat(view.goal)}`));
-	else if (view.objective) out.push(fit(`${theme.fg("dim", "goal")} ${goal(view.objective)}`));
 	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
 	// As many as the pane has rows for; a pane is never as high as this.
 	const rows = [...view.runs.slice(0, 50).map((run) => agent(run, theme, now, inner)), ...afar.slice(0, 50).map((work) => away(work, machines, theme, now))];
+	// Two lines while the pane has them besides the agents' title and one agent; else the goal says the request in short.
+	if (view.goal && view.objective && room - out.length >= 2 + (rows.length ? 2 : 0)) {
+		out.push(aim({ ...view, objective: undefined }, theme, inner, []), fit(`${REQUEST(theme)}${SEP}${request(view.objective)}`));
+	} else if (view.goal || view.objective) out.push(aim(view, theme, inner, []));
 	if (!rows.length) return out;
 	const total = view.runs.length + afar.length;
 	// The title and one row at least; the rest is counted where it finds no room.
@@ -470,12 +495,10 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 		lines = minimal ? flow([...first, ...shares], width, 1) : [...flow(first, width, 1), ...flow(shares, width, 1)];
 	} else {
 		const most = alerts.length ? 1 : 2;
-		// The goal and what happens now, one line, while there is a request.
-		const aim = view.goal || view.objective
-			? [`${theme.fg("accent", "▸")} ${view.goal ? `goal${SEP}${flat(view.goal)}` : goal(view.objective ?? "")}${view.doing ? theme.fg("muted", `${SEP}${activity(view.doing.text)}`) : ""}`]
-			: [];
-		const room = 4 - most - alerts.slice(0, 1).length - aim.length;
-		lines = [...alerts.slice(0, 1), ...aim, ...flow([paid, changes, ...running], width, most), ...flow(shares, width, room)];
+		// One line for the goal, the request and what happens now: the rest needs the others.
+		const aims = view.goal || view.objective ? [aim(view, theme, width, view.doing ? [activity(view.doing.text)] : [])] : [];
+		const room = 4 - most - alerts.slice(0, 1).length - aims.length;
+		lines = [...alerts.slice(0, 1), ...aims, ...flow([paid, changes, ...running], width, most), ...flow(shares, width, room)];
 	}
 	return lines.map((line) => truncateToWidth(line, width));
 }

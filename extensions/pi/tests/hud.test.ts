@@ -6,7 +6,7 @@ import { clock, provider as describe } from "../src/format.ts";
 import { goesOn } from "../src/hud.ts";
 import { above } from "../src/pane.ts";
 import { elsewhere } from "../src/status.ts";
-import { activity, band, column, command, compact, goal, hosted, label, middle, NARROW, needed, type Paint, quota, span, type View, work } from "../src/view.ts";
+import { activity, band, column, command, compact, hosted, label, middle, NARROW, needed, type Paint, quota, request, span, type View, work } from "../src/view.ts";
 
 const now = 1_800_000_000;
 const theme: Paint = { fg: (_c, t) => t, bold: (t) => t };
@@ -301,7 +301,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.match(low.join("\n"), /needs you/, "what needs the user comes before the plans");
 	const tall = column(view, theme, 38, 200, now).join("\n");
 	assert.doesNotMatch(tall, /shows the rest/);
-	assert.match(tall, /^ now\n needs you · [^]*\n main · 한글 · 명령어 · 12s\n goal [^]*\n agents · 6 running · 4 failed\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n limits\n /);
+	assert.match(tall, /^ now\n needs you · [^]*\n main · 한글 · 명령어 · 12s\n ▸ request · [^]*\n agents · 6 running · 4 failed\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n limits\n /);
 	// As many agents as there are rows for, the rest counted with where to see them; without a request or runs "now" says only that nothing runs.
 	const many = { ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) };
 	const twelve = column(many, theme, 38, 200, now).join("\n");
@@ -321,7 +321,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	const named = { ...view, attention: [], elsewhere: undefined, doing: { text: "thinking", at: now - 2 }, runs };
 	assert.match(
 		column(named, theme, 60, 200, now).join("\n"),
-		/^ now\n main · thinking · 2s\n goal [^\n]*\n agents · 2 running · 1 done\n ● claude claude-opus-5-5 · review · 1m\n ● pi openai-codex\/gpt-6-luna · 조사 그리고 정리 · 1m\n ✓ codex gpt-6 · ask · 1m\n \n/,
+		/^ now\n main · thinking · 2s\n ▸ request · [^\n]*\n agents · 2 running · 1 done\n ● claude claude-opus-5-5 · review · 1m\n ● pi openai-codex\/gpt-6-luna · 조사 그리고 정리 · 1m\n ✓ codex gpt-6 · ask · 1m\n \n/,
 	);
 	// However narrow, a row keeps its time and exit code; a dim row is dim to its end.
 	for (const width of [24, 30, 40]) {
@@ -367,12 +367,12 @@ test("above Pi the parts stand side by side, each in its place and within the si
 	assert.deepEqual(band(view, theme, 60, 20, now), column(view, theme, 60, 20, now));
 });
 
-test("a long request shows as a short goal, with what happens now, and nothing made up", () => {
+test("a long request shows in short, with what happens now, and nothing made up", () => {
 	const spec = "You implement one part of the hardening round. Read the code first.\n\n## Tasks\n1. Measure the context.\n".repeat(20);
-	assert.equal(goal(spec), "You implement one part of the hardening round.");
-	assert.equal(goal("# 컨텍스트 줄이기\n\n긴 설명…"), "컨텍스트 줄이기");
-	assert.equal(goal("Go on with this work. An earlier session handed it over.\n\nGoal: ship the HUD\n\nNext: test"), "ship the HUD");
-	assert.equal(goal("- **fix** the `parser` in src/a.ts"), "fix the parser in src/a.ts");
+	assert.equal(request(spec), "You implement one part of the hardening round.");
+	assert.equal(request("# 컨텍스트 줄이기\n\n긴 설명…"), "컨텍스트 줄이기");
+	assert.equal(request("Go on with this work. An earlier session handed it over.\n\nGoal: ship the HUD\n\nNext: test"), "ship the HUD");
+	assert.equal(request("- **fix** the `parser` in src/a.ts"), "fix the parser in src/a.ts");
 	const korean = "현재 전체 프로젝트 상태를 정리하고 테스트를 모두 통과시키는 것이 목표입니다. 자세한 내용은 아래와 같습니다.\n".repeat(30);
 	const view: View = {
 		...heavy(),
@@ -386,7 +386,7 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 			assert.ok(visibleWidth(line) <= width, `${width}: ${JSON.stringify(line)}`);
 		}
 		const text = side.join("\n");
-		assert.match(text, /\n main · cargo · test · 4s\n goal 현재 전체 프로젝트[^\n]*\n agents · 4 running\n ● agent1 모델\/긴이름 · 조사 한글 작업 · 1m\n ○ agent2 모델\/긴이름 · 조사 한글 작업 · 1m\n/);
+		assert.match(text, /\n main · cargo · test · 4s\n ▸ request · 현재 전체 프로젝트[^\n]*\n agents · 4 running\n ● agent1 모델\/긴이름 · 조사 한글 작업 · 1m\n ○ agent2 모델\/긴이름 · 조사 한글 작업 · 1m\n/);
 		assert.doesNotMatch(text, /자세한 내용은/, "only the first sentence");
 		assert.doesNotMatch(text, /%[^ ]* done|progress/i);
 	}
@@ -405,17 +405,52 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 	const all = needed(short, theme, 140, now);
 	assert.deepEqual(band(short, theme, 140, all, now), band(short, theme, 140, 99, now));
 	assert.doesNotMatch(band(short, theme, 140, all, now).join("\n"), /shows the rest/);
-	// Above the editor on a wide screen: the goal and what happens now on one line.
-	assert.match(compact(view, theme, 120, now).join("\n"), /▸ 현재 전체 프로젝트[^\n]* · cargo · test/);
+	// Above the editor on a wide screen: the request and what happens now on one line.
+	assert.match(compact(view, theme, 120, now).join("\n"), /▸ request · 현재 전체 프로젝트[^\n]* · cargo · test/);
 	assert.ok(compact(view, theme, 120, now).length <= 4);
-	// A goal set with /oms goal takes the request's place; a run that waits for its plan says until when.
+	// A run that waits for its plan says until when.
 	const reset = now + 3000;
-	const set = { ...view, goal: "tests pass · turn 4/20 · active", runs: [run(1, { resume_at: reset, activity: "waiting for reset" })] };
-	const side = column(set, theme, 80, 200, now).join("\n");
-	assert.match(side, new RegExp(`\\n goal · tests pass · turn 4/20 · active\\n[^]*● agent1 모델/긴이름 · waiting for reset ${clock(reset, now)} · 1m\\n`));
-	assert.doesNotMatch(side, /현재 전체 프로젝트/);
-	assert.match(compact(set, theme, 120, now).join("\n"), /▸ goal · tests pass · turn 4\/20 · active · cargo · test/);
+	const parked = column({ ...view, runs: [run(1, { resume_at: reset, activity: "waiting for reset" })] }, theme, 80, 200, now).join("\n");
+	assert.match(parked, new RegExp(`● agent1 모델/긴이름 · waiting for reset ${clock(reset, now)} · 1m\\n`));
 	assert.equal(clock(now + 30 * 3600, now).length, 9, "a day ahead names the day");
+});
+
+test("the goal and the latest request stand apart, the goal first, and a short line keeps how the goal stands", () => {
+	const marked: Paint = { fg: (color, text) => `<${color}>${text}</>`, bold: (text) => text };
+	const base: View = { ...heavy(), attention: [], paid: [], elsewhere: undefined, runs: [], doing: { text: "bash cargo test", at: now - 4 } };
+	const goal = { text: "tests pass", state: "turn 4/20 · active · check failed" };
+	const asked = "Go on with this work.\n\nGoal: ship the HUD\n\nNext: test";
+	const side = (v: View, width = 80, height = 200) => column(v, theme, width, height, now).join("\n");
+	const top = (v: View, width = 120) => compact(v, theme, width, now).join("\n");
+	// Only a goal; only a request, whose "Goal:" line is a request, not a goal.
+	assert.match(side({ ...base, goal, objective: undefined }), /\n main · cargo · test · 4s\n ◆ goal · tests pass · turn 4\/20 · active · check failed\n \n work/);
+	assert.match(side({ ...base, objective: asked }), /\n main · cargo · test · 4s\n ▸ request · ship the HUD\n \n work/);
+	assert.doesNotMatch(side({ ...base, objective: asked }), /goal/);
+	assert.match(top({ ...base, objective: asked }), /^▸ request · ship the HUD · cargo · test$/m);
+	assert.match(top({ ...base, goal, objective: undefined }), /^◆ goal · tests pass · turn 4\/20 · active · check failed · cargo · test$/m);
+	// Both: two lines in another glyph and colour, the goal first.
+	const both = { ...base, goal, objective: asked };
+	assert.match(side(both), /\n main · cargo · test · 4s\n ◆ goal · tests pass · turn 4\/20 · active · check failed\n ▸ request · ship the HUD\n \n work/);
+	assert.match(column(both, marked, 80, 200, now).join("\n"), /\n <accent>◆ goal<\/> · tests pass<muted> · turn 4\/20[^\n]*\n <muted>▸ request<\/> · ship the HUD\n/);
+	// Above the editor, and in a pane with no row to spare for it, one line: the goal with the request after it.
+	assert.match(top(both), /^◆ goal · tests pass · turn 4\/20 · active · check failed · req: ship the HUD · cargo · test$/m);
+	assert.ok(compact(both, theme, 120, now).length <= 4);
+	const crowded = side({ ...both, runs: [run(1), run(2)] }, 80, 5);
+	assert.match(crowded, /\n ◆ goal · tests pass · [^\n]* · req: ship the HUD\n agents · 2 running\n/);
+	assert.doesNotMatch(crowded, /▸ request/);
+	// Narrow: the goal's text gives way, how it stands and the request's tail stay.
+	const long = { ...both, goal: { text: "현재 전체 프로젝트 상태를 정리하고 테스트를 모두 통과시키는 것이 목표입니다 ".repeat(3), state: "turn 4/20 · paused" } };
+	for (const width of [24, 38, 50, 80]) {
+		for (const line of [...column(long, theme, width, 200, now), ...compact(long, theme, width, now), ...band(long, theme, width, 6, now)]) {
+			assert.ok(visibleWidth(line) <= width, `${width}: ${JSON.stringify(line)}`);
+		}
+	}
+	assert.match(side(long, 50), /\n ◆ goal · 현재 전체[^\n]*…\S* · turn 4\/20 · paused\n ▸ request · ship the HUD\n/);
+	assert.match(top(long, 100), /^◆ goal · 현재[^\n]*…\S* · turn 4\/20 · paused · req: ship the HUD · cargo · test$/m);
+	// Below 80 columns the lines above the editor are about limits and changes only, as before.
+	assert.doesNotMatch(top(long, 60), /goal|request/);
+	// A goal that cannot be read is a text without a state.
+	assert.match(side({ ...base, goal: { text: "its file is damaged" }, objective: undefined }), /\n ◆ goal · its file is damaged\n/);
 });
 
 test("what happens now is a program and its target, never a raw command", () => {
