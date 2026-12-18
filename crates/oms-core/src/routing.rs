@@ -3,7 +3,7 @@
 use crate::{
     billing,
     config::{Config, OnExhausted, Project},
-    provider::{Auth, Billing, ModelInfo, Status, vendor},
+    provider::{Auth, Billing, Capability, ModelInfo, Status, vendor},
     types::{Action, Failure, FailureKind, Mode, Profile, Result},
 };
 use serde::Serialize;
@@ -219,7 +219,7 @@ fn candidate(
             format!("{id} is a paid account, which runs only when it is named"),
         );
     }
-    if !status.supports.read_only {
+    if !status.capabilities.usable(Capability::ReadOnly) {
         let why = status
             .notes
             .iter()
@@ -232,7 +232,7 @@ fn candidate(
             ),
         );
     }
-    if want.mode == Mode::Write && !status.supports.write {
+    if want.mode == Mode::Write && !status.capabilities.usable(Capability::Write) {
         let why = status
             .notes
             .iter()
@@ -245,7 +245,7 @@ fn candidate(
             ),
         );
     }
-    if want.resume && !status.supports.resume {
+    if want.resume && !status.capabilities.usable(Capability::SessionResume) {
         return refuse(
             FailureKind::InvalidRequest,
             format!("{id} keeps no session to continue; start a new run"),
@@ -413,7 +413,7 @@ fn pick_effort(
 mod tests {
     use super::*;
     use crate::{
-        provider::{Billing, Supports},
+        provider::{Billing, Capabilities, Support},
         quota::{Quota, Window},
     };
 
@@ -422,10 +422,16 @@ mod tests {
             program: Some(id.into()),
             auth: Auth::Ok,
             billing: Billing::Subscription,
-            supports: Supports {
-                read_only: true,
-                write: id != "pi",
-                ..Supports::default()
+            capabilities: {
+                let mut caps = Capabilities::default();
+                caps.set(Capability::ReadOnly, Support::Supported);
+                let write = if id == "pi" {
+                    Support::Unsupported
+                } else {
+                    Support::Supported
+                };
+                caps.set(Capability::Write, write);
+                caps
             },
             models: models
                 .iter()

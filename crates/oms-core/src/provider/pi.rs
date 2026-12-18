@@ -156,14 +156,9 @@ pub fn events(row: &Value) -> Vec<Event> {
 
 pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     s.transport = "pi_native".into();
-    s.supports = Supports {
-        streaming: true,
-        read_only: true,
-        ..Supports::default()
-    };
     // Pi has no sandbox of its own: its tools get one from OMS.
     if let Err(why) = loads(p).await {
-        s.supports.read_only = false;
+        s.capabilities.unavailable();
         s.notes.push(format!("cannot run here: {why}"));
     } else {
         let home = crate::sandbox::home();
@@ -171,8 +166,13 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             s.notes.push(format!("sandbox_read leaves out {why}"));
         }
         match crate::sandbox::check(&p.paths.state, home.as_deref(), &p.cfg.sandbox_read).await {
-            Ok(bwrap) => (s.supports.write, s.sandbox) = (true, Some(bwrap)),
-            Err(why) => s.notes.push(format!("read-only here: {why}")),
+            Ok(bwrap) => s.sandbox = Some(bwrap),
+            Err(why) => {
+                s.capabilities.set(Capability::Write, Support::Unavailable);
+                s.capabilities
+                    .set(Capability::Sandbox, Support::Unavailable);
+                s.notes.push(format!("read-only here: {why}"));
+            }
         }
     }
     let only = p.login.account.pi_provider.as_deref();

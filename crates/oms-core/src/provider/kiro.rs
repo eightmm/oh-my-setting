@@ -96,13 +96,6 @@ fn update(update: &Value) -> Vec<Event> {
 }
 
 pub async fn probe(p: &Probe<'_>, s: &mut Status) {
-    s.supports = Supports {
-        streaming: true,
-        resume: true,
-        read_only: true,
-        // A trusted write tool also writes outside the workspace.
-        write: false,
-    };
     s.notes.push("effort levels are not in its catalog".into());
     let usage = [
         "chat",

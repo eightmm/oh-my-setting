@@ -11,7 +11,7 @@
     "agent.result": ["run", "text"],
     "agent.output": ["next", "text"],
     "agent.patch": ["cut", "files", "text"],
-    "agent.steer": ["run"],
+    "agent.steer": ["delivery", "duplicate", "run", "why"],
     "agent.cancel": ["run"],
     "agent.withdraw": ["runs"],
     "agent.verdict": ["run"],
@@ -29,22 +29,23 @@
     "history.record": ["entry", "files", "tree"],
     "history.show": ["files", "left_out", "text", "total"],
     "history.undo": ["already", "conflicts", "entry", "files", "left_out", "new_modes", "total"],
+    "bench.recent": ["text"],
     "shutdown": []
   },
   "notifications": {
     "agent.started": ["run"],
-    "agent.progress": ["activity", "id"],
+    "agent.progress": ["activity", "id", "status"],
     "agent.finished": ["run"]
   },
   "run": [
     "action", "activity", "attempts", "changed_files", "created_at", "cwd", "effort", "error",
-    "evidence", "exit_code", "findings", "finished_at", "id", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
+    "evidence", "exit_code", "findings", "finished_at", "id", "instructions", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
     "provider_session", "root", "route", "served_mismatch", "served_model", "served_note", "session", "started_at", "status", "summary",
     "task", "tools", "usage", "verdict"
   ],
   "provider": [
-    "account", "auth", "auth_method", "billing", "checked_at", "id", "models", "models_source", "notes",
-    "plan", "program", "provider", "quota", "sandbox", "state", "supports", "transport", "vendor", "version"
+    "account", "auth", "auth_method", "billing", "capabilities", "checked_at", "id", "models", "models_source", "notes",
+    "plan", "program", "provider", "quota", "sandbox", "state", "transport", "vendor", "version"
   ],
   "change": [
     "after", "at", "before", "files", "gone", "id", "kind", "label", "left_out", "of", "session", "total"
@@ -71,7 +72,10 @@
   ],
   "fit": ["eligible", "free", "name", "unknown", "why"],
   "error": ["code", "data", "message"],
-  "run_status": ["queued", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"],
+  "run_status": [
+    "queued", "waiting", "starting", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted", "orphaned"
+  ],
+  "deliveries": ["queued", "in_prompt", "sent", "acknowledged", "rejected", "unsupported"],
   "actions": ["ask", "delegate", "review", "verify"],
   "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"]
 }

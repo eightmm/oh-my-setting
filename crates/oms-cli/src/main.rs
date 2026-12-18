@@ -578,6 +578,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                         );
                     }
                     p.notes.iter().for_each(|n| say!("         note: {n}"));
+                    if let Some(line) = capabilities(p) {
+                        say!("         can {line}");
+                    }
                     if deep == Some(false) && p.installed() {
                         let ago = oms_core::now() - p.checked_at;
                         let read = if p.checked_at == 0 {
@@ -900,6 +903,26 @@ fn unanswered(p: &Status) -> Option<&str> {
         .iter()
         .map(String::as_str)
         .find(|n| n.contains("did not answer within"))
+}
+
+/// What OMS can do with it, by level; unsupported is left out, never shown as more.
+fn capabilities(p: &Status) -> Option<String> {
+    use oms_core::provider::Support::*;
+    let parts: Vec<_> = [
+        (Verified, "verified"),
+        (Supported, "supported"),
+        (Experimental, "experimental"),
+        (Unavailable, "unavailable"),
+        (Unknown, "unknown"),
+    ]
+    .iter()
+    .filter_map(|(level, word)| {
+        let names = p.capabilities.iter().filter(|(_, s)| s == level);
+        let names: Vec<_> = names.map(|(c, _)| c.id()).collect();
+        (!names.is_empty()).then(|| format!("{word}: {}", names.join(" ")))
+    })
+    .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
 }
 
 fn provider_line(p: &Status, wide: usize) -> String {

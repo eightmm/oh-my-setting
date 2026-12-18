@@ -11,7 +11,7 @@ const base: Run = {
 	created_at: 100, started_at: 100, finished_at: 112, activity: null, summary: "All fine.",
 	findings: [], evidence: [], tools: 1, changed_files: [], patch: null, root: null, left_out: [], kept: null, error: null, usage: null,
 	route: ["deep profile matches `sol`"], attempts: [], provider_session: null, verdict: null,
-	name: null, exit_code: null, log: null,
+	name: null, exit_code: null, log: null, instructions: [],
 };
 
 function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, session?: string) {
@@ -204,7 +204,7 @@ test("limits and models are fetched once, on demand", async () => {
 		auth_method: "BuilderId", plan: "kiro pro", account: "0a1b2c3d", state: "exhausted", billing: "subscription", models_source: "x", notes: ["a note"],
 		models: [{ id: "m1", efforts: ["low"], default_effort: null, quota_group: null, context_window: 272000 }], checked_at: 1,
 		quota: { windows: [{ id: "monthly", group: null, used_percent: 3.9, resets_at: null }], overage: "unknown", observed_at: 1, source: "x" },
-		supports: { streaming: true, resume: true, read_only: true, write: false },
+		capabilities: { write: "unsupported" },
 	};
 	const h = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [provider] } });
 	await h.settle();

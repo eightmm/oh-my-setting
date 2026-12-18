@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
+import { provider as describe } from "../src/format.ts";
 import { goesOn } from "../src/hud.ts";
 import { above } from "../src/pane.ts";
 import { elsewhere } from "../src/status.ts";
@@ -19,7 +20,7 @@ const provider = (id: string, rows?: Row[], extra: Partial<Provider> = {}, at = 
 	quota: rows
 		? { windows: rows.map(([w, group, used_percent, resets_at]) => ({ id: w, group, used_percent, resets_at })), overage: "disabled", observed_at: at, source: "test" }
 		: null,
-	supports: { streaming: true, resume: true, read_only: true, write: true },
+	capabilities: {},
 	...extra,
 });
 
@@ -131,6 +132,14 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	assert.doesNotMatch(text(provider("claude", [["5h", null, 40, now + 60]], {}, now - 60)), /read/);
 	// One row an account: the limit that binds first, of any model group.
 	assert.equal(text(provider("agy", [["gemini-5h", "gemini", 0, null], ["gemini-weekly", "gemini", 99, now + 7200], ["3p-weekly", "3p", 10, null]])), "agy █░░░░ 1% low · Gemini · week · 2h");
+	// A refusal beside the limits names its cause and borrows no reset of theirs, now or hours later.
+	const edu = provider("codex-work", [["5h", null, 0, now + 3600], ["weekly", null, 20, now + 5 * 86400], ["spend_limit", null, 100, null]]);
+	const spent = "codex-work ░░░░░ spend limit reached · the admin's setting, not 5h/weekly · until the admin raises it";
+	assert.equal(text(edu), spent);
+	assert.equal(text(edu, now + 7200), `${spent} · read 2h ago`);
+	assert.match(text(provider("codex", [["weekly", null, 100, now + 86400], ["ordinary_usage_off", null, 100, null]])), /░ plan usage off · only credits would run · reset unknown$/);
+	assert.doesNotMatch(describe({ ...edu, state: "exhausted" }), /used up/);
+	assert.match(describe(edu), /left 5h 100% [^,]*, weekly 80% [^,]*, none: workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply, until the admin raises it, credits/);
 	// Plain words for the names of limits; a model's own name stays as it is.
 	const named = (id: string, group: string | null = null) => label({ id, group, used_percent: 0, resets_at: null });
 	assert.deepEqual(
