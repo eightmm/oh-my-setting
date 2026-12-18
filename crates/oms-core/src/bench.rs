@@ -56,6 +56,9 @@ pub struct Record {
     /// The directory it ran in on another machine.
     #[serde(default)]
     pub workspace: Option<String>,
+    /// The command elsewhere it was read from; read again, it replaces this record.
+    #[serde(default)]
+    pub from: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,7 +161,11 @@ pub fn settle(text: &str, metric: &str, exit: i32) -> (Option<f64>, i32, Option<
     }
 }
 
-/// Conditions a results file may hold without being asked, and where.
+/// The mark of a non-finite number in a results file once it can be read.
+const NOT_FINITE: &str = "oms-v2 not finite: ";
+
+/// Conditions a results file may hold without being asked, and where; other places
+/// only with `--pick`, as a metric at the top may share a condition's name.
 const KNOWN: [(&str, &str); 13] = [
     ("dataset", "dataset.name"),
     ("dataset_version", "dataset.version"),
@@ -219,68 +226,77 @@ pub fn read_meta(
     metric: &str,
     picks: &[(String, String)],
 ) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
-    let json: Value = serde_json::from_str(text).map_err(|e| match () {
-        () if text.trim().is_empty() => "is empty".to_string(),
-        () if e.is_eof() => "ends too early: the output is incomplete".to_string(),
-        () if Regex::new(r"\b(NaN|-?Infinity)\b").is_ok_and(|r| r.is_match(text)) => {
-            "holds NaN or Infinity, which are no numbers to compare".to_string()
-        }
-        () => format!("is no JSON ({e})"),
+    let json = serde_json::from_str::<Value>(text).or_else(|e| {
+        // Python writes NaN where JSON has none; only the fields read must be finite.
+        let marked = Regex::new(r"([\[:,]\s*)(-?Infinity|NaN)\b")
+            .map(|r| r.replace_all(text, format!(r#"${{1}}"{NOT_FINITE}${{2}}""#)))
+            .ok();
+        marked
+            .and_then(|m| serde_json::from_str(&m).ok())
+            .ok_or(match () {
+                () if text.trim().is_empty() => "is empty".to_string(),
+                () if e.is_eof() => "ends too early: the output is incomplete".to_string(),
+                () => format!("is no JSON ({e})"),
+            })
     })?;
+    let not_finite = |v: &Value| {
+        v.as_str()
+            .and_then(|s| s.strip_prefix(NOT_FINITE))
+            .map(String::from)
+    };
     let mut found = BTreeMap::new();
-    for (key, path) in KNOWN {
-        let at = |p| field(&json, p).and_then(scalar);
-        if let Some(v) = at(key).or_else(|| at(path)) {
-            found.insert(key.to_string(), v);
+    let wanted = KNOWN
+        .iter()
+        .map(|(k, p)| (k.to_string(), p.to_string(), false));
+    let picked = picks.iter().map(|(k, p)| (k.clone(), p.clone(), true));
+    for (key, path, needed) in wanted.chain(picked) {
+        let v = field(&json, &path);
+        if let Some(word) = v.and_then(not_finite) {
+            return Err(format!("has {path} = {word}, not a finite number"));
         }
-    }
-    for (key, path) in picks {
-        let v = field(&json, path).and_then(scalar);
-        found.insert(key.clone(), v.ok_or(format!("has no value at `{path}`"))?);
+        match v.and_then(scalar) {
+            Some(v) => found.insert(key, v),
+            None if needed => return Err(format!("has no value at `{path}`")),
+            None => None,
+        };
     }
     let value = field(&json, metric).or(field(&json, &format!("metrics.{metric}")));
     let number = |v: &Value| match v {
         Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok(),
+        Value::String(s) => s.strip_prefix(NOT_FINITE).unwrap_or(s).trim().parse().ok(),
         _ => None,
     };
     let value = match value {
         None => None,
         Some(v) => match number(v) {
             Some(n) if n.is_finite() => Some(n),
-            _ => return Err(format!("has {metric} = {v}, not a finite number")),
+            _ => {
+                let shown = not_finite(v).unwrap_or(v.to_string());
+                return Err(format!("has {metric} = {shown}, not a finite number"));
+            }
         },
     };
     Ok((found, value))
 }
 
-/// `read_meta` of a file. Its value counts only when it was written since `since`;
-/// without `since`, who wrote it is unknown and only the conditions are taken.
+/// `read_meta` of a file.
 pub fn meta(
     path: &Path,
     metric: &str,
     picks: &[(String, String)],
-    since: Option<i64>,
 ) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
     let shown = path.display();
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("{shown} cannot be read ({e}): no value recorded"))?;
-    let (found, value) = read_meta(&text, metric, picks)
-        .map_err(|why| format!("{shown} {why}: no value recorded"))?;
-    let written = std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64);
-    let Some(since) = since else {
-        return Ok((found, None));
-    };
-    if value.is_some() && written.is_some_and(|t| t < since) {
-        return Err(format!(
-            "{shown} is older than this run: its {metric} is no number of this run"
-        ));
-    }
-    Ok((found, value))
+    read_meta(&text, metric, picks).map_err(|why| format!("{shown} {why}: no value recorded"))
+}
+
+/// What tells a file that was written apart from one that was not: its time to the
+/// nanosecond, size and inode. None for no file.
+pub fn stamp(path: &Path) -> Option<(i64, i64, u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.mtime(), m.mtime_nsec(), m.size(), m.ino()))
 }
 
 /// The tree of a commit that is here, so that code here and elsewhere compares.
@@ -302,25 +318,14 @@ pub async fn project(cwd: &Path) -> Result<(String, String)> {
 
 /// The commit, how many files differ from it, and the tree of the files as they are.
 pub async fn identify(cwd: &Path, store: &Store) -> Result<(String, usize, String)> {
-    let root = workspace::root(cwd).await;
-    let root = root.ok_or_else(|| Failure::invalid("this is no git repository"))?;
-    let head = workspace::git(&root, &["rev-parse", "HEAD"], &[]).await?;
-    let head = head.trim().to_string();
+    // As it goes to another machine, without the files that stay here, so that a run
+    // there and here on the same code have the same tree.
     let index = store.bench().join(format!("{}.index", std::process::id()));
-    let seen = workspace::snapshot(&root, &index).await;
+    let sent = workspace::sendable(cwd, &index).await;
     let _ = std::fs::remove_file(&index);
-    let (tree, _) = seen?;
-    let before = workspace::tree(&root, &head).await?;
-    let args = [
-        "diff-tree",
-        "-r",
-        "--no-renames",
-        "--name-only",
-        &before,
-        &tree,
-    ];
-    let changed = workspace::git(&root, &args, &[]).await?.lines().count();
-    Ok((head, changed, tree))
+    let sent = sent?;
+    let tree = workspace::tree(&sent.repo, &sent.commit).await?;
+    Ok((sent.head, sent.changed, tree))
 }
 
 fn file(store: &Store, key: &str) -> std::path::PathBuf {
@@ -335,7 +340,8 @@ pub fn load(store: &Store, key: &str) -> Vec<Record> {
         .collect()
 }
 
-/// Rewrites the file under a lock, so that two processes lose nothing.
+/// Rewrites the file under a lock, so that two processes lose nothing. A record read
+/// from the same command elsewhere as an earlier one replaces it.
 pub fn save(store: &Store, key: &str, record: &Record) -> Result<()> {
     let mut turn = None;
     for _ in 0..100 {
@@ -348,7 +354,11 @@ pub fn save(store: &Store, key: &str, record: &Record) -> Result<()> {
     let _turn = turn.ok_or_else(|| Failure::invalid("another bench is writing the records"))?;
     let line = serde_json::to_string(record).map_err(|e| Failure::invalid(e.to_string()))?;
     let old = std::fs::read_to_string(file(store, key)).unwrap_or_default();
-    let mut lines: Vec<&str> = old.lines().collect();
+    let again = |l: &&str| {
+        let earlier = serde_json::from_str::<Record>(l).ok();
+        record.from.is_some() && earlier.is_some_and(|r| r.from == record.from)
+    };
+    let mut lines: Vec<&str> = old.lines().filter(|l| !again(l)).collect();
     lines.push(&line);
     let text = lines[lines.len().saturating_sub(MOST_RECORDS)..].join("\n") + "\n";
     write_atomic(&file(store, key), text.as_bytes())
@@ -410,7 +420,7 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
             j.say(Incomparable, format!("other kind ({a:?})").to_lowercase());
             return (j.0, j.1);
         }
-        (a, b) => b.or(a),
+        (_, b) => b,
     };
     let (a, b) = (conditions(then), conditions(now));
     let keys: BTreeSet<&str> = a.keys().chain(b.keys()).map(String::as_str).collect();
@@ -457,6 +467,7 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
                 j.say(Incomparable, format!("other {key} ({x})"));
             }
             (Some(x), Some(_)) => j.say(PartiallyComparable, format!("other {key} ({x})")),
+            _ if decisive.contains(&key) => j.say(Unknown, format!("{key} known for one run only")),
             _ => j.say(PartiallyComparable, format!("{key} known for one run only")),
         }
     }
@@ -509,13 +520,18 @@ fn describe(values: &[f64]) -> String {
         _ => (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0,
     };
     let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
+    // What rounding leaves of equal values is no spread.
+    let sd = match var.sqrt() {
+        sd if sd <= mean.abs() * 1e-9 => 0.0,
+        sd => sd,
+    };
     format!(
         "n={n}, mean {}, median {}, min {}, max {}, sd {}",
         num(mean),
         num(median),
         num(sorted[0]),
         num(sorted[n - 1]),
-        num(var.sqrt())
+        num(sd)
     )
 }
 
@@ -729,6 +745,7 @@ mod tests {
             conditions: BTreeMap::new(),
             repository: None,
             workspace: None,
+            from: None,
         }
     }
 
@@ -841,6 +858,25 @@ mod tests {
                 vec!["cuda known for one run only".into()]
             )
         );
+        // What would decide against it, known on one side only, leaves it open.
+        let batch = with(
+            speed,
+            2.0,
+            "t2",
+            &[gpu[0], gpu[1], gpu[2], ("batch_size", "64")],
+        );
+        assert_eq!(
+            level(&a, &batch),
+            (
+                Level::Unknown,
+                vec!["batch_size known for one run only".into()]
+            )
+        );
+        // A run without a kind is judged by the rule without one, not by the earlier's.
+        assert_eq!(
+            level(&b, &with(None, 2.0, "t3", &gpu)),
+            (Level::Incomparable, vec!["other machine (lab)".into()])
+        );
         let cpu = [
             ("cpu_model", "epyc"),
             ("gpu_count", "0"),
@@ -942,6 +978,9 @@ mod tests {
             text,
             "b 88 at bbbbbbbb: this code: n=2, mean 88, median 88, min 88, max 88, sd 0"
         );
+        // What rounding leaves of equal values is no spread.
+        let tenths = [at(0.1, "c1", "1"), at(0.1, "c1", "2")];
+        assert!(compare(&tenths, &at(0.1, "c1", "3")).ends_with(", sd 0"));
     }
 
     #[test]
@@ -956,7 +995,7 @@ mod tests {
     #[test]
     fn a_results_file_gives_conditions_and_the_value_or_a_reason() {
         let picks = [("data".to_string(), "eval.set.name".to_string())];
-        let text = r#"{"dataset": {"name": "casf", "version": 2016}, "gpu_model": "A100",
+        let text = r#"{"dataset": {"name": "casf", "version": 2016}, "hardware": {"gpu_model": "A100"},
             "configuration": {"seed": 7, "batch_size": 32.0}, "eval": {"set": {"name": "core"}},
             "metrics": {"auc": 0.91}}"#;
         let (found, value) = read_meta(text, "auc", &picks).unwrap();
@@ -981,10 +1020,21 @@ mod tests {
             read_meta("{}", "auc", &[]).unwrap(),
             (BTreeMap::new(), None)
         );
+        // A metric named like a condition is no condition; NaN where nothing is read is
+        // no matter.
+        let metrics = r#"{"auc": 0.9, "precision": 0.83, "seed": 1, "curve": [NaN, -Infinity]}"#;
+        assert_eq!(
+            read_meta(metrics, "auc", &[]).unwrap(),
+            (BTreeMap::new(), Some(0.9))
+        );
         for (text, why) in [
             ("", "is empty"),
             (r#"{"auc": 0.9"#, "incomplete"),
-            (r#"{"auc": NaN}"#, "NaN or Infinity"),
+            (r#"{"auc": NaN}"#, "has auc = NaN, not a finite number"),
+            (
+                r#"{"auc": 1, "runtime": {"precision": NaN}}"#,
+                "runtime.precision = NaN",
+            ),
             (r#"{"auc": null}"#, "not a finite number"),
             (r#"{"auc": "inf"}"#, "not a finite number"),
             ("[1, 2", "incomplete"),

@@ -1,5 +1,5 @@
 //! `oms-v2 bench`: ties a measured number to the code that gave it.
-use clap::Args;
+use clap::{Args, ValueEnum};
 use oms_core::{
     bench::{self, Kind, Record, Tail},
     config::{Config, Paths},
@@ -30,14 +30,14 @@ pub struct Bench {
     /// What decides the conditions that must match: `speed` needs the same GPU model,
     /// GPU count and precision; `quality` the same dataset, version, split and
     /// evaluation budget. Without it every condition and the computer must match.
-    #[arg(long, requires = "metric", value_parser = ["speed", "quality"])]
-    kind: Option<String>,
+    #[arg(long, requires = "metric")]
+    kind: Option<KindArg>,
     /// A condition of this run, such as `gpu_model=A100` or `seed=3`; again for more.
     #[arg(long, value_name = "KEY=VALUE", requires = "metric")]
     set: Vec<String>,
     /// A JSON file the command writes, read when it has ended: the metric, and
-    /// conditions such as dataset, split, gpu_model, precision, seed, at the top or
-    /// under dataset, hardware, runtime or configuration.
+    /// conditions such as dataset.name, dataset.split, hardware.gpu_model,
+    /// runtime.precision or configuration.seed. A file the run did not write is not read.
     #[arg(long, value_name = "FILE", requires = "metric")]
     meta: Option<std::path::PathBuf>,
     /// A condition at a dotted path of the --meta file, such as `data=eval.set.name`.
@@ -54,6 +54,12 @@ pub struct Bench {
     /// Run this here and record; one argument is a line for the shell.
     #[arg(last = true, requires = "metric")]
     command: Vec<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum KindArg {
+    Speed,
+    Quality,
 }
 
 pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
@@ -83,6 +89,12 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
     };
     let (set, picks) = (pairs(&args.set)?, pairs(&args.pick)?);
     let mut notes = Vec::new();
+    // Whether the command wrote the file shows in it, not in a clock's seconds.
+    let before = args
+        .meta
+        .as_deref()
+        .filter(|_| args.from.is_none())
+        .map(bench::stamp);
     let (mut record, tail) = match &args.from {
         Some(id) => {
             let at = (cwd.as_path(), &paths, &store, project.as_str(), id.as_str());
@@ -96,15 +108,24 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         None => here(&cwd, &store, &args, &name, &metric).await?,
     };
     record.repository = Some(project);
-    record.kind = match args.kind.as_deref() {
-        Some("speed") => Some(Kind::Speed),
-        Some(_) => Some(Kind::Quality),
-        None => None,
-    };
-    let meta = args.meta.as_ref().filter(|_| record.exit == 0);
-    // A file here says nothing about which run elsewhere wrote it.
-    let since = args.from.is_none().then_some(record.started_at);
-    let meta = meta.map(|path| bench::meta(path, &metric, &picks, since));
+    record.from = args.from.clone();
+    record.kind = args.kind.map(|k| match k {
+        KindArg::Speed => Kind::Speed,
+        KindArg::Quality => Kind::Quality,
+    });
+    let meta = args.meta.as_ref().filter(|_| record.exit == 0).map(|path| {
+        let after = bench::stamp(path);
+        match &before {
+            Some(before @ Some(_)) if *before == after => Err(format!(
+                "{} was not written by this run: neither its {metric} nor its conditions \
+                 are taken, no value recorded",
+                path.display()
+            )),
+            // A file here says nothing about which run elsewhere wrote it.
+            _ => bench::meta(path, &metric, &picks)
+                .map(|(found, value)| (found, value.filter(|_| args.from.is_none()))),
+        }
+    });
     let (value, exit, note) = match meta {
         Some(Err(why)) => (None, 1, Some(why)),
         Some(Ok((found, Some(value)))) => {
@@ -126,7 +147,9 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         ));
     }
     (record.value, record.exit) = (value, exit);
-    let earlier = bench::load(&store, &key);
+    // The same run read again is no repeat of it.
+    let mut earlier = bench::load(&store, &key);
+    earlier.retain(|r| r.from.is_none() || r.from != record.from);
     bench::save(&store, &key, &record)?;
     let compared = bench::compare(&earlier, &record);
     for line in notes
@@ -228,6 +251,7 @@ async fn here(
         conditions: BTreeMap::new(),
         repository: None,
         workspace: None,
+        from: None,
     };
     Ok((record, tail.into_inner()))
 }
@@ -325,7 +349,8 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         computer: r.slurm.is_none().then(|| r.computer.clone()).flatten(),
         job: r.slurm.as_ref().and_then(|s| s.job.clone()),
         gpus: rows().find_map(|j| j.gpus),
-        commit: r.head.clone(),
+        // A command in a directory there has no commit here.
+        commit: r.head.clone().or(r.commit.clone()),
         changed: r.changed + r.changed_there,
         tree: r.commit.clone().filter(|_| r.changed_there == 0),
         started_at: r.started_at,
@@ -335,6 +360,7 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         conditions: BTreeMap::new(),
         repository: None,
         workspace: r.directory.clone(),
+        from: Some(r.id.clone()),
     }
 }
 

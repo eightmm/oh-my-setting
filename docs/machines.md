@@ -124,17 +124,19 @@ of the output as `attach` does; a job that left no output file says so.
 
 Conditions are optional. `--set KEY=VALUE` gives them by hand, and `--meta FILE` reads a JSON
 file the command writes once it has ended. That file can hold the metric, at the top or under
-`metrics`; its number is used before the output's. It can also hold the conditions OMS knows:
-`dataset`, `dataset_version`, `split`, `dataset_fingerprint`, `gpu_model`, `gpu_count`,
-`cpu_model`, `cuda`, `driver`, `precision`, `seed`, `batch_size` and `evaluation_budget`, each at
-the top or under `dataset`, `hardware`, `runtime` or `configuration`. `--pick KEY=a.b.c` takes any
-other field. Values are compared as text, with case ignored. A file that is empty, cut off or
-holds `NaN`, or one older than the run that should have written its number, gives no value and
-exit code 1. With `--from`, fetch the file first with `attach ID --get PATH`; only its conditions
-count then, since OMS cannot tell which run wrote it.
+`metrics`; its number is used before the output's. OMS reads these conditions at these paths only,
+since a metric at the top may share a condition's name: `dataset.name`, `dataset.version`,
+`dataset.split`, `dataset.fingerprint`, `hardware.gpu_model`, `hardware.gpu_count`,
+`hardware.cpu_model`, `runtime.cuda`, `runtime.driver`, `runtime.precision`, `configuration.seed`,
+`configuration.batch_size` and `configuration.evaluation_budget`. `--pick KEY=a.b.c` takes any
+other field. Values are compared as text, with case ignored. A file that is empty or cut off, has
+`NaN` in the metric or a condition, or that the run did not write (its time, size and inode are
+as before), gives no value, no conditions and exit code 1. With `--from`, fetch the file first with
+`attach ID --get PATH`; only its conditions count then, since OMS cannot tell which run wrote it.
+Reading the same run again replaces its record.
 
 ```bash
-oms-v2 bench docking --metric auc --kind quality --meta out/results.json -- python eval.py
+oms-v2 bench docking --metric auc --kind quality --meta out/results.json -- python eval.py  # out/ is ignored by Git
 oms-v2 bench speed --metric ligands_per_second --kind speed --set gpu_model=A100 \
   --set gpu_count=1 --set precision=bf16 -- make bench
 ```
@@ -144,8 +146,8 @@ Each earlier run is judged against the new one as `comparable`, `partially_compa
 
 | `--kind` | must be the same | ignored |
 |---|---|---|
-| `speed` | GPU model and count, precision; with `gpu_count=0` the CPU model. A different batch size or CPU model counts against it | the machine |
-| `quality` | dataset, its version and split, evaluation budget. A different fingerprint counts against it | GPUs, CPU, CUDA, driver, the machine |
+| `speed` | GPU model and count, precision; with `gpu_count=0` the CPU model. A batch size or CPU model counts when either side has it | the machine |
+| `quality` | dataset, its version and split, evaluation budget. A fingerprint counts when either side has it | GPUs, CPU, CUDA, driver, the machine |
 | none | every condition either side has, the machine and the computer | |
 
 A condition one side lacks makes the result `unknown`, never the same. The GPU count Slurm reports
@@ -160,8 +162,9 @@ better or worse the mean is. One run on a side is called one observation. Differ
 between means, but flagged when a side has one run. Nothing is said about chance.
 
 A run read with `--from` whose files are not the ones here now is flagged, and so is a run whose
-commit is unknown. The listing marks the runs of the files here now. Keep result files ignored by
-Git: an untracked file in the repository is part of the code's identity.
+commit is unknown. Private files that `on` leaves here, such as `.env`, are no part of the code's
+identity. The listing marks the runs of the files here now. Keep result files ignored by Git: any
+other untracked file in the repository is part of the code's identity.
 
 ## States
 

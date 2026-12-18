@@ -203,6 +203,8 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/ssh.sh");
     symlink(fs::canonicalize(fake).unwrap(), rig.home.join("bin/ssh")).unwrap();
     rig.config("[machines.lab]\nhost = \"lab.invalid\"");
+    // A private file stays here, and the code is the same without it.
+    fs::write(rig.repo.join(".env"), "A=1\n").unwrap();
     let command = "echo loss: $(cat ~/val) epochs";
     let mut ids = Vec::new();
     for value in ["0.5", "0.4"] {
@@ -215,7 +217,9 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     let go = |id: &str| bench(&rig, &["fit", "--metric", "loss", "--lower", "--from", id]);
     let first = go(&ids[0]);
     assert!(
-        first.status.success() && err(&first).contains("[fit 0.5 at "),
+        first.status.success()
+            && err(&first).contains("[fit 0.5 at ")
+            && !err(&first).contains("not on the files here now"),
         "{first:?}"
     );
     // The same code twice: repeats, not a change.
@@ -224,6 +228,11 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         err(&second).contains(": this code: n=2, mean 0.45, median 0.45, min 0.4, max 0.5, sd "),
         "{second:?}"
     );
+    // One run read again is still one run.
+    go(&ids[1]);
+    let again = go(&ids[1]);
+    assert!(err(&again).contains(": this code: n=2, "), "{again:?}");
+    assert_eq!(records(&rig, "fit").len(), 2);
     let last = &records(&rig, "fit")[1];
     assert_eq!(
         (
@@ -240,13 +249,13 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     assert!(out(&bench(&rig, &["fit"])).contains("(the files here now)"));
     // A file here may be any run's: of a run elsewhere only its conditions count.
     let file = rig.home.join("fetched.json");
-    fs::write(&file, r#"{"loss": 0.1, "dataset": "casf"}"#).unwrap();
+    fs::write(&file, r#"{"loss": 0.1, "dataset": {"name": "casf"}}"#).unwrap();
     let path = file.to_str().unwrap();
     let words = [
         "fit", "--metric", "loss", "--lower", "--from", &ids[1], "--meta", path,
     ];
     assert!(bench(&rig, &words).status.success());
-    let last = &records(&rig, "fit")[2];
+    let last = &records(&rig, "fit")[1];
     assert_eq!(
         (&last["value"], &last["conditions"]["dataset"]),
         (&json!(0.4), &json!("casf"))
@@ -286,7 +295,7 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
         ];
         bench(&rig, &words.concat())
     };
-    let data = r#""dataset": {"name": "casf", "version": "2016", "split": "test"}, "evaluation_budget": 100"#;
+    let data = r#""dataset": {"name": "casf", "version": "2016", "split": "test"}, "configuration": {"evaluation_budget": 100}"#;
     let first = quality(
         &["--set", "gpu_model=A100"],
         &format!("{{{data}, \"metrics\": {{\"auc\": 0.8}}}}"),
@@ -328,7 +337,7 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
         text.contains("incomparable against 0.9 at ") && text.contains("other dataset (casf)"),
         "{text}"
     );
-    let unknown = data.replace(r#", "evaluation_budget": 100"#, "");
+    let unknown = data.replace(r#", "configuration": {"evaluation_budget": 100}"#, "");
     let text = err(&quality(&[], &format!("{{{unknown}, \"auc\": 0.95}}")));
     assert!(
         text.contains("unknown against") && text.contains("evaluation_budget unknown for this run"),
@@ -338,7 +347,7 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
     // Incomplete or not finite: no value, exit 1, and why.
     for (json, why) in [
         (r#"{"auc": 0.9"#, "ends too early: the output is incomplete"),
-        (r#"{"auc": NaN}"#, "holds NaN or Infinity"),
+        (r#"{"auc": NaN}"#, "has auc = NaN, not a finite number"),
         (r#"{"auc": "Infinity"}"#, "not a finite number"),
     ] {
         let bad = quality(&[], json);
@@ -348,22 +357,37 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
             "{bad:?}"
         );
     }
+    // NaN elsewhere in the file is no matter, and a metric at the top named like a
+    // condition is no condition.
+    let fine = quality(
+        &[],
+        &format!("{{{data}, \"curve\": [NaN, 1], \"precision\": 0.83, \"auc\": 0.97}}"),
+    );
+    assert!(fine.status.success(), "{fine:?}");
+    let kept = records(&rig, "acc").pop().unwrap();
+    assert!(kept["conditions"].get("precision").is_none(), "{kept}");
     let inf = bench(&rig, &["acc", "--metric", "auc", "--", "echo auc: inf"]);
     assert!(
         err(&inf).contains("auc is inf, not a finite number"),
         "{inf:?}"
     );
-    // A file this run did not write holds no number of this run.
-    fs::write(&file, r#"{"auc": 0.99}"#).unwrap();
-    let touched = std::process::Command::new("touch")
-        .args(["-d", "2020-01-01", path])
-        .status();
-    assert!(touched.unwrap().success());
-    let stale = bench(
-        &rig,
-        &["acc", "--metric", "auc", "--meta", path, "--", "true"],
-    );
-    assert!(err(&stale).contains("is older than this run"), "{stale:?}");
+    // A file this run did not write, even one written the moment before, gives
+    // neither a number nor conditions of this run.
+    for (json, command) in [
+        (r#"{"auc": 0.99}"#, "true"),
+        (r#"{"dataset": {"name": "old"}}"#, "echo auc: 0.5"),
+    ] {
+        fs::write(&file, json).unwrap();
+        let words = ["acc", "--metric", "auc", "--meta", path, "--", command];
+        let stale = bench(&rig, &words);
+        assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+        assert!(
+            err(&stale).contains("was not written by this run: neither its auc nor its conditions"),
+            "{stale:?}"
+        );
+        let kept = records(&rig, "acc").pop().unwrap();
+        assert!(kept["value"].is_null() && kept["conditions"].get("dataset").is_none());
+    }
     let wrong = bench(
         &rig,
         &["acc", "--metric", "auc", "--set", "gpu", "--", "true"],
