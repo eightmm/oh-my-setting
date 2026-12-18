@@ -122,11 +122,13 @@ requests of that branch, whose cached prefix a provider then reads anew once:
 two loaded a request carries 1,319, a little more than before. Without `tool_search`
 (`pi -ne`) they are declared from the start: 1,102 tokens without machines, 1,270 with
 them. Switching `tool_search` on also lets the model load the user's own deferred MCP
-tools. The test's limit is now 3,750 characters of `oms_` tools, `tool_search` and their
-rules, for the `tool_search` case only: 3,596 measured, then 3,747 with `verify` of
-`oms_agents` and `oms_goal`'s place in that rule (about 38 tokens; `node tests/context.ts`
-then counts 4,097 characters). `oms_goal` itself, 1,190 characters or about 298 tokens, is
-declared only while a goal is set. The regrouped text was not tried on a model.
+tools. The test's limit is now 3,600 characters of `oms_` tools, `tool_search` and their
+rules (3,596 measured), for the `tool_search` case only; the regrouped text was not tried
+on a model. The `recap` view of `oms_status` then added 73 characters, about 18 tokens with
+`o200k_base`, to every request; the limit became 3,700, with 3,668 used. `verify` of
+`oms_agents` (81 characters) and `oms_goal`'s place in that rule (70) made it 3,820 (`node tests/context.ts`: 4,170), and
+the limit 3,850. `oms_goal` itself, 1,190 characters or about 298 tokens, is declared
+only while a goal is set.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

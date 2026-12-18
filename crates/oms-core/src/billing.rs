@@ -387,6 +387,12 @@ fn admit_at(
         let window = quota
             .fullest(model.quota_group.as_deref(), now)
             .expect("exhausted comes from a window");
+        if let Some(cause) = window.cause() {
+            return Err(Failure::new(
+                FailureKind::QuotaExhausted,
+                format!("{id}: {cause}"),
+            ));
+        }
         let detail = if window.used_percent < 100.0 {
             "; stopping early because further use could spend credits"
         } else {

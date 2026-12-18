@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, cluster, digest, github, goal, machines,
+    PROTOCOL_VERSION, VERSION, bench, cluster, digest, github, goal, machines,
     process::Lines,
     remote,
     runs::{Manager, Notice},
@@ -46,6 +46,7 @@ pub const METHODS: &[&str] = &[
     "history.undo",
     "goal.get",
     "goal.update",
+    "bench.recent",
     "shutdown",
 ];
 
@@ -172,6 +173,10 @@ struct Session {
 struct Steer {
     id: String,
     text: String,
+    /// The same key is delivered once.
+    key: Option<String>,
+    /// The caller's session; a run of another session is not told.
+    session: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -209,10 +214,11 @@ fn notification(notice: Notice) -> Value {
         Notice::Progress {
             id,
             activity,
+            status,
             resume_at,
         } => (
             "agent.progress",
-            json!({"id": id, "activity": activity, "resume_at": resume_at}),
+            json!({"id": id, "activity": activity, "status": status, "resume_at": resume_at}),
         ),
         Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
     };
@@ -451,7 +457,10 @@ impl Server {
             }
             "agent.steer" => {
                 let p: Steer = parse(params)?;
-                json!({"run": view(&manager.steer(&p.id, &p.text)?)})
+                let (key, session) = (p.key.as_deref(), p.session.as_deref());
+                let steered = manager.steer(&p.id, &p.text, key, session).await?;
+                json!({"run": view(&steered.run), "delivery": steered.delivery,
+                    "why": steered.why, "duplicate": steered.duplicate})
             }
             "agent.cancel" => {
                 let p: Id = parse(params)?;
@@ -557,6 +566,14 @@ impl Server {
             "goal.update" => {
                 let (goal, next) = goal::update(manager, parse(params)?).await?;
                 json!({"goal": goal, "next": next})
+            }
+            "bench.recent" => {
+                let p: Place = parse(params)?;
+                let Ok((_, key)) = bench::project(Path::new(&p.cwd)).await else {
+                    return Ok(json!({"text": ""}));
+                };
+                let all = bench::load(&manager.store, &key);
+                json!({"text": bench::recent(&all, crate::now(), 5).join("\n")})
             }
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })

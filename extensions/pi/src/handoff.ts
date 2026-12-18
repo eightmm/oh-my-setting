@@ -143,7 +143,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 				return { content: [{ type: "text", text: `${name(model)} goes on from here. Next: ${params.next}` }], details: { state: "switched", model: name(model) } };
 			}
 			const brief = [
-				"Go on with this work. An earlier session handed it over with this brief; its conversation is not here. Do what the user asked; a proposal needs their yes first.",
+				`${format.HANDED}; its conversation is not here. Do what the user asked; a proposal needs their yes first.`,
 				...PARTS.flatMap((part) => {
 					// The model may have read hostile text; the brief reaches the next session as the user's words.
 					const text = format.clean(params[part] ?? "").trim();

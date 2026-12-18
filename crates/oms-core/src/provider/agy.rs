@@ -106,12 +106,6 @@ pub fn events(row: &Value) -> Vec<Event> {
 }
 
 pub async fn probe(p: &Probe<'_>, s: &mut Status) {
-    s.supports = Supports {
-        streaming: true,
-        resume: true,
-        read_only: true,
-        write: true,
-    };
     let (models, usage) = tokio::join!(p.text(&["models"]), p.json(&["usage", "--json"]));
     let groups = usage.as_ref().map_or(Vec::new(), quota::agy_groups);
     match models {

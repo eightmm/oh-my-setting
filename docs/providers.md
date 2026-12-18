@@ -20,6 +20,22 @@ the run while its shell tool was working and looked for survivors.
 | Live: cancel, nothing left | yes | yes | yes | no | – |
 | Live: follow-up | yes | yes | yes | yes | – |
 
+**Capabilities.** Each provider's status carries `capabilities`: what OMS does
+with it through its adapter, which can be less than its CLI offers. The table is
+`provider/caps.rs`. A level is `supported`, `unsupported` (OMS does not do it
+with this provider), `experimental` (through an interface its CLI calls
+experimental), `unknown`, `unavailable` (the CLI or its login is missing, or a
+requirement on this machine is not met) or `verified`: supported and shown working
+by a run of the installed version. A run shows only what it does itself: streaming,
+usage reporting, a write that changed files, a resumed session. Read only and
+cancel are restrictions on the run, and a receipt for an instruction does not
+show that the turn used it, so these are never verified. A later run that fails
+at it (a stream OMS cannot read, a result without usage) takes it back, a run of
+a CLI that changed after it was read records nothing, and a new version starts
+over at `supported`. OMS decides by `write`, `session_resume`, `live_steering` and
+`queued_followup`; the others are informational. `oms_status about=models` and
+`oms-v2 doctor` show them.
+
 **Kiro** is used only when you name it. Its
 [FAQ](https://kiro.dev/faq/) allows Kiro CLI and software development
 automation, but forbids "third-party automation harnesses … that route requests
@@ -35,10 +51,36 @@ CLI; Pi's Anthropic login is not used as a worker.
 running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has
 `steer`, but OMS starts `codex exec` and `pi --mode json`, which read one task.
 agy's stream input runs a turn per message, no more than a follow-up; its ACP
-server can steer. For Kiro it is unknown. For these OMS queues the text as a
-follow-up, or refuses it for a write run, whose copy does not outlive it.
-Claude's side was checked with the real CLI against a stand-in for its API on
-this machine, not with a live model.
+server has no steering either. For Kiro it is unknown. For these the instruction
+is `unsupported`, and Pi's extension starts it as a follow-up that waits for the
+run, or it is refused for a write run, whose copy does not outlive it. Claude
+reports `command_lifecycle` `queued` for a message with a `uuid` once it has
+taken it in for a turn, even while that turn still waits for its API (seen with
+2.1.352); that is when an instruction counts as `acknowledged`, which does not
+say that the work used it. A live haiku run did use one.
+
+**Persistent workers are deferred.** Two protocols would let a run take
+instructions and stay resumable, but each loses a guard that the one-shot
+adapters keep, so OMS does not use them yet:
+
+- `codex app-server` (0.178.0) has `thread/start`, `turn/steer` and
+  `turn/interrupt`, but none of `codex exec`'s `--ignore-user-config` and
+  `--ignore-rules`. The user's configuration then applies to the worker: MCP
+  servers (`-c mcp_servers={}` did not remove them in a test with a scratch
+  configuration), its notify program, hooks, model providers and execpolicy
+  rules. It becomes usable once app-server can ignore the user's configuration
+  and rules, or a thread can start from a clean configuration instead of one
+  merged onto the user's.
+- `agy acp` (1.6.0) has `session/new`, `session/load`, `session/prompt` and
+  `session/cancel`, and takes `--sandbox`, but not `--settings`. Its sessions
+  set only `model`, `thought_level` and `mode` (`default`, `accept-edits`,
+  `auto`, `plan`). That loses `useG1Credits: false`, so AI credits could be
+  spent, and the deny rules of a read-only run, so read only would rest on the
+  user's own settings. It becomes usable once ACP takes settings, or at least a
+  credits switch and permission rules per session.
+
+Until then live steering is Claude's only, and codex, agy and kiro take a
+follow-up that waits for the run (`queued_followup`).
 
 ## Billing
 
@@ -59,12 +101,29 @@ this machine, not with a live model.
 | kiro | not reported | refuses from 98% |
 | pi | accounts, limits and credits are not reported | runs when you name it, and says so in the route |
 
+**Refusals beside the limits.** Codex can refuse plan use while its 5-hour and weekly
+windows have room. OMS refuses then too, because it cannot tell whether a run would
+spend the workspace's credits or fail, and names the cause instead of a window:
+
+| Codex reports | Shown as | Ends |
+|---|---|---|
+| `spendControlReached` | workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply | when the admin raises it; no reset time is known |
+| `ordinaryUsageAllowed: false` | plan usage not allowed now; only credits would run | unknown |
+
+Neither borrows the reset of another window, and neither expires by itself: it holds
+until a later reading no longer reports it.
+
 **What this cannot promise.** 98% is a margin, not a limit: percentages are
 rounded, arrive late, and one long request can use more than 2%. What was used
 before a stop is spent, possibly from credits. Only the provider's own account
 settings rule that out. With `strict_no_overage = true` OMS runs nothing unless
 the provider shows a current quota and credits that are off; that refuses Pi,
 Kiro and any account that holds credits.
+
+When Claude's stream says that its usage limit refused a request (`rate_limit_event`
+with status `rejected`, or `system/api_retry` with `usage_limit`), the run's
+`quota_exhausted` failure carries `resets_at`, the reset in Unix seconds. Other
+providers do not say it in their stream, so it is absent there.
 
 **How long a reading lives.** A login, its plan limits and its models are read by
 starting the provider's CLI. A session keeps a reading for 5 minutes (15 seconds when

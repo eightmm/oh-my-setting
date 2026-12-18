@@ -92,7 +92,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_750, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_850, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -167,6 +167,7 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		{ local: ["one", "two"], paid: ["paid", "one"] },
 	);
 	writeFileSync(join(r.repo, "a.txt"), "edited\n");
+	writeFileSync(join(r.home, "AGENTS.md"), `${"Keep the rules of this project. ".repeat(20)}\n`);
 
 	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/one");
 	const settled = () => session.seen.out.split('"type":"agent_settled"').length - 1;
@@ -211,7 +212,7 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		assert.equal(second.model, "two");
 		assert.match(users(second).join(), /GOAL-2/);
 		const [, filled] = await say("what fills it");
-		assert.match(words(filled.messages.at(-1)), /^local\/two: context [^]*system prompt: [1-9][^]*schemas of \d+ tools: [1-9][^]*user: Go on with this work/);
+		assert.match(words(filled.messages.at(-1)), /^local\/two: context [^]*system prompt: [1-9][^\n]*\n {2}project instructions: [1-9][^]*schemas of \d+ tools: [1-9][^]*user: Go on with this work/);
 		const [, kept] = await say("only the model");
 		assert.equal(kept.model, "one");
 		assert.match(users(kept).join(), /GOAL-2[^]*only the model/);

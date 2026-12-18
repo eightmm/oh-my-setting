@@ -166,8 +166,8 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
 fn list(all: &[Record], name: Option<&str>, here: Option<&str>, json: bool) -> Result<ExitCode> {
     let now = oms_core::now();
     let line = |r: &Record| match here.is_some() && r.tree.as_deref() == here {
-        true => line(r, now) + "  (the files here now)",
-        false => line(r, now),
+        true => bench::line(r, now) + "  (the files here now)",
+        false => bench::line(r, now),
     };
     if let Some(name) = name {
         let all: Vec<_> = all.iter().filter(|r| r.name == name).collect();
@@ -177,7 +177,7 @@ fn list(all: &[Record], name: Option<&str>, here: Option<&str>, json: bool) -> R
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let names = names(all);
+    let names = bench::names(all);
     if json {
         let rows = names.iter().map(
             |(name, (runs, last))| serde_json::json!({"name": name, "runs": runs, "last": last}),
@@ -366,43 +366,6 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         workspace: r.directory.clone(),
         from: Some(r.id.clone()),
     }
-}
-
-pub(crate) fn ago(secs: i64) -> String {
-    match secs.max(0) {
-        s if s < 120 => format!("{s}s"),
-        s if s < 7200 => format!("{}min", s / 60),
-        s if s < 172_800 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86_400),
-    }
-}
-
-/// One record for a reader.
-fn line(r: &Record, now: i64) -> String {
-    let value = match r.value {
-        Some(v) => format!("{v} {}", r.metric),
-        None => format!("no value (exit {})", r.exit),
-    };
-    let command = scrub::head(r.command.lines().next().unwrap_or_default(), 60);
-    let place = format!("{} {}s", r.machine, r.secs);
-    let kind = r.kind.map(|k| format!("{k:?} ").to_lowercase());
-    let given = r.conditions.iter().map(|(k, v)| format!("{k}={v} "));
-    let given: String = kind.into_iter().chain(given).collect();
-    format!(
-        "{} ago  {value}  {}  {place}  {given}{command}",
-        ago(now - r.started_at),
-        bench::at(r)
-    )
-}
-
-/// Each benchmark with how often it ran and its last record.
-fn names(all: &[Record]) -> BTreeMap<&str, (usize, &Record)> {
-    let mut out = BTreeMap::new();
-    for r in all {
-        let seen = out.entry(r.name.as_str()).or_insert((0, r));
-        *seen = (seen.0 + 1, r);
-    }
-    out
 }
 
 pub fn host() -> Option<String> {

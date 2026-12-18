@@ -741,6 +741,60 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
     )
 }
 
+/// `90s`, `5min`, `3h`, `2d`.
+pub fn ago(secs: i64) -> String {
+    match secs.max(0) {
+        s if s < 120 => format!("{s}s"),
+        s if s < 7200 => format!("{}min", s / 60),
+        s if s < 172_800 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+/// One record for a reader.
+pub fn line(r: &Record, now: i64) -> String {
+    let value = match r.value {
+        Some(v) => format!("{v} {}", r.metric),
+        None => format!("no value (exit {})", r.exit),
+    };
+    let command = scrub::head(r.command.lines().next().unwrap_or_default(), 60);
+    let place = format!("{} {}s", r.machine, r.secs);
+    let kind = r.kind.map(|k| format!("{k:?} ").to_lowercase());
+    let given = r.conditions.iter().map(|(k, v)| format!("{k}={v} "));
+    let given: String = kind.into_iter().chain(given).collect();
+    format!(
+        "{} ago  {value}  {}  {place}  {given}{command}",
+        ago(now - r.started_at),
+        at(r)
+    )
+}
+
+/// Each benchmark with how often it ran and its last record.
+pub fn names(all: &[Record]) -> BTreeMap<&str, (usize, &Record)> {
+    let mut out = BTreeMap::new();
+    for r in all {
+        let seen = out.entry(r.name.as_str()).or_insert((0, r));
+        *seen = (seen.0 + 1, r);
+    }
+    out
+}
+
+/// Each benchmark of a project in one line: how often it ran and its last record.
+pub fn recent(all: &[Record], now: i64, most: usize) -> Vec<String> {
+    let mut names: Vec<_> = names(all).into_iter().collect();
+    names.sort_by_key(|(_, (_, last))| -last.started_at);
+    let more = names.len().saturating_sub(most);
+    let mut lines: Vec<String> = names
+        .into_iter()
+        .take(most)
+        .map(|(name, (runs, last))| format!("{name}: {runs} runs, last {}", line(last, now)))
+        .collect();
+    if more > 0 {
+        lines.push(format!("and {more} more benchmarks"));
+    }
+    lines
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -62,6 +62,13 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
         String::from_utf8_lossy(&out.stderr).contains("quota_exhausted"),
         "{out:?}"
     );
+    // A workspace's spend control is named as such, without a reset of the plan's windows.
+    let spent = limits(20, true).replace(r#""credits""#, r#""spendControlReached":true,"credits""#);
+    rig.put("codex.limits", &spent);
+    let out = rig.cli(&["run", "--provider", "codex", "x"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("workspace spend limit is reached"), "{said}");
+    assert!(!said.contains("resets in"), "{said}");
 
     // With credits on the account the plan limit alone would not stop the CLI.
     rig.put("codex.limits", &limits(99, true));
@@ -160,9 +167,14 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
     assert_eq!(
         (
             &parked["params"]["resume_at"],
-            &parked["params"]["activity"]
+            &parked["params"]["activity"],
+            &parked["params"]["status"]
         ),
-        (&json!(soon), &json!("waiting for reset"))
+        (&json!(soon), &json!("waiting for reset"), &json!("waiting"))
+    );
+    assert_eq!(
+        c.call("agent.get", json!({"id": next})).unwrap()["run"]["status"],
+        "waiting"
     );
     // One that waits can be cancelled.
     c.until(|n| n["params"]["id"] == dropped && !n["params"]["resume_at"].is_null());
@@ -1189,7 +1201,7 @@ fn a_broken_config_is_an_error_everywhere() {
     );
     let mut c = rig.serve_raw();
     let error = c
-        .call("initialize", json!({"protocol_version": 3}))
+        .call("initialize", json!({"protocol_version": 4}))
         .unwrap_err();
     assert!(error["message"].as_str().unwrap().contains("allow_metered"));
 }

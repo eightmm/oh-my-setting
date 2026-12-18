@@ -5,7 +5,9 @@ use crate::{
     config::{Config, Login, OnExhausted, Paths, Project},
     history::{self, History},
     process::{self, End, Spec},
-    provider::{Auth, Billing, Event, Job, Kind, ModelInfo, Status, classify},
+    provider::{
+        Auth, Billing, Capabilities, Capability, Event, Job, Kind, ModelInfo, Status, classify,
+    },
     quota::Overage,
     routing::{self, Choice, Plan, Want},
     scrub, served,
@@ -42,6 +44,10 @@ const MAX_SUMMARY: usize = 6000;
 const UNREAD: usize = 8;
 /// Instructions for one run; more than that is another task.
 const MAX_ADDED: usize = 32;
+/// Longest key a caller may give an instruction.
+const MAX_KEY: usize = 128;
+/// How long an instruction's receipt is awaited before it is reported as sent.
+const ACK_WAIT: Duration = Duration::from_secs(1);
 /// Turn starts the core remembers: one per session, and a few turns more.
 const LOOKS: usize = 16;
 /// The longest a refused run, or a paused goal, waits for its plan to reset.
@@ -58,7 +64,8 @@ pub enum Notice {
     Progress {
         id: String,
         activity: String,
-        /// Set while a queued run waits for its plan to reset.
+        status: RunStatus,
+        /// Set while a run waits for its plan to reset.
         resume_at: Option<i64>,
     },
     Finished {
@@ -113,6 +120,17 @@ pub struct Manager {
     writing: tokio::sync::Mutex<()>,
     /// Held while the work of a dead core is collected.
     recovering: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// How far an instruction got; see [`Manager::steer`].
+#[derive(Debug, Serialize)]
+pub struct Steered {
+    pub run: RunRecord,
+    pub delivery: Delivery,
+    /// Why it was not delivered, and what to do instead.
+    pub why: Option<String>,
+    /// The same key was given before; nothing was sent again.
+    pub duplicate: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -195,6 +213,14 @@ impl Manager {
         let (orphans, manager) = (self.store.orphans()?, self.clone());
         // All of them before the first is collected, which can take long.
         for run in &orphans {
+            // Read again: its owner may have finished it before it died.
+            if let Ok(mut marked) = self.store.load(&run.id)
+                && marked.status.is_live()
+                && marked.status != RunStatus::Orphaned
+                && marked.enter(RunStatus::Orphaned)
+            {
+                let _ = self.store.save(&marked);
+            }
             process::stop_orphan(run.child.as_ref(), &run.id);
         }
         let count = orphans.len();
@@ -233,7 +259,7 @@ impl Manager {
                     run.route.push(e.to_string());
                 }
             }
-            run.status = RunStatus::Interrupted;
+            run.enter(RunStatus::Interrupted);
             run.finished_at = Some(crate::now());
             run.error = Some(Failure::new(
                 FailureKind::Interrupted,
@@ -364,6 +390,12 @@ impl Manager {
                 if text.contains('@') {
                     *text = "an address in this note was left out".into();
                 }
+            }
+            if let Some(version) = &status.version {
+                let saw = |c: Capability| self.store.recall("verified", &[login.kind.id(), c.id()]);
+                status
+                    .capabilities
+                    .verify(|c| saw(c).as_deref() == Some(version));
             }
             Ok(status)
         };
@@ -541,7 +573,8 @@ impl Manager {
         if refused.kind != FailureKind::QuotaExhausted {
             return None;
         }
-        let at = self.reset(req).await?;
+        // The readings first; else what the provider said when it refused.
+        let at = self.reset(req).await.or(refused.resets_at)?;
         if at - since > PARK_LIMIT {
             let hours = PARK_LIMIT / 3600;
             refused.message.push_str(&format!(
@@ -569,6 +602,7 @@ impl Manager {
         };
         let activity = "waiting for reset".to_string();
         let parked = self.update(id, |run| {
+            run.enter(RunStatus::Waiting);
             run.activity = Some(activity.clone());
             run.resume_at = Some(at);
         });
@@ -579,6 +613,7 @@ impl Manager {
             let notice = Notice::Progress {
                 id: id.into(),
                 activity,
+                status: RunStatus::Waiting,
                 resume_at: Some(at),
             };
             let _ = tx.send(notice).await;
@@ -595,10 +630,16 @@ impl Manager {
                 _ = tick.tick() => if self.store.cancel_requested(id) { break Err(()) },
             }
         };
-        self.update(id, |run| {
+        let woken = self.update(id, |run| {
+            if woke.is_ok() {
+                run.enter(RunStatus::Queued);
+            }
             run.activity = None;
             run.resume_at = None;
         });
+        if let Some(run) = woken {
+            let _ = self.store.save(&run);
+        }
         woke
     }
 
@@ -733,6 +774,7 @@ impl Manager {
             }
             let mut run = self.record(&req)?;
             if let (Some(id), Some(_)) = (&req.continue_run, &after) {
+                run.enter(RunStatus::Waiting);
                 run.activity = Some(format!("waiting for {id}"));
             }
             live.insert(
@@ -817,6 +859,16 @@ impl Manager {
         {
             return Err(Failure::invalid(format!("run {id} belongs to {used}")));
         }
+        // A follow-up sent while the run works waits for it, where its provider allows.
+        let kind = old.provider.as_deref().and_then(|p| self.login(p));
+        if let Some((login, _)) = kind.filter(|_| old.status.is_live())
+            && !Capabilities::of(login.kind).usable(Capability::QueuedFollowup)
+        {
+            let name = login.kind.id();
+            return Err(Failure::invalid(format!(
+                "run {id} is on {name}, which takes no follow-up"
+            )));
+        }
         if !old.status.is_live() && (old.provider.is_none() || old.provider_session.is_none()) {
             return Err(Failure::invalid(format!(
                 "run {id} has no provider session"
@@ -886,6 +938,7 @@ impl Manager {
             verified: None,
             owner: self.me.clone(),
             child: None,
+            instructions: vec![],
         })
     }
 
@@ -933,7 +986,10 @@ impl Manager {
                 }
                 Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
             }
-            self.update(id, |run| run.activity = None);
+            self.update(id, |run| {
+                run.enter(RunStatus::Queued);
+                run.activity = None;
+            });
         }
         // Once more after a wait for a used-up plan to reset.
         let mut parked = None;
@@ -993,18 +1049,20 @@ impl Manager {
                     if !waited {
                         waited = true;
                         let text = format!("waiting: all places for {name} are taken");
-                        self.update(id, |run| run.activity = Some(text.clone()));
+                        self.update(id, |run| {
+                            run.enter(RunStatus::Waiting);
+                            run.activity = Some(text.clone());
+                        });
                         let _ = self.store.save(&snapshot());
                         if let Some(tx) = &self.notices {
-                            let id = id.into();
-                            let (activity, resume_at) = (text, None);
-                            let _ = tx
-                                .send(Notice::Progress {
-                                    id,
-                                    activity,
-                                    resume_at,
-                                })
-                                .await;
+                            let (id, status) = (id.into(), RunStatus::Waiting);
+                            let progress = Notice::Progress {
+                                id,
+                                activity: text,
+                                status,
+                                resume_at: None,
+                            };
+                            let _ = tx.send(progress).await;
                         }
                     }
                     tokio::select! {
@@ -1051,7 +1109,13 @@ impl Manager {
                 let program = statuses.iter().find(|s| s.id == name);
                 let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
                 let began = self.begin(id, &req, |run| {
-                    run.status = RunStatus::Running;
+                    run.enter(RunStatus::Starting);
+                    // The prompt below carries what was queued for it.
+                    for told in &mut run.instructions {
+                        if told.delivery == Delivery::Queued {
+                            told.delivery = Delivery::InPrompt;
+                        }
+                    }
                     run.started_at = run.started_at.or(Some(crate::now()));
                     run.provider = Some(choice.provider.clone());
                     run.model = Some(choice.model.id.clone());
@@ -1119,6 +1183,21 @@ impl Manager {
                         }
                     }
                 }
+                // The version read before the run, unless its program changed since.
+                let status = statuses.iter().find(|s| s.id == name);
+                if let Some((status, version)) =
+                    status.and_then(|s| Some((s, s.version.as_deref()?)))
+                    && unchanged(status)
+                {
+                    let run = snapshot();
+                    let failed = failure.as_ref().map(|f| f.kind);
+                    for (capability, works) in shown(&run, failed, mismatch, resume.is_some()) {
+                        let about = [login.kind.id(), capability.id()];
+                        // An empty word matches no version, so a failure takes it back.
+                        let word = if works { version } else { "" };
+                        let _ = self.store.remember("verified", &about, word);
+                    }
+                }
                 let status = match failure.as_ref().map(|f| f.kind) {
                     None => RunStatus::Succeeded,
                     Some(FailureKind::Cancelled) => RunStatus::Cancelled,
@@ -1161,8 +1240,12 @@ impl Manager {
         }
     }
 
-    fn ended(&self, mut run: RunRecord, status: RunStatus, error: Option<Failure>) -> RunRecord {
-        run.status = status;
+    fn ended(
+        &self,
+        mut run: RunRecord,
+        mut status: RunStatus,
+        error: Option<Failure>,
+    ) -> RunRecord {
         run.error = error;
         if let Some(e) = run.error.as_mut()
             && e.kind == FailureKind::Cancelled
@@ -1174,10 +1257,11 @@ impl Manager {
                 .and_then(|l| l.withdrawn.clone())
             {
                 // Not cancelled: the caller is told, as of a login that turned paid.
-                run.status = RunStatus::Failed;
+                status = RunStatus::Failed;
                 *e = Failure::new(FailureKind::BillingBlocked, why);
             }
         }
+        run.enter(status);
         run.finished_at = Some(crate::now());
         run.activity = None;
         run
@@ -1319,6 +1403,7 @@ impl Manager {
             done: false,
             answered: false,
             overage: false,
+            resets_at: None,
             events: 0,
             told: None,
         };
@@ -1326,7 +1411,7 @@ impl Manager {
             .line(&format!("# {} {}", call.login.id, call.choice.model.id));
         let (halt, halted) = watch::channel(false);
         let mut spent = None;
-        let more = call.login.kind.message("").map(|_| {
+        let more = call.login.kind.message("", "").map(|_| {
             let (input, more) = mpsc::channel(UNREAD);
             self.feed(call.id, Some(input));
             more
@@ -1508,7 +1593,9 @@ impl Manager {
         if let Some(run) = self.update(id, |_| {}) {
             return Ok(run);
         }
-        self.store.load(id)
+        let mut run = self.store.load(id)?;
+        orphaned(&mut run);
+        Ok(run)
     }
 
     pub async fn wait(&self, id: &str) -> Result<RunRecord> {
@@ -1525,8 +1612,9 @@ impl Manager {
         runs.retain(|r| session.is_none() || r.session.as_deref() == session);
         runs.truncate(limit);
         for run in &mut runs {
-            if let Some(live) = self.update(&run.id, |_| {}) {
-                *run = live;
+            match self.update(&run.id, |_| {}) {
+                Some(live) => *run = live,
+                None => orphaned(run),
             }
         }
         Ok(runs)
@@ -1538,65 +1626,152 @@ impl Manager {
         }
     }
 
-    /// Gives a working run another instruction. It is refused, with what to do
-    /// instead, where the CLI takes none or the worker has given its answer.
-    pub fn steer(&self, id: &str, text: &str) -> Result<RunRecord> {
+    /// Gives a run another instruction and says how far it got: kept for the
+    /// prompt of a run that has not started, sent to a worker that reads during
+    /// its turn, or refused with what to do instead. The same `key` is delivered
+    /// once, also when asked again after the run ended; a run that has a session
+    /// takes instructions only from it.
+    pub async fn steer(
+        &self,
+        id: &str,
+        text: &str,
+        key: Option<&str>,
+        session: Option<&str>,
+    ) -> Result<Steered> {
         let text = scrub::redact(text.trim()).into_owned();
         if text.is_empty() || text.len() > MAX_TASK {
             return Err(Failure::invalid(format!(
                 "an instruction must be 1 to {MAX_TASK} bytes"
             )));
         }
+        if key.is_some_and(|k| k.is_empty() || k.len() > MAX_KEY) {
+            return Err(Failure::invalid(format!(
+                "a key must be 1 to {MAX_KEY} bytes"
+            )));
+        }
+        let digest = Instruction::digest(&text);
         let run = self.get(id)?;
-        let refuse = |why: &str| {
-            let instead = match run.mode {
-                Mode::ReadOnly => "a follow-up with continue_run starts when it has ended",
-                Mode::Write => "cancel it, or start a new run when it has ended",
-            };
-            Err(Failure::invalid(format!("run {id} {why}; {instead}")))
+        let instead = match run.mode {
+            Mode::ReadOnly => "a follow-up with continue_run starts when it has ended",
+            Mode::Write => "cancel it, or start a new run when it has ended",
         };
+        let refuse = |run: RunRecord, delivery, why: &str| {
+            Ok(Steered {
+                run,
+                delivery,
+                why: Some(format!("run {id} {why}; {instead}")),
+                duplicate: false,
+            })
+        };
+        // What was delivered under this key before, as it stands now.
+        let earlier = |run: RunRecord, key: &str| {
+            let same = run.instructions.iter().find(|t| t.key == key)?;
+            Some(if same.digest == digest {
+                Ok(Steered {
+                    delivery: same.delivery,
+                    run: run.clone(),
+                    why: None,
+                    duplicate: true,
+                })
+            } else {
+                let why = format!("was given another instruction with the key {key}");
+                refuse(run.clone(), Delivery::Rejected, &why)
+            })
+        };
+        if let Some(own) = &run.session
+            && session != Some(own.as_str())
+        {
+            return refuse(run, Delivery::Rejected, "belongs to another session");
+        }
+        if let Some(reply) = key.and_then(|k| earlier(run.clone(), k)) {
+            return reply;
+        }
         if !run.status.is_live() {
-            return refuse("has ended");
+            return refuse(run, Delivery::Rejected, "has ended");
         }
         let kind = run.provider.as_deref().and_then(|p| self.login(p));
-        let Some(kind) = kind.map(|(login, _)| login.kind) else {
-            return refuse("is not at work yet");
-        };
+        let kind = kind.map(|(login, _)| login.kind);
         // The lead also keeps the CLI from reading it as a slash command.
         let told = format!(
             "Further instruction from the calling agent. Your report must still cover the whole \
              task:\n\n{text}"
         );
-        let Some(message) = kind.message(&told) else {
-            let why = format!(
-                "is on {}, which takes no instruction during a run",
-                kind.id()
-            );
-            return refuse(&why);
-        };
-        let run = {
+        let (delivery, key) = {
             let mut all = lock(&self.live);
             let Some(live) = all.get_mut(id) else {
-                return refuse("works in another OMS process");
+                return refuse(run, Delivery::Rejected, "works in another OMS process");
             };
+            let key = key.map_or_else(|| format!("{id}-{}", live.added.len()), Into::into);
+            if let Some(reply) = earlier(live.run.clone(), &key) {
+                return reply;
+            }
             if live.added.len() >= MAX_ADDED {
-                return refuse(&format!("has had {MAX_ADDED} instructions already"));
+                let why = format!("has had {MAX_ADDED} instructions already");
+                return refuse(live.run.clone(), Delivery::Rejected, &why);
             }
-            let Some(input) = &live.input else {
-                return refuse("is just starting or ending");
+            let delivery = match (live.run.status, kind) {
+                // Read with the prompt, which is written when the worker starts.
+                (RunStatus::Queued | RunStatus::Waiting, _) => Delivery::Queued,
+                (_, None) => {
+                    return refuse(live.run.clone(), Delivery::Rejected, "is just starting");
+                }
+                (_, Some(kind)) => {
+                    let steers = Capabilities::of(kind).usable(Capability::LiveSteering);
+                    let message = steers.then(|| kind.message(&told, &wire_id(id, &key)));
+                    let Some(message) = message.flatten() else {
+                        let why = format!(
+                            "is on {}, which takes no instruction during a run",
+                            kind.id()
+                        );
+                        return refuse(live.run.clone(), Delivery::Unsupported, &why);
+                    };
+                    let Some(input) = &live.input else {
+                        let why = "is just starting or ending";
+                        return refuse(live.run.clone(), Delivery::Rejected, why);
+                    };
+                    if input.try_send(message).is_err() {
+                        let why = format!("has not read the last {UNREAD} instructions yet");
+                        return refuse(live.run.clone(), Delivery::Rejected, &why);
+                    }
+                    Delivery::Sent
+                }
             };
-            if input.try_send(message).is_err() {
-                return refuse(&format!("has not read the last {UNREAD} instructions yet"));
-            }
             live.added.push(told);
-            let note = scrub::head(&text, 200).replace('\n', " ");
-            live.run.route.push(format!("told while it worked: {note}"));
-            live.run.clone()
+            live.run.instructions.push(Instruction {
+                key: key.clone(),
+                text: scrub::head(&text, 200).into(),
+                digest,
+                delivery,
+                at: crate::now(),
+            });
+            // Other processes see it, and a retry after a restart finds the key.
+            let _ = self.store.save(&live.run);
+            (delivery, key)
         };
         if let Ok(mut log) = self.store.open_transcript(id) {
             log.line(&format!("» {text}"));
         }
-        Ok(run)
+        // A worker that confirms reading does so at once, or not at all.
+        let until = tokio::time::Instant::now() + ACK_WAIT;
+        // From the store once the run has ended, which may be what woke it.
+        let state = || {
+            let run = self.get(id).ok()?;
+            let told = run.instructions.iter().find(|t| t.key == key)?;
+            Some((told.delivery, run.clone()))
+        };
+        while delivery == Delivery::Sent && tokio::time::Instant::now() < until {
+            match state() {
+                Some((Delivery::Sent, _)) => tokio::time::sleep(Duration::from_millis(20)).await,
+                _ => break,
+            }
+        }
+        let (delivery, run) = state().unwrap_or((delivery, self.get(id)?));
+        Ok(Steered {
+            run,
+            delivery,
+            why: None,
+            duplicate: false,
+        })
     }
 
     /// Stops one run. Cancelling a finished run changes nothing.
@@ -1668,7 +1843,7 @@ impl Manager {
         let mut stopped = Vec::new();
         for live in lock(&self.live).values_mut() {
             let Some(on) = &live.standing else { continue };
-            if live.run.status != RunStatus::Queued
+            if !matches!(live.run.status, RunStatus::Queued | RunStatus::Waiting)
                 || live.run.session.as_deref() != Some(session)
                 || account.is_some_and(|a| a != on)
             {
@@ -1740,6 +1915,7 @@ struct Collector<'a> {
     /// A turn gave its final answer, and another turn began after it.
     answered: bool,
     overage: bool,
+    resets_at: Option<i64>,
     events: usize,
     told: Option<Instant>,
 }
@@ -1763,6 +1939,18 @@ impl Collector<'_> {
 
     fn event(&mut self, event: Event) -> bool {
         let (manager, id) = (self.manager, self.call.id);
+        if self.events == 1 {
+            // The first word of the worker: set up is over, also for other processes.
+            let run = manager.update(id, |run| {
+                if run.status == RunStatus::Starting {
+                    run.enter(RunStatus::Running);
+                }
+            });
+            if let Some(run) = run {
+                let _ = manager.store.save(&run);
+            }
+            self.tell("working".into(), true);
+        }
         let works = matches!(event, Event::Text(_) | Event::Delta(_) | Event::Tool { .. });
         if self.done && works {
             // An instruction came too late for the last turn and gets its own.
@@ -1780,6 +1968,15 @@ impl Collector<'_> {
                 manager.update(id, |run| run.served_model = Some(model));
             }
             Event::Session(_) | Event::Served(_) => {}
+            Event::Received(wire) => {
+                manager.update(id, |run| {
+                    let told = run.instructions.iter_mut();
+                    let mut told = told.filter(|t| wire_id(id, &t.key) == wire);
+                    if let Some(told) = told.next().filter(|t| t.delivery == Delivery::Sent) {
+                        told.delivery = Delivery::Acknowledged;
+                    }
+                });
+            }
             Event::Text(text) => {
                 let text = scrub::redact(&text).into_owned();
                 if !text.trim().is_empty() {
@@ -1813,6 +2010,7 @@ impl Collector<'_> {
             Event::Usage(usage) => {
                 self.usage.get_or_insert_default().add(&usage);
             }
+            Event::Resets(at) => self.resets_at = Some(at),
             Event::Overage => {
                 self.overage = true;
                 return manager.cfg.billing.allow_credit_overage;
@@ -1836,8 +2034,10 @@ impl Collector<'_> {
 
     /// Progress is a hint: throttled, and dropped when the client is behind.
     fn tell(&mut self, activity: String, always: bool) {
-        self.manager
+        let run = self
+            .manager
             .update(self.call.id, |run| run.activity = Some(activity.clone()));
+        let status = run.map_or(RunStatus::Running, |r| r.status);
         let due = self
             .told
             .is_none_or(|t| t.elapsed() > Duration::from_millis(250));
@@ -1848,6 +2048,7 @@ impl Collector<'_> {
             let _ = tx.try_send(Notice::Progress {
                 id: self.call.id.into(),
                 activity,
+                status,
                 resume_at: None,
             });
         }
@@ -1886,6 +2087,10 @@ impl Collector<'_> {
                 self.manager
                     .update(self.call.id, |run| run.route.push(note));
                 Ok(())
+            }
+            Err(mut e) if e.kind == FailureKind::QuotaExhausted => {
+                e.resets_at = e.resets_at.or(self.resets_at);
+                Err(e)
             }
             other => other,
         }
@@ -2046,6 +2251,73 @@ fn withdrawn_text(account: &str) -> String {
     format!(
         "the user withdrew their yes to pay for every run on {account} before this run \
          started, so it was not started. Do not start it again unless the user asks"
+    )
+}
+
+/// What a run showed of its provider: each capability that it used, and whether
+/// it worked. Only what a run itself demonstrates counts. A run that kept to read
+/// only or a worker that died on cancel shows nothing of the provider's own
+/// controls, and a receipt for an instruction does not show that the turn used it.
+fn shown(
+    run: &RunRecord,
+    failed: Option<FailureKind>,
+    mismatch: bool,
+    resumed: bool,
+) -> Vec<(Capability, bool)> {
+    match failed {
+        None if !mismatch => {
+            let mut shown = vec![
+                (Capability::Streaming, true),
+                (Capability::UsageReporting, run.usage.is_some()),
+            ];
+            if run.mode == Mode::Write && !run.changed_files.is_empty() {
+                shown.push((Capability::Write, true));
+            }
+            if resumed {
+                shown.push((Capability::SessionResume, true));
+            }
+            shown
+        }
+        Some(FailureKind::MalformedOutput) => vec![(Capability::Streaming, false)],
+        _ => vec![],
+    }
+}
+
+/// Whether the program a status was read from is still the one there.
+fn unchanged(status: &Status) -> bool {
+    let modified = status
+        .program
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    let secs = modified.and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok());
+    secs.is_some_and(|s| i64::try_from(s.as_secs()).is_ok_and(|s| s <= status.checked_at))
+}
+
+/// A run on disk whose owner is gone, until a core settles it.
+fn orphaned(run: &mut RunRecord) {
+    if run.status.is_live() && !run.owner.as_ref().is_some_and(process::is_alive) {
+        run.enter(RunStatus::Orphaned);
+    }
+}
+
+/// The id an instruction carries to the worker, as the UUID that Claude expects;
+/// the same for the same run and key, so a repeated call matches the first. It
+/// lives as long as one worker, so it need not stay the same across builds.
+fn wire_id(run: &str, key: &str) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let half = |salt: u8| {
+        let mut hasher = DefaultHasher::new();
+        (salt, run, key).hash(&mut hasher);
+        hasher.finish()
+    };
+    let (a, b) = (half(1), half(2));
+    format!(
+        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
+        a >> 32,
+        (a >> 16) & 0xffff,
+        a & 0xfff,
+        b >> 52,
+        b & 0xffff_ffff_ffff
     )
 }
 
