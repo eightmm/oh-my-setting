@@ -25,6 +25,7 @@ pub fn command(job: &Job<'_>) -> Command {
     Command {
         args,
         stdin: job.prompt.as_bytes().to_vec(),
+        env: Vec::new(),
     }
 }
 

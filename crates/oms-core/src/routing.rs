@@ -3,7 +3,7 @@
 use crate::{
     billing,
     config::{Config, OnExhausted, Project},
-    provider::{Auth, Billing, Capability, ModelInfo, Status, vendor},
+    provider::{Auth, Billing, Capability, ModelInfo, Status, Support, vendor},
     types::{Action, Failure, FailureKind, Mode, Profile, Result},
 };
 use serde::Serialize;
@@ -231,10 +231,31 @@ fn candidate(
             format!("{id} is a paid account, which runs only when it is named"),
         );
     }
+    // Unknown, as in a reading that ran out, is left to the checks below.
+    if status.capabilities.get(Capability::ReadOnly) == Support::Unavailable {
+        let why = status
+            .notes
+            .iter()
+            .find_map(|n| n.strip_prefix("cannot run here: "));
+        return refuse(
+            FailureKind::NotInstalled,
+            format!(
+                "{id} cannot run here{}",
+                why.map(|w| format!(": {w}")).unwrap_or_default()
+            ),
+        );
+    }
     if want.mode == Mode::Write && !status.capabilities.usable(Capability::Write) {
+        let why = status
+            .notes
+            .iter()
+            .find_map(|n| n.strip_prefix("read-only here: "));
         return refuse(
             FailureKind::PermissionDenied,
-            format!("{id} runs read-only here"),
+            format!(
+                "{id} runs read-only here{}",
+                why.map(|w| format!(": {w}")).unwrap_or_default()
+            ),
         );
     }
     if want.resume && !status.capabilities.usable(Capability::SessionResume) {

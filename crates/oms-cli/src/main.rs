@@ -214,6 +214,15 @@ enum Command {
     Pane {
         socket: PathBuf,
     },
+    /// Print the environment a Pi worker gets for a folder; the extension's
+    /// tests take its boundary from here.
+    #[command(hide = true)]
+    Sandbox {
+        dir: PathBuf,
+        /// As for a write run, with this host's bwrap.
+        #[arg(long)]
+        write: bool,
+    },
     /// Serve JSON-RPC on stdin and stdout for a harness extension.
     Serve,
 }
@@ -365,7 +374,10 @@ fn own_way() -> bool {
 /// on a thread of their own, which a command that blocks its thread does not hold up. The core stops on
 /// these signals, and the runtime drops what it was still asking, groups and all.
 async fn guarded(command: Command, json: bool) -> Result<ExitCode> {
-    if !matches!(command, Command::Serve | Command::Pane { .. }) {
+    if !matches!(
+        command,
+        Command::Serve | Command::Pane { .. } | Command::Sandbox { .. }
+    ) {
         let (ready, listening) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let watch = async move {
@@ -414,6 +426,22 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
     }
     if let Command::Pane { socket } = &command {
         pane::show(socket).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Command::Sandbox { dir, write } = &command {
+        let paths = Paths::from_env()?;
+        let cfg = oms_core::config::Config::load(&paths)?;
+        let bwrap = write
+            .then(|| oms_core::provider::find_program(None, "bwrap"))
+            .flatten();
+        let env = oms_core::provider::pi::worker_env(&cfg, &paths.state, dir, bwrap.as_deref());
+        say!(
+            "{}",
+            json!(
+                env.into_iter()
+                    .collect::<std::collections::BTreeMap<_, _>>()
+            )
+        );
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Ci {
@@ -491,6 +519,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
     match command {
         Command::Serve
         | Command::Pane { .. }
+        | Command::Sandbox { .. }
         | Command::Cli { .. }
         | Command::Ci { .. }
         | Command::Bench(_)

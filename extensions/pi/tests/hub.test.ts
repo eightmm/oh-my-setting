@@ -218,6 +218,24 @@ test("limits and models are fetched once, on demand", async () => {
 	h.hub.dispose();
 });
 
+test("the memory tab lists the notes, marks one obsolete and deletes one only after y", async () => {
+	const note = (id: string, content: string, status = "active") => ({
+		id, scope: "project", kind: "successful_procedure", key: null, content, source: "explicit_user_instruction", status,
+		created_at: 1, last_verified: 1, project: "/w/.git", machine: null, replaces: null,
+	});
+	const h = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "memory.recall": { entries: [note("m1", "Use uv\u001b[2J"), note("m2", "Old way", "obsolete")], text: "" }, "memory.forget": {} });
+	await h.press(TAB as string, TAB as string, TAB as string);
+	assert.match(h.text(), /› m1 \[project successful procedure\] Use uv\n {3}m2 [^\n]*Old way \(obsolete\)[^]*o obsolete · x delete/);
+	assert.doesNotMatch(h.text(), /\u001b/);
+	await h.press("o", DOWN as string, "x");
+	assert.match(h.text(), /Delete note m2\? y delete/);
+	await h.press("n", "x", "y");
+	const forgets = h.calls.filter(([m]) => m === "memory.forget").map(([, p]) => p);
+	assert.deepEqual(forgets, [{ cwd: "/w", id: "m1" }, { cwd: "/w", id: "m2", delete: true }]);
+	assert.deepEqual(h.calls.find(([m]) => m === "memory.recall")?.[1], { cwd: "/w", obsolete: true });
+	h.hub.dispose();
+});
+
 const written: Run = {
 	...base, id: "w1", action: "delegate", mode: "write", patch: "/s/w1/change.patch", root: "/w", usage: { input_tokens: 90, output_tokens: 7, cached_tokens: 0 },
 	changed_files: ["M\ta.ts", "R090\told.ts\tnew.ts"], left_out: ["data/"], kept: "/s/copy",

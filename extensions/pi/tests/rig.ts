@@ -103,7 +103,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 				getAvailable: () => [],
 				find: () => undefined,
 			},
-			sessionManager: { getSessionId: () => "session-1", getSessionFile: () => undefined, buildSessionProjection: () => ({ messages: [] }) },
+			sessionManager: { getSessionId: () => "session-1", getSessionFile: () => undefined, buildSessionProjection: () => ({ messages: [] }), getBranch: () => [] },
 			getContextUsage: () => ({ tokens: 45_000, contextWindow: 400_000, percent: 11.25 }),
 			getSystemPrompt: () => "p".repeat(400),
 			ui: {
@@ -134,7 +134,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 			await self.emit("session_shutdown", { reason });
 			between?.();
 			for (const event of Object.keys(handlers)) delete handlers[event];
-			self.ctx.sessionManager = { getSessionId: () => session, getSessionFile: () => undefined };
+			self.ctx.sessionManager = { getSessionId: () => session, getSessionFile: () => undefined, getBranch: () => [] };
 			oms(api);
 			await self.emit("session_start", { reason });
 			await self.emit("resources_discover");

@@ -1,5 +1,5 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
-use crate::rig::{Client, Rig, alive, eventually};
+use crate::rig::{Client, Rig, WORKER, alive, boundary, eventually};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -44,6 +44,25 @@ fn every_method_and_notification_keeps_its_contract() {
     assert_eq!(keys(&turn), names(&contract["methods"]["history.record"]));
     assert_eq!(keys(&turn["entry"]), names(&contract["change"]));
     let change = json!({"cwd": cwd, "id": turn["entry"]["id"]});
+    let note = json!({"cwd": cwd, "scope": "project", "kind": "fact", "content": "n", "source": "inferred"});
+    let note = c.call("memory.save", note).unwrap();
+    assert_eq!(keys(&note), names(&contract["methods"]["memory.save"]));
+    assert_eq!(keys(&note["entry"]), names(&contract["memory"]));
+    // A worktree of the repository sees the note; another directory does not.
+    rig.git(&["worktree", "add", "-q", "../wt"]);
+    let seen = |c: &mut Client, dir: &std::path::Path| {
+        let found = c.call("memory.recall", json!({"cwd": dir.display().to_string()}));
+        found.unwrap()["entries"].as_array().unwrap().len()
+    };
+    assert_eq!(
+        (seen(&mut c, &rig.home.join("wt")), seen(&mut c, &rig.home)),
+        (1, 0)
+    );
+    let secret = format!("password={}", "hunter2");
+    let secret = json!({"cwd": cwd, "scope": "user", "kind": "fact", "content": secret, "source": "inferred"});
+    let refused = c.call("memory.save", secret).unwrap_err();
+    assert!(refused["message"].as_str().unwrap().contains("credential"));
+    let note = json!({"cwd": cwd, "id": note["entry"]["id"]});
     let task = json!({"action": "ask", "task": "check", "cwd": cwd, "session": "s1"});
     let started = c.call("agent.run", task.clone()).unwrap();
     assert_eq!(keys(&started), names(&contract["methods"]["agent.run"]));
@@ -77,6 +96,8 @@ fn every_method_and_notification_keeps_its_contract() {
         ("history.undo", change),
         ("goal.get", json!({"session": "s1"})),
         ("goal.update", json!({"session": "s1", "op": "clear"})),
+        ("memory.recall", json!({"cwd": cwd})),
+        ("memory.forget", note),
         ("bench.recent", json!({"cwd": cwd})),
     ] {
         let reply = c.call(method, params).unwrap();
@@ -361,7 +382,7 @@ fn every_reviewer_is_given_the_same_change_without_its_secrets_and_stays_read_on
         (
             "pi",
             Some("openai-codex/gpt-9-luna"),
-            "--tools read,grep,find,ls ",
+            "--tools read_file,list_dir,grep_files,find_files ",
         ),
     ];
     for (provider, model, _) in readers {
@@ -427,11 +448,72 @@ fn every_reviewer_is_given_the_same_change_without_its_secrets_and_stays_read_on
 
 #[test]
 fn read_only_and_write_runs_get_the_matching_restrictions() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    rig.put(".ssh/known_hosts", "");
+    let writes = boundary();
+    // Folders in PATH named by where a program starts would run a program of
+    // the repository, or of a worker's copy, outside any boundary.
+    let path = format!("bin::{}:/usr/bin:/bin", rig.home.join("bin").display());
+    rig.env.push(("PATH".into(), path));
+    // What a shell runs at its start, which the user's settings hand on.
+    rig.config("pass_env = [\"BASH_ENV\", \"ENV\", \"BASH_FUNC_*\"]\n");
+    for (name, value) in [
+        ("BASH_ENV", "startup"),
+        ("ENV", "startup"),
+        ("BASH_FUNC_ls%%", "() { :; }"),
+    ] {
+        rig.env.push((name.into(), value.into()));
+    }
+    for program in ["git", "rg", "pi"] {
+        let planted = rig.repo.join("bin").join(program);
+        fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        fs::write(&planted, "#!/bin/sh\necho ran >>\"$HOME/planted\"\n").unwrap();
+        let mut mode = fs::metadata(&planted).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+        fs::set_permissions(&planted, mode).unwrap();
+        fs::copy(&planted, rig.repo.join(program)).unwrap();
+        fs::set_permissions(
+            rig.repo.join(program),
+            fs::metadata(&planted).unwrap().permissions(),
+        )
+        .unwrap();
+    }
     let mut c = rig.serve();
-    for provider in ["codex", "claude", "agy"] {
-        c.finish("look", json!({"provider": provider}));
-        c.finish("FAKE=edit", json!({"provider": provider, "mode": "write"}));
+    for provider in ["codex", "claude", "agy", "pi"] {
+        // Pi has no model of its own to fall back on.
+        let model = (provider == "pi").then_some("openai-codex/gpt-9-luna");
+        c.finish("look", json!({"provider": provider, "model": model}));
+        if provider == "pi" {
+            // Its tools may read the repository, the system and toolchains.
+            let env = rig.read("env.pi");
+            let repo = format!("OMS_V2_READ=[\"{}\",\"/usr\"", rig.repo.display());
+            assert!(
+                env.contains(&repo) && !env.contains("OMS_V2_SANDBOX"),
+                "{env}"
+            );
+            let path = format!("PATH={}:/usr/bin:/bin\n", rig.home.join("bin").display());
+            assert!(env.contains(&path), "{env}");
+            // Found as the core finds it, in its own PATH.
+            let rg = [rig.home.join("bin"), "/usr/bin".into(), "/bin".into()]
+                .map(|dir| dir.join("rg"))
+                .into_iter()
+                .find(|rg| rg.exists());
+            if let Some(rg) = rg {
+                assert!(env.contains(&format!("OMS_V2_RG={}\n", rg.display())));
+            }
+            if !writes {
+                break;
+            }
+        }
+        let write = json!({"provider": provider, "model": model, "mode": "write"});
+        c.finish("FAKE=edit", write);
+    }
+    // No worker's shell runs a file or function from them; Pi's would start
+    // the boundary's commands from outside it.
+    for provider in ["codex", "claude", "agy", "pi"] {
+        let env = rig.read(&format!("env.{provider}"));
+        let start = ["BASH_ENV=", "\nENV=", "BASH_FUNC_"];
+        assert!(start.iter().all(|s| !env.contains(s)), "{env}");
     }
     let calls = rig.model_calls();
     let has = |at: usize, words: &[&str]| {
@@ -468,15 +550,82 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         ],
     );
     has(5, &["--mode auto", "--sandbox", r#""useG1Credits":false"#]);
-    let denied = c
-        .try_run("x", json!({"provider": "pi", "mode": "write"}))
-        .unwrap_err();
-    assert_eq!(denied["data"]["kind"], "permission_denied");
+    // Pi has no sandbox: its tools are those of the worker extension, and the
+    // commands of a writing one run in the boundary that the core names.
+    let tools = "--tools read_file,list_dir,grep_files,find_files --model";
+    has(
+        6,
+        &[
+            "--no-extensions",
+            "--no-mcp",
+            " -e ",
+            "pi/src/worker.ts",
+            tools,
+        ],
+    );
+    if writes {
+        let tools = "--tools read_file,list_dir,grep_files,find_files,edit_file,write_file,shell ";
+        has(7, &[" -e ", tools]);
+        let env = rig.read("env.pi");
+        let home = format!("--tmpfs\",\"{}\"", rig.home.display());
+        let objects = format!("{}/.git/objects\"", rig.repo.display());
+        for part in [
+            "OMS_V2_COPY=",
+            "OMS_V2_SANDBOX=[\"/usr/bin/env\",\"-i\",\"/bin/bash\"",
+            "sandbox-filter.bpf\",\"/usr/bin/bwrap\"",
+            "\"--seccomp\",\"3\"",
+            "\"--tmpfs\",\"/run\"",
+            &home,
+            &objects,
+            "--unshare-net",
+            "--clearenv",
+        ] {
+            assert!(env.contains(part), "{part}: {env}");
+        }
+        // Nothing of the host is shown unless it is named, nor the whole of
+        // the repository's folder.
+        assert!(!env.contains("\"--ro-bind\",\"/\",\"/\""), "{env}");
+        let git = format!("{}/.git\",", rig.repo.display());
+        assert!(!env.contains(&git), "{env}");
+    }
+    // Where that boundary cannot be made, a write run is refused and says why;
+    // without the extension, Pi does not run at all.
+    let refused = [
+        (
+            "bwrap",
+            "pi runs read-only here: write runs need bwrap",
+            "uid map",
+        ),
+        (
+            "extension",
+            "pi cannot run here: ",
+            "the OMS Pi extension; run",
+        ),
+        ("loading", "pi cannot run here: ", "does not load"),
+    ];
+    for (missing, refusal, why) in refused {
+        let rig = Rig::new();
+        match missing {
+            "bwrap" => rig.break_bwrap(),
+            "extension" => fs::remove_file(rig.home.join(WORKER)).unwrap(),
+            _ => rig.put("pi.worker.broken", ""),
+        }
+        let denied = rig
+            .serve()
+            .try_run(
+                "x",
+                json!({"provider": "pi", "model": "openai-codex/gpt-9-luna", "mode": "write"}),
+            )
+            .unwrap_err();
+        let said = denied["message"].as_str().unwrap_or_default();
+        assert!(said.contains(refusal) && said.contains(why), "{denied}");
+    }
     // A model without a listing tool still has to find its way.
     c.finish("look again", json!({"provider": "agy"}));
     assert!(
         rig.read("task.agy").contains("these exist:") && rig.read("task.agy").contains("a.txt")
     );
+    assert!(!rig.home.join("planted").exists());
 }
 
 #[test]
@@ -491,6 +640,9 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     checked["verify"] = json!("touch \"$HOME/ran\"");
     let a = c.run("FAKE=edit", checked);
     let b = c.run("FAKE=edit", write("claude"));
+    let mut pi = write("pi");
+    pi["model"] = json!("openai-codex/gpt-9-luna");
+    let p = boundary().then(|| c.run("FAKE=edit", pi));
     let (a, b) = (c.wait(&a), c.wait(&b));
     assert_eq!(a["changed_files"], json!(["M\ta.txt", "A\tmade-by-codex"]));
     assert_eq!(b["changed_files"], json!(["M\ta.txt", "A\tmade-by-claude"]));
@@ -509,6 +661,10 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
             .unwrap()
             .contains("belongs to a write run")
     );
+    if let Some(p) = p {
+        let p = c.wait(&p);
+        assert_eq!(p["changed_files"], json!(["M\ta.txt", "A\tmade-by-pi"]));
+    }
     assert_eq!(rig.git(&["status", "--porcelain"]), before);
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
     assert_eq!(a["root"], rig.repo.display().to_string());
@@ -1313,6 +1469,25 @@ fn files_git_ignores_are_named_and_kept_until_the_run_is_pruned() {
         fs::read_to_string(kept.join("config/settings")).unwrap(),
         "made\n"
     );
+    // They wait beside the patch; the copy itself is gone, and a repository the
+    // worker made there runs nothing when the user runs Git in it.
+    assert!(kept.ends_with("left-out"), "{kept:?}");
+    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&kept).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o700);
+    for at in [kept.clone(), kept.join("sub"), kept.join("taken")] {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&at)
+            .arg("status")
+            .output();
+    }
+    assert!(!rig.home.join("fired").exists());
+    assert!(kept.join("sub/.git.left-out/config").exists());
+    assert!(kept.join("taken/.git.left-out/full/x").exists());
+    assert!(!kept.join("taken/.git").exists());
+    let copies = fs::read_dir(rig.home.join(".local/state/oms-v2/worktrees"));
+    assert_eq!(copies.unwrap().count(), 0);
+    assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
     rig.config("[limits]\nkeep_runs = 1\n");
     rig.json(&["run", "--provider", "codex", "x"]);
     rig.json(&["agents"]);

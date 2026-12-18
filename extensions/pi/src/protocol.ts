@@ -26,6 +26,26 @@ export type Verdict = (typeof VERDICTS)[number];
 /** What `oms_agents` does: start one of `ACTIONS`, or read or stop a run. */
 export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 
+export const SCOPES = ["user", "machine", "project", "task", "experiment"] as const;
+export const KINDS = ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"] as const;
+export const SOURCES = ["explicit_user_instruction", "user_confirmed", "inferred"] as const;
+
+/** A note the user asked to keep across sessions. */
+export interface Note {
+	id: string;
+	scope: (typeof SCOPES)[number];
+	kind: (typeof KINDS)[number];
+	key: string | null;
+	content: string;
+	source: (typeof SOURCES)[number];
+	status: "active" | "obsolete";
+	created_at: number;
+	last_verified: number;
+	project: string | null;
+	machine: string | null;
+	replaces: string | null;
+}
+
 export interface Failure {
 	kind: string;
 	message: string;
@@ -184,6 +204,8 @@ export interface Provider {
 	} | null;
 	/** What OMS can do with it, by capability: see `Support`. Absent from a core built before they were added. */
 	capabilities?: Record<string, Support>;
+	/** The bwrap that confines the write runs of a CLI without a sandbox of its own. */
+	sandbox: string | null;
 	notes: string[];
 	checked_at: number;
 }
@@ -399,6 +421,14 @@ export interface Methods {
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 	"goal.get": [{ session: string }, { goal: Goal | null }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
+	/** The notes seen from `cwd`, closest first; `text` has a line for each that fits. */
+	"memory.recall": [{ cwd: string; query?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
+	/** `known`: the same note was kept already. A new note needs scope, kind and source; a correction (`replace`) keeps those it omits. */
+	"memory.save": [
+		{ cwd: string; scope?: Note["scope"]; kind?: Note["kind"]; content: string; source?: Note["source"]; key?: string; replace?: string },
+		{ entry: Note; known: boolean },
+	];
+	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
 }

@@ -125,10 +125,15 @@ them. Switching `tool_search` on also lets the model load the user's own deferre
 tools. The test's limit is now 3,600 characters of `oms_` tools, `tool_search` and their
 rules (3,596 measured), for the `tool_search` case only; the regrouped text was not tried
 on a model. The `recap` view of `oms_status` then added 73 characters, about 18 tokens with
-`o200k_base`, to every request; the limit became 3,700, with 3,668 used. `oms_goal`'s
-place in that rule made it 3,739 (`node tests/context.ts`: 4,089); the limit is 3,750.
-`verify` of `oms_agents` (81 more) waits until it can run in the OMS sandbox. `oms_goal`
-itself, 1,258 characters or about 315 tokens, is declared only while a goal is set.
+`o200k_base`, to every request; the limit became 3,700, with 3,668 used.
+`oms_memory` then became a deferred tool as well: the `oms_status` rule names it
+with 74 characters, 18 tokens with `o200k_base`, in every request; loaded, its declaration
+adds 1,017 characters, 228 tokens. The limit became 3,750, with 3,743 used.
+`oms_goal`'s place in that rule (`oms_goal by "persistent" (many turns until a check
+passes)`, 60 characters) made it 3,810, with 3,803 used (`node tests/context.ts`:
+4,155). `verify` of `oms_agents` (81 more) waits until it can run in the OMS sandbox.
+`oms_goal` itself, 1,258 characters or about 315 tokens, is declared only while a goal
+is set.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

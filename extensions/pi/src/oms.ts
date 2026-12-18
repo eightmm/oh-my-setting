@@ -12,9 +12,10 @@ import { Hub, TABS, type Tab } from "./hub.ts";
 import { goals } from "./goal.ts";
 import { command, jobs, type Told, within } from "./jobs.ts";
 import { AGENT_ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
-import { Hud, type HudMode } from "./hud.ts";
+import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
+import { memory } from "./memory.ts";
 import { later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
@@ -41,12 +42,20 @@ interface Kept {
 	/** What happened between the two, for the next listener. */
 	missed: ((listener: CoreOptions) => void)[];
 }
+/** The height in `/oms hud height auto|N`, if it is one: the same as `[hud] height` takes. */
+function heightIn(args: string): HudHeight | undefined {
+	const word = args.trim().split(/\s+/)[2] ?? "";
+	if (word === "auto") return "auto";
+	const rows = /^\d+$/.test(word) ? Number(word) : 0;
+	return rows >= 2 && rows <= 60 ? rows : undefined;
+}
+
 const KEPT = Symbol.for("oms-v2.kept");
 /** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
 const CHOSEN = Symbol.for("oms-v2.chosen");
 const shelf = globalThis as {
 	[KEPT]?: Kept;
-	[CHOSEN]?: { advisor: Mode; hud?: HudMode; accounts?: Record<string, string>; approvals?: Map<string, Approval> };
+	[CHOSEN]?: { advisor: Mode; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval> };
 };
 
 const ADVISOR: Record<Mode, string> = {
@@ -546,9 +555,11 @@ export default function oms(pi: ExtensionAPI): void {
 			const body =
 				tab === "agents"
 					? (await core.call("agent.list", { limit: 30 })).runs.map(format.line)
-					: (await core.call("providers.list", {})).providers.map((p) =>
-							tab === "models" ? format.models(p) : format.provider(p, true),
-						);
+					: tab === "memory"
+						? [(await core.call("memory.recall", { cwd: ctx.cwd, obsolete: true })).text || "No notes."]
+						: (await core.call("providers.list", {})).providers.map((p) =>
+								tab === "models" ? format.models(p) : format.provider(p, true),
+							);
 			const main = tab === "providers" ? await mainLine(ctx) : undefined;
 			if (main) body.unshift(main.text);
 			ctx.ui.notify(body.join("\n") || "No agents yet.", "info");
@@ -587,9 +598,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -604,6 +615,9 @@ export default function oms(pi: ExtensionAPI): void {
 				} else if (verb === "hud" && HUDS.includes(value as HudMode)) {
 					const note = await hud.set(ctx, (chosen.hud = value as HudMode));
 					if (note) ctx.ui.notify(note, "info");
+				} else if (verb === "hud" && value === "height" && heightIn(args)) {
+					await hud.set(ctx, hud.mode, (chosen.height = heightIn(args)));
+					ctx.ui.notify(chosen.height === "auto" ? "The pane above Pi follows its content again." : `The pane above Pi keeps ${chosen.height} rows, as far as Pi keeps 40.`, "info");
 				} else if (verb === "handoff") {
 					await passing.go(ctx);
 				} else if (verb === "advisor" && value === "now") {
@@ -614,10 +628,11 @@ export default function oms(pi: ExtensionAPI): void {
 					ctx.ui.notify(`Advisor ${value}: ${ADVISOR[value as Mode]}`, "info");
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
-					if (TABS.includes(tab as Tab)) {
+					// The memory tab is reached inside the Hub; it is no command of its own.
+					if (TABS.includes(tab as Tab) && tab !== "memory") {
 						await open(ctx, tab as Tab);
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -650,10 +665,13 @@ export default function oms(pi: ExtensionAPI): void {
 		if (gone.length) ctx.ui.notify(`Your yes to pay for every run on ${gone.join(", ")} stayed with the earlier session; OMS asks again here.`, "warning");
 		if (skew) warn(skew);
 		skew = undefined;
-		if (ctx.mode === "tui") void core.hud().then((mode) => {
+		if (ctx.mode === "tui") void core.hud().then(({ mode, height, mouse }) => {
 			if (context !== ctx) return;
 			hud.mode = chosen.hud ??= mode;
+			hud.height = chosen.height ?? height;
+			hud.mouse = mouse;
 			hud.start(ctx);
+			hud.pointer();
 		});
 		const handed = await passing.arrive(ctx);
 		void goal.arrive(ctx, handed);
@@ -664,6 +682,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	// Its hooks come before the advisor's below, which then shares its looks.
 	const { look, tool: changesTool } = changes(pi, core);
+	const { tool: memoryTool } = memory(pi, core);
 
 	/** Whether the user has other computers; while that is unknown their tool stays findable. */
 	let machinesHere: boolean | undefined;
@@ -677,6 +696,7 @@ export default function oms(pi: ExtensionAPI): void {
 		pi.registerTool({ ...changesTool, exposure });
 		pi.registerTool({ ...passing.tool, exposure });
 		pi.registerTool({ ...goal.tool, exposure });
+		pi.registerTool({ ...memoryTool, exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
 		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere === true)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);

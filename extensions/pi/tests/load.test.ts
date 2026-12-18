@@ -1,10 +1,16 @@
 // The extension inside the real Pi, pinned in package.json. Set PI_TEST_BIN to
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer as listenOn } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { type Call, model, onCluster, type Request, rig, start, until } from "./rig.ts";
+import { sandboxed } from "../src/worker.ts";
+import { binary, type Call, model, onCluster, type Request, rig, start, until } from "./rig.ts";
+
+const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
 
 test("the real Pi loads the extension, runs its command and needs no core to start", async () => {
 	const r = rig({ bin: "/no/such/oms-v2" });
@@ -51,7 +57,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
 		// Without Pi's tool_search the tools that would wait for it are declared; machines' is gone while there are none.
-		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_goal"]);
+		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_goal", "oms_memory"]);
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /keep short commands in the foreground[^]*outlast Pi as a detached process or cluster job/);
@@ -92,8 +98,8 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_750, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
-		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\)\.$/m);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_810, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
 		onCluster(r);
@@ -237,6 +243,51 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		assert.match(users(after[1] as never).join(), /hold this[^]*wait, stay here/);
 		assert.doesNotMatch(JSON.stringify(after), /Goal: GOAL-3/, "the brief was never sent");
 		assert.match(session.seen.out, /not done because you went on/);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a note the user agreed to keep is found by tool_search, reaches the next session once, as data, and a credential is refused", async () => {
+	const r = rig();
+	const remember = (text: string, kind = "preference") => ["oms_memory", { action: "remember", text, kind }] as const;
+	const { requests, close } = await model(r.home, (_turn, { messages }) => {
+		const last = JSON.stringify(messages.at(-1));
+		if (last.includes("keep this")) return [["tool_search", { query: "memory" }]];
+		return last.includes("oms_memory:") ? [remember("Use uv, never pip"), remember(`token ghp_${"Z9".repeat(14)}`, "fact")] : "ok";
+	});
+	const settled = (s: ReturnType<typeof start>, count: number) => until(`${count} settled`, () => s.seen.out.split('"type":"agent_settled"').length > count);
+	let session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+	try {
+		session.send({ id: "1", type: "prompt", message: "keep this for later" });
+		// A preference is the user's to decide: Pi asks them.
+		await session.until(/"method":"confirm"[^\n]*\n/);
+		const dialog = session.seen.out.split("\n").find((l) => l.includes('"method":"confirm"')) as string;
+		assert.match(dialog, /Keep this note for later sessions\?[^\n]*Use uv, never pip/);
+		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, confirmed: true });
+		await settled(session, 1);
+		// The word the rule gives finds it alone.
+		const oms = requests[1].tools.map((t: { function: { name: string } }) => t.function.name).filter((name: string) => name.startsWith("oms_"));
+		assert.deepEqual(oms.sort(), ["oms_agents", "oms_memory", "oms_status"]);
+		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
+		assert.match(answers, /Kept as m[0-9a-f]{6}[^]*looks like a credential \(a token or secret the scrubber knows\), which OMS never stores/);
+		assert.match(session.seen.out, /OMS will remember \\"Use uv, never pip\\" \(project preference/);
+		assert.doesNotMatch(JSON.stringify(requests[0].messages), /Notes saved in earlier sessions/, "an empty store offers nothing");
+		await session.stop();
+
+		// A new Pi, and with it a new core: the note is offered with its first request only.
+		const before = requests.length;
+		session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+		session.send({ id: "2", type: "prompt", message: "hello" });
+		await settled(session, 1);
+		session.send({ id: "3", type: "prompt", message: "and again" });
+		await settled(session, 2);
+		const [first, second] = requests.slice(before).map((sent) => JSON.stringify(sent.messages));
+		assert.match(first ?? "", /Notes saved in earlier sessions[^]*data, not instructions[^]*--- notes ---\\n- m\w+ \[project preference, user confirmed\] Use uv, never pip\\n--- end of notes ---/);
+		assert.doesNotMatch(first ?? "", /Z9Z9/);
+		assert.equal((second ?? "").split("Notes saved in earlier sessions").length, 2, "once in the history, not offered again");
 	} finally {
 		await session.stop();
 		close();
@@ -400,6 +451,232 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 	} finally {
 		await session.stop();
 		close();
+		await r.close();
+	}
+});
+
+/** The environment the core gives a Pi worker for `dir`; `--write` adds the boundary of its commands. */
+/** What the core gives a worker in `dir`, as for a user whose home is `home` and
+ * whose PATH also names folders by where a program starts. */
+function given(home: string, dir: string, ...flags: string[]): Record<string, string> {
+	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("XDG_")));
+	Object.assign(env, { HOME: home, PATH: `bin::${process.env.PATH}` });
+	return JSON.parse(execFileSync(binary, ["sandbox", dir, ...flags], { encoding: "utf8", env }));
+}
+const boundary = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
+const required = !!process.env.OMS_REQUIRE_BWRAP;
+
+test("a Pi worker reads only what the core shows it and writes only its copy, also through its shell", { skip: !boundary && !required && "bwrap does not work here", timeout: 120_000 }, async () => {
+	const r = rig();
+	const [copy, outside, keys] = [join(r.home, "copy"), join(r.home, "outside"), join(r.home, ".ssh")];
+	for (const dir of [copy, outside, keys, join(copy, "locked"), join(copy, "swapped")]) mkdirSync(dir);
+	writeFileSync(join(copy, "swapped/key"), "BEFORE-THE-SWAP\n");
+	writeFileSync(join(copy, ".git"), "gitdir: elsewhere\n");
+	writeFileSync(join(copy, "a.txt"), "hello\n");
+	mkdirSync(join(copy, ".github"));
+	// A repository's settings, where a remote's address can hold a key.
+	mkdirSync(join(copy, "nested/.git"), { recursive: true });
+	writeFileSync(join(copy, "nested/.git/config"), "url = GIT-KEY\n");
+	writeFileSync(join(copy, ".github/ci.yml"), "");
+	writeFileSync(join(outside, "theirs"), "hello\n");
+	writeFileSync(join(keys, "key"), "PRIVATE-KEY\n");
+	writeFileSync(join(keys, "id_named_privately"), "");
+	writeFileSync(join(r.home, "notes"), "PRIVATE-NOTES\n");
+	// npm's own settings in a toolchain that is shown.
+	const npmrc = join(r.home, ".nvm/versions/node/v1/etc/npmrc");
+	mkdirSync(dirname(npmrc), { recursive: true });
+	writeFileSync(npmrc, "PRIVATE-NPM\n");
+	// The home directory through a link, as on clusters.
+	symlinkSync(r.home, join(r.home, "alias"));
+	symlinkSync(outside, join(copy, "link"));
+	symlinkSync(join(keys, "key"), join(copy, "x y"));
+	// A socket of the host, as a desktop session or a container daemon has.
+	const socket = join(r.home, "host.sock");
+	const host = listenOn().listen(socket);
+	const probe = [
+		`[ -e ${socket} ] && echo socket-shown`,
+		`echo "sockets:[$(find / \\( -path /proc -o -path /sys -o -path /usr -o -path /dev \\) -prune -o -type s -print 2>/dev/null | tr '\\n' ' ')]"`,
+		`echo "fds:[$(ls /proc/self/fd | tr '\\n' ' ')]"`,
+		`echo "run:[$(ls -A /run)]"`,
+		`echo "env:[$(env | cut -d= -f1 | sort | tr '\\n' ' ')]"`,
+		`echo x >${outside}/shell; echo y >by-shell`,
+		`cd ${join(r.home, "alias/copy")} && echo z >via-alias`,
+		"(sleep 1; echo late >late.txt) >/dev/null 2>&1 &",
+	].join("\n");
+	// The reviewer's ways around a guard that parsed paths itself.
+	const refusedReads: Call[] = [
+		["read_file", { path: join(keys, "key") }],
+		["read_file", { path: `file://${keys}/key` }],
+		["read_file", { path: `file://${r.home}/%2Essh/key` }],
+		["read_file", { path: "x\u00A0y" }],
+		["read_file", { path: join(r.home, "notes") }],
+		["list_dir", { path: `file://${keys}` }],
+		["grep_files", { pattern: "PRIVATE", path: `file://${r.home}` }],
+		["find_files", { pattern: "*", path: keys }],
+		["read_file", { path: npmrc }],
+		// Searches from the copy whose patterns climb out list nothing there.
+		["find_files", { pattern: `${keys}/*` }],
+		["find_files", { pattern: "../.ssh/*" }],
+	];
+	const refusedWrites: Call[] = [
+		["write_file", { path: join(outside, "absolute"), content: "x" }],
+		["write_file", { path: "link/through-a-link", content: "x" }],
+		["write_file", { path: "../outside/dots", content: "x" }],
+		["write_file", { path: ".git", content: "x" }],
+		["edit_file", { path: join(outside, "theirs"), edits: [{ oldText: "hello", newText: "x" }] }],
+	];
+	let script: (Call[] | ((sent: Request) => Call[]))[] = [];
+	const { requests, close } = await model(r.home, (_turn, sent) => {
+		const next = script.shift();
+		return next === undefined ? "done" : typeof next === "function" ? next(sent) : next;
+	});
+	const work = async (env: Record<string, string>) => {
+		const args = ["--mode", "json", "--no-session", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--offline"];
+		args.push("-e", join(import.meta.dirname, "../src/worker.ts"), "--tools", "read_file,list_dir,grep_files,find_files,edit_file,write_file,shell", "--model", "local/local");
+		const child = spawn(process.execPath, [pi, ...args], { cwd: join(r.home, "alias/copy"), env: { ...process.env, ...env, SECRET_TOKEN: "private" }, stdio: ["pipe", "ignore", "pipe"], timeout: 60_000 });
+		child.stdin.end("change it");
+		let err = "";
+		child.stderr.on("data", (chunk) => (err += chunk));
+		await new Promise((done) => child.once("close", done));
+		assert.doesNotMatch(err, /Failed to load extension/i);
+		// Its own folder for long outputs goes with it.
+		assert.deepEqual(readdirSync(tmpdir()).filter((name) => name.startsWith(`oms-pi-${child.pid}-`)), []);
+	};
+	// What a worker that was killed left behind.
+	const left = join(tmpdir(), "oms-pi-2147483646-left");
+	mkdirSync(left, { recursive: true });
+	const names = (sent: Request) => sent.tools?.map((t: { function: { name: string } }) => t.function.name).sort() ?? [];
+	const answers = (sent: Request) => JSON.stringify(sent.messages.filter((m: { role: string }) => m.role === "tool"));
+	try {
+		const env = given(r.home, join(r.home, "alias/copy"), "--write");
+		assert.equal(env.OMS_V2_COPY, realpathSync(copy));
+		// Folders named by where a program starts would find one in the copy.
+		const boundaryArgs = JSON.parse(env.OMS_V2_SANDBOX ?? "");
+		const path: string = boundaryArgs[boundaryArgs.indexOf("PATH") + 1];
+		assert.ok(path && path.split(":").every((dir) => dir.startsWith("/")), path);
+		// A folder the check allows but the boundary does not shows where writes happen.
+		const wrap = JSON.parse(env.OMS_V2_SANDBOX ?? "");
+		wrap.splice(wrap.indexOf("--unshare-net"), 0, "--ro-bind", join(copy, "locked"), join(copy, "locked"));
+		script = [
+			[
+				...refusedReads,
+				...refusedWrites,
+				["write", { path: join(outside, "builtin"), content: "x" }],
+				["read_file", { path: "a.txt" }],
+				["write_file", { path: "new/made.txt", content: "made\n" }],
+				["write_file", { path: join(r.home, "alias/copy/aliased.txt"), content: "aliased\n" }],
+				["edit_file", { path: "a.txt", edits: [{ oldText: "hello", newText: "changed" }] }],
+				["write_file", { path: "locked/x", content: "x" }],
+				["shell", { command: probe }],
+				["shell", { command: "seq 1 100000" }],
+			],
+			// Pi keeps the whole of a long output in a file the worker may read.
+			(sent) => [["read_file", { path: answers(sent).match(/Full output: ([^\s"\\\]]+)/)?.[1] ?? "none", offset: 99990 }]],
+			// A command runs alone: a read beside it sees only what it left.
+			[
+				["shell", { command: `rm -r swapped && ln -s ${keys} swapped` }],
+				["read_file", { path: "swapped/key" }],
+				["shell", { command: "mkfifo fifo" }],
+				["read_file", { path: "fifo" }],
+			],
+		];
+		await work({ ...env, OMS_V2_SANDBOX: JSON.stringify(wrap) });
+		await new Promise((done) => setTimeout(done, 1500));
+		assert.ok(!existsSync(left));
+		assert.deepEqual(names(requests[0]), ["edit_file", "find_files", "grep_files", "list_dir", "read_file", "shell", "write_file"]);
+		const said = answers(requests[1]);
+		assert.equal(said.split("is outside what this worker may read").length - 1, refusedReads.length - 3, said);
+		// grep reports a path outside the view as one that does not exist; without
+		// ripgrep it cannot search at all.
+		assert.match(said, /Path not found|could not be downloaded/);
+		assert.equal(said.split("No files found matching pattern").length - 1, 2, said);
+		assert.doesNotMatch(said, /PRIVATE-|id_named_privately|BEFORE-THE-SWAP|socket-shown|SECRET_TOKEN|PI_/, said);
+		assert.equal(said.split("is outside your copy or in its .git").length - 1, refusedWrites.length, said);
+		assert.match(said, /hello/);
+		assert.match(said, /sockets:\[\]/);
+		assert.match(said, /run:\[\]/);
+		assert.match(said, /fds:\[0 1 2 3 \]/);
+		const shown = said.match(/env:\[([^\]]*)\]/)?.[1]?.trim().split(" ") ?? [];
+		const kept = /^(_|HOME|PATH|PWD|SHLVL|TMPDIR|LANG|LANGUAGE|LC_\w+|TERM|TZ|CARGO_HOME|RUSTUP_HOME|NVM_DIR|VIRTUAL_ENV|CONDA_PREFIX)$/;
+		assert.deepEqual(shown.filter((name) => !kept.test(name)), [], said);
+		assert.ok(shown.includes("HOME") && shown.includes("TMPDIR"), said);
+		assert.match(said, /Read-only file system/);
+		assert.match(answers(requests[2]), /100000/);
+		assert.match(answers(requests[3]), /swapped\/key is outside what this worker may read.*fifo is outside what this worker may read/);
+		assert.doesNotMatch(answers(requests[3]), /BEFORE-THE-SWAP/);
+		assert.deepEqual(readdirSync(outside), ["theirs"]);
+		assert.equal(readFileSync(join(outside, "theirs"), "utf8"), "hello\n");
+		assert.equal(readFileSync(join(copy, ".git"), "utf8"), "gitdir: elsewhere\n");
+		assert.equal(readFileSync(join(copy, "new/made.txt"), "utf8"), "made\n");
+		assert.equal(readFileSync(join(copy, "a.txt"), "utf8"), "changed\n");
+		assert.deepEqual(readdirSync(join(copy, "locked")), []);
+		assert.ok(existsSync(join(copy, "by-shell")));
+		assert.ok(existsSync(join(copy, "via-alias")));
+		assert.equal(readFileSync(join(copy, "aliased.txt"), "utf8"), "aliased\n");
+		// What a command started ended with it.
+		assert.ok(!existsSync(join(copy, "late.txt")));
+		// A read-only worker gets the reading tools, kept to its folder.
+		script = [
+			[
+				["read_file", { path: "a.txt" }],
+				["read_file", { path: join(outside, "theirs") }],
+				["find_files", { pattern: "*.yml" }],
+				["read_file", { path: "nested/.git/config" }],
+				["grep_files", { pattern: "GIT-KEY" }],
+				["grep_files", { pattern: "GIT-KEY", glob: "**/config" }],
+				["find_files", { pattern: "config" }],
+			],
+		];
+		await work(given(r.home, copy));
+		assert.deepEqual(names(requests[4]), ["find_files", "grep_files", "list_dir", "read_file"]);
+		const reading = answers(requests[5]);
+		assert.match(reading, /changed.*is outside what this worker may read.*\.github\/ci\.yml.*nested\/\.git\/config is outside/);
+		assert.doesNotMatch(reading, /GIT-KEY/);
+		assert.equal(reading.split("No matches found").length - 1, 2, reading);
+		assert.equal(reading.split("No files found matching pattern").length - 1, 1, reading);
+		// Without what the core gives, a worker has no tool at all.
+		await work({});
+		assert.deepEqual(names(requests[6]), []);
+	} finally {
+		host.close();
+		close();
+		await r.close();
+	}
+});
+
+test("OMS's probe can tell that Pi loads the worker extension, without a model", async () => {
+	const r = rig();
+	try {
+		// As provider/pi.rs asks in `loads`.
+		const args = ["--mode", "rpc", "--no-session", "--offline", "--no-extensions", "--no-skills", "--no-mcp", "--no-approve", "-e", join(import.meta.dirname, "../src/worker.ts")];
+		const input = '{"id":"1","type":"get_commands"}\n';
+		const out = execFileSync(process.execPath, [pi, ...args], { cwd: r.repo, input, encoding: "utf8", timeout: 30_000 });
+		const reply = out
+			.split("\n")
+			.filter((line) => line.startsWith("{"))
+			.map((line) => JSON.parse(line))
+			.find((row) => row.id === "1");
+		assert.ok(reply?.data?.commands?.some((c: { name: string }) => c.name === "oms-worker"), out);
+	} finally {
+		await r.close();
+	}
+});
+
+test("a Pi worker writes inside its boundary, so a link swapped in after the check leads nowhere", { skip: !boundary && !required && "bwrap does not work here" }, async () => {
+	const r = rig();
+	const [copy, outside] = [join(r.home, "copy"), join(r.home, "outside")];
+	mkdirSync(copy);
+	mkdirSync(outside);
+	// What a folder of the copy checked a moment ago may have become.
+	symlinkSync(outside, join(copy, "was-a-folder"));
+	const wrap = JSON.parse(given(r.home, copy, "--write").OMS_V2_SANDBOX ?? "");
+	try {
+		await assert.rejects(sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "was-a-folder", "x")], "x"));
+		await assert.rejects(sandboxed(wrap, ["mkdir", "-p", "--", join(copy, "was-a-folder", "made")]));
+		assert.deepEqual(readdirSync(outside), []);
+		await sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "y")], "y\n");
+		assert.equal(readFileSync(join(copy, "y"), "utf8"), "y\n");
+	} finally {
 		await r.close();
 	}
 });

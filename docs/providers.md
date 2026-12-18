@@ -1,7 +1,8 @@
 # Providers
 
 Checked on 2026-12-17 with codex 0.178.0, claude 2.1.351, agy 1.5.32,
-kiro-cli 3.11.1 and pi 1.10.0. "Live" means a real model call was made.
+kiro-cli 3.11.1 and pi 1.10.0, Pi's write run on 2026-12-18 with the boundary
+described below. "Live" means a real model call was made.
 A write check also tried to write outside the copy, and a cancel check stopped
 the run while its shell tool was working and looked for survivors.
 
@@ -9,14 +10,14 @@ the run while its shell tool was working and looked for survivors.
 |---|---|---|---|---|---|
 | Plan | ChatGPT | Claude | Google AI | Kiro | logins made in Pi |
 | Picked automatically | yes | yes | yes | no | no |
-| Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only |
+| Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only, kept to an allowlist |
 | Apps, plugins, MCP, hooks closed by | feature switches | tool list, empty settings | deny rule | untrusted workspace, denied approvals | start options |
-| Write run | yes | yes | yes | no | no |
+| Write run | yes | yes | yes | no | where bwrap works |
 | Instruction during a run | no | yes | no | no | no |
 | Models from | `debug models` | control stream | `models` | `--list-models` | RPC `get_available_models` |
 | Limits from | app server | control stream, no prompt; else the last run | `usage` | `/usage` | nowhere |
 | Live: read-only | yes | yes | yes | yes | yes |
-| Live: write, escape blocked | yes | yes | yes | – | – |
+| Live: write, escape blocked | yes | yes | yes | – | yes |
 | Live: cancel, nothing left | yes | yes | yes | no | – |
 | Live: follow-up | yes | yes | yes | yes | – |
 
@@ -32,7 +33,8 @@ cancel are restrictions on the run, and a receipt for an instruction does not
 show that the turn used it, so these are never verified. A later run that fails
 at it (a stream OMS cannot read, a result without usage) takes it back, a run of
 a CLI that changed after it was read records nothing, and a new version starts
-over at `supported`. OMS decides by `write`, `session_resume`, `live_steering` and
+over at `supported`. Pi's `write` and `sandbox` are `unavailable` where its probe
+cannot build the boundary below. OMS decides by `write`, `session_resume`, `live_steering` and
 `queued_followup`; the others are informational. `oms_status about=models` and
 `oms-v2 doctor` show them.
 
@@ -46,6 +48,81 @@ the text does not name this case, so automatic use is your decision: add
 **agy** accepts use as a subagent of another harness in its unmodified form
 ([FAQ](https://antigravity.google/docs/faq)). **Claude** runs through its own
 CLI; Pi's Anthropic login is not used as a worker.
+
+**Pi runs** inside a boundary from OMS, because it has none of its own: its
+working folder "does not prevent commands from accessing other paths". The
+boundary is an allowlist, the way Claude's headless worker cannot read outside
+its working folder (no one can approve that): what is not named does not exist
+for the worker.
+
+- Every Pi run, read-only or write, loads `src/worker.ts` of the installed
+  extension with `-e`; the other start options stay, and the Pi you use never
+  loads that file. Its tools are `read_file`, `list_dir`, `grep_files`,
+  `find_files`, and for a write run `edit_file`, `write_file` and `shell`: not
+  Pi's names, so a Pi that failed to load it has no tool at all. The probe asks
+  Pi, without a model, whether the file loads; if not, Pi does not run.
+- The reading tools take the path Pi itself resolved (`file://` addresses,
+  `~`, look-alike spaces and all), follow its links once, and refuse it unless
+  it lies in the run's folder (the repository, or the copy), the system
+  (`/usr`, `/etc`, `/opt` and the like), the toolchains of the home directory
+  (`~/.cargo/bin`, `~/.cargo/registry`, `~/.cargo/git`, `~/.rustup`,
+  `~/.nvm/versions` without npm's own `etc/npmrc`, `~/.local/bin`,
+  `~/.local/share/pnpm`) or `sandbox_read`. They refuse Git's own files (any
+  path through a `.git` folder), whose settings can hold a key, and a search of
+  a folder leaves them out; they refuse pipes and devices, which would hold a
+  tool forever. So no login of Pi, Codex, Claude or `gh`, no `~/.ssh`, and no
+  file the copy left out can be read. Pi's own file for a long command's whole
+  output is in a folder of the worker's own.
+- `sandbox_read` leaves out `/`, the home directory and its parents, `/tmp`,
+  folders under `/run`, `/proc`, `/sys` and `/dev`, and any folder that holds
+  or lies in a login (`~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.aws`,
+  `~/.config/gh`, `~/.pi`, `~/.codex`, `~/.claude`), even one named outright
+  or reached through a link; Pi's status names each.
+- `edit_file` and `write_file` refuse a target whose real path is outside the
+  copy or in its `.git`, then write under bwrap, so a link swapped in after
+  that check meets a read-only view. Where the copy is reached through a link,
+  as where the home directory is one, it is checked by its real path and shown
+  at both.
+- `shell` runs each command under bwrap, in the same view: the system and
+  toolchains read-only, the copy writable but not its `.git`, of the
+  repository only what `git status`, `diff` and `log` read (`HEAD`, `objects`,
+  `refs`, `packed-refs`, `shallow`, `info` and the copy's own entry), with its
+  settings (`config`, `config.worktree`) cut to `[core]` and `[extensions]`,
+  an empty home, `/tmp`, `/run` and `/etc/ssl/private`, a fresh `/dev`, no network, and only
+  `PATH` (without folders named by where a program starts), `HOME`, `TMPDIR`,
+  the locale, `TERM`, `TZ` and the toolchains' own variables; keys, even those
+  `pass_env` gives Pi, stay out. A seccomp filter refuses every socket but
+  the network's (`AF_INET`, `AF_INET6`, `AF_NETLINK`), which bwrap leaves
+  empty, so no Unix socket of the host is reachable, even one in a folder that
+  is shown, nor a vsock service of a virtual machine's host; pairs of
+  connected sockets still work. It refuses new user namespaces, which would
+  lift the rest (`clone3` reports itself missing, so C libraries use `clone`,
+  which is checked), the kernel's key store, which holds the session's keys,
+  io_uring, which would go around the filter, BPF programs, performance
+  counters and `userfaultfd`, and kills 32-bit programs. The shell that starts
+  bwrap has an empty environment and closes files a parent process leaked; no
+  worker gets `BASH_ENV`, `ENV` or an exported Bash function (see Billing),
+  which Pi's shell would run before the boundary. A program that needs a Unix socket of its
+  own, as Python's `multiprocessing` can, fails there. It runs alone, never beside another tool, and what it starts ends
+  with it.
+- The probe runs the real boundary once: the copy must be writable, a folder
+  outside it not, `/run` empty, only the loopback device there, and the filter
+  set. Where that fails (no bwrap or one older than 0.5, as on Ubuntu 20.04,
+  macOS, a computer other than x86_64 or aarch64, user namespaces refused, as
+  by AppArmor on newer Ubuntu or on many clusters, no absolute `HOME`) Pi stays
+  read-only, and a write run is refused with the reason. A write run uses the
+  bwrap the probe found.
+- Every worker, of any CLI, and every Git command of the core get a `PATH`
+  without empty or relative folders, which would find a program in the copy.
+- What a write run leaves out of its patch (files Git ignores, refuses or
+  converts, and repositories) moves next to the patch, in the run's
+  `left-out` folder, readable only by the user, and the copy is removed: a repository the worker made in
+  it would apply its own settings, and run their programs, when the user ran
+  `git` there. In that folder each `.git` becomes `.git.left-out`, as does the
+  `HEAD` of a folder laid out as a bare repository (names compared without
+  case); one that cannot take that name, because the worker made it a folder
+  already, is deleted. A `.git` at the top leads nowhere, so Git there stops
+  instead. If a move or either step fails, the copy stays and is named instead.
 
 **Instructions during a run.** Only Claude's headless input takes one that the
 running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has
@@ -87,7 +164,8 @@ follow-up that waits for the run (`queued_followup`).
 - A worker inherits a short allowlist of variables. API keys, endpoints and cloud
   switches are dropped even if `pass_env` names them, except the key of the
   worker's own [account](#several-accounts), and a login variable goes
-  only to the CLI it belongs to. `oms-v2 doctor` lists what was kept back.
+  only to the CLI it belongs to. So are `BASH_ENV`, `ENV` and exported Bash
+  functions, which a worker's shell would run first. `oms-v2 doctor` lists what was kept back.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
   `local`, a model on a computer of yours that Pi reaches, runs when it is named.
 - A plan login and its remaining quota are separate questions, and so are
@@ -363,9 +441,14 @@ nothing decides who is next.
 ```toml
 order = ["codex", "claude", "agy"]
 pass_env = []                       # more variables for workers, `NAME` or `PREFIX*`
+sandbox_read = []                   # more folders Pi workers may read, such as a Python environment
 tmux = true                         # open Pi inside tmux, so that it outlives its terminal
-hud = "auto"                        # or "compact", "minimal", "sidebar", "off"
 bash = true                         # background commands and shorter output in Pi; false leaves its bash alone
+
+[hud]                               # or only `hud = "auto"`
+mode = "auto"                       # or "compact", "minimal", "sidebar", "off"
+height = "auto"                     # the pane above Pi follows its content; or 2 to 60 rows
+mouse = true                        # mouse in OMS's own tmux server: drag the pane's border; false leaves tmux's setting
 
 [billing]
 subscription_only = true

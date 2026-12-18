@@ -317,8 +317,9 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
  */
 export const later = (machines: boolean): string =>
 	`tool_search finds oms_changes by "undo" (earlier turns' changes and agents' patches: look there, not in Git), ` +
-	`oms_goal by "persistent" (work over many turns until a check passes), ` +
-	`oms_handoff by "handoff" (go on in a new session or on another model; propose it when the context is nearly full)${
+	`oms_goal by "persistent" (many turns until a check passes), ` +
+	`oms_handoff by "handoff" (go on in a new session or on another model; propose it when the context is nearly full), ` +
+	`oms_memory by "memory" (notes the user kept: recall before asking again)${
 		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
 	}.`;
 

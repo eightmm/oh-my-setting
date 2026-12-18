@@ -4,11 +4,11 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
-import { isLive, type Patch, type Run } from "./protocol.ts";
+import { isLive, type Note, type Patch, type Run } from "./protocol.ts";
 import { Diff, detail } from "./review.ts";
 import { ICONS } from "./view.ts";
 
-export const TABS = ["agents", "providers", "models"] as const;
+export const TABS = ["agents", "providers", "models", "memory"] as const;
 export type Tab = (typeof TABS)[number];
 
 export interface HubHost {
@@ -47,6 +47,11 @@ export class Hub implements Component {
 	private marked: string | undefined;
 	/** The run the next key decides about. */
 	private asking: { run: Run; apply: boolean } | undefined;
+	/** Notes kept for this project, this machine and the user, obsolete ones too. */
+	private notes: Note[] = [];
+	private note = 0;
+	/** The note the next key deletes or keeps. */
+	private deleting: Note | undefined;
 	/** What an action did, shown until the next key. */
 	private said: string | undefined;
 	private top = 0;
@@ -85,6 +90,10 @@ export class Hub implements Component {
 					this.selected ??= runs[0]?.id;
 					await this.look().catch(() => {}); // Counts only; opening the diff says why.
 				}
+			} else if (this.tab === "memory") {
+				({ entries: this.notes } = await this.host.core.call("memory.recall", { cwd: this.host.cwd, obsolete: true }));
+				this.note = Math.min(this.note, Math.max(0, this.notes.length - 1));
+				this.message = "No notes. Ask the agent to remember something for later sessions.";
 			} else if (!this.pages[this.tab]) {
 				const { providers } = await this.host.core.call("providers.list", {});
 				const main = await this.host.main();
@@ -245,6 +254,19 @@ export class Hub implements Component {
 		const ending = this.ending;
 		this.ending = false;
 		const key = (...ids: Parameters<typeof matchesKey>[1][]) => ids.some((id) => matchesKey(data, id));
+		const note = this.notes[this.note];
+		if (this.deleting) {
+			const { id } = this.deleting;
+			this.deleting = undefined;
+			if (key("y")) this.act(this.host.core.call("memory.forget", { cwd: this.host.cwd, id, delete: true }));
+			return this.host.redraw();
+		}
+		if (this.tab === "memory" && !this.reader && key("up", "k", "down", "j", "x", "o")) {
+			if (key("x") && note) this.deleting = note;
+			else if (key("o") && note?.status === "active") this.act(this.host.core.call("memory.forget", { cwd: this.host.cwd, id: note.id }));
+			else this.note = Math.min(Math.max(0, this.notes.length - 1), Math.max(0, this.note + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
+			return this.host.redraw();
+		}
 		if (this.asking) {
 			const { run, apply } = this.asking;
 			const { id } = run;
@@ -330,7 +352,9 @@ export class Hub implements Component {
 				? "↑↓ scroll · end follow · x cancel · esc back"
 				: this.tab === "agents"
 					? `↑↓ · ${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab limits · esc close`
-					: "↑↓ scroll · tab next · esc close";
+					: this.tab === "memory"
+						? "↑↓ · o obsolete · x delete · tab next · esc close"
+						: "↑↓ scroll · tab next · esc close";
 		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
 		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}  ${theme.fg("dim", "g pause/resume · e end")}`, ""] : [];
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
@@ -342,7 +366,9 @@ export class Hub implements Component {
 		].filter(Boolean).join("  ");
 		const foot = this.problem
 			? [theme.fg("error", format.clean(this.problem))]
-			: this.asking
+			: this.deleting
+				? [theme.fg("accent", `Delete note ${this.deleting.id}? y delete · any other key: no`)]
+				: this.asking
 				? this.question(this.asking, width - 1).map((line) => theme.fg("accent", line))
 				: this.said
 					? [theme.fg("success", format.clean(this.said))]
@@ -353,6 +379,7 @@ export class Hub implements Component {
 	}
 
 	private main(width: number): string[] {
+		if (this.tab === "memory") return this.memory();
 		if (this.tab !== "agents") return this.scroll(this.pages[this.tab] ?? this.message, width);
 		if (!this.runs.length) return [` ${this.host.theme.fg("dim", this.message)}`];
 		const { theme } = this.host;
@@ -378,6 +405,19 @@ export class Hub implements Component {
 		const note = isLive(current) ? [activity, ...known].join("\n") : detail(current, patch, marked);
 		const below = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
+	}
+
+	private memory(): string[] {
+		const { theme } = this.host;
+		if (!this.notes.length) return [` ${theme.fg("dim", this.message)}`];
+		const size = Math.max(1, this.page);
+		const start = Math.min(Math.max(0, this.note - size + 1), Math.max(0, this.notes.length - size));
+		return this.notes.slice(start, start + size).map((n, i) => {
+			const mark = start + i === this.note ? theme.fg("accent", "›") : " ";
+			const where = `${n.scope} ${n.kind.replace("_", " ")}${n.key ? ` · ${format.clean(n.key)}` : ""}`;
+			const line = ` ${mark} ${n.id} ${theme.fg("muted", `[${where}]`)} ${format.clean(n.content).replace(/\n/g, " ")}`;
+			return n.status === "obsolete" ? theme.fg("dim", `${line} (obsolete)`) : line;
+		});
 	}
 
 	private scroll(text: string, width: number): string[] {
