@@ -487,6 +487,7 @@ impl Server {
                     since: p.since_secs.unwrap_or(cluster::DAY),
                     refresh: p.refresh,
                     wait: WAIT,
+                    now: false,
                 };
                 let all = cluster::jobs(&manager.store, &manager.cfg, &ask).await?;
                 let text = all.lines(p.failed, 25).join("\n");
@@ -500,7 +501,14 @@ impl Server {
                     hours: p.hours,
                 };
                 let (store, cfg) = (&manager.store, &manager.cfg);
-                let all = cluster::fit(store, cfg, &want, p.refresh, WAIT).await;
+                let ask = cluster::Ask {
+                    machine: None,
+                    since: cluster::DAY,
+                    refresh: p.refresh,
+                    wait: WAIT,
+                    now: false,
+                };
+                let all = cluster::fit(store, cfg, &want, &ask).await;
                 let text = cluster::verdicts(&want, &all).join("\n");
                 json!({"machines": all, "text": text})
             }

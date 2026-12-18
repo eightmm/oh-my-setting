@@ -3,13 +3,15 @@
 # job: state, reason, GPUs, time limit, exit code, one a line. A job with a file
 # N.gone is known to the accounting only. fail.squeue makes squeue say what is in it.
 # A seventh line `other` makes it a job of another user; a file N_T is task T of
-# array N. With N.bare the accounting names no GPU of it.
+# array N. With N.bare the accounting names no GPU of it. An eighth line is when it
+# was submitted.
 cd "$HOME/slurm" || exit 1
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
 [ ! -f "fail.${0##*/}" ] || { cat "fail.${0##*/}"; exit 1; }
 row() {
-	owner=
-	{ read -r state; read -r reason; read -r gpus; read -r limit; read -r code; read -r dir; read -r owner; } <"$1"
+	owner= submitted=
+	{ read -r state; read -r reason; read -r gpus; read -r limit; read -r code; read -r dir; read -r owner; read -r submitted; } <"$1"
+	submitted=${submitted:-1797000000}
 	tres=cpu=2,mem=1G,node=1,billing=2,gres/gpu=$gpus,gres/gpu:a100=$gpus
 }
 case ${0##*/} in
@@ -17,7 +19,7 @@ sbatch)
 	gpus=0 limit=UNLIMITED where=
 	for a; do case $a in --gpus=*) gpus=${a#*=} ;; --time=*) limit=${a#*=} ;; --clusters=*) where=";${a#*=}" ;; --slow) echo "sbatch: error: Batch job submission failed: Socket timed out on send/recv operation" >&2; exit 1 ;; --broken) echo "sbatch: error: no such partition" >&2; exit 1 ;; esac done
 	id=$(($(ls | grep -c '^[0-9]*$') + 101))
-	printf '%s\n' PENDING JobHeldUser "$gpus" "$limit" 0:0 "$OLDPWD" >$id
+	printf '%s\n' PENDING JobHeldUser "$gpus" "$limit" 0:0 "$OLDPWD" "" "$(date +%s)" >$id
 	echo "a line of the login"
 	echo "$id$where"
 	;;
@@ -29,7 +31,7 @@ squeue)
 		task=${id#*_} raw=$id
 		[ "$task" != "$id" ] || task=N/A
 		[ "$task" = N/A ] || raw=${id%_*}0$task
-		printf '%s\037' "${id%_*}" "$task" "$raw" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" 1797000000 "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
+		printf '%s\037' "${id%_*}" "$task" "$raw" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" "$submitted" "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
 		echo
 	done
 	printf 'broken\nname\n'
@@ -41,7 +43,7 @@ sacct)
 		row "$id"
 		case " $* " in *" -u "*) [ "$owner" != other ] || continue ;; esac
 		[ ! -e "$id.bare" ] || tres=cpu=2
-		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\0371797000000\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$code" "$dir"
+		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\037%s\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$submitted" "$code" "$dir"
 	done
 	;;
 scancel) [ "$1" != -M ] || shift 2; sed -i 1s/.*/CANCELLED/ "$1" ;;

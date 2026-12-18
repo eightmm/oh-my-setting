@@ -668,7 +668,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let id = id.split('`').next().unwrap();
     let file = rig.home.join("far/slurm/102");
     let tree = fs::read_to_string(file).unwrap();
-    let log = Path::new(tree.lines().last().unwrap()).join("slurm-102.out");
+    let log = Path::new(tree.lines().nth(5).unwrap()).join("slurm-102.out");
     fs::write(log, "throughput: 12.5\n").unwrap();
     set(&rig, "102", 1, "COMPLETED");
     let bench = ["bench", "speed", "--metric", "throughput", "--from", id];
@@ -822,7 +822,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         "ssh: connect to host down port 22: Connection timed out",
     );
     slurm_in(&rig, "far-slow");
-    rig.put("far-slow.slow", "6");
+    rig.put("far-slow.slow", "4");
     // One where Slurm's programs are not found at all.
     fs::create_dir_all(rig.home.join("far-nos")).unwrap();
 
@@ -830,7 +830,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     let started = std::time::Instant::now();
     let all = rig.json(&["jobs", "--wait", "2"]);
     assert!(
-        started.elapsed().as_secs() < 6,
+        started.elapsed().as_secs() < 4,
         "one slow machine holds up the rest"
     );
     let status: Vec<_> = all["clusters"]
@@ -912,21 +912,40 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         "{ssh}"
     );
 
-    // Shared and patient: nobody asks a cluster again within the minute, nor soon one
-    // that did not answer.
-    let text = out(&rig.cli(&["jobs", "--wait", "2"]));
-    assert_eq!(asked(&rig, &before.0).len(), calls.len(), "{text}");
+    // The user asks again, with time enough: every machine is asked anew, also those
+    // that failed a moment ago, and the slow one answers.
+    let text = out(&rig.cli(&["jobs", "--wait", "8"]));
     let new: Vec<_> = rig
         .read("ssh-calls")
         .lines()
         .skip(before.1)
         .map(String::from)
         .collect();
-    for quiet in ["-- down ", "-- slow "] {
-        let tried = new.iter().filter(|c| c.contains(quiet)).count();
-        assert_eq!(tried, 1, "{quiet}{new:?}");
+    for again in ["-- down ", "-- slow ", "-- lab "] {
+        let tried = new.iter().filter(|c| c.contains(again)).count();
+        assert_eq!(tried, 2, "{again}{new:?}");
     }
-    assert!(text.contains("slow: slow (no answer within 2 s)"), "{text}");
+    assert!(
+        text.contains("slow: ok, no jobs (ended: last 24 h)"),
+        "{text}"
+    );
+    // An agent shares those readings, and leaves the one that failed alone for a while.
+    let (calls, ssh) = (asked(&rig, &[0, 0]).len(), connections(&rig));
+    let mut server = rig.serve();
+    for _ in 0..2 {
+        let mine = server
+            .call("machines.jobs", json!({"refresh": true}))
+            .unwrap();
+        assert!(
+            mine["text"].as_str().unwrap().contains("down: unreachable"),
+            "{mine}"
+        );
+    }
+    drop(server);
+    assert_eq!(
+        (asked(&rig, &[0, 0]).len(), connections(&rig)),
+        (calls, ssh)
+    );
     for line in [
         "gpu: ok, 1 running; its accounting did not answer, so ended jobs are missing",
         "lab: ok, 2 running, 3 waiting, 2 failed (ended: last 24 h)",
@@ -1037,10 +1056,46 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         "{mine}"
     );
     drop(server);
-    // Nothing was ever done to a job.
+    // Job numbers come round again: a job of the user in another directory, or one
+    // submitted before the record began, is not OMS's job, and nothing ends it.
+    let oms_job = |lines: &[(usize, &str)]| {
+        let file = rig.home.join("far/slurm/101");
+        let text = fs::read_to_string(&file).unwrap();
+        let mut all: Vec<String> = text.lines().map(String::from).collect();
+        for (line, word) in lines {
+            all[line - 1] = word.to_string();
+        }
+        fs::write(file, all.join("\n") + "\n").unwrap();
+        text
+    };
+    let first = oms_job(&[(8, "1700000000")]);
+    let at = first.lines().nth(7).unwrap().to_string();
+    let stop = rig.cli(&["attach", &oms, "--stop"]);
+    assert!(
+        err(&stop).contains("it is another job; nothing was cancelled"),
+        "{stop:?}"
+    );
+    let dir = first.lines().nth(5).unwrap().to_string();
+    oms_job(&[(6, "/somewhere/else"), (8, &at)]);
+    let seen = rig.json(&["jobs", "--machine", "lab"]);
+    let jobs = seen["jobs"].as_array().unwrap().iter();
+    let job = jobs.clone().find(|j| j["id"] == "101").unwrap().clone();
+    assert_eq!(job["oms"], Value::Null, "{job}");
+    let stop = rig.cli(&["attach", &oms, "--stop"]);
+    assert!(err(&stop).contains("it is another job"), "{stop:?}");
+    oms_job(&[(6, &dir)]);
+    // Its own job again: then it is ended.
+    let stop = rig.cli(&["attach", &oms, "--stop"]);
+    assert!(stop.status.success(), "{stop:?}");
+    assert!(rig.read("far/slurm/101").starts_with("CANCELLED"));
+    // Nothing else was ever done to a job.
     let all = asked(&rig, &[0, 0]).join("\n");
     assert_eq!(all.matches("sbatch").count(), 1, "{all}");
-    assert!(!all.contains("scancel"), "{all}");
+    assert_eq!(
+        all.matches("scancel").count(),
+        1,
+        "only its own job, when asked: {all}"
+    );
     assert_eq!(
         all.matches("scontrol").count(),
         1,

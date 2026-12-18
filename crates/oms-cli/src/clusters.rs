@@ -57,26 +57,27 @@ pub async fn run(args: Jobs, json: bool) -> Result<ExitCode> {
     let paths = Paths::from_env()?;
     let cfg = Config::load(&paths)?;
     let store = Store::open(&paths.state)?;
-    let wait = Duration::from_secs(args.wait.max(1));
+    // The user asked: an answer of now, and as long as it takes up to --wait.
+    let ask = Ask {
+        machine: args.machine.as_deref(),
+        since: args.since,
+        refresh: true,
+        wait: Duration::from_secs(args.wait.max(1)),
+        now: true,
+    };
     if let Some(gpus) = args.gpus {
         let want = Want {
             gpus,
             gpu_type: args.gpu_type,
             hours: args.hours,
         };
-        let all = cluster::fit(&store, &cfg, &want, true, wait).await;
+        let all = cluster::fit(&store, &cfg, &want, &ask).await;
         match json {
             true => say!("{:#}", serde_json::json!({"machines": all})),
             false => say!("{}", cluster::verdicts(&want, &all).join("\n")),
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let ask = Ask {
-        machine: args.machine.as_deref(),
-        since: args.since,
-        refresh: true,
-        wait,
-    };
     let all = cluster::jobs(&store, &cfg, &ask).await?;
     if json {
         say!("{:#}", serde_json::json!(all));

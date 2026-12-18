@@ -104,15 +104,18 @@ oms-v2 jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
 These are all of your own jobs (`squeue --me`, and `sacct` for no more than the last 7 days),
 also those that OMS did not submit, by machine and number: the same number on two clusters is two
 jobs. OMS only reads them. It never cancels, holds, releases, requeues or submits a job it did not
-submit, and never takes one over. A job of OMS shows its OMS id. Only the queue names a job's log
+submit, and never takes one over. A job of OMS shows its OMS id, but only while Slurm shows it
+in the directory it was submitted from and not submitted before OMS began it: Slurm gives a number
+again once its job is gone. `attach --stop` cancels nothing else, and nothing after the job ended. Only the queue names a job's log
 file, and only for a few minutes after its end; a cluster without accounting shows no ended jobs and
 says so.
 
 All machines are asked at once, each for at most 20 seconds (15 for the agent): the rest is shown
-while one is slow, with what it said last. An unreachable machine says nothing about its jobs. A
-reading is shared by every session and terminal for a minute (15 seconds when you ask), and one that
-failed is not tried again for one to fifteen minutes. Nothing asks by itself: no HUD frame and no
-timer, only you or the agent, through `oms_status` with `clusters`. An `until` that is over, or
+while one is slow, with what it said last. An unreachable machine says nothing about its jobs.
+`oms-v2 jobs` always asks anew, also a machine that failed a moment ago. What it reads, the agent
+shares with every session for a minute (15 seconds when the agent is asked), and the agent leaves a
+machine that failed alone for one to fifteen minutes. `--since` counts in whole hours. Nothing asks
+by itself: no HUD frame and no timer, only you or the agent, through `oms_status` with `clusters`. An `until` that is over, or
 `enabled = false`, keeps a machine out of both views.
 
 `--gpus` gives observations, no plan: for each Slurm machine whether OMS may send such a job there,

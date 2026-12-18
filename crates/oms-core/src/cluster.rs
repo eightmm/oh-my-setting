@@ -123,6 +123,10 @@ pub struct Ask<'a> {
     pub refresh: bool,
     /// For each machine; one that takes longer is heard the next time.
     pub wait: Duration,
+    /// The user asks, from a process that ends with its answer: nothing from before
+    /// the question will do, no pause after failures holds it back, and a read given
+    /// up is not counted as a failure, since nothing finishes it.
+    pub now: bool,
 }
 
 fn phase(p: Phase) -> &'static str {
@@ -249,11 +253,10 @@ async fn gather<'a>(
     store: &Store,
     chosen: impl Iterator<Item = (&'a String, &'a Machine)>,
     since: i64,
-    refresh: bool,
-    wait: Duration,
+    ask: &Ask<'_>,
     nodes: bool,
 ) -> Vec<(Cluster, Option<Seen>)> {
-    let age = if refresh { SOON } else { PACE };
+    let (age, now, wait) = (if ask.refresh { SOON } else { PACE }, ask.now, ask.wait);
     let mut looks = Vec::new();
     for (name, machine) in chosen {
         let cluster = |status, detail| Cluster {
@@ -277,7 +280,7 @@ async fn gather<'a>(
                     let fresh =
                         move |seen: &Seen, old: i64| old < age && (seen.nodes.is_some() || !nodes);
                     let read = async |_| read(&store, &name, &machine, since, nodes).await;
-                    cache::shared(&store, &key, false, fresh, read).await
+                    cache::shared(&store, &key, now, fresh, read).await
                 }
             });
             looks.push(Ok((name, key, task)));
@@ -301,8 +304,16 @@ async fn gather<'a>(
                 Err(_) => {
                     let text = format!("no answer within {} s", wait.as_secs());
                     let error = Failure::new(FailureKind::Timeout, text);
-                    // Its pause keeps a login that hangs from being tried at every question.
-                    cache::gave_up::<Seen>(store, &key, error.clone()).ok_or(error)
+                    // Its pause keeps a login that hangs from being tried at every question,
+                    // where the read goes on.
+                    let kept = match now {
+                        true => cache::kept::<Seen>(store, &key).map(|mut kept| {
+                            kept.error = Some(error.clone());
+                            kept
+                        }),
+                        false => cache::gave_up::<Seen>(store, &key, error.clone()),
+                    };
+                    kept.ok_or(error)
                 }
             };
         let (seen, observed_at, error) = match reading {
@@ -329,14 +340,15 @@ async fn gather<'a>(
     all
 }
 
-/// OMS's own jobs there, by Slurm's number, with the command that submitted each.
-fn submitted(store: &Store) -> BTreeMap<(String, String), String> {
+/// OMS's own jobs there, by Slurm's number, with the record that submitted each.
+fn submitted(store: &Store) -> BTreeMap<(String, String), remote::Record> {
     let records = remote::records(store).into_iter();
-    let jobs = records.filter_map(|r| Some(((r.machine.clone(), r.slurm?.job?), r.id)));
+    let jobs =
+        records.filter_map(|r| Some(((r.machine.clone(), r.slurm.as_ref()?.job.clone()?), r)));
     jobs.collect()
 }
 
-fn rows(name: &str, seen: &Seen, ours: &BTreeMap<(String, String), String>) -> Vec<Row> {
+fn rows(name: &str, seen: &Seen, ours: &BTreeMap<(String, String), remote::Record>) -> Vec<Row> {
     let mut known = BTreeSet::new();
     let queued = seen.queue.iter();
     let all = queued.chain(&seen.history).filter(|l| {
@@ -368,7 +380,10 @@ fn rows(name: &str, seen: &Seen, ours: &BTreeMap<(String, String), String>) -> V
             exit: job.exit,
             output: job.output.clone(),
             submitted_at: job.submitted_at,
-            oms: ours.get(&(name.to_string(), job.id.clone())).cloned(),
+            oms: ours
+                .get(&(name.to_string(), job.id.clone()))
+                .filter(|r| r.owns(job))
+                .map(|r| r.id.clone()),
         }
     };
     all.map(row).collect()
@@ -380,7 +395,8 @@ pub async fn jobs(store: &Store, cfg: &Config, ask: &Ask<'_>) -> Result<Overview
     if let Some(name) = ask.machine {
         crate::machines::known(cfg, name)?;
     }
-    let since = ask.since.clamp(0, LONGEST);
+    // In whole hours, so that callers with other windows share a reading.
+    let since = (ask.since.clamp(0, LONGEST) + 3599) / 3600 * 3600;
     let chosen = cfg
         .machines
         .iter()
@@ -388,7 +404,7 @@ pub async fn jobs(store: &Store, cfg: &Config, ask: &Ask<'_>) -> Result<Overview
             Some(wanted) => *name == wanted,
             None => machine.scheduler.is_some(),
         });
-    let looked = gather(store, chosen, since, ask.refresh, ask.wait, false).await;
+    let looked = gather(store, chosen, since, ask, false).await;
     let ours = submitted(store);
     let mut jobs = Vec::new();
     for (cluster, seen) in &looked {
@@ -613,13 +629,7 @@ fn limits(store: &Store, name: &str, machine: &Machine, want: &Want) -> (Vec<Str
 
 /// Where a job could go, as observations for whoever decides: no scheduling and no
 /// promise of a start. Machines that the user's limits rule out are not asked.
-pub async fn fit(
-    store: &Store,
-    cfg: &Config,
-    want: &Want,
-    refresh: bool,
-    wait: Duration,
-) -> Vec<Fit> {
+pub async fn fit(store: &Store, cfg: &Config, want: &Want, ask: &Ask<'_>) -> Vec<Fit> {
     let mut all = Vec::new();
     let mut open = Vec::new();
     for (name, machine) in cfg.machines.iter().filter(|(_, m)| m.scheduler.is_some()) {
@@ -638,7 +648,7 @@ pub async fn fit(
     }
     let open = cfg.machines.iter().filter(|(name, _)| open.contains(name));
     // The same reading as the list of jobs, so that one look serves both.
-    for (cluster, seen) in gather(store, open, DAY, refresh, wait, true).await {
+    for (cluster, seen) in gather(store, open, DAY, ask, true).await {
         let fit = all.iter_mut().find(|f| f.name == cluster.name);
         let fit = fit.expect("listed above");
         match (cluster.status, seen) {
