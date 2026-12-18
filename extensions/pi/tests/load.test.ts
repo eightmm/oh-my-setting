@@ -231,7 +231,7 @@ test("a note the user agreed to keep is found by tool_search, reaches the next s
 		const oms = requests[1].tools.map((t: { function: { name: string } }) => t.function.name).filter((name: string) => name.startsWith("oms_"));
 		assert.deepEqual(oms.sort(), ["oms_agents", "oms_memory", "oms_status"]);
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
-		assert.match(answers, /Kept as m[0-9a-f]{6}[^]*looks like a credential, which OMS never stores/);
+		assert.match(answers, /Kept as m[0-9a-f]{6}[^]*looks like a credential \(a token or secret the scrubber knows\), which OMS never stores/);
 		assert.match(session.seen.out, /OMS will remember \\"Use uv, never pip\\" \(project preference/);
 		assert.doesNotMatch(JSON.stringify(requests[0].messages), /Notes saved in earlier sessions/, "an empty store offers nothing");
 		await session.stop();

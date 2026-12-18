@@ -392,8 +392,10 @@ without a dialog (print mode) they are refused. Other project notes are kept as 
 and the core refuses `inferred` for the rest. The core also refuses, as a best effort, a note
 that looks like a credential: what `scrub::redact` would hide, a key's body without its BEGIN
 line, a long random value (24 or more characters with upper and lower case and digits), a
-value of 24 or more letters and digits after `NAME=` or `NAME:`, `Cookie:` headers and a user
-or token before the host of a web address. The dialog shows the note as it will be kept,
+value of 24 or more letters and digits after `NAME=` or `NAME:`, a `Cookie:` or `Set-Cookie:`
+header at the start of a line, and a user or token before the host of a web address. A SHA-1
+or SHA-256 in hex, a UUID, a path and an identifier made of words and short numbers are not
+taken for secrets. The refusal names the likely cause. The dialog shows the note as it will be kept,
 without control characters, with the note a correction replaces.
 
 The same words, kind and key again only confirm the note (a yes makes an inferred one the

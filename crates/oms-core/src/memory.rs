@@ -232,14 +232,66 @@ fn same(a: &str, b: &str) -> bool {
     words(a) == words(b)
 }
 
-/// What looks like a credential beyond what `scrub::redact` hides; best effort.
-fn secretish(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    // Cookie: and Set-Cookie: headers.
-    if lower.contains("cookie:") {
-        return true;
+/// A value that is something else than a secret: a SHA-1 or SHA-256 in hex, a UUID,
+/// a path, or an identifier made of words and short numbers (`ParseUtf8Input`).
+fn plain_value(v: &str) -> bool {
+    let hex = v.bytes().all(|b| b.is_ascii_hexdigit());
+    let uuid = v.len() == 36
+        && v.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    // Words of two or more lower-case letters, each perhaps capitalised, all-caps words, and numbers of up to four digits.
+    let mut rest = v.trim_matches(['_', '-']);
+    let worded = loop {
+        let start = rest;
+        let upper = rest.bytes().take_while(u8::is_ascii_uppercase).count();
+        let lower = rest[upper..]
+            .bytes()
+            .take_while(u8::is_ascii_lowercase)
+            .count();
+        if lower >= 2 && upper <= 1 {
+            rest = &rest[upper + lower..];
+        } else if upper >= 2 && lower == 0 {
+            rest = &rest[upper..];
+        } else if upper >= 2 && lower >= 2 {
+            // `HTTPServer`: the last capital starts the next word.
+            rest = &rest[upper - 1..];
+        } else {
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            if (1..=4).contains(&digits) {
+                rest = &rest[digits..];
+            }
+        }
+        rest = rest.trim_start_matches(['_', '-']);
+        if rest.is_empty() {
+            break true;
+        }
+        if rest.len() == start.len() {
+            break false;
+        }
+    };
+    // Mostly lower case, as words are: an all-caps base32 value is not.
+    let lower = v.bytes().filter(u8::is_ascii_lowercase).count();
+    let worded = worded && lower * 2 >= v.bytes().filter(u8::is_ascii_alphabetic).count();
+    (hex && matches!(v.len(), 40 | 64)) || uuid || v.contains('/') || worded
+}
+
+/// What looks like a credential beyond what `scrub::redact` hides, best effort: why, if so.
+fn secretish(text: &str) -> Option<&'static str> {
+    // A Cookie: or Set-Cookie: header at the start of a line, with a name=value.
+    let header = text.lines().any(|line| {
+        let line = line.trim_start().to_ascii_lowercase();
+        ["cookie:", "set-cookie:"].iter().any(|h| {
+            line.strip_prefix(h)
+                .is_some_and(|v| v.trim_start().split(';').next().unwrap_or("").contains('='))
+        })
+    });
+    if header {
+        return Some("a cookie header");
     }
     // A user or token before the host of a web address.
+    let lower = text.to_ascii_lowercase();
     let signed = ["http://", "https://"].iter().any(|scheme| {
         lower.match_indices(scheme).any(|(at, _)| {
             let rest = &text[at + scheme.len()..];
@@ -247,6 +299,9 @@ fn secretish(text: &str) -> bool {
             host.is_some_and(|h| h.contains('@'))
         })
     });
+    if signed {
+        return Some("a URL with a user or token");
+    }
     let mixed = |run: &str| {
         run.bytes().any(|b| b.is_ascii_uppercase())
             && run.bytes().any(|b| b.is_ascii_lowercase())
@@ -255,18 +310,16 @@ fn secretish(text: &str) -> bool {
     // A key's body without its BEGIN line: a long base64 run.
     let body = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || "+/=".contains(c)))
-        .any(|run| run.len() >= 64 && mixed(run));
-    // A long random value alone: mixed case and digits, so that a commit id is no secret.
-    let runs = |text: &str| -> Vec<String> {
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || "_-+/=".contains(c)))
-            .map(str::to_string)
-            .collect()
-    };
-    let random = runs(text)
-        .iter()
-        .flat_map(|run| run.split('=').map(str::to_string).collect::<Vec<_>>())
-        .any(|run| run.len() >= 24 && mixed(&run));
-    // After `NAME=` or `NAME:`, any long value of letters and digits, hex or base32 too.
+        .any(|run| run.len() >= 64 && mixed(run) && !run.contains("//"));
+    if body {
+        return Some("a key body");
+    }
+    // A long random value alone: mixed case and digits.
+    let random = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "_-+=/".contains(c)))
+        .flat_map(|run| run.split('='))
+        .any(|run| run.len() >= 24 && mixed(run) && !plain_value(run));
+    // After `NAME=` or `NAME:`, a long value of letters and digits, hex or base32 too.
     let assigned = text.match_indices(['=', ':']).any(|(at, _)| {
         let named = text[..at]
             .chars()
@@ -281,8 +334,9 @@ fn secretish(text: &str) -> bool {
             && value.len() >= 24
             && value.bytes().any(|b| b.is_ascii_digit())
             && value.bytes().any(|b| b.is_ascii_alphabetic())
+            && !plain_value(&value)
     });
-    signed || body || random || assigned
+    (random || assigned).then_some("a long random-looking value")
 }
 
 fn new_id(all: &[Entry]) -> String {
@@ -314,12 +368,16 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
         )));
     }
     let clean = scrub::redact(content);
-    if clean.matches(scrub::MARK).count() > content.matches(scrub::MARK).count()
-        || secretish(content)
-    {
-        return Err(Failure::invalid(
-            "this looks like a credential, which OMS never stores; nothing was saved",
-        ));
+    let scrubbed = clean.matches(scrub::MARK).count() > content.matches(scrub::MARK).count();
+    let cause = if scrubbed {
+        Some("a token or secret the scrubber knows")
+    } else {
+        secretish(content)
+    };
+    if let Some(cause) = cause {
+        return Err(Failure::invalid(format!(
+            "this looks like a credential ({cause}), which OMS never stores; nothing was saved"
+        )));
     }
     let now = crate::now();
     change(store, |all, other| {
@@ -849,8 +907,13 @@ mod tests {
             "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(3),
         ];
         for text in refused {
-            assert!(secretish(&text), "{text}");
+            assert!(secretish(&text).is_some(), "{text}");
         }
+        assert_eq!(secretish("Cookie: session=abc"), Some("a cookie header"));
+        assert_eq!(
+            secretish(&format!("KEY={random}")),
+            Some("a long random-looking value")
+        );
         let kept = [
             "Use uv, not pip",
             "commit 0123456789abcdef0123456789abcdef01234567 broke the build",
@@ -858,9 +921,17 @@ mod tests {
             "the parser lives in crates/oms-core/src/memory.rs",
             "OmsMemoryEntryParserTests cover it",
             "Python: 3.11 and Rust: 1.99.1 are the floors",
+            "commit: 0123456789abcdef0123456789abcdef01234567",
+            "sha=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "uuid: 123e4567-e89b-12d3-a456-426614174000",
+            "file: crates/oms-core/src/memory2/AbcDefGhi12345678JklMno",
+            "TestParserHandlesUtf8AndUtf16Input fails on Windows paths",
+            "name: TestParserHandlesUtf8AndUtf16Input",
+            "the cookie: jar test is flaky",
+            "HTTPServerHandlesHTTP2Requests3Ways is slow",
         ];
         for text in kept {
-            assert!(!secretish(text), "{text}");
+            assert_eq!(secretish(text), None, "{text}");
         }
     }
 
