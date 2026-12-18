@@ -262,8 +262,8 @@ test("the memory tab lists the notes, marks one obsolete and deletes one only af
 test("the projects tab shows each project in counts, and enter lists that project's runs alone", async () => {
 	const counts = { running: 0, waiting: 0, failed: 0, done: 0, patches: 0 };
 	const project = (name: string, extra: object) => ({
-		root: `/p/${name}`, name, current: false, needs_you: false, counts, worktrees: [], ids: { live: [], failed: [], patches: [] },
-		goals: { active: 0, paused: 0, until: null }, sessions: [], changed_at: null, changes: 0, active_at: 1, summary: "quiet", ...extra,
+		root: `/p/${name}`, name, current: false, needs_you: false, counts, ids: { live: [], failed: [] },
+		goals: { active: 0, paused: 0, until: null }, sessions: [], changed_at: null, changes: 0, summary: "quiet", ...extra,
 	});
 	const projects = [
 		project("api", { needs_you: true, summary: "1 patch waits · 2 running", sessions: [{ name: "api\u001b[2J", directory: "/p/api", terminals: 0, used_at: 1 }] }),

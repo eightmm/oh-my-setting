@@ -1087,11 +1087,12 @@ fn projects(json: bool) -> Result<ExitCode> {
         say!("{}", json!(all));
     } else if all.is_empty() {
         say!("nothing in the last week");
-    }
-    for p in all.iter().filter(|_| !json) {
-        let mark = if p.current { "*" } else { " " };
-        say!("{mark} {}  {}", p.name.escape_debug(), p.summary);
-        say!("    {}", p.root.escape_debug());
+    } else {
+        for p in &all {
+            let mark = if p.current { "*" } else { " " };
+            say!("{mark} {}  {}", p.name.escape_debug(), p.summary);
+            say!("    {}", p.root.escape_debug());
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

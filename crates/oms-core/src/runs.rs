@@ -2150,7 +2150,7 @@ impl Manager {
         let mut runs = self.store.list()?;
         runs.retain(|r| session.is_none() || r.session.as_deref() == session);
         if let Some(cwd) = cwd {
-            runs.retain(|r| crate::projects::holds(cwd, r));
+            crate::projects::keep(&self.store, cwd, &mut runs);
         }
         runs.truncate(limit);
         for run in &mut runs {

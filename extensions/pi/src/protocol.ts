@@ -219,20 +219,18 @@ export interface ProjectCounts {
 
 /** What goes on in one project, its linked worktrees included. */
 export interface Project {
-	/** The main worktree; a remote job's project name where none here has it. */
+	/** The main worktree; a remote job's project name where not one project here has it. */
 	root: string;
 	name: string;
 	current: boolean;
-	/** A patch or a paused goal waits for the user. */
+	/** A patch, or a goal paused within two days, waits for the user. */
 	needs_you: boolean;
 	counts: ProjectCounts;
-	worktrees: { path: string; counts: ProjectCounts }[];
-	ids: { live: string[]; failed: string[]; patches: string[] };
+	ids: { live: string[]; failed: string[] };
 	goals: { active: number; paused: number; until: number | null };
 	sessions: TerminalSession[];
 	changed_at: number | null;
 	changes: number;
-	active_at: number;
 	summary: string;
 }
 

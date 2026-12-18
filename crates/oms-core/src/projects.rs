@@ -5,15 +5,16 @@ use crate::{
     goal::State,
     runs::orphaned,
     store::Store,
-    types::{Action, RunRecord, RunStatus},
+    types::{RunRecord, RunStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Runs older than this are not read: the view is of what goes on now.
@@ -22,6 +23,14 @@ pub const WEEK: i64 = 7 * 86_400;
 pub const DAY: i64 = 86_400;
 /// Run ids given with each count, the newest first.
 const IDS: usize = 3;
+/// How long the place of a directory is kept: a new repository or worktree shows within it.
+const KEEP_FOR: Duration = Duration::from_secs(60);
+/// Places kept at most; beyond that the old ones go.
+const KNOWN_MOST: usize = 1024;
+/// What of a `.git` file is read: its first line names the gitdir.
+const GITFILE: u64 = 4096;
+/// A paused goal nobody touched this long no longer waits for the user.
+const ABANDONED: Duration = Duration::from_secs(48 * 3600);
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Counts {
@@ -40,7 +49,6 @@ pub struct Ids {
     /// Running or waiting.
     pub live: Vec<String>,
     pub failed: Vec<String>,
-    pub patches: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -49,13 +57,6 @@ pub struct Goals {
     pub paused: u32,
     /// When the first paused one goes on by itself, if it does.
     pub until: Option<i64>,
-}
-
-/// A linked worktree of the project, with what went on in it.
-#[derive(Debug, Serialize)]
-pub struct Worktree {
-    pub path: String,
-    pub counts: Counts,
 }
 
 /// A terminal session of OMS, as `oms-v2 sessions` gives it.
@@ -71,69 +72,95 @@ pub struct Session {
 #[derive(Debug, Serialize)]
 pub struct Project {
     /// The main worktree, or the directory outside Git; a remote job's project name
-    /// where no project here has that name.
+    /// where not exactly one project here has that name.
     pub root: String,
     pub name: String,
     pub current: bool,
-    /// A patch or a paused goal waits for the user.
+    /// A patch, or a goal paused within two days, waits for the user.
     pub needs_you: bool,
     /// Of the project and its worktrees together.
     pub counts: Counts,
-    pub worktrees: Vec<Worktree>,
     pub ids: Ids,
     pub goals: Goals,
     pub sessions: Vec<Session>,
     pub changed_at: Option<i64>,
     /// Changes recorded within a day.
     pub changes: u32,
-    pub active_at: i64,
     /// All of it in one line, for the Hub and the terminal.
     pub summary: String,
+    /// Linked worktrees with runs, for the summary.
+    #[serde(skip)]
+    worktrees: u32,
+    #[serde(skip)]
+    active_at: i64,
 }
 
 /// A project's main worktree, and the linked worktree a directory is in, if any.
 pub type Place = (PathBuf, Option<PathBuf>);
+type Known = HashMap<PathBuf, (Place, Instant)>;
 
 /// Where a directory belongs: the project's main worktree, and the linked worktree
-/// it is in, if it is in one. Read from `.git` alone, and kept per directory.
+/// it is in, if it is in one. Read from `.git` alone, and kept a minute. A path that
+/// is not absolute, as a remote job's project name, is no directory here.
 pub fn place(cwd: &Path) -> Place {
-    let cwd = &clean(cwd);
-    static KNOWN: Mutex<Option<HashMap<PathBuf, Place>>> = Mutex::new(None);
+    if !cwd.is_absolute() {
+        return (cwd.to_path_buf(), None);
+    }
+    let cwd = clean(cwd);
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let known = known.get_or_insert_with(HashMap::new);
-    if let Some(found) = known.get(cwd) {
+    if let Some((found, at)) = known.get(&cwd)
+        && at.elapsed() < KEEP_FOR
+    {
         return found.clone();
     }
-    let found = find(cwd);
-    known.insert(cwd.to_path_buf(), found.clone());
+    if known.len() >= KNOWN_MOST {
+        known.retain(|_, (_, at)| at.elapsed() < KEEP_FOR);
+        if known.len() >= KNOWN_MOST {
+            known.clear();
+        }
+    }
+    let found = find(&cwd);
+    known.insert(cwd, (found.clone(), Instant::now()));
     found
 }
 
 fn find(cwd: &Path) -> Place {
     for dir in cwd.ancestors() {
         let git = dir.join(".git");
-        let Ok(meta) = fs::symlink_metadata(&git) else {
+        // Followed, so a linked `.git` directory is one.
+        let Ok(meta) = fs::metadata(&git) else {
             continue;
         };
-        // An empty `.git` left behind is no repository, as Git sees it too.
         if meta.is_dir() {
+            // An empty `.git` left behind is no repository, as Git sees it too.
             if git.join("HEAD").exists() {
                 return (dir.to_path_buf(), None);
             }
             continue;
         }
-        // A linked worktree says `gitdir: <common>/worktrees/<name>`; a submodule
-        // points elsewhere and is a project of its own.
-        let text = fs::read_to_string(&git).unwrap_or_default();
-        let Some(target) = text.lines().next().and_then(|l| l.strip_prefix("gitdir: ")) else {
-            return (dir.to_path_buf(), None);
+        let own = (dir.to_path_buf(), None);
+        // Only the start of a plain file is read: a FIFO or a device is never opened.
+        if !meta.is_file() {
+            return own;
+        }
+        let mut text = Vec::new();
+        let read = fs::File::open(&git).and_then(|f| f.take(GITFILE).read_to_end(&mut text));
+        let text = String::from_utf8_lossy(&text);
+        let line = text.lines().next().and_then(|l| l.strip_prefix("gitdir: "));
+        let (Ok(_), Some(line)) = (read, line) else {
+            return own;
         };
-        let target = dir.join(target.trim());
+        // A linked worktree says `gitdir: <common>/worktrees/<name>`, and that is there;
+        // a submodule points elsewhere and is a project of its own.
+        let target = dir.join(line.trim());
         let common = target
             .parent()
-            .filter(|p| p.file_name().is_some_and(|n| n == "worktrees"));
-        let Some(common) = common.and_then(Path::parent) else {
-            return (dir.to_path_buf(), None);
+            .filter(|p| p.file_name().is_some_and(|n| n == "worktrees"))
+            .and_then(Path::parent);
+        let Some(common) = common.filter(|_| target.is_dir()) else {
+            return own;
         };
         let main = match common.file_name() {
             Some(name) if name == ".git" => common.parent().unwrap_or(common),
@@ -161,17 +188,45 @@ fn clean(path: &Path) -> PathBuf {
 
 /// The project a run belongs to; a remote job keeps only its project's name.
 fn root_of(run: &RunRecord) -> PathBuf {
-    if run.action == Action::Remote && !run.cwd.starts_with('/') {
-        return PathBuf::from(&run.cwd);
-    }
     place(Path::new(&run.cwd)).0
 }
 
-/// Whether `run` belongs to the project that holds `cwd`.
-pub fn holds(cwd: &str, run: &RunRecord) -> bool {
+/// The one project here named as a remote job's project, if exactly one is.
+fn named<'a>(name: &Path, roots: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
+    let found: BTreeSet<_> = roots
+        .filter(|r| r.is_absolute() && r.file_name() == Some(name.as_os_str()))
+        .collect();
+    let mut found = found.into_iter();
+    match (found.next(), found.next()) {
+        (Some(one), None) => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// Keeps the runs of the project that holds `cwd`, its worktrees' and its remote
+/// jobs' too. A remote job is joined by the projects with runs this week, which
+/// `overview` sees too, so a job it joins to a row is in that row's list.
+pub fn keep(store: &Store, cwd: &str, runs: &mut Vec<RunRecord>) {
     let root = place(Path::new(cwd)).0;
-    let of = root_of(run);
-    of == root || (of.is_relative() && root.file_name() == Some(of.as_os_str()))
+    let mut week: Option<Vec<PathBuf>> = None;
+    let mut names = HashMap::new();
+    runs.retain(|run| {
+        let of = root_of(run);
+        if of == root {
+            return true;
+        }
+        if !of.is_relative() || !root.is_absolute() {
+            return false;
+        }
+        let week = week.get_or_insert_with(|| {
+            let recent = store.recent(crate::now() - WEEK);
+            recent.iter().map(root_of).chain([root.clone()]).collect()
+        });
+        let joined = names
+            .entry(of)
+            .or_insert_with_key(|of| named(of, week.iter()));
+        joined.as_ref() == Some(&root)
+    });
 }
 
 #[derive(Deserialize)]
@@ -195,9 +250,11 @@ struct At {
 #[derive(Default)]
 struct Gathered {
     counts: Counts,
-    worktrees: BTreeMap<PathBuf, Counts>,
+    worktrees: BTreeSet<PathBuf>,
     ids: Ids,
     goals: Goals,
+    /// Paused goals touched within [`ABANDONED`].
+    waiting: u32,
     sessions: Vec<Session>,
     changed_at: Option<i64>,
     changes: u32,
@@ -210,39 +267,30 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
     let mut all: BTreeMap<PathBuf, Gathered> = BTreeMap::new();
     for mut run in store.recent(now - WEEK) {
         orphaned(&mut run);
-        let root = root_of(&run);
-        let worktree = (!root.is_relative())
-            .then(|| place(Path::new(&run.cwd)).1)
-            .flatten();
+        let (root, worktree) = place(Path::new(&run.cwd));
         let g = all.entry(root).or_default();
         g.active_at = g.active_at.max(run.finished_at.unwrap_or(run.created_at));
         let recent = run.finished_at.is_some_and(|at| at >= now - DAY);
-        let add = |c: &mut Counts| count(c, &run, recent);
-        add(&mut g.counts);
-        if let Some(path) = worktree {
-            add(g.worktrees.entry(path).or_default());
-        }
-        let id = || run.id.clone();
-        let short = |ids: &mut Vec<String>| {
-            if ids.len() < IDS {
-                ids.push(id());
-            }
-        };
-        if run.status.is_live() {
-            short(&mut g.ids.live);
+        count(&mut g.counts, &run, recent);
+        g.worktrees.extend(worktree);
+        let ids = if run.status.is_live() {
+            Some(&mut g.ids.live)
         } else if recent && failed(run.status) {
-            short(&mut g.ids.failed);
-        }
-        if waits(&run) {
-            short(&mut g.ids.patches);
+            Some(&mut g.ids.failed)
+        } else {
+            None
+        };
+        if let Some(ids) = ids.filter(|ids| ids.len() < IDS) {
+            ids.push(run.id.clone());
         }
     }
-    for aim in goals(store) {
+    for (aim, fresh) in goals(store) {
         let g = all.entry(place(Path::new(&aim.cwd)).0).or_default();
         match aim.state {
             State::Active => g.goals.active += 1,
             State::Paused => {
                 g.goals.paused += 1;
+                g.waiting += u32::from(fresh);
                 g.goals.until = match (g.goals.until, aim.until) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -266,14 +314,10 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
         g.active_at = g.active_at.max(session.used_at);
         g.sessions.push(session);
     }
-    // A remote job joins the project here of its name.
-    let named: Vec<PathBuf> = all.keys().filter(|k| k.is_relative()).cloned().collect();
-    for name in named {
-        let Some(local) = all
-            .keys()
-            .find(|k| k.is_absolute() && k.file_name() == Some(name.as_os_str()))
-            .cloned()
-        else {
+    // A remote job joins the project here of its name, where only one has it.
+    let away: Vec<PathBuf> = all.keys().filter(|k| k.is_relative()).cloned().collect();
+    for name in away {
+        let Some(local) = named(&name, all.keys()) else {
             continue;
         };
         let away = all.remove(&name).unwrap_or_default();
@@ -296,25 +340,18 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
             ids.failed.truncate(IDS);
             Project {
                 current: root == here,
-                needs_you: g.counts.patches > 0 || g.goals.paused > 0,
+                needs_you: g.counts.patches > 0 || g.waiting > 0,
                 root: root.display().to_string(),
                 name,
                 counts: g.counts,
-                worktrees: g
-                    .worktrees
-                    .into_iter()
-                    .map(|(path, counts)| Worktree {
-                        path: path.display().to_string(),
-                        counts,
-                    })
-                    .collect(),
+                worktrees: g.worktrees.len() as u32,
                 ids,
                 goals: g.goals,
                 sessions: g.sessions,
                 changed_at: g.changed_at,
                 changes: g.changes,
-                active_at: g.active_at,
                 summary: String::new(),
+                active_at: g.active_at,
             }
         })
         .collect();
@@ -349,7 +386,7 @@ fn summary(p: &Project, now: i64) -> String {
         n(p.sessions.len() as u32, "session", "sessions"),
         p.changed_at
             .map(|at| format!("changed {} ago", ago(now - at))),
-        n(p.worktrees.len() as u32, "worktree", "worktrees").map(|w| format!("+{w}")),
+        n(p.worktrees, "worktree", "worktrees").map(|w| format!("+{w}")),
     ];
     let parts: Vec<String> = parts.into_iter().flatten().collect();
     if parts.is_empty() {
@@ -401,15 +438,28 @@ fn merge(into: &mut Counts, from: &Counts) {
     into.patches += from.patches;
 }
 
-/// The goals that sessions keep, as far as they can be read.
-fn goals(store: &Store) -> Vec<Aim> {
+/// The goals that sessions keep, as far as they can be read, and whether each was
+/// touched within [`ABANDONED`].
+fn goals(store: &Store) -> Vec<(Aim, bool)> {
     let Ok(all) = fs::read_dir(store.cache()) else {
         return Vec::new();
     };
     let all = all.filter_map(|e| e.ok());
     let mine = all.filter(|e| e.file_name().to_string_lossy().starts_with("goal-"));
-    mine.filter_map(|e| serde_json::from_slice(&fs::read(e.path()).ok()?).ok())
-        .collect()
+    let read = |e: fs::DirEntry| {
+        let age = e
+            .metadata()
+            .ok()?
+            .modified()
+            .ok()?
+            .elapsed()
+            .unwrap_or_default();
+        Some((
+            serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?,
+            age < ABANDONED,
+        ))
+    };
+    mine.filter_map(read).collect()
 }
 
 /// What each repository's history recorded, read only for its times.
@@ -448,52 +498,83 @@ pub(crate) fn young(dir: &Path, id: &str, since: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Mode, Verdict};
+    use crate::types::{Action, Mode, Verdict};
 
     #[test]
     fn projects_count_their_worktrees_goals_changes_and_sessions_from_files_alone() {
         let top = std::env::temp_dir().join(format!("oms-projects-{}", std::process::id()));
         let _ = fs::remove_dir_all(&top);
         let store = Store::open(&top.join("state")).unwrap();
-        // A repository, a linked worktree of it, a submodule-like checkout and a plain directory.
+        let s = |p: &Path| p.display().to_string();
+        let repo_at = |dir: &Path| {
+            fs::create_dir_all(dir.join(".git/worktrees")).unwrap();
+            fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        };
+        // A repository with a linked worktree (a relative gitdir) and another one (an
+        // absolute gitdir); a checkout whose worktree entry is gone, a submodule-like one,
+        // a plain directory, and one whose name only starts like the repository's.
         let repo = top.join("repo");
+        repo_at(&repo);
+        fs::create_dir_all(repo.join("src")).unwrap();
         let tree = top.join("repo-fix");
         fs::create_dir_all(repo.join(".git/worktrees/repo-fix")).unwrap();
-        fs::create_dir_all(repo.join("src")).unwrap();
-        fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::create_dir_all(&tree).unwrap();
         fs::write(
             tree.join(".git"),
             "gitdir: ../repo/.git/worktrees/repo-fix\n",
         )
         .unwrap();
+        let other = top.join("repo-two");
+        fs::create_dir_all(repo.join(".git/worktrees/two")).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let absolute = format!("gitdir: {}\n", s(&repo.join(".git/worktrees/two")));
+        fs::write(other.join(".git"), absolute).unwrap();
+        let gone = top.join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        let missing = format!("gitdir: {}\n", s(&repo.join(".git/worktrees/gone")));
+        fs::write(gone.join(".git"), missing).unwrap();
         let module = top.join("module");
         fs::create_dir_all(&module).unwrap();
-        fs::write(
-            module.join(".git"),
-            format!("gitdir: {}\n", repo.join(".git/modules/m").display()),
-        )
-        .unwrap();
+        let sub = format!("gitdir: {}\n", s(&repo.join(".git/modules/m")));
+        fs::write(module.join(".git"), sub).unwrap();
         let plain = top.join("plain");
+        let near = top.join("repoc");
         fs::create_dir_all(&plain).unwrap();
-        assert_eq!(place(&repo.join("src")), (repo.clone(), None));
+        fs::create_dir_all(&near).unwrap();
+        assert_eq!(place(&repo.join("src/./x/..")), (repo.clone(), None));
         assert_eq!(place(&tree), (repo.clone(), Some(tree.clone())));
-        assert_eq!(place(&module).0, module);
+        assert_eq!(place(&other), (repo.clone(), Some(other.clone())));
+        assert_eq!(place(&gone), (gone.clone(), None));
+        assert_eq!(place(&module), (module.clone(), None));
+        assert_eq!(place(&near), (near.clone(), None));
+        // A remote job's project name is not looked up below the core's own directory.
+        assert_eq!(place(Path::new("repo")), (PathBuf::from("repo"), None));
+        // A linked `.git` directory is a repository; a FIFO or a huge `.git` is read no
+        // further than its start, and neither names a worktree.
+        let linked = top.join("linked");
+        fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(repo.join(".git"), linked.join(".git")).unwrap();
+        assert_eq!(place(&linked), (linked.clone(), None));
+        let fifo = top.join("fifo");
+        fs::create_dir_all(&fifo).unwrap();
+        let made = std::process::Command::new("mkfifo")
+            .arg(fifo.join(".git"))
+            .status();
+        assert!(made.is_ok_and(|s| s.success()));
+        assert_eq!(place(&fifo), (fifo.clone(), None));
+        let huge = top.join("huge");
+        fs::create_dir_all(&huge).unwrap();
+        fs::write(huge.join(".git"), "x".repeat(8 << 20)).unwrap();
+        assert_eq!(place(&huge), (huge.clone(), None));
 
         let now = crate::now();
-        let s = |p: &Path| p.display().to_string();
         let mut serial = 0;
         let mut run = |cwd: &Path, status: RunStatus, ago: i64, action: Action| {
             serial += 1;
             // Ids carry their time, as the store makes them.
             let micros = (now - ago) * 1_000_000;
-            let mut r = RunRecord::new(
-                format!("r{micros:x}{serial:03x}"),
-                action,
-                Mode::Write,
-                "SECRET TASK".into(),
-                s(cwd),
-            );
+            let id = format!("r{micros:x}{serial:03x}");
+            let mut r = RunRecord::new(id, action, Mode::Write, "SECRET TASK".into(), s(cwd));
             r.status = status;
             r.created_at = now - ago;
             r.finished_at = (!status.is_live()).then_some(now - ago + 5);
@@ -511,19 +592,24 @@ mod tests {
         judged.verdict = Some(Verdict::Accepted);
         let mut remote = run(&repo, RunStatus::Running, 30, Action::Remote);
         remote.cwd = "repo".into();
+        let save = |r: RunRecord| {
+            store.make_dir(&r.id).unwrap();
+            store.save(&r).unwrap();
+        };
         for r in [
             run(&repo.join("src"), RunStatus::Running, 10, Action::Delegate),
             run(&repo, RunStatus::Queued, 20, Action::Job),
             run(&tree, RunStatus::Failed, 3600, Action::Delegate),
+            run(&other, RunStatus::Succeeded, 70, Action::Delegate),
             run(&repo, RunStatus::Failed, 2 * DAY, Action::Delegate),
             run(&repo, RunStatus::Succeeded, 8 * DAY, Action::Delegate),
             run(&plain, RunStatus::Succeeded, 100, Action::Job),
+            run(&near, RunStatus::Failed, 100, Action::Job),
             patch,
             judged,
             remote,
         ] {
-            store.make_dir(&r.id).unwrap();
-            store.save(&r).unwrap();
+            save(r);
         }
         let goal = |cwd: &Path, state: &str| {
             format!(
@@ -535,6 +621,14 @@ mod tests {
         fs::write(store.cache().join("goal-1"), goal(&tree, "paused")).unwrap();
         fs::write(store.cache().join("goal-2"), goal(&plain, "active")).unwrap();
         fs::write(store.cache().join("goal-3"), goal(&plain, "met")).unwrap();
+        // Paused three days ago and left: shown, but no longer waiting for the user.
+        fs::write(store.cache().join("goal-4"), goal(&near, "paused")).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3 * 86_400);
+        let file = fs::File::options()
+            .write(true)
+            .open(store.cache().join("goal-4"))
+            .unwrap();
+        file.set_modified(old).unwrap();
         let history = format!(
             r#"{{"root":"{}","entries":[{{"at":{}}},{{"at":{}}}]}}"#,
             s(&tree),
@@ -542,73 +636,84 @@ mod tests {
             now - 50
         );
         fs::write(store.history().join("h.json"), history).unwrap();
-        let sessions = vec![Session {
+        let session = Session {
             name: "fix".into(),
             directory: s(&tree),
             terminals: 1,
             used_at: now - 5,
-        }];
+        };
 
-        let all = overview(&store, &s(&plain), sessions, now);
-        let names: Vec<_> = all
+        let all = overview(&store, &s(&plain), vec![session.clone()], now);
+        let rows: Vec<_> = all
             .iter()
             .map(|p| (p.name.as_str(), p.needs_you, p.current))
             .collect();
-        assert_eq!(names, [("repo", true, false), ("plain", false, true)]);
+        assert_eq!(
+            rows,
+            [
+                ("repo", true, false),
+                ("plain", false, true),
+                ("repoc", false, false)
+            ]
+        );
         let repo_row = &all[0];
         let counts = Counts {
             running: 2,
             waiting: 1,
             failed: 1,
-            done: 2,
+            done: 3,
             patches: 1,
         };
-        assert_eq!(repo_row.counts, counts);
-        let fix = Counts {
-            failed: 1,
-            done: 1,
-            patches: 1,
-            ..Counts::default()
-        };
-        assert_eq!(
-            repo_row
-                .worktrees
-                .iter()
-                .map(|w| (w.path.clone(), w.counts.clone()))
-                .collect::<Vec<_>>(),
-            [(s(&tree), fix)]
-        );
+        assert_eq!((&repo_row.counts, repo_row.worktrees), (&counts, 2));
         assert_eq!(
             (repo_row.goals.paused, repo_row.goals.until),
             (1, Some(now + 600))
         );
         assert_eq!((repo_row.changes, repo_row.changed_at), (1, Some(now - 50)));
         assert_eq!(repo_row.sessions.len(), 1);
-        assert_eq!(
-            (
-                repo_row.ids.live.len(),
-                repo_row.ids.patches.len(),
-                repo_row.ids.failed.len()
-            ),
-            (3, 1, 1)
-        );
+        assert_eq!((repo_row.ids.live.len(), repo_row.ids.failed.len()), (3, 1));
         assert_eq!((all[1].goals.active, all[1].counts.done), (1, 1));
         assert_eq!(
             repo_row.summary,
-            "1 patch waits · 1 goal paused · 2 running · 1 waiting · 1 failed · 2 done · 1 session · changed 50s ago · +1 worktree"
+            "1 patch waits · 1 goal paused · 2 running · 1 waiting · 1 failed · 3 done · 1 session · changed 50s ago · +2 worktrees"
         );
         assert_eq!(all[1].summary, "1 done · 1 goal active");
+        assert_eq!(all[2].summary, "1 goal paused · 1 failed");
         // Counts, states and ids only: no task or goal text leaves.
         let text = serde_json::to_string(&all).unwrap();
-        assert!(!text.contains("SECRET"), "{text}");
-        // The run list of a project takes its worktrees and its remote jobs along.
-        let held = store
-            .list()
-            .unwrap()
-            .into_iter()
-            .filter(|r| holds(&s(&repo), r))
-            .count();
-        assert_eq!(held, 8);
+        assert!(
+            !text.contains("SECRET")
+                && !text.contains("\"active_at\"")
+                && !text.contains("\"worktrees\""),
+            "{text}"
+        );
+        // A project's run list takes its worktrees and its remote job along, not a
+        // directory that only starts like it.
+        let listed = |cwd: &str| {
+            let mut runs = store.list().unwrap();
+            keep(&store, cwd, &mut runs);
+            runs.len()
+        };
+        assert_eq!(
+            (listed(&s(&repo)), listed(&s(&near)), listed("repo")),
+            (9, 1, 1)
+        );
+
+        // A second repository of that name: the remote job joins neither.
+        let twin = top.join("elsewhere/repo");
+        repo_at(&twin);
+        save(run(&twin, RunStatus::Succeeded, 40, Action::Delegate));
+        let all = overview(&store, &s(&plain), vec![session], now);
+        let away = all
+            .iter()
+            .find(|p| p.root == "repo")
+            .expect("a row of its own");
+        assert_eq!((away.counts.running, away.current), (1, false));
+        assert_eq!(all.iter().filter(|p| p.name == "repo").count(), 3);
+        assert_eq!(
+            (listed(&s(&repo)), listed(&s(&twin)), listed("repo")),
+            (8, 1, 1)
+        );
         let _ = fs::remove_dir_all(&top);
     }
 }

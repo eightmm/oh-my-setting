@@ -60,8 +60,7 @@
     "session", "status", "task"
   ],
   "project": [
-    "active_at", "changed_at", "changes", "counts", "current", "goals", "ids", "name", "needs_you", "root", "sessions",
-    "summary", "worktrees"
+    "changed_at", "changes", "counts", "current", "goals", "ids", "name", "needs_you", "root", "sessions", "summary"
   ],
   "project_counts": ["done", "failed", "patches", "running", "waiting"],
   "group_part": ["after", "error", "label", "outside", "runs", "scope", "state", "task"],
