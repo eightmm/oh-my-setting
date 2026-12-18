@@ -132,6 +132,8 @@ export default function oms(pi: ExtensionAPI): void {
 		(chosen.told ??= new Set()),
 	);
 	let asked = 0;
+	/** Checks of the goal that run now: the goal's end is told, not each check's. */
+	const checks = new Set<string>();
 	const consent = new Consent((chosen.approvals ??= new Map()), {
 		session: () => context?.sessionManager.getSessionId(),
 		minutes: () => core.approval(),
@@ -226,7 +228,8 @@ export default function oms(pi: ExtensionAPI): void {
 			live.delete(run.id);
 			ended.set(run.id, run);
 			// The advisor's reviews are no work the user waits for.
-			if (owner(run) === context?.sessionManager.getSessionId() && background.get(run.id) !== "advice") notifier.ended(run);
+			const checked = checks.delete(run.id);
+			if (!checked && owner(run) === context?.sessionManager.getSessionId() && background.get(run.id) !== "advice") notifier.ended(run);
 			const [oldest] = ended.keys();
 			if (ended.size > 50 && oldest) ended.delete(oldest);
 			deliver(run);
@@ -548,7 +551,11 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const goal = goals(pi, {
 		core,
-		command: (ctx, line, timeout) => command(pi, core, ctx, line, timeout),
+		command: async (ctx, line, timeout) => {
+			const run = await command(pi, core, ctx, line, timeout);
+			checks.add(run.id);
+			return run;
+		},
 		waiting: () =>
 			ready.size > 0 ||
 			[...background].some(([id, kind]) => {
@@ -769,7 +776,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	pi.on("session_shutdown", async (event) => {
 		// Who quits is at Pi; after /new or /reload a notice still due goes out now.
-		if (event.reason !== "quit") await notifier.flush();
+		if (event.reason !== "quit") await notifier.flush().catch(() => {});
 		context = undefined;
 		goal.leave();
 		hud.stop(event.reason !== "quit");
