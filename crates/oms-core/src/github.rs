@@ -143,6 +143,14 @@ impl Hosted {
     }
 }
 
+impl Here {
+    /// `owner/name#N` of a pull request asked for by number, in lower case.
+    pub fn asked(&self) -> Option<String> {
+        let n = self.number?;
+        Some(format!("{}/{}#{n}", self.owner, self.name).to_lowercase())
+    }
+}
+
 pub fn over(pull: &Pull) -> bool {
     matches!(pull.state.as_str(), "closed" | "merged")
 }

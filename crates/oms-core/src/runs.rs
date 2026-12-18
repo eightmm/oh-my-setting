@@ -2792,7 +2792,6 @@ fn describe(run: &mut RunRecord, text: &str) {
     };
     run.findings = FINDING
         .captures_iter(text)
-        .take(50)
         .map(|c| Finding {
             severity: c[1].to_lowercase(),
             text: c[2].trim().into(),
@@ -2802,6 +2801,7 @@ fn describe(run: &mut RunRecord, text: &str) {
     let rank = ["critical", "high", "medium", "low"];
     run.findings
         .sort_by_key(|f| rank.iter().position(|r| *r == f.severity));
+    run.findings.truncate(50);
     let cwd = Path::new(&run.cwd);
     run.evidence.clear();
     for place in PLACE.find_iter(text).map(|m| m.as_str()) {

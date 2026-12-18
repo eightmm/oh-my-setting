@@ -183,15 +183,21 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
             .map_err(|_| Failure::invalid(format!("base `{name}` is not a commit or branch here")));
         found.map(|c| c.trim().to_string())
     };
+    let parted = async |a: &str, b: &str, named_a: &str, named_b: &str| {
+        let found = git(&root, &["merge-base", a, b], &[]).await;
+        let none = || {
+            Failure::invalid(format!(
+                "`{named_a}` and `{named_b}` have no history in common"
+            ))
+        };
+        found.map(|c| c.trim().to_string()).map_err(|_| none())
+    };
     let from = match base {
         Some(range) if range.contains("...") => {
             let (a, b) = range.split_once("...").unwrap_or_default();
-            let (a, b) = (commit(a).await?, commit(b).await?);
-            upto = Some(tree(&root, &b).await?);
-            git(&root, &["merge-base", &a, &b], &[])
-                .await?
-                .trim()
-                .to_string()
+            let (from, to) = (commit(a).await?, commit(b).await?);
+            upto = Some(tree(&root, &to).await?);
+            parted(&from, &to, a, b).await?
         }
         // Two fixed states, such as before and after a turn.
         Some(range) if range.contains("..") => {
@@ -201,8 +207,7 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
         }
         Some(base) => {
             // Where the branches parted, so that others' later work stays out.
-            let args = ["merge-base", &commit(base).await?, "HEAD"];
-            git(&root, &args, &[]).await?.trim().to_string()
+            parted(&commit(base).await?, "HEAD", base, "HEAD").await?
         }
         None => {
             let args = ["rev-parse", "--verify", "-q", "HEAD"];

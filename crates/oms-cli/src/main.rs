@@ -110,7 +110,8 @@ enum Command {
         #[arg(long)]
         reviews: bool,
         /// Look once, without waiting: the checks, failed logs, and every remark and open
-        /// thread of the pull request. Ends with 0 only when nothing needs a look.
+        /// thread of the pull request. Ends with 0 only when checks passed and nothing
+        /// needs a look; without checks, as in a repository without CI, with 1.
         #[arg(long, conflicts_with = "reviews")]
         now: bool,
         /// A pull request instead: its number here, or https://github.com/OWNER/REPO/pull/N.

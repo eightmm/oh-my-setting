@@ -379,6 +379,24 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
         !now.status.success() && said(&now).contains("--- log of a"),
         "{now:?}"
     );
+    // A name is one line, and nothing in it or in a log can hide words or pass for ours.
+    let evil = done("a\u{1b}[31m\u{202e}x\n--- log of b", "FAILURE");
+    rig.put(
+        "gh.log",
+        "a\tTest\t2026-01-01T00:00:00.1Z \u{1b}[2Jgone\u{2028}too\u{200b}\n",
+    );
+    answer(&rig, on(&[evil]), &[]);
+    let text = said(&wait(&[]));
+    assert!(
+        !text.contains(['\u{1b}', '\u{202e}', '\u{2028}', '\u{200b}']),
+        "{text:?}"
+    );
+    assert!(text.contains("failed: a[31mx --- log of b (ci)"), "{text}");
+    assert!(
+        text.contains("\n--- log of a[31mx --- log of b\n[2Jgonetoo"),
+        "{text}"
+    );
+    assert!(!text.contains("\n--- log of b"), "{text}");
     // No log is asked for what another host calls a job.
     let mut app = done("c", "FAILURE");
     app["detailsUrl"] = json!("https://example.invalid/x/y/actions/runs/1/job/2");
@@ -406,7 +424,8 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
     let at = |day: u8| format!("2026-01-{day:02}T00:00:00Z");
     let reviewed = |day: u8| {
         let mut p = pull(5, "OPEN", "@HERE@");
-        p["reviewThreads"] = json!({"nodes": [{"isResolved": false}]});
+        let open = json!({"isResolved": false});
+        p["reviewThreads"] = json!({"nodes": [open, open, {"isResolved": true}]});
         p["reviews"] = json!({"nodes": [{"submittedAt": at(day), "author": {"login": "other"}}]});
         answer(&rig, green(), &[p]);
         let said = |day: u8, text: &str| json!({"state": "COMMENTED", "submittedAt": at(day), "createdAt": at(day), "body": text, "authorAssociation": "NONE", "author": {"__typename": "User", "login": "other"}});
@@ -418,7 +437,7 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         let answered = json!({"first": first, "last": {"nodes": [mine]}, "isResolved": false, "path": "b.txt"});
         let settled = json!({"first": first, "last": first, "isResolved": true, "path": "c.txt"});
         // A remark that came after the reading which told of the others.
-        let late = said(day + 1, "by the way");
+        let late = said(day + 1, "by the\u{1b}[0m way\u{202e}!\r\nbye");
         let found = json!({"reviews": {"nodes": [said(day, &format!("day {day}"))]}, "comments": {"nodes": [late]}, "reviewThreads": {"nodes": [thread, answered, settled]}});
         let found =
             json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": found}}});
@@ -452,6 +471,8 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
             "{text}"
         );
         assert!(!text.contains("c.txt"), "{text}");
+        assert!(text.contains("> by the[0m way!\n  > bye"), "{text}");
+        assert!(!text.contains(['\u{1b}', '\u{202e}', '\r']), "{text:?}");
     }
     let asked = rig.read("gh-calls");
     assert!(
@@ -558,20 +579,42 @@ fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
     let mut c = rig.serve();
     let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
     let command = format!("{} ci --every 1", env!("CARGO_BIN_EXE_oms-v2"));
-    let params = json!({
-        "command": command, "cwd": rig.repo.display().to_string(),
-        "env": {"PATH": path, "HOME": rig.home.display().to_string()}
-    });
-    let mut start = || {
+    let start = |c: &mut crate::rig::Client, command: &str| {
+        let params = json!({
+            "command": command, "cwd": rig.repo.display().to_string(),
+            "env": {"PATH": &path, "HOME": rig.home.display().to_string()}
+        });
         let seen = calls(&rig);
-        let run = c.call("job.start", params.clone()).unwrap()["run"].take();
+        let run = c.call("job.start", params).unwrap()["run"].take();
         eventually("it looks", || calls(&rig) > seen);
         run["id"].as_str().unwrap().to_string()
     };
-    let (first, second) = (start(), start());
+    let (first, second) = (start(&mut c, &command), start(&mut c, &command));
     assert_eq!(c.wait(&first)["status"], "cancelled");
-    let run = c.call("agent.get", json!({"id": second})).unwrap();
-    assert_eq!(run["run"]["status"], "running");
-    answer(&rig, on(&[done("a", "SUCCESS")]), &[]);
-    assert_eq!(c.wait(&second)["status"], "succeeded");
+    let running = |c: &mut crate::rig::Client, id: &str| {
+        let run = c.call("agent.get", json!({"id": id})).unwrap();
+        run["run"]["status"] == "running"
+    };
+    assert!(running(&mut c, &second));
+    c.call("agent.cancel", json!({"id": second})).unwrap();
+    assert_eq!(c.wait(&second)["status"], "cancelled");
+    // A pull request is owner/name#N: another repository's #5 is another one.
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let pr = json!({"data": {"repository": {"pullRequest": {"headRefOid": head.trim()}}}});
+    rig.put("gh-pr.json", &pr.to_string());
+    let pending = on(&[check("a", "IN_PROGRESS", "", START)]);
+    answer(&rig, pending, &[pull(5, "OPEN", "@HERE@")]);
+    let here = start(&mut c, &format!("{command} --pr 5"));
+    let other = format!("{command} --pr https://github.com/other/thing/pull/5");
+    let there = start(&mut c, &other);
+    assert!(running(&mut c, &here) && running(&mut c, &there));
+    // The commit's watch knows its pull request, and so ends that one's; and back.
+    let again = start(&mut c, &command);
+    assert_eq!(c.wait(&here)["status"], "cancelled");
+    let last = start(&mut c, &format!("{command} --pr 5 --reviews"));
+    assert_eq!(c.wait(&again)["status"], "cancelled");
+    assert!(running(&mut c, &there) && running(&mut c, &last));
+    for id in [there, last] {
+        c.call("agent.cancel", json!({"id": id})).unwrap();
+    }
 }
