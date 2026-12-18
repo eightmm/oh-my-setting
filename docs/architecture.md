@@ -394,8 +394,9 @@ that looks like a credential: what `scrub::redact` would hide, a key's body with
 line, a long random value (24 or more characters with upper and lower case and digits), a
 value of 24 or more letters and digits after `NAME=` or `NAME:`, a `Cookie:` or `Set-Cookie:`
 header at the start of a line, and a user or token before the host of a web address. A SHA-1
-or SHA-256 in hex, a UUID, a path and an identifier made of words and short numbers are not
-taken for secrets. The refusal names the likely cause. The dialog shows the note as it will be kept,
+or SHA-256 in hex, a UUID, an identifier made of words and short numbers, and a path (short
+segments of letters, digits, `.`, `_` and `-`, none random-looking, and no `+` or `=`, so that
+base64 with `/` is still refused) are not taken for secrets. The refusal names the likely cause. The dialog shows the note as it will be kept,
 without control characters, with the note a correction replaces.
 
 The same words, kind and key again only confirm the note (a yes makes an inferred one the

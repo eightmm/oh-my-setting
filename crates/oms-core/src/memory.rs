@@ -232,18 +232,12 @@ fn same(a: &str, b: &str) -> bool {
     words(a) == words(b)
 }
 
-/// A value that is something else than a secret: a SHA-1 or SHA-256 in hex, a UUID,
-/// a path, or an identifier made of words and short numbers (`ParseUtf8Input`).
-fn plain_value(v: &str) -> bool {
-    let hex = v.bytes().all(|b| b.is_ascii_hexdigit());
-    let uuid = v.len() == 36
-        && v.char_indices().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => c == '-',
-            _ => c.is_ascii_hexdigit(),
-        });
+/// An identifier made of words and short numbers (`ParseUtf8Input`, `HTTPServer2`):
+/// mostly lower case, unlike a random or base32 value.
+fn worded(v: &str) -> bool {
     // Words of two or more lower-case letters, each perhaps capitalised, all-caps words, and numbers of up to four digits.
-    let mut rest = v.trim_matches(['_', '-']);
-    let worded = loop {
+    let mut rest = v.trim_matches(['_', '-', '.']);
+    let words = loop {
         let start = rest;
         let upper = rest.bytes().take_while(u8::is_ascii_uppercase).count();
         let lower = rest[upper..]
@@ -263,7 +257,7 @@ fn plain_value(v: &str) -> bool {
                 rest = &rest[digits..];
             }
         }
-        rest = rest.trim_start_matches(['_', '-']);
+        rest = rest.trim_start_matches(['_', '-', '.']);
         if rest.is_empty() {
             break true;
         }
@@ -271,10 +265,41 @@ fn plain_value(v: &str) -> bool {
             break false;
         }
     };
-    // Mostly lower case, as words are: an all-caps base32 value is not.
     let lower = v.bytes().filter(u8::is_ascii_lowercase).count();
-    let worded = worded && lower * 2 >= v.bytes().filter(u8::is_ascii_alphabetic).count();
-    (hex && matches!(v.len(), 40 | 64)) || uuid || v.contains('/') || worded
+    words && lower * 2 >= v.bytes().filter(u8::is_ascii_alphabetic).count()
+}
+
+/// A path: short segments of letters, digits, `.`, `_` and `-`, none of them random-looking,
+/// and no `+` or `=`, which base64 has (an AWS secret key has `/` too).
+fn path_like(v: &str) -> bool {
+    let random = |seg: &str| {
+        seg.len() >= 8
+            && seg.bytes().any(|b| b.is_ascii_uppercase())
+            && seg.bytes().any(|b| b.is_ascii_lowercase())
+            && seg.bytes().any(|b| b.is_ascii_digit())
+            && !worded(seg)
+    };
+    v.contains('/')
+        && !v.contains(['+', '='])
+        && v.split('/').all(|seg| {
+            seg.len() <= 40
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && !random(seg)
+        })
+}
+
+/// A value that is something else than a secret: a SHA-1 or SHA-256 in hex, a UUID,
+/// a path, or an identifier.
+fn plain_value(v: &str) -> bool {
+    let hex = v.bytes().all(|b| b.is_ascii_hexdigit());
+    let uuid = v.len() == 36
+        && v.char_indices().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == '-',
+            _ => c.is_ascii_hexdigit(),
+        });
+    (hex && matches!(v.len(), 40 | 64)) || uuid || path_like(v) || worded(v)
 }
 
 /// What looks like a credential beyond what `scrub::redact` hides, best effort: why, if so.
@@ -905,6 +930,14 @@ mod tests {
             "clone https://user:pass@example.invalid/repo".into(),
             format!("https://{random}@example.invalid"),
             "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(3),
+            // Shaped like an AWS secret key: base64 with `/`, which a path rule must not let through.
+            concat!("wJa1rXUtnFEMI/K7MD", "ENG/bPxRfiCY9EXAMP2EKEY").into(),
+            concat!(
+                "aws_secret_access_key=wJa1rXUtnFEMI/K7MD",
+                "ENG/bPxRfiCY9EXAMP2EKEY"
+            )
+            .into(),
+            concat!("secret: abcdEFGH1234/ijklMNOP", "5678+qrst/uvwx==").into(),
         ];
         for text in refused {
             assert!(secretish(&text).is_some(), "{text}");
@@ -924,7 +957,8 @@ mod tests {
             "commit: 0123456789abcdef0123456789abcdef01234567",
             "sha=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "uuid: 123e4567-e89b-12d3-a456-426614174000",
-            "file: crates/oms-core/src/memory2/AbcDefGhi12345678JklMno",
+            "file: crates/oms-core/src/memory2/notes_v2.rs",
+            "see docs/v2/Utf8Parser/README-2026",
             "TestParserHandlesUtf8AndUtf16Input fails on Windows paths",
             "name: TestParserHandlesUtf8AndUtf16Input",
             "the cookie: jar test is flaky",
