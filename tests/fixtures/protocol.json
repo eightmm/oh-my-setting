@@ -1,7 +1,7 @@
 {
   "protocol_version": 5,
   "methods": {
-    "initialize": ["bash", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
+    "initialize": ["bash", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "notify", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["providers"],
     "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],
@@ -36,7 +36,7 @@
     "goal.get": ["goal"],
     "goal.update": ["goal", "next"],
     "memory.recall": ["entries", "text"],
-    "memory.save": ["entry", "known"],
+    "memory.save": ["entry", "known", "similar"],
     "memory.forget": ["entry"],
     "bench.recent": ["text"],
     "verify.discover": ["checks", "skipped", "text"],

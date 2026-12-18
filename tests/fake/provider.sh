@@ -207,7 +207,7 @@ overage)
 nested) begin; out=$("$(cat "$HOME/oms")" run "start another" 2>&1 | tr -d '"\n'); say "nested: $out"; end "nested: $out" ;;
 *)
     begin
-    text='The change is fine.\n- [high] a.txt:1 wrong greeting\n- [low] gone.txt:9 unused'
+    text='The change is fine.\n- [low] gone.txt:9 unused\n- [high] a.txt:1 wrong greeting'
     say "$text"; end "$text" ;;
 esac
 

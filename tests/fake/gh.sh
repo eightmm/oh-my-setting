@@ -1,6 +1,7 @@
 #!/bin/sh
 # A stand-in for `gh`. The private HOME holds the answers: gh.json for what the
-# checks are, gh-reviews.json for remarks, gh.log for a job's log; gh.fail holds an
+# checks are, gh-reviews.json for remarks, gh-pr.json for the head of a pull request
+# asked by number, gh.log for a job's log; gh.fail holds an
 # exit code and the words on stderr. An answer about a commit waits while
 # gh.hold-COMMIT exists.
 { printf 'gh'; for a; do printf ' %s' "$a" | tr '\n' ' '; done; echo; } >>"$HOME/gh-calls"
@@ -14,6 +15,8 @@ reply=$(sed "s/@HERE@/$oid/g" "$HOME/gh.json" 2>/dev/null)
 while [ -e "$HOME/gh.hold-$oid" ]; do sleep 0.05; done
 case "$*" in
 *"run view"*) cat "$HOME/gh.log" ;;
+*'pullRequest(number:$pr){headRefOid}'*) cat "$HOME/gh-pr.json" ;;
+*'{nameWithOwner'*) printf '%s\n' "$reply" ;;
 *pullRequest\(number*) cat "$HOME/gh-reviews.json" ;;
 *graphql*) printf '%s\n' "$reply" ;;
 *) echo "unexpected: $*" >&2; exit 1 ;;

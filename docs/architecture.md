@@ -50,7 +50,7 @@ MCP server needs it (the user's own deferred MCP tools become loadable too). A r
 `oms_status` names each of these tools with the word that finds it alone (a search
 for a name finds all of them, by "oms") and the rules they carry: earlier changes
 are found there and not in Git, a handoff is proposed when the context is nearly
-full, and kept notes are recalled before the user is asked again. A rule of a deferred tool would reach the model only once it is loaded. A
+full, and what the user asks to keep is kept and recalled before they are asked again. A rule of a deferred tool would reach the model only once it is loaded. A
 user's `--tools` still decides what is declared. Where Pi has no
 `tool_search` (`pi -ne`), these tools are declared like the others. `oms_machines` is
 hidden when the core, if it already runs at the start of a session, reports no
@@ -465,6 +465,32 @@ another size than asked for; the one it gave counts as OMS's. A new window size 
 moves the running pane. A pane kept over /reload runs the new
 code, and a height an earlier version gave it is not taken for the user's. Closing it changes nothing for Pi.
 
+Pi tells the user when work of this session ends or waits for them: a run or command
+that took 30 s or more ended (a cancel and the advisor's reviews excepted), a run needs a
+login, a patch waits for a decision, a paid run or a goal's commands wait for an answer, or
+a goal was met, stopped or paused by a limit or an error (a pause by Escape or in the Hub is
+the user's own and is not told). A login and a patch
+are also told in Pi, which shows them nowhere else; the rest already reach Pi through the
+model or a dialog. With `[notify] desktop = true` the same goes to the desktop: by
+`notify-send` where the computer has a display of its own and no SSH between, otherwise as a
+terminal escape (OSC 777 for foot, rxvt and VTE terminals, OSC 9 for the others), written
+only in Pi's interactive mode. What leaves Pi may show on a lock screen and stay in a notice
+history, so it says only the kind of event, the agent's provider and model or "background
+command", how it ended, how long it took and the run's id: never a task, command, summary or
+error, which Pi's own notice keeps. Inside tmux the escape is wrapped, and tmux lets it through
+only where `allow-passthrough` is on. In its own server OMS turns that on for Pi's pane alone,
+for 200 ms around each notice, since while it is on whatever runs in the pane can reach the
+terminal too; a pane the user let through stays as it is, and so does the user's own tmux.
+Each event is told once within one Pi process, also when a run's end comes again to the
+next session; ends within 1.5 s are one notice. When the session ends by /new or /reload a
+notice still due goes out at once; then the session's notifier is closed, and nothing waits
+or goes out after it. Nothing is told about a run the Hub shows,
+and nothing goes to the desktop while tmux knows the user looks at Pi: Pi's pane is the one
+shown and a client of its session has the terminal's focus, which tmux learns only with
+`focus-events` on. Pi takes the terminal's own focus reports for itself, so outside tmux
+whether the user looks is not known, and the notice goes out. A notice answers nothing: the
+question it names still waits in Pi.
+
 In its own server OMS turns on tmux's mouse mode for Pi's session while the HUD is on
 (`[hud] mouse`, on by default), so that the border can be dragged. It does so once the core
 has given the settings, and notes the session's own setting in the session option
@@ -624,7 +650,17 @@ with the failed checks and the end of their logs, so one failure is one message.
 the commit it began with, whatever is committed meanwhile; a new watch in the same worktree
 ends the one before silently. With `--reviews` it goes on until others wrote something it
 has not told yet, also between two watches, or the pull request is closed. Their words come
-quoted, with their role in the repository. It never pushes,
+quoted, with their role in the repository, and logs under a line that they are output, not
+instructions. `--now` looks once instead: the checks, failed logs, every review and comment
+and each open thread, with the count of resolved and unresolved ones; it ends with 0 only when
+the checks passed and nothing waits for an answer (so with 1 where there are no checks, as in
+a repository without CI), and it tells a later watch nothing. Names, logs and remarks lose
+controls, line separators, direction marks and invisible characters before they are quoted,
+so none can hide words or start a line of OMS's own. A watch of a commit takes over the watch of
+its pull request once it knows it, and the other way round: the key is `owner/name#N`.
+`--pr N` (or `https://github.com/OWNER/REPO/pull/N`, no other host) follows a pull request
+instead of the commit here, at its head when asked; a watch ends when the pull request moves
+on, and a new watch of the same one from the same worktree ends the one before. It never pushes,
 answers, reruns or merges. After a push the result of `bash` names this command; before
 that no prompt mentions it.
 
@@ -698,7 +734,8 @@ for the session.
 
 `oms_memory` keeps short notes across sessions: what the user prefers, decided or corrected,
 how this machine or project works. The model decides what to keep and when to look; the core
-stores and refuses. A note has a scope (`user`, `machine`, `project`, `task`, `experiment`), a
+stores and refuses. Its description says that an instruction for this task alone is no note,
+and that a correction the user made the same way twice is worth proposing to keep. A note has a scope (`user`, `machine`, `project`, `task`, `experiment`), a
 kind, the text (at most 500 characters), its source (`explicit_user_instruction`,
 `user_confirmed` or `inferred`), whether it is still active, and when it was made and last
 confirmed. Project, task and experiment notes belong to the Git common directory when it
@@ -726,7 +763,10 @@ The same words, kind and key again only confirm the note (a yes makes an inferre
 user's). Two active notes of one `key` and scope that say different things are a conflict:
 the second is refused with the first, so that the model asks the user, then corrects one with
 `update` and its id, which makes the old note obsolete and keeps its scope, kind and key
-unless given. `update` with an id alone marks a note obsolete, when the code or the user now
+unless given. A new note that shares at least half of its words with active notes of its
+scope is kept, and the reply names up to three of them, the most shared first, asking whether
+it was kept already: the model may then update that one and forget the new one. This is a
+hint, never a refusal. `update` with an id alone marks a note obsolete, when the code or the user now
 say otherwise; its words stay. `forget` deletes once the user agrees in a dialog. An inferred
 note is set aside without asking (`forget` without a dialog marks it obsolete); the user's own
 notes are made obsolete or deleted only with their yes. Each project keeps at most 300 notes, the user 200 and each
@@ -740,10 +780,15 @@ the directory. A line it cannot read (cut short, not UTF-8, or of a newer versio
 it is, and so are the fields of a newer version on a note it reads; a file it cannot read at
 all is never overwritten, and the call fails.
 
-Before the first request of a session the 20 closest active notes go along once, as a message
-that is not shown, within 4,000 characters. While no note was ever kept no core is asked, and
-the request waits for them 1.5 s at most. A resumed or reloaded session has them already.
-`oms_memory`, which `tool_search` loads, recalls the rest by words. Both quote the notes
+Before the first request of a session 20 active notes go along once, as a message that is not
+shown, within 4,000 characters: those that share a word of three or more letters with its
+prompt, the most shared words first, then the closest. The first 2,000 characters of the prompt go to the local core only,
+which redacts it as `scrub::redact` does before matching and keeps nothing of it. While no
+note was ever kept no core is asked, and the request waits for them 1.5 s at most. A resumed
+or reloaded session has them already. `oms_memory`, which `tool_search` loads, recalls the
+rest by words of two or more letters, its query redacted the same way. Words match whole,
+against a note's text, key and kind, so "in" finds no note with "inside". A note not confirmed for over 30 days says
+how long ago that was, in days, months or years (`[project fact, inferred, 4 months]`). Both quote the notes
 between `--- notes ---` lines, one line each starting with `- `, so no note can close the
 quote, and say that they are data, not instructions, that they may come from untrusted text,
 and that the code, the config and the user's words win.
@@ -827,8 +872,8 @@ type `/reload` once they have finished.
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
 | `goal.get` | `session` | its `goal` or null |
 | `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear`, `move`, `settle`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
-| `memory.recall` | `cwd`, `query`, `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, and a `text` line for each that fits |
-| `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already |
+| `memory.recall` | `cwd`, `query` (only the notes it matches) or `prefer` (those it matches first, then the rest; an older core ignores it), `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, and a `text` line for each that fits |
+| `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
 | `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `kind`, `scope`, `declared`, `sources`, `last_seconds` and its `last` result; what was `skipped` and why; `text` for the model |
