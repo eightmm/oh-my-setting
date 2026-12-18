@@ -36,6 +36,8 @@ interface Handed {
 	model: Pick<Model, "provider" | "id">;
 	thinking: ExtensionContext["thinkingLevel"];
 	runs: string[];
+	/** The session it came from. */
+	from: string;
 	release?: () => void;
 }
 const HANDED = Symbol.for("oms-v2.handed");
@@ -217,7 +219,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 					file ? `Earlier session, only if something is missing: ${file}` : "The earlier session was not saved.",
 				].join("\n");
 				const same = ctx.model && name(ctx.model) === name(model);
-				const handed: Handed = { model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id) };
+				const handed: Handed = { model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id), from: here };
 				shelf[HANDED] = handed;
 				const { cancelled } = await ctx.newSession({
 					...(file ? { parentSession: file } : {}),
@@ -249,11 +251,11 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			}
 		},
 
-		/** In the new session, before anything is sent: its model and the agents it takes over. */
-		async arrive(ctx: ExtensionContext): Promise<boolean> {
+		/** In the new session, before anything is sent: its model and the agents it takes over. Returns the session it came from. */
+		async arrive(ctx: ExtensionContext): Promise<string | undefined> {
 			const handed = shelf[HANDED];
 			delete shelf[HANDED];
-			if (!handed) return false;
+			if (!handed) return undefined;
 			const here = ctx.sessionManager.getSessionId();
 			for (const run of handed.runs) host.give(run, here);
 			handed.release = host.release;
@@ -266,7 +268,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
 			}
-			return true;
+			return handed.from;
 		},
 	};
 }

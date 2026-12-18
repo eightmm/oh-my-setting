@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Hub, type HubHost } from "../src/hub.ts";
-import { facts } from "../src/format.ts";
+import { clock, facts } from "../src/format.ts";
 import type { Run } from "../src/protocol.ts";
 
 const base: Run = {
@@ -14,7 +14,7 @@ const base: Run = {
 	name: null, exit_code: null, log: null, instructions: [],
 };
 
-function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, session?: string) {
+function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, session?: string, goal?: HubHost["goal"]) {
 	const calls: [string, unknown][] = [];
 	let rows = 40;
 	let closed = false;
@@ -34,6 +34,7 @@ function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, 
 		cwd: "/w",
 		session,
 		main: async () => "main m: local",
+		goal,
 		theme: { fg: (c: string, t: string) => (tint ? `\u001b[3${c.length % 8}m${t}\u001b[39m` : t), bold: (t: string) => t } as HubHost["theme"],
 		rows: () => rows,
 		redraw: () => {},
@@ -379,6 +380,48 @@ test("a patch is applied after a second key only, and says when it does not fit"
 	await late.press("a", "y");
 	assert.match(late.text(), /Nothing was changed: later edits are in the way in a\.ts/);
 	late.hub.dispose();
+});
+
+test("a patch whose verify command failed is marked, not offered, and applied only after a warning", async (t) => {
+	const verified = { command: "cargo test", passed: false, exit_code: 101, tail: "test a ... FAILED" };
+	const failed = { ...written, verified };
+	assert.match(facts(failed), /Its verify command failed with exit code 101 in its copy: cargo test\n[^]*test a \.\.\. FAILED[^]*not offered for applying/);
+	assert.doesNotMatch(facts(failed), /oms_changes/);
+	assert.match(facts({ ...written, verified: { ...verified, passed: true, exit_code: 0 } }), /Its verify command passed in its copy: cargo test\n[^]*oms_changes/);
+	const h = open([failed], { "agent.patch": patch, "agent.result": { run: failed } });
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	assert.match(h.text(), /d diff · v verdict/);
+	await h.press(ENTER as string);
+	assert.match(h.text(), /verify command failed with exit code 101/);
+	await h.press("a");
+	assert.match(h.text(), /Its verify command failed\. Apply patch w1 to \/w\? y apply/);
+	// A queued run that waits for its plan says until when, in the list and in its report.
+	const reset = Math.round(Date.now() / 1000) + 600;
+	const parked = { ...base, id: "q1", status: "queued" as const, started_at: null, finished_at: null, activity: "waiting for reset", resume_at: reset };
+	const w = open([parked], { "agent.result": { run: parked, text: "" }, "agent.output": { text: "", next: 0 } });
+	t.after(() => w.hub.dispose());
+	await w.settle();
+	assert.match(w.text(), new RegExp(`waiting for reset ${clock(reset)}`));
+});
+
+test("the goal of the session is shown above the runs, and g and e pause and end it", async (t) => {
+	const did: string[] = [];
+	let line: string | undefined = "tests pass · turn 3/20 · active";
+	const goal = { line: () => line, toggle: async () => void did.push("toggle"), stop: async () => void did.push("stop") };
+	const h = open([base], {}, false, undefined, goal);
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	assert.match(h.text(), /\n goal tests pass · turn 3\/20 · active {2}g pause\/resume · e end\n\n › ✓ review/);
+	await h.press("g", "e");
+	assert.deepEqual(did, ["toggle"]);
+	assert.match(h.text(), /Press e again to end the goal\./);
+	await h.press("e");
+	assert.deepEqual(did, ["toggle", "stop"]);
+	line = undefined;
+	await h.press("g");
+	assert.doesNotMatch(h.text(), /goal/);
+	assert.deepEqual(did, ["toggle", "stop"]);
 });
 
 test("a narrow confirmation keeps the action keys visible", async (t) => {

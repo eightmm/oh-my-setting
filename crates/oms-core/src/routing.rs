@@ -256,7 +256,7 @@ pub fn plan(
             },
             [] => Failure::invalid("no provider is configured in `order`"),
             many => Failure::new(
-                many[0].reason.kind,
+                spent_or_first(many),
                 many.iter()
                     .map(|e| format!("{} ({})", e.provider, e.reason))
                     .collect::<Vec<_>>()
@@ -282,6 +282,18 @@ pub fn plan(
         excluded,
         others: others.collect(),
     })
+}
+
+/// Used up, when every account that is here is; a run waits for that. Otherwise the
+/// first reason the user can act on, such as a login, before missing programs.
+fn spent_or_first(many: &[Excluded]) -> FailureKind {
+    use FailureKind::{NotInstalled, QuotaExhausted};
+    let kinds = || many.iter().map(|e| e.reason.kind);
+    let aside = |k: &FailureKind| matches!(k, QuotaExhausted | NotInstalled);
+    if kinds().any(|k| k == QuotaExhausted) && kinds().all(|k| aside(&k)) {
+        return QuotaExhausted;
+    }
+    kinds().find(|k| !aside(k)).unwrap_or(many[0].reason.kind)
 }
 
 fn candidate(
@@ -690,6 +702,27 @@ mod tests {
             kinds,
             [FailureKind::QuotaExhausted, FailureKind::NotInstalled]
         );
+        // With none left, used up is the reason if the others are only missing, in
+        // any order; anything else outranks it.
+        s[2].program = None;
+        assert_eq!(
+            go(&want(Action::Ask), &s).unwrap_err().kind,
+            FailureKind::QuotaExhausted
+        );
+        s.swap(0, 1);
+        assert_eq!(
+            go(&want(Action::Ask), &s).unwrap_err().kind,
+            FailureKind::QuotaExhausted
+        );
+        s[2].program = Some("agy".into());
+        s[2].billing = Billing::Metered;
+        let error = go(&want(Action::Ask), &s).unwrap_err();
+        assert!(error.message.contains("agy (") && error.kind != FailureKind::QuotaExhausted);
+        // A login the user can give is the reason, not a reset to wait for.
+        s[2].billing = Billing::Subscription;
+        s[2].auth = Auth::Required;
+        let error = go(&want(Action::Ask), &s).unwrap_err();
+        assert_eq!(error.kind, FailureKind::AuthRequired);
 
         let mut cfg = Config::default();
         cfg.billing.on_quota_exhausted = OnExhausted::Stop;
