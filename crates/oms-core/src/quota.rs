@@ -10,6 +10,28 @@ pub struct Window {
     pub resets_at: Option<i64>,
 }
 
+/// Codex's workspace spend control is reached: the admin's setting, apart from the plan's windows.
+pub const SPEND_LIMIT: &str = "spend_limit";
+/// Codex allows no plan usage now; only credits would run.
+pub const ORDINARY_USAGE_OFF: &str = "ordinary_usage_off";
+
+impl Window {
+    /// Why the provider refuses plan use, where this window is such a refusal and no
+    /// share of a plan. Neither says when it ends.
+    pub fn cause(&self) -> Option<&'static str> {
+        match self.id.as_str() {
+            SPEND_LIMIT => Some(
+                "the workspace spend limit is reached, which is the admin's setting: the 5h and \
+                 weekly limits do not apply, and it holds until the admin raises it",
+            ),
+            ORDINARY_USAGE_OFF => Some(
+                "plan usage is not allowed now and only credits would run; when that ends is unknown",
+            ),
+            _ => None,
+        }
+    }
+}
+
 /// Whether the account pays for use beyond its plan, as far as its provider says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,12 +52,13 @@ pub struct Quota {
 impl Quota {
     /// The most used window that applies to `group` and has not reset since it
     /// was observed. A window past its reset time says nothing about now, and
-    /// one without a reset time counts for an hour.
+    /// one without a reset time counts for an hour; a refusal (`Window::cause`)
+    /// holds until the next reading.
     pub fn fullest(&self, group: Option<&str>, now: i64) -> Option<&Window> {
         self.windows
             .iter()
             .filter(|w| w.group.is_none() || group.is_none() || w.group.as_deref() == group)
-            .filter(|w| w.resets_at.unwrap_or(self.observed_at + 3600) > now)
+            .filter(|w| w.cause().is_some() || w.resets_at.unwrap_or(self.observed_at + 3600) > now)
             .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
     }
 }
@@ -73,15 +96,24 @@ pub fn codex(result: &Value) -> Option<Quota> {
             windows.extend(rows(row, Some(model.unwrap_or(id))));
         }
     }
-    // The server can refuse plan usage before a percentage reaches 100.
-    if result.get("ordinaryUsageAllowed") == Some(&Value::Bool(false))
-        || limits.get("spendControlReached") == Some(&Value::Bool(true))
-    {
+    // The server can refuse plan usage before a percentage reaches 100. Whether a run
+    // would then go to the workspace's credits or be refused is unknown, so it is refused.
+    let refused = [
+        (
+            limits.get("spendControlReached") == Some(&Value::Bool(true)),
+            SPEND_LIMIT,
+        ),
+        (
+            result.get("ordinaryUsageAllowed") == Some(&Value::Bool(false)),
+            ORDINARY_USAGE_OFF,
+        ),
+    ];
+    for (_, id) in refused.into_iter().filter(|(on, _)| *on) {
         windows.push(Window {
-            id: "plan".into(),
+            id: id.into(),
             group: None,
             used_percent: 100.0,
-            resets_at: windows.iter().filter_map(|w| w.resets_at).max(),
+            resets_at: None,
         });
     }
     let credit = |key: &str| limits.get("credits")?.get(key)?.as_bool();
@@ -234,9 +266,30 @@ mod tests {
         let quota = codex(&row).unwrap();
         assert_eq!(quota.overage, Overage::Enabled);
         assert_eq!(quota.windows[0].id, "weekly");
+        let full = quota.fullest(None, crate::now()).unwrap();
         assert_eq!(
-            quota.fullest(None, crate::now()).unwrap().used_percent,
-            100.0
+            (full.id.as_str(), full.used_percent),
+            (ORDINARY_USAGE_OFF, 100.0)
+        );
+        assert!(full.cause().unwrap().contains("only credits would run"));
+        // A workspace's spend control, as an Edu account reported it: its plan windows
+        // are nearly unused, and the refusal borrows no reset of theirs.
+        let edu = json!({"ordinaryUsageAllowed": true, "rateLimits": {
+            "primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": 4102444800i64},
+            "secondary": {"usedPercent": 20, "windowDurationMins": 10080, "resetsAt": 4102444800i64},
+            "credits": {"hasCredits": true}, "spendControlReached": true,
+            "planType": "edu", "rateLimitReachedType": null}});
+        let quota = codex(&edu).unwrap();
+        let ids: Vec<_> = quota.windows.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(ids, ["5h", "weekly", SPEND_LIMIT]);
+        let full = quota.fullest(None, crate::now()).unwrap();
+        assert_eq!((full.id.as_str(), full.resets_at), (SPEND_LIMIT, None));
+        assert!(full.cause().unwrap().contains("until the admin raises it"));
+        // Unlike a window that just lacks a reset time, it outlasts the hour.
+        assert!(
+            quota
+                .fullest(None, quota.observed_at + 7200)
+                .is_some_and(|w| w.cause().is_some())
         );
         row["rateLimits"]["credits"]["hasCredits"] = json!(false);
         assert_eq!(codex(&row).unwrap().overage, Overage::Disabled);

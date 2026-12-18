@@ -2,7 +2,7 @@
 // the same state gives the lines above the editor and the side pane.
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { clean, left, seconds, until, who } from "./format.ts";
+import { clean, left, REFUSALS, seconds, until, who } from "./format.ts";
 import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
@@ -117,6 +117,11 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 	const old = age > OLD ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.round(age / 60)}m` : `${Math.round(age / 3600)}h`} ago`) : "";
 	// After its reset a window says nothing until the next reading.
 	const open = p.quota.windows.filter((w) => !(w.resets_at && w.resets_at <= now));
+	const refused = open.map((r) => REFUSALS[r.id]).find(Boolean);
+	if (refused) {
+		const empty = bar ? `${theme.fg("dim", "░".repeat(BAR))} ` : "";
+		return { name, text: empty + theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark, rest: 0 };
+	}
 	const w = open.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
 	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark, rest: 101 };
 	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
