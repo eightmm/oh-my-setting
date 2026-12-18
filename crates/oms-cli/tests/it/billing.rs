@@ -647,6 +647,11 @@ fn a_yes_to_every_run_that_ends_starts_nothing_that_still_waits() {
     let mut other = every.clone();
     other["session"] = json!("s2");
     let elsewhere = c.run("elsewhere", other);
+    let ms = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.unwrap().as_millis() as i64
+    };
+    let given = ms();
     let stopped = c.call(
         "agent.withdraw",
         json!({"session": "s1", "account": "codex-api"}),
@@ -686,6 +691,19 @@ fn a_yes_to_every_run_that_ends_starts_nothing_that_still_waits() {
         assert!(!c.notices.iter().any(started), "{run}");
     }
     assert_eq!(rig.model_calls().len(), 3);
+    // Sent on the yes before the withdrawal, and taken on after it: it never starts,
+    // however late it comes. A yes given after the withdrawal holds.
+    for (task, at, status) in [
+        ("sent before", given, "failed"),
+        ("new yes", ms(), "succeeded"),
+    ] {
+        let mut run = every.clone();
+        run["standing"]["given_ms"] = json!(at);
+        let run = c.finish(task, run);
+        assert_eq!(run["status"], status, "{run}");
+        assert_eq!(run["started_at"].is_null(), status == "failed", "{run}");
+    }
+    assert_eq!(rig.model_calls().len(), 4);
 }
 
 #[test]

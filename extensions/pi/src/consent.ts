@@ -9,6 +9,8 @@ export interface Approval {
 	session: string;
 	/** Seconds since the epoch. */
 	until?: number;
+	/** When the user gave it, in milliseconds since the epoch. */
+	given?: number;
 }
 
 export interface ConsentHost {
@@ -51,6 +53,14 @@ export class Consent {
 		const gone = [...this.granted].filter(([, { session }]) => session !== here);
 		for (const [account, { session }] of gone) this.end(account, session);
 		return gone.map(([account]) => account);
+	}
+
+	/** What a withdrawal of these accounts means for the runs on them. */
+	withdrawn(gone: string[]): string {
+		const waiting = this.host.withdraw
+			? "runs still waiting do not start"
+			: "runs still waiting on the core that Pi kept from before an update may still start until Pi starts the core again";
+		return `Withdrawn: ${gone.join(", ")}. OMS asks again before a paid run; ${waiting}, runs already started go on.`;
 	}
 
 	/** Withdraws the approval of one account, or of all; returns the accounts. */
@@ -97,12 +107,13 @@ export class Consent {
 				throw new Error(`Whether to pay for ${account} was asked and not answered, which counts as no until the user writes again, so nothing was started. Do not ask again on your own.`);
 			}
 			// A run on the yes to every run is marked, so that the core does not start it once that yes has ended.
+			// The core stops it if the yes is withdrawn before the run starts, even before the core has it.
 			const grant = said === "every" && this.host.withdraw ? this.granted.get(account) : undefined;
-			const standing = grant ? { standing: grant.until === undefined ? {} : { until: Math.floor(grant.until) } } : {};
-			const started = await start({ ...request, paid: account, ...standing });
-			// Withdrawn while the core took the run on: it may have missed it.
-			if (grant && this.granted.get(account) !== grant) this.host.withdraw?.(grant.session, account);
-			return started;
+			const standing = grant && {
+				...(grant.until === undefined ? {} : { until: Math.floor(grant.until) }),
+				...(grant.given === undefined ? {} : { given_ms: Math.floor(grant.given) }),
+			};
+			return start({ ...request, paid: account, ...(standing ? { standing } : {}) });
 		}
 	}
 
@@ -124,7 +135,7 @@ export class Consent {
 		const picked = await ctx.ui.select(title, ["No", once, always], { blockedKind: "permission", ...(signal ? { signal } : {}) });
 		signal?.throwIfAborted();
 		const session = this.host.session();
-		if (picked === always && session) this.granted.set(account, { session, ...(minutes ? { until: this.now() + minutes * 60 } : {}) });
+		if (picked === always && session) this.granted.set(account, { session, given: this.now() * 1000, ...(minutes ? { until: this.now() + minutes * 60 } : {}) });
 		if (picked === always) return session ? "every" : "once";
 		if (picked === once) return "once";
 		// Only an answer of the user's own is what they want; anything else is no for now.

@@ -535,7 +535,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (verb === "off") {
 			const gone = consent.revoke(account);
 			hud.paint();
-			ctx.ui.notify(gone.length ? `Withdrawn: ${gone.join(", ")}. OMS asks again before a paid run; runs still waiting do not start, runs already started go on.` : "Nothing to withdraw.", "info");
+			ctx.ui.notify(gone.length ? consent.withdrawn(gone) : "Nothing to withdraw.", "info");
 			return;
 		}
 		const held = consent.describe();

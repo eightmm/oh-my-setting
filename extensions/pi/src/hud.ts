@@ -21,8 +21,15 @@ const RECENT = 60;
 const AFAR = /\boms-v2\s+(on|attach)\s/;
 /** New sizes often come in rows. */
 const RESIZE_MS = 100;
-/** A reply that only says to go on keeps the goal before it; any other request is the goal. */
-const GO_ON = /^((계속(해|하자|해줘|해 ?주세요|진행(해|해줘)?)?|응|어|네|예|그래|좋아|ㅇㅇ|ㄱㄱ|진행(해|해줘|하자|해 ?주세요)?|ok(ay)?|yes|yep|yeah|sure|go( on| ahead)?|continue|proceed|carry on|keep going|do it|please do)[\s.,!?~]*)+$/i;
+/** Words that only say to go on. A separator must stand between two of them, so a long run of words cannot be split in many ways. */
+const WORD = "(계속(해|하자|해줘|해 ?주세요)?|응|어|네|예|그래|좋아|ㅇㅇ|ㄱㄱ|진행(해|해줘|하자|해 ?주세요)?|ok(ay)?|yes|yep|yeah|sure|go( on| ahead)?|continue|proceed|carry on|keep going|do it|please do)";
+const GO_ON = new RegExp(`^${WORD}([\\s.,!?~]+${WORD})*[\\s.,!?~]*$`, "i");
+
+/** Whether a prompt only says to go on, which keeps the goal before it; any other request is the goal. */
+export function goesOn(prompt: string): boolean {
+	const text = prompt.trim();
+	return text.length <= 40 && GO_ON.test(text);
+}
 
 /** The pane outlives /new and /reload, for which Pi builds the extension anew. */
 const PANES = Symbol.for("oms-v2.pane");
@@ -340,7 +347,7 @@ export class Hud {
 		const sent = new Set<string>();
 		pi.on("before_agent_start", (event) => {
 			if (event.messageType !== "custom") {
-				if (!GO_ON.test(event.prompt.trim()) || !this.view.objective) this.view.objective = event.prompt;
+				if (!goesOn(event.prompt) || !this.view.objective) this.view.objective = event.prompt;
 				this.asked = Date.now() / 1000;
 			}
 			doing("thinking");

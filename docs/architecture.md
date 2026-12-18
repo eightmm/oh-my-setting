@@ -319,10 +319,12 @@ field changes meaning.
 An error carries `kind`. If only the user's consent to pay is missing it also has
 `paid` with `account`, `provider`, `model` and `cost`; the client asks the user and
 sends the request again with `paid` set to that account. When that rests on a yes to
-every run on the account, the request also carries `standing`, with `until` if the
-yes ends at a set time; such a run that has not started when the yes ends, or when
-`agent.withdraw` names its session and account, fails as `billing_blocked` without
-starting. Runs already started go on.
+every run on the account, the request also carries `standing`: `given_ms`, when the
+user gave that yes, and `until` if it ends at a set time. Such a run that has not
+started when the yes ends, or when `agent.withdraw` names its session and account,
+fails as `billing_blocked` without starting. The core keeps the time of the last
+withdrawal, so a request sent on an older yes that arrives after it never starts
+either. Runs already started go on.
 
 Notifications: `agent.started` (one per attempt), `agent.progress` and
 `agent.finished` (exactly one per run the core settles; a run settled by a later

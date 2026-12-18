@@ -82,6 +82,9 @@ pub struct Manager {
     health: Mutex<HashMap<String, (u32, i64)>>,
     /// How often an identical request already failed in this process.
     repeats: Mutex<HashMap<String, u32>>,
+    /// The last withdrawal of a yes to every run, in milliseconds, by session and
+    /// account; `None` stands for every account.
+    withdrawals: Mutex<HashMap<(String, Option<String>), i64>>,
     notices: Option<mpsc::Sender<Notice>>,
     closing: AtomicBool,
     /// What the latest snapshots did not hold, by tree.
@@ -149,6 +152,7 @@ impl Manager {
             live: Mutex::default(),
             health: Mutex::default(),
             repeats: Mutex::default(),
+            withdrawals: Mutex::default(),
             notices,
             closing: AtomicBool::new(false),
             looks: Mutex::default(),
@@ -1325,6 +1329,23 @@ impl Manager {
         if *live.cancel.borrow() {
             return Err(Failure::new(FailureKind::Cancelled, "cancelled on request"));
         }
+        if let (Some(account), Some(given)) =
+            (&live.standing, req.standing.and_then(|s| s.given_ms))
+            && live.run.started_at.is_none()
+        {
+            let session = live.run.session.clone().unwrap_or_default();
+            let withdrawals = lock(&self.withdrawals);
+            let last = [Some(account.clone()), None]
+                .into_iter()
+                .filter_map(|on| withdrawals.get(&(session.clone(), on)))
+                .max();
+            if last.is_some_and(|at| *at >= given) {
+                return Err(Failure::new(
+                    FailureKind::BillingBlocked,
+                    withdrawn_text(account),
+                ));
+            }
+        }
         if let (Some(account), Some(until)) = (&live.standing, req.standing.and_then(|s| s.until))
             && live.run.started_at.is_none()
             && crate::now() >= until
@@ -1344,6 +1365,8 @@ impl Manager {
     /// The user withdrew a yes to every run on an account, or on all: runs of that
     /// session that rest on it and have not started never do. Returns them.
     pub fn withdraw(&self, session: &str, account: Option<&str>) -> Vec<RunRecord> {
+        // Kept for a run that the caller sent before and the core has not taken on yet.
+        lock(&self.withdrawals).insert((session.into(), account.map(Into::into)), millis());
         let mut stopped = Vec::new();
         for live in lock(&self.live).values_mut() {
             let Some(on) = &live.standing else { continue };
@@ -1353,10 +1376,7 @@ impl Manager {
             {
                 continue;
             }
-            live.withdrawn = Some(format!(
-                "the user withdrew their yes to pay for every run on {on} before this run \
-                 started, so it was not started. Do not start it again unless the user asks"
-            ));
+            live.withdrawn = Some(withdrawn_text(on));
             live.cancel.send_replace(true);
             stopped.push(live.run.clone());
         }
@@ -1715,4 +1735,16 @@ fn describe(run: &mut RunRecord, text: &str) {
             run.evidence.push(place.into());
         }
     }
+}
+
+fn withdrawn_text(account: &str) -> String {
+    format!(
+        "the user withdrew their yes to pay for every run on {account} before this run \
+         started, so it was not started. Do not start it again unless the user asks"
+    )
+}
+
+fn millis() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as i64)
 }

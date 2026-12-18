@@ -281,7 +281,7 @@ test("a yes to every run on an account ends after the minutes the config sets", 
 		});
 	assert.equal(await go(), "codex-api");
 	// The core does not start a run on it that still waits when it ends.
-	assert.deepEqual(sent, [{ until: 1000 + 30 * 60 }]);
+	assert.deepEqual(sent, [{ until: 1000 + 30 * 60, given_ms: 1000 * 1000 }]);
 	assert.deepEqual(offered[0], ["No", "Yes, pay for this run", "Yes, pay for every run on codex-api for 30 minutes"]);
 	assert.deepEqual(consent.describe(), ["codex-api for 30m"]);
 	clock += 29 * 60;
@@ -421,7 +421,7 @@ run("a core kept from a version without approval minutes still asks before a pai
 		assert.match(body(done), /codex-api[^]*succeeded/);
 		assert.equal(offered[0]?.[2], "Yes, pay for every run on codex-api in this session");
 		await r.command("paid off");
-		assert.match(r.notes.at(-1) ?? "", /^Withdrawn: codex-api/);
+		assert.match(r.notes.at(-1) ?? "", /^Withdrawn: codex-api\. [^]*waiting on the core that Pi kept from before an update may still start until Pi starts the core again/);
 	} finally {
 		delete process.env.HOME_KEY;
 	}
@@ -552,7 +552,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 		call: async (method: string, p: { session?: string; limit?: number }) =>
 			method === "agent.list" ? { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) } : method === "providers.list" ? { providers: [] } : { name: null },
 	};
-	status(pi, { core: core as never, owner: (r) => r.session, paid: { describe: () => [], revoke: () => [] } });
+	status(pi, { core: core as never, owner: (r) => r.session, paid: { describe: () => [], revoke: () => [], withdrawn: () => "" } });
 	const ctx = { sessionManager: { getSessionId: () => "session-1" }, cwd: "/w", getContextUsage: () => undefined, modelRegistry: {} };
 	const text = (await tool?.execute("c", {}, undefined, undefined, ctx))?.content[0]?.text ?? "";
 	assert.doesNotMatch(text, /Nothing was started/);

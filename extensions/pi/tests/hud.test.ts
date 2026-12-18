@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
+import { goesOn } from "../src/hud.ts";
 import { elsewhere } from "../src/status.ts";
 import { band, column, compact, goal, hosted, middle, NARROW, type Paint, quota, span, type View, work } from "../src/view.ts";
 
@@ -322,6 +323,16 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 	// Above the editor on a wide screen: the goal and what happens now on one line.
 	assert.match(compact(view, theme, 120, now).join("\n"), /▸ 현재 전체 프로젝트[^\n]* · bash cargo test/);
 	assert.ok(compact(view, theme, 120, now).length <= 4);
+});
+
+test("only a reply that says to go on keeps the goal, and deciding that is quick", () => {
+	for (const reply of ["계속", "응", "go on.", "OK", "네 계속해줘", "yes, go ahead", "  진행해 주세요!  "]) assert.ok(goesOn(reply), reply);
+	for (const request of ["fix the tests", "배포해줘", "계속진행", "go on and delete it", "yes ".repeat(11)]) assert.ok(!goesOn(request), request);
+	for (const text of ["계속진행".repeat(24) + "?x", "계속 ".repeat(13) + "x", "계속해 ".repeat(9) + "?x", "yes".repeat(13) + "x"]) {
+		const start = performance.now();
+		goesOn(text);
+		assert.ok(performance.now() - start < 5, `${text}: ${performance.now() - start} ms`);
+	}
 });
 
 test("middle cuts the middle and keeps both ends within the width", () => {

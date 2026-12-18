@@ -220,6 +220,10 @@ pub struct Standing {
     /// it is withdrawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<i64>,
+    /// When the user gave it, in milliseconds since the epoch: a withdrawal after
+    /// that stops the run, even one that came before the run itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_ms: Option<i64>,
 }
 
 impl RunRequest {

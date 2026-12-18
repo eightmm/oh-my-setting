@@ -112,8 +112,8 @@ export interface RunRequest {
 	accounts?: string[];
 	/** The account the user agreed to pay for, from a dialog and never from a model. */
 	paid?: string;
-	/** Set when `paid` rests on the user's yes to every run on that account; `until` is when that yes ends, in seconds since the epoch. */
-	standing?: { until?: number };
+	/** Set when `paid` rests on the user's yes to every run on that account; `until` is when that yes ends, in seconds since the epoch, `given_ms` when the user gave it. */
+	standing?: { until?: number; given_ms?: number };
 	main_provider?: string;
 	session?: string;
 }
