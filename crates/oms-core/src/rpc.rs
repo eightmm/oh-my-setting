@@ -589,7 +589,7 @@ impl Server {
             "verify.discover" => {
                 let p: Place = parse(params)?;
                 let found = verify::discover(&manager.store, Path::new(&p.cwd)).await?;
-                let text = verify::text(&found);
+                let text = verify::text(&found, crate::now());
                 json!({"checks": found.checks, "skipped": found.skipped, "text": text})
             }
             "memory.recall" => {

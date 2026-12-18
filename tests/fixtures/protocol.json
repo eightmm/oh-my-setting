@@ -88,6 +88,9 @@
   "memory_scopes": ["user", "machine", "project", "task", "experiment"],
   "memory_kinds": ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"],
   "memory_sources": ["explicit_user_instruction", "user_confirmed", "inferred"],
-  "verify_check": ["command", "declared", "dir", "last_seconds", "level", "sources"],
-  "check_levels": ["quick", "affected", "full"]
+  "verify_check": ["command", "declared", "dir", "kind", "last", "last_seconds", "scope", "sources"],
+  "verify_result": ["command", "commit", "cwd", "environment", "exit_code", "finished_at", "log", "machine", "run", "started_at", "state", "summary", "tree"],
+  "check_kinds": ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"],
+  "check_scopes": ["affected", "full"],
+  "result_states": ["passed", "failed", "blocked", "inconclusive", "stale"]
 }

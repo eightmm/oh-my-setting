@@ -119,23 +119,49 @@ fn every_method_and_notification_keeps_its_contract() {
         let notice = c.until(|n| n["method"] == **method);
         assert_eq!(keys(&notice["params"]), names(fields), "{method}");
     }
-    // A check the project names, and how long it took when it last ran as a job.
+    // A check the project names, and its last result: passed on these files, stale on others.
     fs::write(rig.repo.join("Makefile"), "check:\n\texit 0\n").unwrap();
-    let job = json!({"command": "make check", "cwd": cwd, "env": {}});
+    let job = json!({"command": "true", "cwd": cwd, "env": {}});
     let job = c.call("job.start", job).unwrap();
     assert_eq!(keys(&job), names(&contract["methods"]["job.start"]));
     assert_eq!(keys(&job["run"]), names(&contract["run"]));
+    let job = json!({"command": "make check", "cwd": cwd, "env": {}, "record_workspace": true});
+    let job = c.call("job.start", job).unwrap();
     let ended = c.wait(job["run"]["id"].as_str().unwrap());
     assert_eq!(ended["status"], "succeeded", "{ended}");
     let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
     assert_eq!(keys(&found), names(&contract["methods"]["verify.discover"]));
     let check = &found["checks"][0];
     assert_eq!(keys(check), names(&contract["verify_check"]));
+    assert_eq!(keys(&check["last"]), names(&contract["verify_result"]));
+    let last = &check["last"];
     assert_eq!(
-        (check["command"].as_str(), check["level"].as_str()),
-        (Some("make check"), Some("full"))
+        (
+            check["command"].as_str(),
+            check["scope"].as_str(),
+            last["state"].as_str()
+        ),
+        (Some("make check"), Some("full"), Some("passed")),
+        "{found}"
     );
-    assert!(check["last_seconds"].is_i64(), "{found}");
+    assert!(
+        check["last_seconds"].is_i64() && last["tree"].is_string() && last["machine"].is_string(),
+        "{found}"
+    );
+    assert_eq!(
+        last["environment"][0],
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+    );
+    assert!(
+        found["text"]
+            .as_str()
+            .unwrap()
+            .contains("last run passed 0s ago on these files"),
+        "{found}"
+    );
+    fs::write(rig.repo.join("Makefile"), "check:\n\texit 1\n").unwrap();
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    assert_eq!(found["checks"][0]["last"]["state"], "stale", "{found}");
     let error = c.call("agent.get", json!({"id": "nope"})).unwrap_err();
     assert_eq!(keys(&error), names(&contract["error"]));
     c.call("shutdown", json!({})).unwrap();

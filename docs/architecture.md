@@ -218,40 +218,58 @@ like foreground output; a read from an offset is word for word.
 
 ## Checks
 
-`oms_status` with `about: "checks"` lists the checks a project names in its own files, and
-runs none of them: the model picks what to run, as a job. The core's `verify.discover` reads,
-from Git's tracked and new files up to three directories deep (outside Git, the directory
-itself and `.github/workflows`):
+`oms_status` with `about: "checks"` lists the checks a project defines and the last result
+of each, and runs none of them: the model picks what to run, as a background job with
+`record_workspace`. The core's `verify.discover` reads, from Git's tracked and new files up to
+three directories deep (outside Git, the directory itself, `.github/workflows`, `scripts` and
+`tests`), the project's own procedures first:
 
-- each Cargo project (`cargo fmt --check`, `cargo clippy`, `cargo test`) and each member of
-  its workspace, `crates/*` patterns included (`cargo test -p NAME`); a nested `Cargo.toml`
-  that is not a member is left alone;
-- each `package.json`'s scripts named like a check, with the runner its lock file names;
-- `pyproject.toml` (`pytest` when the file or a `conftest.py` mentions it, `ruff`, `mypy`,
-  through `uv run` or `poetry run` when there is a lock file);
-- Makefile targets and justfile recipes named like a check;
-- each command of a GitHub workflow's `run:` steps that looks like a check, in the step's
-  `working-directory` and after a plain `cd`, a `\` continuation joined;
-- commands in backticks or code blocks of `AGENTS.md` and `PROJECT.md`.
+1. `AGENTS.md`, `PROJECT.md` and project skills (`.pi/skills/*/SKILL.md`,
+   `.claude/skills/*/SKILL.md`, `.agents/skills/*/SKILL.md`): commands in backticks or code
+   blocks;
+2. each command of a GitHub workflow's `run:` steps, in the step's `working-directory` and
+   after a plain `cd`, a `\` continuation joined;
+3. the top `README`'s commands;
+4. executable files directly in a `scripts` directory named like a check, and any in a
+   `tests` directory; Makefile targets and justfile recipes, `package.json` scripts (with the
+   runner its lock file names) and `pyproject.toml` tools named like a check; benchmarks OMS
+   recorded for the project;
+5. what manifests imply: `cargo fmt --check`, `cargo clippy`, `cargo test` (and `cargo bench`
+   with benchmarks) for each Cargo project, `cargo test -p NAME` for each member of its
+   workspace, `crates/*` patterns included; `pytest` where a file mentions it.
 
-A command counts, in a workflow or instructions, only when it starts with a program that
-runs checks (`cargo`, `npm`, `pytest`, `make` with a target and so on) or with a project
-file that can run (or that `bash`/`sh` runs), so that prose naming a file is not taken for
-a command; an instruction's command must also read as a check by its own words, carry
-`--affected` or `--changed`, or stand in a sentence that says it must pass. Each check has
-a level, from whole words (the command's own before the sentence's): `quick` (formatting, linting, type
-checks), `affected` (one package of several, or a command with `--affected` or
-`--changed`) or `full` (the whole suite, a CI step, a gate). `declared` says that a file
-names it as a check (a script or target named like one, a CI step, or an instruction that
-says when to run it); otherwise it was inferred from a manifest or a bare mention, and what
-a file declares wins over what a manifest implies. Each check names the `path:line` of up to
-eight mentions and where to run it. Its cost is measured, not estimated: the seconds the
-same command took when it last succeeded as a job in the same place, or nothing.
+A command from a workflow, instructions or a README counts only when it starts with a
+program that runs checks (`cargo`, `npm`, `pytest`, `make` with a target and so on) or with
+a project file that can run (or that `bash`/`sh` runs), and reads as a check by its own
+words; an instruction may instead say it must pass. So `npm install` before anything else,
+`make deploy` and a release script are not taken, nor prose naming a file or a usage line
+with `[...]` or `<...>`.
+
+Each check has a `kind` from whole words of its name, command or sentence, the narrower
+first: `benchmark`, `regression`, `integration`, `runtime`, `unit`, `build` or `static`;
+none for a gate (`check`, `verify`, `gate`) that runs several. Its `scope` is `affected`
+for one package of several or a command with `--affected` or `--changed`, `full` for a gate
+or what a sentence calls full or must pass, and otherwise unknown. `declared` says the
+project defines it rather than a manifest implying it; what the project defines wins
+whichever file came first. Each check names the `path:line` of up to eight mentions and
+where to run it. Its cost is measured, not estimated: `last_seconds` is how long the same
+command took when it last succeeded as a job in the same place.
+
+`last` is the verification result of the latest job that ran the same command in the same
+place, read from the job's own record: its run id, command and directory, the commit and
+the tree of the files as they were (changes included), the machine, start and end, exit
+code, summary and log, and the environment: the system and the versions of the known
+programs the command names, asked in its directory with its environment before it ran.
+The commit, tree, machine and environment are recorded only for a job with
+`record_workspace`. Its `state` is `passed`, `failed`, `blocked` (it could not start) or
+`inconclusive` (timed out, cancelled, or the files changed while it ran), and `stale` when
+the files now differ from those it ran on, or nobody recorded them: an earlier result is
+never shown as one of the current files.
 
 The files are the project's text, so the commands are data: secrets are hidden with
 `scrub::redact` where they are read, control characters dropped, a command over 300
 characters is skipped rather than cut, and a file behind a link is not followed. At most
-200 files are read and 60 checks listed, declared ones first; a file over 256 KiB or not
+200 files are read and 60 checks listed, the project's own first; a file over 256 KiB or not
 UTF-8 and whatever was cut are listed as left out. `node_modules`, `fixtures`, `testdata`,
 `vendor`, `examples` and `target` are not searched.
 
@@ -556,7 +574,7 @@ type `/reload` once they have finished.
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
-| `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `level`, `declared`, `sources` and `last_seconds`; files `skipped` and why; `text` for the model |
+| `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `kind`, `scope`, `declared`, `sources`, `last_seconds` and its `last` result; what was `skipped` and why; `text` for the model |
 | `shutdown` | | cancels what runs, then exits |
 
 An error carries `kind`. If only the user's consent to pay is missing it also has

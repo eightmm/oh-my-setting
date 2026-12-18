@@ -1,18 +1,21 @@
-//! The checks a project declares, found in its own files and never run here: Cargo,
-//! package.json scripts, pyproject and pytest, Makefile and justfile targets, CI
-//! workflow steps and the commands its agent instructions name. The model picks
-//! which to run; this module only finds them, with where each was found.
+//! The checks a project defines, found in its own files and never run here, and the
+//! last result of each from the OMS jobs that ran it. Sources, the project's own
+//! procedures first: agent instructions and project skills, CI workflows, the README,
+//! scripts and tests, Makefile and justfile targets, package scripts and recorded
+//! benchmarks; then what Cargo and pyproject manifests imply. The model picks what
+//! to run; this module only finds it and says what is known of it.
 use crate::{
-    scrub,
+    bench, history, process, scrub,
     store::Store,
-    types::{Action, Failure, FailureKind, Result},
+    types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus},
     workspace,
 };
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 /// Files listed and read at most, and bytes of each.
@@ -26,16 +29,40 @@ const MOST_SOURCES: usize = 8;
 const MOST_COMMAND: usize = 300;
 /// Directories below the top that are searched.
 const DEPTH: usize = 3;
+/// Programs whose version a result records.
+const MOST_VERSIONS: usize = 6;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+/// What a check verifies, from the words of its name, its command or its sentence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Level {
-    /// Formatting, linting, type checks.
-    Quick,
+pub enum Kind {
+    Static,
+    Build,
+    Unit,
+    Integration,
+    Regression,
+    Runtime,
+    Benchmark,
+}
+
+/// How much of the project a check covers, when a file or its place says so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
     /// One package of several, or what the project calls a check of changed files.
     Affected,
-    /// The whole suite, a CI step or a gate.
+    /// The whole project: a gate, or what a sentence calls full.
     Full,
+}
+
+/// Where a check was found; the project's own procedures come first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Instructions,
+    Ci,
+    Readme,
+    Defined,
+    Inferred,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,15 +70,56 @@ pub struct Check {
     pub command: String,
     /// Where to run it, relative to the top of the project; `.` for the top.
     pub dir: String,
-    pub level: Level,
-    /// Whether a file names it as a check: a script or target named like one, a CI step,
-    /// or an instruction that says when to run it. Otherwise it is inferred from a
-    /// manifest or a bare mention. The level comes from the words either way.
+    /// None for a gate that runs several kinds, or a name that does not say.
+    pub kind: Option<Kind>,
+    pub scope: Option<Scope>,
+    /// Whether the project defines it (instructions, a CI step, a script, a target, a
+    /// recorded benchmark); otherwise a manifest implies it.
     pub declared: bool,
     /// `path:line` of each file that names it, the first first.
     pub sources: Vec<String>,
-    /// Seconds the same command took when it last succeeded as a job here; unknown otherwise.
+    /// Seconds the same command took when it last succeeded as a job here; unknown
+    /// otherwise.
     pub last_seconds: Option<i64>,
+    /// The last result of the same command run as a job here.
+    pub last: Option<Outcome>,
+    #[serde(skip)]
+    rank: Rank,
+}
+
+/// What a verification result can say.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Passed,
+    Failed,
+    /// It could not start.
+    Blocked,
+    /// Timed out, cancelled, or the files changed while it ran.
+    Inconclusive,
+    /// The files differ from those it ran on, or nobody recorded them.
+    Stale,
+}
+
+/// One verification result: what ran, on which files, where and how it ended.
+#[derive(Debug, Clone, Serialize)]
+pub struct Outcome {
+    pub state: State,
+    /// The job's run id; its log and report stay there.
+    pub run: String,
+    pub command: String,
+    pub cwd: String,
+    /// The commit checked out and the tree of the files as they were, changes
+    /// included; None when the job did not record them.
+    pub commit: Option<String>,
+    pub tree: Option<String>,
+    pub machine: Option<String>,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub exit_code: Option<i32>,
+    pub summary: String,
+    pub log: Option<String>,
+    pub environment: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -67,71 +135,120 @@ fn words(text: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_ascii_lowercase)
 }
 
-/// What a name or a command checks, by its whole words.
-fn kind(text: &str) -> Option<Level> {
-    const QUICK: [&str; 15] = [
-        "fmt",
-        "format",
-        "lint",
-        "clippy",
-        "typecheck",
-        "tsc",
-        "types",
-        "ruff",
-        "mypy",
-        "eslint",
-        "prettier",
-        "black",
-        "vet",
-        "style",
-        "stylelint",
-    ];
-    const FULL: [&str; 14] = [
-        "test", "tests", "pytest", "spec", "specs", "verify", "check", "checks", "e2e", "vitest",
-        "jest", "tox", "nox", "gate",
-    ];
+/// Words that name a check without saying its kind: a gate.
+const GATE: [&str; 4] = ["check", "checks", "verify", "gate"];
+
+/// What a name or a command verifies, by its whole words; the narrower kind wins.
+fn kind(text: &str) -> Option<Kind> {
     let all: Vec<String> = words(text).collect();
     let any = |set: &[&str]| all.iter().any(|w| set.contains(&w.as_str()));
-    if any(&QUICK) {
-        Some(Level::Quick)
-    } else if any(&FULL) {
-        Some(Level::Full)
-    } else {
-        None
+    let kinds: [(Kind, &[&str]); 7] = [
+        (
+            Kind::Benchmark,
+            &[
+                "bench",
+                "benches",
+                "benchmark",
+                "benchmarks",
+                "perf",
+                "criterion",
+                "hyperfine",
+            ],
+        ),
+        (
+            Kind::Regression,
+            &[
+                "regression",
+                "regressions",
+                "snapshot",
+                "snapshots",
+                "golden",
+            ],
+        ),
+        (
+            Kind::Integration,
+            &[
+                "integration",
+                "e2e",
+                "smoke",
+                "lifecycle",
+                "acceptance",
+                "playwright",
+                "cypress",
+            ],
+        ),
+        (
+            Kind::Runtime,
+            &["runtime", "validate", "validation", "healthcheck"],
+        ),
+        (
+            Kind::Unit,
+            &[
+                "test", "tests", "pytest", "spec", "specs", "vitest", "jest", "tox", "nox", "unit",
+            ],
+        ),
+        (Kind::Build, &["build", "compile"]),
+        (
+            Kind::Static,
+            &[
+                "fmt",
+                "format",
+                "lint",
+                "clippy",
+                "typecheck",
+                "tsc",
+                "types",
+                "ruff",
+                "mypy",
+                "eslint",
+                "prettier",
+                "black",
+                "vet",
+                "style",
+                "stylelint",
+                "shellcheck",
+                "pyright",
+                "flake8",
+            ],
+        ),
+    ];
+    if text.trim_start().starts_with("cargo check") {
+        return Some(Kind::Static);
+    }
+    kinds
+        .iter()
+        .find(|(_, set)| any(set))
+        .map(|(kind, _)| *kind)
+}
+
+/// Whether the words name a check at all, and of which kind and scope. `ci` counts in a
+/// script or target's name, not inside a command (`npm ci`).
+fn named(text: &str, name: bool) -> Option<(Option<Kind>, Option<Scope>)> {
+    let scoped =
+        (text.contains("--affected") || text.contains("--changed")).then_some(Scope::Affected);
+    match kind(text) {
+        Some(kind) => Some((Some(kind), scoped)),
+        None if words(text).any(|w| GATE.contains(&w.as_str()) || (name && w == "ci")) => {
+            Some((None, scoped.or(Some(Scope::Full))))
+        }
+        None => None,
     }
 }
 
-/// A script or target's name: `ci` counts there, not inside a command (`npm ci`).
-fn named(name: &str, nested: bool) -> Option<Level> {
-    let level = kind(name).or((name == "ci").then_some(Level::Full))?;
-    // A package's own suite, below the top, is one of several.
-    Some(if nested && level == Level::Full {
-        Level::Affected
-    } else {
-        level
-    })
-}
-
-fn join(dir: &str, name: &str) -> String {
-    match (dir, name) {
-        ("", n) | (n, "") => n.to_string(),
-        (d, n) => format!("{d}/{n}"),
-    }
-}
-
-/// `crates/*` matches `crates/a`; a `*` within a part matches what is around it.
-fn matches(pattern: &str, path: &str) -> bool {
-    let (pattern, path): (Vec<&str>, Vec<&str>) =
-        (pattern.split('/').collect(), path.split('/').collect());
-    pattern.len() == path.len()
-        && pattern
-            .iter()
-            .zip(&path)
-            .all(|(p, s)| match p.split_once('*') {
-                None => p == s,
-                Some((a, b)) => s.len() >= a.len() + b.len() && s.starts_with(a) && s.ends_with(b),
-            })
-}
+/// Files that name checks wherever they are, up to [`DEPTH`].
+const MANIFESTS: [&str; 11] = [
+    "Cargo.toml",
+    "package.json",
+    "pyproject.toml",
+    "Makefile",
+    "makefile",
+    "GNUmakefile",
+    "justfile",
+    "Justfile",
+    ".justfile",
+    "AGENTS.md",
+    "PROJECT.md",
+];
 
 /// Programs that run checks, and whether one is a check without arguments.
 const RUNNERS: [(&str, bool); 22] = [
@@ -159,6 +276,27 @@ const RUNNERS: [(&str, bool); 22] = [
     ("deno", false),
 ];
 
+fn join(dir: &str, name: &str) -> String {
+    match (dir, name) {
+        ("", n) | (n, "") => n.to_string(),
+        (d, n) => format!("{d}/{n}"),
+    }
+}
+
+/// `crates/*` matches `crates/a`; a `*` within a part matches what is around it.
+fn matches(pattern: &str, path: &str) -> bool {
+    let (pattern, path): (Vec<&str>, Vec<&str>) =
+        (pattern.split('/').collect(), path.split('/').collect());
+    pattern.len() == path.len()
+        && pattern
+            .iter()
+            .zip(&path)
+            .all(|(p, s)| match p.split_once('*') {
+                None => p == s,
+                Some((a, b)) => s.len() >= a.len() + b.len() && s.starts_with(a) && s.ends_with(b),
+            })
+}
+
 struct Finder<'a> {
     root: &'a Path,
     files: &'a [String],
@@ -167,7 +305,14 @@ struct Finder<'a> {
 }
 
 impl Finder<'_> {
-    fn add(&mut self, dir: &str, command: &str, level: Level, declared: bool, source: String) {
+    fn add(
+        &mut self,
+        dir: &str,
+        command: &str,
+        what: (Option<Kind>, Option<Scope>),
+        rank: Rank,
+        source: String,
+    ) {
         let command = command.trim();
         if command.is_empty() {
             return;
@@ -184,16 +329,20 @@ impl Finder<'_> {
             .map(|c| if c.is_control() { ' ' } else { c })
             .collect();
         let dir = if dir.is_empty() { "." } else { dir };
+        let (kind, scope) = what;
         match self
             .checks
             .iter_mut()
             .find(|c| c.command == command && c.dir == dir)
         {
             Some(known) => {
-                // What a file declares wins over what a manifest implies, whichever came first.
-                if declared && !known.declared {
-                    (known.level, known.declared) = (level, true);
+                // What the project defines wins over what a manifest implies, whichever came first.
+                if rank < known.rank {
+                    known.rank = rank;
+                    known.declared = rank < Rank::Inferred;
+                    known.kind = kind.or(known.kind);
                 }
+                known.scope = known.scope.or(scope);
                 if known.sources.len() < MOST_SOURCES {
                     known.sources.push(source);
                 }
@@ -201,10 +350,13 @@ impl Finder<'_> {
             None => self.checks.push(Check {
                 command,
                 dir: dir.into(),
-                level,
-                declared,
+                kind,
+                scope,
+                declared: rank < Rank::Inferred,
                 sources: vec![source],
                 last_seconds: None,
+                last: None,
+                rank,
             }),
         }
     }
@@ -235,9 +387,7 @@ impl Finder<'_> {
 
     /// A project file that can run, inside the project.
     fn runnable(&self, path: &str) -> bool {
-        self.has(path)
-            && workspace::found(self.root, Path::new(path))
-                .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        self.has(path) && executable(self.root, path)
     }
 
     /// Whether `command` starts with a program that runs checks or with a project file
@@ -270,32 +420,57 @@ impl Finder<'_> {
     /// `top` is the directory of the workspace or package this manifest belongs to.
     fn cargo(&mut self, path: &str, top: &str, manifest: &toml::Table, text: &str) {
         let dir = path.rsplit_once('/').map_or("", |(d, _)| d);
+        let at = |needle: &str| format!("{path}:{}", line_of(text, needle));
         if dir == top {
             let workspace = manifest.contains_key("workspace");
             let all = if workspace { " --workspace" } else { "" };
-            let at = format!(
-                "{path}:{}",
-                line_of(
-                    text,
-                    if workspace {
-                        "[workspace]"
-                    } else {
-                        "[package]"
-                    }
-                )
-            );
-            self.add(top, "cargo fmt --check", Level::Quick, false, at.clone());
-            let clippy = format!("cargo clippy{all} --all-targets");
-            self.add(top, &clippy, Level::Quick, false, at.clone());
-            self.add(top, &format!("cargo test{all}"), Level::Full, false, at);
+            let head = at(if workspace {
+                "[workspace]"
+            } else {
+                "[package]"
+            });
+            let commands = [
+                ("cargo fmt --check".to_string(), Kind::Static),
+                (format!("cargo clippy{all} --all-targets"), Kind::Static),
+                (format!("cargo test{all}"), Kind::Unit),
+            ];
+            for (command, kind) in commands {
+                self.add(
+                    top,
+                    &command,
+                    (Some(kind), None),
+                    Rank::Inferred,
+                    head.clone(),
+                );
+            }
+            let benches = manifest.contains_key("bench")
+                || self
+                    .files
+                    .iter()
+                    .any(|f| f.starts_with(&join(dir, "benches/")));
+            if benches {
+                let command = format!("cargo bench{all}");
+                self.add(
+                    top,
+                    &command,
+                    (Some(Kind::Benchmark), None),
+                    Rank::Inferred,
+                    head,
+                );
+            }
         } else if let Some(name) = manifest
             .get("package")
             .and_then(|p| p.get("name"))
             .and_then(|n| n.as_str())
         {
-            let at = format!("{path}:{}", line_of(text, "name"));
-            let test = format!("cargo test -p {name}");
-            self.add(top, &test, Level::Affected, false, at);
+            let what = (Some(Kind::Unit), Some(Scope::Affected));
+            self.add(
+                top,
+                &format!("cargo test -p {name}"),
+                what,
+                Rank::Inferred,
+                at("name"),
+            );
         }
     }
 
@@ -318,7 +493,7 @@ impl Finder<'_> {
             "npm"
         };
         for name in scripts.keys() {
-            let Some(level) = named(name, !dir.is_empty()) else {
+            let Some(what) = target(name, dir) else {
                 continue;
             };
             let command = match (runner, name.as_str()) {
@@ -327,7 +502,7 @@ impl Finder<'_> {
                 _ => format!("{runner} {name}"),
             };
             let at = format!("{path}:{}", line_of(text, &format!("\"{name}\"")));
-            self.add(dir, &command, level, true, at);
+            self.add(dir, &command, what, Rank::Defined, at);
         }
     }
 
@@ -350,33 +525,32 @@ impl Finder<'_> {
             || self.has(&join(dir, "conftest.py"))
             || self.has(&join(dir, "pytest.ini"));
         if pytest {
-            let level = if dir.is_empty() {
-                Level::Full
+            let scope = (!dir.is_empty()).then_some(Scope::Affected);
+            let rank = if tool_has("pytest") {
+                Rank::Defined
             } else {
-                Level::Affected
+                Rank::Inferred
             };
             let source = format!("{path}:{}", line_of(text, "pytest"));
             self.add(
                 dir,
                 &format!("{run}pytest"),
-                level,
-                tool_has("pytest"),
+                (Some(Kind::Unit), scope),
+                rank,
                 source,
             );
         }
-        if tool_has("ruff") {
-            let source = format!("{path}:{}", line_of(text, "[tool.ruff"));
-            self.add(
-                dir,
-                &format!("{run}ruff check ."),
-                Level::Quick,
-                true,
-                source,
-            );
-        }
-        if tool_has("mypy") {
-            let source = format!("{path}:{}", line_of(text, "[tool.mypy"));
-            self.add(dir, &format!("{run}mypy ."), Level::Quick, true, source);
+        for (name, command) in [("ruff", "ruff check ."), ("mypy", "mypy .")] {
+            if tool_has(name) {
+                let source = format!("{path}:{}", line_of(text, &format!("[tool.{name}")));
+                self.add(
+                    dir,
+                    &format!("{run}{command}"),
+                    (Some(Kind::Static), None),
+                    Rank::Defined,
+                    source,
+                );
+            }
         }
     }
 
@@ -407,12 +581,41 @@ impl Finder<'_> {
             if !plain || ["set", "alias", "export", "import", "mod"].contains(&name) {
                 continue;
             }
-            let Some(level) = named(name, !dir.is_empty()) else {
+            let Some(what) = target(name, dir) else {
                 continue;
             };
             let source = format!("{path}:{}", n + 1);
-            self.add(dir, &format!("{runner} {name}"), level, true, source);
+            self.add(
+                dir,
+                &format!("{runner} {name}"),
+                what,
+                Rank::Defined,
+                source,
+            );
         }
+    }
+
+    /// An executable file directly in a `scripts` or `tests` directory: one named like a
+    /// check, or any in `tests`.
+    fn script(&mut self, path: &str) {
+        if !self.runnable(path) {
+            return;
+        }
+        let (dir, rest) = path.rsplit_once('/').unwrap_or(("", path));
+        let (top, place) = dir.rsplit_once('/').unwrap_or(("", dir));
+        let name = rest.rsplit_once('.').map_or(rest, |(stem, _)| stem);
+        let what = match named(name, true) {
+            Some(what) => what,
+            None if place == "tests" => (Some(Kind::Integration), None),
+            None => return,
+        };
+        self.add(
+            top,
+            &join(place, rest),
+            what,
+            Rank::Defined,
+            path.to_string(),
+        );
     }
 
     /// The commands of a GitHub workflow's `run:` steps that look like checks, one by one,
@@ -470,8 +673,9 @@ impl Finder<'_> {
                 .iter()
                 .filter(|l| key(l) == col)
                 .find_map(|l| {
-                    let l = l.trim_start().trim_start_matches("- ");
-                    l.strip_prefix("working-directory:")
+                    l.trim_start()
+                        .trim_start_matches("- ")
+                        .strip_prefix("working-directory:")
                 })
                 .map(|d| d.trim().trim_matches(['"', '\'']).to_string())
                 .unwrap_or_default();
@@ -512,23 +716,16 @@ impl Finder<'_> {
                 if !self.command(&dir, &command) {
                     continue;
                 }
-                let build = words(&command).any(|w| w == "build");
-                let level = kind(&command)
-                    .or(build.then_some(Level::Full))
-                    .map(|level| {
-                        let scoped =
-                            command.contains("--affected") || command.contains("--changed");
-                        if scoped { Level::Affected } else { level }
-                    });
-                if let Some(level) = level {
-                    self.add(&dir, &command, level, true, format!("{path}:{from}"));
+                if let Some(what) = named(&command, false) {
+                    self.add(&dir, &command, what, Rank::Ci, format!("{path}:{from}"));
                 }
             }
         }
     }
 
-    /// Commands that agent instructions name in backticks or code blocks.
-    fn instructions(&mut self, path: &str, dir: &str, text: &str) {
+    /// Commands that agent instructions, a README or a project skill name in backticks or
+    /// code blocks, when they read as checks.
+    fn instructions(&mut self, path: &str, dir: &str, text: &str, rank: Rank) {
         let mut fenced = false;
         for (n, line) in text.lines().enumerate() {
             if line.trim_start().starts_with("```") {
@@ -547,28 +744,33 @@ impl Finder<'_> {
                     continue;
                 }
                 // The command's own words first, then the sentence's: `npm install` before
-                // anything else is no check, `cargo fmt --check` before committing stays quick.
+                // anything else is no check, `cargo fmt --check` before committing stays static.
                 let around = line.replace(span, " ");
                 let around: Vec<String> = words(&around).collect();
                 let near = |set: &[&str]| around.iter().any(|w| set.contains(&w.as_str()));
                 let must = line.to_ascii_lowercase().contains("must pass");
-                let scoped = span.contains("--affected") || span.contains("--changed");
-                let declared = scoped || must || near(&["quick", "fast", "full", "gate", "before"]);
-                let level = if scoped {
-                    Level::Affected
-                } else if let Some(level) = kind(span) {
-                    level
-                } else if must && near(&["quick", "fast"]) {
-                    Level::Quick
-                } else if must {
-                    Level::Full
-                } else {
+                let Some((kind, scope)) = named(span, false).or(must.then_some((None, None)))
+                else {
                     continue;
                 };
-                self.add(dir, span, level, declared, format!("{path}:{}", n + 1));
+                let full = must || near(&["full", "whole", "gate"]);
+                let scope = scope.or(full.then_some(Scope::Full));
+                self.add(dir, span, (kind, scope), rank, format!("{path}:{}", n + 1));
             }
         }
     }
+}
+
+/// What a script or target's name says; a suite below the top is one package's.
+fn target(name: &str, dir: &str) -> Option<(Option<Kind>, Option<Scope>)> {
+    let (kind, scope) = named(name, true)?;
+    let nested = !dir.is_empty() && matches!(kind, Some(Kind::Unit | Kind::Integration) | None);
+    Some((kind, if nested { Some(Scope::Affected) } else { scope }))
+}
+
+fn executable(root: &Path, path: &str) -> bool {
+    workspace::found(root, Path::new(path))
+        .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 fn line_of(text: &str, needle: &str) -> usize {
@@ -605,7 +807,7 @@ async fn files(cwd: &Path) -> (PathBuf, Vec<String>, bool) {
     }
     let top = real(cwd);
     let mut all: Vec<String> = Vec::new();
-    for dir in ["", ".github/workflows"] {
+    for dir in ["", ".github/workflows", "scripts", "tests"] {
         if let Ok(entries) = std::fs::read_dir(top.join(dir)) {
             for e in entries.flatten().take(1000) {
                 all.push(join(dir, &e.file_name().to_string_lossy()));
@@ -616,9 +818,22 @@ async fn files(cwd: &Path) -> (PathBuf, Vec<String>, bool) {
     (top, all, false)
 }
 
-/// Finds the checks of the project whose files are `files`. It reads them: call it off
-/// the async workers, through [`discover`].
-fn find(store: &Store, top: &Path, files: &[String]) -> Found {
+/// The jobs that ran one command in one place: the latest, and when the latest
+/// successful one ended and how long it took.
+#[derive(Default)]
+struct Ran {
+    last: Option<RunRecord>,
+    took: Option<(i64, i64)>,
+}
+
+/// Finds the checks of the project whose files are `files`, with the jobs that ran them.
+/// It reads files: call it off the async workers, through [`discover`].
+fn find(
+    store: &Store,
+    top: &Path,
+    files: &[String],
+    benchmarks: &[bench::Record],
+) -> (Found, Vec<Option<RunRecord>>) {
     let mut f = Finder {
         root: top,
         files,
@@ -633,29 +848,29 @@ fn find(store: &Store, top: &Path, files: &[String]) -> Found {
         "examples/",
         "target/",
     ];
+    let skill = |path: &str| {
+        let parts: Vec<&str> = path.split('/').collect();
+        parts.len() == 4
+            && [".pi", ".claude", ".agents"].contains(&parts[0])
+            && parts[1] == "skills"
+            && parts[3] == "SKILL.md"
+    };
     let wanted: Vec<&String> = files
         .iter()
         .filter(|path| {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            let manifest = matches!(
-                name,
-                "Cargo.toml"
-                    | "package.json"
-                    | "pyproject.toml"
-                    | "Makefile"
-                    | "makefile"
-                    | "GNUmakefile"
-                    | "justfile"
-                    | "Justfile"
-                    | ".justfile"
-                    | "AGENTS.md"
-                    | "PROJECT.md"
-            );
-            let workflow = path.starts_with(".github/workflows/")
-                && (path.ends_with(".yml") || path.ends_with(".yaml"));
+            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let manifest = MANIFESTS.contains(&name);
+            let readme = dir.is_empty() && matches!(name, "README.md" | "README" | "readme.md");
+            let place = dir.rsplit('/').next().unwrap_or(dir);
+            // Only what can run counts against the files read: a `tests` directory may hold many.
+            let script = (place == "scripts" || place == "tests")
+                && !MANIFESTS.contains(&name)
+                && executable(top, path);
+            let workflow =
+                dir == ".github/workflows" && (name.ends_with(".yml") || name.ends_with(".yaml"));
             let near =
                 path.matches('/').count() <= DEPTH && !ignored.iter().any(|i| path.contains(i));
-            (manifest && near) || workflow
+            ((manifest || script) && near) || readme || workflow || skill(path)
         })
         .collect();
     if wanted.len() > MOST_FILES {
@@ -680,6 +895,7 @@ fn find(store: &Store, top: &Path, files: &[String]) -> Found {
     }
     for path in wanted {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let place = dir.rsplit('/').next().unwrap_or(dir);
         if name == "Cargo.toml" {
             let Some((manifest, text)) = cargo.get(path.as_str()) else {
                 continue;
@@ -714,32 +930,82 @@ fn find(store: &Store, top: &Path, files: &[String]) -> Found {
             f.cargo(path, &top, manifest, text);
             continue;
         }
+        if (place == "scripts" || place == "tests") && !MANIFESTS.contains(&name) {
+            f.script(path);
+            continue;
+        }
         let Some(text) = f.read(path) else { continue };
         match name {
             "package.json" => f.node(path, dir, &text),
             "pyproject.toml" => f.python(path, dir, &text),
             "Makefile" | "makefile" | "GNUmakefile" => f.targets(path, dir, &text, "make"),
             "justfile" | "Justfile" | ".justfile" => f.targets(path, dir, &text, "just"),
-            "AGENTS.md" | "PROJECT.md" => f.instructions(path, dir, &text),
-            _ => f.workflow(path, &text),
+            "AGENTS.md" | "PROJECT.md" => f.instructions(path, dir, &text, Rank::Instructions),
+            "SKILL.md" => f.instructions(path, "", &text, Rank::Instructions),
+            "README.md" | "README" | "readme.md" => f.instructions(path, "", &text, Rank::Readme),
+            _ if dir == ".github/workflows" => f.workflow(path, &text),
+            _ => {}
         }
     }
-    // How long the same command took when it last ran as a job in the same place.
-    let mut last: HashMap<(PathBuf, String), (i64, i64)> = HashMap::new();
+    // Benchmarks OMS recorded for this project: the latest command of each.
+    let mut latest: BTreeMap<&str, &bench::Record> = BTreeMap::new();
+    for record in benchmarks {
+        if latest
+            .get(record.name.as_str())
+            .is_none_or(|r| r.started_at <= record.started_at)
+        {
+            latest.insert(&record.name, record);
+        }
+    }
+    for (name, record) in latest {
+        let source = format!("OMS benchmark {}", scrub::head(&scrub::redact(name), 80));
+        f.add(
+            "",
+            &record.command,
+            (Some(Kind::Benchmark), None),
+            Rank::Defined,
+            source,
+        );
+    }
+    // The jobs that ran each check where it runs: the latest of them, and the time the
+    // latest successful one took.
+    let mut runs: HashMap<(PathBuf, String), Ran> = HashMap::new();
     for run in store.list().unwrap_or_default() {
-        let (Some(start), Some(end)) = (run.started_at, run.finished_at) else {
-            continue;
-        };
-        // A failed or cancelled run says nothing of what a whole run costs.
-        if run.action != Action::Job || run.status != crate::types::RunStatus::Succeeded {
+        let finished = matches!(
+            run.status,
+            RunStatus::Succeeded | RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled
+        );
+        if run.action != Action::Job || !finished {
             continue;
         }
         let place = std::fs::canonicalize(&run.cwd).unwrap_or_else(|_| run.cwd.clone().into());
-        let key = (place, run.task.trim().to_string());
-        if last.get(&key).is_none_or(|(at, _)| *at < end) {
-            last.insert(key, (end, end - start));
+        let entry = runs
+            .entry((place, run.task.trim().to_string()))
+            .or_default();
+        if let (RunStatus::Succeeded, Some(start), Some(end)) =
+            (run.status, run.started_at, run.finished_at)
+            && entry.took.is_none_or(|(at, _)| at < end)
+        {
+            entry.took = Some((end, end - start));
+        }
+        if entry
+            .last
+            .as_ref()
+            .is_none_or(|known| known.created_at <= run.created_at)
+        {
+            entry.last = Some(run);
         }
     }
+    if f.checks.len() > MOST_CHECKS {
+        f.checks.sort_by_key(|c| c.rank);
+        let more = f.checks.len() - MOST_CHECKS;
+        f.checks.truncate(MOST_CHECKS);
+        f.skipped.push(format!(
+            "{more} more checks (at most {MOST_CHECKS} are listed)"
+        ));
+    }
+    f.checks.sort_by_key(|c| c.rank);
+    let mut ran = Vec::new();
     for check in &mut f.checks {
         let place = if check.dir == "." {
             top.to_path_buf()
@@ -747,69 +1013,189 @@ fn find(store: &Store, top: &Path, files: &[String]) -> Found {
             top.join(&check.dir)
         };
         let moved = format!("cd {} && {}", check.dir, check.command);
-        check.last_seconds = last
+        let found = runs
             .get(&(place, check.command.clone()))
-            .or_else(|| last.get(&(top.to_path_buf(), moved)))
-            .map(|(_, took)| *took);
+            .or_else(|| runs.get(&(top.to_path_buf(), moved)));
+        check.last_seconds = found.and_then(|r| r.took).map(|(_, took)| took);
+        ran.push(found.and_then(|r| r.last.clone()));
     }
-    if f.checks.len() > MOST_CHECKS {
-        // Inferred ones go first, so that what a file declares is kept.
-        f.checks.sort_by_key(|c| !c.declared);
-        let more = f.checks.len() - MOST_CHECKS;
-        f.checks.truncate(MOST_CHECKS);
-        f.skipped.push(format!(
-            "{more} more checks (at most {MOST_CHECKS} are listed)"
-        ));
-    }
-    f.checks.sort_by_key(|c| c.level);
-    Found {
+    let found = Found {
         checks: f.checks,
         skipped: f.skipped,
+    };
+    (found, ran)
+}
+
+/// The result a finished job gives, judged against the files as they are now.
+fn outcome(run: &RunRecord, now: Option<&(String, usize)>) -> Outcome {
+    let observation = run.workspace_observation.as_ref();
+    let before = observation.and_then(|o| o.before.as_ref());
+    let after = observation.and_then(|o| o.after.as_ref());
+    let ended = match (run.status, run.exit_code) {
+        (RunStatus::Succeeded, _) => State::Passed,
+        (RunStatus::Failed, Some(_)) => State::Failed,
+        (RunStatus::Failed, None) => State::Blocked,
+        _ => State::Inconclusive,
+    };
+    let moved = matches!((before, after), (Some(b), Some(a)) if b.tree != a.tree);
+    let fresh = matches!((before, now), (Some(b), Some((tree, omitted))) if &b.tree == tree && b.omitted == *omitted);
+    let state = if moved {
+        State::Inconclusive
+    } else if !fresh {
+        State::Stale
+    } else {
+        ended
+    };
+    Outcome {
+        state,
+        run: run.id.clone(),
+        command: run.task.clone(),
+        cwd: run.cwd.clone(),
+        commit: before.and_then(|b| b.head.clone()),
+        tree: before.map(|b| b.tree.clone()),
+        machine: observation.and_then(|o| o.machine.clone()),
+        started_at: run.started_at,
+        finished_at: run.finished_at,
+        exit_code: run.exit_code,
+        summary: run.summary.clone(),
+        log: run.log.clone(),
+        environment: observation
+            .map(|o| o.environment.clone())
+            .unwrap_or_default(),
     }
 }
 
 pub async fn discover(store: &Store, cwd: &Path) -> Result<Found> {
     let (top, listed, cut) = files(cwd).await;
-    let store = store.clone();
-    let work = move || {
-        let mut found = find(&store, &top, &listed);
-        if cut {
-            found
-                .skipped
-                .push(format!("files past the first {MOST_LISTED} Git lists"));
-        }
-        found
+    let benchmarks = match bench::project(&top).await {
+        Ok((_, key)) => bench::load(store, &key),
+        Err(_) => Vec::new(),
     };
-    tokio::task::spawn_blocking(work)
+    let (copy, at) = (store.clone(), top.clone());
+    let work = move || find(&copy, &at, &listed, &benchmarks);
+    let (mut found, ran) = tokio::task::spawn_blocking(work)
         .await
-        .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))
+        .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
+    if cut {
+        found
+            .skipped
+            .push(format!("files past the first {MOST_LISTED} Git lists"));
+    }
+    // The files as they are now, once for each place a job ran in.
+    let mut now: HashMap<String, Option<(String, usize)>> = HashMap::new();
+    for (check, run) in found.checks.iter_mut().zip(ran) {
+        let Some(run) = run else { continue };
+        if !now.contains_key(&run.cwd) {
+            let seen = tokio::time::timeout(
+                Duration::from_secs(5),
+                history::observe(store, Path::new(&run.cwd)),
+            )
+            .await;
+            let seen = seen
+                .ok()
+                .and_then(|s| s.ok())
+                .and_then(|s| Some((s.tree?, s.left_out.len())));
+            now.insert(run.cwd.clone(), seen);
+        }
+        check.last = Some(outcome(&run, now[&run.cwd].as_ref()));
+    }
+    Ok(found)
+}
+
+/// This machine's name, as a result records it.
+pub fn machine() -> String {
+    rustix::system::uname()
+        .nodename()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The system, and the versions of the known programs `command` names, as they answer
+/// in `cwd` with the command's own environment.
+pub async fn environment(command: &str, cwd: &Path, env: &BTreeMap<String, String>) -> Vec<String> {
+    let mut out = vec![format!(
+        "{} {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )];
+    let mut programs: Vec<&str> = Vec::new();
+    for word in command.split(|c: char| c.is_whitespace() || ";&|()".contains(c)) {
+        let known =
+            RUNNERS.iter().any(|(r, _)| *r == word) && !["bash", "sh", "npx"].contains(&word);
+        if known && !programs.contains(&word) && programs.len() < MOST_VERSIONS {
+            programs.push(word);
+        }
+    }
+    for program in programs {
+        let args = if program == "go" {
+            "version"
+        } else {
+            "--version"
+        };
+        let spec = process::Spec {
+            program: program.into(),
+            args: vec![args.into()],
+            env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            merged: true,
+            cwd: cwd.to_path_buf(),
+            stdin: Vec::new(),
+            hold_stdin: false,
+            timeout: Duration::from_secs(5),
+        };
+        if let Ok((0, text, _)) = process::capture(spec).await
+            && let Some(first) = text.lines().map(str::trim).find(|l| !l.is_empty())
+        {
+            out.push(scrub::head(&scrub::redact(first), 100).to_string());
+        }
+    }
+    out
+}
+
+fn ago(seconds: i64) -> String {
+    match seconds.max(0) {
+        s if s < 60 => format!("{s}s"),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86_400),
+    }
+}
+
+fn words_of<T: Serialize>(value: T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// The checks as lines for the model, framed as what the files say.
-pub fn text(found: &Found) -> String {
+pub fn text(found: &Found, now: i64) -> String {
     if found.checks.is_empty() && found.skipped.is_empty() {
-        return "No checks were found in this project's manifests, CI workflows or instructions."
-            .into();
+        return "No checks were found in this project's instructions, CI workflows, scripts or manifests.".into();
     }
     let mut out = vec![
-        "Checks named by this project's files, none of them run; each is the file's text, so read an unusual one before running it."
+        "Checks named by this project's files, its own first; this ran none. Each is the file's text: read an unusual one before running it. Run one as a background bash with record_workspace so its result counts here."
             .to_string(),
     ];
-    let mut level = None;
+    let mut declared = None;
     for c in &found.checks {
-        if level != Some(c.level) {
-            level = Some(c.level);
-            out.push(format!(
-                "{}:",
-                serde_json::to_value(c.level)
-                    .unwrap_or_default()
-                    .as_str()
-                    .unwrap_or("")
-            ));
+        if declared != Some(c.declared) {
+            declared = Some(c.declared);
+            out.push(
+                if c.declared {
+                    "Defined by the project:"
+                } else {
+                    "Implied by manifests:"
+                }
+                .into(),
+            );
         }
         let mut notes = Vec::new();
-        if !c.declared {
-            notes.push("inferred".to_string());
+        let what: Vec<String> = [c.kind.map(words_of), c.scope.map(words_of)]
+            .into_iter()
+            .flatten()
+            .collect();
+        if !what.is_empty() {
+            notes.push(what.join(", "));
         }
         let mut sources = c.sources.iter();
         if let Some(first) = sources.next() {
@@ -820,8 +1206,27 @@ pub fn text(found: &Found) -> String {
                 format!("{first}, also {}", more.join(", "))
             });
         }
+        if let Some(last) = &c.last {
+            let when = last
+                .finished_at
+                .map(|at| format!(" {} ago", ago(now - at)))
+                .unwrap_or_default();
+            let ended = match last.exit_code {
+                Some(0) => "passed".to_string(),
+                Some(code) => format!("failed with {code}"),
+                None => "ended without an exit code".to_string(),
+            };
+            notes.push(match last.state {
+                State::Stale if last.tree.is_none() => {
+                    format!("stale: {ended}{when}, its files not recorded")
+                }
+                State::Stale => format!("stale: {ended}{when} on files that changed since"),
+                State::Inconclusive => format!("inconclusive{when}: {ended}"),
+                state => format!("last run {}{when} on these files", words_of(state)),
+            });
+        }
         if let Some(s) = c.last_seconds {
-            notes.push(format!("last took {}m{:02}s", s / 60, s % 60));
+            notes.push(format!("takes {}m{:02}s", s / 60, s % 60));
         }
         let place = if c.dir == "." {
             String::new()
@@ -841,7 +1246,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_kind_of_file_names_its_checks_and_nothing_else_is_taken() {
+    fn every_kind_of_file_names_its_checks_its_own_first_and_nothing_else_is_taken() {
         let top = std::env::temp_dir().join(format!("oms-verify-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&top);
         let mut files = Vec::new();
@@ -881,51 +1286,73 @@ mod tests {
             "jobs:\n  x:\n    steps:\n      - run: sudo apt-get install -y jq\n      - run: |\n          npm ci\n          make test\n      - name: lint\n        run: \"cargo fmt --check\"\n      - name: web\n        working-directory: web\n        run: pnpm test\n      - run: |\n          cargo test \\\n            --workspace\n          if true; then\n            echo x\n          fi\n          cd web && pnpm lint\n      - run: scripts/gate.sh --affected\n",
         );
         put("scripts/gate.sh", "");
-        put("tests/data.json", "");
         put("scripts/release.sh", "");
+        put("tests/e2e.sh", "");
+        put("tests/data.json", "");
         put(
             "AGENTS.md",
             "Before you finish, `scripts/gate.sh --affected` must pass.\nRun `./missing.sh` if you like, `scrub::redact` the text, read `justfile`, `tests/data.json` and `make`.\nRun `npm install` before anything else; `make deploy` and `./scripts/release.sh` publish.\nRun `cargo fmt --check` before committing.\n```\n$ scripts/gate.sh\n```\n",
         );
+        put("README.md", "```\nnpm install\nmake test\n```\n");
+        put(
+            ".claude/skills/release/SKILL.md",
+            "Run `make lint` first.\n",
+        );
         put("big/Makefile", &"#\n".repeat(200_000));
-        for script in ["scripts/gate.sh", "scripts/release.sh"] {
+        for script in ["scripts/gate.sh", "scripts/release.sh", "tests/e2e.sh"] {
             let mode = std::fs::Permissions::from_mode(0o755);
             std::fs::set_permissions(top.join(script), mode).unwrap();
         }
-        // In Git's order: what a workflow declares comes before the manifest that implies it.
+        // In Git's order: a workflow comes before the manifest that implies the same command.
         files.sort();
         let store = Store::open(&top.join("state")).unwrap();
-        let found = find(&store, &top, &files);
-        let got: Vec<(String, &str, Level, bool)> = found
+        let (found, ran) = find(&store, &top, &files, &[]);
+        assert!(ran.iter().all(Option::is_none));
+        type Row<'a> = (&'a str, &'a str, Option<Kind>, Option<Scope>, bool);
+        let got: Vec<Row> = found
             .checks
             .iter()
-            .map(|c| (c.command.clone(), c.dir.as_str(), c.level, c.declared))
+            .map(|c| {
+                (
+                    c.command.as_str(),
+                    c.dir.as_str(),
+                    c.kind,
+                    c.scope,
+                    c.declared,
+                )
+            })
             .collect();
-        let want =
-            |command: &str, dir, level, declared| (command.to_string(), dir, level, declared);
-        for one in [
-            want("cargo fmt --check", ".", Level::Quick, true),
-            want(
+        use {Kind::*, Scope::*};
+        let want = [
+            ("make lint", ".", Some(Static), None, true),
+            ("cargo fmt --check", ".", Some(Static), None, true),
+            (
+                "scripts/gate.sh --affected",
+                ".",
+                None,
+                Some(Affected),
+                true,
+            ),
+            ("scripts/gate.sh", ".", None, Some(Full), true),
+            ("make test", ".", Some(Unit), None, true),
+            ("pnpm test", "web", Some(Unit), Some(Affected), true),
+            ("cargo test --workspace", ".", Some(Unit), None, true),
+            ("pnpm lint", "web", Some(Static), None, true),
+            ("make build", ".", Some(Build), None, true),
+            ("just verify", ".", None, Some(Full), true),
+            ("uv run pytest", ".", Some(Unit), None, true),
+            ("uv run ruff check .", ".", Some(Static), None, true),
+            ("tests/e2e.sh", ".", Some(Integration), None, true),
+            (
                 "cargo clippy --workspace --all-targets",
                 ".",
-                Level::Quick,
+                Some(Static),
+                None,
                 false,
             ),
-            want("pnpm lint", "web", Level::Quick, true),
-            want("uv run ruff check .", ".", Level::Quick, true),
-            want("make lint", ".", Level::Quick, true),
-            want("cargo test -p a", ".", Level::Affected, false),
-            want("scripts/gate.sh --affected", ".", Level::Affected, true),
-            want("pnpm test", "web", Level::Full, true),
-            want("cargo test --workspace", ".", Level::Full, true),
-            want("uv run pytest", ".", Level::Full, true),
-            want("make test", ".", Level::Full, true),
-            want("just verify", ".", Level::Full, true),
-            want("scripts/gate.sh", ".", Level::Full, false),
-        ] {
-            assert!(got.contains(&one), "{one:?} in {got:?}");
-        }
-        assert_eq!(got.len(), 13, "{got:?}");
+            ("cargo test -p a", ".", Some(Unit), Some(Affected), false),
+        ];
+        assert_eq!(got, want);
         let source = |command: &str| {
             &found
                 .checks
@@ -934,6 +1361,10 @@ mod tests {
                 .unwrap()
                 .sources
         };
+        assert_eq!(
+            source("make lint"),
+            &[".claude/skills/release/SKILL.md:1", "Makefile:6"]
+        );
         assert_eq!(
             source("cargo fmt --check"),
             &[".github/workflows/ci.yml:9", "AGENTS.md:4", "Cargo.toml:1"]
@@ -944,24 +1375,20 @@ mod tests {
         );
         assert_eq!(
             source("make test"),
-            &[".github/workflows/ci.yml:7", "Makefile:4"]
+            &[".github/workflows/ci.yml:7", "Makefile:4", "README.md:3"]
         );
-        assert!(
-            found
-                .skipped
-                .iter()
-                .any(|s| s.starts_with("big/Makefile: larger than"))
+        assert_eq!(
+            source("scripts/gate.sh"),
+            &["AGENTS.md:6", "scripts/gate.sh"]
         );
-        let text = text(&found);
-        assert!(text.starts_with("Checks named by this project's files, none of them run"));
-        assert!(
-            text.contains(
-                "quick:\n  cargo fmt --check  [.github/workflows/ci.yml:9, also AGENTS.md:4, Cargo.toml:1]\n"
-            ),
-            "{text}"
-        );
+        let text = text(&found, 0);
         let lines = [
-            "  cargo clippy --workspace --all-targets  [inferred; Cargo.toml:1]",
+            "Defined by the project:",
+            "  make lint  [static; .claude/skills/release/SKILL.md:1, also Makefile:6]",
+            "  scripts/gate.sh --affected  [affected; .github/workflows/ci.yml:20, also AGENTS.md:1]",
+            "  pnpm test in web  [unit, affected; .github/workflows/ci.yml:12, also web/package.json:3]",
+            "Implied by manifests:",
+            "  cargo clippy --workspace --all-targets  [static; Cargo.toml:1]",
             "Left out: big/Makefile: larger than 256 KiB",
         ];
         assert!(
@@ -969,13 +1396,10 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(
-                "  pnpm test in web  [.github/workflows/ci.yml:12, also web/package.json:3]"
-            ),
-            "{text}"
+            text.starts_with("Checks named by this project's files, its own first; this ran none.")
         );
         // Without a manifest at the top, the first Cargo.toml down is the project's.
-        let found = find(&store, &top, &["tools/x/Cargo.toml".to_string()]);
+        let (found, _) = find(&store, &top, &["tools/x/Cargo.toml".to_string()], &[]);
         let first = &found.checks[0];
         assert_eq!(
             (first.command.as_str(), first.dir.as_str()),
@@ -985,10 +1409,31 @@ mod tests {
     }
 
     #[test]
-    fn the_level_words_are_those_of_the_contract() {
+    fn the_words_are_those_of_the_contract() {
         let contract: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/protocol.json")).unwrap();
-        let ours = serde_json::to_value([Level::Quick, Level::Affected, Level::Full]).unwrap();
-        assert_eq!(contract["check_levels"], ours);
+        use {Kind::*, State::*};
+        let kinds = [
+            Static,
+            Build,
+            Unit,
+            Integration,
+            Regression,
+            Runtime,
+            Benchmark,
+        ];
+        let states = [Passed, Failed, Blocked, Inconclusive, Stale];
+        assert_eq!(
+            contract["check_kinds"],
+            serde_json::to_value(kinds).unwrap()
+        );
+        assert_eq!(
+            contract["check_scopes"],
+            serde_json::to_value([Scope::Affected, Scope::Full]).unwrap()
+        );
+        assert_eq!(
+            contract["result_states"],
+            serde_json::to_value(states).unwrap()
+        );
     }
 }
