@@ -2,25 +2,33 @@
 //! main model starts one when the user asks for such work; the core keeps it, so
 //! that it outlives /reload and moves with a handoff, and holds it to fixed rules.
 //! It is met by the caller's check (a command's exit code, the commit's CI) or by
-//! criteria the model ticks with evidence, never by a model's word alone.
+//! criteria the model ticks, each backed by a command of the session or by CI that
+//! passed; a criterion it only claims does not count.
 use crate::{
-    billing,
+    billing, github,
     provider::{self, ModelInfo},
     runs::{Manager, PARK_LIMIT},
     scrub,
-    types::{Failure, Result, RunStatus},
+    types::{Action, Failure, Result, RunStatus},
 };
 use serde::{Deserialize, Serialize};
+use std::{path::Path, sync::Mutex, time::Duration};
 
 /// Turns when none are named, and the most a goal gets.
 pub const TURNS: u32 = 20;
 const MAX_TURNS: u32 = 50;
 /// Continuations in a row without a tool call that stop a goal.
 const IDLE: u32 = 3;
-/// Checks in a row that failed the same way and stop a goal.
-const SAME: u32 = 5;
+/// Failed checks in a row, all ending the same way, that stop a goal.
+const SAME_FAILS: u32 = 6;
 const CHECKS: usize = 10;
 const MAX_TEXT: usize = 4000;
+/// The least a usage limit pauses a goal, by how many limits in a row met it.
+const BACKOFF: [i64; 4] = [60, 300, 900, 3600];
+/// A goal file nobody touched for this long belongs to a session that is gone.
+const STALE: Duration = Duration::from_secs(30 * 86400);
+/// Goal changes, one at a time: a user's pause must not be lost to a settle.
+static ONE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,7 +44,8 @@ pub struct Item {
     pub text: String,
     pub done: bool,
     pub evidence: Option<String>,
-    /// The evidence is a run that succeeded; otherwise it is only claimed.
+    /// The evidence is a command of the session that exited 0 after the start, or
+    /// passed CI; otherwise it is only claimed.
     pub verified: bool,
 }
 
@@ -55,7 +64,7 @@ pub struct Goal {
     pub check: Option<String>,
     /// Passed checks of the commit checked out meet it.
     pub ci: bool,
-    /// Criteria the model ticks with evidence; all ticked meets it.
+    /// Criteria the model ticks with evidence; all verified meets it.
     pub items: Vec<Item>,
     /// When the model is to stop and report instead.
     pub stop_when: Option<String>,
@@ -74,8 +83,11 @@ pub struct Goal {
     pub max_workers: Option<u32>,
     /// Continuations in a row that called no tool.
     pub idle: u32,
-    /// Failed checks in a row that ended the same way.
+    /// Failed checks in a row that ended as the one before.
     pub same: u32,
+    /// Usage limits in a row that paused it; each pauses it longer.
+    #[serde(default)]
+    pub limits: u32,
     #[serde(default)]
     signature: String,
     /// The last checks, oldest first.
@@ -100,6 +112,12 @@ pub enum Op {
         tokens: Option<u64>,
         hours: Option<f64>,
         workers: Option<u32>,
+        /// The user approved `check`, which runs after every turn.
+        #[serde(default)]
+        approved: bool,
+        /// The user asked in a new message, so a paused or stopped goal may go.
+        #[serde(default)]
+        replace: bool,
     },
     /// `limit`: a plan ran out, so it goes on at `until`, or at the reset of the
     /// plan of `main_provider` as the core last read it.
@@ -117,16 +135,16 @@ pub enum Op {
         model: bool,
     },
     /// Ends it, not met.
-    Stop {
-        reason: String,
+    Stop { reason: String },
+    /// `model`: the model asks, which a paused or stopped goal refuses.
+    Clear {
+        #[serde(default)]
+        model: bool,
     },
-    Clear,
     /// A handoff: the goal goes on in the session `to`.
-    Move {
-        to: String,
-    },
+    Move { to: String },
     /// Progress in the model's words, and or a criterion, counted from 1, ticked
-    /// with evidence; `run` is evidence that can be checked.
+    /// with evidence; `run` (a command's id, or `ci`) is evidence that is checked.
     Update {
         progress: Option<String>,
         item: Option<usize>,
@@ -168,16 +186,20 @@ pub enum Next {
     Stopped,
 }
 
-pub fn get(manager: &Manager, session: &str) -> Option<Goal> {
-    let text = manager.store.recall("goal", &[session])?;
-    serde_json::from_str(&text).ok()
+/// The goal of `session`; an error if its file cannot be read.
+pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
+    let Some(text) = manager.store.recall("goal", &[session]) else {
+        return Ok(None);
+    };
+    let goal = serde_json::from_str(&text)
+        .map_err(|e| Failure::invalid(format!("the goal of this session cannot be read: {e}")))?;
+    Ok(Some(goal))
 }
 
 /// How many agents the active goal of `session` lets run at once, if it says.
 pub fn workers(manager: &Manager, session: &str) -> Option<u32> {
-    get(manager, session)
-        .filter(|g| g.state == State::Active)?
-        .max_workers
+    let goal = get(manager, session).ok().flatten();
+    goal.filter(|g| g.state == State::Active)?.max_workers
 }
 
 fn put(manager: &Manager, session: &str, goal: Option<&Goal>) -> Result<()> {
@@ -187,6 +209,24 @@ fn put(manager: &Manager, session: &str, goal: Option<&Goal>) -> Result<()> {
             manager.store.remember("goal", &[session], &text)
         }
         None => manager.store.forget("goal", &[session]),
+    }
+}
+
+/// Removes goal files that nobody touched for [`STALE`].
+fn prune(manager: &Manager) {
+    let Ok(all) = std::fs::read_dir(manager.store.cache()) else {
+        return;
+    };
+    for entry in all.filter_map(|e| e.ok()) {
+        let old = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok()?.elapsed().ok());
+        if entry.file_name().to_string_lossy().starts_with("goal-")
+            && old.is_some_and(|o| o > STALE)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -201,6 +241,41 @@ fn text(what: &str, value: &str) -> Result<String> {
 }
 
 pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
+    // CI is read before the lock, which no wait may hold.
+    let ci = match &request.op {
+        Op::Update { run: Some(run), .. } if run == "ci" => {
+            Some(ci_passed(manager, &request.session).await)
+        }
+        _ => None,
+    };
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    apply(manager, request, ci)
+}
+
+/// Whether the checks of the commit checked out where the goal works passed.
+async fn ci_passed(manager: &Manager, session: &str) -> std::result::Result<String, String> {
+    let goal = get(manager, session)
+        .ok()
+        .flatten()
+        .ok_or("this session has no goal")?;
+    let here = github::here(Path::new(&goal.cwd)).await.ok().flatten();
+    let here = here.ok_or("no GitHub repository here")?;
+    let reading = github::status(&manager.store, &here, true)
+        .await
+        .map_err(|e| e.to_string())?;
+    let hosted = reading.value.ok_or("GitHub could not be read")?;
+    match (hosted.pushed_at, hosted.checks.state) {
+        (Some(_), github::CheckState::Passed) => Ok(hosted.commit.chars().take(12).collect()),
+        (None, _) => Err("this commit is not on GitHub yet".into()),
+        (_, state) => Err(format!("CI of this commit is {state:?}").to_lowercase()),
+    }
+}
+
+fn apply(
+    manager: &Manager,
+    request: Request,
+    ci: Option<std::result::Result<String, String>>,
+) -> Result<(Option<Goal>, Next)> {
     let session = request.session.as_str();
     let found = get(manager, session);
     let none = || Failure::invalid("this session has no goal");
@@ -217,15 +292,31 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
             tokens,
             hours,
             workers,
+            approved,
+            replace,
         } => {
-            if found.as_ref().is_some_and(|g| g.state == State::Active) {
-                return Err(Failure::invalid(
-                    "a goal is active already; clear it first if the user wants another",
-                ));
+            match found?.map(|g| g.state) {
+                Some(State::Active) => {
+                    return Err(Failure::invalid(
+                        "a goal is active already; it ends when it is met or stopped",
+                    ));
+                }
+                Some(State::Paused | State::Stopped) if !replace => {
+                    return Err(Failure::invalid(
+                        "this session has a paused or stopped goal: the user resumes or ends it in \
+                         the Agent Hub (/oms), and a new goal replaces it only when they ask in a new message",
+                    ));
+                }
+                _ => {}
             }
             let check = check.map(|c| text("check", &c)).transpose()?;
             if check.is_some() && ci {
                 return Err(Failure::invalid("give a check command or ci, not both"));
+            }
+            if check.is_some() && !approved {
+                return Err(Failure::invalid(
+                    "a check command runs only once the user approved it",
+                ));
             }
             let items = criteria.iter().take(20).map(|c| text("a criterion", c));
             let items = items
@@ -248,6 +339,7 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
                 Some(_) => return Err(Failure::invalid("hours must be above 0, at most 168")),
                 None => None,
             };
+            prune(manager);
             Some(Goal {
                 objective: text("objective", &objective)?,
                 check,
@@ -266,6 +358,7 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
                 max_workers: workers.filter(|w| *w > 0),
                 idle: 0,
                 same: 0,
+                limits: 0,
                 signature: String::new(),
                 checks: Vec::new(),
                 progress: None,
@@ -278,17 +371,24 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
             until,
             main_provider,
         } => {
-            let mut goal = found.ok_or_else(none)?;
+            let mut goal = found?.ok_or_else(none)?;
             if matches!(goal.state, State::Met | State::Stopped) {
                 return Ok((Some(goal), next));
             }
             let mut reason = scrub::head(&scrub::redact(&reason), 300).to_string();
+            let now = crate::now();
             let until = match (limit, until) {
                 (false, _) => None,
                 (true, Some(at)) => Some(at),
                 (true, None) => main_provider.as_deref().and_then(|p| reset_of(manager, p)),
             };
-            goal.until = until.filter(|at| at - crate::now() <= PARK_LIMIT);
+            if limit {
+                // Each limit in a row waits longer, so a reset that is not one cannot spin.
+                goal.limits += 1;
+            }
+            let floor = BACKOFF[(goal.limits.max(1) as usize - 1).min(BACKOFF.len() - 1)];
+            let until = until.map(|at| at.max(now + floor));
+            goal.until = until.filter(|at| at - now <= PARK_LIMIT);
             if limit && goal.until.is_none() {
                 let hours = PARK_LIMIT / 3600;
                 reason.push_str(&match until {
@@ -310,7 +410,7 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
             Some(goal)
         }
         Op::Resume { model } => {
-            let mut goal = found.ok_or_else(none)?;
+            let mut goal = found?.ok_or_else(none)?;
             let reset =
                 goal.state == State::Paused && goal.until.is_some_and(|at| at <= crate::now());
             if model && !reset {
@@ -332,16 +432,28 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
             Some(goal)
         }
         Op::Stop { reason } => {
-            let mut goal = found.ok_or_else(none)?;
+            let mut goal = found?.ok_or_else(none)?;
             if goal.state != State::Met {
                 goal.state = State::Stopped;
                 goal.reason = Some(text("reason", &reason)?);
             }
             Some(goal)
         }
-        Op::Clear => None,
+        Op::Clear { model } => {
+            // The user can clear even a file that cannot be read.
+            let state = found.ok().flatten().map(|g| g.state);
+            if model && matches!(state, Some(State::Paused | State::Stopped)) {
+                return Err(Failure::invalid(
+                    "only the user ends a paused or stopped goal, in the Agent Hub (/oms)",
+                ));
+            }
+            None
+        }
         Op::Move { to } => {
-            let goal = found.ok_or_else(none)?;
+            let goal = found?.ok_or_else(none)?;
+            if get(manager, &to)?.is_some() {
+                return Err(Failure::invalid(format!("session {to} has a goal already")));
+            }
             put(manager, &to, Some(&goal))?;
             put(manager, session, None)?;
             return Ok((Some(goal), next));
@@ -352,12 +464,12 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
             evidence,
             run,
         } => {
-            let mut goal = found.ok_or_else(none)?;
+            let mut goal = found?.ok_or_else(none)?;
             if let Some(progress) = progress {
                 goal.progress = Some(text("progress", &progress)?);
             }
             if let Some(item) = item {
-                tick(manager, &mut goal, item, evidence, run)?;
+                tick(manager, session, &mut goal, item, evidence, run, ci)?;
             }
             Some(goal)
         }
@@ -369,10 +481,11 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
             said,
             signature,
         } => {
-            let mut goal = match found {
+            let mut goal = match found? {
                 Some(goal) if goal.state == State::Active => goal,
                 other => return Ok((other, next)),
             };
+            goal.limits = 0;
             let passed = met || goal.check.is_none() && !goal.ci;
             if goal.check.is_some() || goal.ci {
                 goal.same = match !met && signature == goal.signature {
@@ -397,12 +510,16 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
     Ok((goal, next))
 }
 
+/// Ticks a criterion. Only a command of this session that exited 0 after the start
+/// (`run`), or CI that passed (`run` is `ci`), verifies it; words alone claim it.
 fn tick(
     manager: &Manager,
+    session: &str,
     goal: &mut Goal,
     item: usize,
     evidence: Option<String>,
     run: Option<String>,
+    ci: Option<std::result::Result<String, String>>,
 ) -> Result<()> {
     let count = goal.items.len();
     let started = goal.started_at;
@@ -413,18 +530,29 @@ fn tick(
         }));
     };
     let mut evidence = text("evidence", evidence.as_deref().unwrap_or_default())?;
-    if let Some(id) = &run {
-        let r = manager.get(id)?;
-        let good = r.status == RunStatus::Succeeded
-            && r.exit_code.is_none_or(|c| c == 0)
-            && r.finished_at.is_some_and(|at| at >= started);
-        if !good {
-            let how = format!("{:?}", r.status).to_lowercase();
-            return Err(Failure::invalid(format!(
-                "run {id} did not succeed after the goal was started ({how}); nothing was ticked"
-            )));
+    match (run.as_deref(), ci) {
+        (None, _) => {}
+        (Some(_), Some(passed)) => {
+            let commit = passed.map_err(|why| {
+                Failure::invalid(format!("CI does not verify it: {why}; nothing was ticked"))
+            })?;
+            evidence = format!("{evidence} (CI passed on {commit})");
         }
-        evidence = format!("{evidence} (run {id})");
+        (Some(id), None) => {
+            let r = manager.get(id)?;
+            let good = r.action == Action::Job
+                && r.session.as_deref() == Some(session)
+                && r.status == RunStatus::Succeeded
+                && r.exit_code == Some(0)
+                && r.finished_at.is_some_and(|at| at >= started);
+            if !good {
+                return Err(Failure::invalid(format!(
+                    "run {id} is no command of this session that exited 0 after the goal was set; \
+                     nothing was ticked"
+                )));
+            }
+            evidence = format!("{evidence} (run {id})");
+        }
     }
     (entry.done, entry.evidence, entry.verified) = (true, Some(evidence), run.is_some());
     Ok(())
@@ -435,10 +563,10 @@ fn settle(goal: &mut Goal, tools: u32, tokens: u64, continued: bool, met: bool, 
     goal.turns += 1;
     goal.tokens += tokens;
     let listed = !goal.items.is_empty();
-    let ticked = goal.items.iter().all(|i| i.done);
-    // Criteria alone need every tick; with a check, the check decides.
+    let verified = goal.items.iter().all(|i| i.done && i.verified);
+    // Criteria alone need every one verified; with a check, the check decides.
     let checked = goal.check.is_some() || goal.ci;
-    if met || (!checked && listed && ticked) {
+    if met || (!checked && listed && verified) {
         goal.state = State::Met;
         return Next::Met;
     }
@@ -449,8 +577,8 @@ fn settle(goal: &mut Goal, tools: u32, tokens: u64, continued: bool, met: bool, 
     let (stop, next) = if goal.idle >= IDLE {
         let why = format!("{IDLE} continuations in a row called no tool");
         (why, Next::Stopped)
-    } else if goal.same >= SAME {
-        let why = format!("the check failed the same way {} times in a row", SAME + 1);
+    } else if goal.same + 1 >= SAME_FAILS {
+        let why = format!("the check failed the same way {SAME_FAILS} times in a row");
         (why, Next::Stopped)
     } else if goal.turns >= goal.max_turns {
         (format!("{} turns", goal.max_turns), Next::Capped)
@@ -466,8 +594,8 @@ fn settle(goal: &mut Goal, tools: u32, tokens: u64, continued: bool, met: bool, 
     next
 }
 
-/// When the plan behind Pi's own model resets, as far as an account of the same
-/// vendor tells; Pi's login need not be one of them.
+/// When the plan behind Pi's own model resets, if one account of the same vendor
+/// tells, which is then the one it ran on; Pi's login need not be one of them.
 fn reset_of(manager: &Manager, main_provider: &str) -> Option<i64> {
     let vendor = provider::vendor(main_provider)?;
     let any = ModelInfo::named("");
@@ -475,9 +603,14 @@ fn reset_of(manager: &Manager, main_provider: &str) -> Option<i64> {
         .ids()
         .into_iter()
         .filter_map(|id| manager.kept_status(id));
-    let same = statuses.filter(|s| provider::vendor(&s.provider) == Some(vendor));
-    same.filter_map(|s| billing::resets(&manager.cfg, &s, &any))
-        .min()
+    let same: Vec<_> = statuses
+        .filter(|s| provider::vendor(&s.provider) == Some(vendor))
+        .collect();
+    let [only] = same.as_slice() else {
+        return None;
+    };
+    // A window that ended already says nothing of the next reset.
+    billing::resets(&manager.cfg, only, &any).filter(|at| *at > crate::now())
 }
 
 #[cfg(test)]
@@ -509,6 +642,7 @@ mod tests {
             max_workers: None,
             idle: 0,
             same: 0,
+            limits: 0,
             signature: String::new(),
             checks: Vec::new(),
             progress: None,
@@ -547,7 +681,7 @@ mod tests {
         assert_eq!(settle(&mut g, 0, 0, true, false, 0), Next::Stopped);
 
         let mut g = goal(0);
-        (g.max_turns, g.same) = (10, SAME);
+        (g.max_turns, g.same) = (10, SAME_FAILS - 1);
         assert_eq!(settle(&mut g, 1, 0, true, false, 0), Next::Stopped);
         assert_eq!(
             g.reason.as_deref(),
@@ -558,9 +692,15 @@ mod tests {
         let mut g = goal(0);
         g.max_turns = 1;
         assert_eq!(settle(&mut g, 0, 0, true, true, 0), Next::Met);
-        // Criteria alone: all ticked meets it; with a check, the check decides.
+        // Criteria alone: all verified meets it, claimed ones do not; with a check,
+        // the check decides.
         let mut g = goal(2);
+        g.max_turns = 10;
         g.items.iter_mut().for_each(|i| i.done = true);
+        g.check = None;
+        assert_eq!(settle(&mut g, 1, 0, true, false, 0), Next::Continue);
+        g.items.iter_mut().for_each(|i| i.verified = true);
+        g.check = Some("true".into());
         assert_eq!(settle(&mut g, 1, 0, true, false, 0), Next::Continue);
         g.check = None;
         assert_eq!(settle(&mut g, 1, 0, true, false, 0), Next::Met);

@@ -173,19 +173,16 @@ pub fn plan(
     Ok(Plan { choices, excluded })
 }
 
-/// Used up, when every account that is here and logged in is; a run waits for that.
-/// Otherwise the first reason that is not a used-up plan.
+/// Used up, when every account that is here is; a run waits for that. Otherwise the
+/// first reason the user can act on, such as a login, before missing programs.
 fn spent_or_first(many: &[Excluded]) -> FailureKind {
-    use FailureKind::{AuthRequired, NotInstalled, QuotaExhausted};
+    use FailureKind::{NotInstalled, QuotaExhausted};
     let kinds = || many.iter().map(|e| e.reason.kind);
-    let spent = kinds().any(|k| k == QuotaExhausted)
-        && kinds().all(|k| matches!(k, QuotaExhausted | NotInstalled | AuthRequired));
-    match spent {
-        true => QuotaExhausted,
-        false => kinds()
-            .find(|k| *k != QuotaExhausted)
-            .unwrap_or(many[0].reason.kind),
+    let aside = |k: &FailureKind| matches!(k, QuotaExhausted | NotInstalled);
+    if kinds().any(|k| k == QuotaExhausted) && kinds().all(|k| aside(&k)) {
+        return QuotaExhausted;
     }
+    kinds().find(|k| !aside(k)).unwrap_or(many[0].reason.kind)
 }
 
 fn candidate(
@@ -578,6 +575,11 @@ mod tests {
         s[2].billing = Billing::Metered;
         let error = go(&want(Action::Ask), &s).unwrap_err();
         assert!(error.message.contains("agy (") && error.kind != FailureKind::QuotaExhausted);
+        // A login the user can give is the reason, not a reset to wait for.
+        s[2].billing = Billing::Subscription;
+        s[2].auth = Auth::Required;
+        let error = go(&want(Action::Ask), &s).unwrap_err();
+        assert_eq!(error.kind, FailureKind::AuthRequired);
 
         let mut cfg = Config::default();
         cfg.billing.on_quota_exhausted = OnExhausted::Stop;

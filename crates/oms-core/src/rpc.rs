@@ -561,7 +561,7 @@ impl Server {
             "history.undo" => json!(manager.revert(&parse(params)?).await?),
             "goal.get" => {
                 let p: Session = parse(params)?;
-                json!({"goal": goal::get(manager, &p.session)})
+                json!({"goal": goal::get(manager, &p.session)?})
             }
             "goal.update" => {
                 let (goal, next) = goal::update(manager, parse(params)?).await?;

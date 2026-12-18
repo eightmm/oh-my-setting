@@ -90,8 +90,14 @@ account it may use refuses as used up waits, as `waiting` with the activity `wai
 routed and admitted again from the start; a named provider stays named and it can
 be cancelled while it waits. A reset further than 24 h away, or none known, fails
 it as before, and the message says so. A new run waits the same way when that is the
-only refusal (accounts that are missing or logged out aside): it is queued instead
-of refused. Any other refusal, or one that offers to pay, fails at once.
+only refusal (accounts that are missing aside): it is queued instead of refused. An
+account that wants a login is a refusal the user can mend, so it fails at once, as
+does any other refusal, or one that offers to pay. A reset that is past, or less than
+5 s away, did not help and is not waited for; a run waits at most 3 times. After the
+wait only the plans that refused are read again. The request of a waiting run is kept
+in its directory: a core that ends meanwhile leaves the run `interrupted`, and the next
+one starts it anew as a run of its own (its route says which), without the consent to
+pay, if the reset is still within 24 h.
 
 A write run may carry `verify` (`agent.run`, `oms-v2 run --verify`; not offered to Pi's
 model until it can run), a command to check its copy with once the worker has succeeded. It runs code the worker wrote, so it runs only inside the OMS
@@ -279,34 +285,53 @@ turns with a checkable end, and clears it when the user drops it; there is no
 command for it. Setting one tells the user and puts it in the HUD. The user pauses
 or resumes it (`g`) and ends it (`e`, a second `e` confirms) in the Agent Hub;
 Escape pauses it too. The model may resume only a goal its plan's limit paused, and
-only once that plan has reset; every other pause is the user's to end. The core keeps
+only once that plan has reset; every other pause is the user's to end. The model
+neither clears a paused or stopped goal nor sets a new one over it (which would
+reset its limits), unless the user began this turn: a new message of theirs allows
+one such `set`. A check command runs after every turn outside the guards of a tool
+call, with the session's environment, so `set` shows it to the user first and the
+core takes it only as approved; where no question can be shown, as in print mode, a
+check command is refused and CI or criteria are left. The core keeps
 one goal per Pi session (`goal.update`), so it survives
 `/reload`, and a handoff moves it to the new session. It holds the objective, the
 check (a command, or CI) or criteria, one of which it needs, when to give up, the
 limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
 `agent.run` enforces for the session), the last 10 check results and the model's
 progress.
-A criterion ticked with a run that succeeded after the start is `verified`; words
-alone count as claimed. With a check, only the check meets the goal.
+A criterion ticked with a command of the same session (a background `bash`) that
+exited 0 after the start, or with `ci` while the commit's checks pass, is `verified`;
+a tick that names a command still running waits for it. Agents' answers and words
+alone count as claimed. Criteria alone meet the goal only when all are verified; one
+that is only claimed keeps it going to its limit, and the last message names it. With
+a check, only the check meets the goal. A goal file that cannot be read is an error,
+not no goal, and `set` refuses over it; the user can still clear it. Goal files left
+untouched for 30 days are removed when a goal is set. Changes to goals are made one at
+a time, so a pause in the Agent Hub is not lost to a turn's settling, and a handoff
+does not move a goal over one the new session has.
 
 `oms_goal` is on demand: `tool_search` finds it by "persistent" ("goal" would load
 `oms_handoff` too, whose brief has a goal), and while a goal is
 set or paused OMS declares it itself, so that every continuation can tick and report.
-Loaded it adds about 298 tokens to a request, also where Pi has no `tool_search` and it is declared from the start. Its check command runs only where OMS's background `bash` does.
+Loaded it adds about 315 tokens to a request, also where Pi has no `tool_search` and it is declared from the start. Its check command runs only where OMS's background `bash` does.
 
 When a turn has settled, and nothing is queued, no background work of the
 session is out and no handoff waits, the extension checks the goal: it runs the
 check command as a background command of OMS, which nobody is told of, or reads
-`github.status` for CI (a pending check waits on a timer, not a turn). A result
-that arrives after another turn began is dropped. The core then applies the
+`github.status` for CI (a pending check waits on a timer, not a turn, until the
+deadline). A result that arrives after another turn began is dropped, a turn is
+settled once even when it is asked for twice, and pausing, clearing, stopping or
+leaving the session cancels a check command that runs. The core then applies the
 rules in `goal.rs`: count the turn and its tokens; met; 3 continuations in a row
 without a tool call; the same failed check (its result and the end of its output,
 numbers aside) 6 times in a row; the turn, token or time limit. The extension goes on with a message
 the user sees (`goal: not met yet (cargo test: exit 1); continue toward: …`), which
-names the criteria left and warns of a coming stop. When the goal ends the model is
-asked once to report. A turn that ended in an error pauses the goal; for a usage
-limit until Pi's "try again in" time, or else the reset of the account whose vendor
-matches Pi's model, if that is known and within 24 h. That turn counts, so a plan
+names the criteria not verified and warns of a coming stop. When the goal ends the
+model is asked once to report. A turn that ended in an error pauses the goal; for a
+usage or rate limit until Pi's "try again in" time, or else the reset of the one OMS
+account whose vendor matches Pi's model, if there is one, its reset is ahead and within
+24 h; never sooner than a minute, and longer for each limit in a row (1, 5, 15, 60
+minutes). An error of billing or credit ends the goal with that error, since waiting
+does not mend it. That turn counts, so a plan
 that never resets as said cannot wake the goal forever; Pi's own retry that worked
 does not pause it. A timer resumes it while the session is open; a session that starts
 after that time says so, and the model may resume it when the user asks. An ended

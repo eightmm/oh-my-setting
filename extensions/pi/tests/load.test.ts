@@ -92,7 +92,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_739, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_750, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -110,16 +110,20 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	}
 });
 
-test("in the real Pi a goal the model starts goes on by itself until its criteria are ticked", async () => {
+test("in the real Pi a goal the model starts goes on by itself until a command verified its criteria", async () => {
 	const r = rig();
 	const goal = (args: object): Call => ["oms_goal", args];
-	const tick = (item: number): Call => goal({ action: "tick", item, evidence: `part ${item} done` });
+	const tick = (item: number, run: string): Call => goal({ action: "tick", item, evidence: `part ${item} done`, run });
 	const turns: Record<number, Call[]> = {
 		1: [["tool_search", { query: "persistent" }]],
 		2: [goal({ action: "set", objective: "two parts", criteria: ["part one", "part two"] })],
-		4: [tick(1), tick(2)],
+		4: [["bash", { command: "true", background: true }]],
 	};
-	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? `turn ${turn}`);
+	const { requests, close } = await model(r.home, (turn, request) => {
+		// The id of the command the model started, from what bash said.
+		const id = /Started in the background: (r\w+)/.exec(JSON.stringify(request.messages.at(-1)))?.[1];
+		return turn === 5 && id ? [tick(1, id), tick(2, id)] : (turns[turn] ?? `turn ${turn}`);
+	});
 	const session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
 	try {
 		session.send({ id: "1", type: "prompt", message: "do both parts, keep going until they are done" });
@@ -127,11 +131,12 @@ test("in the real Pi a goal the model starts goes on by itself until its criteri
 		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
 		const last = (request: Request) => JSON.stringify(request.messages.at(-1));
 		// The goal is declared as long as it runs, and goes on with a message of its own.
-		assert.match(last(requests[3] as Request), /goal: not met yet; continue toward: two parts\. Turn 2 of at most 20\. Criteria left: part one; part two/);
+		assert.match(last(requests[3] as Request), /goal: not met yet; continue toward: two parts\. Turn 2 of at most 20\. Criteria not verified: part one; part two/);
 		assert.ok(names(requests[3] as Request).includes("oms_goal"));
-		assert.match(last(requests[5] as Request), /goal met: two parts\. Tell the user what was done/);
+		assert.match(JSON.stringify(requests[6]?.messages), /\[x\] 2\. part two \(verified: part 2 done \(run r\w+\)\)/);
+		assert.match(last(requests[6] as Request), /goal met: two parts\. Tell the user what was done/);
 		await new Promise((resolve) => setTimeout(resolve, 500));
-		assert.equal(requests.length, 6, "nothing goes on after it was met");
+		assert.equal(requests.length, 7, "nothing goes on after it was met");
 	} finally {
 		await session.stop();
 		close();

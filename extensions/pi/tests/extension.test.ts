@@ -714,7 +714,7 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	const busy = await start("FAKE=gate again", "codex");
 	await until("it works", () => r.calls().length > calls);
 	const later = r.tool("oms_agents", { action: "ask", task: "and then?", id: busy });
-	const reset = Math.round(Date.now() / 1000) + 3;
+	const reset = Math.round(Date.now() / 1000) + 7;
 	const limits = { rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: reset }, credits: { hasCredits: false } } };
 	writeFileSync(join(r.home, "codex.limits"), JSON.stringify({ id: 3, result: limits }));
 	writeFileSync(join(r.home, "open"), "");
@@ -993,7 +993,16 @@ run("a goal the model started goes on after each turn until its check passes", a
 	// The check says something new each time; the same failure is still the same.
 	const check = "echo took $$ ms; grep -q done a.txt";
 	const start = { action: "set", objective: "a.txt says done", check, turns: 4 };
+	// It runs after every turn, so the user approves the command first; where nobody can, it is refused.
+	await assert.rejects(r.tool("oms_goal", start), /needs the user's approval, and no question can be shown here/);
+	const asked: string[] = [];
+	let yes = false;
+	r.ctx.hasUI = true;
+	r.ctx.ui.confirm = async (title: string, text: string) => (asked.push(`${title}\n${text}`), yes);
+	await assert.rejects(r.tool("oms_goal", start), /The user did not approve the check command/);
+	yes = true;
 	const started = await userTurn(r, "fix it until a.txt says done", start);
+	assert.deepEqual(asked, Array(2).fill(`Run this command after every turn of the goal?\n${check}`));
 	assert.match(started, /^goal: a\.txt says done\ncheck: echo took \$\$ ms; grep -q done a\.txt exits 0\nactive · turn 0\/4\nOMS checks it when this turn has ended and continues if it is not met\.$/);
 	assert.ok(r.notes.includes("Goal set: a.txt says done · turn 0/4 · active. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it."));
 	await until("the check", () => said().length === 1);
@@ -1025,6 +1034,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await r.emit("agent_settled", { aborted: true });
 	await until("the pause", () => r.notes.at(-1)?.startsWith("goal paused: the turn was stopped") === true);
 	await assert.rejects(r.tool("oms_goal", { action: "update", note: "go on" }), /only the user resumes this goal, in the Agent Hub/);
+	await assert.rejects(r.tool("oms_goal", { ...start, objective: "another" }), /paused or stopped goal/);
 	writeFileSync(join(r.repo, "a.txt"), "done\n");
 	await inHub(r, "g");
 	await until("the resume", () => said().at(-1)?.startsWith("goal: resumed") === true);
@@ -1045,29 +1055,66 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await r.emit("agent_settled", { aborted: false });
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	await assert.rejects(r.tool("oms_goal", { action: "status" }), /This session has no goal/);
+	// A check that hangs is cancelled when the user pauses the goal.
+	const hang = { action: "set", objective: "never", check: "touch ../began; sleep 2; touch ../ended" };
+	await userTurn(r, "wait for it", hang);
+	await until("the check", () => existsSync(join(r.home, "began")));
+	await inHub(r, "g");
+	await until("the pause", () => r.notes.at(-1)?.startsWith("goal paused: paused in the Agent Hub") === true);
+	await new Promise((resolve) => setTimeout(resolve, 2500));
+	assert.equal(existsSync(join(r.home, "ended")), false);
 });
 
-run("a goal with criteria takes ticks, a run makes one verified, and the model clears it when the user drops it", async (r) => {
+run("a goal with criteria is met only by ticks a command of the session verified, and the model clears it while it runs", async (r) => {
 	r.ctx.hasPendingMessages = () => false;
+	const said = () => r.messages.filter(({ message }) => message.customType === "oms-goal").map(({ message }) => message.content as string);
 	// Without OMS's background bash, as in print mode, no check command can run; without any check there is no goal.
 	await assert.rejects(r.tool("oms_goal", { action: "set", objective: "x", check: "true" }), /A check command needs OMS's background bash/);
 	await assert.rejects(r.tool("oms_goal", { action: "set", objective: "better" }), /a goal needs a check: a command, ci, or criteria/);
 	await r.tool("oms_goal", { action: "set", objective: "notes and a review", criteria: ["write the notes", "get a review"] });
 	assert.match(body(await r.tool("oms_goal", { action: "tick", item: 1, evidence: "notes.md" })), /\[~\] 1\. write the notes \(claimed: notes\.md\)\n {2}\[ \] 2\. get a review\n/);
 	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 2 }), /Give item and the evidence/);
+	// An agent's answer is no command that passed; a background command of this session that exited 0 is.
 	const { details } = await r.tool("oms_agents", { action: "review", task: "look" });
-	const ticked = body(await r.tool("oms_goal", { action: "tick", item: 2, evidence: "reviewed", run: details.run.id, note: "both done" }));
-	assert.match(ticked, new RegExp(`\\[x\\] 2\\. get a review \\(verified: reviewed \\(run ${details.run.id}\\)\\)[^]*\\nprogress: both done\\n`));
+	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 2, evidence: "reviewed", run: details.run.id }), /no command of this session that exited 0/);
+	r.ctx.mode = "rpc";
+	await r.emit("resources_discover", {});
+	const started = body(await r.tool("bash", { command: "touch ../reviewed", background: true }));
+	const id = /Started in the background: (r\w+)/.exec(started)?.[1] ?? "";
+	await until("the command", () => existsSync(join(r.home, "reviewed")));
+	let ticked = "";
+	for (let n = 0; !ticked; n++) {
+		ticked = await r.tool("oms_goal", { action: "tick", item: 2, evidence: "reviewed", run: id, note: "both done" }).then(body, (e: Error) => {
+			if (n > 100) throw e;
+			return new Promise<string>((done) => setTimeout(() => done(""), 50));
+		});
+	}
+	assert.match(ticked, new RegExp(`\\[x\\] 2\\. get a review \\(verified: reviewed \\(run ${id}\\)\\)[^]*\\nprogress: both done\\n`));
+	// What is only claimed meets nothing.
 	r.ctx.isIdle = () => true;
 	await goalTurn(r, 1);
-	await until("the end", () => r.messages.length === 1);
-	assert.equal(r.messages[0]?.message.content, "goal met: notes and a review. Tell the user what was done and how it was verified.");
-	// Another one, which the user drops.
-	await r.tool("oms_goal", { action: "set", objective: "more", criteria: ["a"] });
+	await until("the next turn", () => said().length === 1);
+	assert.match(said()[0] ?? "", /^goal: not met yet; continue toward: notes and a review\. Turn 2 of at most 20\. Criteria not verified: write the notes; tick each with oms_goal and the id of a command that shows it\.$/);
+	await r.tool("oms_goal", { action: "tick", item: 1, evidence: "notes.md exists", run: id });
+	await goalTurn(r, 1);
+	await until("the end", () => said().length === 2);
+	assert.equal(said()[1], "goal met: notes and a review. Tell the user what was done and how it was verified.");
+	// At its limit the report names what was only claimed.
+	await r.tool("oms_goal", { action: "set", objective: "more", criteria: ["a"], turns: 1 });
+	await r.tool("oms_goal", { action: "tick", item: 1, evidence: "done, trust me" });
+	await goalTurn(r, 1);
+	await until("the limit", () => said().length === 3);
+	assert.match(said()[2] ?? "", /^goal stopped after 1 turns, not met\. Only claimed, not verified: a\. Tell the user/);
+	// What has ended is the user's: the model neither clears nor replaces it on its own.
+	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /only the user ends a paused or stopped goal/);
+	await assert.rejects(r.tool("oms_goal", { action: "set", objective: "x", criteria: ["y"] }), /only when they ask in a new message/);
+	// The user's new message may.
+	await r.emit("before_agent_start", { prompt: "something else", messageType: "user" });
+	await r.tool("oms_goal", { action: "set", objective: "other", criteria: ["b"] });
 	assert.equal(body(await r.tool("oms_goal", { action: "clear" })), "The goal is cleared.");
 	await goalTurn(r, 1);
 	await new Promise((resolve) => setTimeout(resolve, 200));
-	assert.equal(r.messages.length, 1);
+	assert.equal(said().length, 3);
 });
 
 run("a CI goal reads the checks of the commit here and waits on them without a turn", async (r) => {
@@ -1079,6 +1126,10 @@ run("a CI goal reads the checks of the commit here and waits on them without a t
 	await goalTurn(r, 1);
 	await until("the check", () => r.messages.length === 1);
 	assert.match(r.messages[0]?.message.content, /^goal: not met yet \(CI failed: test\); continue toward: green CI\./);
+	// A turn that is settled twice, as after a background command's end, goes on once.
+	await r.emit("agent_settled", { aborted: false });
+	await new Promise((resolve) => setTimeout(resolve, 300));
+	assert.equal(r.messages.length, 1);
 	answer("SUCCESS");
 	await goalTurn(r, 1);
 	await until("the end", () => r.messages.length === 2);

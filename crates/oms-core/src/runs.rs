@@ -52,6 +52,8 @@ const ACK_WAIT: Duration = Duration::from_secs(1);
 const LOOKS: usize = 16;
 /// The longest a refused run, or a paused goal, waits for its plan to reset.
 pub const PARK_LIMIT: i64 = 24 * 3600;
+/// How often one run waits for a reset before it fails with the refusal.
+const PARKS: u32 = 3;
 /// Why a write run's `verify` command does not run yet.
 pub const NO_SANDBOX: &str = "needs the OMS sandbox (bubblewrap ≥0.5); not available here";
 
@@ -232,7 +234,7 @@ impl Manager {
         Ok((count, tokio::spawn(work)))
     }
 
-    async fn settle_orphans(&self, orphans: &[RunRecord]) -> Result<()> {
+    async fn settle_orphans(self: &Arc<Self>, orphans: &[RunRecord]) -> Result<()> {
         for stale in orphans {
             // Its owner may have finished it between the listing and its exit.
             let Ok(mut run) = self.store.load(&stale.id) else {
@@ -261,10 +263,15 @@ impl Manager {
             }
             run.enter(RunStatus::Interrupted);
             run.finished_at = Some(crate::now());
-            run.error = Some(Failure::new(
-                FailureKind::Interrupted,
-                "the process that ran this worker ended before it finished",
-            ));
+            let mut why = "the process that ran this worker ended before it finished".to_string();
+            if let Some(at) = run.resume_at.take() {
+                why = "the process that held it ended while it waited for its plan to reset".into();
+                if let Some(next) = self.repark(&run.id, at).await {
+                    run.route
+                        .push(format!("it waits on for the reset as {next}"));
+                }
+            }
+            run.error = Some(Failure::new(FailureKind::Interrupted, why));
             if run.action == Action::Job {
                 self.conclude(&mut run);
             } else if run.summary.is_empty() {
@@ -279,6 +286,19 @@ impl Manager {
         }
         self.store.prune(self.cfg.limits.keep_runs);
         Ok(())
+    }
+
+    /// Starts a run that waited for a reset when its core ended once more, as it was
+    /// asked, if that reset is still within [`PARK_LIMIT`]; returns the new id. It
+    /// carries no consent to pay, which belonged to its first start.
+    async fn repark(self: &Arc<Self>, id: &str, at: i64) -> Option<String> {
+        if at - crate::now() > PARK_LIMIT {
+            return None;
+        }
+        let text = std::fs::read_to_string(self.store.dir(id).join("request.json")).ok()?;
+        let mut req: RunRequest = serde_json::from_str(&text).ok()?;
+        (req.paid, req.standing) = (None, None);
+        Some(self.start(req).await.ok()?.run.id)
     }
 
     /// Every login by its id, the CLIs' own ones first.
@@ -546,8 +566,9 @@ impl Manager {
     }
 
     /// When the first used-up plan among the logins of a request resets, as the
-    /// last readings say; they are read anew after it.
-    async fn reset(&self, req: &RunRequest) -> Option<i64> {
+    /// last readings say. `reread`, after that reset: those plans are read anew,
+    /// and only those.
+    async fn reset(&self, req: &RunRequest, reread: bool) -> Option<i64> {
         let wanted = self.wanted(req).ok()?;
         let statuses = self.statuses(&wanted, false).await;
         let model = |s: &Status| {
@@ -555,13 +576,16 @@ impl Manager {
             let found = s.models.iter().find(|m| m.id == named);
             found.cloned().unwrap_or_else(|| ModelInfo::named(named))
         };
-        let at = statuses
-            .iter()
-            .filter_map(|s| billing::resets(&self.cfg, s, &model(s)))
-            .min();
-        for (_, cached) in wanted.iter().filter_map(|id| self.login(id)) {
-            if let Some(status) = &mut *cached.lock().await {
-                status.checked_at = 0;
+        let mut at = None;
+        for status in &statuses {
+            let Some(reset) = billing::resets(&self.cfg, status, &model(status)) else {
+                continue;
+            };
+            at = Some(at.map_or(reset, |at: i64| at.min(reset)));
+            if let Some((_, cached)) = self.login(&status.id).filter(|_| reread)
+                && let Some(kept) = &mut *cached.lock().await
+            {
+                kept.checked_at = 0;
             }
         }
         at
@@ -573,8 +597,11 @@ impl Manager {
         if refused.kind != FailureKind::QuotaExhausted {
             return None;
         }
-        // The readings first; else what the provider said when it refused.
-        let at = self.reset(req).await.or(refused.resets_at)?;
+        // The readings first; else what the provider said when it refused. A reset
+        // that is past or due now did not help, so waiting for it would not either.
+        let ahead = |at: &i64| *at > crate::now() + 5;
+        let at =
+            (self.reset(req, false).await.filter(ahead)).or(refused.resets_at.filter(ahead))?;
         if at - since > PARK_LIMIT {
             let hours = PARK_LIMIT / 3600;
             refused.message.push_str(&format!(
@@ -593,13 +620,24 @@ impl Manager {
         id: &str,
         req: &RunRequest,
         refused: &mut Failure,
-        first: &mut Option<i64>,
+        parked: &mut Option<(i64, u32)>,
         cancelled: &mut watch::Receiver<bool>,
     ) -> std::result::Result<bool, ()> {
-        let since = *first.get_or_insert_with(crate::now);
-        let Some(at) = self.resumes(req, refused, since).await else {
+        let (since, times) = parked.get_or_insert((crate::now(), 0));
+        let Some(at) = self.resumes(req, refused, *since).await else {
             return Ok(false);
         };
+        if *times >= PARKS {
+            refused
+                .message
+                .push_str(&format!("; it waited for a reset {PARKS} times already"));
+            return Ok(false);
+        }
+        *times += 1;
+        // A core that ends meanwhile starts it again from this.
+        if let Ok(text) = serde_json::to_string(req) {
+            let _ = self.store.put(id, "request.json", &text);
+        }
         let activity = "waiting for reset".to_string();
         let parked = self.update(id, |run| {
             run.enter(RunStatus::Waiting);
@@ -639,6 +677,10 @@ impl Manager {
         });
         if let Some(run) = woken {
             let _ = self.store.save(&run);
+        }
+        let _ = std::fs::remove_file(self.store.dir(id).join("request.json"));
+        if woke.is_ok() {
+            self.reset(req, true).await;
         }
         woke
     }
@@ -1087,6 +1129,15 @@ impl Manager {
                     if let Some(Err(mut e)) = admitted {
                         if at + 1 == total || stay && e.kind == FailureKind::QuotaExhausted {
                             drop((_slots, permit));
+                            // A login the user can give helps sooner than a reset.
+                            let login = plan
+                                .excluded
+                                .iter()
+                                .find(|x| x.reason.kind == FailureKind::AuthRequired);
+                            if let Some(login) = login {
+                                e.message.push_str(&format!("; {}", login.reason.message));
+                                return finish(snapshot(), RunStatus::Failed, Some(e));
+                            }
                             return match self
                                 .park(id, &req, &mut e, &mut parked, &mut cancelled)
                                 .await

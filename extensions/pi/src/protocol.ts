@@ -112,6 +112,7 @@ export interface Goal {
 	max_workers: number | null;
 	idle: number;
 	same: number;
+	limits: number;
 	checks: { at: number; said: string; passed: boolean }[];
 	progress: string | null;
 	started_at: number;
@@ -130,10 +131,14 @@ export type GoalOp =
 			tokens?: number;
 			hours?: number;
 			workers?: number;
+			/** The user approved `check`. */
+			approved?: boolean;
+			/** The user asked in this turn, so a paused or stopped goal may be replaced. */
+			replace?: boolean;
 	  }
 	| { op: "pause"; reason: string; limit?: boolean; until?: number; main_provider?: string }
 	| { op: "resume"; model?: boolean }
-	| { op: "clear" }
+	| { op: "clear"; model?: boolean }
 	| { op: "stop"; reason: string }
 	| { op: "move"; to: string }
 	| { op: "update"; progress?: string; item?: number; evidence?: string; run?: string }
