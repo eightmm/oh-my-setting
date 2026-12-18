@@ -1,7 +1,7 @@
 {
   "protocol_version": 5,
   "methods": {
-    "initialize": ["bash", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
+    "initialize": ["bash", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["providers"],
     "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],
@@ -30,10 +30,13 @@
     "history.record": ["entry", "files", "tree"],
     "history.show": ["files", "left_out", "text", "total"],
     "history.undo": ["already", "conflicts", "entry", "files", "left_out", "new_modes", "total"],
+    "goal.get": ["goal"],
+    "goal.update": ["goal", "next"],
     "memory.recall": ["entries", "text"],
     "memory.save": ["entry", "known"],
     "memory.forget": ["entry"],
     "bench.recent": ["text"],
+    "verify.discover": ["checks", "skipped", "text"],
     "schedule.set": ["needs_approval", "schedule"],
     "schedule.list": ["schedules", "timer"],
     "schedule.history": ["fires"],
@@ -41,7 +44,7 @@
   },
   "notifications": {
     "agent.started": ["run"],
-    "agent.progress": ["activity", "id", "seq", "status"],
+    "agent.progress": ["activity", "id", "resume_at", "seq", "status"],
     "agent.finished": ["run"],
     "schedule.fired": ["earlier", "fire", "schedule"]
   },
@@ -95,11 +98,16 @@
   "memory_scopes": ["user", "machine", "project", "task", "experiment"],
   "memory_kinds": ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"],
   "memory_sources": ["explicit_user_instruction", "user_confirmed", "inferred"],
+  "verify_check": ["command", "declared", "dir", "kind", "last", "last_seconds", "scope", "sources"],
+  "verify_result": ["command", "commit", "cwd", "environment", "exit_code", "finished_at", "log", "machine", "run", "started_at", "state", "summary", "tree"],
+  "check_kinds": ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"],
+  "check_scopes": ["affected", "full"],
+  "result_states": ["passed", "failed", "blocked", "inconclusive", "stale"],
   "schedule": [
     "approved", "created_at", "cwd", "do", "ended_at", "fires", "history", "id", "max_fires", "next_due",
-    "pending", "schema", "session", "state", "text", "until", "wait_until", "waits", "when", "why"
+    "pending", "schema", "session", "state", "text", "until", "when", "why"
   ],
   "schedule_fire": ["at", "due", "late_secs", "note", "outcome", "run", "status"],
   "schedule_states": ["active", "paused", "done", "cancelled", "expired", "failed"],
-  "schedule_outcomes": ["reminded", "starting", "started", "ended", "skipped", "waiting", "refused", "not_needed", "lost"]
+  "schedule_outcomes": ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"]
 }

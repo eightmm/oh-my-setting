@@ -137,6 +137,8 @@ fn every_method_and_notification_keeps_its_contract() {
         ("history.list", json!({"cwd": cwd})),
         ("history.show", change.clone()),
         ("history.undo", change),
+        ("goal.get", json!({"session": "s1"})),
+        ("goal.update", json!({"session": "s1", "op": "clear"})),
         ("memory.recall", json!({"cwd": cwd})),
         ("memory.forget", note),
         ("bench.recent", json!({"cwd": cwd})),
@@ -168,10 +170,56 @@ fn every_method_and_notification_keeps_its_contract() {
             assert_eq!(keys(fire), names(&contract["schedule_fire"]));
         }
     }
+    // A check the project names, and its last result: passed on these files, stale on others.
+    fs::write(rig.repo.join("Makefile"), "check:\n\texit 0\n").unwrap();
     let job = json!({"command": "true", "cwd": cwd, "env": {}});
     let job = c.call("job.start", job).unwrap();
     assert_eq!(keys(&job), names(&contract["methods"]["job.start"]));
     assert_eq!(keys(&job["run"]), names(&contract["run"]));
+    let job = json!({"command": "make check", "cwd": cwd, "env": {}, "record_workspace": true});
+    let job = c.call("job.start", job).unwrap();
+    let ended = c.wait(job["run"]["id"].as_str().unwrap());
+    assert_eq!(ended["status"], "succeeded", "{ended}");
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    assert_eq!(keys(&found), names(&contract["methods"]["verify.discover"]));
+    let check = &found["checks"][0];
+    assert_eq!(keys(check), names(&contract["verify_check"]));
+    assert_eq!(keys(&check["last"]), names(&contract["verify_result"]));
+    let last = &check["last"];
+    assert_eq!(
+        (
+            check["command"].as_str(),
+            check["scope"].as_str(),
+            last["state"].as_str()
+        ),
+        (Some("make check"), Some("full"), Some("passed")),
+        "{found}"
+    );
+    assert!(
+        check["last_seconds"].is_i64() && last["tree"].is_string() && last["machine"].is_string(),
+        "{found}"
+    );
+    assert_eq!(
+        last["environment"][0],
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
+    );
+    // A slow machine may already count a second or two.
+    let line = found["text"].as_str().unwrap().lines().last().unwrap();
+    assert!(
+        line.starts_with("  `make check`  [full; Makefile:1; last run passed "),
+        "{found}"
+    );
+    assert!(line.contains("s ago on these files; takes 0m0"), "{found}");
+    fs::write(rig.repo.join("Makefile"), "check:\n\texit 1\n").unwrap();
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    assert_eq!(found["checks"][0]["last"]["state"], "stale", "{found}");
+    // The same command run as a job elsewhere, later, is not this project's result.
+    let home = rig.home.display().to_string();
+    let elsewhere = json!({"command": "make check", "cwd": home, "env": {}});
+    let elsewhere = c.call("job.start", elsewhere).unwrap();
+    c.wait(elsewhere["run"]["id"].as_str().unwrap());
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    assert_eq!(found["checks"][0]["last"]["run"], ended["id"], "{found}");
     let error = c.call("agent.get", json!({"id": "nope"})).unwrap_err();
     assert_eq!(keys(&error), names(&contract["error"]));
     c.call("shutdown", json!({})).unwrap();
@@ -682,7 +730,11 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     let before = rig.git(&["status", "--porcelain"]);
     let mut c = rig.serve();
     let write = |p: &str| json!({"provider": p, "mode": "write", "action": "delegate"});
-    let a = c.run("FAKE=edit", write("codex"));
+    // Its verify command would run worker-written code, so only inside the sandbox.
+    let mut checked = write("codex");
+    let verify = "test -f made-by-codex && touch built \"$HOME/ran\" && echo checked; exit 3";
+    checked["verify"] = json!(verify);
+    let a = c.run("FAKE=edit", checked);
     let b = c.run("FAKE=edit", write("claude"));
     let mut pi = write("pi");
     pi["model"] = json!("openai-codex/gpt-9-luna");
@@ -690,6 +742,25 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     let (a, b) = (c.wait(&a), c.wait(&b));
     assert_eq!(a["changed_files"], json!(["M\ta.txt", "A\tmade-by-codex"]));
     assert_eq!(b["changed_files"], json!(["M\ta.txt", "A\tmade-by-claude"]));
+    // It sees the worker's change, writes only in the copy and adds nothing to the patch.
+    assert_eq!(a["status"], "succeeded");
+    if boundary() {
+        let verified =
+            json!({"command": verify, "passed": false, "exit_code": 3, "tail": "checked"});
+        assert_eq!(a["verified"], verified);
+    } else {
+        let mut notes = a["route"].as_array().unwrap().iter();
+        let said = notes.any(|n| n.as_str().unwrap().starts_with("verify did not run: "));
+        assert!(said && a["verified"].is_null(), "{a}");
+    }
+    assert!(!rig.home.join("ran").exists(), "{a}");
+    let refused = c.try_run("x", json!({"verify": "true"})).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("belongs to a write run")
+    );
     if let Some(p) = p {
         let p = c.wait(&p);
         assert_eq!(p["changed_files"], json!(["M\ta.txt", "A\tmade-by-pi"]));
@@ -701,6 +772,16 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     assert_eq!(
         fs::read_to_string(rig.repo.join("made-by-codex")).unwrap(),
         "by codex\n"
+    );
+    // Where the sandbox cannot be made it does not run, and the route says why.
+    rig.break_bwrap();
+    let mut again = write("codex");
+    again["verify"] = json!(verify);
+    let r = c.finish("FAKE=edit", again);
+    let notes = r["route"].to_string();
+    assert!(
+        r["verified"].is_null() && notes.contains("verify did not run: "),
+        "{r}"
     );
 }
 
@@ -1191,18 +1272,15 @@ fn a_run_takes_only_so_many_instructions_each_once_and_from_its_session() {
 
 /// Tries until the worker has read the earlier ones; a burst can outrun its pipe.
 fn delivered(mut try_it: impl FnMut() -> Result<Value, Value>) {
-    for _ in 0..200 {
+    eventually("accepted", || {
         let reply = try_it().unwrap();
-        if reply["delivery"] != "rejected" {
-            return;
-        }
+        let rejected = reply["delivery"] == "rejected";
         assert!(
-            reply["why"].as_str().unwrap().contains("not read"),
+            !rejected || reply["why"].as_str().unwrap().contains("not read"),
             "{reply}"
         );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("never accepted");
+        !rejected
+    });
 }
 
 #[test]

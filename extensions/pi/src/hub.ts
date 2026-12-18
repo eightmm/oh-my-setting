@@ -18,6 +18,8 @@ export interface HubHost {
 	session?: string;
 	/** Pi's own model and who pays for it. */
 	main(): Promise<string | undefined>;
+	/** The goal of this session, if one is set: pause or resume it, or stop it. */
+	goal?: { line(): string | undefined; toggle(): Promise<void>; stop(): Promise<void> };
 	theme: Pick<Theme, "fg" | "bold">;
 	rows(): number;
 	redraw(): void;
@@ -34,6 +36,8 @@ export class Hub implements Component {
 	private selected: string | undefined;
 	private pages: Partial<Record<Tab, string>> = {};
 	private message = "Loading…";
+	/** The first e of two that end the goal. */
+	private ending = false;
 	/** The last error, shown until the next key. */
 	private problem: string | undefined;
 	/** An opened report, transcript or diff; `offset` is set while it follows a run. */
@@ -53,7 +57,7 @@ export class Hub implements Component {
 	private plans: Schedule[] = [];
 	private plan = 0;
 	/** The schedule the next key cancels or keeps. */
-	private ending: Schedule | undefined;
+	private dropping: Schedule | undefined;
 	/** What an action did, shown until the next key. */
 	private said: string | undefined;
 	private top = 0;
@@ -223,7 +227,8 @@ export class Hub implements Component {
 	}
 
 	private question({ run, apply }: NonNullable<Hub["asking"]>, width: number): string[] {
-		const target = apply ? `Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
+		const failed = run.verified?.passed === false ? "Its verify command failed. " : "";
+		const target = apply ? `${failed}Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
 		const help = apply ? "y apply · any other key: no" : "y accepted · n rejected · any other key: none";
 		const full = `${target} ${help}`;
 		if (visibleWidth(full) <= width) return [full];
@@ -263,6 +268,8 @@ export class Hub implements Component {
 
 	handleInput(data: string): void {
 		this.problem = this.said = undefined;
+		const ending = this.ending;
+		this.ending = false;
 		const key = (...ids: Parameters<typeof matchesKey>[1][]) => ids.some((id) => matchesKey(data, id));
 		const note = this.notes[this.note];
 		if (this.deleting) {
@@ -271,16 +278,16 @@ export class Hub implements Component {
 			if (key("y")) this.act(this.host.core.call("memory.forget", { cwd: this.host.cwd, id, delete: true }));
 			return this.host.redraw();
 		}
-		if (this.ending) {
-			const { id } = this.ending;
-			this.ending = undefined;
+		if (this.dropping) {
+			const { id } = this.dropping;
+			this.dropping = undefined;
 			if (key("y")) this.act(this.host.core.call("schedule.set", { id, op: "cancel" }));
 			return this.host.redraw();
 		}
 		const plan = this.plans[this.plan];
 		if (this.tab === "schedules" && !this.reader && key("up", "k", "down", "j", "x", "p")) {
 			const open = plan?.state === "active" || plan?.state === "paused";
-			if (key("x") && plan && open) this.ending = plan;
+			if (key("x") && plan && open) this.dropping = plan;
 			// The user's key is their yes to resume what it does.
 			else if (key("p") && plan && open) this.act(this.host.core.call("schedule.set", { id: plan.id, op: plan.state === "active" ? "pause" : "resume", approved: true }));
 			else this.plan = Math.min(Math.max(0, this.plans.length - 1), Math.max(0, this.plan + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
@@ -327,6 +334,15 @@ export class Hub implements Component {
 			void this.load();
 		} else if (key("enter") && this.tab === "agents") {
 			this.act(this.open("report"));
+		} else if (key("g", "e") && this.tab === "agents" && !this.reader && this.host.goal?.line()) {
+			const { goal } = this.host;
+			// Ending takes a second e, as applying takes a second key.
+			if (key("g")) this.act(goal.toggle());
+			else if (ending) this.act(goal.stop());
+			else {
+				this.ending = true;
+				this.said = "Press e again to end the goal.";
+			}
 		} else if (key("t") && this.tab === "agents") {
 			this.act(this.open("transcript"));
 		} else if (key("x") && this.tab === "agents") {
@@ -351,7 +367,8 @@ export class Hub implements Component {
 	}
 
 	private get page(): number {
-		return Math.max(3, Math.floor(this.host.rows() * 0.8) - 4);
+		const goal = this.tab === "agents" && !this.reader && this.host.goal?.line() ? 2 : 0;
+		return Math.max(3, Math.floor(this.host.rows() * 0.8) - 4 - goal);
 	}
 
 	render(width: number): string[] {
@@ -359,18 +376,22 @@ export class Hub implements Component {
 		const rule = theme.fg("borderMuted", "─".repeat(width));
 		const tabs = TABS.map((t) => (t === this.tab ? theme.bold(theme.fg("accent", t)) : theme.fg("dim", t)));
 		const run = this.current;
+		// A patch whose verify command failed is not offered; `a` still applies it.
+		const apply = run?.verified?.passed === false ? "" : "a apply · ";
 		const keys = this.reader?.diff
-			? "↑↓ scroll · n/p file · a apply · v verdict · esc back"
+			? `↑↓ scroll · n/p file · ${apply}v verdict · esc back`
 			: this.reader
 				? "↑↓ scroll · end follow · x cancel · esc back"
 				: this.tab === "agents"
-					? `↑↓ · ${run?.patch ? "d diff · a apply · v verdict · m compare · " : ""}enter report · t transcript · x cancel · tab limits · esc close`
+					? `↑↓ · ${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab limits · esc close`
 					: this.tab === "memory"
 						? "↑↓ · o obsolete · x delete · tab next · esc close"
 						: this.tab === "schedules"
 							? "↑↓ · p pause/resume · x cancel · tab next · esc close"
 						: "↑↓ scroll · tab next · esc close";
-		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : this.main(width);
+		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
+		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}  ${theme.fg("dim", "g pause/resume · e end")}`, ""] : [];
+		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
 		// After the body, which knows where a diff is scrolled to.
 		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
 		const title = this.reader ? theme.fg("accent", place + this.reader.title) : [
@@ -381,8 +402,8 @@ export class Hub implements Component {
 			? [theme.fg("error", format.clean(this.problem))]
 			: this.deleting
 				? [theme.fg("accent", `Delete note ${this.deleting.id}? y delete · any other key: no`)]
-				: this.ending
-				? [theme.fg("accent", `Cancel schedule ${this.ending.id}? y cancel · any other key: no`)]
+				: this.dropping
+				? [theme.fg("accent", `Cancel schedule ${this.dropping.id}? y cancel · any other key: no`)]
 				: this.asking
 				? this.question(this.asking, width - 1).map((line) => theme.fg("accent", line))
 				: this.said
@@ -419,7 +440,7 @@ export class Hub implements Component {
 		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
 		const marked = this.runs.find((r) => r.id === this.marked);
 		const known = current.route.filter((r) => r.startsWith("overlap: "));
-		const activity = this.cancelling.has(current.id) ? "Cancel requested; waiting for the run to stop." : current.activity ?? current.status;
+		const activity = this.cancelling.has(current.id) ? "Cancel requested; waiting for the run to stop." : format.activity(current) ?? current.status;
 		const note = isLive(current) ? [activity, ...known].join("\n") : detail(current, patch, marked);
 		const below = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];

@@ -1619,18 +1619,23 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     set(&rig, "101", 1, "COMPLETED");
     assert!(rig.cli(&["attach", &first]).status.success());
     // Requeued, run and ended while nobody looked: the accounting says it started after
-    // it was read, and nothing takes its copy until it is read again.
-    let mark = rig
-        .home
-        .join(format!(".local/state/oms-v2/remote/{first}.read"));
-    let read = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
-    let file = fs::File::options().write(true).open(&mark).unwrap();
-    file.set_modified(read).unwrap();
-    let started = std::time::SystemTime::now() - std::time::Duration::from_secs(50);
-    let started = started.duration_since(std::time::UNIX_EPOCH).unwrap();
-    rig.put("far/slurm/101.start", &format!("{}\n", started.as_secs()));
+    // Slurm was asked for what was read, and nothing takes its copy until it is read
+    // again. Both by the cluster's clocks, so a slow connection changes nothing, and a
+    // login node five seconds ahead of the controller neither.
+    let mark = format!(".local/state/oms-v2/remote/{first}.read");
+    // `machine place SUBMITTED ASKED`, the last two by the cluster's clocks.
+    let words = || {
+        rig.read(&mark)
+            .split(' ')
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let asked = || words()[3].trim().parse::<i64>().unwrap();
+    rig.put("far/slurm/101.start", &format!("{}\n", asked() - 5));
+    rig.put("far.slow", "2");
     let third = submit();
     let all = seen(&["cleanup", "--yes"]);
+    fs::remove_file(rig.home.join("far.slow")).unwrap();
     assert_ne!(used_by(&all, &first)["path"], used_by(&all, &third)["path"]);
     let copy = used_by(&all, &first);
     assert!(there(copy) && copy["keep"] == unread, "{copy}");
@@ -1680,25 +1685,13 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
         err(&attach).contains("Slurm ran this job again: FAILED"),
         "{attach:?}"
     );
-    // Requeued within the second it was read: the accounting names another submit.
-    let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap();
-    let read = fs::metadata(&mark).unwrap().modified().unwrap();
-    rig.put(
-        "far/slurm/101.start",
-        &format!("{}\n", secs(read).as_secs() - 1),
-    );
+    // Requeued, by a start well before it was read: the accounting names another submit.
+    rig.put("far/slurm/101.start", &format!("{}\n", asked() - 60));
     set(&rig, "101", 8, &(submitted + 200).to_string());
     let copy = used_by(&seen(&["storage"]), &first).clone();
     assert_eq!(copy["keep"], unread, "{copy}");
-    // A read that names no submit, as before: the clock, with two seconds to spare.
-    let text = rig.read(&format!(".local/state/oms-v2/remote/{first}.read"));
-    let words: Vec<_> = text.split(' ').take(2).collect();
-    rig.put(
-        &format!(".local/state/oms-v2/remote/{first}.read"),
-        &words.join(" "),
-    );
-    let file = fs::File::options().write(true).open(&mark).unwrap();
-    file.set_modified(read).unwrap();
+    // A read from before OMS kept when Slurm was asked: nobody can tell, so it stays.
+    rig.put(&mark, &words()[..2].join(" "));
     let copy = used_by(&seen(&["storage"]), &first).clone();
     assert_eq!(copy["keep"], unread, "{copy}");
     // Requeued, run and ended again a moment ago: the controller names the new submit
@@ -1743,6 +1736,21 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     assert_eq!(copy["keep"], unread, "{copy}");
     fs::remove_file(rig.home.join("far/slurm/101.lag")).unwrap();
     rig.cli(&["attach", &first]);
+    // Read before OMS kept when Slurm was asked, with its submit: it stays unread.
+    let old = words()[..3].join(" ");
+    rig.put(&mark, &old);
+    let copy = used_by(&seen(&["storage"]), &first).clone();
+    assert_eq!(copy["keep"], unread, "{copy}");
+    // Its record dropped, nobody can read it again: only the user can let it count.
+    assert!(rig.cli(&["attach", &first, "--forget"]).status.success());
+    let copy = used_by(&seen(&["cleanup", "--yes"]), &first).clone();
+    let keep = copy["keep"].as_str().unwrap_or_default();
+    assert!(
+        there(&copy) && keep.contains(&format!("`oms-v2 attach {first} --forget` lets")),
+        "{copy}"
+    );
+    assert!(rig.cli(&["attach", &first, "--forget"]).status.success());
+    assert_eq!(rig.read(&mark), format!("{old} vouched"));
     let gone = seen(&["cleanup", "--yes"]);
     assert!(!there(used_by(&gone, &first)), "{gone:?}");
 }

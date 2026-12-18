@@ -238,31 +238,61 @@ fn without_systemd_the_core_hands_due_agent_work_to_a_tick_that_outlives_it() {
 
 #[test]
 fn a_used_up_plan_holds_scheduled_work_until_its_reset_and_nothing_is_paid() {
-    let rig = Rig::new();
-    // A config that would let paid work through anywhere else.
+    let mut rig = Rig::new();
+    // A config that would let paid work through anywhere else, with a metered
+    // account of the same provider at hand.
     rig.config(
         "[billing]\nsubscription_only = false\nallow_metered_api = true\nallow_paid_fallback = true\n\
-         require_paid_confirmation = false\nallow_credit_overage = true\n",
+         require_paid_confirmation = false\nallow_credit_overage = true\n\
+         [accounts.codex-api]\nprovider = \"codex\"\nkey_env = \"MY_KEY\"\nmetered = true\n",
     );
-    let reset = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 3600;
-    let limits = json!({"id": 3, "result": {"rateLimits": {
-        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": reset},
-        "credits": {"hasCredits": true}}}});
-    rig.put("codex.limits", &limits.to_string());
+    rig.env
+        .push(("MY_KEY".into(), format!("{}{}", "not-a-real-", "key-1234")));
+    let clock = || {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        at.unwrap().as_secs()
+    };
+    let limits = |used: u32, reset: u64| {
+        json!({"id": 3, "result": {"rateLimits": {
+            "primary": {"usedPercent": used, "windowDurationMins": 300, "resetsAt": reset},
+            "credits": {"hasCredits": true}}}})
+        .to_string()
+    };
+    let reset = clock() + 8;
+    rig.put("codex.limits", &limits(100, reset));
     let mut c = rig.serve();
     let ask = json!({"session": "s1", "cwd": cwd(&rig), "in_minutes": 30, "task": "go on with it", "provider": "codex", "approved": true});
     c.call("schedule.set", ask).unwrap();
     rig.due(5);
-    assert!(rig.cli(&["schedule", "tick"]).status.success());
-    assert!(rig.model_calls().is_empty(), "{:?}", rig.model_calls());
+    std::thread::scope(|scope| {
+        let tick = scope.spawn(|| rig.cli(&["schedule", "tick"]));
+        // The run it started waits for the reset, as every queued run does.
+        let run = || {
+            rig.schedules()[0]["history"][0]["run"]
+                .as_str()
+                .map(String::from)
+        };
+        eventually("the run starts", || run().is_some());
+        let id = run().unwrap();
+        eventually("it waits for the reset", || {
+            c.call("agent.get", json!({"id": id})).unwrap()["run"]["resume_at"] == json!(reset)
+        });
+        assert!(rig.model_calls().is_empty(), "{:?}", rig.model_calls());
+        assert!(clock() < reset);
+        rig.put("codex.limits", &limits(10, reset + 3600));
+        assert!(tick.join().unwrap().status.success());
+        let done = c.call("agent.get", json!({"id": id})).unwrap()["run"].clone();
+        assert_eq!(
+            (&done["status"], &done["provider"]),
+            (&json!("succeeded"), &json!("codex")),
+            "{done}"
+        );
+    });
     let s = &rig.schedules()[0];
-    assert_eq!(s["history"][0]["outcome"], "waiting", "{s}");
     assert_eq!(
-        (s["state"].as_str(), s["wait_until"].as_u64()),
-        (Some("active"), Some(reset + 5))
+        (&s["history"][0]["outcome"], &s["state"]),
+        (&json!("ended"), &json!("done")),
+        "{s}"
     );
+    assert!(!rig.read("env.codex").contains("not-a-real-"));
 }

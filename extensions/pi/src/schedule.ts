@@ -49,7 +49,7 @@ export function when(s: Schedule): string {
 const work = (s: Schedule) => (s.do.kind === "remind" ? `remind: ${s.do.text}` : `${s.do.action}${s.do.provider ? ` on ${s.do.provider}` : ""}: ${s.do.task}`);
 
 export function line(s: Schedule): string {
-	const next = s.state === "active" ? (s.wait_until ?? s.next_due) : null;
+	const next = s.state === "active" ? s.next_due : null;
 	const end = s.until ? ` · until ${clock(s.until)}` : "";
 	const why = s.state !== "active" && s.why ? ` (${s.why})` : "";
 	return format.clean(`${s.id} ${s.state}${why} · ${when(s)}${next ? ` · next ${clock(next)}` : ""}${end} · ${work(s).split("\n", 1)[0]}`);

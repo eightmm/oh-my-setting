@@ -44,9 +44,6 @@ const MIN_EVERY: u64 = 5;
 const MOST_TEXT: usize = 4000;
 /// A start whose run was never written down, as when its process died.
 const LOST: i64 = 600;
-/// A plan's reset further away than this is no reason to wait; nor is a fourth wait.
-const LONGEST_WAIT: i64 = 86_400;
-const WAITS: u32 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -318,8 +315,6 @@ pub enum Outcome {
     Ended,
     /// The run of the fire before still went on.
     Skipped,
-    /// Every allowed plan was used up: it fires again at the reset.
-    Waiting,
     Refused,
     /// Its condition can no longer come true, as checks that passed.
     NotNeeded,
@@ -359,9 +354,6 @@ pub struct Schedule {
     pub created_at: i64,
     pub ended_at: Option<i64>,
     pub next_due: Option<i64>,
-    /// Set while it waits for a plan's reset.
-    pub wait_until: Option<i64>,
-    pub waits: u32,
     pub fires: u32,
     pub history: Vec<Fire>,
     /// Fires its session has not been told of, by due time.
@@ -378,7 +370,6 @@ impl Schedule {
     fn end(&mut self, state: State, why: impl Into<String>, now: i64) {
         (self.state, self.why, self.ended_at, self.next_due) =
             (state, Some(why.into()), Some(now), None);
-        self.wait_until = None;
     }
     fn tell(&mut self, due: i64) {
         if !self.pending.contains(&due) {
@@ -393,10 +384,6 @@ impl Schedule {
         self.history.drain(..over);
         self.pending
             .retain(|due| self.history.iter().any(|f| f.due == *due));
-    }
-    /// When it is next due by the clock, a wait for a plan included.
-    fn due_by_clock(&self) -> Option<i64> {
-        self.wait_until.or(self.next_due)
     }
     fn open(&self) -> bool {
         self.history
@@ -671,8 +658,6 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
         created_at: now,
         ended_at: None,
         next_due,
-        wait_until: None,
-        waits: 0,
         fires: 0,
         history: Vec::new(),
         pending: Vec::new(),
@@ -844,9 +829,6 @@ fn settle(s: &mut Schedule, seen: &Seen) {
 /// When the schedule is due now, if it is; it may end it instead.
 fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
     let now = seen.now;
-    if let Some(at) = s.wait_until {
-        return (at <= now).then_some(at);
-    }
     match s.when.clone() {
         When::AfterRun { run } => match (seen.run)(&run) {
             Some(g) if g.live => None,
@@ -922,7 +904,6 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
                 status: None,
                 note,
             });
-            s.wait_until = None;
             match s.when.after(now, seen.offset) {
                 Ok(next) => s.next_due = next,
                 Err(e) => s.end(State::Failed, e.message, now),
@@ -930,7 +911,6 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
             continue;
         }
         s.fires += 1;
-        s.wait_until = None;
         let late_secs = if now - due > LATE { now - due } else { 0 };
         let mut fire = Fire {
             due,
@@ -968,6 +948,7 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
                         accounts: Vec::new(),
                         paid: None,
                         standing: None,
+                        verify: None,
                         main_provider: None,
                         session: s.session.clone(),
                     },
@@ -990,15 +971,9 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
     starts
 }
 
-/// Records how starting a claimed fire went. A used-up plan holds it until the
-/// reset, a few times at most; it never spends instead.
-pub fn started(
-    store: &Store,
-    id: &str,
-    due: i64,
-    outcome: Result<RunRecord>,
-    now: i64,
-) -> Result<()> {
+/// Records how starting a claimed fire went. A run that a used-up plan refuses
+/// waits for its reset by itself, as every queued run does; it is never paid instead.
+pub fn started(store: &Store, id: &str, due: i64, outcome: Result<RunRecord>) -> Result<()> {
     change(store, |all| {
         let Some(s) = all.iter_mut().find(|s| s.id == id) else {
             return Ok(());
@@ -1016,31 +991,11 @@ pub fn started(
                 (f.outcome, f.run, f.status) = (Outcome::Started, Some(run.id), Some(run.status))
             }
             Err(e) => {
-                let reset = e.resets_at.filter(|r| *r > now && *r - now <= LONGEST_WAIT);
-                let used_up = matches!(
-                    e.kind,
-                    FailureKind::QuotaExhausted | FailureKind::RateLimited
-                );
-                if let (true, Some(reset), true) = (used_up, reset, s.waits < WAITS) {
-                    let note =
-                        "every allowed plan was used up; it fires again when the plan resets";
-                    (f.outcome, f.note) = (Outcome::Waiting, Some(note.into()));
-                    s.waits += 1;
-                    s.fires = s.fires.saturating_sub(1);
-                    if s.state == State::Done {
-                        (s.state, s.why, s.ended_at) = (State::Active, None, None);
-                    }
-                    s.wait_until = Some(reset + 5);
-                } else {
-                    let why = scrub::redact(&e.message);
-                    (f.outcome, f.note) =
-                        (Outcome::Refused, Some(scrub::head(&why, 500).to_string()));
-                    s.tell(due);
-                }
-                return Ok(());
+                let why = scrub::redact(&e.message);
+                (f.outcome, f.note) = (Outcome::Refused, Some(scrub::head(&why, 500).to_string()));
+                s.tell(due);
             }
         }
-        s.waits = 0;
         Ok(())
     })
 }
@@ -1051,7 +1006,7 @@ pub fn quiet(all: &[Schedule], now: i64) -> bool {
         !s.open()
             && (s.state != State::Active
                 || !s.when.event()
-                    && s.due_by_clock().is_none_or(|d| d > now)
+                    && s.next_due.is_none_or(|d| d > now)
                     && s.until.is_none_or(|u| u > now))
     })
 }
@@ -1061,7 +1016,7 @@ fn next_look(all: &[Schedule], now: i64) -> u64 {
     let soonest = all
         .iter()
         .filter(|s| s.state == State::Active)
-        .filter_map(Schedule::due_by_clock)
+        .filter_map(|s| s.next_due)
         .min();
     soonest.map_or(PASS, |d| (d - now).clamp(1, PASS as i64) as u64)
 }
@@ -1080,23 +1035,6 @@ async fn checks(store: &Store, cwd: &str, commit: &str) -> Option<CheckState> {
     here.commit = commit.into();
     let reading = github::status(store, &here, false).await.ok()?;
     Some(reading.value?.checks.state)
-}
-
-/// The first reset among the plans that are used up, as their last readings say.
-fn earliest_reset(manager: &Manager, now: i64) -> Option<i64> {
-    let ids = manager
-        .ids()
-        .into_iter()
-        .map(String::from)
-        .collect::<Vec<_>>();
-    let resets = ids.iter().filter_map(|id| {
-        let quota = manager.kept_status(id)?.quota?;
-        let full = quota
-            .fullest(None, now)
-            .filter(|w| w.used_percent >= 100.0)?;
-        full.resets_at
-    });
-    resets.filter(|r| *r > now).min()
 }
 
 /// One look: fires what is due, records how earlier fires went. `agents`: whether
@@ -1127,20 +1065,12 @@ pub async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<Vec<String>> {
     .await?;
     let mut ids = Vec::new();
     for start in starts {
-        let outcome = match manager.start(start.request).await {
-            Ok(started) => Ok(started.run),
-            Err(mut e) => {
-                if e.kind == FailureKind::QuotaExhausted && e.resets_at.is_none() {
-                    e.resets_at = earliest_reset(manager, now);
-                }
-                Err(e)
-            }
-        };
+        let outcome = manager.start(start.request).await.map(|s| s.run);
         if let Ok(run) = &outcome {
             ids.push(run.id.clone());
         }
         let store = store.clone();
-        blocking(move || started(&store, &start.id, start.due, outcome, now)).await?;
+        blocking(move || started(&store, &start.id, start.due, outcome)).await?;
     }
     Ok(ids)
 }
@@ -1190,7 +1120,7 @@ fn agent_due(all: &[Schedule], now: i64) -> bool {
     all.iter().any(|s| {
         s.state == State::Active
             && s.agent()
-            && (s.when.event() || s.due_by_clock().is_some_and(|d| d <= now))
+            && (s.when.event() || s.next_due.is_some_and(|d| d <= now))
     })
 }
 

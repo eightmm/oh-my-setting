@@ -90,7 +90,13 @@ a requeued job keeps its copy; while the queue cannot be read, every copy with a
 that Slurm started again after its output was read, as when it was requeued, counts as unread
 until you `attach` it again: `attach` and `jobs` follow it anew while it waits or runs, `attach`
 shows how its last run ended, and once it has ended the accounting (`sacct`) says when it last
-started and was last submitted (a requeue submits it anew). For the few minutes Slurm still
+started and was last submitted (a requeue submits it anew). A start counts as after the read when
+it is no more than ten seconds before the moment Slurm was asked for what was read. That moment is
+the clock of the login node OMS reaches, the start the controller's: OMS assumes the two differ by
+less than ten seconds (a wider gap can let a copy go too early), and a slow connection does not
+matter. An output read before OMS kept that moment counts as unread until it is read again; if its
+run's record is gone, so that it cannot be, `attach ID --forget` says that the read was complete and
+lets the copy go (a later submit still keeps it). For the few minutes Slurm still
 lists a job that ended, the queue names that submit first; until the accounting has recorded the
 new run, a last row `REQUEUED` counts as run again too. If Slurm cannot be asked, `attach` says that what it shows may be of an earlier run, and
 that does not count as read. While the accounting does not answer,

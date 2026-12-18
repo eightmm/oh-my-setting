@@ -1,14 +1,14 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, bench, cluster, digest, github, machines, memory,
+    PROTOCOL_VERSION, VERSION, bench, cluster, digest, github, goal, machines, memory,
     process::Lines,
     remote,
     runs::{Manager, Notice},
     schedule,
     store::{PAGE, PART},
     types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
-    workspace,
+    verify, workspace,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -46,10 +46,13 @@ pub const METHODS: &[&str] = &[
     "history.record",
     "history.show",
     "history.undo",
+    "goal.get",
+    "goal.update",
     "memory.recall",
     "memory.save",
     "memory.forget",
     "bench.recent",
+    "verify.discover",
     "schedule.set",
     "schedule.list",
     "schedule.history",
@@ -179,6 +182,12 @@ struct Long {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Session {
+    session: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Steer {
     id: String,
     text: String,
@@ -255,10 +264,11 @@ fn notification(notice: Notice) -> Value {
             id,
             activity,
             status,
+            resume_at,
             seq,
         } => (
             "agent.progress",
-            json!({"id": id, "activity": activity, "status": status, "seq": seq}),
+            json!({"id": id, "activity": activity, "status": status, "resume_at": resume_at, "seq": seq}),
         ),
         Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
         Notice::Fired {
@@ -472,6 +482,7 @@ impl Server {
             "hud_height": manager.cfg.hud.height,
             "hud_mouse": manager.cfg.hud.mouse,
             "bash": manager.cfg.bash,
+            "goal_check_sandbox": manager.check_sandbox().await,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
     }
@@ -637,6 +648,14 @@ impl Server {
             "history.record" => json!(manager.record_turn(&parse(params)?).await?),
             "history.show" => json!(manager.show_change(&parse(params)?).await?),
             "history.undo" => json!(manager.revert(&parse(params)?).await?),
+            "goal.get" => {
+                let p: Session = parse(params)?;
+                json!({"goal": goal::get(manager, &p.session)?})
+            }
+            "goal.update" => {
+                let (goal, next) = goal::update(manager, parse(params)?).await?;
+                json!({"goal": goal, "next": next})
+            }
             "bench.recent" => {
                 let p: Place = parse(params)?;
                 let Ok((_, key)) = bench::project(Path::new(&p.cwd)).await else {
@@ -644,6 +663,12 @@ impl Server {
                 };
                 let all = bench::load(&manager.store, &key);
                 json!({"text": bench::recent(&all, crate::now(), 5).join("\n")})
+            }
+            "verify.discover" => {
+                let p: Place = parse(params)?;
+                let found = verify::discover(&manager.store, Path::new(&p.cwd)).await?;
+                let text = verify::text(&found, crate::now());
+                json!({"checks": found.checks, "skipped": found.skipped, "text": text})
             }
             "memory.recall" => {
                 let p: Recall = parse(params)?;

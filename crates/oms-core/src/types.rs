@@ -233,6 +233,10 @@ pub struct RunRequest {
     /// `A..B`, instead of only the uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
+    /// For a write run: a command run in its copy once the worker has finished,
+    /// whose outcome marks the patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify: Option<String>,
     /// Accounts the user switched to: each takes the place of its provider's own
     /// login, also where the request names the provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -299,19 +303,33 @@ pub struct JobRequest {
     pub session: Option<String>,
     /// The shell that gets the command after `-c`.
     pub shell: Option<String>,
+    /// In the OMS sandbox where it can be made: its repository writable, the
+    /// rest read-only or absent, no network, an empty home, few variables.
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
-/// Git snapshots at the endpoints, not a guarantee about every input read.
+/// Git snapshots at the endpoints, not a guarantee about every input read, and
+/// where the command ran: what a verification result names.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkspaceObservation {
     pub before: Option<WorkspacePoint>,
     pub after: Option<WorkspacePoint>,
+    /// The host name: a state directory may be shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The system and the versions of the known programs the command names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspacePoint {
     pub tree: String,
     pub omitted: usize,
+    /// The commit checked out; the tree holds the files as they were, changes included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -362,6 +380,15 @@ pub enum Verdict {
     PartiallyAccepted,
     Rejected,
     Superseded,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Verified {
+    pub command: String,
+    pub passed: bool,
+    pub exit_code: Option<i32>,
+    /// The end of what it printed.
+    pub tail: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -425,6 +452,12 @@ pub struct RunRecord {
     pub workspace_observation: Option<WorkspaceObservation>,
     #[serde(default)]
     pub log: Option<String>,
+    /// A queued run that waits for its plan to reset, until this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_at: Option<i64>,
+    /// How the `verify` command of a write run ended in its copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified: Option<Verified>,
     pub owner: Option<ProcessId>,
     pub child: Option<ProcessId>,
     /// What the caller added while the run was queued or at work, and how far
@@ -485,6 +518,8 @@ impl RunRecord {
             child: None,
             instructions: vec![],
             seq: 0,
+            resume_at: None,
+            verified: None,
             remote: None,
         }
     }

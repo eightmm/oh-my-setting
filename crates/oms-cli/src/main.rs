@@ -144,7 +144,8 @@ enum Command {
         /// End it instead.
         #[arg(long)]
         stop: bool,
-        /// Drop its record here. There nothing changes: it goes on if it runs.
+        /// Drop its record here. There nothing changes: it goes on if it runs. Of a job
+        /// whose record is gone, let a read from before OMS kept when Slurm was asked count.
         #[arg(long, conflicts_with_all = ["get", "stop"])]
         forget: bool,
         /// Seconds between two looks at a job.
@@ -268,6 +269,9 @@ struct Run {
     /// Review everything since this commit or branch, not only uncommitted changes.
     #[arg(long, value_name = "REF")]
     base: Option<String>,
+    /// With --write: run this command in the copy afterwards and mark the patch.
+    #[arg(long, value_name = "COMMAND", requires = "write")]
+    verify: Option<String>,
     /// You agree to pay for this run; for your own scripts, where no question can be
     /// asked. An agent has to leave this to the user.
     #[arg(long)]
@@ -810,6 +814,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         timeout_secs: args.timeout,
         continue_run: args.continue_run,
         base: args.base,
+        verify: args.verify,
         accounts: Vec::new(),
         paid: None,
         standing: None,
@@ -843,8 +848,20 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
     };
     let id = started.run.id;
     eprintln!("run {id}");
+    // A used-up plan holds it until its reset, which can be hours away.
+    let waits = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Some(at) = manager.get(&id).ok().and_then(|r| r.resume_at) {
+                let left = billing::span(at - oms_core::now());
+                eprintln!("run {id} waits for its plan to reset in {left}; Ctrl-C cancels it");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
     let run = tokio::select! {
         run = manager.wait(&id) => run?,
+        () = waits => unreachable!("it never ends"),
         () = stop_signal() => {
             manager.shutdown().await;
             manager.get(&id)?
@@ -1033,8 +1050,21 @@ fn report(run: &RunRecord, text: &str) {
             "\nchanged: {}\npatch:   {patch}",
             run.changed_files.join(", ")
         );
-        if let Some(root) = &run.root {
-            say!("apply:   git -C '{root}' apply '{patch}'");
+        match (&run.verified, &run.root) {
+            (Some(v), _) if !v.passed => say!(
+                "verify:  failed ({}): {}\n{}\nNot offered for applying.",
+                v.exit_code
+                    .map_or("no exit code".into(), |c| format!("exit {c}")),
+                v.command,
+                v.tail
+            ),
+            (verified, Some(root)) => {
+                if let Some(v) = verified {
+                    say!("verify:  passed: {}", v.command);
+                }
+                say!("apply:   git -C '{root}' apply '{patch}'");
+            }
+            _ => {}
         }
     }
     if let Some(log) = &run.log {
@@ -1071,10 +1101,7 @@ fn schedule_line(s: &Schedule) -> String {
         ),
         schedule::When::QuotaReset { provider, .. } => format!("at {provider}'s reset"),
     };
-    let next = s
-        .wait_until
-        .or(s.next_due)
-        .filter(|_| s.state == schedule::State::Active);
+    let next = s.next_due.filter(|_| s.state == schedule::State::Active);
     let next = next
         .map(|t| format!(" · next {}", schedule::local_clock(t)))
         .unwrap_or_default();

@@ -8,6 +8,7 @@ pub mod cluster;
 pub mod config;
 pub mod digest;
 pub mod github;
+pub mod goal;
 pub mod history;
 pub mod machines;
 pub mod memory;
@@ -26,6 +27,7 @@ pub mod served;
 pub mod slurm;
 pub mod store;
 pub mod types;
+pub mod verify;
 pub mod workspace;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -53,6 +53,7 @@ impl Manager {
                 timeout_secs: None,
                 continue_run: None,
                 base: None,
+                verify: None,
                 accounts: Vec::new(),
                 main_provider: None,
                 paid: None,
@@ -99,9 +100,12 @@ impl Manager {
             let record = job.record_workspace;
             if record {
                 let before = me.observe_workspace(&cwd).await;
+                let environment = crate::verify::environment(&job.command, &cwd, &job.env).await;
                 me.update(&id, |run| {
                     if let Some(observation) = &mut run.workspace_observation {
                         observation.before = before;
+                        observation.machine = Some(crate::verify::machine());
+                        observation.environment = environment;
                     }
                 });
                 let _ = me.save_live(&id);
@@ -156,7 +160,7 @@ impl Manager {
         }
     }
 
-    async fn observe_workspace(&self, cwd: &Path) -> Option<WorkspacePoint> {
+    pub(crate) async fn observe_workspace(&self, cwd: &Path) -> Option<WorkspacePoint> {
         // Reuse the turn-history rules and temporary index, without changing
         // the real index or consuming the turn-history start cache.
         let seen = tokio::time::timeout(Duration::from_secs(5), history::observe(&self.store, cwd))
@@ -164,9 +168,14 @@ impl Manager {
             .ok()?
             .ok()?;
         let tree = seen.tree?;
+        let head = workspace::git(cwd, &["rev-parse", "--verify", "-q", "HEAD"], &[]).await;
         Some(WorkspacePoint {
             tree,
             omitted: seen.left_out.len(),
+            head: head
+                .ok()
+                .map(|h| h.trim().to_string())
+                .filter(|h| !h.is_empty()),
         })
     }
 
@@ -179,6 +188,13 @@ impl Manager {
         cancelled: watch::Receiver<bool>,
     ) -> std::result::Result<i32, (Option<i32>, Failure)> {
         let limit = job.timeout_secs.unwrap_or(HARD_LIMIT).clamp(1, HARD_LIMIT);
+        let boxed = match job.sandbox {
+            true => {
+                let top = workspace::root(&cwd).await.unwrap_or_else(|| cwd.clone());
+                Some(self.boundary(&top, &cwd, &job.command).await)
+            }
+            false => None,
+        };
         let spec = Spec {
             program: shell.into(),
             args: vec!["-c".into(), job.command.into()],
@@ -189,6 +205,21 @@ impl Manager {
             stdin: Vec::new(),
             hold_stdin: false,
             timeout: Duration::from_secs(limit),
+        };
+        let spec = match boxed {
+            Some(Ok(boxed)) => Spec {
+                timeout: spec.timeout,
+                ..boxed
+            },
+            // Asked for, so not run without it.
+            Some(Err(why)) => {
+                let text = format!(
+                    "the OMS sandbox is unavailable: {why}; install bubblewrap or set [goal] \
+                     check_sandbox = false"
+                );
+                return Err((None, Failure::new(FailureKind::PermissionDenied, text)));
+            }
+            None => spec,
         };
         let mut out = Output {
             manager: self,
@@ -348,6 +379,7 @@ impl Output<'_> {
                 id: self.id.into(),
                 activity,
                 status: run.status,
+                resume_at: None,
                 seq: run.seq,
             });
         }
