@@ -385,7 +385,7 @@ export default function oms(pi: ExtensionAPI): void {
 		label: "OMS agents",
 		description:
 			"Other coding agents (codex, claude, agy, kiro, pi), in parallel. ask: an opinion. delegate: a subtask. " +
-			"review: uncommitted changes, or since base; after a fix follow up. verify: test a claim. result: report, transcript, verdict. " +
+			"review: uncommitted changes, or since base. verify: test a claim. result: report, transcript, verdict. " +
 			"cancel: a run or background command. Workers see only the task and directory; reports are claims to check. " +
 			"Not for small tasks. background: the result comes as a message; never poll. write returns a patch for oms_changes.",
 		parameters: Type.Object({
@@ -401,7 +401,7 @@ export default function oms(pi: ExtensionAPI): void {
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy" })),
 			verify: Type.Optional(Type.String({ description: "write: test command" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
-			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, or A...B as a pull request" })),
+			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			transcript: Type.Optional(Type.Boolean({ description: "result: output so far, or from offset" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),

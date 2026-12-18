@@ -256,7 +256,7 @@ async function checks(event: ToolResultEvent, ctx: ExtensionContext, core: Core)
 	// It may have gone somewhere else than this repository.
 	const { repo, pull } = reading?.value ?? {};
 	if (![repo, pull?.repo].some((name) => name && said.toLowerCase().includes(name.toLowerCase()))) return undefined;
-	return "[GitHub's checks: run `oms-v2 ci` with background: true to be told if they fail, with --reviews also of new review remarks. Do not poll gh.]";
+	return "[GitHub's checks: run `oms-v2 ci` with background: true to be told if they fail, with --reviews also of new review remarks; `oms-v2 ci --now` says at once how it stands, with every open thread. Do not poll gh.]";
 }
 
 async function shorten(event: ToolResultEvent, core: Core): Promise<ToolResultEventResult | undefined> {

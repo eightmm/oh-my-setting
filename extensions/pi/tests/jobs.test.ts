@@ -82,7 +82,7 @@ run("after a push the model hears once how to wait for the checks", async (r) =>
 	onGitHub(r)(null);
 	const told = await result("cargo test && git -C . push -u origin x", pushed);
 	assert.equal(told.content.length, 2);
-	assert.match(told.content[1].text, /`oms-v2 ci` with background: true/);
+	assert.match(told.content[1].text, /`oms-v2 ci` with background: true[^]*`oms-v2 ci --now`/);
 	assert.match((await result("gh pr create --fill", said("https://github.com/someone/thing/pull/5"))).content[1].text, /oms-v2 ci/);
 	assert.equal((await result("gh pr ready 5", said('✓ Pull request someone/thing#5 is marked as "ready for review"'))).content.length, 2);
 	assert.equal(await result("gh pr view 5", said("https://github.com/someone/thing/pull/5")), undefined);

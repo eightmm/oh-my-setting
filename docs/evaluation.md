@@ -143,6 +143,9 @@ shorter wording of `oms_agents` (review, base, result, workers, verify, id, prov
 check_workspace), of `revoke_paid` and of the `oms_goal` and `oms_handoff` rules
 brought it to 3,797; the limit, 3,798, is v2's 3,780 plus this 18 (`node tests/context.ts`: 4,149). `oms_goal`
 itself, 1,339 characters or about 335 tokens, is declared only while a goal is set.
+Saying that a review takes a follow-up (`review` in `id`) and `A...B` in `base` added 13
+characters, about 3 tokens; the limit became 3,811. Whatever else a pull request needs is
+in `oms-v2 ci --now`, which costs nothing until it is run.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
