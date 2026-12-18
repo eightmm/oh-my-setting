@@ -754,6 +754,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await assert.rejects(r.tool("oms_goal", other), /only when they ask in a new message/);
 	await r.emit("before_agent_start", { prompt: "do the other thing", messageType: "user" });
 	await r.tool("oms_goal", other);
+	await r.emit("before_agent_start", { prompt: "drop it", messageType: "user" });
 	await r.tool("oms_goal", { action: "clear" });
 	// A paused goal stays behind on a handoff, and in the brief's turn the model sets no other.
 	await r.tool("oms_goal", { action: "set", objective: "paused one", criteria: [{ text: "x" }] });
@@ -775,6 +776,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await assert.rejects(r.tool("oms_goal", other), /stays there, the user's to resume or end/);
 	await r.emit("before_agent_start", { prompt: "a new one", messageType: "user" });
 	await r.tool("oms_goal", other);
+	await r.emit("before_agent_start", { prompt: "drop it", messageType: "user" });
 	await r.tool("oms_goal", { action: "clear" });
 
 	// The new session has another model than the one that was chosen: nothing is sent.
@@ -919,6 +921,24 @@ run("the HUD is up from the start, can be switched and asks no model", async (r)
 	assert.deepEqual([...new Set(seen.keys)], ["oms-hud"]);
 	assert.deepEqual(r.calls(), []);
 	assert.deepEqual(r.messages, []);
+});
+
+run("the HUD says when another project waits for the user, and the projects command lists it", async (r) => {
+	// A goal paused in another project, as its session keeps it.
+	const cache = join(r.home, ".local/state/oms-v2/cache");
+	mkdirSync(cache, { recursive: true });
+	const elsewhere = join(r.home, "elsewhere");
+	mkdirSync(elsewhere);
+	writeFileSync(join(cache, "goal-1"), JSON.stringify({ cwd: elsewhere, state: "paused", until: null, objective: "SECRET" }));
+	const { text, up } = tui(r);
+	await r.emit("session_start");
+	await until("the widget", up);
+	await until("the cue", () => text().includes("another project waits for you: /oms projects"));
+	r.ctx.mode = "rpc";
+	await r.command("projects");
+	assert.match(r.notes.at(-1) ?? "", /^ {2}elsewhere {2}1 goal paused$/m);
+	assert.doesNotMatch(r.notes.at(-1) ?? "", /SECRET/);
+	assert.deepEqual(r.calls(), [], "no model and no provider");
 });
 
 run("the HUD shows a live run, keeps a failure until the next prompt and never speaks to the model", async (r) => {
@@ -1325,6 +1345,11 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	// The user's new message may.
 	await r.emit("before_agent_start", { prompt: "something else", messageType: "user" });
 	await r.tool("oms_goal", { action: "set", objective: "other", criteria: [{ text: "b" }] });
+	// Nor in the turn it set it, or in a turn of its own; the user's next message may.
+	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /only when the user asks for it in a new message/);
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
+	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /only when the user asks for it in a new message/);
+	await r.emit("before_agent_start", { prompt: "drop it", messageType: "user" });
 	assert.equal(body(await r.tool("oms_goal", { action: "clear" })), "The goal is cleared.");
 	await goalTurn(r, 1);
 	await new Promise((resolve) => setTimeout(resolve, 200));
@@ -1353,19 +1378,26 @@ run("a CI goal reads the checks of the commit here and waits on them without a t
 	r.ctx.isIdle = () => true;
 	r.ctx.hasPendingMessages = () => false;
 	const answer = onGitHub(r);
-	answer("FAILURE");
+	// Checks that passed already, on the commit the goal began with, are no new work: the
+	// extension reads them as passed, the core does not meet the goal on them.
+	answer("SUCCESS");
 	await r.tool("oms_goal", { action: "set", objective: "green CI", check: "ci" });
 	await goalTurn(r, 1);
 	await until("the check", () => r.messages.length === 1);
-	assert.match(r.messages[0]?.message.content, /^goal: not met yet \(CI failed: test\); continue toward: green CI\./);
+	assert.match(r.messages[0]?.message.content, /^goal: not met yet \(CI passed; on the commit the goal began with, so no new work\); continue toward/);
+	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "work"], { cwd: r.repo });
+	answer("FAILURE");
+	await goalTurn(r, 1);
+	await until("the check", () => r.messages.length === 2);
+	assert.match(r.messages[1]?.message.content, /^goal: not met yet \(CI failed: test\); continue toward: green CI\./);
 	// A turn that is settled twice, as after a background command's end, goes on once.
 	await r.emit("agent_settled", { aborted: false });
 	await new Promise((resolve) => setTimeout(resolve, 300));
-	assert.equal(r.messages.length, 1);
+	assert.equal(r.messages.length, 2);
 	answer("SUCCESS");
 	await goalTurn(r, 1);
-	await until("the end", () => r.messages.length === 2);
-	assert.match(r.messages[1]?.message.content, /^goal met: green CI \(CI passed\)\./);
+	await until("the end", () => r.messages.length === 3);
+	assert.match(r.messages[2]?.message.content, /^goal met: green CI \(CI passed\)\./);
 });
 
 /** One turn as Pi reports it: the prompt, each tool call before it runs, the end. */
