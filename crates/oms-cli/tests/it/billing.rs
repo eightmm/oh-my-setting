@@ -952,6 +952,19 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
         three, one,
         "three sessions in three terminals cost what one costs"
     );
+    // So does `doctor` in a login terminal of its own.
+    let mut doctor = rig.command();
+    doctor.arg("doctor").current_dir(&rig.home);
+    doctor.envs([
+        ("LC_TERMINAL", "x"),
+        ("SSH_TTY", "/dev/pts/1"),
+        ("SHLVL", "1"),
+    ]);
+    let shown = String::from_utf8(doctor.output().unwrap().stdout).unwrap();
+    assert!(
+        shown.contains("by a Pi session") && !shown.contains("not read yet"),
+        "{shown}"
+    );
     // Another CODEX_HOME is another login, of codex only.
     let codex = rig.home.join("other-codex").display().to_string();
     rig.env.push(("CODEX_HOME".into(), codex));
