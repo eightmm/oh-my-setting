@@ -183,11 +183,18 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 });
 
 run("commands answer without a TUI", async (r) => {
-	for (const args of ["", "quota", "models", "doctor", "nonsense"]) await r.command(args);
+	const levels = [{ effort: "low" }, { effort: "medium" }, { effort: "high" }];
+	const slugs = ["gpt-9.2-sol", "gpt-9.1-sol", "gpt-9-luna", "gpt-9-luna-2026-01-02"];
+	writeFileSync(join(r.home, "codex.models"), JSON.stringify({ models: slugs.map((slug) => ({ slug, visibility: "list", supported_reasoning_levels: levels })) }));
+	for (const args of ["", "quota", "models", "doctor", "nonsense", "models all"]) await r.command(args);
 	assert.match(r.notes[0] ?? "", /No agents/);
 	assert.match(r.notes[1] ?? "", /codex: logged in, subscription \(pro\), left weekly 90%/);
-	assert.match(r.notes[2] ?? "", /\[low medium high\]: gpt-9-astra, gpt-9-sol\n/);
+	// The newest of each family in columns, the rest counted, and how to see them.
+	assert.match(r.notes[2] ?? "", /^codex: logged in, subscription \(pro\), [^\n]*\n {2}gpt-9\.2-sol {2}low…high {2}default\n {2}gpt-9-luna {3}low…high {2}fast\n {2}\+2 older hidden\n/);
+	assert.match(r.notes[2] ?? "", /\n\+2 older hidden: \/oms models all lists every model; a hidden one still runs when named\.$/);
 	assert.match(r.notes[4] ?? "", /Unknown: \/oms nonsense/);
+	assert.match(r.notes[5] ?? "", /^codex: logged in[^\n]*\n {2}gpt-9\.2-sol {12}low…high {2}default\n {2}gpt-9\.1-sol {12}low…high\n/);
+	assert.doesNotMatch(r.notes[5] ?? "", /hidden/);
 	assert.deepEqual(r.calls(), []);
 });
 
@@ -546,7 +553,9 @@ run("the status names what waits, other sessions and what fills the context", as
 	await r.replace("new", "session-2");
 	assert.match(body(await r.tool("oms_status", {})), /Nothing was started in this session\.\nRunning for other sessions in this directory:\n {2}r\w+ /);
 	const models = body(await r.tool("oms_status", { about: "models" }));
-	assert.match(models, /\[low medium high\]: gpt-9-astra/);
+	assert.match(models, /^codex: logged in, subscription \(pro\), [^\n]*\n {2}gpt-9-astra {2}low…high {2}deep\n/);
+	assert.match(models, /\nclaude: login required, [^\n]*\n {2}login required: 3 models\n/);
+	assert.match(body(await r.tool("oms_status", { about: "all_models" })), /^codex: [^\n]*\n {2}gpt-9-astra /);
 	// Why each provider would or would not run, read without asking a model.
 	assert.match(models, /\nread-only asks:\n {2}agy gemini-9-neon chosen: [^\n]*left out unless named: gemini-9-argon/);
 	assert.match(models, /\n {2}codex gpt-9-sol fallback: [^\n]*same vendor as the main model/);

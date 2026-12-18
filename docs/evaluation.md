@@ -149,6 +149,10 @@ its name in that rule adds 65 characters, about 16 tokens (characters/4), to eve
 request; loaded, its declaration adds 2,269 characters. The limit became 3,863, v2's
 3,798 plus these 65, with 3,862 used.
 
+`oms_status about=all_models` (every model, where `models` shows the newest of each
+family) adds 13 characters to the schema; "pull request" written "PR" in the same tool
+pays 10 of them. The limit became 3,866, with 3,865 used.
+
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
 its report, of which OMS's frame is about 90 tokens; the worker gets about 90 tokens of

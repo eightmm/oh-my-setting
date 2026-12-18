@@ -138,7 +138,7 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 | | |
 |---|---|
 | `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, diffs; apply, judge or cancel |
-| `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
+| `/oms quota`, `/oms models`, `/oms doctor` | limits, models (the newest of each family; `/oms models all` lists every one), login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |

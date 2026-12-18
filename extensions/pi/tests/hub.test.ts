@@ -228,14 +228,24 @@ test("limits and models are fetched once, on demand", async () => {
 		quota: { windows: [{ id: "monthly", group: null, used_percent: 3.9, resets_at: null }], overage: "unknown", observed_at: 1, source: "x" },
 		capabilities: { write: "unsupported" },
 	};
-	const h = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [provider] } });
+	const replies: Record<string, unknown> = { "agent.list": { runs: [] }, "providers.list": { providers: [provider] } };
+	const h = open([], replies);
 	await h.settle();
 	assert.match(h.text(), /No agents yet/);
 	await h.press(TAB as string);
 	assert.match(h.text(), /kiro: logged in, subscription \(kiro pro\), left monthly 96%, credits unknown, plan used up[^]*#0a1b2c3d[^]*a note/);
 	await h.press(TAB as string);
-	assert.match(h.text(), /\[low\] 272k: m1/);
+	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}\[low\] 272k: m1/);
 	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);
+	// A core that sends its view of the models: the newest, and `a` for all of them.
+	const shelf = { id: "kiro", lines: ["  m2  low  default", "  +1 older hidden"], all: ["  m2  low  default", "  m1  low"], hidden: 1 };
+	replies["providers.list"] = { providers: [provider], models: [shelf] };
+	await h.press("a");
+	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}m1 {2}low\n/);
+	assert.match(h.text(), /a newest only · tab next/);
+	await h.press("a");
+	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}\+1 older hidden\n[^]*\+1 older hidden: pressing a lists every model; a hidden one still runs when named\./);
+	assert.match(h.text(), /a all models · tab next/);
 	h.hub.dispose();
 });
 

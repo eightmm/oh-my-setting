@@ -441,6 +441,34 @@ Places are file locks that the kernel frees when a session ends or dies, so a
 crash leaves none behind. A run that finds all of them taken waits and says so;
 nothing decides who is next.
 
+## How models are shown
+
+`oms-v2 models`, the Hub's models tab, `/oms models` and `oms_status about=models`
+show each account's models from the core's one view (`models` of
+`providers.list`). It reads the shape of names, never a list of them:
+
+- The family of a model is its name without version numbers and date:
+  `gpt-9.2-sol`, `gpt-9.1-sol` and `gpt-9-sol` are one family. Only the newest of
+  each family is shown.
+- A dated snapshot (`…-2026-01-02`, `…-20260102`) goes behind the same name
+  without the date. A variant `<name>-<word>` (`-healthcare`, `-mini`) goes behind
+  `<name>` and is named on its row as `+healthcare`.
+- What automatic routing picks on that account for each profile stays, marked
+  `default` (an ask's profile), `fast` or `deep`, and so does a model run on that
+  account in the last 30 days of run records (`used 3d ago`). A model on this
+  computer is marked `local`.
+- An account that needs a login, or is a metered API key, is one line with its
+  count. So is a group of Pi's models paid for otherwise than the account, such as
+  an API key Pi found: `openai (billing unknown): 45 models, run only when named`.
+- An account that shows the same models as an earlier one says `same as codex`,
+  or `same models as codex, but:` with the rows whose efforts differ.
+- Each account ends with `+N older hidden`, and the view with how to list them
+  all: `oms-v2 models --all`, `/oms models all`, the Hub's `a`, or
+  `oms_status about=all_models`.
+
+Nothing is taken out of routing: a hidden model still runs when a request names
+it, and `oms-v2 --json models` keeps the whole catalog.
+
 ## Settings
 
 `~/.config/oms-v2/config.toml`, all optional; these are the defaults:

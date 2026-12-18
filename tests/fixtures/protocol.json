@@ -2,7 +2,7 @@
   "protocol_version": 5,
   "methods": {
     "initialize": ["bash", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
-    "providers.list": ["providers"],
+    "providers.list": ["models", "providers"],
     "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],
     "agent.wait": ["run"],
@@ -62,6 +62,7 @@
   "group_combined": ["conflicts", "notes", "omitted", "parts", "patch", "unchanged"],
   "group_comparison": ["answers", "differences", "notes"],
   "group_answer": ["evidence", "label", "model", "run", "same_model_as", "same_vendor_as_caller", "tools"],
+  "shelf": ["all", "hidden", "id", "lines"],
   "provider": [
     "account", "auth", "auth_method", "billing", "capabilities", "checked_at", "id", "models", "models_source", "notes",
     "plan", "program", "provider", "quota", "sandbox", "state", "transport", "vendor", "version"

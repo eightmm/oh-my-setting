@@ -661,17 +661,21 @@ export default function oms(pi: ExtensionAPI): void {
 		void hud.limits();
 	}
 
-	async function open(ctx: ExtensionContext, tab: Tab): Promise<void> {
+	async function open(ctx: ExtensionContext, tab: Tab, all = false): Promise<void> {
 		context = ctx;
 		if (ctx.mode !== "tui") {
+			const listed = async () => {
+				const { providers, models } = await core.call("providers.list", {});
+				if (tab !== "models") return providers.map((p) => format.provider(p, true));
+				const shown = providers.filter((p) => p.program).map((p) => format.models(p, models, all));
+				return [...shown, ...(all ? [] : format.hidden(models, "/oms models all"))];
+			};
 			const body =
 				tab === "agents"
 					? (await core.call("agent.list", { limit: 30 })).runs.map(format.line)
 					: tab === "memory"
 						? [(await core.call("memory.recall", { cwd: ctx.cwd, obsolete: true })).text || "No notes."]
-						: (await core.call("providers.list", {})).providers.map((p) =>
-								tab === "models" ? format.models(p) : format.provider(p, true),
-							);
+						: await listed();
 			const main = tab === "providers" ? await mainLine(ctx) : undefined;
 			if (main) body.unshift(main.text);
 			ctx.ui.notify(body.join("\n") || "No agents yet.", "info");
@@ -712,7 +716,7 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.registerCommand("oms", {
 		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "quota", "models", "models all", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -742,7 +746,7 @@ export default function oms(pi: ExtensionAPI): void {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
 					// The memory tab is reached inside the Hub; it is no command of its own.
 					if (TABS.includes(tab as Tab) && tab !== "memory") {
-						await open(ctx, tab as Tab);
+						await open(ctx, tab as Tab, tab === "models" && value === "all");
 						if (verb === "doctor") foreignTools(ctx);
 					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
 				}
