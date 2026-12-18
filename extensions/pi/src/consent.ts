@@ -36,13 +36,11 @@ export class Consent {
 		this.refused.clear();
 	}
 
-	/** Approvals that still hold, by account. */
+	/** Approvals of this session that still hold, by account. Those of another session wait for `arrive`, which tells the user. */
 	active(): [string, Approval][] {
+		for (const [account, { until }] of this.granted) if (until !== undefined && until <= this.now()) this.granted.delete(account);
 		const here = this.host.session();
-		for (const [account, { session, until }] of this.granted) {
-			if (session !== here || (until !== undefined && until <= this.now())) this.granted.delete(account);
-		}
-		return [...this.granted];
+		return [...this.granted].filter(([, { session }]) => here !== undefined && session === here);
 	}
 
 	/** In a new session: the accounts whose approval stayed behind. */
@@ -89,7 +87,7 @@ export class Consent {
 			if (said !== "yes") {
 				throw new Error(
 					`Nobody answered whether to pay for ${paid.account}, which counts as no, so nothing was started. ` +
-						"A client that cannot show the question, such as a phone, may be the reason: the user can answer it in Pi's terminal. Do not ask again on your own.",
+						"The question may have been closed, or not shown where the user is; they can answer it in Pi's terminal. Do not ask again on your own.",
 				);
 			}
 			return start({ ...request, paid: paid.account });
