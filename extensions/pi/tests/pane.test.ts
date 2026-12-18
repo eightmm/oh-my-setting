@@ -5,17 +5,17 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { area, Pane, place } from "../src/pane.ts";
+import { area, Pane, place, tmuxColour } from "../src/pane.ts";
 import { binary, until } from "./rig.ts";
 
 const BESIDE = { at: "beside", size: 38 } as const;
 const hasTmux = spawnSync("tmux", ["-V"]).status === 0;
 
 /** A tmux server of this test only, and an environment as if Pi ran in it. */
-async function inside(work: (tmux: (...args: string[]) => string, pane: string, dir: string) => Promise<void>): Promise<void> {
+async function inside(work: (tmux: (...args: string[]) => string, pane: string, dir: string) => Promise<void>, server = "t"): Promise<void> {
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "oms-v2-pane-")));
 	const saved = { ...process.env };
-	const run = (...args: string[]) => execFileSync("tmux", ["-L", "t", ...args], { env: { ...saved, TMUX_TMPDIR: dir, TMUX: "" }, encoding: "utf8" }).trim();
+	const run = (...args: string[]) => execFileSync("tmux", ["-L", server, ...args], { env: { ...saved, TMUX_TMPDIR: dir, TMUX: "" }, encoding: "utf8" }).trim();
 	try {
 		run("new-session", "-d", "-s", "s", "-x", "200", "-y", "50", "sleep 600");
 		const [socket, pid, pane] = run("display", "-p", "-t", "s", "#{socket_path},#{pid},#{pane_id}").split(",") as [string, string, string];
@@ -50,6 +50,10 @@ test("a pane opens beside Pi, is painted, ends once when the user kills it and l
 		assert.equal(tmux("display", "-p", "-t", side, "#{pane_width}"), "38");
 		assert.equal(tmux("display", "-p", "-t", side, "#{pane_input_off}"), "1", "keys typed there go nowhere");
 		assert.equal(programs(dir).length, 1);
+		// The user's own tmux keeps its look.
+		await pane.mark();
+		assert.equal(tmux("show-options", "-w", "-t", side), "");
+		assert.equal(tmux("show-options", "-p", "-t", side), "");
 
 		tmux("kill-pane", "-t", side);
 		await until("the end is told", () => ended.length > 0);
@@ -61,6 +65,31 @@ test("a pane opens beside Pi, is painted, ends once when the user kills it and l
 		await until("no pane program is left", () => programs(dir).length === 0);
 		assert.equal(existsSync(join(dir, "oms-v2", `pane-${process.pid}.sock`)), false);
 	});
+});
+
+test("on OMS's own tmux server the pane stands apart from Pi, and nothing else changes", { skip: !hasTmux && "no tmux here" }, async () => {
+	assert.deepEqual(
+		["\x1b[38;2;181;130;255m", "\x1b[48;5;237m", "\x1b[34m", "\x1b[91m", "\x1b[39m", undefined].map(tmuxColour),
+		["#b582ff", "colour237", "colour4", "colour9", undefined, undefined],
+	);
+	await inside(async (tmux, main) => {
+		const global = tmux("show-options", "-gw");
+		const pane = new Pane(() => ["row"], () => {});
+		pane.look = { border: "colour140", tint: "colour237" };
+		await pane.open(BESIDE);
+		assert.equal(tmux("show-options", "-w", "-t", pane.id), "pane-active-border-style fg=colour140\npane-border-lines heavy\npane-border-style fg=colour140");
+		assert.equal(tmux("show-options", "-p", "-t", pane.id), "window-active-style bg=colour237\nwindow-style bg=colour237");
+		assert.equal(tmux("show-options", "-p", "-t", main), "", "Pi's pane keeps its background");
+		assert.equal(tmux("display", "-p", "-t", "s", "#{pane_id}"), main, "Pi keeps the keyboard");
+		assert.equal(tmux("display", "-p", "-t", main, "#{pane_height}"), "50", "and every row");
+		assert.equal(tmux("show-options", "-gw"), global, "no other window changes");
+		// A pane kept over /reload is marked again, without colours when the theme has none.
+		pane.look = {};
+		tmux("set-option", "-wu", "-t", pane.id, "pane-border-lines");
+		await pane.mark();
+		assert.match(tmux("show-options", "-w", "-t", pane.id), /pane-border-lines heavy/);
+		pane.close();
+	}, "oms-v2");
 });
 
 test("the pane moves with the shape of the window without a new program", { skip: !hasTmux && "no tmux here" }, async () => {

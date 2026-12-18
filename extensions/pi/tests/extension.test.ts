@@ -745,18 +745,18 @@ run("the HUD shows a live run, keeps a failure until the next prompt and never s
 	await until("the widget", up);
 
 	await r.tool("oms_delegate", { action: "ask", task: "x FAKE=gate", provider: "claude", background: true });
-	await until("the run on screen", () => /● ask claude/.test(text()));
+	await until("the run on screen", () => /● agents 1 running/.test(text()));
 	writeFileSync(join(r.home, "open"), "");
 	await until("its end", () => r.messages.length === 1);
-	await until("the run gone from the live part", () => !text().includes("● ask claude"));
-	assert.match(text(), /✓ ask claude/, "a finished run stays for a minute");
+	await until("the run gone from the live part", () => !text().includes("● agents"));
+	assert.match(text(), /✓ 1 done/, "a finished run stays for a while");
 
 	const before = r.messages.length;
 	await r.tool("oms_delegate", { action: "ask", task: "FAKE=crash", provider: "claude" });
-	await until("the failure", () => /✗ ask claude/.test(text()));
+	await until("the failure", () => /✗ 1 failed/.test(text()));
 	// Every event the HUD listens to, in the order of a turn.
 	await r.emit("before_agent_start", { prompt: "한글로 된 목표 🚀", messageType: "user" });
-	assert.doesNotMatch(text(), /✗ ask claude/, "a failure is seen until the user speaks again");
+	assert.doesNotMatch(text(), /✗ 1 failed/, "a failure is seen until the user speaks again");
 	await r.emit("tool_execution_start", { toolCallId: "t1", toolName: "bash", args: { command: "npm test" } });
 	await r.emit("tool_execution_end", { toolCallId: "t1", toolName: "bash" });
 	await r.emit("ui_prompt_start", { kind: "confirm" });

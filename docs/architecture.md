@@ -146,11 +146,16 @@ knows one.
 
 The pane has three parts under one-word names: work (repository, branch, changes, checks),
 limits (one row per account: the limit that binds first, in plain words such as
-`Fable · week`), and now (paid approvals and what needs you first, then the goal, what
-runs and on which computer). Above Pi they stand side by side in fixed shares of the
-width, beside Pi below each other; the lines above the input use the same rows. What Pi's
-footer shows already (model, effort, context, directory) is left out, and who pays for
-Pi's model is shown only when it is not a known plan. Colour stands for state only, and a
+`Fable · week`), and now. Now starts with paid approvals and what needs you, which a low
+pane keeps. Then comes Pi's own agent, `main` and what it does or how long it has been
+idle, with the goal below; its model and effort are in Pi's footer. Under an `agents` line follow the runs it started: running ones first, then those
+that ended in the last five minutes (dim when they went well). Each shows its provider, the
+model that answered (else the one chosen), its kind and its time; work on other computers
+follows. Rows that find no room are counted (`+3 more`). Above Pi the parts stand side by
+side in fixed shares of the width, beside Pi below each other. The lines above the input
+put the goal and what Pi does on one line and count the agents (`● agents 2 running`,
+`✓ 1 done`, `✗ 1 failed`). Who pays for Pi's model is shown only when it is not
+a known plan. Colour stands for state only, and a
 word goes with it: `low` at a tenth left, `used up` at none.
 
 Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
@@ -162,7 +167,12 @@ its content, four to eight rows, and grows or shrinks with it at most every thre
 A new window size moves the running pane; a size the user gave it stays until then, and
 above Pi it then no longer follows its content. A pane kept over /reload runs the new
 code, and a height an earlier version gave it is not taken for the user's. Closing it changes nothing for Pi.
-Automatic panes open only in the tmux server `oms-v2` made, never in yours.
+Automatic panes open only in the tmux server `oms-v2` made, never in yours. There the pane
+stands apart from Pi: a heavy border line in the theme's border colour (tmux 3.2 and later;
+earlier ones keep a thin line) and the background of a pending tool (tmux 3.1 and later).
+Both are options of that window and pane only, set again after /reload. A title on the
+border would take a row from Pi beside it, so there is none. A pane you ask for in your
+own tmux keeps your look.
 
 ## Sessions
 

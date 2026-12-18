@@ -5,7 +5,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
-import { area, inTmux, Pane, place } from "./pane.ts";
+import { area, inTmux, type Look, Pane, place, tmuxColour } from "./pane.ts";
 import { HUDS, isLive, type Machine, type Run, type Work } from "./protocol.ts";
 import { band, compact, lives, needed, type View } from "./view.ts";
 
@@ -15,8 +15,10 @@ export type HudMode = (typeof HUDS)[number];
 const LIMITS_MS = 5 * 60_000;
 /** Edits often come in groups. */
 const SETTLE_MS = 400;
-/** A finished agent stays visible this many seconds, a failed one until the next prompt. */
+/** Work on another computer that ended well stays visible this many seconds, a failure until the next prompt. */
 const RECENT = 60;
+/** The same for an agent; a few minutes, so that the pane still lists it. */
+const ENDED = 300;
 /** Commands after which there is something new on another computer. */
 const AFAR = /\boms-v2\s+(on|attach)\s/;
 /** New sizes often come in rows. */
@@ -156,6 +158,9 @@ export class Hud {
 			this.pane.draw = this.side;
 			this.pane.need = this.need;
 			this.pane.ended = this.closed;
+			// One from an older version gets this version's look.
+			this.pane.look = this.colours();
+			void this.pane.mark();
 		}
 		this.paint();
 		const turn = ++this.turn;
@@ -176,6 +181,7 @@ export class Hud {
 		else if (!pane) {
 			const opening = new Pane(this.side, this.closed);
 			opening.need = this.need;
+			opening.look = this.colours();
 			opening.area = now;
 			this.pane = opening;
 			opening.open(to).then(this.resized, () => opening.close(false));
@@ -185,6 +191,12 @@ export class Hud {
 			await pane.moveTo(found.at, to).catch(() => {});
 		}
 		this.paint();
+	}
+
+	/** The pane's border in the colour Pi gives borders, its background in that of a pending tool. */
+	private colours(): Look {
+		const theme = this.theme;
+		return { border: tmuxColour(theme?.getFgAnsi?.("borderAccent")), tint: tmuxColour(theme?.getBgAnsi?.("toolPendingBg")) };
 	}
 
 	private drop(): void {
@@ -218,7 +230,7 @@ export class Hud {
 	private now(): View {
 		const now = Date.now() / 1000;
 		const fresh = (run: Run) =>
-			isLive(run) || (run.finished_at ?? 0) > (run.status === "succeeded" || run.status === "cancelled" ? now - RECENT : this.asked);
+			isLive(run) || (run.finished_at ?? 0) > (run.status === "succeeded" || run.status === "cancelled" ? now - ENDED : this.asked);
 		const runs = this.host.runs().filter(fresh);
 		this.view.runs = [...runs.filter(isLive), ...runs.filter((r) => !isLive(r)).reverse()];
 		const told = (work: Work) =>
