@@ -73,8 +73,9 @@ checked against the clock at every look. Sessions of one user share the readings
 settled subscription login (`cache/`, private files): one of them starts the CLI, the
 others take its answer for at most 5 minutes, so more sessions start no more CLIs. A
 reading is shared only with a session with the same login, program (path, size, build
-time), configuration directory, billing settings and `oms-v2` version; a login with a key
-or any credential in the environment is never shared. Missing, metered or unclear logins
+time), configuration directory, billing settings and `oms-v2` version, whatever project,
+shell or terminal each runs in (directory, tmux, ssh, locale, virtual environment); a login
+with a key or any credential in the environment is never shared. Missing, metered or unclear logins
 are shared for 15 seconds only. A run still reads fresh before it starts, so billing
 checks are as strict as without sharing; what sharing can show is the state of up to
 5 minutes ago, also after a new login or logout in another terminal. Commands such as
