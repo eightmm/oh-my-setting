@@ -276,6 +276,12 @@ mod tests {
     #[test]
     fn credits_stay_off_for_a_fresh_run_and_a_resumed_one() {
         let (cfg, model) = (Config::default(), ModelInfo::named("gemini-4-neon"));
+        let at = PathBuf::from("/nowhere");
+        let paths = crate::config::Paths {
+            config: at.clone(),
+            state: at.clone(),
+            data: at.clone(),
+        };
         for resume in [None, Some("conv")] {
             let job = Job {
                 program: Path::new("agy"),
@@ -285,6 +291,10 @@ mod tests {
                 mode: Mode::ReadOnly,
                 resume,
                 cfg: &cfg,
+                paths: &paths,
+                cwd: &at,
+                copy: None,
+                sandbox: None,
             };
             let args = command(&job).args;
             let at = args.iter().position(|a| a == "--settings").unwrap();
