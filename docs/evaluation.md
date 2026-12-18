@@ -154,6 +154,10 @@ recall before asking again`) cost 7 characters, paid for by shorter wording of t
 (`node tests/context.ts`: 4,215). The lines it adds to `oms_memory`'s own description
 (no note for one task's instruction; propose keeping a correction made twice), 111
 characters, are read only once `tool_search` loads it.
+Saying that a review takes a follow-up (`review` in `id`) and `A...B` in `base` then added
+13 characters, about 3 tokens; the limit became 3,876, v2's 3,863 plus these 13, with 3,874
+used. Whatever else a pull request needs is in `oms-v2 ci --now`, which costs nothing until
+it is run.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
