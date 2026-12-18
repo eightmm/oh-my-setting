@@ -638,6 +638,8 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let state = job()["state"].clone();
     assert!(state.as_str().unwrap().contains("accounting"), "{state}");
     fs::remove_file(rig.home.join("far/slurm/fail.sacct")).unwrap();
+    // The accounting names no kind of GPU: the one the queue named stays.
+    rig.put("far/slurm/101.bare", "");
     let done = wait().wait_with_output().unwrap();
     assert_eq!(done.status.code(), Some(3), "{done:?}");
     assert!(out(&done).contains("out of memory\n"), "{done:?}");
@@ -645,6 +647,9 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         out(&done).ends_with(&format!("[{id}: job 101 on lab: FAILED]\n")),
         "{done:?}"
     );
+    let kept = rig.read(&format!(".local/state/oms-v2/remote/{id}.json"));
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept["slurm"]["rows"][0]["gpu_type"], "a100", "{kept}");
     assert_eq!(rig.json(&["machines"])["running"], serde_json::json!([]));
 
     // A number from a job that went well, with the code it ran on. The queue's login

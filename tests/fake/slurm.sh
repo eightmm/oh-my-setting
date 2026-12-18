@@ -3,7 +3,7 @@
 # job: state, reason, GPUs, time limit, exit code, one a line. A job with a file
 # N.gone is known to the accounting only. fail.squeue makes squeue say what is in it.
 # A seventh line `other` makes it a job of another user; a file N_T is task T of
-# array N.
+# array N. With N.bare the accounting names no GPU of it.
 cd "$HOME/slurm" || exit 1
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
 [ ! -f "fail.${0##*/}" ] || { cat "fail.${0##*/}"; exit 1; }
@@ -40,6 +40,7 @@ sacct)
 	for id in $all; do
 		row "$id"
 		case " $* " in *" -u "*) [ "$owner" != other ] || continue ;; esac
+		[ ! -e "$id.bare" ] || tres=cpu=2
 		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\0371797000000\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$code" "$dir"
 	done
 	;;

@@ -873,6 +873,8 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     slurm.rows = rows
         .map(|row| Job {
             output: row.output.clone().or_else(|| named(row)),
+            gpu_type: (row.gpu_type.clone())
+                .or_else(|| before.iter().find(|b| b.task == row.task)?.gpu_type.clone()),
             ..row.clone()
         })
         .collect();
