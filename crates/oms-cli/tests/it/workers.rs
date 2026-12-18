@@ -637,7 +637,8 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     let write = |p: &str| json!({"provider": p, "mode": "write", "action": "delegate"});
     // Its verify command would run worker-written code, so only inside the sandbox.
     let mut checked = write("codex");
-    checked["verify"] = json!("touch \"$HOME/ran\"");
+    let verify = "test -f made-by-codex && touch built \"$HOME/ran\" && echo checked; exit 3";
+    checked["verify"] = json!(verify);
     let a = c.run("FAKE=edit", checked);
     let b = c.run("FAKE=edit", write("claude"));
     let mut pi = write("pi");
@@ -646,14 +647,18 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     let (a, b) = (c.wait(&a), c.wait(&b));
     assert_eq!(a["changed_files"], json!(["M\ta.txt", "A\tmade-by-codex"]));
     assert_eq!(b["changed_files"], json!(["M\ta.txt", "A\tmade-by-claude"]));
-    assert_eq!(
-        (&a["status"], &a["verified"]),
-        (&json!("succeeded"), &Value::Null)
-    );
-    let said = a["route"].as_array().unwrap().iter().any(|n| {
-        n == "verify did not run: it needs the OMS sandbox (bubblewrap ≥0.5); not available here"
-    });
-    assert!(said && !rig.home.join("ran").exists(), "{a}");
+    // It sees the worker's change, writes only in the copy and adds nothing to the patch.
+    assert_eq!(a["status"], "succeeded");
+    if boundary() {
+        let verified =
+            json!({"command": verify, "passed": false, "exit_code": 3, "tail": "checked"});
+        assert_eq!(a["verified"], verified);
+    } else {
+        let mut notes = a["route"].as_array().unwrap().iter();
+        let said = notes.any(|n| n.as_str().unwrap().starts_with("verify did not run: "));
+        assert!(said && a["verified"].is_null(), "{a}");
+    }
+    assert!(!rig.home.join("ran").exists(), "{a}");
     let refused = c.try_run("x", json!({"verify": "true"})).unwrap_err();
     assert!(
         refused["message"]
@@ -672,6 +677,16 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     assert_eq!(
         fs::read_to_string(rig.repo.join("made-by-codex")).unwrap(),
         "by codex\n"
+    );
+    // Where the sandbox cannot be made it does not run, and the route says why.
+    rig.break_bwrap();
+    let mut again = write("codex");
+    again["verify"] = json!(verify);
+    let r = c.finish("FAKE=edit", again);
+    let notes = r["route"].to_string();
+    assert!(
+        r["verified"].is_null() && notes.contains("verify did not run: "),
+        "{r}"
     );
 }
 

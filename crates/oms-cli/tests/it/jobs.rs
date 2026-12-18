@@ -1,5 +1,5 @@
 //! Background shell commands through the real binary.
-use crate::rig::{Client, Rig, alive, eventually};
+use crate::rig::{Client, Rig, alive, boundary, eventually};
 use serde_json::{Value, json};
 use std::{fs, time::Duration};
 
@@ -299,6 +299,24 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     c.call("goal.update", json!({"session": "s2", "op": "clear"}))
         .unwrap();
     assert_eq!(get(&mut c, "s2"), Value::Null);
+    // A check command runs in the OMS sandbox around its repository where it can be
+    // made: the repository is writable, the home directory around it is not.
+    let env = json!({"PATH": "/usr/bin:/bin", "HOME": rig.home});
+    let boxed = json!({"sandbox": true, "env": env});
+    let run = finish(&mut c, &rig, "touch made \"$HOME/out\"", boxed.clone());
+    let sealed = boundary();
+    assert!(rig.repo.join("made").exists());
+    assert_eq!(rig.home.join("out").exists(), !sealed, "{run}");
+    if sealed {
+        rig.break_bwrap();
+        let run = finish(&mut c, &rig, "true", boxed);
+        assert!(
+            run["route"]
+                .to_string()
+                .contains("not in the OMS sandbox: "),
+            "{run}"
+        );
+    }
 }
 
 #[test]

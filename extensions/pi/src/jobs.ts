@@ -204,13 +204,13 @@ function shell(pi: ExtensionAPI) {
 	return { shellPath, options: { ...(shellPath ? { shellPath } : {}), ...(commandPrefix ? { commandPrefix } : {}) } };
 }
 
-/** Starts `line` in the background as `bash` would, with Pi's environment and shell, for OMS itself: nobody is told of its end. */
+/** Starts `line` in the background for OMS itself, in the OMS sandbox where it can be made, else as `bash` would: nobody is told of its end. */
 export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContext, line: string): Promise<Run> {
 	const { shellPath, options } = shell(pi);
 	let started: Run | undefined;
 	const exec: BashOperations["exec"] = async (text, cwd, { env = process.env }) => {
 		const session = ctx.sessionManager.getSessionId();
-		({ run: started } = await core.call("job.start", { command: text, cwd, env, name: line, session, shell: getShellConfig(shellPath).shell }));
+		({ run: started } = await core.call("job.start", { command: text, cwd, env, name: line, session, shell: getShellConfig(shellPath).shell, sandbox: true }));
 		return { exitCode: 0 };
 	};
 	const bash = createBashToolDefinition(ctx.cwd, { ...options, operations: { exec } });

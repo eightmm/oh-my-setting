@@ -300,6 +300,10 @@ pub struct JobRequest {
     pub session: Option<String>,
     /// The shell that gets the command after `-c`.
     pub shell: Option<String>,
+    /// In the OMS sandbox where it can be made: its repository writable, the
+    /// rest read-only or absent, no network, an empty home, few variables.
+    #[serde(default)]
+    pub sandbox: bool,
 }
 
 /// Git snapshots at the endpoints, not a guarantee about every input read.

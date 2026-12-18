@@ -104,6 +104,10 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 	const idle = await r.tool("oms_agents", { action: "delegate", task: "claim it", write: true });
 	assert.match(body(idle), /No file was changed/);
+	// Its verify command runs code the worker wrote, so only in the OMS sandbox, in the copy.
+	const checked = body(await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true, verify: "grep -q changed a.txt" }));
+	const sealed = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
+	assert.match(checked, sealed ? /\nIts verify command passed in its copy: grep -q changed a\.txt\n/ : /\nverify did not run: /);
 });
 
 run("a lost core interrupts its runs once and the next call starts another", async (r) => {
@@ -1126,14 +1130,17 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await userTurn(r, "until never, again", never);
 	await goalTurn(r, 1, { stopReason: "error", errorMessage: "429 You exceeded your current quota, please check your plan and billing details." });
 	await until("the end", () => r.notes.at(-1)?.startsWith("Goal stopped: 429 You exceeded your current quota") === true);
-	// A check that hangs is cancelled when the user pauses the goal.
-	const hang = { action: "set", objective: "never", check: "touch ../began; sleep 2; touch ../ended" };
+	// A check that hangs is cancelled when the user pauses the goal. Where bwrap works it runs in the
+	// OMS sandbox: the repository is writable, the home directory around it is not.
+	const outside = join(r.home, "outside");
+	const hang = { action: "set", objective: "never", check: `touch began; touch ${outside}; sleep 2; touch ended` };
 	await userTurn(r, "wait for it", hang);
-	await until("the check", () => existsSync(join(r.home, "began")));
+	await until("the check", () => existsSync(join(r.repo, "began")));
 	await inHub(r, "g");
 	await until("the pause", () => r.notes.at(-1)?.startsWith("goal paused: paused in the Agent Hub") === true);
 	await new Promise((resolve) => setTimeout(resolve, 2500));
-	assert.equal(existsSync(join(r.home, "ended")), false);
+	assert.equal(existsSync(join(r.repo, "ended")), false);
+	assert.equal(existsSync(outside), spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status !== 0);
 });
 
 run("a goal with criteria is met only by ticks a command of the session verified, and the model clears it while it runs", async (r) => {

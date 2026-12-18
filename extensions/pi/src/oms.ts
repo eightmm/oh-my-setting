@@ -385,33 +385,34 @@ export default function oms(pi: ExtensionAPI): void {
 		label: "OMS agents",
 		description:
 			"Other coding agents (codex, claude, agy, kiro, pi), in parallel. ask: an opinion. delegate: a subtask. " +
-			"review: the uncommitted diff, or changes since base. verify: test a claim. result: a run's report, transcript or verdict. " +
-			"cancel: stop a run or background command. Workers see only the task and the directory; reports are claims to check. " +
-			"Not for small tasks. With background the result arrives as a message; never poll. write returns a patch for oms_changes.",
+			"review: uncommitted changes, or since base. verify: test a claim. result: a run's report, transcript, verdict. " +
+			"cancel: a run or background command. Workers see only the task and the directory; reports are claims to check. " +
+			"Not for small tasks. background: the result comes as a message; never poll. write returns a patch for oms_changes.",
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String({ description: "Goal, paths, constraints, what to report" })),
-			id: Type.Optional(Type.String({ description: "result, cancel: the run. ask, delegate: follow up on it" })),
+			id: Type.Optional(Type.String({ description: "result, cancel: the run; ask, delegate: to follow up" })),
 			provider: Type.Optional(
-				Type.String({ description: "Omit to let OMS choose; or an account from oms_status. A paid one only if the user asked" }),
+				Type.String({ description: "Omit to let OMS choose, or an account from oms_status; paid only if the user asked" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy" })),
+			verify: Type.Optional(Type.String({ description: "write: its test command" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
 			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B to compare with" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			transcript: Type.Optional(Type.Boolean({ description: "result: output so far, or from offset" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
-			check_workspace: Type.Optional(Type.Boolean({ description: "result: compare Git with a recorded verification command" })),
+			check_workspace: Type.Optional(Type.Boolean({ description: "result: compare Git with what a job recorded" })),
 		}),
 		executionMode: "parallel",
 		async execute(call, params, signal, onUpdate, ctx) {
 			// Field by field: Pi lets arguments pass that the schema does not offer.
 			const { action, task, id, provider, model, effort, profile, base: since } = params;
-			const { write, background: detached, timeout_minutes } = params;
+			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
@@ -429,7 +430,7 @@ export default function oms(pi: ExtensionAPI): void {
 				profile,
 				continue_run: id,
 				base: since,
-				...(write ? { mode: "write" as const } : {}),
+				...(write ? { mode: "write" as const, ...(verify ? { verify } : {}) } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};
 			const told = !write && (await tell(request, call));

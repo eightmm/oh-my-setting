@@ -102,11 +102,15 @@ in its directory: a core that ends meanwhile leaves the run `interrupted`, and t
 one starts it anew as a run of its own (its route says which), without the consent to
 pay, if the reset is still within 24 h.
 
-A write run may carry `verify` (`agent.run`, `oms-v2 run --verify`; not offered to Pi's
-model until it can run), a command to check its copy with once the worker has succeeded. It runs code the worker wrote, so it runs only inside the OMS
-sandbox, which is not in this core yet: the run returns its patch with the route
-note `verify did not run: it needs the OMS sandbox (bubblewrap ≥0.5); not available
-here`, and `verified` stays empty. Where a `verified` record says the command
+A write run may carry `verify` (`agent.run`, `oms-v2 run --verify`, `oms_agents`), a
+command to check its copy with once the worker has succeeded and its patch is taken. It
+runs code the worker wrote, so it runs only inside the OMS sandbox of a Pi worker's
+commands (`sandbox.rs`), around the copy: no network, an empty home, the copy the only
+writable place, and what it writes stays out of the patch. A goal's check command runs
+in the same sandbox around its repository where it can be made (`job.start` with
+`sandbox`), still only once the user approved it. Where that sandbox cannot be
+made the run returns its patch with the route note `verify did not run: …` and why, and
+`verified` stays empty. Where a `verified` record says the command
 failed, the extension leaves the patch out of what it offers the model, and the
 Agent Hub asks once more before applying it. A Claude worker can take
 an instruction at once, because its stdin stays open until its final event. One
@@ -313,7 +317,8 @@ only once that plan has reset; every other pause is the user's to end. The model
 neither clears a paused or stopped goal nor sets a new one over it (which would
 reset its limits), unless the user began this turn: a new message of theirs allows
 one such `set`. A check command runs after every turn outside the guards of a tool
-call, with the session's environment, so once the core would take the goal `set` shows
+call, in the OMS sandbox around its repository where that can be made and else with the
+session's environment, so once the core would take the goal `set` shows
 the command, exactly as it runs, to the user, and the core takes it only as approved; a
 command with tabs or control characters, or one where no question can be shown, as in
 print mode, is refused, and CI or criteria are left. The core keeps
@@ -585,7 +590,7 @@ type `/reload` once they have finished.
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
 | `agent.verdict` | `id`, `verdict` | `run` |
-| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell` | `run`; returns at once |
+| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, `sandbox` (in the OMS sandbox where it can be made; the route says why not) | `run`; returns at once |
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |

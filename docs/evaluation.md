@@ -129,11 +129,11 @@ on a model. The `recap` view of `oms_status` then added 73 characters, about 18 
 `oms_memory` then became a deferred tool as well: the `oms_status` rule names it
 with 74 characters, 18 tokens with `o200k_base`, in every request; loaded, its declaration
 adds 1,017 characters, 228 tokens. The limit became 3,750, with 3,743 used.
-`oms_goal`'s place in that rule (`oms_goal by "persistent" (many turns until a check
-passes)`, 60 characters) made it 3,810, with 3,803 used (`node tests/context.ts`:
-4,155). `verify` of `oms_agents` (81 more) waits until it can run in the OMS sandbox.
-`oms_goal` itself, 1,258 characters or about 315 tokens, is declared only while a goal
-is set.
+`oms_goal`'s place in that rule (`oms_goal by "persistent" (work until a check passes)`)
+and `verify` of `oms_agents`, which runs in the OMS sandbox, made it 3,884; shorter
+wording of `oms_agents` and of the `oms_goal` and `oms_handoff` rules brought it back to
+3,810, now the limit (`node tests/context.ts`: 4,162). `oms_goal` itself, 1,258
+characters or about 315 tokens, is declared only while a goal is set.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

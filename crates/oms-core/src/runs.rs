@@ -54,8 +54,6 @@ const LOOKS: usize = 16;
 pub const PARK_LIMIT: i64 = 24 * 3600;
 /// How often one run waits for a reset before it fails with the refusal.
 const PARKS: u32 = 3;
-/// Why a write run's `verify` command does not run yet.
-pub const NO_SANDBOX: &str = "needs the OMS sandbox (bubblewrap ≥0.5); not available here";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -248,7 +246,7 @@ impl Manager {
                 let base = self.store.base(&run.id);
                 let kept = match base.filter(|_| !self.store.is_collected(&run.id)) {
                     Some(base) => {
-                        self.keep_change(&mut run, Checkout::reopen(&copy, base))
+                        self.keep_change(&mut run, Checkout::reopen(&copy, base), None)
                             .await
                     }
                     // No worker ran in it yet, or its change is already kept.
@@ -1498,6 +1496,7 @@ impl Manager {
             },
             |line| seen.line(line),
         );
+        let stop = cancelled.clone();
         let exit = {
             let (mut cancelled, mut halting) = (cancelled, false);
             let plan = self.out_of_plan(&call);
@@ -1532,15 +1531,23 @@ impl Manager {
         }
         run.child = None;
         describe(&mut run, &text);
+        // Worker-written code runs only inside the OMS sandbox, in the copy.
+        let verify = match (&call.req.verify, &checkout) {
+            (Some(command), Some(copy)) if outcome.is_ok() => {
+                match self.boundary(&copy.path, &copy.cwd, command).await {
+                    Ok(spec) => Some((spec, stop)),
+                    Err(why) => {
+                        run.route.push(format!("verify did not run: {why}"));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         let kept = match checkout {
-            Some(copy) => self.keep_change(&mut run, copy).await,
+            Some(copy) => self.keep_change(&mut run, copy, verify).await,
             None => Ok(()),
         };
-        // Worker-written code runs only inside the sandbox, which this core lacks.
-        if call.req.verify.is_some() {
-            run.route
-                .push(format!("verify did not run: it {NO_SANDBOX}"));
-        }
         run.route.retain(|note| !note.starts_with("overlap: "));
         run.route.extend(self.overlaps(&run, true).await);
         self.update(call.id, |live| *live = run);
@@ -1552,7 +1559,12 @@ impl Manager {
 
     /// Stores what a write worker changed, finished or not, then drops its copy.
     /// A copy whose changes cannot be read stays where it is.
-    async fn keep_change(&self, run: &mut RunRecord, copy: Checkout) -> Result<()> {
+    async fn keep_change(
+        &self,
+        run: &mut RunRecord,
+        copy: Checkout,
+        verify: Option<(Spec, watch::Receiver<bool>)>,
+    ) -> Result<()> {
         let patch = self.store.patch(&run.id);
         let change = copy.change(&patch).await.map_err(|e| {
             let at = copy.path.display();
@@ -1566,9 +1578,16 @@ impl Manager {
             run.patch = Some(patch.display().to_string());
         }
         // What a verifier writes is a by-product, but work must not vanish.
-        if run.action == Action::Verify || change.left_out.is_empty() {
-            // A core that dies while it removes the copy leaves half of it.
+        let done = run.action == Action::Verify || change.left_out.is_empty();
+        if done {
+            // A core that dies while it removes the copy leaves half of it. Marked
+            // before `verify`, so that nothing it builds comes into the patch.
             self.store.collected(run)?;
+        }
+        if let Some((spec, stop)) = verify {
+            run.verified = Some(verified(spec, stop).await);
+        }
+        if done {
             copy.remove().await;
             return Ok(());
         }
@@ -1586,6 +1605,38 @@ impl Manager {
             Err(_) => run.kept = Some(path.display().to_string()),
         }
         Ok(())
+    }
+
+    /// A command run in the OMS sandbox for `copy`, starting in `cwd`: no network, an
+    /// empty home, only the copy writable. Why not, where the sandbox cannot be made.
+    pub async fn boundary(
+        &self,
+        copy: &Path,
+        cwd: &Path,
+        command: &str,
+    ) -> std::result::Result<Spec, String> {
+        let home = crate::sandbox::home();
+        let read = &self.cfg.sandbox_read;
+        let bwrap = crate::sandbox::check(&self.paths.state, home.as_deref(), read).await?;
+        let home = home.ok_or("HOME is not an absolute path")?;
+        let filter = crate::sandbox::filter_file(&self.paths.state)?;
+        let readable = crate::sandbox::readable(Some(&home), read);
+        let shown = crate::sandbox::env();
+        let mut args = crate::sandbox::wrap(&bwrap, &filter, copy, &home, &readable, &shown);
+        let program = std::path::PathBuf::from(args.remove(0));
+        let at = cwd.display().to_string();
+        let run = r#"cd "$1" || exit 1; eval "$2""#;
+        args.extend(["/bin/sh", "-c", run, "sh", &at, command].map(String::from));
+        Ok(Spec {
+            program,
+            args: args.into_iter().map(std::ffi::OsString::from).collect(),
+            env: process::helper_env(&[]),
+            merged: true,
+            cwd: copy.to_path_buf(),
+            stdin: Vec::new(),
+            hold_stdin: false,
+            timeout: Duration::from_secs(self.cfg.limits.timeout_secs.clamp(1, 7 * 24 * 3600)),
+        })
     }
 
     /// Only a look that may start a turn (`turn`) is kept for `record_turn`;
@@ -2401,4 +2452,43 @@ fn wire_id(run: &str, key: &str) -> String {
 fn millis() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Runs the `verify` command of a write run in the OMS sandbox. What it prints
+/// comes from code the worker wrote, so only its redacted end is kept.
+async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verified {
+    const TAIL: usize = 2000;
+    let command = spec
+        .args
+        .last()
+        .map_or(String::new(), |c| c.to_string_lossy().into());
+    let limit = spec.timeout.as_secs();
+    let mut out = String::new();
+    let exit = process::run(
+        spec,
+        stop,
+        |_| {},
+        |line| {
+            out.push_str(line);
+            out.push('\n');
+            if out.len() > 16 * TAIL {
+                out = scrub::tail(&out, TAIL).to_string();
+            }
+            true
+        },
+    )
+    .await;
+    let (exit_code, note) = match exit.map(|e| e.end) {
+        Ok(End::Exited(code)) => (Some(code), None),
+        Ok(End::TimedOut) => (None, Some(format!("stopped after {limit} s"))),
+        Ok(_) => (None, Some("cancelled".to_string())),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    out.extend(note.map(|n| format!("[{n}]")));
+    Verified {
+        command: scrub::redact(&command).into_owned(),
+        passed: exit_code == Some(0),
+        exit_code,
+        tail: scrub::redact(scrub::tail(out.trim_end(), TAIL)).into_owned(),
+    }
 }

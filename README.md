@@ -149,7 +149,7 @@ oms-v2 run "Is this locking scheme sound?"          # ask
 oms-v2 run --action review "Check the retry logic"  # gets the uncommitted diff
 oms-v2 run --action review --base main "Ready to merge?"  # all changes since main
 oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
-oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # needs the OMS sandbox
+oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # in the OMS sandbox
 oms-v2 run --dry-run --action review x              # who would run, and why
 oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms-v2 agents | watch | result ID [--patch] | cancel ID
