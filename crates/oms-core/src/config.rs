@@ -353,6 +353,22 @@ fn hud_settings<'de, D: serde::Deserializer<'de>>(
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct GoalSettings {
+    /// Run a goal's check in the OMS sandbox where it can be made: no network, an
+    /// empty home. The user approves the command either way.
+    pub check_sandbox: bool,
+}
+
+impl Default for GoalSettings {
+    fn default() -> Self {
+        Self {
+            check_sandbox: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub billing: Billing,
     pub limits: Limits,
@@ -371,6 +387,7 @@ pub struct Config {
     pub hud: HudSettings,
     /// Let Pi's `bash` run commands in the background and shorten long output.
     pub bash: bool,
+    pub goal: GoalSettings,
     pub providers: BTreeMap<String, Provider>,
     pub accounts: BTreeMap<String, Account>,
     pub machines: BTreeMap<String, Machine>,
@@ -390,6 +407,7 @@ impl Default for Config {
             tmux: true,
             hud: HudSettings::default(),
             bash: true,
+            goal: GoalSettings::default(),
             providers: BTreeMap::new(),
             accounts: BTreeMap::new(),
             machines: BTreeMap::new(),

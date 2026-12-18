@@ -11,7 +11,7 @@ import * as format from "./format.ts";
 import type { Goal, GoalOp, Methods, Run } from "./protocol.ts";
 
 export interface GoalHost {
-	core: Pick<Core, "call" | "started">;
+	core: Pick<Core, "call" | "started" | "sandbox">;
 	/** Starts a command as `bash` with background would; nobody is told of its end. */
 	command(ctx: ExtensionContext, line: string, timeout?: number): Promise<Run>;
 	/** Work of this session whose end starts a turn or is told anyway. */
@@ -312,7 +312,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					if (!commands.length || !/once the user approved it/.test(error.message)) throw error;
 					const nobody = "nothing was set; check ci, or give criteria without commands";
 					if (!ctx.hasUI) throw new Error(`A goal's commands need the user's approval, and no question can be shown here: ${nobody}.`);
-					const shown = commands.join("\n");
+					// Why an install or a download in it fails.
+					const boxed = check && !ci && (await core.sandbox()) ? ["The check runs in the OMS sandbox: no network, empty home."] : [];
+					const shown = [...commands, ...boxed].join("\n");
 					if (format.clean(shown) !== shown) throw new Error(`A command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
 					if (!(await ctx.ui.confirm("Run these commands for the goal?", shown, { signal }))) {
 						throw new Error(`The user did not approve the goal's commands: ${nobody}. Do not ask for them again on your own.`);

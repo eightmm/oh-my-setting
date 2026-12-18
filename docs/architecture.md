@@ -343,10 +343,12 @@ only once that plan has reset; every other pause is the user's to end. The model
 neither clears a paused or stopped goal nor sets a new one over it (which would
 reset its limits), unless the user began this turn: a new message of theirs allows
 one such `set`. A check command runs after every turn outside the guards of a tool
-call, in the OMS sandbox around its repository where that can be made and else with the
+call, in the OMS sandbox around its repository where that can be made (`[goal]
+check_sandbox`, on by default; `initialize` says `goal_check_sandbox`) and else with the
 session's environment, so once the core would take the goal `set` shows
 the command, and the command of each criterion, exactly as they run, to the user in one
-question, and the core takes them only as approved and only as given (a command that
+question, which says when the check runs in the sandbox (no network, an empty home, so
+an install or a download in it fails), and the core takes them only as approved and only as given (a command that
 trimming or redaction would change is refused); a command with tabs, or one where no
 question can be shown, as in print mode, is refused, and CI or criteria without
 commands are left. The core keeps one goal per Pi session (`goal.update`), so it

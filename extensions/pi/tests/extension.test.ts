@@ -1102,7 +1102,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await assert.rejects(r.tool("oms_goal", { ...start, check: "true\tx" }), /tabs or control characters, which cannot be shown as they are/);
 	yes = true;
 	const started = await userTurn(r, "fix it until a.txt says done", start);
-	assert.deepEqual(asked, Array(2).fill(`Run these commands for the goal?\nafter every turn: ${check}`));
+	assert.deepEqual(asked, Array(2).fill(`Run these commands for the goal?\nafter every turn: ${check}\nThe check runs in the OMS sandbox: no network, empty home.`));
 	assert.match(started, /^goal: a\.txt says done\ncheck: echo took \$\$ ms; grep -q done a\.txt exits 0\nactive · turn 0\/4\nOMS checks it when this turn has ended and continues if it is not met\.$/);
 	assert.ok(r.notes.includes("Goal set: a.txt says done · turn 0/4 · active. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it."));
 	await until("the check", () => said().length === 1);
@@ -1183,6 +1183,8 @@ run("a goal the model started goes on after each turn until its check passes", a
 
 run("a goal with criteria is met only by runs of the commands the user approved for them, and the model clears it while it runs", async (r) => {
 	r.ctx.hasPendingMessages = () => false;
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[goal]\ncheck_sandbox = false\n");
 	const said = () => r.messages.filter(({ message }) => message.customType === "oms-goal").map(({ message }) => message.content as string);
 	// Without OMS's background bash, as in print mode, no command of a goal can run; without any check there is no goal.
 	for (const set of [{ check: "true" }, { criteria: [{ text: "y", command: "true" }] }]) {
@@ -1261,6 +1263,12 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /cannot be read/);
 	await inHub(r, "e", "e");
 	await assert.rejects(r.tool("oms_goal", { action: "status" }), /This session has no goal/);
+	// With the sandbox turned off a check runs as the user's bash would, and the dialog does not promise it.
+	const outside = join(r.home, "unboxed");
+	asked.length = 0;
+	await userTurn(r, "until it is there", { action: "set", objective: "unboxed", check: `touch ${outside}` });
+	assert.deepEqual(asked, [`Run these commands for the goal?\nafter every turn: touch ${outside}`]);
+	await until("the check", () => existsSync(outside));
 });
 
 run("a CI goal reads the checks of the commit here and waits on them without a turn", async (r) => {

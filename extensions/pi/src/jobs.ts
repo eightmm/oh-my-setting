@@ -204,8 +204,9 @@ function shell(pi: ExtensionAPI) {
 	return { shellPath, options: { ...(shellPath ? { shellPath } : {}), ...(commandPrefix ? { commandPrefix } : {}) } };
 }
 
-/** Starts `line` in the background for OMS itself, in the OMS sandbox where it can be made, else as `bash` would: nobody is told of its end. */
+/** Starts `line` in the background for OMS itself, in the OMS sandbox where it can be made unless `[goal] check_sandbox = false`, else as `bash` would: nobody is told of its end. */
 export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContext, line: string, timeout?: number): Promise<Run> {
+	const sandbox = await core.sandbox();
 	const { shellPath, options } = shell(pi);
 	let started: Run | undefined;
 	const exec: BashOperations["exec"] = async (text, cwd, { env = process.env }) => {
@@ -217,7 +218,7 @@ export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContex
 			name: line,
 			session,
 			shell: getShellConfig(shellPath).shell,
-			sandbox: true,
+			sandbox,
 			...(timeout ? { timeout_secs: timeout } : {}),
 		}));
 		return { exitCode: 0 };

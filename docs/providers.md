@@ -479,6 +479,9 @@ max_fallbacks = 2
 timeout_secs = 1800                 # an agent run, a verify command, a goal's check
 keep_runs = 200
 
+[goal]
+check_sandbox = true                # a goal's check: no network, an empty home
+
 [providers.agy]                     # name fragments, matched against the catalog
 fast = ["hydrogen"]
 balanced = ["neon"]
