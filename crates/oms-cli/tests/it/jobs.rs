@@ -1,7 +1,7 @@
 //! Background shell commands through the real binary.
 use crate::rig::{Client, Rig, alive, eventually};
 use serde_json::{Value, json};
-use std::{fs, time::Duration};
+use std::fs;
 
 fn start(c: &mut Client, rig: &Rig, command: &str, extra: Value) -> Result<Value, Value> {
     let mut params = json!({"command": command, "cwd": rig.repo.display().to_string(), "env": {"PATH": "/usr/bin:/bin"}});
@@ -248,15 +248,11 @@ fn progress_shows_as_activity_and_only_its_last_state_is_kept() {
     // Also beyond what the first part of a log holds, the newest lines show.
     rig.put("open", "");
     let mut shown = String::new();
-    for _ in 0..200 {
+    eventually("the newest lines", || {
         let page = c.call("agent.output", id.clone()).unwrap();
         shown = page["text"].as_str().unwrap().into();
-        if shown.contains("row 90000 ") {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    assert!(shown.contains("row 90000 "), "{}", &shown[..200]);
+        shown.contains("row 90000 ")
+    });
     rig.put("close", "");
     assert_eq!(c.wait(run["id"].as_str().unwrap())["status"], "succeeded");
 }
