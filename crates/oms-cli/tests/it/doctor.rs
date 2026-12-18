@@ -100,6 +100,9 @@ fn checked(rig: &Rig, args: &[&str]) -> Vec<String> {
         .map(Into::into)
         .collect()
 }
+fn line_of<'a>(all: &'a [String], name: &str) -> Option<&'a str> {
+    all.iter().find(|l| l.starts_with(name)).map(String::as_str)
+}
 fn line<'a>(all: &'a [String], name: &str) -> &'a str {
     all.iter()
         .find(|l| l.starts_with(name))
@@ -251,26 +254,46 @@ fn a_probe_that_hangs_does_not_hang_doctor() {
 
 #[test]
 fn doctor_compares_the_installed_revisions_with_every_running_core() {
-    let rig = rigged();
+    let mut rig = rigged();
+    // A core of the build under test, which is not the installed file, in a pane of our tmux.
+    let uid = rustix::process::getuid().as_raw();
+    rig.put(&format!("tmux-{uid}/oms-v2"), "");
+    let tmux = format!("{}/tmux-{uid}/oms-v2,1,0", rig.home.display());
+    rig.env
+        .extend([("TMUX".into(), tmux), ("TMUX_PANE".into(), "%7".into())]);
+    let core = rig.serve();
+    rig.env.truncate(rig.env.len() - 2);
+    let name = format!("core {} ", core.child.id());
+    // Read, never run: what is installed only says what it is, as a build does in its file.
     let installed = |revision: &str| {
-        let text = format!("#!/bin/sh\necho 'oms-v2 2.0.0-alpha.1 ({revision})'\n");
+        let text = format!(
+            "#!/bin/sh\necho ran >\"$HOME/ran\"\n\0oms-v2 build 2.0.0-alpha.1 {revision}\0\n"
+        );
         rig.put(".local/bin/oms-v2", &text);
         let path = rig.home.join(".local/bin/oms-v2");
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     };
     installed("0123456789ab");
     rig.put(".local/share/oms-v2/pi/revision", "0123456789ab\n");
-    // A core of the build under test, which is not the installed file.
-    let core = rig.serve();
-    let name = format!("core {} ", core.child.id());
+    stub(
+        &rig,
+        "tmux",
+        r#"case "$*" in
+*list-panes*) [ ! -f "$HOME/tmux.stuck" ] || exec sleep 60; echo "%7 work" ;;
+*) echo tmux 3.4 ;;
+esac"#,
+    );
     let all = deep(&rig);
-    let this = oms_core::REVISION;
+    let (version, this) = (env!("CARGO_PKG_VERSION"), oms_core::REVISION);
     let oms = line(&all, "oms-v2 ");
     assert!(
         oms.contains("ready") && oms.contains("revision 0123456789ab"),
         "{oms}"
     );
-    assert!(oms.contains(&format!("this command is {this}")), "{oms}");
+    assert!(
+        oms.contains(&format!("this command is {version} {this}")),
+        "{oms}"
+    );
     let extension = line(&all, "OMS extension");
     assert!(extension.contains("ready") && extension.contains("revision 0123456789ab"));
     let older = line(&all, &name);
@@ -283,6 +306,11 @@ fn doctor_compares_the_installed_revisions_with_every_running_core() {
         older.contains(&format!(" in {}", rig.repo.display())),
         "{older}"
     );
+    assert!(older.contains("session work"), "{older}");
+    assert!(
+        !rig.home.join("ran").exists(),
+        "doctor ran the installed file"
+    );
 
     rig.put(".local/share/oms-v2/pi/revision", "fedcba987654\n");
     let extension = deep(&rig);
@@ -292,14 +320,44 @@ fn doctor_compares_the_installed_revisions_with_every_running_core() {
         extension.contains("run scripts/install.sh --pi"),
         "{extension}"
     );
-    if this != "unknown" {
-        installed(this);
-        let current = deep(&rig);
-        let current = line(&current, &name);
-        assert!(
-            current.contains("ready") && !current.contains("/reload"),
-            "{current}"
-        );
-    }
+    installed(this);
+    let current = deep(&rig);
+    let current = line(&current, &name);
+    assert!(
+        current.contains("ready") && !current.contains("/reload"),
+        "{current}"
+    );
+
+    // A tmux server that does not answer costs its bound, and hides nothing else.
+    rig.put("tmux.stuck", "");
+    let start = Instant::now();
+    let all = lines(&rig);
+    assert!(start.elapsed().as_millis() < 3000, "{:?}", start.elapsed());
+    let row = line(&all, &name);
+    assert!(row.contains("ready") && !row.contains("session"), "{row}");
     drop(core);
+
+    // A core whose file was replaced since it started is older, whatever it says.
+    let file = rig.home.join("old/oms-v2");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_oms-v2"), &file).unwrap();
+    let env = rig.command();
+    let env = env.get_envs().filter_map(|(k, v)| Some((k, v?)));
+    let mut old = std::process::Command::new(&file);
+    old.arg("serve")
+        .env_clear()
+        .envs(env)
+        .current_dir(&rig.repo);
+    let mut old = old.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    let name = format!("core {} ", old.id());
+    crate::rig::eventually("it runs", || line_of(&deep(&rig), &name).is_some());
+    fs::remove_file(&file).unwrap();
+    let replaced = deep(&rig);
+    let replaced = line(&replaced, &name);
+    assert!(
+        replaced.contains("outdated") && replaced.contains(&format!("revision {this}")),
+        "{replaced}"
+    );
+    old.kill().unwrap();
+    old.wait().unwrap();
 }

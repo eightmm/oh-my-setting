@@ -6,7 +6,7 @@ import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
 import { changes } from "./changes.ts";
 import { Consent } from "./consent.ts";
-import { Core, type CoreError, type CoreOptions, differs, REVISION } from "./core.ts";
+import { Core, type CoreError, type CoreOptions, kept as keptNotice } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
 import { jobs, type Told } from "./jobs.ts";
@@ -99,10 +99,8 @@ export default function oms(pi: ExtensionAPI): void {
 	let told = false;
 	// An older core does not know that a paid run needs consent, nor jobs: it only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
-	const theirs = kept?.core.revision;
-	if (!stale && differs(theirs, REVISION)) {
-		warn(`OMS: agents still run on the core of ${theirs ?? "an earlier version"}. Type /reload once they have finished to use ${REVISION}.`);
-	}
+	const older = kept && !stale ? keptNotice(kept.core.revision) : undefined;
+	if (older) warn(older);
 
 	function hold(): void {
 		// What has ended but was not told yet is news for the next one too.

@@ -266,6 +266,12 @@ function readLines(child: ChildProcessWithoutNullStreams, onLine: (line: string)
 	});
 }
 
+/** What to tell when a core kept over /reload is not of this extension's commit. */
+export function kept(theirs: string | undefined, ours = REVISION): string | undefined {
+	if (!differs(ours, theirs)) return undefined;
+	return `OMS: agents still run on the core of ${theirs ?? "an earlier version"}. Type /reload once they have finished to use ${ours}.`;
+}
+
 /** Whether a core is of another commit than this extension. One that does not say is older; "unknown" is no news. */
 export const differs = (ours: string | undefined, theirs: string | undefined): boolean =>
 	!!ours && ours !== "unknown" && theirs !== "unknown" && ours !== theirs;

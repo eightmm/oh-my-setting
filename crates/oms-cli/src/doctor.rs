@@ -1,7 +1,7 @@
 //! The `Tools` part of `doctor`: what runs beside OMS. Local probes only, with
 //! no model and no network; a missing optional tool is normal, never an error.
 use oms_core::{
-    PROTOCOL_VERSION, REVISION, VERSION,
+    PROTOCOL_VERSION, VERSION,
     config::Paths,
     process::{self, Spec},
     provider::find_program,
@@ -111,7 +111,7 @@ pub async fn tools(paths: &Paths, deep: bool) -> Vec<Tool> {
     let listed = settings(&agent);
     let (mut all, oms, tmux, git, ssh, gh, tailscale, slurm) = tokio::join!(
         timed(&["Pi"], limit, pi(deep)),
-        timed(&["oms-v2"], limit, oms(paths, &agent, listed.as_deref())),
+        oms(paths, &agent, listed.as_deref(), limit),
         timed(
             &["tmux"],
             limit,
@@ -268,56 +268,141 @@ fn settings(agent: &Path) -> Option<Vec<(String, bool)>> {
     Some(entries.filter_map(entry).collect())
 }
 
-/// The installed binary, the installed extension, and every running core of this user.
-async fn oms(paths: &Paths, agent: &Path, listed: Option<&[(String, bool)]>) -> Vec<Tool> {
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+/// The installed binary, the installed extension, and every running core of this user's
+/// HOME. Nothing found is run: a revision is read from the file.
+async fn oms(
+    paths: &Paths,
+    agent: &Path,
+    listed: Option<&[(String, bool)]>,
+    limit: Duration,
+) -> Vec<Tool> {
+    let home = std::env::var_os("HOME").unwrap_or_default();
     // Where the installer puts it, and the extension looks first.
-    let bin = home.join(".local/bin/oms-v2");
+    let bin = Path::new(&home).join(".local/bin/oms-v2");
     let at = std::fs::metadata(&bin).ok().map(|m| (m.dev(), m.ino()));
     let me = std::env::current_exe().and_then(std::fs::metadata);
-    let installed = match at {
-        None => None,
-        Some(at) if me.is_ok_and(|m| (m.dev(), m.ino()) == at) => {
-            Some((VERSION.to_string(), REVISION.to_string()))
+    let own = oms_core::build();
+    let read = async {
+        match at {
+            None => None,
+            Some(at) if me.is_ok_and(|m| (m.dev(), m.ino()) == at) => Some(Some(Some(own))),
+            Some(at) => {
+                let bin = bin.clone();
+                Some(blocking(limit, move || read_build(&bin, at)).await)
+            }
         }
-        Some(_) => Some(version_of(bin.clone()).await),
     };
-    let mut all = vec![match &installed {
+    let scan = blocking(limit, move || serving(&home));
+    let (installed, scan) = tokio::join!(read, scan);
+    let installed = installed.map(|i| i.map(|b| b.unwrap_or(("unknown", "unknown"))));
+    let (version, revision) = own;
+    let mut all = vec![match installed {
         None => {
-            let note = format!("this command is {REVISION}; run scripts/install.sh --pi");
+            let note = format!("this command is {revision}; run scripts/install.sh --pi");
             Tool::new("oms-v2", NOT_INSTALLED, note)
         }
-        Some((version, revision)) => {
-            let mut note = format!("revision {revision}, {}", bin.display());
-            if *revision != REVISION {
-                note += &format!("; this command is {REVISION}");
+        Some(None) => Tool::new("oms-v2", TIMED_OUT, "its file was not read in time"),
+        Some(Some((v, r))) => {
+            let mut note = format!("revision {r}, {}", bin.display());
+            if (v, r) != own {
+                note += &format!("; this command is {version} {revision}");
             }
-            Tool::new("oms-v2", READY, note).version(version)
+            Tool::new("oms-v2", READY, note).version(v)
         }
     }];
-    let revision = installed.as_ref().map(|(_, r)| r.as_str());
+    let installed = installed.flatten();
     all.push(match listed {
-        Some(listed) => oms_extension(paths, agent, listed, revision),
+        Some(listed) => oms_extension(paths, agent, listed, installed.map(|(_, r)| r)),
         None => {
             let note = "Pi cannot read settings.json, so it loads no packages";
             Tool::new("Pi settings", NOT_CONFIGURED, note)
         }
     });
-    let cores = serving().into_iter().map(|c| core(c, at, revision));
-    all.extend(oms_core::runs::together(cores).await);
+    let Some(cores) = scan else {
+        all.push(Tool::new(
+            "OMS cores",
+            TIMED_OUT,
+            "/proc was not read in time",
+        ));
+        return all;
+    };
+    let panes = sessions(&cores, limit).await;
+    let installed = at.zip(installed);
+    let one = |c: Serving| {
+        let session = c.pane.as_ref().and_then(|p| panes.get(p)).cloned();
+        async move {
+            let name = format!("core {}", c.pid);
+            let row = async { vec![core(c, session, installed, limit).await] };
+            timed(&[&name], limit, row).await
+        }
+    };
+    let rows = oms_core::runs::together(cores.into_iter().map(one)).await;
+    all.extend(rows.into_iter().flatten());
     all
 }
 
-/// The version and revision a binary says it is; "unknown" where it does not say.
-async fn version_of(program: PathBuf) -> (String, String) {
-    let said = run(program, &["--version"], 5).await;
-    let said = said.filter(|(code, ..)| *code == 0).unwrap_or_default().1;
-    let mut words = said.split_whitespace().skip(1);
-    let version = words.next().unwrap_or("unknown").to_string();
-    let revision = words
-        .next()
-        .and_then(|r| r.strip_prefix('(')?.strip_suffix(')'));
-    (version, revision.unwrap_or("unknown").to_string())
+/// Work that may block, such as reading `/proc` or a large file, for at most `limit`.
+async fn blocking<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let task = tokio::task::spawn_blocking(work);
+    tokio::time::timeout(limit, task).await.ok()?.ok()
+}
+
+type Build = (&'static str, &'static str);
+
+/// Version and revision as `oms_core::BUILD` put them into a binary, if this file is
+/// still the one of `file`. A binary of before that has none.
+fn read_build(path: &Path, file: (u64, u64)) -> Option<Build> {
+    use std::io::Read;
+    let mut handle = std::fs::File::open(path).ok()?;
+    let at = handle.metadata().ok()?;
+    if (at.dev(), at.ino()) != file || at.len() > 1 << 30 {
+        return None;
+    }
+    let mark = oms_core::BUILD_MARK.as_bytes();
+    let mut buffer = vec![0; 1 << 20];
+    let mut kept = 0;
+    loop {
+        let n = handle.read(&mut buffer[kept..]).ok()?;
+        let end = kept + n;
+        let mut from = 0;
+        while let Some(at) = find(&buffer[from..end], mark) {
+            let start = from + at + mark.len();
+            if let Some(found) = parse_build(&buffer[start..end]) {
+                return Some(found);
+            }
+            from = start;
+        }
+        if n == 0 {
+            return None;
+        }
+        // Keep the tail, in case the text is cut there.
+        let tail = 128.min(end);
+        buffer.copy_within(end - tail..end, 0);
+        kept = tail;
+    }
+}
+
+fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// `VERSION REVISION` ended by a zero byte, as `BUILD` has it.
+fn parse_build(bytes: &[u8]) -> Option<Build> {
+    let end = bytes.iter().take(100).position(|b| *b == 0)?;
+    let text = std::str::from_utf8(&bytes[..end]).ok()?;
+    let (version, revision) = text.split_once(' ')?;
+    let word = |w: &str| !w.is_empty() && w.bytes().all(|b| b.is_ascii_graphic());
+    if !version.starts_with(|c: char| c.is_ascii_digit()) || !word(version) || !word(revision) {
+        return None;
+    }
+    Some((leak(version), leak(revision)))
+}
+
+fn leak(text: &str) -> &'static str {
+    Box::leak(text.to_string().into_boxed_str())
 }
 
 /// An `oms-v2 serve` of this user, which a Pi started.
@@ -328,11 +413,14 @@ struct Serving {
     replaced: bool,
     secs: Option<u64>,
     cwd: Option<PathBuf>,
-    session: Option<String>,
+    /// Its pane, when that is one of our tmux server.
+    pane: Option<String>,
 }
 
+/// The cores of this HOME: one of another HOME belongs to another installation.
 #[cfg(target_os = "linux")]
-fn serving() -> Vec<Serving> {
+fn serving(home: &std::ffi::OsStr) -> Vec<Serving> {
+    use std::os::unix::ffi::OsStrExt;
     let uid = rustix::process::getuid().as_raw();
     let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
     let pids = all.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
@@ -348,8 +436,6 @@ fn serving() -> Vec<Serving> {
         if binary != Some(b"oms-v2") || args.get(1) != Some(&&b"serve"[..]) {
             return None;
         }
-        let exe = std::fs::read_link(dir.join("exe")).ok()?;
-        let file = std::fs::metadata(dir.join("exe")).ok();
         let env = std::fs::read(dir.join("environ")).unwrap_or_default();
         let var = |name: &str| {
             let prefix = format!("{name}=");
@@ -358,25 +444,46 @@ fn serving() -> Vec<Serving> {
                 .find_map(|v| v.strip_prefix(prefix.as_bytes()));
             found.map(|v| String::from_utf8_lossy(v).into_owned())
         };
+        if var("HOME").as_deref().map(str::as_bytes) != Some(home.as_bytes()) {
+            return None;
+        }
+        let exe = std::fs::read_link(dir.join("exe")).ok()?;
+        let file = std::fs::metadata(dir.join("exe")).ok();
         // Only our own server is asked, and only about a pane of it.
         let socket = var("TMUX").and_then(|t| Some(PathBuf::from(t.rsplitn(3, ',').nth(2)?)));
         let in_ours = socket.is_some_and(|s| crate::session::is_ours(&s));
-        let session = var("TMUX_PANE").filter(|_| in_ours);
         Some(Serving {
             pid,
             file: file.map(|m| (m.dev(), m.ino())),
             replaced: exe.to_string_lossy().ends_with(" (deleted)"),
             secs: age(pid),
             cwd: std::fs::read_link(dir.join("cwd")).ok(),
-            session: session.and_then(|pane| crate::session::of_pane(&pane)),
+            pane: var("TMUX_PANE").filter(|_| in_ours),
         })
     };
     pids.filter_map(one).collect()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn serving() -> Vec<Serving> {
+fn serving(_home: &std::ffi::OsStr) -> Vec<Serving> {
     Vec::new()
+}
+
+/// The session of each pane of our tmux server, asked once for all cores.
+async fn sessions(cores: &[Serving], limit: Duration) -> std::collections::HashMap<String, String> {
+    if cores.iter().all(|c| c.pane.is_none()) {
+        return Default::default();
+    }
+    let format = "#{pane_id} #{session_name}";
+    let args = ["-u", "-L", "oms-v2", "list-panes", "-a", "-F", format];
+    let ask = probe("tmux", &args, 2);
+    let answer = tokio::time::timeout(limit, ask).await.ok().flatten();
+    let list = answer.filter(|(code, ..)| *code == 0).unwrap_or_default().1;
+    let row = |l: &str| {
+        l.split_once(' ')
+            .map(|(p, s)| (p.to_string(), s.to_string()))
+    };
+    list.lines().filter_map(row).collect()
 }
 
 /// Seconds since the process started. The kernel counts that in USER_HZ, 100 on Linux.
@@ -396,12 +503,21 @@ fn ago(secs: u64) -> String {
     }
 }
 
-async fn core(c: Serving, installed: Option<(u64, u64)>, revision: Option<&str>) -> Tool {
-    let same = c.file.is_some() && c.file == installed;
-    let (version, its) = match revision {
-        Some(revision) if same => (VERSION.to_string(), revision.to_string()),
-        // The file it runs, even if replaced; running it again disturbs nothing.
-        _ => version_of(PathBuf::from(format!("/proc/{}/exe", c.pid))).await,
+async fn core(
+    c: Serving,
+    session: Option<String>,
+    installed: Option<((u64, u64), Build)>,
+    limit: Duration,
+) -> Tool {
+    let same = c.file.is_some() && c.file == installed.map(|(at, _)| at);
+    let (version, its) = match (installed, c.file) {
+        (Some((_, build)), _) if same => build,
+        (_, Some(file)) => {
+            let exe = PathBuf::from(format!("/proc/{}/exe", c.pid));
+            let read = blocking(limit, move || read_build(&exe, file)).await;
+            read.flatten().unwrap_or(("unknown", "unknown"))
+        }
+        _ => ("unknown", "unknown"),
     };
     let mut note = format!("revision {its}");
     if let Some(secs) = c.secs {
@@ -410,14 +526,17 @@ async fn core(c: Serving, installed: Option<(u64, u64)>, revision: Option<&str>)
     if let Some(cwd) = &c.cwd {
         note += &format!(" in {}", cwd.display());
     }
-    if let Some(session) = &c.session {
+    if let Some(session) = &session {
         note += &format!(", session {session}");
     }
-    let older = match revision {
-        Some(r) if its != "unknown" && r != "unknown" => its != r,
-        // Built before binaries said their commit: only the file tells.
-        Some(_) => !same || c.replaced,
+    let known = |r: &str| r != "unknown";
+    let older = match installed {
         None => false,
+        // A file replaced since it started is older, also when it was built from the same commit.
+        Some(_) if c.replaced => true,
+        Some((_, (_, r))) if known(its) && known(r) => its != r,
+        // Built before binaries said their commit: only the file tells.
+        Some(_) => !same,
     };
     let state = if older {
         note += "; type /reload in that Pi to use the installed one";
@@ -425,7 +544,7 @@ async fn core(c: Serving, installed: Option<(u64, u64)>, revision: Option<&str>)
     } else {
         READY
     };
-    Tool::new(format!("core {}", c.pid), state, note).version(&version)
+    Tool::new(format!("core {}", c.pid), state, note).version(version)
 }
 
 fn oms_extension(

@@ -27,6 +27,25 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The commit of this build, or "unknown".
 pub const REVISION: &str = env!("OMS_REVISION");
 pub const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("OMS_REVISION"), ")");
+/// Version and revision as they stand in the file, where `oms-v2 doctor` reads them
+/// without running a binary it found.
+pub static BUILD: &str = concat!(
+    "\0oms-v2 build ",
+    env!("CARGO_PKG_VERSION"),
+    " ",
+    env!("OMS_REVISION"),
+    "\0"
+);
+/// The part of `BUILD` before the version.
+pub const BUILD_MARK: &str = "\0oms-v2 build ";
+
+/// Version and revision of this build, read from `BUILD`, which keeps it in the file.
+pub fn build() -> (&'static str, &'static str) {
+    let text = std::hint::black_box(BUILD).trim_matches('\0');
+    let mut words = text.rsplitn(3, ' ');
+    let revision = words.next().unwrap_or(REVISION);
+    (words.next().unwrap_or(VERSION), revision)
+}
 /// Bumped only when an existing method or field changes meaning.
 pub const PROTOCOL_VERSION: u32 = 2;
 

@@ -245,13 +245,6 @@ pub fn is_ours(socket: &Path) -> bool {
     real(&ours.join("oms-v2")).is_some_and(|o| real(socket) == Some(o))
 }
 
-/// The name of the session that holds this pane of our server.
-pub fn of_pane(pane: &str) -> Option<String> {
-    let name = ask(&["display-message", "-p", "-t", pane, "#{session_name}"]);
-    let name = name.trim_end_matches('\n');
-    (!name.is_empty()).then(|| name.to_string())
-}
-
 fn in_our_tmux() -> bool {
     std::env::var("TMUX").is_ok_and(|t| t.contains("/oms-v2,"))
 }

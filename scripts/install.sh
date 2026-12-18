@@ -165,6 +165,8 @@ cp -R "$root/extensions/pi/package.json" "$root/extensions/pi/src" "$share/pi.ne
 revision=unknown # also for a copy of the sources inside another repository
 if [ "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" = "$root" ]; then
     revision=$(git -C "$root" rev-parse --short=12 HEAD 2>/dev/null) || revision=unknown
+    changed=$(git -C "$root" status --porcelain -- extensions/pi/package.json extensions/pi/src 2>/dev/null) || changed=
+    [ -z "$changed" ] || revision=$revision+dirty
 fi
 echo "$revision" >"$share/pi.new/revision"
 rm -rf "$share/pi"

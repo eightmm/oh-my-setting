@@ -264,11 +264,13 @@ model and no network: providers are shown as a Pi session last read them. `--dee
 the providers' CLIs and loads Pi's extensions, and waits 20 s for each; `--json` has the
 milliseconds of every check.
 
-The build puts its Git commit into the binary (`oms-v2 --version`, and `initialize`), and
-`install.sh` writes the commit of the extension beside it. `doctor` compares the installed
-binary, the installed extension and every `oms-v2 serve` of this user: a core whose file was
-replaced runs on, and its commit comes from running its own file with `--version`
-(`/proc/PID/exe`). An older one is named with its directory and session, to `/reload` there.
+The build puts its Git commit into the binary (`oms-v2 --version`, and `initialize`), with
+`+dirty` when its sources had changes, and `install.sh` writes the commit of the extension
+beside it. `doctor` compares the installed binary, the installed extension and every
+`oms-v2 serve` of this user and HOME. It runs none of them: the commit is read from the
+file (`/proc/PID/exe` for a core, also after it was replaced), where the build leaves it
+behind a mark. A core whose file was replaced, or of another commit, is outdated and named
+with its directory and session, to `/reload` there.
 The extension tells once when its core is of another commit (it goes on) or protocol (only
 running work finishes).
 `gh` login is only whether `gh auth token` succeeds, its output going to `/dev/null`; from

@@ -1,6 +1,6 @@
 //! The commit this build came from, so that an installed binary and a running core
-//! can be told apart from a newer one. `OMS_REVISION` overrides it; outside this
-//! repository's Git it is "unknown".
+//! can be told apart from a newer one, with `+dirty` when its sources had changes.
+//! `OMS_REVISION` overrides it; outside this repository's Git it is "unknown".
 use std::{path::Path, process::Command};
 
 fn main() {
@@ -33,5 +33,18 @@ fn git() -> Option<String> {
             println!("cargo:rerun-if-changed={path}");
         }
     }
-    ask(&["rev-parse", "--short=12", "HEAD"])
+    // What the binary is built from; Cargo scans a directory as a whole.
+    let sources = ["crates", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml"];
+    for source in sources {
+        println!("cargo:rerun-if-changed={}", top.join(source).display());
+    }
+    let commit = ask(&["rev-parse", "--short=12", "HEAD"])?;
+    let top = top.to_str()?;
+    let status = [&["-C", top, "status", "--porcelain", "--"][..], &sources].concat();
+    let dirty = !ask(&status)?.is_empty();
+    Some(if dirty {
+        format!("{commit}+dirty")
+    } else {
+        commit
+    })
 }

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { test } from "node:test";
 import { Consent } from "../src/consent.ts";
-import { Core } from "../src/core.ts";
+import { Core, kept } from "../src/core.ts";
 import { report } from "../src/format.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
@@ -220,7 +220,13 @@ run("a core of another revision is told once and goes on; one of another protoco
 	await other.close();
 	// Built outside Git the core does not know its commit, and that is no news.
 	assert.deepEqual(told.length, theirs === "unknown" ? 0 : 1, told.join("\n"));
-	if (theirs !== "unknown") assert.match(told[0] ?? "", new RegExp(`000000000000 and a core of ${theirs}\\. Type /reload`));
+	if (theirs !== "unknown") assert.ok(told[0]?.includes(`000000000000 and a core of ${theirs}. Type /reload`), told[0]);
+
+	// Kept over /reload: one of before revisions is older too; "unknown" is no news.
+	assert.match(kept(undefined, "abc") ?? "", /core of an earlier version\. Type \/reload once they have finished to use abc/);
+	assert.match(kept("def", "abc") ?? "", /core of def\./);
+	assert.equal(kept("abc", "abc"), undefined);
+	assert.equal(kept(undefined, "unknown"), undefined);
 
 	// A core built before cores said their commit.
 	told.length = 0;

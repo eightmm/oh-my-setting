@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, REVISION, VERSION, digest, github, machines,
+    PROTOCOL_VERSION, VERSION, digest, github, machines,
     process::Lines,
     remote,
     runs::{Manager, Notice},
@@ -332,7 +332,7 @@ impl Server {
         Ok(json!({
             "protocol_version": PROTOCOL_VERSION,
             "version": VERSION,
-            "revision": REVISION,
+            "revision": crate::build().1,
             "methods": METHODS,
             "providers": manager.ids(),
             "limits": manager.cfg.limits,
