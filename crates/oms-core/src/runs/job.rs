@@ -99,7 +99,7 @@ impl Manager {
             job.env.insert(process::RUN_ENV.into(), id.clone());
             let record = job.record_workspace;
             if record {
-                let before = me.observe_workspace(&cwd).await;
+                let before = me.observe_workspace(&cwd, true).await;
                 let environment = crate::verify::environment(&job.command, &cwd, &job.env).await;
                 me.update(&id, |run| {
                     if let Some(observation) = &mut run.workspace_observation {
@@ -119,7 +119,7 @@ impl Manager {
             };
             run.exit_code = code;
             if let Some(observation) = &mut run.workspace_observation {
-                observation.after = me.observe_workspace(&cwd).await;
+                observation.after = me.observe_workspace(&cwd, false).await;
             }
             let status = match failure.as_ref().map(|f| f.kind) {
                 None => RunStatus::Succeeded,
@@ -130,9 +130,10 @@ impl Manager {
             // A long log, and the earlier runs a failure is compared with, take a moment
             // to read; others are served meanwhile.
             let (core, before) = (me.clone(), run.clone());
+            let why = failure.as_ref().map(|f| f.message.clone());
             let work = move || {
                 core.conclude(&mut run);
-                run.failure_cause = crate::verify::judge(&core.store, &run, status);
+                run.failure_cause = crate::verify::judge(&core.store, &run, status, why);
                 run
             };
             let run = tokio::task::spawn_blocking(work).await.unwrap_or(before);
@@ -155,14 +156,20 @@ impl Manager {
         if before.omitted != after.omitted {
             return "unknown";
         }
-        match self.observe_workspace(Path::new(&run.cwd)).await {
+        match self.observe_workspace(Path::new(&run.cwd), false).await {
             Some(now) if now.tree != after.tree => "changed_since",
             Some(now) if now.omitted == after.omitted => "matches_snapshot",
             _ => "unknown",
         }
     }
 
-    pub(crate) async fn observe_workspace(&self, cwd: &Path) -> Option<WorkspacePoint> {
+    /// `before` also asks whether the commit is all there is: what a later failure is
+    /// compared with.
+    pub(crate) async fn observe_workspace(
+        &self,
+        cwd: &Path,
+        before: bool,
+    ) -> Option<WorkspacePoint> {
         // Reuse the turn-history rules and temporary index, without changing
         // the real index or consuming the turn-history start cache.
         let seen = tokio::time::timeout(Duration::from_secs(5), history::observe(&self.store, cwd))
@@ -176,9 +183,12 @@ impl Manager {
             .map(|h| h.trim().to_string())
             .filter(|h| !h.is_empty());
         // Only ignored files may differ: a new file is as much a change as an edit.
-        let status = workspace::git(cwd, &["status", "--porcelain", "-uall"], &[]);
-        let status = tokio::time::timeout(Duration::from_secs(5), status).await;
-        let clean = head.is_some() && matches!(status, Ok(Ok(s)) if s.trim().is_empty());
+        let mut clean = false;
+        if before && head.is_some() {
+            let status = workspace::git(cwd, &["status", "--porcelain", "-uall"], &[]);
+            let status = tokio::time::timeout(Duration::from_secs(5), status).await;
+            clean = matches!(status, Ok(Ok(s)) if s.trim().is_empty());
+        }
         Some(WorkspacePoint {
             tree,
             omitted: seen.left_out.len(),

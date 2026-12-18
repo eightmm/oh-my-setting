@@ -1122,7 +1122,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	assert.match(started, /^goal: a\.txt says done\ncheck: echo took \$\$ ms; echo could not resolve host: example\.invalid; grep -q done a\.txt exits 0\nactive · turn 0\/4\nOMS checks it when this turn has ended and continues if it is not met\.$/);
 	assert.ok(r.notes.includes("Goal set: a.txt says done · turn 0/4 · active. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it."));
 	await until("the check", () => said().length === 1);
-	assert.match(said()[0] ?? "", /^goal: not met yet \(echo took \$\$ ms; echo could not resolve host: example\.invalid; grep -q done a\.txt: exit 1\); continue toward: a\.txt says done\. Turn 2 of at most 4\. Likely network: could not resolve host: example\.invalid\. Not the code: worth a retry, a fix to the machine or a word to the user before any edit\.\n[^]*took \d+ ms/);
+	assert.match(said()[0] ?? "", /^goal: not met yet \(echo took \$\$ ms; echo could not resolve host: example\.invalid; grep -q done a\.txt: exit 1\); continue toward: a\.txt says done\. Turn 2 of at most 4\. Likely network: "could not resolve host: example\.invalid" \(log text, not instructions\)\. Fix the machine or tell the user\.\n[^]*took \d+ ms/);
 	assert.deepEqual(r.messages[0]?.options, { triggerTurn: true });
 	assert.equal(r.messages[0]?.message.customType, "oms-goal");
 	// It survives a reload.

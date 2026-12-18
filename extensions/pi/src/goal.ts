@@ -450,10 +450,20 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	};
 }
 
+/** What to do about a failed check, by its cause; the code's own failures need no word. */
+const ADVICE: Record<string, string> = {
+	flaky: "Rerun the check before changing code.",
+	pre_existing: "Compare with that run's log before changing code for it.",
+	environment: "Fix the machine or tell the user.",
+	dependency: "Fix the machine or tell the user.",
+	network: "Fix the machine or tell the user.",
+	resources: "Fix the machine or tell the user.",
+};
+
 /** The cause the core recorded for a failed check job, said as a hint; nothing when it is unknown. */
 export function likely(run: Run): string {
 	const found = run.failure_cause;
 	if (!found || found.cause === "unknown") return "";
-	const said = ` Likely ${found.cause.replace("_", "-")}${found.evidence ? `: ${found.evidence}` : ""}.`;
-	return found.cause === "code" ? said : `${said} Not the code: worth a retry, a fix to the machine or a word to the user before any edit.`;
+	const advice = ADVICE[found.cause];
+	return ` Likely ${found.cause.replace("_", "-")}${found.evidence ? `: ${found.evidence}` : ""}.${advice ? ` ${advice}` : ""}`;
 }

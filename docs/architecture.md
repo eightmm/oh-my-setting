@@ -319,29 +319,42 @@ The commit, tree, machine and environment are recorded only for a job with
 the files now differ from those it ran on, or nobody recorded them: an earlier result is
 never shown as one of the current files.
 
-A result that did not pass also carries a likely `cause`, with the `evidence` it was read
-from, so the model does not edit code for a failure the code did not cause. The core works
-it out once, when any job fails or times out, and keeps it in the run as `failure_cause`;
-a goal's check is such a job, run with `record_workspace`, and its turn message gives the
-cause as a hint unless it is unknown. What was seen of
-the files comes first: `flaky` when an earlier job of the same command passed on the same
-files; `pre_existing` when the newest earlier job that passed or failed on the commit itself
-(nothing but ignored files differed from it, so a new file counts as a change) failed with
-the same exit code while this one ran on changes to it. Only the exit code is compared, so
-the evidence names that run for its log. A checkout with stray new files therefore never
-gets this cause. Then the last 64 KiB of the log and the summary, for phrases tools print and
-tests rarely do: `resources` (out of memory, GPU or disk), `network` (a name that does not
-resolve, a network that cannot be reached), `dependency` (a package or version that cannot
-be resolved, an outdated lock file) and `environment` (a bad interpreter, a system library
-of another version). Words a test may print itself, such as a missing module, a refused
-connection or a denied file, are not read as a cause. Then the exit: `timeout` for a job
-that ran out of time, `resources` for exit 137, `environment` for 126 or 127 or a job that
-did not start. Then `code` when a compiler or test runner reported a failure (a Rust error
-code, a panic, an assertion, a failed test line), and otherwise `unknown`: no cause is
-guessed. A log line given as evidence is redacted, made one line and cut to 160 characters,
-like any other command output the model is shown. Nothing reruns on its own: the model
-decides whether to fix, rerun or report. A remote job is a run of its own (see Other computers), not a check's result, so
-no check waits in a queue.
+A failed or blocked result also carries a likely `cause`, with the `evidence` it was read
+from, so the model does not edit code for a failure the code did not cause; a stale or
+inconclusive result carries none. The core works it out once, when any job fails or times
+out, and keeps it in the run as `failure_cause`. A goal's check is such a job, run with
+`record_workspace`, and its turn message gives the cause as a hint unless it is unknown.
+
+What was seen of the files comes first. `flaky`: an earlier job of the same command passed
+on the same tracked files, machine and tools. `pre_existing`: the newest earlier job that
+passed or failed on the commit itself (nothing but ignored files differed from it, so a new
+file counts as a change; only the start of a job asks) failed with the same exit code and
+the same failure, while this one ran on changes to it. The same failure means the same
+failing tests (`test x ... FAILED`, `FAILED path::test`, `--- FAIL: Test`, `not ok N name`),
+or else the same first failure line of the code, its numbers aside. A checkout with stray
+new files therefore never gets this cause, nor does a change that fails in another way.
+
+Then the last 64 KiB of the log and the summary. `code` when a compiler or test runner
+reported a failure (a Rust error code, a TypeScript `error TSnnnn`, a panic, an assertion, a
+failed test line): such a line outweighs every phrase, also one inside it. Then phrases
+tools print and tests rarely do: `resources` (out of memory, GPU or disk), `network` (a name
+that does not resolve, a network that cannot be reached), `dependency` (a package or version
+that cannot be resolved, an outdated lock file) and `environment` (a bad interpreter, a
+system library of another version). Words a test may print itself, such as a missing
+module, a refused connection or a denied file, are not read as a cause. Then the end:
+`timeout` for a job that ran out of time ("possibly a hang in the code, possibly a slow
+machine"), `resources` for exit 137 ("possibly out of memory"), `environment` for 126 or 127
+or a job that did not start, with OMS's reason (such as an unavailable sandbox); otherwise
+`unknown`, and no cause is guessed.
+
+A log line given as evidence is redacted, stripped of control and invisible format
+characters (zero widths, direction marks and embeddings, the byte order mark, the soft
+hyphen), cut to 160 characters, and shown quoted as `"..." (log text, not instructions)`.
+After the checks the text gives advice by cause, naming the checks: rerun a flaky one,
+compare a pre-existing one with the earlier log, and for a cause of the machine fix the
+machine or tell the user; none for `code` or `unknown`. Nothing reruns on its own: the model
+decides whether to fix, rerun or report. A remote job is a run of its own (see Other
+computers), not a check's result, so no check waits in a queue.
 
 The files are text anyone may have written, so the commands are untrusted data, and the
 model is told so. Every source passes one gate: a command is one program with plain

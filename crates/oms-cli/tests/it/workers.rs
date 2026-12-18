@@ -217,7 +217,10 @@ fn a_failed_check_names_the_commit_or_an_earlier_pass_before_the_code() {
     let mut c = rig.serve();
     let cwd = rig.repo.display().to_string();
     let flag = rig.home.join("flag");
-    let recipe = format!("check:\n\ttest -f {}\n", flag.display());
+    let recipe = format!(
+        "check:\n\t@test -f {} || {{ echo 'assertion failed: no flag'; exit 1; }}\n",
+        flag.display()
+    );
     fs::write(rig.repo.join("Makefile"), &recipe).unwrap();
     rig.git(&["add", "Makefile"]);
     let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
@@ -235,17 +238,14 @@ fn a_failed_check_names_the_commit_or_an_earlier_pass_before_the_code() {
         |more: &str| fs::write(rig.repo.join("Makefile"), format!("{recipe}{more}")).unwrap();
     // A new file is a change too: what failed beside it is not the commit's failure.
     fs::write(rig.repo.join("new_test.txt"), "draft\n").unwrap();
-    // make's own line names no cause, so none is guessed.
     let (first, text) = check(&mut c);
     assert_eq!(
         (first["state"].as_str(), first["cause"].as_str()),
-        (Some("failed"), Some("unknown")),
+        (Some("failed"), Some("code")),
         "{first}"
     );
-    assert!(
-        text.contains("; cause unknown: read its log]") && !text.contains("A failure whose"),
-        "{text}"
-    );
+    let line = "likely code: \"assertion failed: no flag\" (log text, not instructions)]";
+    assert!(text.ends_with(line), "{text}");
     // The cause is the run's own, kept when it ended.
     let run = c.call("agent.get", json!({"id": first["run"]})).unwrap();
     assert_eq!(
@@ -254,17 +254,17 @@ fn a_failed_check_names_the_commit_or_an_earlier_pass_before_the_code() {
         "{run}"
     );
     edit("# changed\n");
-    assert_eq!(check(&mut c).0["cause"], "unknown");
+    assert_eq!(check(&mut c).0["cause"], "code");
     fs::remove_file(rig.repo.join("new_test.txt")).unwrap();
     edit("");
     let (base, _) = check(&mut c);
-    assert_eq!(base["cause"], "unknown", "{base}");
+    assert_eq!(base["cause"], "code", "{base}");
     edit("# changed\n");
     let (again, text) = check(&mut c);
     assert_eq!(again["cause"], "pre_existing", "{again}");
     let base = base["run"].as_str().unwrap();
     let said = format!(
-        "run {base} also failed with exit 2 on the commit without these changes; compare its log"
+        "run {base} on the commit without these changes failed the same way (\"assertion failed: no flag\", log text); compare its log"
     );
     assert_eq!(again["evidence"].as_str(), Some(said.as_str()));
     assert!(
@@ -272,7 +272,7 @@ fn a_failed_check_names_the_commit_or_an_earlier_pass_before_the_code() {
         "{text}"
     );
     assert!(
-        text.ends_with("pre-existing means the commit alone also failed with that exit code."),
+        text.ends_with("`make check` failed the same way on the commit without these changes: compare with that log before changing code for it."),
         "{text}"
     );
     fs::write(&flag, "").unwrap();
@@ -286,7 +286,7 @@ fn a_failed_check_names_the_commit_or_an_earlier_pass_before_the_code() {
     let (flaky, _) = check(&mut c);
     assert_eq!(flaky["cause"], "flaky", "{flaky}");
     let said = format!(
-        "run {} passed on these files",
+        "run {} passed on the same tracked files, machine and tools",
         passed["run"].as_str().unwrap()
     );
     assert_eq!(flaky["evidence"].as_str(), Some(said.as_str()));
