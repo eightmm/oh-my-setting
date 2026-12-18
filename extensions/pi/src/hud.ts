@@ -5,7 +5,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
-import { above, area, inTmux, type Look, mouse, Pane, place, tmuxColour } from "./pane.ts";
+import { above, area, inTmux, type Look, mouseBack, mouseOn, Pane, place, tmuxColour } from "./pane.ts";
 import { HUDS, isLive, type Machine, type Run, type Work } from "./protocol.ts";
 import { band, compact, lives, needed, type View } from "./view.ts";
 
@@ -105,7 +105,6 @@ export class Hud {
 		this.view.cwd = ctx.cwd;
 		if (this.mode === "off") return;
 		ctx.ui.setStatus("oms", undefined);
-		void mouse(this.mouse);
 		const line: Component = { render: (width) => this.lines(width), invalidate: () => {} };
 		ctx.ui.setWidget("oms-hud", (tui, theme) => {
 			this.theme = theme;
@@ -137,8 +136,10 @@ export class Hud {
 		process.stdout.off("resize", this.resized);
 		this.ctx?.ui.setWidget("oms-hud", undefined);
 		this.ctx = undefined;
-		if (!keep) this.pane?.close();
-		else if (this.pane) shelf[PANES] = this.pane;
+		if (!keep) {
+			this.pane?.close();
+			void mouseBack();
+		} else if (this.pane) shelf[PANES] = this.pane;
 		this.pane = undefined;
 	}
 
@@ -149,12 +150,21 @@ export class Hud {
 		this.shut = false;
 		if (mode !== "auto" && mode !== "sidebar") this.drop();
 		this.start(ctx);
+		this.pointer();
 		await this.placed;
 		if (this.pane) this.pane.fixed = this.fixed;
 		await this.pane?.unpin();
 		if (mode !== "sidebar") return undefined;
 		if (!inTmux()) return "A pane needs tmux: start Pi with oms-v2. Until then the lines above the input stay.";
 		return this.pane ? undefined : "This window is too small for a pane; it opens when there is room.";
+	}
+
+	/**
+	 * Mouse mode as `[hud] mouse` says while the HUD is shown, once the core has said it;
+	 * otherwise, and with `mouse = false`, the session's own setting from before.
+	 */
+	pointer(): void {
+		void (this.mouse && this.mode !== "off" ? mouseOn() : mouseBack());
 	}
 
 	private get fixed(): number | undefined {

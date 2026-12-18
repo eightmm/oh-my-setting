@@ -309,7 +309,8 @@ pub enum Follow {
 pub struct HudSettings {
     pub mode: Hud,
     pub height: Height,
-    /// Mouse mode in OMS's own tmux server, so that the pane's border can be dragged.
+    /// Mouse mode in OMS's own tmux server, so that the pane's border can be dragged;
+    /// `false` leaves tmux's setting alone.
     pub mouse: bool,
 }
 

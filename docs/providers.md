@@ -369,7 +369,7 @@ bash = true                         # background commands and shorter output in 
 [hud]                               # or only `hud = "auto"`
 mode = "auto"                       # or "compact", "minimal", "sidebar", "off"
 height = "auto"                     # the pane above Pi follows its content; or 2 to 60 rows
-mouse = true                        # mouse in OMS's own tmux server: drag the pane's border
+mouse = true                        # mouse in OMS's own tmux server: drag the pane's border; false leaves tmux's setting
 
 [billing]
 subscription_only = true

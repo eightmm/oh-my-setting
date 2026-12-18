@@ -639,6 +639,7 @@ export default function oms(pi: ExtensionAPI): void {
 			hud.height = chosen.height ?? height;
 			hud.mouse = mouse;
 			hud.start(ctx);
+			hud.pointer();
 		});
 		const handed = await passing.arrive(ctx);
 		if (!kept) return;

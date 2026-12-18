@@ -5,7 +5,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { above, area, due, mouse, Pane, place, SHRINK_MS, tmuxColour } from "../src/pane.ts";
+import { above, area, due, inTmux, mouseBack, mouseOn, Pane, place, SHRINK_MS, tmuxColour } from "../src/pane.ts";
 import { binary, until } from "./rig.ts";
 
 const BESIDE = { at: "beside", size: 38 } as const;
@@ -50,10 +50,14 @@ test("a pane opens beside Pi, is painted, ends once when the user kills it and l
 		assert.equal(tmux("display", "-p", "-t", side, "#{pane_width}"), "38");
 		assert.equal(tmux("display", "-p", "-t", side, "#{pane_input_off}"), "1", "keys typed there go nowhere");
 		assert.equal(programs(dir).length, 1);
-		// The user's own tmux keeps its look.
+		// The user's own tmux keeps its look, its mouse setting and its hooks.
+		const hooks = tmux("show-hooks", "-t", "s");
 		await pane.mark();
+		await mouseOn();
 		assert.equal(tmux("show-options", "-w", "-t", side), "");
 		assert.equal(tmux("show-options", "-p", "-t", side), "");
+		assert.equal(tmux("show-options", "-q", "-t", "s", "mouse"), "");
+		assert.equal(tmux("show-hooks", "-t", "s"), hooks);
 
 		tmux("kill-pane", "-t", side);
 		await until("the end is told", () => ended.length > 0);
@@ -78,28 +82,59 @@ test("on OMS's own tmux server the pane stands apart from Pi, and nothing else c
 		pane.look = { border: "colour140", tint: "colour237" };
 		await pane.open(BESIDE);
 		assert.equal(tmux("show-options", "-w", "-t", pane.id), "pane-active-border-style fg=colour140\npane-border-lines heavy\npane-border-style fg=colour140");
-		assert.equal(tmux("show-options", "-p", "-t", pane.id), "window-active-style bg=colour237\nwindow-style bg=colour237");
+		assert.equal(tmux("show-options", "-p", "-t", pane.id), "@oms-hud 1\nwindow-active-style bg=colour237\nwindow-style bg=colour237");
 		assert.equal(tmux("show-options", "-p", "-t", main), "", "Pi's pane keeps its background");
 		assert.equal(tmux("display", "-p", "-t", "s", "#{pane_id}"), main, "Pi keeps the keyboard");
 		assert.equal(tmux("display", "-p", "-t", main, "#{pane_height}"), "50", "and every row");
 		assert.equal(tmux("show-options", "-gw"), global, "no other window changes");
 		// A click into the pane, as any selection of it, gives the keyboard back to Pi; other panes can be selected.
+		const active = (target: string) => tmux("list-panes", "-t", target, "-F", "#{pane_active} #{pane_id}").split("\n").find((line) => line.startsWith("1 "))?.slice(2);
 		tmux("select-pane", "-t", pane.id);
-		assert.equal(tmux("display", "-p", "-t", "s", "#{pane_id}"), main);
+		assert.equal(active(main), main);
 		const shell = tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", main, "sleep 600");
 		tmux("select-pane", "-t", shell);
-		assert.equal(tmux("display", "-p", "-t", "s", "#{pane_id}"), shell);
+		assert.equal(active(main), shell);
 		tmux("kill-pane", "-t", shell);
-		await mouse(true);
+		// Another Pi with its pane in another window of the session keeps its own.
+		const pi2 = tmux("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "s:", "sleep 600");
+		const hud2 = tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", pi2, "sleep 600");
+		tmux("set-option", "-p", "-t", hud2, "@oms-hud", "1");
+		tmux("select-pane", "-t", hud2);
+		assert.equal(active(pi2), pi2);
+		tmux("select-pane", "-t", pane.id);
+		assert.equal(active(main), main);
+		// Mouse mode is the session's own until OMS turns it on, and its own again after.
+		await mouseOn();
 		assert.equal(tmux("show-options", "-v", "-t", "s", "mouse"), "on", "its border can be dragged");
-		await mouse(false);
+		await mouseOn();
+		await mouseBack();
+		assert.equal(tmux("show-options", "-q", "-t", "s", "mouse"), "", "the session had none of its own");
+		tmux("set-option", "-t", "s", "mouse", "off");
+		await mouseOn();
+		await mouseBack();
 		assert.equal(tmux("show-options", "-v", "-t", "s", "mouse"), "off");
+		assert.equal(tmux("show-options", "-q", "-t", "s", "@oms-mouse-was"), "");
 		// A pane kept over /reload is marked again, without colours when the theme has none.
 		pane.look = {};
 		tmux("set-option", "-wu", "-t", pane.id, "pane-border-lines");
 		await pane.mark();
 		assert.match(tmux("show-options", "-w", "-t", pane.id), /pane-border-lines heavy/);
+		// The hook goes with the last pane that needs it.
+		const hook = () => tmux("show-hooks", "-t", "s", "after-select-pane");
 		pane.close();
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.match(hook(), /oms-hud/, "the other window's pane still needs it");
+		tmux("kill-pane", "-t", hud2);
+		const last = new Pane(() => ["row"], () => {});
+		await last.open(BESIDE);
+		last.close();
+		await until("the hook is gone", () => !hook().includes("oms-hud"));
+	}, "oms-v2");
+	// A server of the user's at another path is theirs, whatever its name.
+	await inside(async () => {
+		assert.equal(inTmux(), "ours");
+		process.env.TMUX = `/elsewhere/oms-v2,${process.env.TMUX?.split(",").slice(1).join(",")}`;
+		assert.equal(inTmux(), "theirs");
 	}, "oms-v2");
 });
 
@@ -211,6 +246,44 @@ test("a pane above follows its content, but not once the user gave it a height, 
 		pane.fixed = undefined;
 		await pane.unpin();
 		assert.equal(side(), "4", "its content's again");
+		pane.close();
+	});
+});
+
+test("a pane above shrinks once its content has needed fewer rows for a while, and a new window size is not the user's", { skip: !hasTmux && "no tmux here" }, async () => {
+	await inside(async (tmux) => {
+		const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+		let rows = 6;
+		const pane = new Pane(() => Array.from({ length: rows }, (_, at) => `row ${at}`), () => {});
+		pane.need = () => rows;
+		pane.shrink = 1500;
+		await pane.open({ at: "above", size: 6 });
+		const found = await area(pane.id);
+		Object.assign(pane, { window: found?.height, area: `${found?.width} ${found?.height}` });
+		const side = () => tmux("display", "-p", "-t", pane.id, "#{pane_height}");
+		await until("its first frame", () => tmux("capture-pane", "-p", "-t", pane.id).startsWith("row 0"));
+		// Content that comes and goes sooner than that leaves it as it is.
+		for (const each of [2, 6, 2, 6, 2, 6, 2, 6]) {
+			rows = each;
+			pane.paint();
+			await wait(300);
+		}
+		assert.equal(side(), "6");
+		rows = 2;
+		pane.paint();
+		const since = Date.now();
+		await wait(800);
+		assert.equal(side(), "6", "not yet");
+		await until("lower once its content has needed less for a while", () => side() === "4");
+		assert.ok(Date.now() - since >= 1400);
+		rows = 30;
+		pane.paint();
+		await until("as high as Pi's 40 lines leave room for", () => side() === "9");
+		await until("tmux has answered", () => !Reflect.get(pane, "busy"));
+		tmux("resize-window", "-t", "s", "-y", "8");
+		await until("a size the window gave it", () => side() !== "9");
+		await wait(1500);
+		assert.equal(pane.pinned, undefined, "a new window size is not the user's");
 		pane.close();
 	});
 });

@@ -114,8 +114,10 @@ columns), above it, as high as its content, in a tall one (from 80 by 50). A sma
 lines above the input. Drag the pane's border for another size, which it then keeps, or close it like any
 tmux pane; Pi goes on. `/oms hud height auto` makes it follow its content again, `/oms hud height 12`
 keeps 12 rows; `[hud]` in the [settings](docs/providers.md#settings) sets either for every session.
-To drag, OMS turns on tmux's mouse mode in its own server (`mouse = false` leaves it off); then most
-terminals select text with Shift held while you drag.
+`/oms hud MODE` gives a dragged pane back the height of its content, or the one you set.
+To drag, OMS turns on tmux's mouse mode for Pi's session in its own server while the HUD is on, and
+gives the session its own setting back after `/oms hud off` and when Pi ends (`mouse = false` leaves
+tmux's setting alone); with mouse mode most terminals select text with Shift held while you drag.
 
 | | |
 |---|---|

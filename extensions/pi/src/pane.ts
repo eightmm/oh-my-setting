@@ -2,10 +2,10 @@
 // would cover the conversation. `oms-v2 pane` shows the frames sent to it over a
 // private socket, so the pane reads nothing, polls nothing and ends with Pi.
 import { execFile } from "node:child_process";
-import { chmodSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { findCore } from "./core.ts";
 
 /** Where the pane goes, and its width there or its height. */
@@ -32,11 +32,11 @@ const SETTLE_MS = 1000;
  * When a pane above of `has` rows should take `want`: at once to grow, to shrink once
  * it has needed fewer since `smaller`. Nothing is due at the height it has.
  */
-export function due(has: number, want: number, smaller: number | undefined, now: number): { at?: number; smaller?: number } {
+export function due(has: number, want: number, smaller: number | undefined, now: number, shrink = SHRINK_MS): { at?: number; smaller?: number } {
 	if (want > has) return { at: now };
 	if (want === has) return {};
 	const since = smaller ?? now;
-	return { at: since + SHRINK_MS, smaller: since };
+	return { at: since + shrink, smaller: since };
 }
 const part = (total: number, least: number, most: number) => Math.min(most, Math.max(least, Math.floor(total)));
 
@@ -55,10 +55,23 @@ export function place(width: number, height: number, asked = false, rows = 8, fi
 	return roomy ? beside : undefined;
 }
 
-/** tmux runs here: in a session that `oms-v2` made, or in one of the user's own. */
+/**
+ * tmux runs here: in a session that `oms-v2` made, or in one of the user's own. Ours is the
+ * socket `tmux -L oms-v2` reaches, as `is_ours` in `session.rs` says; a user's own server at
+ * another path named `oms-v2` is theirs.
+ */
 export function inTmux(): "ours" | "theirs" | undefined {
 	if (!process.env.TMUX || !process.env.TMUX_PANE) return undefined;
-	return basename(process.env.TMUX.split(",")[0] ?? "") === "oms-v2" ? "ours" : "theirs";
+	const real = (path: string) => {
+		try {
+			return realpathSync(path);
+		} catch {
+			return undefined;
+		}
+	};
+	const dir = join(process.env.TMUX_TMPDIR || "/tmp", `tmux-${process.getuid?.() ?? 0}`);
+	const ours = real(join(dir, "oms-v2"));
+	return ours !== undefined && real(process.env.TMUX.split(",")[0] ?? "") === ours ? "ours" : "theirs";
 }
 
 const tmux = (...args: string[]): Promise<string> =>
@@ -66,14 +79,37 @@ const tmux = (...args: string[]): Promise<string> =>
 		execFile("tmux", args, { timeout: 5000 }, (error, out) => (error ? reject(error) : resolve(out.trim())));
 	});
 
+/** The session's own mouse setting before OMS turned it on, `default` for none; kept in the session over /reload. */
+const MOUSE_WAS = "@oms-mouse-was";
+
 /**
- * Mouse mode for Pi's session, on OMS's own tmux server only: then the pane's border can be
- * dragged, and Pi gets the clicks and the wheel it asks for. Set either way, as the user wants.
+ * Turns on mouse mode for Pi's session, on OMS's own tmux server only: then the pane's
+ * border can be dragged, and Pi gets the clicks and the wheel it asks for.
  */
-export async function mouse(on: boolean): Promise<void> {
+export async function mouseOn(): Promise<void> {
 	if (inTmux() !== "ours") return;
-	await tmux("set-option", "-t", process.env.TMUX_PANE ?? "", "mouse", on ? "on" : "off").catch(() => "");
+	const pi = process.env.TMUX_PANE ?? "";
+	const get = (name: string) => tmux("show-options", "-qv", "-t", pi, name).catch(() => "");
+	if (!(await get(MOUSE_WAS))) await tmux("set-option", "-t", pi, MOUSE_WAS, (await get("mouse")) || "default").catch(() => "");
+	await tmux("set-option", "-t", pi, "mouse", "on").catch(() => "");
 }
+
+/** Gives the session back the mouse setting it had before `mouseOn`, if that ran. */
+export async function mouseBack(): Promise<void> {
+	if (inTmux() !== "ours") return;
+	const pi = process.env.TMUX_PANE ?? "";
+	const was = await tmux("show-options", "-qv", "-t", pi, MOUSE_WAS).catch(() => "");
+	if (!was) return;
+	await tmux("set-option", ...(was === "default" ? ["-u", "-t", pi, "mouse"] : ["-t", pi, "mouse", was])).catch(() => "");
+	await tmux("set-option", "-u", "-t", pi, MOUSE_WAS).catch(() => "");
+}
+
+/**
+ * Selecting a pane marked as OMS's gives the keyboard back to the pane selected before, Pi's.
+ * One hook of the session serves every such pane: tmux 3.4 keeps a hook set on a pane in its
+ * session, so a hook per pane would replace another window's. `select-pane -l` needs no id.
+ */
+const BACK = 'if -F "#{@oms-hud}" "select-pane -l"';
 
 const SPLIT = { beside: ["-h"], above: ["-v", "-b"] };
 /**
@@ -137,6 +173,8 @@ export class Pane {
 	fixed: number | undefined;
 	/** The height the user dragged it to above Pi, which it keeps when the window changes. */
 	pinned: number | undefined;
+	/** How long its content needs fewer rows before it shrinks. */
+	shrink = SHRINK_MS;
 	id = "";
 	/** Told once, whether the user closed the pane or it never came up. */
 	ended: (byUser: boolean) => void;
@@ -176,6 +214,7 @@ export class Pane {
 		kept.checked ??= 0;
 		kept.busy ??= false;
 		kept.moved ??= 0;
+		kept.shrink ??= SHRINK_MS;
 		return kept;
 	}
 
@@ -234,7 +273,8 @@ export class Pane {
 		// Also for a pane kept over /reload from a version that did not ask.
 		this.socket?.write(MOUSE);
 		await Promise.all([
-			pi && set("set-hook", "-t", pi, "after-select-pane", `if -F "#{==:#{pane_id},${this.id}}" "select-pane -t ${pi}"`),
+			option("-p", "@oms-hud", "1"),
+			pi && set("set-hook", "-t", pi, "after-select-pane", BACK),
 			option("-w", "pane-border-lines", "heavy"),
 			border && option("-w", "pane-border-style", `fg=${border}`),
 			border && option("-w", "pane-active-border-style", `fg=${border}`),
@@ -305,7 +345,7 @@ export class Pane {
 		const now = Date.now();
 		// One kept over /reload from an older version learns its window there first.
 		if (!this.window) return this.following ? undefined : this.wake(now);
-		const { at, smaller } = due(placed.size, above(need(size[0]), this.window, this.fixed), this.smaller, now);
+		const { at, smaller } = due(placed.size, above(need(size[0]), this.window, this.fixed), this.smaller, now, this.shrink);
 		this.smaller = smaller;
 		if (at === undefined) {
 			clearTimeout(this.following);
@@ -331,7 +371,7 @@ export class Pane {
 		if (this.gone || this.pinned || !need || found?.at !== "above" || placed?.at !== "above" || size[1] !== placed.size) return;
 		this.window = found.height;
 		const rows = above(need(size[0]), found.height, this.fixed);
-		const { at, smaller } = due(placed.size, rows, this.smaller, Date.now());
+		const { at, smaller } = due(placed.size, rows, this.smaller, Date.now(), this.shrink);
 		this.smaller = smaller;
 		if (at === undefined) return;
 		if (at > Date.now()) return this.wake(at);
@@ -385,6 +425,17 @@ export class Pane {
 		clearTimeout(this.checking);
 		this.socket?.destroy();
 		this.server?.close();
+		void this.unhook();
 		if (byUser !== undefined) this.ended(byUser);
+	}
+
+	/** Removes the hook of `mark` when it is still OMS's and no other pane of the session needs it. */
+	private async unhook(): Promise<void> {
+		const pi = process.env.TMUX_PANE ?? "";
+		if (inTmux() !== "ours" || !this.id || !pi) return;
+		const marked = await tmux("list-panes", "-s", "-t", pi, "-F", "#{pane_id} #{@oms-hud}").catch(() => "");
+		if (marked.split("\n").some((line) => line.endsWith(" 1") && !line.startsWith(`${this.id} `))) return;
+		const hooks = await tmux("show-hooks", "-t", pi, "after-select-pane").catch(() => "");
+		if (hooks.includes("#{@oms-hud}") && hooks.trim().split("\n").length === 1) await tmux("set-hook", "-u", "-t", pi, "after-select-pane").catch(() => "");
 	}
 }
