@@ -55,6 +55,12 @@ pub fn build() -> (&'static str, &'static str) {
 /// Pi kept over /reload then only finishes its runs.
 pub const PROTOCOL_VERSION: u32 = 4;
 
+/// Milliseconds since the Unix epoch.
+pub fn millis() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |d| d.as_millis() as i64)
+}
+
 /// Seconds since the Unix epoch.
 pub fn now() -> i64 {
     std::time::SystemTime::now()
