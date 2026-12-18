@@ -38,6 +38,10 @@ export interface Run {
 	provider: string | null;
 	model: string | null;
 	served_model: string | null;
+	/** The served model is of another vendor than the one asked for. */
+	served_mismatch?: boolean;
+	/** Why served and requested differ. */
+	served_note?: string | null;
 	effort: string | null;
 	status: RunStatus;
 	created_at: number;

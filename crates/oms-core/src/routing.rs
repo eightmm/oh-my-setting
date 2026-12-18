@@ -52,7 +52,7 @@ pub struct Excluded {
 }
 
 /// Vendor behind a harness, provider or model id, to tell opinions apart.
-fn vendor(id: &str) -> Option<&'static str> {
+pub(crate) fn vendor(id: &str) -> Option<&'static str> {
     let id = id.to_ascii_lowercase();
     let named = |words: &[&str]| words.iter().any(|w| id.contains(w));
     match () {

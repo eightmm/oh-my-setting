@@ -22,6 +22,8 @@ pub enum FailureKind {
     LimitReached,
     /// A background command ended with another exit code than 0.
     CommandFailed,
+    /// The provider served a model of another vendor than the one the caller named.
+    ModelSubstituted,
     Unknown,
 }
 
@@ -336,6 +338,12 @@ pub struct RunRecord {
     pub model: Option<String>,
     /// What the provider says it served; it can differ from the request.
     pub served_model: Option<String>,
+    /// The served model is of another vendor than the one asked for.
+    #[serde(default)]
+    pub served_mismatch: bool,
+    /// Why served and requested differ, when they do.
+    #[serde(default)]
+    pub served_note: Option<String>,
     pub effort: Option<String>,
     pub status: RunStatus,
     pub created_at: i64,
