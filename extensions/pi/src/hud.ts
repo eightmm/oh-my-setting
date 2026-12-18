@@ -149,9 +149,10 @@ export class Hud {
 			this.pane = undefined;
 			this.shut = true;
 		}
-		// One of an older version, kept over /reload.
+		// One of a much older version, kept over /reload.
 		if (this.pane && !this.pane.moveTo) this.drop();
 		if (this.pane) {
+			this.pane = Pane.adopt(this.pane);
 			this.pane.draw = this.side;
 			this.pane.need = this.need;
 			this.pane.ended = this.closed;
@@ -170,6 +171,7 @@ export class Hud {
 		const to = place(found.width, found.height, asked, this.need(found.width));
 		const now = `${found.width} ${found.height}`;
 		const { pane } = this;
+		pane?.claim(found);
 		if (!to) this.drop();
 		else if (!pane) {
 			const opening = new Pane(this.side, this.closed);

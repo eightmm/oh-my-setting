@@ -19,6 +19,7 @@ export const above = (rows: number): number => Math.min(8, Math.max(4, rows));
 /** A pane above follows its content at most this often, and after this pause. */
 const FOLLOW_MS = 3000;
 const SETTLE_MS = 1000;
+const part = (total: number, least: number, most: number) => Math.min(most, Math.max(least, Math.floor(total)));
 
 /**
  * The place in an area of this size. A wide window has
@@ -27,7 +28,6 @@ const SETTLE_MS = 1000;
  * input stays at the end of the window, and the pane is as high as its `rows`.
  */
 export function place(width: number, height: number, asked = false, rows = 8): Place | undefined {
-	const part = (total: number, least: number, most: number) => Math.min(most, Math.max(least, Math.floor(total)));
 	const beside: Place = { at: "beside", size: part(width / 5, 38, 60) };
 	const roomy = width >= (asked ? 100 : 140) && height >= 20;
 	// A cell is about twice as high as it is wide.
@@ -52,7 +52,7 @@ const SPLIT = { beside: ["-h"], above: ["-v", "-b"] };
  * The area Pi and the pane `id` share, or Pi's own without one, and where that
  * pane is. Nothing while a pane is zoomed or the user keeps ours elsewhere.
  */
-export async function area(id?: string): Promise<{ width: number; height: number; at?: Place["at"] } | undefined> {
+export async function area(id?: string): Promise<{ width: number; height: number; at?: Place["at"]; size?: number } | undefined> {
 	const main = process.env.TMUX_PANE ?? "";
 	const list = await tmux("list-panes", "-t", main, "-F", "#{pane_id} #{window_zoomed_flag} #{pane_left} #{pane_top} #{pane_width} #{pane_height}");
 	const rows = list.split("\n").map((line) => line.split(" "));
@@ -64,10 +64,10 @@ export async function area(id?: string): Promise<{ width: number; height: number
 	if (!pi || !id) return pi;
 	const ours = find(id);
 	if (ours?.top === pi.top && ours.left === pi.left + pi.width + 1) {
-		return { at: "beside", width: pi.width + 1 + ours.width, height: Math.max(pi.height, ours.height) };
+		return { at: "beside", width: pi.width + 1 + ours.width, height: Math.max(pi.height, ours.height), size: ours.width };
 	}
 	if (ours?.left === pi.left && pi.top === ours.top + ours.height + 1) {
-		return { at: "above", width: Math.max(pi.width, ours.width), height: pi.height + 1 + ours.height };
+		return { at: "above", width: Math.max(pi.width, ours.width), height: pi.height + 1 + ours.height, size: ours.height };
 	}
 	return undefined;
 }
@@ -98,6 +98,24 @@ export class Pane {
 	constructor(draw: Pane["draw"], ended: Pane["ended"]) {
 		this.draw = draw;
 		this.ended = ended;
+	}
+
+	/** A pane kept over /reload, which may come from an older version: from now on it runs this version's code. */
+	static adopt(kept: Pane): Pane {
+		if (!(kept instanceof Pane)) Object.setPrototypeOf(kept, Pane.prototype);
+		kept.followed ??= 0;
+		return kept;
+	}
+
+	/**
+	 * Where it is, for a pane whose place an older version did not keep: a size that
+	 * some version of OMS gives it there was not the user's, so it follows its content.
+	 */
+	claim({ at, width, size }: NonNullable<Awaited<ReturnType<typeof area>>>): void {
+		if (this.placed || !at || size === undefined) return;
+		// Above, earlier versions gave 9 to 12 rows.
+		const ours = at === "beside" ? size === part(width / 5, 38, 60) : size >= 4 && size <= 12;
+		if (ours) this.placed = { at, size };
 	}
 
 	async open({ at, size }: Place): Promise<void> {

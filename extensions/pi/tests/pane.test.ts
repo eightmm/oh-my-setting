@@ -67,11 +67,11 @@ test("the pane moves with the shape of the window without a new program", { skip
 	await inside(async (tmux, main, dir) => {
 		const pane = new Pane((width, height) => [`${width}x${height}`], () => {});
 		await pane.open(BESIDE);
-		assert.deepEqual(await area(pane.id), { at: "beside", width: 200, height: 50 });
+		assert.deepEqual(await area(pane.id), { at: "beside", width: 200, height: 50, size: 38 });
 		const [side, before] = [panes(tmux).find((id) => id !== main) as string, programs(dir)];
 		const at = () => tmux("display", "-p", "-t", side, "#{pane_width}x#{pane_height} #{pane_left},#{pane_top} #{pane_input_off}");
 		await pane.moveTo("beside", { at: "above", size: 12 });
-		assert.deepEqual(await area(pane.id), { at: "above", width: 200, height: 50 });
+		assert.deepEqual(await area(pane.id), { at: "above", width: 200, height: 50, size: 12 });
 		await until("its place above", () => tmux("capture-pane", "-p", "-t", side).startsWith("200x12"));
 		assert.equal(at(), "200x12 0,0 1");
 		await pane.moveTo("above", { at: "above", size: 9 });
@@ -135,6 +135,34 @@ test("a pane above follows its content, but not once the user gave it a height",
 		await wait(3500);
 		assert.equal(side(), "11", "the user's height stays");
 		pane.close();
+	});
+});
+
+test("a pane an older version left above Pi follows its content after /reload, unless the user sized it", { skip: !hasTmux && "no tmux here" }, async () => {
+	await inside(async (tmux, main) => {
+		const reload = async (size: number) => {
+			const kept = new Pane(() => ["row"], () => {});
+			await kept.open({ at: "above", size });
+			await until("its first frame", () => tmux("capture-pane", "-p", "-t", kept.id).startsWith("row"));
+			// As a version before this one left it: other code, and no note of the height it gave.
+			const { moveTo, close } = Pane.prototype;
+			Object.setPrototypeOf(kept, { moveTo, close, paint() {} });
+			for (const field of ["placed", "followed"]) Reflect.deleteProperty(kept, field);
+			const pane = Pane.adopt(kept);
+			pane.need = () => 2;
+			pane.claim((await area(pane.id)) ?? { width: 0, height: 0 });
+			pane.paint();
+			return pane;
+		};
+		const height = (pane: Pane) => tmux("display", "-p", "-t", pane.id, "#{pane_height}");
+		const given = await reload(12);
+		await until("the height of its content", () => height(given) === "4");
+		given.close();
+		await until("it is gone", () => panes(tmux).length === 1 && panes(tmux)[0] === main);
+		const sized = await reload(15);
+		await new Promise((resolve) => setTimeout(resolve, 2000));
+		assert.equal(height(sized), "15", "a height no version of OMS gives is the user's");
+		sized.close();
 	});
 });
 
