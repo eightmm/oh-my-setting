@@ -91,11 +91,14 @@ pub struct Project {
     pub summary: String,
 }
 
+/// A project's main worktree, and the linked worktree a directory is in, if any.
+pub type Place = (PathBuf, Option<PathBuf>);
+
 /// Where a directory belongs: the project's main worktree, and the linked worktree
 /// it is in, if it is in one. Read from `.git` alone, and kept per directory.
-pub fn place(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
+pub fn place(cwd: &Path) -> Place {
     let cwd = &clean(cwd);
-    static KNOWN: Mutex<Option<HashMap<PathBuf, (PathBuf, Option<PathBuf>)>>> = Mutex::new(None);
+    static KNOWN: Mutex<Option<HashMap<PathBuf, Place>>> = Mutex::new(None);
     let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
     let known = known.get_or_insert_with(HashMap::new);
     if let Some(found) = known.get(cwd) {
@@ -106,7 +109,7 @@ pub fn place(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
     found
 }
 
-fn find(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
+fn find(cwd: &Path) -> Place {
     for dir in cwd.ancestors() {
         let git = dir.join(".git");
         let Ok(meta) = fs::symlink_metadata(&git) else {
