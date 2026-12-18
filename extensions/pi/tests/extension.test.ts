@@ -7,7 +7,7 @@ import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
 import { clock, HANDED, report } from "../src/format.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, DELIVERIES, EVENT_KINDS, KINDS, PROTOCOL_VERSION, RUN_STATUSES, type Run, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, DELIVERIES, EVENT_KINDS, KINDS, PROTOCOL_VERSION, RUN_ACTIONS, RUN_STATUSES, type Run, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -31,6 +31,7 @@ test("the types agree with the shared protocol contract", () => {
 	const contract = JSON.parse(readFileSync(file, "utf8"));
 	assert.equal(contract.protocol_version, PROTOCOL_VERSION);
 	assert.deepEqual(contract.actions, ACTIONS);
+	assert.deepEqual(contract.run_actions, RUN_ACTIONS);
 	assert.deepEqual(contract.verdicts, VERDICTS);
 	assert.deepEqual([contract.memory_scopes, contract.memory_kinds, contract.memory_sources], [SCOPES, KINDS, SOURCES]);
 	assert.deepEqual(contract.run_status, RUN_STATUSES);

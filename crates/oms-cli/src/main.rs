@@ -888,7 +888,8 @@ async fn watch(manager: &Manager, id: Option<String>) -> Result<()> {
             None => manager.list(None, 50)?,
         };
         let mut live = false;
-        for run in &runs {
+        // A command on another computer has no output here; `attach` follows it.
+        for run in runs.iter().filter(|r| r.action != Action::Remote) {
             live |= run.status.is_live();
             if !run.status.is_live() && !offsets.contains_key(&run.id) && id.is_none() {
                 continue;
@@ -993,6 +994,11 @@ fn run_line(r: &RunRecord) -> String {
             let command = r.name.as_ref().unwrap_or(&r.task);
             let line = command.lines().next().unwrap_or("");
             (Some(scrub::head(line, 60)), Some(""))
+        }
+        Action::Remote => {
+            let line = r.task.lines().next().unwrap_or("");
+            let machine = r.remote.as_ref().map(|w| w.machine.as_str());
+            (machine, Some(scrub::head(line, 60)))
         }
         _ => (r.provider.as_deref(), r.model.as_deref()),
     };
