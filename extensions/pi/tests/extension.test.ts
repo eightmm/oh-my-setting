@@ -103,9 +103,6 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 	const idle = await r.tool("oms_agents", { action: "delegate", task: "claim it", write: true });
 	assert.match(body(idle), /No file was changed/);
-	// Its verify command would run code the worker wrote, so it waits for the OMS sandbox; the patch comes all the same.
-	const checked = body(await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true, verify: "grep -q changed a.txt" }));
-	assert.match(checked, /To adopt it: oms_changes[^]*\nverify did not run: it needs the OMS sandbox \(bubblewrap ≥0\.5\); not available here\n/);
 });
 
 run("a lost core interrupts its runs once and the next call starts another", async (r) => {

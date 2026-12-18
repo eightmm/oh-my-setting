@@ -390,7 +390,6 @@ export default function oms(pi: ExtensionAPI): void {
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy" })),
-			verify: Type.Optional(Type.String({ description: "write: command to check the copy with" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
 			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B to compare with" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
@@ -403,7 +402,7 @@ export default function oms(pi: ExtensionAPI): void {
 		async execute(call, params, signal, onUpdate, ctx) {
 			// Field by field: Pi lets arguments pass that the schema does not offer.
 			const { action, task, id, provider, model, effort, profile, base: since } = params;
-			const { write, verify, background: detached, timeout_minutes } = params;
+			const { write, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
@@ -421,7 +420,7 @@ export default function oms(pi: ExtensionAPI): void {
 				profile,
 				continue_run: id,
 				base: since,
-				...(write ? { mode: "write" as const, ...(verify ? { verify } : {}) } : {}),
+				...(write ? { mode: "write" as const } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};
 			const told = !write && (await tell(request, call));

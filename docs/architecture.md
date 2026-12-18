@@ -33,7 +33,7 @@ parameters, so that every provider's models can fill them in.
 
 | Tool | Actions | Declared |
 |---|---|---|
-| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along; `verify` with `write` checks the patch in its copy); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
+| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
 | `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `models`, `context`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
@@ -93,8 +93,8 @@ it as before, and the message says so. A new run waits the same way when that is
 only refusal (accounts that are missing or logged out aside): it is queued instead
 of refused. Any other refusal, or one that offers to pay, fails at once.
 
-A write run may carry `verify`, a command to check its copy with once the worker
-has succeeded. It runs code the worker wrote, so it runs only inside the OMS
+A write run may carry `verify` (`agent.run`, `oms-v2 run --verify`; not offered to Pi's
+model until it can run), a command to check its copy with once the worker has succeeded. It runs code the worker wrote, so it runs only inside the OMS
 sandbox, which is not in this core yet: the run returns its patch with the route
 note `verify did not run: it needs the OMS sandbox (bubblewrap ≥0.5); not available
 here`, and `verified` stays empty. Where a `verified` record says the command

@@ -114,10 +114,7 @@ stays in use outside the sandbox. `bash = false` in the [settings](docs/provider
 leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
 
 The model decides when help is worth it; nothing is planned, reviewed or
-delegated automatically. A delegate that edits can be given a command to verify its
-patch in its copy ("have Codex port it and check it with cargo test"). That command
-runs code the worker wrote, so it waits for the OMS sandbox: until then the run says
-it did not run and returns its patch as usual.
+delegated automatically.
 
 What you need to know stays in view: uncommitted work, the checks of your commit, what is **left** of each
 plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
