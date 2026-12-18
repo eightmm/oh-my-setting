@@ -20,6 +20,7 @@ use tokio::{
 pub const METHODS: &[&str] = &[
     "initialize",
     "providers.list",
+    "route.resolve",
     "agent.run",
     "agent.wait",
     "agent.list",
@@ -439,6 +440,10 @@ impl Server {
             "providers.list" => {
                 let p: Providers = parse(params)?;
                 json!({"providers": manager.statuses(&manager.ids(), p.refresh).await})
+            }
+            "route.resolve" => {
+                let req: RunRequest = parse(params)?;
+                manager.route(&req).await?.0.json()
             }
             "agent.run" => {
                 let req: RunRequest = parse(params)?;

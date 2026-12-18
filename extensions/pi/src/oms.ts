@@ -485,7 +485,7 @@ export default function oms(pi: ExtensionAPI): void {
 		},
 	});
 
-	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent });
+	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base });
 
 	async function result(id: string, { transcript, offset, verdict, check_workspace }: { transcript?: boolean; offset?: number; verdict?: Verdict; check_workspace?: boolean }) {
 		if (verdict) await core.call("agent.verdict", { id, verdict });

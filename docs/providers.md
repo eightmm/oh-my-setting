@@ -394,8 +394,15 @@ be observed:
 4. at least half left in a window that resets within the hour: earlier, also not
    for `deep` work, because what is left expires
 
-The run's route records these reasons and why others were skipped. Small tasks
-need no worker at all; the tool text tells the main model so.
+The run's route records these reasons and why others were skipped. Its
+`candidates` list every login looked at, once each: `chosen`, `fallback`,
+`tried` (ran first and failed) or `skipped`, with its reasons and, for a skip,
+the failure kind: little quota left with the share, a capability the adapter
+lacks (`write` for Kiro), a missing login, a paid account, or a login outside
+`order` (Kiro and Pi by default), which is never read for it. `oms-v2 run
+--dry-run`, `route.resolve` and `oms_status about=models` show the same list
+without asking a model; the Hub's report shows it for a run. Small tasks need
+no worker at all; the tool text tells the main model so.
 
 agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
 exists, but Google ranks it beside Neon, not above it, both draw on the same
