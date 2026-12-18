@@ -1648,7 +1648,10 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
     let role = match req.action {
         Action::Ask => "Give an independent opinion on the question below.",
         Action::Delegate => "Do the subtask below.",
-        Action::Review => "Review the work described below. Look for real defects first.",
+        Action::Review => {
+            "Review the change below; read other files only to check it. Look for real defects \
+             first."
+        }
         Action::Verify => {
             "Check independently whether the claim below holds. Run the relevant tests or \
              reproduce it; do not fix anything."
@@ -1680,7 +1683,10 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             let what = against.map_or("Uncommitted changes".into(), |base| {
                 format!("Changes since `{base}`, committed or not,")
             });
-            out.push_str(&format!("\n\n{what} under review:\n\n"));
+            out.push_str(&format!(
+                "\n\n{what} under review, as Git showed them to OMS when this run began; you \
+                 need no shell to see them:\n\n"
+            ));
             out.push_str(&scrub::redact(diff));
         }
         None if req.action == Action::Review => {

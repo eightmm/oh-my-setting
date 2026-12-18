@@ -209,6 +209,99 @@ fn a_review_gets_the_diff_and_another_vendor() {
     );
 }
 
+/// What a worker was given, whether it reads plain text or Claude's messages.
+fn given(rig: &Rig, provider: &str) -> String {
+    let text = rig.read(&format!("task.{provider}"));
+    let text = match serde_json::from_str::<Value>(&text) {
+        Ok(row) => row["message"]["content"].as_str().unwrap().to_string(),
+        Err(_) => text,
+    };
+    text.trim_end().to_string()
+}
+
+#[test]
+fn every_reviewer_is_given_the_same_change_without_its_secrets_and_stays_read_only() {
+    let rig = Rig::new();
+    let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    fs::write(rig.repo.join("deploy.key"), "first\n").unwrap();
+    fs::write(rig.repo.join("big.txt"), "").unwrap();
+    fs::write(rig.repo.join("z.txt"), "z\n").unwrap();
+    rig.git(&["add", "."]);
+    rig.git(&[&id[..], &["commit", "-qm", "more"]].concat());
+    fs::write(rig.repo.join("a.txt"), "goodbye\n").unwrap();
+    fs::write(rig.repo.join("deploy.key"), "kept-out-one\n").unwrap();
+    fs::write(rig.repo.join(".env"), "kept-out-two\n").unwrap();
+    fs::write(rig.repo.join("new.txt"), "n\n").unwrap();
+    let mut c = rig.serve();
+    let readers = [
+        ("codex", None, "--sandbox read-only"),
+        ("claude", None, "--tools Read,Grep,Glob "),
+        (
+            "agy",
+            None,
+            r#""write_file(*)","edit_file(*)","command(*)""#,
+        ),
+        ("kiro", Some("auto"), "--trust-tools= "),
+        (
+            "pi",
+            Some("openai-codex/gpt-9-luna"),
+            "--tools read,grep,find,ls ",
+        ),
+    ];
+    for (provider, model, _) in readers {
+        let ask = json!({"action": "review", "provider": provider, "model": model});
+        assert_eq!(c.finish("review it", ask)["status"], "succeeded");
+    }
+    let prompt = given(&rig, "codex");
+    for part in [
+        "Review the change below; read other files only to check it.",
+        "you need no shell",
+        "`git status --short`:\n M a.txt\n M deploy.key\n?? .env\n?? new.txt",
+        "+goodbye",
+        "Untracked files (read them directly):\nnew.txt",
+        "do not read them: deploy.key, .env",
+    ] {
+        assert!(prompt.contains(part), "{part}: {prompt}");
+    }
+    assert!(!prompt.contains("kept-out"), "{prompt}");
+    let calls = rig.model_calls();
+    for (at, (provider, _, read_only)) in readers.iter().enumerate() {
+        let program = if *provider == "kiro" {
+            "kiro-cli"
+        } else {
+            provider
+        };
+        let text = given(&rig, program);
+        // agy alone is also told which files exist: it has no tool to list them.
+        let (same, more) = text.split_at(prompt.len().min(text.len()));
+        assert_eq!(same, prompt, "{provider}");
+        assert!(
+            more.is_empty() || *provider == "agy" && more.contains("Shell commands are refused")
+        );
+        assert!(calls[at].contains(read_only), "{provider}: {}", calls[at]);
+    }
+
+    // A change too big to send whole: every file is named, and the cut is said.
+    let line = "x".repeat(99) + "\n";
+    fs::write(rig.repo.join("big.txt"), line.repeat(2000)).unwrap();
+    fs::write(rig.repo.join("z.txt"), "last\n").unwrap();
+    c.finish(
+        "review it",
+        json!({"action": "review", "provider": "codex"}),
+    );
+    let prompt = given(&rig, "codex");
+    assert!(prompt.len() < 80_000, "{}", prompt.len());
+    for part in [
+        "big.txt | 2000 +",
+        "z.txt",
+        "The diff is cut after",
+        "+goodbye",
+    ] {
+        assert!(prompt.contains(part), "{part}");
+    }
+    assert!(!prompt.contains("+last"));
+}
+
 #[test]
 fn read_only_and_write_runs_get_the_matching_restrictions() {
     let rig = Rig::new();
