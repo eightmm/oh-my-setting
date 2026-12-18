@@ -688,7 +688,11 @@ impl Manager {
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
         // As `start` would run it: a verify of a run with a patch writes.
         let mut req = req.clone();
-        if self.author_of(&req).await?.is_some_and(|a| a.patch.is_some()) {
+        if self
+            .author_of(&req)
+            .await?
+            .is_some_and(|a| a.patch.is_some())
+        {
             req.mode = Some(Mode::Write);
         }
         let req = &req;
@@ -712,6 +716,11 @@ impl Manager {
         };
         if req.action != Action::Verify {
             return Err(Failure::invalid("`of` belongs to a verify"));
+        }
+        if req.continue_run.is_some() {
+            return Err(Failure::invalid(
+                "`of` starts a verify; a follow-up has the run it checks already",
+            ));
         }
         let author = self.get(of)?;
         if matches!(author.action, Action::Job | Action::Remote) {
@@ -1463,9 +1472,17 @@ impl Manager {
         let mut context = String::new();
         // Only for a verify of a run: discovering reads the files and observes the places
         // checks ran, for up to seconds, which no other verify pays for.
-        let author = req.of.as_deref().and_then(|of| self.get(of).ok());
-        if let Some(author) = author.filter(|_| resume.is_none()) {
-            context.push_str(&crate::verify::claim(&author));
+        // The run it checks, once: one pruned while this waited fails it, never lets it
+        // run unaware of whose result it checks.
+        let author = match req.of.as_deref().map(|of| self.get(of)) {
+            Some(Err(e)) => {
+                let text = format!("the run it checks is no longer kept: {}", e.message);
+                return finish(snapshot(), RunStatus::Failed, Some(Failure::invalid(text)));
+            }
+            found => found.and_then(Result::ok),
+        };
+        if let Some(author) = author.as_ref().filter(|_| resume.is_none()) {
+            context.push_str(&crate::verify::claim(author));
             let found = crate::verify::discover(&self.store, Path::new(&req.cwd)).await;
             if let Ok(found) = found {
                 context.push_str(&crate::verify::brief(&found, crate::now()));
@@ -1657,9 +1674,9 @@ impl Manager {
                 // attempt that ran, and nothing for one whose worker never spoke.
                 let ran = snapshot();
                 if ran.status != RunStatus::Starting
-                    && let Some(author) = req.of.as_deref().and_then(|of| self.get(of).ok())
+                    && let Some(author) = &author
                 {
-                    let note = crate::verify::independence(&author, &ran);
+                    let note = crate::verify::independence(author, &ran);
                     self.update(id, |run| run.route.push(note));
                 }
                 let mut mismatch = false;
@@ -1796,11 +1813,13 @@ impl Manager {
             ))
         };
         let commit = self.store.base(of).ok_or_else(gone)?;
-        let repo = author
-            .root
-            .as_deref()
-            .map(std::path::PathBuf::from)
-            .ok_or_else(gone)?;
+        // A run recovered from a lost core may not know its repository; its directory does.
+        let repo = match author.root.as_deref() {
+            Some(root) => std::path::PathBuf::from(root),
+            None => workspace::root(Path::new(&author.cwd))
+                .await
+                .ok_or_else(gone)?,
+        };
         let base = workspace::Base {
             commit: commit.trim().to_string(),
             skipped: Vec::new(),
@@ -1808,7 +1827,13 @@ impl Manager {
         let (index, out) = (at.with_extension("of-index"), at.with_extension("of.patch"));
         let stacked = base.stack(&repo, &[Path::new(patch)], &index, &out).await;
         let _ = std::fs::remove_file(&out);
-        match stacked.map_err(|_| gone())? {
+        let stacked = stacked.map_err(|e| {
+            Failure::invalid(format!(
+                "the files run {of} started from could not be made: {}",
+                e.message
+            ))
+        });
+        match stacked? {
             (files, misfits) if misfits.iter().all(Option::is_none) => Ok(Some(files)),
             (_, misfits) => Err(Failure::invalid(format!(
                 "the patch of run {of} does not fit the files it started from: {}",

@@ -436,8 +436,16 @@ impl Store {
     /// that cannot be removed must not stop anything else.
     pub fn prune(&self, keep: usize) {
         let mut runs = self.list().unwrap_or_default();
+        // A run that a verify still at work checks stays, for that verify to read.
+        let checked: std::collections::HashSet<String> = runs
+            .iter()
+            .filter(|r| r.status.is_live())
+            .filter_map(|r| r.of.clone())
+            .collect();
         // Remote jobs keep to a count of their own.
-        runs.retain(|r| !r.status.is_live() && r.action != Action::Remote);
+        runs.retain(|r| {
+            !r.status.is_live() && r.action != Action::Remote && !checked.contains(&r.id)
+        });
         // The records count in seconds, in which many short runs can end.
         runs.sort_by_cached_key(|r| {
             let saved = fs::metadata(self.dir(&r.id).join("run.json"));
