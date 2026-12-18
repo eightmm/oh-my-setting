@@ -25,6 +25,7 @@ pub mod served;
 pub mod slurm;
 pub mod store;
 pub mod types;
+pub mod verify;
 pub mod workspace;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

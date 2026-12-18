@@ -487,7 +487,7 @@ export default function oms(pi: ExtensionAPI): void {
 			"independent: the same question to 2-5 accounts from oms_status, each alone (review: their review of the diff). " +
 			"The result labels each answer by account and model, says which answers share a model, and lists where their findings differ by place; it never votes. " +
 			"batch: a large change split into parts that write in parallel, each in its own copy; how many run at once follows free places and limits. " +
-			"A part that fails for a reason outside its task runs once more. Patches that fit together become one patch for oms_changes; conflicts are named and nothing is applied. " +
+			"A part that fails for a reason outside its task runs once more. Patches that fit together become one patch for oms_changes, naming any part left out; conflicts are named and nothing is applied. " +
 			"result, cancel: a group by its g… id. With background the result arrives as one message; never poll.",
 		parameters: Type.Object({
 			action: choice(teamActions),
@@ -565,7 +565,7 @@ export default function oms(pi: ExtensionAPI): void {
 	async function gathered(id: string, how: { wait?: boolean; cancel?: boolean }) {
 		const report: GroupReport = await core.call("agent.group", { id, ...how });
 		if (report.group.status !== "running") groups.delete(id);
-		const steps = report.group.combined?.patch ? [{ tool: "oms_changes", args: { id, action: "apply" }, why: "adopt all parts" }] : [];
+		const steps = report.group.combined?.patch ? [{ tool: "oms_changes", args: { id, action: "apply" }, why: "adopt the parts it holds" }] : [];
 		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
 	}
 

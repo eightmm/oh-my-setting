@@ -331,7 +331,7 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
  */
 export const later = (machines: boolean): string =>
 	`tool_search finds oms_changes by "undo" (earlier turns' changes and agents' patches: look there, not in Git), ` +
-	`oms_handoff by "handoff" (go on in a new session or on another model; propose it when the context is nearly full), ` +
+	`oms_handoff by "handoff" (go on in a new session or on another model; propose it when context is nearly full), ` +
 	`oms_memory by "memory" (notes the user kept: recall before asking again), ` +
 	`oms_team by "parallel" (several agents at once, for hard cases)${
 		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
@@ -359,14 +359,14 @@ async function models(host: StatusHost, ctx: ExtensionContext): Promise<string> 
 }
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
-	const abouts = ["work", "recap", "models", "context"] as const;
+	const abouts = ["work", "recap", "checks", "models", "context"] as const;
 	const status = defineTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"All in one call, read only: Git, CI and pull request, agents and jobs, other computers, plan limits, paid approvals, context use. " +
-			"recap: where work stands, after a resume, handoff or compaction. " +
-			"models: providers, models, efforts. context: what fills the context window. revoke_paid: withdraw the user's paid approvals, when they ask.",
+			"Read only: Git, CI, pull request, agents, jobs, other computers, plan limits, paid approvals, context use. " +
+			"recap: where work stands after a resume, handoff or compaction. checks: tests project files name, not run, with last results. " +
+			"models: providers, models, efforts. context: what fills the context window. revoke_paid: withdraw paid approvals when the user asks.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
 		],
@@ -385,6 +385,8 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 					? context(pi, ctx)
 					: about === "recap"
 						? await recap(host, ctx)
+					: about === "checks"
+						? (await host.core.call("verify.discover", { cwd: ctx.cwd })).text
 					: about === "models"
 						? await models(host, ctx)
 						: await work(host, ctx);

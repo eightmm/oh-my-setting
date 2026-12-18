@@ -112,6 +112,9 @@ pub enum Action {
     Verify,
     /// A shell command in the background; `job.start` makes these, not `agent.run`.
     Job,
+    /// A command or Slurm job on another computer, which `oms-v2 on` started. Its
+    /// facts there are in `remote`; no process here owns it.
+    Remote,
 }
 
 impl Action {
@@ -119,7 +122,7 @@ impl Action {
     /// A job has no copy: it works in place, as the same command would in Pi.
     pub fn default_mode(self) -> Mode {
         match self {
-            Self::Verify | Self::Job => Mode::Write,
+            Self::Verify | Self::Job | Self::Remote => Mode::Write,
             _ => Mode::ReadOnly,
         }
     }
@@ -298,17 +301,27 @@ pub struct JobRequest {
     pub shell: Option<String>,
 }
 
-/// Git snapshots at the endpoints, not a guarantee about every input read.
+/// Git snapshots at the endpoints, not a guarantee about every input read, and
+/// where the command ran: what a verification result names.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkspaceObservation {
     pub before: Option<WorkspacePoint>,
     pub after: Option<WorkspacePoint>,
+    /// The host name: a state directory may be shared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The system and the versions of the known programs the command names.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub environment: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WorkspacePoint {
     pub tree: String,
     pub omitted: usize,
+    /// The commit checked out; the tree holds the files as they were, changes included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -435,9 +448,61 @@ pub struct RunRecord {
     /// reader asks for the events only when it changed.
     #[serde(default)]
     pub seq: u64,
+    /// Of a remote job: what was last learned of it there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<Box<crate::remote::Record>>,
 }
 
 impl RunRecord {
+    /// A record that has only begun: queued, with nothing learned yet.
+    pub fn new(id: String, action: Action, mode: Mode, task: String, cwd: String) -> Self {
+        Self {
+            id,
+            action,
+            mode,
+            task,
+            cwd,
+            session: None,
+            provider: None,
+            model: None,
+            served_model: None,
+            served_mismatch: false,
+            served_note: None,
+            effort: None,
+            status: RunStatus::Queued,
+            created_at: crate::now(),
+            started_at: None,
+            finished_at: None,
+            activity: None,
+            summary: String::new(),
+            findings: vec![],
+            evidence: vec![],
+            tools: 0,
+            changed_files: vec![],
+            patch: None,
+            root: None,
+            left_out: vec![],
+            kept: None,
+            error: None,
+            usage: None,
+            route: vec![],
+            candidates: vec![],
+            attempts: vec![],
+            provider_session: None,
+            verdict: None,
+            name: None,
+            exit_code: None,
+            workspace_observation: None,
+            log: None,
+            owner: None,
+            child: None,
+            instructions: vec![],
+            group: None,
+            seq: 0,
+            remote: None,
+        }
+    }
+
     /// Moves to `next` if [`RunStatus::allows`] it, and says whether it did.
     pub fn enter(&mut self, next: RunStatus) -> bool {
         let allowed = self.status.allows(next);
@@ -450,6 +515,14 @@ impl RunRecord {
             );
         }
         allowed
+    }
+
+    /// Sets a remote job's status to what its computer says now, past the table:
+    /// its end is only what was last read there, and a later reading can take it
+    /// back, as when Slurm requeues a job. Only for action `remote`.
+    pub fn revise(&mut self, next: RunStatus) {
+        debug_assert_eq!(self.action, Action::Remote);
+        self.status = next;
     }
 }
 
