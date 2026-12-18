@@ -6,7 +6,7 @@ Looked at for OMS, with what was decided. Only the first two are offered by
 | Package | Decision | Why |
 |---|---|---|
 | `@ian-pascoe/pi-lsp` 0.15.6 | optional install (`lsp`) | starts no server until set up; adds ten tools, about 8,500 characters or 2,200 tokens, to every request; see [below](#language-servers-only-where-they-are-used) |
-| `pi-mobile` 0.4.0 | optional install (`mobile`) | Pi on the phone; off until `/remote`, which starts `tailscale serve` and stays on for later sessions; also brings `/dictate` and `/voice` (OpenAI); one-user machines only |
+| `pi-mobile` 0.4.0 | optional install (`mobile`) | Pi on the phone; off until `/remote`, which starts `tailscale serve` and stays on for later sessions; also brings `/dictate` and `/voice` (OpenAI), whose answers to dialogs come from a model, so approve [paid runs](providers.md#paid-runs) by tap or in the terminal; one-user machines only |
 | `pi-lsp` (Conte777) | rejected | gives stale answers after files change outside Pi |
 | `pi-lens` | rejected | downloads tools by itself; 28 MB |
 | `pi-prs` | reference only | own poller that never stops; starts turns from comments of anybody |

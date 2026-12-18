@@ -216,7 +216,7 @@ test("a core kept over a reload still lets the user agree to pay", async () => {
 	const old = (await import(file)) as typeof import("../src/core.ts");
 	const paid = { account: "codex-api", provider: "codex", model: "m", cost: "paid per use" };
 	const seen: (string | undefined)[] = [];
-	const ctx = { hasUI: true, ui: { select: async () => "Yes, this run" } };
+	const ctx = { hasUI: true, ui: { select: async () => "Yes, pay for this run" } };
 	const consent = new Consent(new Map(), { session: () => "s", minutes: async () => 0 });
 	const result = await consent.start(ctx as never, { action: "ask", task: "x", cwd: "/" }, async (request) => {
 		seen.push(request.paid);
@@ -240,7 +240,7 @@ test("a yes to every run on an account ends after the minutes the config sets", 
 			return request.paid;
 		});
 	assert.equal(await go(), "codex-api");
-	assert.deepEqual(offered[0], ["No", "Yes, this run", "Yes, every run on codex-api for 30 minutes"]);
+	assert.deepEqual(offered[0], ["No", "Yes, pay for this run", "Yes, pay for every run on codex-api for 30 minutes"]);
 	assert.deepEqual(consent.describe(), ["codex-api for 30m"]);
 	clock += 29 * 60;
 	await go();
@@ -282,7 +282,7 @@ run("a paid account runs after the user's yes, whatever the model says", async (
 		}
 		assert.deepEqual(asked[0], {
 			title: "Pay for an agent on codex-api?\nIt is paid per use. codex, model gpt-9-sol\nTask: look at this",
-			options: ["No", "Yes, this run", "Yes, every run on codex-api in this session"],
+			options: ["No", "Yes, pay for this run", "Yes, pay for every run on codex-api in this session"],
 			kind: "permission",
 		});
 		await assert.rejects(go("third"), /declined/);

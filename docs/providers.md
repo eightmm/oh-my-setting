@@ -102,7 +102,9 @@ settled in this order, and the first rule that says no ends it:
   no, the model cannot ask again until you write something. A question that gets no
   answer is a no as well: closed, aborted, or shown on a client that cannot answer it
   (pi-mobile shows this one on the phone; dialogs of the Agent Hub stay in the
-  terminal). `oms-v2 run` asks on a terminal. A follow-up is asked for like any other
+  terminal). Each yes says "pay", so pi-mobile's voice mode wants "yes, pay" rather
+  than a bare yes; but there the voice model passes the answer on, so do not approve
+  paid runs by voice: tap or use the terminal. `oms-v2 run` asks on a terminal. A follow-up is asked for like any other
   run. Without anyone to ask, as in `pi -p`, the run is refused; `oms-v2 run --paid`
   is for your own scripts.
 - `require_paid_confirmation = false` takes the question away: "asks you" becomes

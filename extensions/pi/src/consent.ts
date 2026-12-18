@@ -100,8 +100,9 @@ export class Consent {
 		if (this.active().some(([name]) => name === account)) return "yes";
 		if (this.refused.has(account)) return "no";
 		const minutes = await this.host.minutes();
-		const once = "Yes, this run";
-		const always = `Yes, every run on ${account} ${minutes ? `for ${minutes} minutes` : "in this session"}`;
+		// Each yes names the action: a voice client such as pi-mobile then wants "yes, pay" said, not a bare yes.
+		const once = "Yes, pay for this run";
+		const always = `Yes, pay for every run on ${account} ${minutes ? `for ${minutes} minutes` : "in this session"}`;
 		// The model writes the task, and can write the name of a model: OMS's own
 		// words come first, theirs are short and on one line.
 		const short = (text: string) => clean(text).replace(/\s+/g, " ").trim().slice(0, 160);
