@@ -53,6 +53,9 @@ export function facts(run: Run): string {
 		if (run.model) out.push(`Selected model: ${run.model}`);
 		if (run.served_model) out.push(`Provider-reported model: ${run.served_model}`);
 		else if (!isLive(run) && run.model) out.push("Provider-reported model: not reported");
+		if (run.served_note) {
+			out.push(run.served_mismatch ? `WARNING: ${run.served_note}. It does not count as a success of the requested model.` : `Note: ${run.served_note}.`);
+		}
 	}
 	if (run.patch) {
 		out.push(

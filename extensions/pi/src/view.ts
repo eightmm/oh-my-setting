@@ -292,9 +292,10 @@ function agent(run: Run, theme: Paint, now: number, width: number): string {
 	const words = flat(run.task).split(" ").slice(0, 3).join(" ");
 	const kind = run.action === "delegate" && words ? truncateToWidth(words, 24, "…") : run.action;
 	const by = flat(run.provider ?? "…");
-	const short = model ? middle(flat(model), 24) : "";
+	// A model of another vendor than asked for shows as such, and is never calm.
+	const short = model ? `${run.served_mismatch ? "≠" : ""}${middle(flat(model), 24)}` : "";
 	// One colour per piece: a colour inside another ends both.
-	const calm = !isLive(run) && (run.status === "succeeded" || run.status === "cancelled");
+	const calm = !isLive(run) && (run.status === "succeeded" || run.status === "cancelled") && !run.served_mismatch;
 	const row = calm
 		? theme.fg("dim", head([by, short].filter(Boolean).join(" ") + SEP + kind))
 		: head(`${by}${short ? ` ${theme.fg("dim", short)}` : ""}${SEP}${kind}`);

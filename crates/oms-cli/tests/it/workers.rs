@@ -1291,3 +1291,51 @@ fn a_bad_transcript_does_not_block_run_recovery() {
     }));
     assert_eq!(get(&mut c, &good)["status"], "interrupted");
 }
+
+#[test]
+fn a_model_of_another_vendor_is_flagged_and_fails_only_when_it_was_named() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let run = |c: &mut Client, task: &str, extra: Value| {
+        let mut params = json!({"provider": "agy"});
+        for (key, value) in extra.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        c.finish(task, params)
+    };
+    // Unnamed: flagged and said plainly, not failed.
+    let run1 = run(&mut c, "SERVED=claude-sonnet-5-5-low", json!({}));
+    assert_eq!(run1["status"], "succeeded", "{run1}");
+    assert_eq!(run1["served_mismatch"], true);
+    assert!(
+        run1["served_note"]
+            .as_str()
+            .unwrap()
+            .contains("another vendor")
+    );
+    // Named: a failure of its own kind, the text kept.
+    let named = run(
+        &mut c,
+        "SERVED=claude-sonnet-5-5-low",
+        json!({"model": "gemini-9-neon"}),
+    );
+    assert_eq!(
+        (named["status"].as_str(), kind(&named)),
+        (Some("failed"), "model_substituted")
+    );
+    assert!(!named["summary"].as_str().unwrap().is_empty(), "{named}");
+    // The same model with agy's effort suffix is no mismatch.
+    let same = run(
+        &mut c,
+        "SERVED=gemini-9-neon-low",
+        json!({"model": "gemini-9-neon"}),
+    );
+    assert_eq!(
+        (
+            same["status"].as_str(),
+            &same["served_mismatch"],
+            &same["served_note"]
+        ),
+        (Some("succeeded"), &json!(false), &Value::Null)
+    );
+}

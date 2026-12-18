@@ -8,7 +8,7 @@ use crate::{
     provider::{Auth, Billing, Event, Job, Kind, Status, classify},
     quota::Overage,
     routing::{self, Choice, Plan, Want},
-    scrub,
+    scrub, served,
     store::{self, Store, Transcript},
     types::*,
     workspace::{self, Checkout},
@@ -275,9 +275,13 @@ impl Manager {
         let seen = seen.get_or_insert_with(|| {
             let mut at = HashMap::new();
             for run in self.store.list().unwrap_or_default() {
-                if let (RunStatus::Succeeded, Some(login), Some(model), Some(end)) =
-                    (run.status, run.provider, run.model, run.finished_at)
-                {
+                if let (RunStatus::Succeeded, false, Some(login), Some(model), Some(end)) = (
+                    run.status,
+                    run.served_mismatch,
+                    run.provider,
+                    run.model,
+                    run.finished_at,
+                ) {
                     let last: &mut i64 = at.entry((login, model)).or_default();
                     *last = end.max(*last);
                 }
@@ -714,6 +718,8 @@ impl Manager {
             provider: None,
             model: None,
             served_model: None,
+            served_mismatch: false,
+            served_note: None,
             effort: None,
             status: RunStatus::Queued,
             created_at: crate::now(),
@@ -765,6 +771,7 @@ impl Manager {
                 .expect("run is live until drive returns")
         };
         let finish = |run, status, error| self.ended(run, status, error);
+        let named = req.model.is_some() && req.continue_run.is_none();
         let stop = Failure::new(FailureKind::Cancelled, "cancelled on request");
         // It takes no place while it waits: the run it waits for may need one.
         if let (Some(mut done), Some(first)) = (after, req.continue_run.clone()) {
@@ -892,6 +899,8 @@ impl Manager {
                 }
                 run.tools = 0;
                 run.served_model = None;
+                run.served_mismatch = false;
+                run.served_note = None;
                 run.provider_session = None;
                 run.activity = None;
             });
@@ -924,15 +933,37 @@ impl Manager {
                 resume: resume.as_deref(),
                 req: &req,
             };
-            let failure = self.execute(call, cancelled.clone()).await.err();
+            let mut failure = self.execute(call, cancelled.clone()).await.err();
+            let mut mismatch = false;
+            if let Some(served) = snapshot().served_model {
+                let verdict = served::check(&choice.model.id, &served);
+                if verdict != served::Served::Same {
+                    let note = served::note(&choice.model.id, &served, verdict);
+                    mismatch = verdict == served::Served::OtherVendor;
+                    self.update(id, |run| {
+                        run.served_mismatch = mismatch;
+                        run.served_note = Some(note.clone());
+                    });
+                    // A named model that another vendor's silently replaced is a
+                    // failure, with the text kept; an unnamed choice is only flagged.
+                    if mismatch && failure.is_none() && named {
+                        let note = snapshot().served_note.unwrap_or_default();
+                        failure = Some(Failure::new(FailureKind::ModelSubstituted, note));
+                    }
+                }
+            }
             let status = match failure.as_ref().map(|f| f.kind) {
                 None => RunStatus::Succeeded,
                 Some(FailureKind::Cancelled) => RunStatus::Cancelled,
                 Some(FailureKind::Timeout) => RunStatus::TimedOut,
                 Some(_) => RunStatus::Failed,
             };
-            self.note_health(name, failure.as_ref());
+            // A run of another vendor's model says nothing of this one's health.
+            if !(mismatch && failure.is_none()) {
+                self.note_health(name, failure.as_ref());
+            }
             if status == RunStatus::Succeeded
+                && !mismatch
                 && let Some(seen) = &mut *lock(&self.verified)
             {
                 seen.insert((name.to_string(), choice.model.id.clone()), crate::now());

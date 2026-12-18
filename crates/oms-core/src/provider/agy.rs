@@ -113,10 +113,11 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         write: true,
     };
     let (models, usage) = tokio::join!(p.text(&["models"]), p.json(&["usage", "--json"]));
+    let groups = usage.as_ref().map_or(Vec::new(), quota::agy_groups);
     match models {
         Ok(list) => {
             s.models_source = "agy models".into();
-            s.models = catalog(&list);
+            s.models = catalog(&list, &groups);
         }
         Err(e) => s.notes.push(format!("model catalog: {e}")),
     }
@@ -131,6 +132,14 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
                 }
                 (s.auth, s.billing) = (Auth::Ok, Billing::Subscription);
                 s.auth_method = Some("google account".into());
+                // `agy usage` names groups of models and no tier, and the tier
+                // behind a programme's allowance is not Google AI Ultra by default.
+                s.plan = Some("tier not reported".into());
+                let names = groups.iter().map(|(g, _)| g.as_str()).collect::<Vec<_>>();
+                s.notes.push(format!(
+                    "entitlement: agy reports quota groups ({}) and no tier",
+                    names.join(", ")
+                ));
             }
         }
         Ok(row) => s
@@ -145,24 +154,32 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     }
 }
 
-/// `slug<TAB>label` lines; the effort is a suffix of the slug.
-fn catalog(list: &str) -> Vec<ModelInfo> {
+/// `slug<TAB>label` lines; the effort is a suffix of the slug. A model's quota
+/// group is the one whose usage listing names its label; the slug prefix only
+/// stands in when usage does not say.
+fn catalog(list: &str, groups: &[(String, Vec<String>)]) -> Vec<ModelInfo> {
     let mut models: Vec<ModelInfo> = Vec::new();
-    for slug in list
+    for (slug, label) in list
         .lines()
         .filter_map(|l| l.split_once('\t'))
-        .map(|(slug, _)| slug.trim())
+        .map(|(slug, label)| (slug.trim(), label.trim()))
     {
         let (id, effort) = match slug.rsplit_once('-') {
             Some((id, effort)) if EFFORTS.contains(&effort) => (id, Some(effort)),
             _ => (slug, None),
         };
         let at = models.iter().position(|m| m.id == id).unwrap_or_else(|| {
-            let group = if id.starts_with("gemini") {
+            // "Gemini 4 Neon (High)" is listed as "Gemini 4 Neon"; "Orchestrator (Neon)" as is.
+            let bare = label.rsplit_once(" (").map_or(label, |(name, _)| name);
+            let listed = groups
+                .iter()
+                .find(|(_, names)| names.iter().any(|n| n == label || n == bare))
+                .map(|(group, _)| group.as_str());
+            let group = listed.unwrap_or(if id.starts_with("gemini") {
                 "gemini"
             } else {
                 "3p"
-            };
+            });
             models.push(ModelInfo {
                 quota_group: Some(group.into()),
                 ..ModelInfo::named(id)
@@ -196,11 +213,83 @@ mod tests {
     fn slugs_fold_into_models_with_efforts_and_quota_groups() {
         let list = "gemini-4-neon-high\tNeon\ngemini-4-neon-low\tNeon\n\
                     gemini-pro-orchestrator\tOrchestrator\nclaude-opus-5-5-medium\tOpus\n";
-        let models = catalog(list);
+        let models = catalog(list, &[]);
         assert_eq!(models[0].id, "gemini-4-neon");
         assert_eq!(models[0].efforts, ["low", "high"]);
         assert_eq!(models[0].default_effort.as_deref(), Some("low"));
         assert!(models[1].efforts.is_empty());
         assert_eq!(models[2].quota_group.as_deref(), Some("3p"));
+    }
+
+    fn fixture(name: &str) -> String {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+        std::fs::read_to_string(dir.join(name)).unwrap()
+    }
+
+    #[test]
+    fn the_real_usage_and_models_listings_give_each_model_its_group() {
+        let usage: Value = serde_json::from_str(&fixture("agy/usage.json")).unwrap();
+        let groups = quota::agy_groups(&usage);
+        assert_eq!(groups.len(), 2);
+        let models = catalog(&fixture("agy/models.txt"), &groups);
+        let group = |id: &str| {
+            let model = models.iter().find(|m| m.id == id).unwrap();
+            model.quota_group.clone().unwrap()
+        };
+        assert_eq!(group("gemini-4-neon"), "gemini");
+        assert_eq!(group("gemini-pro-orchestrator-neon"), "gemini");
+        assert_eq!(group("claude-sonnet-5-5"), "3p");
+        // Without usage the prefix rule stands in.
+        let bare = catalog(&fixture("agy/models.txt"), &[]);
+        assert_eq!(bare[0].quota_group.as_deref(), Some("gemini"));
+    }
+
+    #[test]
+    fn a_claude_served_run_asked_as_gemini_is_a_mismatch() {
+        let served = |name: &str| {
+            fixture(name)
+                .lines()
+                .flat_map(|l| events(&serde_json::from_str(l).unwrap()))
+                .find_map(|e| match e {
+                    Event::Served(model) => Some(model),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let check = |name, asked| crate::served::check(asked, &served(name));
+        use crate::served::Served;
+        assert_eq!(
+            check("streams/agy.jsonl", "gemini-4-neon"),
+            Served::OtherVendor
+        );
+        assert_eq!(
+            check("streams/agy.jsonl", "claude-sonnet-5-5"),
+            Served::Same
+        );
+        assert_eq!(
+            check("streams/agy-gemini.jsonl", "gemini-4-neon"),
+            Served::Same
+        );
+    }
+
+    #[test]
+    fn credits_stay_off_for_a_fresh_run_and_a_resumed_one() {
+        let (cfg, model) = (Config::default(), ModelInfo::named("gemini-4-neon"));
+        for resume in [None, Some("conv")] {
+            let job = Job {
+                program: Path::new("agy"),
+                prompt: "x",
+                model: &model,
+                effort: None,
+                mode: Mode::ReadOnly,
+                resume,
+                cfg: &cfg,
+            };
+            let args = command(&job).args;
+            let at = args.iter().position(|a| a == "--settings").unwrap();
+            let settings: Value = serde_json::from_str(args[at + 1].to_str().unwrap()).unwrap();
+            assert_eq!(settings["useG1Credits"], false);
+            assert_eq!(args.iter().any(|a| a == "--conversation"), resume.is_some());
+        }
     }
 }

@@ -250,6 +250,32 @@ agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbo
 exists, but Google ranks it beside Neon, not above it, both draw on the same
 quota, and it has no `xhigh`. Name it if you want it.
 
+agy's own `3p` allowance also covers its Claude models (Opus, Sonnet), with
+buckets apart from Gemini's. Automatic choice takes Gemini first; once Gemini's
+group is at 95% used or more and `3p` has room, agy's Claude model stands in
+(Opus for deep work, otherwise Sonnet, at the catalog's default effort), and the
+run's route says why. For reviews these count as Anthropic, so a Claude main
+model ranks them below another vendor. Argon and the orchestrators stay out of
+automatic choice. Naming a model still works as before.
+
+agy's allowance and login are its own entitlement. `agy usage --json` names
+groups of models (Gemini; Claude and GPT) with a weekly and a five-hour limit and
+says no tier, so OMS shows the plan as "tier not reported" and never as Ultra or
+Pro. A Google AI Ultra login elsewhere (Gemini web, Pi) has nothing to do with
+it, and OMS never copies agy's credentials into Pi. Each model's quota group is
+the one whose usage listing names it; the model-id prefix only stands in when
+usage says nothing.
+
+agy reports the model it served, with an effort suffix (`claude-sonnet-5-5-low`).
+OMS strips the suffix, a `provider/` prefix and a date stamp, then compares with
+the model it asked for. The same model says nothing. Another model of the same
+vendor adds a note ("served X instead of Y") to the run record and result. A model
+of another vendor (asked for Gemini, served Claude) sets `served_mismatch`, is
+said plainly in the result, shows as `≠model` in the Agent Hub, and does not clear
+the provider's recent failures. If you named the model, the run fails with
+`model_substituted` and keeps the text; without a named model it stays a success of
+what ran, never of Gemini. The check applies to every provider that reports a served model.
+
 Efforts come from each CLI's own catalog, per model. An effort a model lacks is
 an error. Pi would lower it silently, so OMS asks Pi for its model map first.
 
