@@ -35,7 +35,7 @@ const github = (checks: Partial<Hosted["checks"]> = {}, pull?: Partial<NonNullab
 
 const run = (n: number, extra: Partial<Run> = {}): Run =>
 	({
-		id: `r${n}`, action: "delegate", status: "running", provider: `agent${n}`, model: "모델/긴이름", effort: "high", created_at: now - 100, started_at: now - 90, finished_at: null,
+		id: `r${n}`, action: "delegate", task: "조사 한글 작업 🚀 그리고 더 긴 설명", status: "running", provider: `agent${n}`, model: "모델/긴이름", served_model: null, effort: "high", created_at: now - 100, started_at: now - 90, finished_at: null,
 		activity: "파일을 읽는 중 🚀 src/한글경로/아주긴이름의파일.ts", error: null, summary: "", route: [], ...extra,
 	}) as Run;
 
@@ -60,9 +60,10 @@ test("a job shows its command, and its exit code when it failed", () => {
 	const job = (n: number, extra: Partial<Run>) => run(n, { action: "job", provider: null, model: null, effort: null, started_at: now - 12, activity: "", name: "npm test", ...extra });
 	const failed = { status: "failed", finished_at: now, exit_code: 2, error: { kind: "command_failed", message: "exit code 2" } } as const;
 	const view: View = { cwd: "/w", using: [], attention: [], providers: [], runs: [job(1, {}), job(2, failed), job(3, { name: "한글 명령어 ".repeat(20) })] };
-	assert.match(compact(view, theme, 120, now).join("\n"), /● job npm test 12s {3}✗ job npm test 12s exit 2 {3}● job 한글 .*….* 12s$/);
+	// Above the editor they are counted; the pane lists them.
+	assert.equal(compact(view, theme, 120, now).join("\n"), "● agents 2 running   ✗ 1 failed");
 	const side = column(view, theme, 40, 50, now);
-	assert.match(side.join("\n"), /^ now\n idle\n ● job npm test 12s\n ✗ job npm test 12s exit 2\n/);
+	assert.match(side.join("\n"), /^ now\n idle\n agents · 2 running · 1 ended\n ● job npm test 12s\n ✗ job npm test 12s exit 2\n ● job 한글 /);
 	assert.ok(side.every((line) => visibleWidth(line) <= 40));
 });
 
@@ -267,9 +268,26 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.match(low.join("\n"), /needs you/, "what needs the user comes before the plans");
 	const tall = column(view, theme, 38, 200, now).join("\n");
 	assert.doesNotMatch(tall, /shows the rest/);
-	assert.match(tall, /^ now\n needs you · [^]*\n goal [^]*\n ● delegate agent0 [^]*\n work\n [^]*\n limits\n /);
-	// Not more than eight agents, and without a request or runs "now" says only that nothing runs.
-	assert.equal(column({ ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) }, theme, 38, 200, now).join("\n").match(/● /g)?.length, 8);
+	assert.match(tall, /^ now\n needs you · [^]*\n 한글 · 명령어 · 12s\n goal [^]*\n agents · 6 running · 4 ended\n ● agent0 [^]*\n work\n [^]*\n limits\n /);
+	// Not more than eight agents, the rest counted; without a request or runs "now" says only that nothing runs.
+	const twelve = column({ ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) }, theme, 38, 200, now).join("\n");
+	assert.equal(twelve.match(/● /g)?.length, 8);
+	assert.match(twelve, /\n \+4 more\n/);
+	// Pi's own model leads; an agent shows the model that answered, else the one chosen.
+	const runs = [
+		run(1, { provider: "claude", model: "opus", served_model: "claude-opus-5-5", action: "review" }),
+		run(2, { provider: "pi", model: "openai-codex/gpt-6-luna", task: "조사 그리고 정리" }),
+		run(3, { status: "succeeded", finished_at: now - 30, provider: "codex", model: "gpt-6", action: "ask" }),
+	];
+	const named = { ...view, attention: [], elsewhere: undefined, main: { model: "gpt-6.3-astra", effort: "high" }, doing: { text: "thinking", at: now - 2 }, runs };
+	assert.match(
+		column(named, theme, 60, 200, now).join("\n"),
+		/^ now\n gpt-6\.3-astra high · thinking · 2s\n goal [^\n]*\n agents · 2 running · 1 ended\n ● claude claude-opus-5-5 · review · 1m\n ● pi openai-codex\/gpt-6-luna · 조사 그리고 정리 · 1m\n ✓ codex gpt-6 · ask · 1m\n \n/,
+	);
+	// A low pane above Pi keeps Pi's own line and counts the agents it has no row for.
+	const crowded = band({ ...named, runs: Array.from({ length: 8 }, (_, i) => run(i)) }, theme, 140, 6, now).join("\n");
+	assert.match(crowded, /gpt-6\.3-astra high · thinking[^]*agents · 8 running[^]*● agent0[^]*\+\d+ more$/);
+	assert.doesNotMatch(crowded, /shows the rest\s*$/);
 	const calm = column({ ...view, elsewhere: undefined, attention: [], runs: [], objective: undefined, doing: undefined, settled: now - 1320 }, theme, 38, 200, now).join("\n");
 	assert.match(calm, /^ now\n idle · last turn 22m ago\n \n work\n/);
 	assert.doesNotMatch(calm.split("\n \n")[0] ?? "", /[●○✓✗]/);
@@ -294,9 +312,9 @@ test("above Pi the parts stand side by side, each in its place and within the si
 	assert.deepEqual(rows, ["계정-a", "계정-b", "계정-c", "계정-d", "계정-e"]);
 	// Where the pane is low, accounts with nothing to tell share a row; the others keep theirs.
 	const plans = [["codex", 88], ["claude", 79], ["agy", 50], ["kiro", 0], ["zed", 0]].map(([id, used]) => provider(id as string, [["weekly", null, used as number, null]]));
-	const many = { ...view, attention: [], using: ["zed"], providers: [...plans, provider("pi")] };
+	const many = { ...view, attention: [], runs: [], elsewhere: undefined, using: ["zed"], providers: [...plans, provider("pi")] };
 	const low = band(many, theme, 140, 6, now).join("\n");
-	assert.match(low, /\n.* {2}kiro 100% · pi — {2,}/);
+	assert.match(low, /\n.* {2}kiro 100% · pi —/);
 	assert.doesNotMatch(low, /more/);
 	assert.match(low, / zed +█████ 100% week · in use/, "one in use is told");
 	assert.doesNotMatch(band(many, theme, 140, 20, now).join("\n"), /· pi —/);
@@ -322,7 +340,7 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 			assert.ok(visibleWidth(line) <= width, `${width}: ${JSON.stringify(line)}`);
 		}
 		const text = side.join("\n");
-		assert.match(text, /\n goal 현재 전체 프로젝트[^\n]*\n cargo · test · 4s\n ● delegate agent1 1m\n ○ delegate agent2 1m\n/);
+		assert.match(text, /\n cargo · test · 4s\n goal 현재 전체 프로젝트[^\n]*\n agents · 4 running\n ● agent1 모델\/긴이름 · 조사 한글 작업 · 1m\n ○ agent2 모델\/긴이름 · 조사 한글 작업 · 1m\n/);
 		assert.doesNotMatch(text, /자세한 내용은/, "only the first sentence");
 		assert.doesNotMatch(text, /%[^ ]* done|progress/i);
 	}

@@ -21,6 +21,8 @@ export interface View {
 	objective?: string;
 	/** What the main agent does now (a tool and its first argument), and since when. */
 	doing?: { text: string; at: number };
+	/** Pi's own model and thinking level, as Pi has them now. */
+	main?: { model: string; effort?: string };
 	/** Accounts the user agreed to pay every run on, with how long. */
 	paid?: string[];
 	providers?: Provider[];
@@ -250,11 +252,22 @@ export function activity(text: string): string {
 	return truncateToWidth(`${name}${SEP}${what}`, 40, "…");
 }
 
+/**
+ * One run: who does it with which model (the one that answered, else the one chosen),
+ * what kind of work, and for how long. Ended ones that went well are dim.
+ */
 function agent(run: Run, theme: Paint, now: number): string {
 	const [icon, color] = ICONS[run.status];
-	const what = run.action === "job" ? truncateToWidth(flat(who(run)), 32, "…") : flat(run.provider ?? "…");
 	const code = run.exit_code ? theme.fg("error", ` exit ${run.exit_code}`) : "";
-	return `${theme.fg(color, icon)} ${run.action} ${what} ${theme.fg("muted", span(seconds(run, now)))}${code}`;
+	const age = theme.fg("muted", span(seconds(run, now)));
+	if (run.action === "job") return `${theme.fg(color, icon)} job ${truncateToWidth(flat(who(run)), 32, "…")} ${age}${code}`;
+	const model = run.served_model ?? run.model;
+	const words = flat(run.task).split(" ").slice(0, 3).join(" ");
+	const kind = run.action === "delegate" && words ? truncateToWidth(words, 24, "…") : run.action;
+	const by = [flat(run.provider ?? "…"), model && theme.fg("dim", middle(flat(model), 24))].filter(Boolean).join(" ");
+	const row = `${by}${SEP}${kind}${SEP}`;
+	const calm = !isLive(run) && (run.status === "succeeded" || run.status === "cancelled");
+	return `${theme.fg(color, icon)} ${calm ? theme.fg("dim", row) : row}${age}${code}`;
 }
 
 export const lives = ({ progress }: Work): boolean => progress.state === "running" || progress.state === "unknown";
@@ -294,8 +307,6 @@ export function goal(text: string): string {
 	return flat(sentence.length >= 12 ? sentence : first);
 }
 
-const note = (run: Run): string => clean((isLive(run) ? run.activity : run.exit_code ? "" : run.error?.kind) ?? "").split("\n", 1)[0] ?? "";
-
 /** Puts parts side by side as long as they fit, and counts those that found no line. */
 function flow(parts: string[], width: number, max = Number.POSITIVE_INFINITY, gap = GAP): string[] {
 	const lines: string[] = [];
@@ -329,16 +340,42 @@ function urgent(view: View, theme: Paint, inner: number): string[] {
 	return out;
 }
 
-/** Rows of the now part: the goal, what happens, what runs. */
-function nowRows(view: View, theme: Paint, inner: number, now: number): string[] {
+/** Pi's own agent: its model, and what it does now or when it last did something. */
+function mainRow(view: View, theme: Paint, now: number): string {
+	const model = view.main && theme.fg("dim", `${middle(flat(view.main.model), 28)}${view.main.effort ? ` ${flat(view.main.effort)}` : ""}`);
+	const doing = view.doing
+		? `${activity(view.doing.text)}${theme.fg("muted", `${SEP}${span(now - view.doing.at)}`)}`
+		: theme.fg("muted", `idle${view.settled ? `${SEP}last turn ${span(now - view.settled)} ago` : ""}`);
+	return model ? `${model}${SEP}${doing}` : doing;
+}
+
+/** How many runs and jobs there are, by whether they still go on. */
+function agentsTitle(view: View, theme: Paint): string {
+	const { work: afar = [] } = view.elsewhere ?? {};
+	const live = view.runs.filter(isLive).length + afar.filter(lives).length;
+	const ended = view.runs.length + afar.length - live;
+	return theme.fg("dim", ["agents", live && `${live} running`, ended && `${ended} ended`].filter(Boolean).join(SEP));
+}
+
+/**
+ * Rows of the now part: what spends money or needs the user, then Pi's own agent and
+ * its goal, then the agents it started, running ones first; `room` rows at most.
+ */
+function nowRows(view: View, theme: Paint, inner: number, now: number, room = Number.POSITIVE_INFINITY): string[] {
 	const out = urgent(view, theme, inner);
 	const fit = (text: string) => truncateToWidth(text, inner, "…");
+	out.push(fit(mainRow(view, theme, now)));
 	if (view.objective) out.push(fit(`${theme.fg("dim", "goal")} ${goal(view.objective)}`));
-	if (view.doing) out.push(fit(`${activity(view.doing.text)}${theme.fg("muted", `${SEP}${span(now - view.doing.at)}`)}`));
-	else out.push(theme.fg("muted", `idle${view.settled ? `${SEP}last turn ${span(now - view.settled)} ago` : ""}`));
-	for (const run of view.runs.slice(0, 8)) out.push(fit(agent(run, theme, now)));
 	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
-	for (const work of afar.slice(0, 8)) out.push(fit(away(work, machines, theme, now)));
+	const rows = [...view.runs.slice(0, 8).map((run) => agent(run, theme, now)), ...afar.slice(0, 8).map((work) => away(work, machines, theme, now))];
+	if (!rows.length) return out;
+	const total = view.runs.length + afar.length;
+	// The title and one row at least; the rest is counted where it finds no room.
+	const space = room - out.length - 1;
+	const all = rows.length + (total > rows.length ? 1 : 0) <= space;
+	const shown = all ? rows : rows.slice(0, Math.max(1, space - 1));
+	out.push(agentsTitle(view, theme), ...shown.map(fit));
+	if (shown.length < total) out.push(theme.fg("muted", `+${total - shown.length} more`));
 	return out;
 }
 
@@ -352,12 +389,18 @@ const tightest = (p: Provider) => 100 - Math.max(-1, ...(p.quota?.windows ?? [])
 export function compact(view: View, theme: Paint, width: number, now: number, minimal = false): string[] {
 	const narrow = width < NARROW;
 	const alerts = view.attention.map((text) => theme.fg("error", `! ${flat(text)}`));
-	const running = view.runs.map((run) => {
-		const about = !narrow && view.runs.length < 3 && note(run);
-		return agent(run, theme, now) + (about ? theme.fg("dim", ` ${truncateToWidth(about, 40, "…")}`) : "");
-	});
 	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
-	running.push(...afar.map((work) => away(work, machines, theme, now)));
+	// The pane lists the agents; here they are counted.
+	const agents = view.runs.filter(isLive).length;
+	const ended = view.runs.filter((run) => !isLive(run));
+	const done = ended.filter((run) => run.status === "succeeded").length;
+	const failed = ended.filter((run) => run.status !== "succeeded" && run.status !== "cancelled").length;
+	const running = [
+		agents ? theme.fg("accent", `● agents ${agents} running`) : "",
+		done ? theme.fg("success", `✓ ${done} done`) : "",
+		failed ? theme.fg("error", `✗ ${failed} failed`) : "",
+		...afar.map((work) => away(work, machines, theme, now)),
+	];
 	// Without limits or a problem there is nothing to say here.
 	const telling = (view.providers ?? []).filter((p) => p.program && (p.provider !== "pi" || p.quota || p.auth === "required"));
 	const sorted = narrow ? [...telling].sort((a, b) => tightest(a) - tightest(b)) : telling;
@@ -369,7 +412,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	const paid = view.paid?.length ? theme.fg("warning", `$ ${flat(view.paid.join(", "))}`) : "";
 	let lines: string[];
 	if (minimal || narrow) {
-		const live = view.runs.filter(isLive).length + afar.filter(lives).length;
+		const live = agents + afar.filter(lives).length;
 		const busy = live > 2 || (minimal && live) ? [theme.fg("accent", `● ${live} running`)] : minimal ? [] : running;
 		const first = [...alerts, paid, ...busy, changes];
 		lines = minimal ? flow([...first, ...shares], width, 1) : [...flow(first, width, 1), ...flow(shares, width, 1)];
@@ -393,7 +436,7 @@ function parts(view: View, theme: Paint, inner: number, now: number, height: num
 	return {
 		work: titled("work", workRows(view, theme, inner), theme),
 		limits: titled("limits", limitRows(view, theme, inner, now, Math.max(1, height - 1)), theme),
-		now: titled("now", nowRows(view, theme, inner, now), theme),
+		now: titled("now", nowRows(view, theme, inner, now, height - 1), theme),
 	};
 }
 

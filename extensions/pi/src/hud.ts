@@ -15,8 +15,10 @@ export type HudMode = (typeof HUDS)[number];
 const LIMITS_MS = 5 * 60_000;
 /** Edits often come in groups. */
 const SETTLE_MS = 400;
-/** A finished agent stays visible this many seconds, a failed one until the next prompt. */
+/** Work on another computer that ended well stays visible this many seconds, a failure until the next prompt. */
 const RECENT = 60;
+/** The same for an agent; a few minutes, so that the pane still lists it. */
+const ENDED = 300;
 /** Commands after which there is something new on another computer. */
 const AFAR = /\boms-v2\s+(on|attach)\s/;
 /** New sizes often come in rows. */
@@ -218,7 +220,7 @@ export class Hud {
 	private now(): View {
 		const now = Date.now() / 1000;
 		const fresh = (run: Run) =>
-			isLive(run) || (run.finished_at ?? 0) > (run.status === "succeeded" || run.status === "cancelled" ? now - RECENT : this.asked);
+			isLive(run) || (run.finished_at ?? 0) > (run.status === "succeeded" || run.status === "cancelled" ? now - ENDED : this.asked);
 		const runs = this.host.runs().filter(fresh);
 		this.view.runs = [...runs.filter(isLive), ...runs.filter((r) => !isLive(r)).reverse()];
 		const told = (work: Work) =>
@@ -249,6 +251,7 @@ export class Hud {
 		const ok = !main || allowed(main, await this.host.core.policy());
 		// Pi's footer has the model; who pays for it is news only when that is not a known plan.
 		const said = main && BILLING[main.billing];
+		this.view.main = ctx.model ? { model: ctx.model.id, effort: ctx.model.reasoning ? ctx.thinkingLevel : undefined } : undefined;
 		this.view.billing = said ? { text: `Pi's model: ${said}`, ok } : undefined;
 		const blocked = `OMS does not send to ${main && describe(main)}`;
 		this.view.attention = [...this.view.attention.filter((t) => !t.startsWith("OMS does")), ...(ok ? [] : [blocked])];
@@ -407,5 +410,6 @@ export class Hud {
 			login();
 			void this.main();
 		});
+		pi.on("thinking_level_select", () => void this.main());
 	}
 }

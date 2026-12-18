@@ -146,10 +146,15 @@ knows one.
 
 The pane has three parts under one-word names: work (repository, branch, changes, checks),
 limits (one row per account: the limit that binds first, in plain words such as
-`Fable · week`), and now (paid approvals and what needs you first, then the goal, what
-runs and on which computer). Above Pi they stand side by side in fixed shares of the
-width, beside Pi below each other; the lines above the input use the same rows. What Pi's
-footer shows already (model, effort, context, directory) is left out, and who pays for
+`Fable · week`), and now. Now starts with paid approvals and what needs you, which a low
+pane keeps. Then comes Pi's own agent, its model and effort and what it does, with the goal
+below. Under an `agents` line follow the runs it started: running ones first, then those
+that ended in the last five minutes (dim when they went well). Each shows its provider, the
+model that answered (else the one chosen), its kind and its time; work on other computers
+follows. Rows that find no room are counted (`+3 more`). Above Pi the parts stand side by
+side in fixed shares of the width, beside Pi below each other. The lines above the input
+use the same rows but count the agents (`● agents 2 running`, `✓ 1 done`), and they leave
+out what Pi's footer just below shows (model, effort, context, directory). Who pays for
 Pi's model is shown only when it is not a known plan. Colour stands for state only, and a
 word goes with it: `low` at a tenth left, `used up` at none.
 
