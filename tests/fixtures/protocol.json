@@ -19,6 +19,7 @@
     "agent.independent": ["comparison", "group", "runs"],
     "agent.batch": ["comparison", "group", "runs"],
     "agent.group": ["comparison", "group", "runs"],
+    "projects.overview": ["projects"],
     "job.start": ["run"],
     "output.digest": ["dropped", "text"],
     "workspace.changes": ["files", "tree"],
@@ -58,6 +59,11 @@
     "base", "combined", "created_at", "cwd", "finished_at", "id", "kind", "main_provider", "notes", "parts", "root",
     "session", "status", "task"
   ],
+  "project": [
+    "active_at", "changed_at", "changes", "counts", "current", "goals", "ids", "name", "needs_you", "root", "sessions",
+    "summary", "worktrees"
+  ],
+  "project_counts": ["done", "failed", "patches", "running", "waiting"],
   "group_part": ["after", "error", "label", "outside", "runs", "scope", "state", "task"],
   "group_combined": ["conflicts", "notes", "omitted", "parts", "patch", "unchanged"],
   "group_comparison": ["answers", "differences", "notes"],

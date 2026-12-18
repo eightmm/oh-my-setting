@@ -200,6 +200,9 @@ enum Command {
     Jobs(clusters::Jobs),
     /// The sessions that go on here, the last used first.
     Sessions,
+    /// What goes on in each project: runs, patches and goals that wait, sessions and
+    /// changes. Read from files here, without Git or SSH; counts, states and run ids only.
+    Projects,
     /// Open a provider's own CLI as one of your accounts, for example to log in.
     Cli {
         #[command(flatten)]
@@ -506,6 +509,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         sessions(json);
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Projects = command {
+        return projects(json);
+    }
     if let Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } = command {
         // Dropped, it closes the connection. What runs there goes on.
         return tokio::select! {
@@ -530,7 +536,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         | Command::Storage { .. }
         | Command::Cleanup { .. }
         | Command::Jobs(_)
-        | Command::Sessions => {
+        | Command::Sessions
+        | Command::Projects => {
             unreachable!("handled above")
         }
         Command::Status | Command::Doctor { .. } => {
@@ -1060,6 +1067,33 @@ fn report(run: &RunRecord, text: &str) {
         // Small models sometimes report an edit they never made.
         say!("\nNo file was changed, whatever the report says.");
     }
+}
+
+fn projects(json: bool) -> Result<ExitCode> {
+    let store = oms_core::store::Store::open(&Paths::from_env()?.state)?;
+    let here = std::env::current_dir()
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
+    let sessions = session::sessions()
+        .into_iter()
+        .map(|s| oms_core::projects::Session {
+            name: s.name,
+            directory: s.directory,
+            terminals: s.terminals,
+            used_at: s.used_at,
+        });
+    let all = oms_core::projects::overview(&store, &here, sessions.collect(), oms_core::now());
+    if json {
+        say!("{}", json!(all));
+    } else if all.is_empty() {
+        say!("nothing in the last week");
+    }
+    for p in all.iter().filter(|_| !json) {
+        let mark = if p.current { "*" } else { " " };
+        say!("{mark} {}  {}", p.name.escape_debug(), p.summary);
+        say!("    {}", p.root.escape_debug());
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn sessions(json: bool) {
