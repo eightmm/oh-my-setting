@@ -33,7 +33,7 @@ parameters, so that every provider's models can fill them in.
 
 | Tool | Actions | Declared |
 |---|---|---|
-| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
+| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along; for `verify` it names the run whose result is checked); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
 | `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `recap`, `checks`, `models`, `context`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
@@ -119,6 +119,24 @@ Agent Hub asks once more before applying it. A Claude worker can take
 an instruction at once, because its stdin stays open until its final event. One
 that arrives after the last answer gets a turn of its own, and the report keeps
 both answers.
+
+A `verify` may name with `of` an ended worker run in the same repository whose result
+it checks: independent verification, the result checked by another than its author. The
+author is the account and the model that run served. Routing never gives the check to that
+account with that model, also when it is named, and ranks the author's vendor after the
+main model's, which ranks after the rest. A run with a patch is checked on its own
+files, so that verify writes: the copy is the snapshot that run started from with its patch put on it; a patch
+that no longer fits, or a snapshot no longer kept, fails the verify rather than check
+other files. The worker is told who made the result and, after OMS's own lines, what it
+reported, each line marked as a worker's text and a claim to test; how that run's own `verify` ended, its last line framed as log
+text; and the checks the project's files name (`verify.discover`, the affected ones
+first, at most 12), with the results recorded for the caller's files, to rerun rather
+than trust. When it ends its route says how independent it was, by the models both runs
+served: `independent of …: another vendor than its author`, `not independent: same vendor
+as the author of …`, `not independent: the same model as …`, or that a vendor is not
+known; the result of the run checked lists them. Where the author's account is the only
+one left and its model was not named, another of its models checks. Nothing starts one:
+the model decides when a result deserves it.
 
 A run is `queued` for a place, `waiting` for the run it follows up or a place for
 its login, `starting` until its worker says something, then `running`, and ends
@@ -809,11 +827,11 @@ type `/reload` once they have finished.
 |---|---|---|
 | `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities` |
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
-| `agent.run` | `action`, `task`, `cwd`, options | `run`, `duplicate`; returns at once |
+| `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run) | `run`, `duplicate`; returns at once |
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
 | `agent.list` | `session`, `limit` | `runs`, newest first |
-| `agent.result` | `id` | `run`, full `text` |
+| `agent.result` | `id` | `run`, full `text`; `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |

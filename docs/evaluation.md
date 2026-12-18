@@ -154,6 +154,9 @@ recall before asking again`) cost 7 characters, paid for by shorter wording of t
 (`node tests/context.ts`: 4,215). The lines it adds to `oms_memory`'s own description
 (no note for one task's instruction; propose keeping a correction made twice), 111
 characters, are read only once `tool_search` loads it.
+Naming the run a `verify` checks with its `id` (`result, cancel, verify: the run`) added
+5, so the limit is 3,866 with 3,866 used (`node tests/context.ts`: 4,220 characters,
+1,055 tokens).
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

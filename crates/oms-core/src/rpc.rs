@@ -522,6 +522,28 @@ impl Server {
                 let text = manager.store.result(&p.id)?;
                 let run = manager.get(&p.id)?;
                 let mut result = json!({"run": view(&run), "text": text});
+                // Every record is read, so only here: the verifies that checked it.
+                let mut checks: Vec<RunRecord> = manager.store.list().unwrap_or_default();
+                checks.retain(|r| r.of.as_deref() == Some(p.id.as_str()));
+                checks.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+                let checks: Vec<Value> = checks
+                    .into_iter()
+                    .map(|r| {
+                        let said = |n: &&String| {
+                            n.starts_with("independen") || n.starts_with("not independent")
+                        };
+                        json!({
+                            "id": r.id,
+                            "provider": r.provider,
+                            "model": r.served_model.or(r.model),
+                            "status": r.status,
+                            "independence": r.route.iter().find(said),
+                        })
+                    })
+                    .collect();
+                if !checks.is_empty() {
+                    result["checked_by"] = json!(checks);
+                }
                 if p.check_workspace {
                     result["workspace_comparison"] =
                         json!(manager.compare_job_workspace(&run).await);

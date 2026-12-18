@@ -18,10 +18,20 @@ pub struct Want<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub main_provider: Option<&'a str>,
+    /// Who made the result a verify checks.
+    pub author: Option<Author<'a>>,
     /// The run continues an earlier session.
     pub resume: bool,
     /// The account the user agreed to pay for.
     pub paid: Option<&'a str>,
+}
+
+/// The account, model and vendor of a result under check.
+#[derive(Clone, Copy, Debug)]
+pub struct Author<'a> {
+    pub login: &'a str,
+    pub model: Option<&'a str>,
+    pub vendor: Option<&'static str>,
 }
 
 impl Want<'_> {
@@ -166,10 +176,32 @@ pub fn plan(
             .ok_or_else(|| Failure::invalid(format!("unknown provider `{id}`")))?;
         match candidate(want, status, cfg, project, order > 0) {
             Ok(mut choice) => {
-                // An independent view is worth more from another vendor.
+                let theirs = choice.model.vendor.as_deref().or(vendor(&status.vendor));
+                // A result is not checked by the model that made it.
+                let model = crate::served::normalize(&choice.model.id);
+                if let Some(a) = want.author
+                    && a.login == id
+                    && a.model.map(crate::served::normalize) == Some(model)
+                {
+                    let text = format!(
+                        "{id} with {} made the result under check; name another of its models, or let another account check it",
+                        choice.model.id
+                    );
+                    excluded.push(Excluded {
+                        provider: id.into(),
+                        reason: Failure::invalid(text),
+                    });
+                    continue;
+                }
+                // An independent view is worth more from another vendor, most of all
+                // than the author's.
                 let same = matches!(want.action, Action::Ask | Action::Review | Action::Verify)
                     && main.is_some()
-                    && main == choice.model.vendor.as_deref().or(vendor(&status.vendor));
+                    && main == theirs;
+                let author = want
+                    .author
+                    .and_then(|a| a.vendor)
+                    .is_some_and(|v| theirs == Some(v));
                 let now = crate::now();
                 let window = status
                     .quota
@@ -196,6 +228,10 @@ pub fn plan(
                 let shaky = shaky(id);
                 for (flag, text) in [
                     (shaky, "failed recently, so it ranks last"),
+                    (
+                        author,
+                        "same vendor as the result's author, so it ranks lower",
+                    ),
                     (same, "same vendor as the main model, so it ranks lower"),
                     (tight > 0, "little of its plan is left, so it ranks lower"),
                     (expiring, "what is left expires soon, so it ranks higher"),
@@ -204,7 +240,7 @@ pub fn plan(
                         choice.reasons.push(text.into());
                     }
                 }
-                ranked.push(((shaky, same, tight, !expiring, order), choice));
+                ranked.push(((shaky, author, same, tight, !expiring, order), choice));
             }
             Err(reason) => {
                 if reason.kind == FailureKind::QuotaExhausted && spent.is_none() {
@@ -439,7 +475,17 @@ fn pick_model(
             b == status.billing && matches!(b, Billing::Subscription | Billing::Metered)
         })
     };
-    let usable = |m: &&ModelInfo| own(m) && !excluded.iter().any(|x| m.id.contains(x.as_str()));
+    // A verify passes over the model that made the result under check.
+    let author = want
+        .author
+        .filter(|a| a.login == status.id)
+        .and_then(|a| a.model);
+    let author = author.map(crate::served::normalize);
+    let usable = |m: &&ModelInfo| {
+        own(m)
+            && !excluded.iter().any(|x| m.id.contains(x.as_str()))
+            && author.as_deref() != Some(crate::served::normalize(&m.id).as_str())
+    };
     for fragment in settings.fragments(want.profile) {
         let hit = status
             .models
@@ -463,6 +509,18 @@ fn pick_model(
                 why.push(format!("left out unless named: {}", out.join(", ")));
             }
             return Ok((model.clone(), why));
+        }
+    }
+    if author.is_some() {
+        for profile in [Profile::Balanced, Profile::Deep, Profile::Fast] {
+            for fragment in settings.fragments(profile) {
+                let hit = status.models.iter().filter(usable);
+                if let Some(model) = hit.clone().find(|m| m.id.contains(fragment.as_str())) {
+                    let why =
+                        format!("`{fragment}`, as its profile's model made the result under check");
+                    return Ok((model.clone(), vec![why]));
+                }
+            }
         }
     }
     Err(Failure::new(
@@ -616,6 +674,7 @@ mod tests {
             model: None,
             effort: None,
             main_provider: None,
+            author: None,
             resume: false,
             paid: None,
         }
@@ -655,6 +714,76 @@ mod tests {
             ..want(Action::Delegate)
         };
         assert_eq!(ids(&go(&w, &all()).unwrap())[0], "codex");
+    }
+
+    #[test]
+    fn a_verify_keeps_the_authors_model_out_and_its_vendor_after_the_main_models() {
+        let author = |login, model, vendor| {
+            Some(Author {
+                login,
+                model: Some(model),
+                vendor,
+            })
+        };
+        // A codex delegate's result, checked for a Claude main model: Claude is the
+        // main's vendor, so it ranks lower, but codex, the author's, ranks lowest.
+        let w = Want {
+            main_provider: Some("anthropic/claude-9"),
+            author: author("codex", "gpt-6.3-astra", Some("openai")),
+            ..want(Action::Verify)
+        };
+        let p = go(&w, &all()).unwrap();
+        assert_eq!(ids(&p), ["agy", "claude", "codex"]);
+        let reasons = &p.choices[2].reasons;
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r == "same vendor as the result's author, so it ranks lower"),
+            "{reasons:?}"
+        );
+        // The author's own account and model never check it, also when named.
+        let w = Want {
+            provider: Some("codex"),
+            model: Some("gpt-6.3-astra"),
+            ..w
+        };
+        let refused = go(&w, &all()).unwrap_err();
+        assert!(
+            refused
+                .message
+                .contains("codex with gpt-6.3-astra made the result under check"),
+            "{refused:?}"
+        );
+        // Another model of the same account may: it runs, and its record says how independent it was.
+        let w = Want {
+            model: Some("gpt-6-sol"),
+            ..w
+        };
+        assert_eq!(go(&w, &all()).unwrap().choices[0].model.id, "gpt-6-sol");
+        // Where only the author's account is left, another of its models checks.
+        let w = Want {
+            main_provider: None,
+            author: author("codex", "gpt-6-sol", Some("openai")),
+            ..want(Action::Verify)
+        };
+        let p = go(
+            &Want {
+                provider: Some("codex"),
+                ..w
+            },
+            &all(),
+        )
+        .unwrap();
+        assert_eq!(p.choices[0].model.id, "gpt-6.3-astra", "{p:?}");
+        // An author of no known vendor ranks nobody lower.
+        let w = Want {
+            author: author("other", "grok-9", None),
+            ..want(Action::Verify)
+        };
+        assert_eq!(
+            ids(&go(&w, &all()).unwrap()),
+            ids(&go(&want(Action::Verify), &all()).unwrap())
+        );
     }
 
     #[test]

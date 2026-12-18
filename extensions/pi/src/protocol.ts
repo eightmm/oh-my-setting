@@ -156,6 +156,8 @@ export interface Run {
 	remote?: Work;
 	/** The group it belongs to. */
 	group?: string | null;
+	/** Of a verify: the run whose result it checks. */
+	of?: string;
 }
 
 /** Runs one request started: answers each alone (`independent`) or the parts of a change (`batch`). */
@@ -336,6 +338,8 @@ export interface RunRequest {
 	/** Set when `paid` rests on the user's yes to every run on that account; `until` is when that yes ends, in seconds since the epoch, `given_ms` when the user gave it. */
 	standing?: { until?: number; given_ms?: number };
 	main_provider?: string;
+	/** For a verify: the ended worker run whose result it checks. */
+	of?: string;
 	session?: string;
 }
 
@@ -491,7 +495,13 @@ export interface Methods {
 	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
 	"agent.result": [
 		{ id: string; check_workspace?: boolean },
-		{ run: Run; text: string; workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded" },
+		{
+			run: Run;
+			text: string;
+			workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded";
+			/** The verifies that named it with `of`. */
+			checked_by?: { id: string; provider: string | null; model: string | null; status: RunStatus; independence: string | null }[];
+		},
 	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
 	/** Its event log after `after`, oldest first, and its `seq` now. */

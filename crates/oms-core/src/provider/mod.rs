@@ -133,6 +133,15 @@ pub fn vendor(id: &str) -> Option<&'static str> {
     }
 }
 
+/// The vendor of the model a run used: by the model's name, or else by the CLI that
+/// ran it.
+pub fn vendor_of(run: &crate::types::RunRecord) -> Option<&'static str> {
+    let model = run.served_model.as_deref().or(run.model.as_deref());
+    model
+        .and_then(vendor)
+        .or_else(|| run.provider.as_deref().and_then(vendor))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Status {
     /// The account, which for a CLI's own login is the provider.
