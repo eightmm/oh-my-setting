@@ -801,6 +801,8 @@ fn only_copies_that_hold_nothing_of_value_go_and_only_when_asked() {
     let said = out(&rig.cli(&["cleanup", "--machine", "down"]));
     assert!(said.contains("down: not reached"), "{said}");
 
+    // A record dropped here after its output was read keeps that said.
+    assert!(rig.cli(&["attach", &clean, "--forget"]).status.success());
     // Asked only, nothing goes.
     let plan = copies(&rig, &["cleanup"]);
     let keep = |id: &str| {
@@ -896,6 +898,15 @@ fn a_start_and_a_cleanup_never_take_the_same_copy() {
     assert_eq!(copy.len(), 1);
     assert_eq!(copy[0]["path"], lines[1]);
     assert_eq!(copy[0]["runs"].as_array().unwrap().len(), 2);
+    // Where no lock can be taken, nothing goes.
+    tool(&rig, "flock", "#!/bin/sh\nexit 69\n");
+    let kept = copies(&rig, &["cleanup", "--yes"]);
+    assert!(
+        kept[0]["keep"].as_str().unwrap().contains("no locks"),
+        "{kept:?}"
+    );
+    assert!(there(&kept[0]));
+    fs::remove_file(rig.home.join("far/bin/flock")).unwrap();
     let gone = copies(&rig, &["cleanup", "--yes"]);
     assert!(gone[0]["removed"] == true && !there(&gone[0]), "{gone:?}");
 }
@@ -945,6 +956,16 @@ fn a_full_disk_stops_a_start_before_it_leaves_anything_half_made() {
     );
     assert_eq!((trees(), uses()), before);
     fs::remove_file(rig.home.join("far/bin/git")).unwrap();
+    // And once the copy is made: the run that named it lets it go again.
+    tool(
+        &rig,
+        "mkdir",
+        "#!/bin/sh\ncase $* in */trees/*) echo 'mkdir: No space left on device' >&2; exit 1 ;; esac\nPATH=${PATH#*:} exec mkdir \"$@\"\n",
+    );
+    let unentered = run();
+    assert!(err(&unentered).contains("cannot enter"), "{unentered:?}");
+    assert_eq!(uses(), before.1);
+    fs::remove_file(rig.home.join("far/bin/mkdir")).unwrap();
     assert_eq!(rig.read("far/ran"), "");
     assert!(run().status.success());
     assert_eq!((trees().len(), rig.read("far/ran")), (2, "ran\n".into()));

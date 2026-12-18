@@ -22,21 +22,24 @@ claim() {
 	(umask 077 && mkdir -p "$home/runs" "$home/trees") || no "cannot write to $home"
 	(umask 077 && mkdir "$run") 2>/dev/null
 }
-clean() {
-	[ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] &&
-		[ -z "$(git -C "$1" status --porcelain --untracked-files=no 2>&1)" ]
-}
 
 # A copy may take another run only as OMS made it: no file differs from the commit
 # or is new, also none that Git ignores, and every run that used it has ended.
 free() {
-	clean "$1" && [ -z "$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain --ignored 2>&1)" ] && ! busy "$1"
+	[ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] && ! busy "$1" &&
+		[ -z "$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain --ignored 2>&1)" ]
 }
 # The runs that name this copy, of every project: a run with --in may name one too.
+# One that cannot be read counts as one of them.
 users() {
-	local phys
+	local phys one line
 	phys=$(cd "$1" 2>/dev/null && pwd -P) || phys=$1
-	grep -lFx -e "$1" -e "$phys" -- "$base"/*/runs/*/tree 2>/dev/null
+	for one in "$base"/*/runs/*/tree; do
+		[ -e "$one" ] || continue
+		line=
+		{ IFS= read -r line || [ -n "$line" ]; } 2>/dev/null <"$one" || line=$1
+		[ "$line" != "$1" ] && [ "$line" != "$phys" ] || printf '%s\n' "$one"
+	done
 }
 busy() { ! users "$1" | while IFS= read -r one; do [ -e "${one%/tree}/exit" ] || exit 1; done; }
 # A full disk is said before a copy is begun, not in the middle of one.
@@ -47,10 +50,17 @@ room() {
 	[[ ! $free =~ ^[0-9]+$ ]] || [ "${need:-0}" -le "$free" ] ||
 		no "the disk there is full: $home/trees has $((free >> 10)) MB free, and this commit needs $(((need >> 10) + 1)) MB; \`oms-v2 cleanup\` shows what may go"
 }
-# What a failed copy left: its directory was not there before.
+# What a failed copy left: its directory was not there before. Only under the lock
+# is it surely not another start's copy.
 unmade() {
+	command -v flock >/dev/null && flock -n 9 2>/dev/null || return 0
 	[ ! -e "$tree" ] || rm -rf -- "$tree"
 	git -C "$1" worktree prune 2>/dev/null
+}
+# A start that fails after its run named its copy does not keep that copy for ever.
+unused() {
+	rm -f "$run/tree"
+	no "$@"
 }
 
 prepare() {
@@ -105,10 +115,10 @@ enter() {
 	printf '%s\n' "$me" >"$run/host" &&
 		printf '%s' "$tree" >"$run/tree" &&
 		printf '%s' "$rev $changed" >"$run/code" &&
-		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || no "cannot write to $run"
+		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || unused "cannot write to $run"
 	# Until here no cleanup can take the copy: its run says now that it uses it.
 	exec 9>&-
-	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || no "cannot enter $tree/$SUB"
+	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || unused "cannot enter $tree/$SUB"
 	export OMS_RUN=$ID
 	[ -z "$DATA" ] || export OMS_DATA=$(place "$DATA")
 	[ -z "$SCRATCH" ] || export OMS_SCRATCH=$(place "$SCRATCH")

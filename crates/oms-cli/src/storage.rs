@@ -28,11 +28,12 @@ pub async fn run(asked: Asked<'_>, plan: bool, json: bool) -> Result<ExitCode> {
             machine, problem, ..
         } = place;
         match problem {
-            Some(why) if !place.reached => {
+            Some(why) if place.copies.is_empty() => {
                 say!("{machine}: not reached, so nothing there is known ({why})");
                 continue;
             }
-            _ => say!("{machine}: {}", count(place.copies.len(), "copy", "copies")),
+            Some(why) => say!("{machine}: the connection broke ({why}); what it said before:"),
+            None => say!("{machine}: {}", count(place.copies.len(), "copy", "copies")),
         }
         for copy in &place.copies {
             if !plan {

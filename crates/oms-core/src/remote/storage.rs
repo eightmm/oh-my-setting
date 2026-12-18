@@ -4,7 +4,12 @@
 //! removes what the machine itself confirms at that moment, under the lock that
 //! every start takes there.
 use super::{Contact, Link, Progress, Record, place, records};
-use crate::{config::Config, machines, store::Store, types::Result};
+use crate::{
+    config::Config,
+    machines,
+    store::Store,
+    types::{Failure, Result},
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -85,10 +90,19 @@ pub async fn survey(
         }
         None => cfg.machines.keys().cloned().collect(),
     };
-    let want = asked.project.map(|p| {
-        let named = place(p, std::path::Path::new(""));
-        named[..named.len() - 9].to_string()
-    });
+    let want = match asked.project {
+        Some(p) => {
+            let named = place(p, std::path::Path::new(""));
+            let named = &named[..named.len() - 9];
+            if named.is_empty() {
+                return Err(Failure::invalid(format!(
+                    "`{p}` is no repository's directory name"
+                )));
+            }
+            Some(named.to_string())
+        }
+        None => None,
+    };
     let mut all = Vec::new();
     for name in names {
         let machine = machines::known(cfg, &name)?;
@@ -105,17 +119,27 @@ async fn one(
     asked: &Asked<'_>,
     note: &mut (dyn FnMut(&str) + Send),
 ) -> Place {
-    let mine: BTreeMap<String, Record> = records(store)
+    let all = records(store);
+    let known: BTreeSet<_> = all.iter().map(|r| r.id.clone()).collect();
+    let mine: BTreeMap<String, Record> = all
         .into_iter()
         .filter(|r| r.machine == link.name)
         .map(|r| (r.id.clone(), r))
         .collect();
     let read = |id: &str| store.remote().join(format!("{id}.read")).exists();
-    let done: Vec<&str> = mine
+    let mut done: Vec<String> = mine
         .values()
         .filter(|r| local(r, read(&r.id)) == Stage::Read)
-        .map(|r| r.id.as_str())
+        .map(|r| r.id.clone())
         .collect();
+    // Read once, and its record dropped since: it was over, and that stays true.
+    let files = std::fs::read_dir(store.remote())
+        .into_iter()
+        .flatten()
+        .flatten();
+    let names = files.filter_map(|f| f.file_name().into_string().ok());
+    let marked = names.filter_map(|n| n.strip_suffix(".read").map(String::from));
+    done.extend(marked.filter(|id| !known.contains(id)));
     let done = done.join(" ");
     let vars = [
         ("DO", "storage"),
@@ -143,11 +167,12 @@ async fn one(
                     return;
                 };
                 let record = mine.get(id);
+                let dropped = record.is_none() && !known.contains(id);
                 let at = at.and_then(|a| a.parse().ok()).unwrap_or(0);
                 copy.last_used = copy.last_used.max(Some(at));
                 copy.runs.push(Use {
                     id: id.into(),
-                    stage: stage(record, there, read(id)),
+                    stage: stage(record, there, read(id), dropped),
                     at,
                     command: record.map(|r| r.command.clone()),
                 });
@@ -243,11 +268,12 @@ fn local(record: &Record, read: bool) -> Stage {
 }
 
 /// With what the machine says: a process it sees, or one it cannot settle.
-fn stage(record: Option<&Record>, there: &str, read: bool) -> Stage {
+fn stage(record: Option<&Record>, there: &str, read: bool, dropped: bool) -> Stage {
     let ended = there.parse::<i32>().is_ok() || there == "gone";
     let settled = ended || ["job", "refused"].contains(&there);
     match record.map(|r| local(r, read)) {
         _ if there == "run" => Stage::Running,
+        None if dropped && read && ended => Stage::Read,
         None => Stage::Unknown,
         Some(Stage::Read) if !settled => Stage::Unknown,
         // It ended there while nobody here followed it.

@@ -507,7 +507,6 @@ fn prune(store: &Store) {
 /// Drops the record. What runs there goes on, and nothing there is deleted.
 pub fn forget(store: &Store, id: &str) -> Result<()> {
     load(store, id)?;
-    let _ = std::fs::remove_file(store.remote().join(format!("{id}.read")));
     Ok(std::fs::remove_file(
         store.remote().join(format!("{id}.json")),
     )?)
