@@ -377,21 +377,21 @@ fn left(pids: &std::path::Path) -> Vec<String> {
 
 #[test]
 fn status_ends_within_its_bound_when_no_cli_answers_and_leaves_none_running() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    rig.env.push(("OMS_V2_PROBE_SECS".into(), "3".into()));
     let pids = hanging(&rig);
     let start = Instant::now();
     let shown = String::from_utf8(rig.cli(&["status"]).stdout).unwrap();
-    // Each gets a second try; Kiro's `/usage` may take 25 s.
+    // Each gets a second try.
     assert!(
-        start.elapsed() < Duration::from_secs(56),
+        start.elapsed() < Duration::from_secs(12),
         "{:?}",
         start.elapsed()
     );
-    let late = |secs: u32| {
-        let said = format!("note: its CLI did not answer within {secs} s");
-        shown.matches(&said).count()
-    };
-    assert_eq!((late(15), late(25)), (4, 1), "{shown}");
+    let late = shown
+        .matches("note: its CLI did not answer within 3 s")
+        .count();
+    assert_eq!(late, 5, "{shown}");
     eventually("no probe is left", || left(&pids).is_empty());
 }
 
@@ -436,7 +436,8 @@ fn a_stop_signal_ends_the_probes_of_a_command_and_of_the_core() {
 
 #[test]
 fn a_cli_that_stops_answering_leaves_its_last_reading_standing_for_a_while() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    rig.env.push(("OMS_V2_PROBE_SECS".into(), "3".into()));
     let first = rig.json(&["status"]);
     let claude = |all: &Value| {
         let rows = all["providers"].as_array().unwrap();
@@ -447,12 +448,12 @@ fn a_cli_that_stops_answering_leaves_its_last_reading_standing_for_a_while() {
     let start = Instant::now();
     let late = claude(&rig.json(&["status"]));
     assert!(
-        start.elapsed() < Duration::from_secs(32),
+        start.elapsed() < Duration::from_secs(10),
         "{:?}",
         start.elapsed()
     );
     let notes = late["notes"].to_string();
-    let said = "this reading failed (its CLI did not answer within 15 s); the one from";
+    let said = "this reading failed (its CLI did not answer within 3 s); the one from";
     assert!(notes.contains(said), "{late}");
     assert_eq!(
         (&late["auth"], &late["state"]),
@@ -475,7 +476,7 @@ fn a_cli_that_stops_answering_leaves_its_last_reading_standing_for_a_while() {
     assert!(
         late["notes"]
             .to_string()
-            .contains("did not answer within 15 s"),
+            .contains("did not answer within 3 s"),
         "{late}"
     );
 }

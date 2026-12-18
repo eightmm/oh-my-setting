@@ -399,6 +399,14 @@ fn admit_at(
             ),
         ));
     }
+    // Credits take over silently: a reading that stands in for a failed one is shown, but
+    // no run starts on it.
+    if status.standing_in() && overage == Overage::Enabled && !cfg.billing.allow_credit_overage {
+        return blocked(format!(
+            "{id}: its limits could not be read just now, and with credits on the account an \
+             older reading is no proof that the plan covers a run"
+        ));
+    }
     if cfg.billing.strict_no_overage && (state, overage) != (State::Available, Overage::Disabled) {
         return blocked(format!(
             "{id}: strict_no_overage needs a current quota and credits that are known to be off \
@@ -457,6 +465,7 @@ mod tests {
                 overage,
                 observed_at: now - age,
                 source: "test".into(),
+                kept: false,
             }),
             ..Status::new("codex", "openai")
         }

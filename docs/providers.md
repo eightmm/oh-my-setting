@@ -107,7 +107,7 @@ call. Percentages in the pane and in status are the share *left* ("8% left · we
 | | Asked with | What comes back | What OMS makes of it | Not read |
 |---|---|---|---|---|
 | codex | `codex app-server`: `account/rateLimits/read` | `primary`/`secondary` windows (`usedPercent`, `windowDurationMins`, `resetsAt`), limits of single models in `rateLimitsByLimitId`, a member's own cap `individualLimit` (`remainingPercent`, `resetsAt`), `credits.hasCredits`/`unlimited`, `spendControlReached`, `ordinaryUsageAllowed`, `rateLimitReachedType`, `planType` | one window per entry, named by its length (`5h`, `weekly`), and `individual` for a capped member; credits on → refuse from 98%; the refusals below | credit balance |
-| claude | `claude -p` control request `get_usage` | `rate_limits.limits[]` (`kind`, `percent_precise`, `resets_at`, model `scope`, `is_active`), `locked_reason`, `extra_usage.is_enabled`, `credits_can_pay` | `weekly`, `5h`, and `<model>-weekly` for a limit of one model, unless it is not active; extra usage on → refuse from 98%; a locked plan is a refusal | `extra_usage.spend_limit_reached` |
+| claude | `claude -p` control request `get_usage` | `rate_limits.limits[]` (`kind`, `percent_precise`, `resets_at`, model `scope`, `is_active`), `locked_reason`, `extra_usage.is_enabled`, `credits_can_pay`, `spend_limit_reached` | `weekly`, `5h`, and `<model>-weekly` for a limit of one model; one that is not active is left out only while extra usage cannot pay (off, or at its spend limit, which also adds the note "extra usage spend limit reached: credits can't pay"); extra usage on → refuse from 98%; a locked plan is a refusal | |
 | agy | `agy usage --json` | groups of models, each with buckets (`remaining_fraction`, `reset_time`) | `gemini-weekly`, `3p-5h` …, each for its own group of models; the pane shows each group: `Gemini <1% left · 2d \| Claude/GPT 91% left · 5d` | the group descriptions |
 | kiro | `kiro-cli chat --no-interactive /usage` (text) | `resets on DATE \| PLAN` and `Credits (X of N covered in plan), P%` | one `monthly` window of P% used; credits beyond the plan unknown → refuse from 98% | — |
 | pi | — | Pi reads no plan limits | "Pi reports no limits"; its routes run only when named | — |
@@ -144,7 +144,8 @@ providers do not say it in their stream, so it is absent there.
 
 **How long a reading lives.** A login, its plan limits and its models are read by
 starting the provider's CLI. A session keeps a reading for 5 minutes (15 seconds when
-billing is unclear), forgets it when a run of that provider ends, and reads again at
+billing is unclear; while the limits keep failing to be read, 15 seconds, then 60, then
+5 minutes), forgets it when a run of that provider ends, and reads again at
 once for `refresh` (`oms-v2 status`; Pi's own panels do not send it) and before a run starts. The limits' reset time is
 checked against the clock at every look. Sessions of one user share the readings of a
 settled subscription login (`cache/`, private files): one of them starts the CLI, the
@@ -163,11 +164,14 @@ opens a chat: 25), and one that fails, by time or because the limits could not b
 is tried once more, so at most twice that, waiting for another session included. After
 that the last good reading stands in for up to 15 minutes from when it was read: it is
 shown with its age ("read 4m ago") and the note "this reading failed (…); the one from
-4m ago stands", and runs are judged on it with the usual margins. A login that now says
+4m ago stands", and runs are judged on it with the usual margins, except where the
+account holds credits that would pay beyond the plan unasked: no run starts on such a
+reading unless `allow_credit_overage` is set. A login that now says
 it is logged out or metered is a new reading, not a failure. Older than 15 minutes, the
 account is shown as unknown with the note, such as "its CLI did not answer within 15 s",
 and a run is judged as for any login whose billing is unknown; `oms-v2 doctor` still
-shows the last reading.
+shows the last reading, and `oms-v2 doctor --deep` waits for each login as long as its
+reading may take.
 
 ### Paid runs
 

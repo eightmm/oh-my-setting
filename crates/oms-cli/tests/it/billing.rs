@@ -123,6 +123,35 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
             .to_string()
             .contains("plan limits could not be read")
     );
+    // With credits on the account a reading that stands in is shown but routes nothing;
+    // with credits off it may.
+    let failed =
+        r#"{"id":3,"error":{"code":-32603,"message":"failed to fetch codex rate limits"}}"#;
+    for (credits, refused) in [(true, true), (false, false)] {
+        rig.put("codex.limits", &limits(50, credits));
+        rig.json(&["status", "--json"]);
+        rig.put("codex.limits", failed);
+        let out = rig.cli(&["run", "--dry-run", "--provider", "codex", "u"]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            said.contains("an older reading is no proof"),
+            refused,
+            "{said}"
+        );
+        assert_eq!(out.status.success(), !refused, "{said}");
+    }
+    // Claude's extra usage at its own spend limit pays for nothing more.
+    rig.put(
+        "claude.usage",
+        r#"{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"extra_usage":{"is_enabled":true,"spend_limit_reached":true},"limits":[{"kind":"weekly_all","percent":20,"resets_at":"2099-01-01T00:00:00Z"}]}}}}"#,
+    );
+    let claude = &rig.json(&["status", "--json"])["providers"][1];
+    assert_eq!(claude["quota"]["overage"], "disabled");
+    let notes = claude["notes"].to_string();
+    assert!(
+        notes.contains("extra usage spend limit reached: credits can't pay"),
+        "{notes}"
+    );
     // The same holds when the limit is only met during the run.
     rig.put("codex.limits", &limits(10, false));
     let run = rig.json(&["run", "FAKE=quota@codex"]);

@@ -38,11 +38,16 @@ const STATUS_TTL: i64 = 300;
 /// little in this time, and the margins before credits stay as they are.
 const KEPT: i64 = 900;
 
-/// A reading kept after one that failed: its limits are older than the look.
-pub fn standing_in(s: &Status) -> bool {
-    s.quota
-        .as_ref()
-        .is_some_and(|q| s.checked_at - q.observed_at > 60)
+/// Seconds a session keeps a reading: an inconclusive one is worth repeating soon;
+/// limits that keep failing (`failed` readings in a row), less and less often.
+fn keep_for(failed: u32, unsure: bool) -> i64 {
+    match failed {
+        0 if unsure => 15,
+        0 => STATUS_TTL,
+        1 => 15,
+        2 => 60,
+        _ => STATUS_TTL,
+    }
 }
 
 /// Seconds the limits of `s` may still stand in for a reading that failed.
@@ -111,6 +116,8 @@ pub struct Manager {
     logins: Vec<(Login, Cached)>,
     /// Consecutive failures and time of the last one, per login.
     health: Mutex<HashMap<String, (u32, i64)>>,
+    /// Readings in a row whose limits could not be read, per login.
+    unread: Mutex<HashMap<String, u32>>,
     /// When a run of each login and model last succeeded; read from the records once.
     verified: Mutex<Option<HashMap<(String, String), i64>>>,
     /// How often an identical request already failed in this process.
@@ -197,6 +204,7 @@ impl Manager {
             depth,
             live: Mutex::default(),
             health: Mutex::default(),
+            unread: Mutex::default(),
             verified: Mutex::default(),
             repeats: Mutex::default(),
             withdrawals: Mutex::default(),
@@ -293,6 +301,12 @@ impl Manager {
         self.logins.iter().map(|(l, _)| l.id.as_str()).collect()
     }
 
+    /// The longest a reading of this login may take.
+    pub fn read_limit(&self, id: &str) -> Duration {
+        self.login(id)
+            .map_or(Duration::from_secs(31), |(l, _)| l.kind.read_limit())
+    }
+
     fn login(&self, id: &str) -> Option<&(Login, Cached)> {
         self.logins.iter().find(|(l, _)| l.id == id)
     }
@@ -350,10 +364,18 @@ impl Manager {
 
     async fn look(&self, login: &Login, cached: &Cached, asked: i64, refresh: bool) -> Status {
         let mut slot = cached.lock().await;
+        let failed = self
+            .unread
+            .lock()
+            .unwrap()
+            .get(&login.id)
+            .copied()
+            .unwrap_or(0);
         let fresh = |s: &Status| {
-            // An inconclusive probe, or one that stands in for it, is worth repeating soon.
-            let unsure = s.installed() && s.billing == Billing::Unknown || standing_in(s);
-            asked - s.checked_at <= if unsure { 15 } else { STATUS_TTL }
+            // An inconclusive probe is worth repeating soon; limits that keep failing,
+            // less and less often.
+            let unsure = s.installed() && s.billing == Billing::Unknown;
+            asked - s.checked_at <= keep_for(failed, unsure)
                 // Callers that waited for the same probe share it.
                 && (!refresh || s.checked_at > asked)
         };
@@ -361,7 +383,16 @@ impl Manager {
         let stale = slot.as_ref().is_some_and(|s| s.checked_at == 0);
         let mut status = match slot.take().filter(fresh) {
             Some(status) => status,
-            None => self.read(login, refresh || stale).await,
+            None => {
+                let status = self.read(login, refresh || stale).await;
+                let mut unread = self.unread.lock().unwrap();
+                if status.unread.is_some() || status.standing_in() {
+                    *unread.entry(login.id.clone()).or_default() += 1;
+                } else {
+                    unread.remove(&login.id);
+                }
+                status
+            }
         };
         status.state = billing::state(&self.cfg, &status);
         self.verify(&mut status);
@@ -374,6 +405,7 @@ impl Manager {
     /// once, and so for every session that asks at that moment.
     async fn read(&self, login: &Login, ask: bool) -> Status {
         let limit = login.kind.probe_limit();
+        let most = login.kind.read_limit();
         let secs = limit.as_secs();
         let late = || {
             Failure::new(
@@ -420,12 +452,12 @@ impl Manager {
             {
                 let seen = last.quota.as_ref().map_or(0, |q| q.observed_at);
                 let ago = billing::span(crate::now() - seen);
-                let why = got.unread.take().unwrap_or_default();
+                let why = got.unread.clone().unwrap_or_default();
                 got.notes.retain(|n| *n != why);
                 got.notes.push(format!(
                     "this reading failed ({why}); the one from {ago} ago stands"
                 ));
-                got.quota = last.quota;
+                got.quota = last.quota.map(|q| crate::quota::Quota { kept: true, ..q });
                 if got.billing == Billing::Unknown {
                     got.billing = last.billing;
                 }
@@ -436,7 +468,7 @@ impl Manager {
         // a login that is missing, metered or unclear may be changed any moment.
         let fresh = |s: &Status, age: i64| {
             let settled =
-                s.auth == Auth::Ok && s.billing == Billing::Subscription && !standing_in(s);
+                s.auth == Auth::Ok && s.billing == Billing::Subscription && !s.standing_in();
             age <= if settled { STATUS_TTL } else { 15 }
         };
         // A command such as `status` asks the CLIs itself, and keeps what it read for
@@ -449,8 +481,7 @@ impl Manager {
             // probe of our own that ran out say so in the cache first.
             Some(name) => {
                 let shared = cache::shared(&self.store, name, ask, fresh, probe);
-                let last = 2 * limit + Duration::from_millis(500);
-                match tokio::time::timeout(last, shared).await {
+                match tokio::time::timeout(most, shared).await {
                     Ok(shared) => shared,
                     Err(_) => {
                         let kept = cache::kept(&self.store, name).and_then(|k| k.value);
@@ -497,6 +528,10 @@ impl Manager {
         ));
         status.checked_at = crate::now();
         status.read = Some(Instant::now());
+        status.unread = Some(why.message);
+        if let Some(quota) = &mut status.quota {
+            quota.kept = true;
+        }
         status
     }
 
@@ -512,7 +547,10 @@ impl Manager {
         if login.account.metered {
             status.billing = Billing::Metered;
         }
-        status.notes.extend(why.map(|why| why.message));
+        status
+            .notes
+            .extend(why.as_ref().map(|why| why.message.clone()));
+        status.unread = why.map(|why| why.message);
         status
     }
 
@@ -2219,4 +2257,16 @@ fn wire_id(run: &str, key: &str) -> String {
 fn millis() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |d| d.as_millis() as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_that_keep_failing_are_asked_for_less_and_less_often() {
+        let waits: Vec<_> = (1..=4).map(|n| keep_for(n, false)).collect();
+        assert_eq!(waits, [15, 60, STATUS_TTL, STATUS_TTL]);
+        assert_eq!((keep_for(0, true), keep_for(0, false)), (15, STATUS_TTL));
+    }
 }

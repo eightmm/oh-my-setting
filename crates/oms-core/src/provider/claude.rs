@@ -204,6 +204,12 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     match control {
         Ok([hello, usage]) => {
             s.quota = quota::claude_usage(&usage);
+            if usage.pointer("/rate_limits/extra_usage/spend_limit_reached")
+                == Some(&Value::Bool(true))
+            {
+                s.notes
+                    .push("extra usage spend limit reached: credits can't pay".into());
+            }
             s.models_source = "claude initialize".into();
             let rows = hello.get("models").and_then(Value::as_array);
             s.models = rows

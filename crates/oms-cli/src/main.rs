@@ -705,10 +705,12 @@ async fn providers(manager: &Manager, deep: Option<bool>) -> Vec<Status> {
         return manager.statuses(&ids, true).await;
     }
     let one = async |id: &str| {
-        let read = tokio::time::timeout(doctor::DEEP, manager.statuses(&[id], true)).await;
+        // Each as long as its own reading may take.
+        let most = manager.read_limit(id) + Duration::from_secs(1);
+        let read = tokio::time::timeout(most, manager.statuses(&[id], true)).await;
         let late = || {
             let mut kept = manager.kept_status(id)?;
-            let secs = doctor::DEEP.as_secs();
+            let secs = most.as_secs();
             kept.notes
                 .push(format!("its CLI did not answer within {secs} s"));
             Some(kept)

@@ -434,6 +434,7 @@ mod tests {
             overage: crate::quota::Overage::Disabled,
             observed_at: crate::now(),
             source: "test".into(),
+            kept: false,
         });
         s
     }
@@ -743,6 +744,7 @@ mod tests {
             overage: crate::quota::Overage::Unknown,
             observed_at: crate::now(),
             source: "test".into(),
+            kept: false,
         });
         s
     }

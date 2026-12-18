@@ -93,6 +93,9 @@ pub struct Quota {
     pub overage: Overage,
     pub observed_at: i64,
     pub source: String,
+    /// Kept from an earlier reading for one that failed; see `runs::KEPT`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 impl Quota {
@@ -188,6 +191,7 @@ pub fn codex(result: &Value) -> Option<Quota> {
         },
         observed_at: crate::now(),
         source: "codex app-server".into(),
+        kept: false,
     })
 }
 
@@ -216,6 +220,7 @@ pub fn agy(usage: &Value) -> Option<Quota> {
         overage: Overage::Unknown,
         observed_at: crate::now(),
         source: "agy usage".into(),
+        kept: false,
     })
 }
 
@@ -245,12 +250,23 @@ pub fn agy_groups(usage: &Value) -> Vec<(String, Vec<String>)> {
 /// The `get_usage` reply of Claude Code.
 pub fn claude_usage(reply: &Value) -> Option<Quota> {
     let limits = reply.get("rate_limits")?;
+    let extra = |key: &str| limits.pointer(&format!("/extra_usage/{key}"));
+    let overage = match (
+        extra("is_enabled").and_then(Value::as_bool),
+        extra("credits_can_pay").and_then(Value::as_str),
+        extra("spend_limit_reached").and_then(Value::as_bool),
+    ) {
+        // Extra usage that has reached its own spend limit pays for nothing more.
+        (_, _, Some(true)) | (Some(false), Some("no"), _) => Overage::Disabled,
+        (Some(true), _, _) => Overage::Enabled,
+        _ => Overage::Unknown,
+    };
     let mut windows: Vec<_> = limits
         .get("limits")?
         .as_array()?
         .iter()
-        // A model's limit that does not apply now.
-        .filter(|row| row["is_active"] != false)
+        // A model's limit that does not apply now, where nothing could pay beyond it.
+        .filter(|row| row["is_active"] != false || overage != Overage::Disabled)
         .filter_map(|row| {
             let name = row.pointer("/scope/model/display_name");
             let group = name.and_then(Value::as_str).map(str::to_lowercase);
@@ -273,19 +289,12 @@ pub fn claude_usage(reply: &Value) -> Option<Quota> {
     let mut rows = limits.as_object().into_iter().flatten();
     let locked = rows.find_map(|(_, row)| row.get("locked_reason")?.as_str());
     windows.extend(locked.map(|said| refusal(LOCKED, said, None)));
-    let extra = |key: &str| limits.pointer(&format!("/extra_usage/{key}"));
     (!windows.is_empty()).then(|| Quota {
         windows,
-        overage: match (
-            extra("is_enabled").and_then(Value::as_bool),
-            extra("credits_can_pay").and_then(Value::as_str),
-        ) {
-            (Some(false), Some("no")) => Overage::Disabled,
-            (Some(true), _) => Overage::Enabled,
-            _ => Overage::Unknown,
-        },
+        overage,
         observed_at: crate::now(),
         source: "claude get_usage".into(),
+        kept: false,
     })
 }
 
@@ -309,6 +318,7 @@ pub fn kiro(report: &str) -> Option<(String, Quota)> {
         overage: Overage::Unknown,
         observed_at: crate::now(),
         source: "kiro-cli /usage".into(),
+        kept: false,
     };
     Some((plan.trim().to_lowercase(), quota))
 }
@@ -490,6 +500,14 @@ mod tests {
             quota.fullest(Some("fable"), crate::now()).unwrap().id,
             "weekly"
         );
+        // Where extra usage could pay beyond it, an inactive limit still counts.
+        let mut paying = real.clone();
+        paying["rate_limits"]["extra_usage"] = json!({"is_enabled": true});
+        assert_eq!(claude_usage(&paying).unwrap().windows.len(), 2);
+        // Extra usage at its own spend limit pays for nothing more.
+        paying["rate_limits"]["extra_usage"]["spend_limit_reached"] = json!(true);
+        let quota = claude_usage(&paying).unwrap();
+        assert_eq!((quota.overage, quota.windows.len()), (Overage::Disabled, 1));
         real["rate_limits"]["seven_day"]["locked_reason"] = json!("payment_failed");
         let quota = claude_usage(&real).unwrap();
         let full = quota.fullest(None, crate::now()).unwrap();

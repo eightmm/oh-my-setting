@@ -194,6 +194,10 @@ impl Status {
     pub fn installed(&self) -> bool {
         self.program.is_some()
     }
+    /// A reading kept after one that failed.
+    pub fn standing_in(&self) -> bool {
+        self.quota.as_ref().is_some_and(|q| q.kept)
+    }
     /// The note for limits that could not be read, kept to tell a failure from none.
     pub fn unread(&mut self, why: String) {
         self.notes.push(why.clone());
@@ -257,7 +261,18 @@ impl Kind {
     /// The longest one reading may take, all its questions together. Kiro's `/usage`
     /// opens a chat, which takes longer while the computer is busy.
     pub fn probe_limit(self) -> std::time::Duration {
-        std::time::Duration::from_secs(if self == Self::Kiro { 25 } else { 15 })
+        // For tests that wait for CLIs that never answer.
+        let set = std::env::var("OMS_V2_PROBE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok());
+        std::time::Duration::from_secs(
+            set.map(|s| s.clamp(1, 60))
+                .unwrap_or(if self == Self::Kiro { 25 } else { 15 }),
+        )
+    }
+    /// The longest a reading may take: two tries.
+    pub fn read_limit(self) -> std::time::Duration {
+        2 * self.probe_limit() + std::time::Duration::from_millis(500)
     }
     fn program(self) -> &'static str {
         match self {
