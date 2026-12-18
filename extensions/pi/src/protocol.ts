@@ -541,12 +541,15 @@ export interface Methods {
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	"goal.get": [{ session: string }, { goal: Goal | null }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
-	/** The notes seen from `cwd`, closest first; `text` has a line for each that fits. */
-	"memory.recall": [{ cwd: string; query?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
-	/** `known`: the same note was kept already. A new note needs scope, kind and source; a correction (`replace`) keeps those it omits. */
+	/** The notes seen from `cwd`, closest first: only those `query` matches, or those `prefer` matches first. `text` has a line for each that fits. */
+	"memory.recall": [{ cwd: string; query?: string; prefer?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
+	/**
+	 * `known`: the same note was kept already. `similar`: up to three that share half its words, never a refusal; absent from older cores.
+	 * A new note needs scope, kind and source; a correction (`replace`) keeps those it omits.
+	 */
 	"memory.save": [
 		{ cwd: string; scope?: Note["scope"]; kind?: Note["kind"]; content: string; source?: Note["source"]; key?: string; replace?: string },
-		{ entry: Note; known: boolean },
+		{ entry: Note; known: boolean; similar?: Note[] },
 	];
 	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
