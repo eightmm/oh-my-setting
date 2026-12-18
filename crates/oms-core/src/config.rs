@@ -128,6 +128,9 @@ pub struct Provider {
     pub deep: Option<Vec<String>>,
     /// Fragments that automatic routing never picks; explicit requests still may.
     pub exclude: Option<Vec<String>>,
+    /// For Pi: host names of computers of yours that serve models to it, as custom
+    /// providers. Nobody bills those, like those on this computer.
+    pub own_hosts: Option<Vec<String>>,
 }
 
 impl Provider {
@@ -484,6 +487,7 @@ impl Config {
             balanced: user.balanced.or(balanced),
             deep: user.deep.or(deep),
             exclude: user.exclude.or(exclude),
+            own_hosts: user.own_hosts,
         }
     }
 

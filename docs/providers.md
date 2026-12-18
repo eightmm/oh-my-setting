@@ -47,6 +47,7 @@ this machine, not with a live model.
   worker's own [account](#several-accounts), and a login variable goes
   only to the CLI it belongs to. `oms-v2 doctor` lists what was kept back.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
+  `local`, a model on a computer of yours that Pi reaches, runs when it is named.
 - A plan login and its remaining quota are separate questions, and so are
   credits. Status shows each one, or says that it is not known.
 
@@ -182,6 +183,35 @@ models for one. A second real login and a paid run were not tried.
 
 `home` under `[providers.codex]` replaces the CLI's own login instead of adding one.
 
+### Pi's providers
+
+Pi reaches models through logins of its own, API keys and custom providers in its
+`models.json`. OMS asks Pi which models it can use now (RPC `get_available_models`,
+offline) and, for each provider among them, which kind of credential it has
+(`auth check --no-refresh`); it reads no credential and calls no model. Each model gets
+its class, its maker (`vendor`) where the id tells it, and where it computes
+(`execution_location`):
+
+| Class | What | Runs |
+|---|---|---|
+| `subscription` | a sign-in Pi documents as a plan, at that plan's own address | also picked by OMS, where `[providers.pi]` lists name fragments |
+| `unknown` | another sign-in, such as OpenAI's at api.openai.com (an API organization may pay for it per token, which OMS cannot tell), or a plan sign-in sent to another address | only when named, with `subscription_only = false`, as a paid run |
+| `metered` | an API key | only when named, as a [paid run](#paid-runs) |
+| `local` | an endpoint on this computer (`localhost`, `127.*`, `[::1]`) or on one listed in `own_hosts` | only when named; whether it answers is not checked yet |
+
+```toml
+[providers.pi]
+own_hosts = ["gpu-box"]             # computers of yours that serve models to Pi
+```
+
+Pi's Anthropic sign-in is not used for workers: Anthropic keeps plan logins in its own
+client, and `claude` is there. A Google sign-in in Pi that does not work concerns Pi
+alone; agy has its own. One model through several routes stays several routes, each
+with its own account and limits; `vendor` says that they are one model. Each model
+also carries `last_verified_at`, when a run of that account on it last succeeded,
+taken from the run records. In the pane each provider in Pi has a row, such as
+`github-copilot  available · limits unknown` or `ollama  local · qwen… · not checked`.
+
 ### Pi's own model
 
 Workers are checked by the core. The main model belongs to Pi, so the extension
@@ -192,7 +222,7 @@ checks it, from the kind of login only. `/oms quota` shows the result:
 | `verified subscription` | a plan login of a provider Pi documents as one; sent |
 | `local` | an endpoint on this machine; sent |
 | `verified metered` | an API key, or a Claude login, which Anthropic bills per token in Pi; stopped |
-| `unknown billing` | virtual models, unknown logins, keys that may belong to a plan; stopped |
+| `unknown billing` | virtual models, unknown logins (OpenAI's sign-in at api.openai.com among them), keys that may belong to a plan; stopped |
 
 Pi cannot refuse a model switch, so the request is stopped before it is sent:
 prompts, follow-ups, retries, compaction and cache warming. Not covered: Pi

@@ -195,26 +195,162 @@ fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
     ];
     let out = rig.cli(&[&wanted[..], &["--effort", "max", "x"]].concat());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_effort"));
-    // `openai` serves both plans and paid keys from one address; the login decides.
+    // `openai` takes keys and sign-ins at one address; a sign-in there may be billed per
+    // token to an API organization, so neither is known to be a plan.
     rig.put(
         "pi.models",
         r#"{"id":"1","data":{"models":[{"provider":"openai","id":"gpt-9-sol","baseUrl":"https://api.openai.com/v1"}]}}"#,
     );
-    for (kind, count) in [("api_key", 0), ("oauth", 1)] {
+    for (kind, billing) in [("api_key", "metered"), ("oauth", "unknown")] {
         rig.put(
             "pi.openai",
             &format!(r#"{{"status":"ready","authType":"{kind}"}}"#),
         );
         let found = rig.json(&["models", "pi"])[0]["models"].clone();
-        assert_eq!(found.as_array().unwrap().len(), count, "{kind}: {found}");
+        assert_eq!(found[0]["billing"], billing, "{kind}: {found}");
     }
+    let pi = &rig.json(&["status"])["providers"][4];
+    assert!(pi["notes"].to_string().contains("api.openai.com"), "{pi}");
+    // A plan login sent elsewhere is shown, but as a login of unknown billing.
     rig.put(
         "pi.models",
         r#"{"id":"1","data":{"models":[{"provider":"openai-codex","id":"gpt-9-luna","baseUrl":"https://proxy.test","reasoning":true}]}}"#,
     );
     let pi = &rig.json(&["status"])["providers"][4];
-    assert_eq!(pi["models"], json!([]));
+    assert_eq!(pi["models"][0]["billing"], "unknown", "{pi}");
+    assert_eq!(
+        (&pi["billing"], &pi["state"]),
+        (&json!("unknown"), &json!("unknown"))
+    );
     assert!(pi["notes"].to_string().contains("another endpoint"), "{pi}");
+}
+
+#[test]
+fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
+    let rig = Rig::new();
+    // Fragments that match a route of each kind before the plan.
+    let first = r#"["m-9", "opus", "any", "qwen", "sonnet"]"#;
+    let fragments = format!("fast = {first}\nbalanced = {first}\ndeep = {first}");
+    rig.config(&format!(
+        "[providers.pi]\nown_hosts = [\"gpu-box\"]\n{fragments}\n"
+    ));
+    let row = |provider: &str, id: &str, url: &str| json!({"provider": provider, "id": id, "baseUrl": url, "reasoning": true});
+    let catalog = json!({"id": "1", "data": {"models": [
+        row("openai-codex", "gpt-9-luna", "https://chatgpt.com/backend-api"),
+        row("github-copilot", "claude-sonnet-9", "https://api.individual.githubcopilot.com"),
+        row("minimax", "m-9", "https://api.minimax.test"),
+        row("anthropic", "claude-opus-9", "https://api.anthropic.com"),
+        row("deepinfra", "any/model", "https://api.deepinfra.test"),
+        row("ollama", "qwen-9-coder", "http://127.0.0.1:11434/v1"),
+        row("lab", "qwen-9-big", "http://gpu-box:8000/v1"),
+        row("google-ai-ultra", "gemini-9-neon", "https://generativelanguage.googleapis.com"),
+    ]}});
+    rig.put("pi.models", &catalog.to_string());
+    for (provider, kind) in [
+        ("github-copilot", "oauth"),
+        ("minimax", "oauth"),
+        ("anthropic", "oauth"),
+        ("deepinfra", "api_key"),
+    ] {
+        let ready = json!({"status": "ready", "authType": kind});
+        rig.put(&format!("pi.auth.{provider}"), &ready.to_string());
+    }
+    let pi = rig.json(&["status"])["providers"][4].clone();
+    let seen: Vec<_> = pi["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let id = m["id"].as_str().unwrap();
+            let (billing, at) = (&m["billing"], &m["execution_location"]);
+            format!(
+                "{id} {} {} {}",
+                billing.as_str().unwrap(),
+                at.as_str().unwrap(),
+                m["vendor"]
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "openai-codex/gpt-9-luna subscription cloud \"openai\"",
+            "github-copilot/claude-sonnet-9 subscription cloud \"anthropic\"",
+            "minimax/m-9 unknown cloud null",
+            "deepinfra/any/model metered cloud null",
+            "ollama/qwen-9-coder local local null",
+            "lab/qwen-9-big local remote null",
+        ],
+        "{pi}"
+    );
+    assert_eq!(
+        (&pi["billing"], &pi["auth"]),
+        (&json!("subscription"), &json!("ok"))
+    );
+    let notes = pi["notes"].to_string();
+    // A failed Google login in Pi is Pi's alone; agy has its own.
+    assert!(
+        notes.contains("no login for google-ai-ultra in Pi"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("billing unknown, so they run only when named: minimax"),
+        "{notes}"
+    );
+    // Anthropic's terms keep its plan logins in its own client.
+    assert!(
+        notes.contains("Pi's Anthropic login is not used for workers"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains(
+            "on computers of yours, not checked yet; they run only when named: ollama, lab"
+        ),
+        "{notes}"
+    );
+    let agy = &rig.json(&["status"])["providers"][2];
+    assert_eq!(
+        (&agy["id"], &agy["auth"]),
+        (&json!("agy"), &json!("ok")),
+        "{agy}"
+    );
+    // Endpoints of the user's own need no login, so Pi is not asked about them.
+    let calls = rig.read("calls");
+    assert!(calls.contains("auth check --provider minimax"), "{calls}");
+    assert!(
+        !calls.contains("--provider ollama") && !calls.contains("--provider lab"),
+        "{calls}"
+    );
+
+    let mut c = rig.serve();
+    // Picked by OMS, Pi offers only its plans.
+    let run = c.finish("look", json!({"provider": "pi"}));
+    assert_eq!(run["model"], "github-copilot/claude-sonnet-9", "{run}");
+    assert!(
+        rig.read("calls")
+            .contains("--model github-copilot/claude-sonnet-9")
+    );
+    // Named, a model on a computer of the user's runs, and one of unknown billing does not.
+    let local = c.finish(
+        "look",
+        json!({"provider": "pi", "model": "ollama/qwen-9-coder"}),
+    );
+    assert_eq!(local["status"], "succeeded", "{local}");
+    let unknown = c.try_run("look", json!({"provider": "pi", "model": "minimax/m-9"}));
+    assert_eq!(unknown.unwrap_err()["data"]["kind"], "billing_blocked");
+    // The last success of each route is known from the run records, with no call.
+    let models = rig.json(&["models", "pi"])[0]["models"].clone();
+    let verified = |id: &str| {
+        models
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap()["last_verified_at"]
+            .clone()
+    };
+    assert!(verified("ollama/qwen-9-coder").is_i64(), "{models}");
+    assert_eq!(verified("minimax/m-9"), Value::Null);
 }
 
 #[test]
