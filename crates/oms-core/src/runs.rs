@@ -209,6 +209,8 @@ impl Manager {
         let Some(claim) = self.store.claim_recovery()? else {
             return Ok((0, tokio::spawn(async { Ok(()) })));
         };
+        // Remote jobs that an older version kept elsewhere join the list first.
+        crate::remote::take_over(&self.store);
         let manager = self.clone();
         let mut orphans = Vec::new();
         // All of them before the first is collected, which can take long.
@@ -561,8 +563,16 @@ impl Manager {
     }
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
-        if req.action == Action::Job {
-            return Err(Failure::invalid("job.start runs a shell command, no agent"));
+        match req.action {
+            Action::Job => {
+                return Err(Failure::invalid("job.start runs a shell command, no agent"));
+            }
+            Action::Remote => {
+                return Err(Failure::invalid(
+                    "`oms-v2 on` starts a command elsewhere, no agent",
+                ));
+            }
+            _ => {}
         }
         if req.model.is_some() && req.provider.is_none() {
             return Err(Failure::invalid("name the provider together with a model"));
@@ -845,47 +855,12 @@ impl Manager {
     }
 
     fn record(&self, req: &RunRequest) -> Result<RunRecord> {
+        let task = scrub::redact(&req.task).into_owned();
+        let (id, cwd) = (self.store.new_id()?, req.cwd.clone());
         Ok(RunRecord {
-            id: self.store.new_id()?,
-            action: req.action,
-            mode: req.mode(),
-            task: scrub::redact(&req.task).into_owned(),
-            cwd: req.cwd.clone(),
             session: req.session.clone(),
-            provider: None,
-            model: None,
-            served_model: None,
-            served_mismatch: false,
-            served_note: None,
-            effort: None,
-            status: RunStatus::Queued,
-            created_at: crate::now(),
-            started_at: None,
-            finished_at: None,
-            activity: None,
-            summary: String::new(),
-            findings: vec![],
-            evidence: vec![],
-            tools: 0,
-            changed_files: vec![],
-            patch: None,
-            root: None,
-            left_out: vec![],
-            kept: None,
-            error: None,
-            usage: None,
-            route: vec![],
-            attempts: vec![],
-            provider_session: None,
-            verdict: None,
-            name: None,
-            exit_code: None,
-            workspace_observation: None,
-            log: None,
             owner: self.me.clone(),
-            child: None,
-            instructions: vec![],
-            seq: 0,
+            ..RunRecord::new(id, req.action, req.mode(), task, cwd)
         })
     }
 
@@ -1653,6 +1628,9 @@ impl Manager {
         if let Some(reply) = key.and_then(|k| earlier(run.clone(), k)) {
             return reply;
         }
+        if run.action == Action::Remote {
+            return refuse(run, Delivery::Unsupported, "runs on another computer");
+        }
         if !run.status.is_live() {
             return refuse(run, Delivery::Rejected, "has ended");
         }
@@ -1743,13 +1721,20 @@ impl Manager {
         })
     }
 
-    /// Stops one run. Cancelling a finished run changes nothing.
+    /// Stops one run. Cancelling a finished run changes nothing. A remote job is
+    /// stopped only by the user, with `oms-v2 attach <id> --stop`.
     pub fn cancel(&self, id: &str) -> Result<RunRecord> {
         if let Some(live) = lock(&self.live).get(id) {
             live.cancel.send_replace(true);
             return Ok(live.run.clone());
         }
         let run = self.store.load(id)?;
+        if run.action == Action::Remote {
+            return Err(Failure::invalid(format!(
+                "{id} runs on another computer; OMS stops it only when the user runs \
+                 `oms-v2 attach {id} --stop`"
+            )));
+        }
         if run.status.is_live() {
             // Another process owns it: leave a marker, then stop its worker.
             self.store.request_cancel(id)?;
@@ -2127,7 +2112,7 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             "Check independently whether the claim below holds. Run the relevant tests or \
              reproduce it; do not fix anything."
         }
-        Action::Job => unreachable!("routing refuses a job"),
+        Action::Job | Action::Remote => unreachable!("routing refuses these"),
     };
     let access = match req.mode() {
         Mode::ReadOnly => "You have read access only; do not try to change files.",
@@ -2313,9 +2298,11 @@ fn happened(before: Option<&Seen>, run: &RunRecord, activity: bool) -> Vec<Happe
     what
 }
 
-/// A run on disk whose owner is gone, until a core settles it.
+/// A run on disk whose owner is gone, until a core settles it. A remote job has
+/// no owner here.
 fn orphaned(run: &mut RunRecord) {
-    if run.status.is_live() && !run.owner.as_ref().is_some_and(process::is_alive) {
+    let owned = run.action != Action::Remote;
+    if owned && run.status.is_live() && !run.owner.as_ref().is_some_and(process::is_alive) {
         run.enter(RunStatus::Orphaned);
     }
 }

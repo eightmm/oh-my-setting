@@ -79,5 +79,7 @@
   ],
   "deliveries": ["queued", "in_prompt", "sent", "acknowledged", "rejected", "unsupported"],
   "actions": ["ask", "delegate", "review", "verify"],
+  "run_actions": ["ask", "delegate", "review", "verify", "job", "remote"],
+  "remote_run": ["remote"],
   "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"]
 }

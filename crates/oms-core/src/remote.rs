@@ -12,7 +12,7 @@ use crate::{
     scrub,
     slurm::{self, Job, Phase},
     store::{Store, write_atomic},
-    types::{Failure, FailureKind, Result},
+    types::{Action, Failure, FailureKind, Happened, Mode, Result, RunRecord, RunStatus},
     workspace::{self, Sendable},
 };
 use serde::{Deserialize, Serialize};
@@ -477,28 +477,146 @@ fn fresh() -> u64 {
     RandomState::new().hash_one(std::process::id())
 }
 
+/// A remote job is a run of action `remote`: `runs/<id>/run.json` holds it, with
+/// what is known there in `remote`, and its event log each change of status. The
+/// id is the one it had in `remote/`, so taking an old record over again changes
+/// nothing.
 fn save(store: &Store, record: &Record) -> Result<()> {
-    let text = serde_json::to_vec_pretty(record);
-    let text = text.map_err(|e| Failure::invalid(e.to_string()))?;
-    write_atomic(&store.remote().join(format!("{}.json", record.id)), &text)
+    store.make_dir(&record.id)?;
+    // Each process that looks writes the record: one at a time, so that a
+    // change of status is logged once.
+    let turn = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(store.dir(&record.id).join("remote.lock"))?;
+    turn.lock()?;
+    let known = match store.load(&record.id) {
+        Ok(run) if run.action == Action::Remote => Some(run),
+        Ok(_) => return Err(Failure::invalid(format!("{} is no remote job", record.id))),
+        Err(_) => None,
+    };
+    let from = known.as_ref().map(|r| r.status);
+    let mut run = known.unwrap_or_else(|| {
+        let (task, cwd) = (record.command.clone(), record.project.clone());
+        RunRecord {
+            created_at: record.started_at,
+            ..RunRecord::new(record.id.clone(), Action::Remote, Mode::Write, task, cwd)
+        }
+    });
+    let (to, error) = outcome(record.progress);
+    run.revise(to);
+    let ended = !to.is_live();
+    run.started_at = Some(record.started_at);
+    run.finished_at = ended.then_some(run.finished_at.unwrap_or(record.seen_at));
+    run.exit_code = match record.progress {
+        Progress::Ended(code) => Some(code),
+        _ => None,
+    };
+    run.error = error;
+    run.activity = record
+        .slurm
+        .as_ref()
+        .map(|s| s.state.clone())
+        .filter(|s| !ended && !s.is_empty());
+    run.remote = Some(Box::new(record.clone()));
+    let what = (from != Some(to)).then(|| Happened::Status {
+        from,
+        to,
+        error: run.error.clone().filter(|_| ended),
+        exit_code: run.exit_code.filter(|_| ended),
+    });
+    store.log(&run.id, &mut run.seq, what.into_iter().collect())?;
+    store.save(&run)
+}
+
+/// A remote job's status by what its computer said last.
+fn outcome(progress: Progress) -> (RunStatus, Option<Failure>) {
+    let failed = |kind, text: String| Some(Failure::new(kind, text));
+    match progress {
+        Progress::Unknown => (RunStatus::Starting, None),
+        Progress::Running => (RunStatus::Running, None),
+        Progress::Ended(0) => (RunStatus::Succeeded, None),
+        Progress::Ended(code) => (
+            RunStatus::Failed,
+            failed(FailureKind::CommandFailed, format!("exit code {code}")),
+        ),
+        Progress::Lost => (
+            RunStatus::Interrupted,
+            failed(
+                FailureKind::Interrupted,
+                "gone there without an exit code".into(),
+            ),
+        ),
+        Progress::Never => (
+            RunStatus::Failed,
+            failed(FailureKind::Unknown, "it never started there".into()),
+        ),
+    }
 }
 
 pub fn load(store: &Store, id: &str) -> Result<Record> {
-    let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric());
-    let text = plain.then(|| std::fs::read(store.remote().join(format!("{id}.json"))));
-    let text = text.and_then(|t| t.ok());
-    let text = text.ok_or_else(|| Failure::invalid(format!("no command `{id}` was started")))?;
-    serde_json::from_slice(&text).map_err(|e| Failure::invalid(format!("{id}: {e}")))
+    adopt(store, id);
+    let run = store.load(id).ok().filter(|r| r.action == Action::Remote);
+    let record = run.and_then(|r| r.remote);
+    record
+        .map(|r| *r)
+        .ok_or_else(|| Failure::invalid(format!("no command `{id}` was started")))
 }
 
 /// Newest first.
 pub fn records(store: &Store) -> Vec<Record> {
-    let files = std::fs::read_dir(store.remote()).into_iter().flatten();
-    let names = files.filter_map(|f| f.ok()?.file_name().into_string().ok());
-    let ids = names.filter_map(|n| n.strip_suffix(".json").map(String::from));
+    take_over(store);
+    // Their ids start with `m`, those of other runs with `r`: no other record is read.
+    let dirs = std::fs::read_dir(store.dir("")).into_iter().flatten();
+    let ids = dirs.filter_map(|d| d.ok()?.file_name().into_string().ok());
+    let ids = ids.filter(|id| id.starts_with('m'));
     let mut all: Vec<_> = ids.filter_map(|id| load(store, &id).ok()).collect();
     all.sort_by_key(|r| std::cmp::Reverse(r.started_at));
     all
+}
+
+/// Takes over every record that an older version kept in `remote/`.
+pub fn take_over(store: &Store) {
+    let files = std::fs::read_dir(store.remote()).into_iter().flatten();
+    let names = files.filter_map(|f| f.ok()?.file_name().into_string().ok());
+    for id in names.filter_map(|n| n.strip_suffix(".json").map(String::from)) {
+        adopt(store, &id);
+    }
+}
+
+/// Takes over a record that an older version kept in `remote/<id>.json`: the run
+/// is written first, and the old file is only renamed, to `.json.migrated`, once
+/// the run reads back; a later prune removes it. A version that wrote the old file
+/// again after that is taken over again, if it learned more.
+fn adopt(store: &Store, id: &str) {
+    let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric());
+    let old = store.remote().join(format!("{id}.json"));
+    let Some(text) = plain.then(|| std::fs::read(&old).ok()).flatten() else {
+        return;
+    };
+    let Ok(record) = serde_json::from_slice::<Record>(&text) else {
+        return;
+    };
+    let current = store.load(id).ok().and_then(|r| r.remote);
+    let newer = current.is_none_or(|c| record.seen_at > c.seen_at);
+    if newer && save(store, &record).is_err() {
+        return;
+    }
+    let back = store.load(id).ok().and_then(|r| r.remote);
+    if back.is_some_and(|r| r.seen_at >= record.seen_at)
+        && std::fs::rename(&old, old.with_extension("json.migrated")).is_ok()
+    {
+        lock(&RENAMED).push(id.into());
+    }
+}
+
+/// Old records this process renamed: they are removed by a later one, never in
+/// the same step.
+static RENAMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Ended ones make room; one that may still run is kept, whatever its age.
@@ -507,7 +625,7 @@ fn prune(store: &Store) {
     for old in old.filter(|r| !r.live()) {
         let _ = forget(store, &old.id);
     }
-    // What an interrupted start or fetch has left.
+    // What an interrupted start or fetch has left, and old records taken over.
     let day = Duration::from_secs(86_400);
     for file in std::fs::read_dir(store.remote()).into_iter().flatten() {
         let Ok(file) = file else { continue };
@@ -516,15 +634,20 @@ fn prune(store: &Store) {
         if old && (name.contains(".index") || name.ends_with(".tar")) {
             let _ = std::fs::remove_file(file.path());
         }
+        let taken = name.strip_suffix(".json.migrated");
+        let now = |id: &str| lock(&RENAMED).iter().any(|r| r == id);
+        if taken.is_some_and(|id| !now(id) && load(store, id).is_ok()) {
+            let _ = std::fs::remove_file(file.path());
+        }
     }
 }
 
 /// Drops the record. What runs there goes on, and nothing there is deleted.
 pub fn forget(store: &Store, id: &str) -> Result<()> {
     load(store, id)?;
-    Ok(std::fs::remove_file(
-        store.remote().join(format!("{id}.json")),
-    )?)
+    std::fs::remove_dir_all(store.dir(id))?;
+    let _ = std::fs::remove_file(store.remote().join(format!("{id}.json.migrated")));
+    Ok(())
 }
 
 /// Starts a command there and follows it to its end.

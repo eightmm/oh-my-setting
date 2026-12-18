@@ -405,6 +405,15 @@ test("opening a completed verification report checks Git once without polling", 
 	assert.deepEqual(h.calls.filter(([m]) => m === "agent.result"), [["agent.result", { id: job.id, check_workspace: true }]]);
 });
 
+test("a command on another computer lists once, by its machine and command", async (t) => {
+	const remote: Run = { ...base, action: "remote", task: "train.sh\n--resume", cwd: "elsewhere", provider: null, model: null, route: [], exit_code: 2, status: "failed" };
+	const h = open([{ ...remote, remote: { machine: "lab" } as Run["remote"] }], {});
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	const row = h.text().split("\n").find((l) => l.includes("remote")) ?? "";
+	assert.match(row, /remote\s+lab: train\.sh \d+s exit 2\s+\[elsewhere\] $/);
+});
+
 test("ordinary and live reports do not check the workspace", async (t) => {
 	const jobs: Run[] = [
 		{ ...base, action: "job", exit_code: 0 },

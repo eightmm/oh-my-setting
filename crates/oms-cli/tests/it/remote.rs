@@ -644,9 +644,16 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         out(&done).ends_with(&format!("[{id}: job 101 on lab: FAILED]\n")),
         "{done:?}"
     );
-    let kept = rig.read(&format!(".local/state/oms-v2/remote/{id}.json"));
+    let kept = rig.read(&format!(".local/state/oms-v2/runs/{id}/run.json"));
     let kept: Value = serde_json::from_str(&kept).unwrap();
-    assert_eq!(kept["slurm"]["rows"][0]["gpu_type"], "a100", "{kept}");
+    assert_eq!(
+        kept["remote"]["slurm"]["rows"][0]["gpu_type"], "a100",
+        "{kept}"
+    );
+    assert_eq!(
+        (&kept["status"], &kept["exit_code"]),
+        (&json!("failed"), &json!(3))
+    );
     assert_eq!(rig.json(&["machines"])["running"], serde_json::json!([]));
 
     // A number from a job that went well, with the code it ran on. The queue's login
@@ -1738,4 +1745,86 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     rig.cli(&["attach", &first]);
     let gone = seen(&["cleanup", "--yes"]);
     assert!(!there(used_by(&gone, &first)), "{gone:?}");
+}
+
+#[test]
+fn a_remote_job_an_older_version_kept_becomes_a_run_and_keeps_its_rules() {
+    // These jobs belong to another project: nothing looks for them there.
+    let rig = rig();
+    let state = rig.home.join(".local/state/oms-v2");
+    fs::create_dir_all(state.join("remote")).unwrap();
+    let old = |id: &str, progress: Value, seen: i64| {
+        let record = json!({"id": id, "machine": "lab", "project": "elsewhere", "place": "p",
+            "command": "train", "started_at": 100, "seen_at": seen, "progress": progress,
+            "head": null, "changed": 0, "commit": null, "changed_there": 0, "directory": null,
+            "computer": null, "slurm": null});
+        fs::write(state.join(format!("remote/{id}.json")), record.to_string()).unwrap();
+    };
+    old("m1", json!({"state": "running"}), 200);
+    old("m2", json!({"state": "ended", "code": 0}), 200);
+    let mut c = rig.serve();
+    let get = |c: &mut crate::rig::Client, id: &str| {
+        c.call("agent.get", json!({"id": id})).unwrap()["run"].take()
+    };
+    let m1 = get(&mut c, "m1");
+    assert_eq!(
+        (&m1["action"], &m1["status"]),
+        (&json!("remote"), &json!("running"))
+    );
+    let fields = names(&contract()["run"]).into_iter();
+    let fields = fields.chain(names(&contract()["remote_run"])).collect();
+    assert_eq!(keys(&m1), fields);
+    assert_eq!(keys(&m1["remote"]), names(&contract()["work"]));
+    let m2 = get(&mut c, "m2");
+    assert_eq!(
+        (&m2["status"], &m2["exit_code"]),
+        (&json!("succeeded"), &json!(0))
+    );
+    // Written first, then the old file renamed: nothing of the user's is lost in one step.
+    assert!(!state.join("remote/m1.json").exists());
+    assert!(state.join("remote/m1.json.migrated").exists());
+    let listed = c.call("agent.list", json!({})).unwrap();
+    assert_eq!(listed["runs"].as_array().unwrap().len(), 2);
+    // Only the user stops it, and nothing here can steer it.
+    let refused = c.call("agent.cancel", json!({"id": "m1"})).unwrap_err();
+    assert!(
+        refused["message"]
+            .to_string()
+            .contains("oms-v2 attach m1 --stop"),
+        "{refused}"
+    );
+    let steer = c
+        .call("agent.steer", json!({"id": "m1", "text": "x"}))
+        .unwrap();
+    assert_eq!(steer["delivery"], "unsupported");
+    // A new core does not take it for the work of a dead one.
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let mut c = rig.serve();
+    assert_eq!(get(&mut c, "m1")["status"], "running");
+    // An older version that learned more later is taken over again.
+    old("m1", json!({"state": "ended", "code": 2}), 300);
+    c.call("machines.status", json!({"cwd": rig.repo})).unwrap();
+    let m1 = get(&mut c, "m1");
+    assert_eq!(
+        (&m1["status"], &m1["exit_code"]),
+        (&json!("failed"), &json!(2))
+    );
+    let log = c.call("agent.events", json!({"id": "m1"})).unwrap();
+    let moves: Vec<_> = log["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["to"].clone())
+        .collect();
+    assert_eq!(moves, [json!("running"), json!("failed")]);
+    assert!(state.join("remote/m1.json.migrated").exists());
+    // A later start prunes what another process renamed, never what it renamed itself.
+    old("m5", json!({"state": "ended", "code": 0}), 200);
+    rig.cli(&["on", "lab", "--", "true"]);
+    assert!(!state.join("remote/m1.json.migrated").exists());
+    assert!(state.join("remote/m5.json.migrated").exists());
+    rig.cli(&["on", "lab", "--", "true"]);
+    assert!(!state.join("remote/m5.json.migrated").exists());
+    assert_eq!(get(&mut c, "m5")["status"], "succeeded");
 }

@@ -2,7 +2,7 @@
 //! `result.md`, `transcript.txt` and `change.patch`. Files are private to the user.
 use crate::{
     process,
-    types::{Failure, FailureKind, Happened, Result, RunRecord, TaskEvent},
+    types::{Action, Failure, FailureKind, Happened, Result, RunRecord, TaskEvent},
 };
 use std::{
     fs,
@@ -114,6 +114,13 @@ impl Store {
         ))
     }
 
+    /// The directory of a run whose id was given elsewhere, as a remote job's.
+    pub(crate) fn make_dir(&self, id: &str) -> Result<()> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Failure::invalid(format!("not a run id: `{id}`")));
+        }
+        private_dir(&self.dir(id))
+    }
     pub fn dir(&self, id: &str) -> PathBuf {
         self.root.join("runs").join(id)
     }
@@ -161,17 +168,19 @@ impl Store {
         }
     }
 
-    /// Newest first. An unreadable record is skipped, not fatal.
+    /// Newest first. An unreadable record is skipped, not fatal. Ids of remote
+    /// jobs are of another kind, so the order is by creation.
     pub fn list(&self) -> Result<Vec<RunRecord>> {
-        let mut ids: Vec<_> = fs::read_dir(self.root.join("runs"))?
-            .filter_map(|e| e.ok()?.file_name().into_string().ok())
-            .collect();
-        ids.sort_unstable_by(|a, b| b.cmp(a));
-        Ok(ids.iter().filter_map(|id| self.load(id).ok()).collect())
+        let ids = fs::read_dir(self.root.join("runs"))?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok());
+        let mut runs: Vec<_> = ids.filter_map(|id| self.load(&id).ok()).collect();
+        runs.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        Ok(runs)
     }
 
-    /// Appends to a run's event log and advances `seq` past what it wrote. Only
-    /// the process that owns the run appends, or the one that recovers it.
+    /// Appends to a run's event log and advances `seq` past what it wrote, and
+    /// past what the log already holds: a remote job's record is written by every
+    /// process that looks at it, so the log is locked while it is read and grown.
     pub fn log(&self, id: &str, seq: &mut u64, what: Vec<Happened>) -> Result<()> {
         if what.is_empty() {
             return Ok(());
@@ -182,17 +191,22 @@ impl Store {
             .create(true)
             .mode(0o600)
             .open(dir.join("events.jsonl"))?;
+        file.lock()?;
         let mut size = file.metadata()?.len();
         let mut text = String::new();
         let mut sync = false;
+        let mut tail = Vec::new();
+        let mut end = fs::File::open(dir.join("events.jsonl"))?;
+        end.seek(SeekFrom::Start(size.saturating_sub(4096)))?;
+        end.read_to_end(&mut tail)?;
+        let tail = String::from_utf8_lossy(&tail);
+        let last = tail
+            .lines()
+            .rev()
+            .find_map(|l| serde_json::from_str::<TaskEvent>(l).ok());
+        *seq = (*seq).max(last.map_or(0, |e| e.seq));
         // A line that a crash cut short ends here, so the next one stays whole.
-        let mut last = [0];
-        if size > 0 {
-            let mut end = fs::File::open(dir.join("events.jsonl"))?;
-            end.seek(SeekFrom::Start(size - 1))?;
-            end.read_exact(&mut last)?;
-        }
-        if size > 0 && last[0] != b'\n' {
+        if !tail.is_empty() && !tail.ends_with('\n') {
             text.push('\n');
         }
         for what in what {
@@ -250,10 +264,11 @@ impl Store {
         self.dir(id).join("cancel").exists()
     }
 
-    /// Live runs whose owner is gone.
+    /// Live runs whose owner died. A remote job has no owner here: it runs there.
     pub fn orphans(&self) -> Result<Vec<RunRecord>> {
         let mut runs = self.list()?;
-        runs.retain(|r| r.status.is_live() && !r.owner.as_ref().is_some_and(process::is_alive));
+        runs.retain(|r| r.status.is_live() && r.action != Action::Remote);
+        runs.retain(|r| !r.owner.as_ref().is_some_and(process::is_alive));
         Ok(runs)
     }
 
@@ -357,7 +372,8 @@ impl Store {
     /// that cannot be removed must not stop anything else.
     pub fn prune(&self, keep: usize) {
         let mut runs = self.list().unwrap_or_default();
-        runs.retain(|r| !r.status.is_live());
+        // Remote jobs keep to a count of their own.
+        runs.retain(|r| !r.status.is_live() && r.action != Action::Remote);
         // The records count in seconds, in which many short runs can end.
         runs.sort_by_cached_key(|r| {
             let saved = fs::metadata(self.dir(&r.id).join("run.json"));

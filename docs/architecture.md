@@ -107,7 +107,8 @@ is not. The record's `seq` is that of its last entry, so a reader
 of `agent.list` sees when there is more and asks `agent.events` only then. Past
 256 KB activity and instructions are left out after a `truncated` entry; status
 and recovery have 64 KB more. Only the core that owns a run writes to its log,
-or the one that recovers it.
+or the one that recovers it; a command on another computer is the exception below,
+so the log is locked while an entry is added.
 
 Each instruction (`agent.steer`) is kept on its run with how far it got:
 `queued` for a run that has not started, then `in_prompt` once its worker started
@@ -342,6 +343,14 @@ What they do for you is in [machines.md](machines.md). `remote.rs` runs one scri
 through your `ssh`; there is no daemon and nothing to install on the other side. Each
 connection starts with words behind a random mark, so a login banner cannot pass for an
 answer, and each ends with a word that says how. Without that word nothing is concluded.
+Such a command is a run with the action `remote`, whose `cwd` names the project: `run.json` keeps what was last
+learned there under `remote`, and its log each change of status. Every process that
+looks writes it, and a later look can take an end back, as when Slurm requeues a job.
+No process here owns it, so no core takes it for the work of one that died; neither
+`agent.cancel` nor an instruction reaches it, only `attach --stop` by the user. The
+records an older version kept in `remote/<id>.json` are taken over under the same id:
+the run is written first, the old file is renamed to `.json.migrated` once the run
+reads back, and a later prune removes it.
 A run is a directory there, made by whoever comes first: the start, or the first look for it, which then marks it as never
 started. So a start that arrives late cannot run twice. The command has a process group of its own and writes
 output and exit code to files; `on` follows those files.
@@ -354,9 +363,10 @@ look per machine (`cache.rs`).
 ## State
 
 `~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `events.jsonl`
-(appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay. `cache/` holds
-the last answers of GitHub, of clusters and of provider logins, `remote/` a record of each command started
-elsewhere (the last 200; none that still runs is dropped), `machines/` how the last
+(appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay, and
+apart from them the last 200 commands started elsewhere (none that still runs is dropped). `cache/` holds
+the last answers of GitHub, of clusters and of provider logins, `remote/` what a start or fetch
+there keeps meanwhile, `machines/` how the last
 connection to each went, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data; V1
 files are never read.
