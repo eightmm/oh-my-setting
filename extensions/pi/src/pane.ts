@@ -116,6 +116,12 @@ export function tmuxColour(ansi: string | undefined): string | undefined {
 	return basic ? `colour${Number(basic[2]) + (basic[1] === "9" || basic[1] === "10" ? 8 : 0)}` : undefined;
 }
 
+/**
+ * The pane asks for the mouse and does nothing with it: the wheel over it would otherwise
+ * put tmux in copy mode there, which stops the pane until the user leaves it.
+ */
+const MOUSE = "\x1b[?1000h\x1b[?1006h";
+
 const quoted = (word: string) => `'${word.replaceAll("'", "'\\''")}'`;
 
 export class Pane {
@@ -225,6 +231,8 @@ export class Pane {
 		const set = (...args: string[]) => tmux(...args).catch(() => "");
 		const option = (scope: string, name: string, value: string) => set("set-option", scope, "-t", this.id, name, value);
 		const pi = process.env.TMUX_PANE ?? "";
+		// Also for a pane kept over /reload from a version that did not ask.
+		this.socket?.write(MOUSE);
 		await Promise.all([
 			pi && set("set-hook", "-t", pi, "after-select-pane", `if -F "#{==:#{pane_id},${this.id}}" "select-pane -t ${pi}"`),
 			option("-w", "pane-border-lines", "heavy"),
@@ -244,9 +252,7 @@ export class Pane {
 		socket.on("close", () => {
 			if (this.socket === socket) this.close(true);
 		});
-		// It asks for the mouse and does nothing with it: the wheel over it would otherwise
-		// put tmux in copy mode there, which stops the pane until the user leaves it.
-		socket.write("\x1b[?1000h\x1b[?1006h");
+		socket.write(MOUSE);
 		let text = "";
 		socket.setEncoding("utf8").on("data", (piece: string) => {
 			text = (text + piece).slice(-64);

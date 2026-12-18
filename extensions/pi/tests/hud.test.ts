@@ -302,10 +302,16 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	const tall = column(view, theme, 38, 200, now).join("\n");
 	assert.doesNotMatch(tall, /shows the rest/);
 	assert.match(tall, /^ now\n needs you · [^]*\n main · 한글 · 명령어 · 12s\n goal [^]*\n agents · 6 running · 4 failed\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n limits\n /);
-	// Not more than eight agents, the rest counted; without a request or runs "now" says only that nothing runs.
-	const twelve = column({ ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) }, theme, 38, 200, now).join("\n");
-	assert.equal(twelve.match(/● /g)?.length, 8);
-	assert.match(twelve, /\n \+4 more · \/oms agents\n/);
+	// As many agents as there are rows for, the rest counted with where to see them; without a request or runs "now" says only that nothing runs.
+	const many = { ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) };
+	const twelve = column(many, theme, 38, 200, now).join("\n");
+	assert.equal(twelve.match(/● /g)?.length, 12);
+	assert.doesNotMatch(twelve, /more/);
+	const cut = column(many, theme, 38, 16, now).join("\n");
+	assert.ok((cut.match(/● /g)?.length ?? 0) < 12);
+	assert.match(cut, /\/oms (agents|shows the rest)$/m, "what is cut says where to see it");
+	const now12 = band(many, theme, 140, 16, now).join("\n");
+	assert.match(now12, /\+\d+ more · \/oms agents/);
 	// Pi's own agent leads, without its model, which Pi's footer shows; an agent shows the model that answered, else the one chosen.
 	const runs = [
 		run(1, { provider: "claude", model: "opus", served_model: "claude-opus-5-5", action: "review" }),

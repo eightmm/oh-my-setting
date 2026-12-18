@@ -419,7 +419,8 @@ function nowRows(view: View, theme: Paint, inner: number, now: number, room = Nu
 	out.push(fit(mainRow(view, theme, now)));
 	if (view.objective) out.push(fit(`${theme.fg("dim", "goal")} ${goal(view.objective)}`));
 	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
-	const rows = [...view.runs.slice(0, 8).map((run) => agent(run, theme, now, inner)), ...afar.slice(0, 8).map((work) => away(work, machines, theme, now))];
+	// As many as the pane has rows for; a pane is never as high as this.
+	const rows = [...view.runs.slice(0, 50).map((run) => agent(run, theme, now, inner)), ...afar.slice(0, 50).map((work) => away(work, machines, theme, now))];
 	if (!rows.length) return out;
 	const total = view.runs.length + afar.length;
 	// The title and one row at least; the rest is counted where it finds no room.
