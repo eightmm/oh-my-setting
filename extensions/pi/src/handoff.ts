@@ -2,7 +2,7 @@
 // writes the brief itself, OMS adds the facts it knows, and Pi keeps both
 // sessions. Pi lets only commands replace a session, so the tool stores the
 // brief and the `/oms handoff` command takes it when the agent has settled.
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
@@ -100,11 +100,11 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 		return [`Directory: ${ctx.cwd}`, `Repository: ${repo}`, `Files not committed: ${files}`].map(format.clean);
 	}
 
-	pi.registerTool({
+	const tool = defineTool({
 		name: "oms_handoff",
 		label: "OMS handoff",
 		description:
-			"Go on in a new session from your brief, on this or another model; fresh=false only switches the model. " +
+			"Go on in a new session from your brief, on this or another model; fresh=false only switches the model of this session. " +
 			"Only when the user asked or agreed; propose it when the context is nearly full. " +
 			"The brief must stand alone; OMS adds Git state and running agents. Call it last and alone.",
 		parameters: Type.Object({
@@ -138,7 +138,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 				}
 				if (!(await pi.setModel(model))) throw new Error(`${name(model)} has no login.`);
 				ctx.ui.notify(`This session goes on with ${name(model)}.`, "info");
-				return { content: [{ type: "text", text: `${name(model)} goes on from here. Next: ${params.next}` }], details: {} };
+				return { content: [{ type: "text", text: `${name(model)} goes on from here. Next: ${params.next}` }], details: { state: "switched", model: name(model) } };
 			}
 			const brief = [
 				"Go on with this work. An earlier session handed it over with this brief; its conversation is not here. Do what the user asked; a proposal needs their yes first.",
@@ -154,11 +154,12 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			settledOnce = spoke = false;
 			return {
 				content: [{ type: "text", text: `The new session with ${name(model)} starts when this turn ends. Stop here.` }],
-				details: {},
+				details: { state: "waiting for the turn to end", model: name(model) },
 				terminate: true,
 			};
 		},
 	});
+	pi.registerTool({ ...tool, exposure: "deferred" });
 
 	// Pi starts queued steering and follow-ups in this session after the tool ended the turn.
 	pi.on("message_start", ({ message }) => {
@@ -172,6 +173,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 	});
 
 	return {
+		tool,
 		get waiting(): boolean {
 			return pending !== undefined;
 		},

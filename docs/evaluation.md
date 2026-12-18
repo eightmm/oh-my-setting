@@ -99,6 +99,29 @@ tool text was not tried on a model after the cut. A test now fails if it grows p
 (about 95 tokens more by estimate), and 5,273 with its `machines` view and the handoff's
 `proposed` part.
 
+Later on 2026-12-18 the tools were regrouped ([the model's tools](architecture.md#the-models-tools)):
+`oms_agents` took over `oms_delegate`, `oms_result` and `oms_cancel`; `oms_changes`,
+`oms_handoff` and the new `oms_machines` (the `machines` and `clusters` views of
+`oms_status`) wait for Pi's `tool_search`, which OMS switches on and which costs about
+140 tokens itself. `node tests/context.ts` in `extensions/pi` now measures this: it
+records the first request of the real Pi, with `tool_search` loaded, once without OMS
+and once with it, and counts characters/4. The same requests were also counted with
+tiktoken `o200k_base`, outside the repository:
+
+| What OMS adds | Characters | Tokens, characters/4 | Tokens, o200k |
+|---|---|---|---|
+| before | 5,617 | 1,404 | 1,286 |
+| after | 3,929 | 982 | 888 |
+
+Of the 888: rules in Pi's system prompt 167 (unchanged: the `oms_agents` and
+`oms_changes` rules went, one that names the tools `tool_search` loads came), `bash` 69,
+`oms_agents` 404, `oms_status` 107, `tool_search` 141. A tool that `tool_search` loads
+adds its declaration to later requests of that branch: `oms_changes` 183 tokens,
+`oms_handoff` 243, `oms_machines` 167. Without `tool_search` (`pi -ne`) they are declared
+from the start: 1,102 tokens without machines, 1,270 with them. The test's limit is now 3,620
+characters of `oms_` tools, `tool_search` and their rules (3,601 measured); the regrouped
+text was not tried on a model.
+
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
 its report, of which OMS's frame is about 90 tokens; the worker gets about 90 tokens of
