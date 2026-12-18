@@ -13,15 +13,19 @@ export interface NotifySettings {
 	via: "auto" | "terminal" | "notify-send";
 }
 
-/** One thing the user may want to know; `key` tells it once, also after /new or /reload. */
+/**
+ * One thing the user may want to know; `key` tells it once within one Pi process, also
+ * after /new or /reload. `title` and `text` leave Pi, to a lock screen or a notice history:
+ * they say only what happened, never a task, command, summary or error.
+ */
 export interface Event {
 	key: string;
 	title: string;
 	text: string;
 	/** The run it is about: one the Hub shows is not told again. */
 	run?: string;
-	/** Also told in Pi, for what Pi does not show by itself. */
-	inPi?: "info" | "warning";
+	/** The whole of it, told in Pi too, for what Pi does not show by itself. */
+	pi?: { text: string; level: "info" | "warning" };
 }
 
 export interface NotifyHost {
@@ -41,6 +45,8 @@ export interface NotifyHost {
 export const LONG_SECONDS = 30;
 /** Notices this close together are one: a batch ends once. */
 export const TOGETHER_MS = 1500;
+/** How long tmux lets a notice of Pi's pane through: it reads Pi's output well within this. */
+export const PASSING_MS = 200;
 const KEEP = 500;
 
 export class Notifier {
@@ -48,7 +54,9 @@ export class Notifier {
 	private readonly told: Set<string>;
 	private queued: Event[] = [];
 	private timer: NodeJS.Timeout | undefined;
-	private passing = false;
+	/** One notice at a time: tmux lets each through on its own. */
+	private sending: Promise<void> = Promise.resolve();
+	private closed = false;
 
 	constructor(host: NotifyHost, told: Set<string>) {
 		this.host = host;
@@ -56,7 +64,7 @@ export class Notifier {
 	}
 
 	notify(event: Event): void {
-		if (this.told.has(event.key)) return;
+		if (this.closed || this.told.has(event.key)) return;
 		this.told.add(event.key);
 		// The oldest go first; a key is needed only while its event can come again.
 		for (const old of this.told) {
@@ -64,9 +72,9 @@ export class Notifier {
 			this.told.delete(old);
 		}
 		if (event.run && this.host.watching(event.run)) return;
-		if (event.inPi) this.host.pi(event.text, event.inPi);
+		if (event.pi) this.host.pi(event.pi.text, event.pi.level);
 		this.queued.push(event);
-		this.timer ??= setTimeout(() => void this.send(), TOGETHER_MS);
+		this.timer ??= setTimeout(() => void this.flush(), TOGETHER_MS);
 		this.timer.unref();
 	}
 
@@ -74,31 +82,44 @@ export class Notifier {
 	ended(run: Run): void {
 		if (run.status === "cancelled") return;
 		const who = format.who(run);
+		// Away from Pi a run is its kind and its agent, never what it was asked or said.
+		const agent = run.action === "job" ? "background command" : run.action === "remote" ? "remote job" : [run.provider ?? "unassigned", run.model].filter(Boolean).join(" ");
 		if (run.error?.kind === "auth_required") {
 			const text = `${who} needs a login: ${format.clean(run.error.message)}`;
-			return this.notify({ key: `${run.id}:login`, title: "OMS: a login is needed", text, run: run.id, inPi: "warning" });
+			const pi = { text, level: "warning" as const };
+			return this.notify({ key: `${run.id}:login`, title: "OMS: a login is needed", text: `${agent} needs a login; see Pi (run ${run.id}).`, run: run.id, pi });
 		}
 		if (run.status === "succeeded" && run.patch && !run.verdict) {
-			const files = run.changed_files.length;
-			const text = `${who} changed ${files} file${files === 1 ? "" : "s"}; its patch waits for your decision in /oms agents.`;
-			return this.notify({ key: `${run.id}:patch`, title: "OMS: a patch waits for you", text, run: run.id, inPi: "info" });
+			const files = `${run.changed_files.length} file${run.changed_files.length === 1 ? "" : "s"}`;
+			const pi = { text: `${who} changed ${files}; its patch waits for your decision in /oms agents.`, level: "info" as const };
+			const text = `${agent} changed ${files} (run ${run.id}); decide in /oms agents.`;
+			return this.notify({ key: `${run.id}:patch`, title: "OMS: a patch waits for you", text, run: run.id, pi });
 		}
-		if (format.seconds(run) < LONG_SECONDS) return;
-		const what = run.action === "job" ? "Command" : `${run.action} by`;
-		const said = run.error ? `${run.error.kind}: ${run.error.message}` : run.summary;
-		const first = format.clean(said).split("\n", 1)[0] ?? "";
-		this.notify({ key: `${run.id}:end`, title: `OMS: ${what} ${who} ${run.status.replace("_", " ")}`, text: first, run: run.id });
+		const secs = format.seconds(run);
+		if (secs < LONG_SECONDS) return;
+		const what = run.action === "job" || run.action === "remote" ? agent : `${run.action} by ${agent}`;
+		const took = secs < 120 ? `${secs}s` : format.rough(secs);
+		this.notify({ key: `${run.id}:end`, title: `OMS: ${what} ${run.status.replace("_", " ")}`, text: `after ${took} (run ${run.id})`, run: run.id });
 	}
 
 	/** Sends what waits now, while the session that sends it is still there. */
 	flush(): Promise<void> {
 		clearTimeout(this.timer);
-		return this.send();
-	}
-
-	private async send(): Promise<void> {
 		this.timer = undefined;
 		const all = this.queued.splice(0);
+		this.sending = this.sending.then(() => this.send(all)).catch(() => {});
+		return this.sending;
+	}
+
+	/** The session ends: nothing more is told, and nothing waits to be. */
+	close(): void {
+		this.closed = true;
+		clearTimeout(this.timer);
+		this.timer = undefined;
+		this.queued = [];
+	}
+
+	private async send(all: Event[]): Promise<void> {
 		if (!all.length) return;
 		const settings = await this.host.settings();
 		if (!settings.desktop || (await this.host.focused())) return;
@@ -106,15 +127,38 @@ export class Notifier {
 		const title = all.length === 1 && one ? one.title : `OMS: ${all.length} updates`;
 		const text = all.length === 1 && one ? one.text : all.map((e) => e.title.replace(/^OMS: /, "")).join("; ");
 		const via = settings.via === "auto" ? (local() && which("notify-send") ? "notify-send" : "terminal") : settings.via;
-		if (via === "notify-send") return this.host.run("notify-send", ["--app-name=OMS", "--", plain(title, 80), plain(text, 300)]);
-		if (!this.host.write) return;
-		// Inside tmux an escape reaches the terminal only wrapped, and where the pane lets it through.
+		// The body of a notice may be markup to the notice daemon.
+		const markup = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+		if (via === "notify-send") return this.host.run("notify-send", ["--app-name=OMS", "--", plain(title, 80), markup(plain(text, 300))]);
+		const write = this.host.write;
+		if (!write) return;
 		const where = inTmux();
-		if (where === "ours" && !this.passing) {
-			this.passing = true;
-			await tmux("set-option", "-p", "-t", process.env.TMUX_PANE ?? "", "allow-passthrough", "on").catch(() => {});
-		}
-		this.host.write(osc(title, text, where !== undefined));
+		if (where !== "ours") return write(osc(title, text, where !== undefined));
+		await passing(process.env.TMUX_PANE ?? "", () => write(osc(title, text, true)));
+	}
+}
+
+/**
+ * Inside tmux an escape reaches the terminal only wrapped, and where the pane lets it
+ * through. On OMS's own server a pane that does not is let through for this notice only:
+ * while it is, whatever runs in the pane could reach the terminal too, so it is turned back
+ * off after `PASSING_MS`. One the user let through stays as it was. Nothing is written
+ * when tmux does not answer.
+ */
+export async function passing(pane: string, write: () => void, ask = tmux, ms = PASSING_MS): Promise<void> {
+	const now = await ask("display", "-p", "-t", pane, "#{allow-passthrough}").catch(() => undefined);
+	if (now === undefined) return;
+	if (now !== "off") return write();
+	try {
+		await ask("set-option", "-p", "-t", pane, "allow-passthrough", "on");
+	} catch {
+		return;
+	}
+	try {
+		write();
+		await new Promise((resolve) => setTimeout(resolve, ms));
+	} finally {
+		await ask("set-option", "-pu", "-t", pane, "allow-passthrough").catch(() => {});
 	}
 }
 
@@ -152,17 +196,17 @@ function which(program: string): boolean {
  * client on its session has the terminal's focus. Only with `focus-events` on does tmux
  * learn that; otherwise nobody knows, and a notice goes out.
  */
-export async function focused(): Promise<boolean> {
+export async function focused(ask = tmux): Promise<boolean> {
 	const pane = process.env.TMUX_PANE;
 	if (!process.env.TMUX || !pane) return false;
 	try {
 		const [events, here] = await Promise.all([
-			tmux("show-options", "-gv", "focus-events"),
-			tmux("display", "-p", "-t", pane, "#{session_id} #{pane_active}#{window_active}"),
+			ask("show-options", "-gv", "focus-events"),
+			ask("display", "-p", "-t", pane, "#{session_id} #{pane_active}#{window_active}"),
 		]);
 		const [session = "", shown] = here.split(" ");
 		if (events !== "on" || shown !== "11") return false;
-		const clients = await tmux("list-clients", "-t", session, "-F", "#{client_flags}");
+		const clients = await ask("list-clients", "-t", session, "-F", "#{client_flags}");
 		return clients.split("\n").some((flags) => flags.split(",").includes("focused"));
 	} catch {
 		return false;

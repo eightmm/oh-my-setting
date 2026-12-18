@@ -118,8 +118,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	/** An end or a pause the user did not ask for: Pi shows it, but the user may not look. */
 	const tell = (g: Goal | null | undefined) => {
 		if (!g || g.state === "active") return;
-		const why = g.state === "met" ? (g.checks.at(-1)?.said ?? "") : `${g.reason ?? ""}${g.until ? `; it goes on at ${format.clock(g.until)}` : ""}`;
-		const text = `${format.flat(g.objective).slice(0, 100)}${why ? ` (${why})` : ""}`;
+		// Away from Pi: how it stands, not what it is about or what failed.
+		const text = `after ${g.turns} turn${g.turns === 1 ? "" : "s"}${g.until ? `; it goes on at ${format.clock(g.until)}` : ""}`;
 		host.tell({ key: `goal:${session()}:${g.started_at}:${g.state}:${g.turns}:${g.reason}`, title: `OMS: goal ${g.state}`, text });
 	};
 	let questions = 0;
@@ -327,7 +327,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					host.tell({
 						key: `goal:${session()}:ask:${Date.now()}:${++questions}`,
 						title: "OMS: a goal waits for your approval",
-						text: `Run its commands for "${format.flat(objective).slice(0, 100)}"? Answer in Pi; this notice answers nothing.`,
+						text: "Answer in Pi; this notice answers nothing.",
 					});
 					if (!(await ctx.ui.confirm("Run these commands for the goal?", shown, { signal }))) {
 						throw new Error(`The user did not approve the goal's commands: ${nobody}. Do not ask for them again on your own.`);

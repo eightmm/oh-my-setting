@@ -138,11 +138,11 @@ export default function oms(pi: ExtensionAPI): void {
 		session: () => context?.sessionManager.getSessionId(),
 		minutes: () => core.approval(),
 		withdraw: (session, account) => void core.call("agent.withdraw", { session, account }).catch(() => {}),
-		asking: (account) =>
+		asking: () =>
 			notifier.notify({
 				key: `paid:${process.pid}:${++asked}`,
 				title: "OMS: a paid run waits for your answer",
-				text: `Pay for an agent on ${account}? Answer in Pi; this notice answers nothing.`,
+				text: "Answer in Pi; this notice answers nothing.",
 			}),
 	});
 	pi.on("input", (event) => {
@@ -776,7 +776,8 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	pi.on("session_shutdown", async (event) => {
 		// Who quits is at Pi; after /new or /reload a notice still due goes out now.
-		if (event.reason !== "quit") await notifier.flush().catch(() => {});
+		if (event.reason !== "quit") await notifier.flush();
+		notifier.close();
 		context = undefined;
 		goal.leave();
 		hud.stop(event.reason !== "quit");

@@ -387,11 +387,17 @@ are also told in Pi, which shows them nowhere else; the rest already reach Pi th
 model or a dialog. With `[notify] desktop = true` the same goes to the desktop: by
 `notify-send` where the computer has a display of its own and no SSH between, otherwise as a
 terminal escape (OSC 777 for foot, rxvt and VTE terminals, OSC 9 for the others), written
-only in Pi's interactive mode. Inside tmux the escape is wrapped, and tmux lets it through only
-where `allow-passthrough` is on: OMS turns that on for Pi's pane in its own server, and leaves
-the user's own tmux as it is. Each event is told once, also when a run's end comes again to
-the next session; ends within 1.5 s are one notice, and one still due when the session ends
-by /new or /reload goes out then. Nothing is told about a run the Hub shows,
+only in Pi's interactive mode. What leaves Pi may show on a lock screen and stay in a notice
+history, so it says only the kind of event, the agent's provider and model or "background
+command", how it ended, how long it took and the run's id: never a task, command, summary or
+error, which Pi's own notice keeps. Inside tmux the escape is wrapped, and tmux lets it through
+only where `allow-passthrough` is on. In its own server OMS turns that on for Pi's pane alone,
+for 200 ms around each notice, since while it is on whatever runs in the pane can reach the
+terminal too; a pane the user let through stays as it is, and so does the user's own tmux.
+Each event is told once within one Pi process, also when a run's end comes again to the
+next session; ends within 1.5 s are one notice. When the session ends by /new or /reload a
+notice still due goes out at once; then the session's notifier is closed, and nothing waits
+or goes out after it. Nothing is told about a run the Hub shows,
 and nothing goes to the desktop while tmux knows the user looks at Pi: Pi's pane is the one
 shown and a client of its session has the terminal's focus, which tmux learns only with
 `focus-events` on. Pi takes the terminal's own focus reports for itself, so outside tmux

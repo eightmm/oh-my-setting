@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { above, area, due, inTmux, mouseBack, mouseOn, Pane, place, SHRINK_MS, tmuxColour } from "../src/pane.ts";
+import { passing } from "../src/notify.ts";
 import { binary, until } from "./rig.ts";
 
 const BESIDE = { at: "beside", size: 38 } as const;
@@ -380,4 +381,20 @@ test("a pane without a place for its socket says so, and one closed early opens 
 		pane.close(false);
 		assert.deepEqual([pane.gone, ended], [true, [false]]);
 	});
+});
+
+test("a notice is let through Pi's pane alone, only while it is written", { skip: !hasTmux && "no tmux here" }, async () => {
+	await inside(async (tmux, pane) => {
+		const other = tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", pane, "sleep 600");
+		const seen = (target: string) => tmux("display", "-p", "-t", target, "#{allow-passthrough}");
+		let during: string[] = [];
+		await passing(pane, () => (during = [seen(pane), seen(other)]));
+		assert.deepEqual(during, ["on", "off"]);
+		assert.equal(seen(pane), "off");
+		assert.equal(tmux("show-options", "-p", "-t", pane, "-v", "allow-passthrough"), "", "the pane's own setting is gone again");
+		// One the user turned on stays on.
+		tmux("set-option", "-p", "-t", pane, "allow-passthrough", "all");
+		await passing(pane, () => {});
+		assert.equal(seen(pane), "all");
+	}, "oms-v2");
 });
