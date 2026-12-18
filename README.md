@@ -92,16 +92,17 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Continue in a new session", "continue with another model": it writes a short
   brief and takes its running agents along. What it only proposed waits for your yes
   there too. `/resume` goes back.
-- "Fix it until the tests pass", "improve this for the next 12 hours", "keep at it until
-  CI is green": Pi sets itself a goal and works on it turn after turn. After each turn OMS
+"- "Fix it until the tests pass", "keep at it until CI is green": Pi sets itself a goal, tells you, shows it in the HUD and works on it
+  turn after turn. It needs something to check it by. After each turn OMS
   checks it, by a command's exit code, the checks of your commit on GitHub, or criteria
   ticked with evidence, and goes on with a message you see. A model's word alone does not
-  count as done. It stops at its limits (20 turns unless you say otherwise, a time, tokens,
-  how many agents at once), after 3 turns without a tool call, or when the check keeps
-  failing the same way, and then says what is left. "Pause the goal" or "stop it" does that, as do
-  `g` and `e` in the Agent Hub. It survives `/reload` and a handoff.
-- "Go on when the usage limit resets": a goal paused by a used-up plan, and a queued agent run
-  that meets one, resume at its reset (`waiting for reset 14:05`) if that is known and
+  count as done. It stops at its limits (20 turns unless you say otherwise, at most 50; a
+  time, tokens, how many agents at once), after 3 turns without a tool call, or when the
+  check keeps failing the same way, and then says what is left. Escape pauses it; `g`
+  pauses or resumes it and `e` ends it in the Agent Hub; "drop the goal" clears it. It
+  survives `/reload` and a handoff.
+- "Go on when the usage limit resets": a goal paused by a used-up plan, and an agent run
+  that meets one, even when it is asked for, resume at its reset (`waiting for reset 14:05`) if that is known and
   within 24 hours, and are routed and billed anew.
 
 Long builds and tests can run in the background: Pi's own `bash` gets a parameter
@@ -113,8 +114,9 @@ leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
 
 The model decides when help is worth it; nothing is planned, reviewed or
 delegated automatically. A delegate that edits can be given a command to verify its
-patch in its copy ("have Codex port it and check it with cargo test"): a patch whose
-command failed is marked so and not offered, though you can still apply it in the Agent Hub.
+patch in its copy ("have Codex port it and check it with cargo test"). That command
+runs code the worker wrote, so it waits for the OMS sandbox: until then the run says
+it did not run and returns its patch as usual.
 
 What you need to know stays in view: uncommitted work, the checks of your commit, what is **left** of each
 plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
@@ -139,7 +141,7 @@ oms-v2 run "Is this locking scheme sound?"          # ask
 oms-v2 run --action review "Check the retry logic"  # gets the uncommitted diff
 oms-v2 run --action review --base main "Ready to merge?"  # all changes since main
 oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
-oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # marks the patch
+oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # needs the OMS sandbox
 oms-v2 run --dry-run --action review x              # who would run, and why
 oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms-v2 agents | watch | result ID [--patch] | cancel ID

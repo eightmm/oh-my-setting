@@ -101,7 +101,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		session.send({ id: "1", type: "prompt", message: "my jobs?" });
 		await session.until(/"type":"agent_end"/);
 		assert.match(requests[3].messages[0].content, /, oms_machines by "machines" \(/);
-		// Its word finds oms_goal alone, not the handoff whose brief has a goal.
+		// Its word finds oms_goal alone; "goal" would load the handoff too, whose brief has a goal.
 		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_goal", "oms_machines", "oms_status"]);
 	} finally {
 		await session.stop();
@@ -113,10 +113,10 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 test("in the real Pi a goal the model starts goes on by itself until its criteria are ticked", async () => {
 	const r = rig();
 	const goal = (args: object): Call => ["oms_goal", args];
-	const tick = (item: number): Call => goal({ action: "update", item, evidence: `part ${item} done` });
+	const tick = (item: number): Call => goal({ action: "tick", item, evidence: `part ${item} done` });
 	const turns: Record<number, Call[]> = {
 		1: [["tool_search", { query: "persistent" }]],
-		2: [goal({ action: "start", objective: "two parts", criteria: ["part one", "part two"] })],
+		2: [goal({ action: "set", objective: "two parts", criteria: ["part one", "part two"] })],
 		4: [tick(1), tick(2)],
 	};
 	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? `turn ${turn}`);

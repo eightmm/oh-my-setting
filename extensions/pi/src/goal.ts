@@ -1,7 +1,8 @@
 // A goal of the session: work that goes on across turns until it is met. The main
-// model starts it with `oms_goal` when the user asks for such work; the core keeps it
+// model sets it with `oms_goal` when the user asks for such work; the core keeps it
 // and applies the limits. When a turn has settled this side checks it and goes on with
-// a message the user sees. The user stops it in words or in the Agent Hub.
+// a message the user sees. The user pauses, resumes or ends it in the Agent Hub, and
+// Escape pauses it; the model clears it when the user says so.
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
@@ -24,7 +25,7 @@ export interface GoalHost {
 const LIMIT = /usage limit|rate.?limit|quota|too many requests|allowance|(?<![0-9])429(?![0-9])/i;
 const AGAIN = /try again in ~?(\d+) ?min/i;
 const NAME = "oms_goal";
-const ACTIONS = ["start", "update", "pause", "resume", "stop", "status"] as const;
+const ACTIONS = ["set", "update", "tick", "clear", "status"] as const;
 
 /** The goal in a few words for the HUD: what it is, how far, how it stands. */
 export function describe(goal: Goal, note?: string): string {
@@ -34,7 +35,7 @@ export function describe(goal: Goal, note?: string): string {
 	return `${what.length > 60 ? `${what.slice(0, 59)}…` : what} · turn ${goal.turns}/${goal.max_turns} · ${state}`;
 }
 
-/** All of it, for the model and the user: also its final report. */
+/** All of it, for the model and the user. */
 export function report(goal: Goal): string {
 	const how = goal.check ? `check: ${goal.check} exits 0` : goal.ci ? "check: the checks of the commit here pass on GitHub" : "";
 	const items = goal.items.map((item, at) => {
@@ -59,7 +60,6 @@ export function report(goal: Goal): string {
 		`${goal.state}${until}${why} · ${limits.filter(Boolean).join(" · ")}`,
 		last ? `last check: ${last.said}` : "",
 		goal.progress ? `progress: ${goal.progress}` : "",
-		goal.report ? `report: ${goal.report}` : "",
 	];
 	return format.clean(lines.filter(Boolean).join("\n"));
 }
@@ -106,7 +106,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		const parts = [
 			`continue toward: ${g.objective}. Turn ${g.turns + 1} of at most ${g.max_turns}.`,
 			left.length ? `Criteria left: ${left.join("; ")}; tick each with oms_goal and its evidence.` : "",
-			g.stop_when ? `Stop it with oms_goal and report if: ${g.stop_when}.` : "",
+			g.stop_when ? `If ${g.stop_when}: tell the user what was done and what is left, and clear it with oms_goal.` : "",
 			g.idle > 0 ? `${g.idle} continuation${g.idle > 1 ? "s" : ""} in a row called no tool; at 3 the goal stops.` : "",
 			g.same > 0 ? `The check failed the same way ${g.same + 1} times in a row: try another approach; at 6 the goal stops.` : "",
 		];
@@ -228,9 +228,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		label: "OMS goal",
 		description:
 			"A persistent goal: OMS keeps you working on it across turns, checking it after each, until it is met or a limit stops it. " +
-			'Only when the user asks for many-turn work with a checkable end ("fix until the tests pass", "improve it for 12 hours", ' +
-			'"go on after the usage limit resets"), never for an ordinary request. Met needs evidence: a passing check, or every criterion ticked with evidence. ' +
-			"Pause or stop it when the user says so.",
+			'Set one only when the user asks for many-turn work with a checkable end ("fix until the tests pass", "go on after the usage limit resets"), ' +
+			"never for an ordinary request. Met needs evidence: a passing check, or every criterion ticked with evidence. " +
+			"update: progress, or go on after its plan has reset. clear: when the user drops it. The user pauses or ends it in the Agent Hub.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof ACTIONS)[number]>({ type: "string", enum: ACTIONS }),
 			objective: Type.Optional(Type.String()),
@@ -244,12 +244,12 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			item: Type.Optional(Type.Number()),
 			evidence: Type.Optional(Type.String()),
 			run: Type.Optional(Type.String({ description: "Id of a run that proves it" })),
-			note: Type.Optional(Type.String({ description: "Progress; on stop, the report" })),
+			note: Type.Optional(Type.String({ description: "Progress" })),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {
 			context = ctx;
 			const { action, objective, check, criteria, stop_when, turns, hours, tokens, workers, item, evidence, run, note: words } = params;
-			if (action === "start") {
+			if (action === "set") {
 				if (!objective) throw new Error("Give the objective.");
 				// It runs after every turn as a background command would, so only where those run.
 				const bash = pi.getAllTools().find((tool) => tool.name === "bash");
@@ -259,23 +259,28 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 				}
 				const checked = check?.trim().toLowerCase() === "ci" ? { ci: true } : check ? { check } : {};
 				const limits = { ...(turns ? { turns } : {}), ...(hours ? { hours } : {}), ...(tokens ? { tokens } : {}), ...(workers ? { workers } : {}) };
-				await update({ op: "start", cwd: ctx.cwd, objective, ...checked, ...(criteria?.length ? { criteria } : {}), ...(stop_when ? { stop_when } : {}), ...limits });
+				const { goal: g } = await update({ op: "start", cwd: ctx.cwd, objective, ...checked, ...(criteria?.length ? { criteria } : {}), ...(stop_when ? { stop_when } : {}), ...limits });
+				if (g) ctx.ui.notify(`Goal set: ${describe(g)}. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it.`, "info");
 			} else if (action === "update") {
-				if (item === undefined && !words) throw new Error("Give note (progress), or item with evidence.");
-				if (item !== undefined && !evidence) throw new Error("Give the evidence: what shows that it is done.");
-				await update({ op: "update", ...(words ? { progress: words } : {}), ...(item !== undefined ? { item, evidence, ...(run ? { run } : {}) } : {}) });
-			} else if (action === "pause") {
-				await pause(words ?? "the user asked");
-			} else if (action === "resume" || action === "stop") {
-				await update(action === "stop" ? { op: "stop", reason: "stopped on request", ...(words ? { report: words } : {}) } : { op: "resume" });
-				arm();
+				if (goal?.state !== "paused" && !words) throw new Error("Give note: the progress.");
+				if (goal?.state === "paused") {
+					await update({ op: "resume", model: true });
+					arm();
+				}
+				if (words) await update({ op: "update", progress: words });
+			} else if (action === "tick") {
+				if (item === undefined || !evidence) throw new Error("Give item and the evidence: what shows that it is done.");
+				await update({ op: "update", item, evidence, ...(run ? { run } : {}), ...(words ? { progress: words } : {}) });
+			} else if (action === "clear") {
+				await update({ op: "clear" });
+				return { content: [{ type: "text", text: "The goal is cleared." }], details: {} };
 			} else show((await core.call("goal.get", { session: session() })).goal, note);
 			if (!goal) throw new Error("This session has no goal.");
 			const next =
 				goal.state === "active"
 					? "OMS checks it when this turn has ended and continues if it is not met."
 					: goal.state === "paused"
-						? "It waits; resume goes on."
+						? "It waits: for its plan's reset, or for the user in the Agent Hub."
 						: "It has ended.";
 			return { content: [{ type: "text", text: `${report(goal)}\n${next}` }], details: {} };
 		},
@@ -326,7 +331,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		/** The agent has settled: go on toward the goal, if it is safe to. */
 		async settled(ctx: ExtensionContext, aborted: boolean): Promise<void> {
 			context = ctx;
-			// An ended goal stays for the user's next request, which may resume it, and goes after it.
+			// An ended goal stays until the user's next request has ended, so the Hub can still resume it.
 			if ((goal?.state === "met" || goal?.state === "stopped") && !continued) return void (await update({ op: "clear" }).catch(() => show(undefined)));
 			if (goal?.state !== "active") return;
 			const mine = turn;

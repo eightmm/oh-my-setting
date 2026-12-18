@@ -46,6 +46,8 @@ const MAX_ADDED: usize = 32;
 const LOOKS: usize = 16;
 /// The longest a refused run, or a paused goal, waits for its plan to reset.
 pub const PARK_LIMIT: i64 = 24 * 3600;
+/// Why a write run's `verify` command does not run yet.
+pub const NO_SANDBOX: &str = "needs the OMS sandbox (bubblewrap ≥0.5); not available here";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -218,7 +220,7 @@ impl Manager {
                 let base = self.store.base(&run.id);
                 let kept = match base.filter(|_| !self.store.is_collected(&run.id)) {
                     Some(base) => {
-                        self.keep_change(&mut run, Checkout::reopen(&copy, base), None)
+                        self.keep_change(&mut run, Checkout::reopen(&copy, base))
                             .await
                     }
                     // No worker ran in it yet, or its change is already kept.
@@ -533,6 +535,23 @@ impl Manager {
         at
     }
 
+    /// When a used-up plan that refused `req` resets, if within [`PARK_LIMIT`] of
+    /// `since`; None for any other refusal, or one that adds why to its message.
+    async fn resumes(&self, req: &RunRequest, refused: &mut Failure, since: i64) -> Option<i64> {
+        if refused.kind != FailureKind::QuotaExhausted {
+            return None;
+        }
+        let at = self.reset(req).await?;
+        if at - since > PARK_LIMIT {
+            let hours = PARK_LIMIT / 3600;
+            refused.message.push_str(&format!(
+                "; that is after the {hours} h that OMS waits for a reset"
+            ));
+            return None;
+        }
+        Some(at)
+    }
+
     /// Holds a queued run that a used-up plan refused until that plan resets, within
     /// [`PARK_LIMIT`] of its first refusal. Ok(true): try again; Ok(false): end it with
     /// the refusal; Err: it was cancelled meanwhile.
@@ -544,20 +563,10 @@ impl Manager {
         first: &mut Option<i64>,
         cancelled: &mut watch::Receiver<bool>,
     ) -> std::result::Result<bool, ()> {
-        if refused.kind != FailureKind::QuotaExhausted {
-            return Ok(false);
-        }
-        let Some(at) = self.reset(req).await else {
+        let since = *first.get_or_insert_with(crate::now);
+        let Some(at) = self.resumes(req, refused, since).await else {
             return Ok(false);
         };
-        let since = *first.get_or_insert_with(crate::now);
-        if at - since > PARK_LIMIT {
-            let hours = PARK_LIMIT / 3600;
-            refused.message.push_str(&format!(
-                "; that is after the {hours} h that OMS waits for a reset"
-            ));
-            return Ok(false);
-        }
         let activity = "waiting for reset".to_string();
         let parked = self.update(id, |run| {
             run.activity = Some(activity.clone());
@@ -695,7 +704,13 @@ impl Manager {
         if let Some(twin) = twin(&lock(&self.live)) {
             return Ok(twin);
         }
-        self.route(&req).await?;
+        // Only plans that are used up keep it from starting: then it waits in the queue
+        // for their reset, as a queued run would. A refusal that offers to pay is told.
+        if let Err(mut e) = self.route(&req).await
+            && (e.paid.is_some() || self.resumes(&req, &mut e, crate::now()).await.is_none())
+        {
+            return Err(e);
+        }
         let (cancel, cancelled) = watch::channel(false);
         let (finished, done) = watch::channel(false);
         let run = {
@@ -1282,23 +1297,6 @@ impl Manager {
             .req
             .timeout_secs
             .unwrap_or(self.cfg.limits.timeout_secs);
-        // Worker-written code: it gets what the worker had, and the copy.
-        let verify = call
-            .req
-            .verify
-            .as_ref()
-            .zip(checkout.as_ref())
-            .map(|(cmd, copy)| Spec {
-                program: "/bin/sh".into(),
-                args: vec!["-c".into(), cmd.into()],
-                env: env.clone(),
-                merged: true,
-                cwd: copy.cwd.clone(),
-                stdin: Vec::new(),
-                hold_stdin: false,
-                timeout: Duration::from_secs(limit.clamp(1, 7 * 24 * 3600)),
-            });
-        let stop = cancelled.clone();
         let spec = Spec {
             program: call.program.into(),
             args: command.args,
@@ -1383,11 +1381,15 @@ impl Manager {
         }
         run.child = None;
         describe(&mut run, &text);
-        let verify = verify.filter(|_| outcome.is_ok()).map(|spec| (spec, stop));
         let kept = match checkout {
-            Some(copy) => self.keep_change(&mut run, copy, verify).await,
+            Some(copy) => self.keep_change(&mut run, copy).await,
             None => Ok(()),
         };
+        // Worker-written code runs only inside the sandbox, which this core lacks.
+        if call.req.verify.is_some() {
+            run.route
+                .push(format!("verify did not run: it {NO_SANDBOX}"));
+        }
         run.route.retain(|note| !note.starts_with("overlap: "));
         run.route.extend(self.overlaps(&run, true).await);
         self.update(call.id, |live| *live = run);
@@ -1397,14 +1399,9 @@ impl Manager {
         kept.and(outcome)
     }
 
-    /// Stores what a write worker changed, finished or not, then runs `verify` in its
-    /// copy and drops it. A copy whose changes cannot be read stays where it is.
-    async fn keep_change(
-        &self,
-        run: &mut RunRecord,
-        copy: Checkout,
-        verify: Option<(Spec, watch::Receiver<bool>)>,
-    ) -> Result<()> {
+    /// Stores what a write worker changed, finished or not, then drops its copy.
+    /// A copy whose changes cannot be read stays where it is.
+    async fn keep_change(&self, run: &mut RunRecord, copy: Checkout) -> Result<()> {
         let patch = self.store.patch(&run.id);
         let change = copy.change(&patch).await.map_err(|e| {
             let at = copy.path.display();
@@ -1418,20 +1415,13 @@ impl Manager {
             run.patch = Some(patch.display().to_string());
         }
         // What a verifier writes is a by-product, but work must not vanish.
-        let done = run.action == Action::Verify || change.left_out.is_empty();
-        if done {
-            // A core that dies while it removes the copy leaves half of it. Marked before
-            // `verify`, too, so that nothing it builds can come into the patch.
+        if run.action == Action::Verify || change.left_out.is_empty() {
+            // A core that dies while it removes the copy leaves half of it.
             self.store.collected(run)?;
+            copy.remove().await;
         } else {
             run.left_out = change.left_out;
             run.kept = Some(copy.path.display().to_string());
-        }
-        if let Some((spec, stop)) = verify {
-            run.verified = Some(verified(spec, stop).await);
-        }
-        if done {
-            copy.remove().await;
         }
         Ok(())
     }
@@ -2019,46 +2009,6 @@ static FINDING: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PLACE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\w./+-]*\w\.\w+:\d+").expect("static pattern"));
-
-/// Runs the `verify` command of a write run in its copy, as a background command
-/// would run but with the worker's environment. What it prints comes from code the
-/// worker wrote, so only its redacted end is kept.
-async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verified {
-    const TAIL: usize = 2000;
-    let command = spec
-        .args
-        .last()
-        .map_or(String::new(), |c| c.to_string_lossy().into());
-    let limit = spec.timeout.as_secs();
-    let mut out = String::new();
-    let exit = process::run(
-        spec,
-        stop,
-        |_| {},
-        |line| {
-            out.push_str(line);
-            out.push('\n');
-            if out.len() > 16 * TAIL {
-                out = scrub::tail(&out, TAIL).to_string();
-            }
-            true
-        },
-    )
-    .await;
-    let (exit_code, note) = match exit.map(|e| e.end) {
-        Ok(End::Exited(code)) => (Some(code), None),
-        Ok(End::TimedOut) => (None, Some(format!("stopped after {limit} s"))),
-        Ok(_) => (None, Some("cancelled".to_string())),
-        Err(e) => (None, Some(e.to_string())),
-    };
-    out.extend(note.map(|n| format!("[{n}]")));
-    Verified {
-        command: scrub::redact(&command).into_owned(),
-        passed: exit_code == Some(0),
-        exit_code,
-        tail: scrub::redact(scrub::tail(out.trim_end(), TAIL)).into_owned(),
-    }
-}
 
 /// Derives the short fields from the report. The full text stays available.
 fn describe(run: &mut RunRecord, text: &str) {

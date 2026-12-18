@@ -161,7 +161,7 @@ pub fn plan(
             },
             [] => Failure::invalid("no provider is configured in `order`"),
             many => Failure::new(
-                many[0].reason.kind,
+                spent_or_first(many),
                 many.iter()
                     .map(|e| format!("{} ({})", e.provider, e.reason))
                     .collect::<Vec<_>>()
@@ -171,6 +171,21 @@ pub fn plan(
     }
     choices.truncate(1 + cfg.limits.max_fallbacks);
     Ok(Plan { choices, excluded })
+}
+
+/// Used up, when every account that is here and logged in is; a run waits for that.
+/// Otherwise the first reason that is not a used-up plan.
+fn spent_or_first(many: &[Excluded]) -> FailureKind {
+    use FailureKind::{AuthRequired, NotInstalled, QuotaExhausted};
+    let kinds = || many.iter().map(|e| e.reason.kind);
+    let spent = kinds().any(|k| k == QuotaExhausted)
+        && kinds().all(|k| matches!(k, QuotaExhausted | NotInstalled | AuthRequired));
+    match spent {
+        true => QuotaExhausted,
+        false => kinds()
+            .find(|k| *k != QuotaExhausted)
+            .unwrap_or(many[0].reason.kind),
+    }
 }
 
 fn candidate(
@@ -541,6 +556,22 @@ mod tests {
             kinds,
             [FailureKind::QuotaExhausted, FailureKind::NotInstalled]
         );
+        // With none left, used up is the reason if the others are only missing, in
+        // any order; anything else outranks it.
+        s[2].program = None;
+        assert_eq!(
+            go(&want(Action::Ask), &s).unwrap_err().kind,
+            FailureKind::QuotaExhausted
+        );
+        s.swap(0, 1);
+        assert_eq!(
+            go(&want(Action::Ask), &s).unwrap_err().kind,
+            FailureKind::QuotaExhausted
+        );
+        s[2].program = Some("agy".into());
+        s[2].billing = Billing::Metered;
+        let error = go(&want(Action::Ask), &s).unwrap_err();
+        assert!(error.message.contains("agy (") && error.kind != FailureKind::QuotaExhausted);
 
         let mut cfg = Config::default();
         cfg.billing.on_quota_exhausted = OnExhausted::Stop;

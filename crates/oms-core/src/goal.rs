@@ -12,9 +12,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Turns when none are named, and when only a duration is.
+/// Turns when none are named, and the most a goal gets.
 pub const TURNS: u32 = 20;
-const LONG_TURNS: u32 = 1000;
+const MAX_TURNS: u32 = 50;
 /// Continuations in a row without a tool call that stop a goal.
 const IDLE: u32 = 3;
 /// Checks in a row that failed the same way and stop a goal.
@@ -81,7 +81,6 @@ pub struct Goal {
     /// The last checks, oldest first.
     pub checks: Vec<Check>,
     pub progress: Option<String>,
-    pub report: Option<String>,
     pub started_at: i64,
 }
 
@@ -111,11 +110,15 @@ pub enum Op {
         until: Option<i64>,
         main_provider: Option<String>,
     },
-    Resume,
-    /// Ends it, not met, with the model's report.
+    /// `model`: the model asks, which only a plan's reset that has passed allows;
+    /// other pauses are the user's to end.
+    Resume {
+        #[serde(default)]
+        model: bool,
+    },
+    /// Ends it, not met.
     Stop {
         reason: String,
-        report: Option<String>,
     },
     Clear,
     /// A handoff: the goal goes on in the session `to`.
@@ -217,7 +220,7 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
         } => {
             if found.as_ref().is_some_and(|g| g.state == State::Active) {
                 return Err(Failure::invalid(
-                    "a goal is active already; stop it first if the user wants another",
+                    "a goal is active already; clear it first if the user wants another",
                 ));
             }
             let check = check.map(|c| text("check", &c)).transpose()?;
@@ -235,16 +238,16 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
+            if check.is_none() && !ci && items.is_empty() {
+                return Err(Failure::invalid(
+                    "a goal needs a check: a command, ci, or criteria to tick with evidence",
+                ));
+            }
             let deadline = match hours {
                 Some(h) if h > 0.0 && h <= 168.0 => Some(crate::now() + (h * 3600.0) as i64),
                 Some(_) => return Err(Failure::invalid("hours must be above 0, at most 168")),
                 None => None,
             };
-            let max_turns = turns.unwrap_or(if deadline.is_some() {
-                LONG_TURNS
-            } else {
-                TURNS
-            });
             Some(Goal {
                 objective: text("objective", &objective)?,
                 check,
@@ -256,7 +259,7 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
                 reason: None,
                 until: None,
                 turns: 0,
-                max_turns: max_turns.clamp(1, LONG_TURNS),
+                max_turns: turns.unwrap_or(TURNS).clamp(1, MAX_TURNS),
                 tokens: 0,
                 max_tokens: tokens.filter(|t| *t > 0),
                 deadline,
@@ -266,7 +269,6 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
                 signature: String::new(),
                 checks: Vec::new(),
                 progress: None,
-                report: None,
                 started_at: crate::now(),
             })
         }
@@ -307,26 +309,34 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
             goal.reason = Some(reason);
             Some(goal)
         }
-        Op::Resume => {
+        Op::Resume { model } => {
             let mut goal = found.ok_or_else(none)?;
+            let reset =
+                goal.state == State::Paused && goal.until.is_some_and(|at| at <= crate::now());
+            if model && !reset {
+                return Err(Failure::invalid(match goal.until {
+                    Some(_) if goal.state == State::Paused => {
+                        "it goes on by itself when its plan resets"
+                    }
+                    _ => "only the user resumes this goal, in the Agent Hub (/oms)",
+                }));
+            }
             if goal.state == State::Met {
                 return Err(Failure::invalid("this goal was met; start a new one"));
             }
             if goal.state == State::Stopped {
                 // Another budget, as for a new goal; a deadline that passed stays.
                 (goal.turns, goal.tokens, goal.idle, goal.same) = (0, 0, 0, 0);
-                goal.report = None;
             }
             (goal.state, goal.reason, goal.until) = (State::Active, None, None);
             Some(goal)
         }
-        Op::Stop { reason, report } => {
+        Op::Stop { reason } => {
             let mut goal = found.ok_or_else(none)?;
             if goal.state != State::Met {
                 goal.state = State::Stopped;
                 goal.reason = Some(text("reason", &reason)?);
             }
-            goal.report = report.map(|r| text("report", &r)).transpose()?;
             Some(goal)
         }
         Op::Clear => None,
@@ -502,7 +512,6 @@ mod tests {
             signature: String::new(),
             checks: Vec::new(),
             progress: None,
-            report: None,
             started_at: 0,
         }
     }

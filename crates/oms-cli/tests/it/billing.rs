@@ -89,6 +89,20 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
     let run = rig.json(&["run", "FAKE=quota@codex"]);
     assert_eq!(run["run"]["error"]["kind"], "quota_exhausted");
     assert_eq!(rig.model_calls().len(), 4);
+    // One that resets soon holds the run until then, and the CLI says so.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let soon = now.unwrap().as_secs() + 2;
+    rig.put(
+        "codex.limits",
+        &limits(100, false).replace("4102444800", &soon.to_string()),
+    );
+    let out = rig.cli(&["run", "--provider", "codex", "u"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && said.contains("waits for its plan to reset in "),
+        "{out:?}"
+    );
+    assert_eq!(rig.model_calls().len(), 5);
 }
 
 #[test]
@@ -119,6 +133,15 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
             .contains("after the 24 h"),
         "{late}"
     );
+    // So does a new request, at once.
+    let refused = c.try_run("look", json!({"provider": "codex"})).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("after the 24 h"),
+        "{refused}"
+    );
     // Within it the run waits, takes no place meanwhile, and the plan is read again.
     fs::remove_file(rig.home.join("open")).unwrap();
     rig.put("codex.limits", &limits(10, now + 3600));
@@ -126,7 +149,11 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
     let next = c.run("and then?", json!({"continue_run": first}));
     let dropped = c.run("and else?", json!({"continue_run": first}));
     crate::rig::eventually("the second one is up", || rig.model_calls().len() == 2);
-    let soon = now + 3;
+    let clock = || {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        at.unwrap().as_secs()
+    };
+    let soon = clock() + 4;
     rig.put("codex.limits", &limits(100, soon));
     rig.put("open", "");
     let parked = c.until(|n| n["params"]["id"] == next && !n["params"]["resume_at"].is_null());
@@ -139,19 +166,16 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
     );
     // One that waits can be cancelled.
     c.until(|n| n["params"]["id"] == dropped && !n["params"]["resume_at"].is_null());
+    // A new request waits too, instead of failing at once.
+    let fresh = c.run("look later", json!({"provider": "codex"}));
+    c.until(|n| n["params"]["id"] == fresh && !n["params"]["resume_at"].is_null());
     c.call("agent.cancel", json!({"id": dropped})).unwrap();
     let gone = c.wait(&dropped);
     assert_eq!(
         (&gone["status"], &gone["resume_at"]),
         (&json!("cancelled"), &Value::Null)
     );
-    assert!(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            < soon
-    );
+    assert!(clock() < soon);
     assert_eq!(
         c.finish("meanwhile", json!({"provider": "claude"}))["status"],
         "succeeded"
@@ -167,12 +191,24 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
         (&paused["goal"]["state"], &paused["goal"]["until"]),
         (&json!("paused"), &json!(soon))
     );
+    let resume = json!({"session": "s1", "op": "resume", "model": true});
+    let early = c.call("goal.update", resume.clone()).unwrap_err();
+    assert!(
+        early["message"]
+            .as_str()
+            .unwrap()
+            .contains("goes on by itself")
+    );
     let run = c.wait(&next);
     assert_eq!(
         (&run["status"], &run["provider"], &run["resume_at"]),
         (&json!("succeeded"), &json!("codex"), &Value::Null)
     );
-    assert_eq!(rig.model_calls().len(), 4);
+    assert_eq!(c.wait(&fresh)["status"], "succeeded");
+    assert_eq!(rig.model_calls().len(), 5);
+    // Once the plan has reset, the model may go on with it.
+    let resumed = c.call("goal.update", resume).unwrap();
+    assert_eq!(resumed["goal"]["state"], "active");
     // A reset that is not known, or too far, leaves the goal to the user.
     let pause = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "main_provider": "anthropic/claude-9"});
     let paused = c.call("goal.update", pause).unwrap();

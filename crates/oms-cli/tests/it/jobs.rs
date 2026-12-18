@@ -151,6 +151,10 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let tick = |item: u32, run: &Value| json!({"session": "s1", "op": "update", "item": item, "evidence": "ran it", "run": run["id"]});
     let refused = c.call("goal.update", tick(1, &Value::Null)).unwrap_err();
     assert!(message(refused).contains("has no goal"));
+    // Nothing to check it by: no goal.
+    let vague = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "better"});
+    let refused = c.call("goal.update", vague).unwrap_err();
+    assert!(message(refused).contains("a goal needs a check"));
     let criteria = json!(["port it", "tests pass"]);
     let start = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "port it", "criteria": criteria, "turns": 5, "workers": 1});
     let started = c.call("goal.update", start.clone()).unwrap();
@@ -218,8 +222,9 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
         .unwrap_err();
     assert!(message(resumed).contains("start a new one"));
     // A check that fails the same way again and again is counted; the model can stop it.
-    let start = json!({"session": "s2", "op": "start", "cwd": cwd, "objective": "green", "check": "cargo test"});
-    c.call("goal.update", start).unwrap();
+    let start = json!({"session": "s2", "op": "start", "cwd": cwd, "objective": "green", "check": "cargo test", "turns": 99});
+    let started = c.call("goal.update", start).unwrap();
+    assert_eq!(started["goal"]["max_turns"], 50);
     for same in 0..3 {
         let settle = json!({"session": "s2", "op": "settle", "tools": 1, "tokens": 0, "said": "cargo test: exit 101", "signature": "a"});
         let after = c.call("goal.update", settle).unwrap();
@@ -230,12 +235,16 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
         checks[2]["said"], "cargo test: exit 101",
         "the runtime keeps what each check said"
     );
-    let stop = json!({"session": "s2", "op": "stop", "reason": "the user asked", "report": "3 of 5 fixed"});
+    let stop = json!({"session": "s2", "op": "stop", "reason": "the user asked"});
     let stopped = c.call("goal.update", stop).unwrap()["goal"].take();
     assert_eq!(
-        (&stopped["state"], &stopped["report"]),
-        (&json!("stopped"), &json!("3 of 5 fixed"))
+        (&stopped["state"], &stopped["reason"]),
+        (&json!("stopped"), &json!("the user asked"))
     );
+    // What the user or a rule ended, only the user resumes.
+    let resume = json!({"session": "s2", "op": "resume", "model": true});
+    let refused = c.call("goal.update", resume).unwrap_err();
+    assert!(message(refused).contains("only the user resumes"));
     c.call("goal.update", json!({"session": "s2", "op": "clear"}))
         .unwrap();
     assert_eq!(get(&mut c, "s2"), Value::Null);

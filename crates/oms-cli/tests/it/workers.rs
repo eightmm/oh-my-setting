@@ -447,30 +447,27 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
 
 #[test]
 fn parallel_writers_return_separate_patches_and_touch_nothing() {
-    let mut rig = Rig::new();
-    rig.env.push(("OPENAI_API_KEY".into(), "do-not-use".into()));
+    let rig = Rig::new();
     fs::write(rig.repo.join("dirty.txt"), "mine\n").unwrap();
     let before = rig.git(&["status", "--porcelain"]);
     let mut c = rig.serve();
-    let write = |p: &str, verify: &str| json!({"provider": p, "mode": "write", "action": "delegate", "verify": verify});
-    // Each checks its own copy, which gets what it builds but not the patch.
-    let check = "grep -q changed a.txt && test -z \"${OPENAI_API_KEY-}\" && pwd >\"$HOME/checked\" && echo built >built.txt";
-    let a = c.run("FAKE=edit", write("codex", check));
-    let b = c.run("FAKE=edit", write("claude", "echo it broke; exit 3"));
+    let write = |p: &str| json!({"provider": p, "mode": "write", "action": "delegate"});
+    // Its verify command would run worker-written code, so only inside the sandbox.
+    let mut checked = write("codex");
+    checked["verify"] = json!("touch \"$HOME/ran\"");
+    let a = c.run("FAKE=edit", checked);
+    let b = c.run("FAKE=edit", write("claude"));
     let (a, b) = (c.wait(&a), c.wait(&b));
     assert_eq!(a["changed_files"], json!(["M\ta.txt", "A\tmade-by-codex"]));
     assert_eq!(b["changed_files"], json!(["M\ta.txt", "A\tmade-by-claude"]));
     assert_eq!(
-        (&a["status"], &a["verified"]["passed"]),
-        (&json!("succeeded"), &json!(true))
+        (&a["status"], &a["verified"]),
+        (&json!("succeeded"), &Value::Null)
     );
-    assert_ne!(rig.read("checked").trim(), rig.repo.display().to_string());
-    let failed = &b["verified"];
-    assert_eq!(
-        (&b["status"], &failed["passed"], &failed["exit_code"]),
-        (&json!("succeeded"), &json!(false), &json!(3))
-    );
-    assert_eq!(failed["tail"], "it broke");
+    let said = a["route"].as_array().unwrap().iter().any(|n| {
+        n == "verify did not run: it needs the OMS sandbox (bubblewrap ≥0.5); not available here"
+    });
+    assert!(said && !rig.home.join("ran").exists(), "{a}");
     let refused = c.try_run("x", json!({"verify": "true"})).unwrap_err();
     assert!(
         refused["message"]

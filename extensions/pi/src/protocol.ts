@@ -101,7 +101,6 @@ export interface Goal {
 	same: number;
 	checks: { at: number; said: string; passed: boolean }[];
 	progress: string | null;
-	report: string | null;
 	started_at: number;
 }
 
@@ -120,8 +119,9 @@ export type GoalOp =
 			workers?: number;
 	  }
 	| { op: "pause"; reason: string; limit?: boolean; until?: number; main_provider?: string }
-	| { op: "resume" | "clear" }
-	| { op: "stop"; reason: string; report?: string }
+	| { op: "resume"; model?: boolean }
+	| { op: "clear" }
+	| { op: "stop"; reason: string }
 	| { op: "move"; to: string }
 	| { op: "update"; progress?: string; item?: number; evidence?: string; run?: string }
 	| { op: "settle"; tools: number; tokens: number; continued: boolean; met: boolean; said: string; signature: string };

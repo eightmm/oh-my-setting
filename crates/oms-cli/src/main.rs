@@ -792,8 +792,20 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
     };
     let id = started.run.id;
     eprintln!("run {id}");
+    // A used-up plan holds it until its reset, which can be hours away.
+    let waits = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if let Some(at) = manager.get(&id).ok().and_then(|r| r.resume_at) {
+                let left = billing::span(at - oms_core::now());
+                eprintln!("run {id} waits for its plan to reset in {left}; Ctrl-C cancels it");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
     let run = tokio::select! {
         run = manager.wait(&id) => run?,
+        () = waits => unreachable!("it never ends"),
         () = stop_signal() => {
             manager.shutdown().await;
             manager.get(&id)?
