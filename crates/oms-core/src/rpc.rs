@@ -565,8 +565,10 @@ impl Server {
             "memory.recall" => {
                 let p: Recall = parse(params)?;
                 let place = memory::Place::of(Path::new(&p.cwd)).await;
-                let mut found =
-                    memory::recall(&manager.store, &place, p.query.as_deref(), p.obsolete);
+                let store = manager.store.clone();
+                let query = p.query.clone();
+                let work = move || memory::recall(&store, &place, query.as_deref(), p.obsolete);
+                let mut found = blocking(work).await?;
                 let most = p.limit.unwrap_or(200);
                 let text = memory::lines(&found, most, NOTES);
                 found.truncate(most);
@@ -576,14 +578,18 @@ impl Server {
                 let mut params = params;
                 let cwd = params.as_object_mut().and_then(|p| p.remove("cwd"));
                 let cwd: String = parse(cwd.unwrap_or_default())?;
+                let note: memory::Save = parse(params)?;
                 let place = memory::Place::of(Path::new(&cwd)).await;
-                let (entry, known) = memory::save(&manager.store, &place, parse(params)?)?;
+                let store = manager.store.clone();
+                let (entry, known) = blocking(move || memory::save(&store, &place, note)).await?;
                 json!({"entry": entry, "known": known})
             }
             "memory.forget" => {
                 let p: Forget = parse(params)?;
                 let place = memory::Place::of(Path::new(&p.cwd)).await;
-                json!({"entry": memory::forget(&manager.store, &place, &p.id, p.delete)?})
+                let store = manager.store.clone();
+                let work = move || memory::forget(&store, &place, &p.id, p.delete);
+                json!({"entry": blocking(work).await?})
             }
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
@@ -615,4 +621,13 @@ fn error(code: i32, message: &str, data: Option<Value>) -> Value {
         body["data"] = data;
     }
     json!({"error": body})
+}
+
+/// Work that waits on files or locks, off the async workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?
 }

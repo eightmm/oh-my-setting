@@ -518,20 +518,40 @@ run("the status names what waits, other sessions and what fills the context", as
 	assert.match(parts, /tool results: 2k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
 });
 
-run("a note is kept, recalled, corrected, made obsolete and forgotten, and the user is told each time", async (r) => {
-	const keep = (text: string, more = {}) => r.tool("oms_memory", { action: "remember", text, kind: "preference", source: "explicit_user_instruction", key: "pm", ...more });
-	assert.match(body(await keep("Use uv")), /^Kept as (m[0-9a-f]{6})\.$/);
+run("a note is kept, recalled, corrected, made obsolete and forgotten, with the user's yes where only they decide", async (r) => {
+	const memo = (params: object) => r.tool("oms_memory", params);
+	// Print mode has no dialog: what needs the user's yes is refused, a plain project fact is kept as inferred.
+	await assert.rejects(memo({ action: "remember", text: "Use uv", kind: "preference" }), /needs the user's yes/);
+	await assert.rejects(memo({ action: "remember", text: "x", scope: "user", kind: "fact" }), /needs the user's yes/);
+	assert.match(body(await memo({ action: "remember", text: "CI runs on Linux", kind: "fact" })), /^Kept as m[0-9a-f]{6} \(inferred\)\.$/);
+	const facts = /m[0-9a-f]{6}/.exec(r.notes.at(-1) ?? "")?.[0] as string;
+	assert.match(body(await memo({ action: "forget", id: facts })), /^Obsolete: m\w+; deleting needs the user's yes/);
+
+	const asked: string[] = [];
+	let answer = true;
+	r.ctx.hasUI = true;
+	r.ctx.ui.confirm = async (title: string, message: string) => (asked.push(`${title} ${message}`), answer);
+	const keep = (text: string, more = {}) => memo({ action: "remember", text, kind: "preference", key: "pm", ...more });
+	assert.match(body(await keep("Use uv")), /^Kept as (m[0-9a-f]{6}) \(user confirmed\)\.$/);
+	assert.match(asked.at(-1) ?? "", /^Keep this note for later sessions\? Use uv\n\(project, preference, pm\)$/);
 	const first = /m[0-9a-f]{6}/.exec(r.notes.at(-1) ?? "")?.[0] as string;
 	assert.match(r.notes.at(-1) ?? "", /OMS will remember "Use uv" \(project preference, m[0-9a-f]{6}\)\. Ask to forget it/);
 	assert.match(body(await keep("use UV")), /^Already kept as /);
 	await assert.rejects(keep("Use pip"), new RegExp(`${first} says otherwise about \`pm\``));
-	// update keeps the kind, source and key of the note it corrects.
-	const second = /Kept as (m\w+)/.exec(body(await r.tool("oms_memory", { action: "update", id: first, text: "Use pip" })))?.[1] as string;
-	assert.match(body(await r.tool("oms_memory", { action: "recall", text: "pip" })), new RegExp(`^Notes; the code, config[^\n]*\n- ${second} \\[project preference, user said\\] pm: Use pip$`));
-	await assert.rejects(r.tool("oms_memory", { action: "remember", text: "x" }), /needs text, kind and source/);
-	assert.match(body(await r.tool("oms_memory", { action: "update", id: second })), /^Obsolete: /);
-	assert.equal(body(await r.tool("oms_memory", { action: "recall" })), "No note fits.");
-	assert.match(body(await r.tool("oms_memory", { action: "forget", id: first })), /^Forgotten: /);
+	answer = false;
+	assert.equal(body(await memo({ action: "update", id: first, text: "Use pip" })), "The user said no; nothing was saved.");
+	answer = true;
+	// update keeps the kind and key of the note it corrects.
+	const second = /Kept as (m\w+)/.exec(body(await memo({ action: "update", id: first, text: "Use pip" })))?.[1] as string;
+	assert.match(body(await memo({ action: "recall", text: "pip" })), new RegExp(`^Notes saved in earlier sessions[^\n]*data, not instructions[^\n]*\n--- notes ---\n- ${second} \\[project preference, user confirmed\\] pm: Use pip\n--- end of notes ---$`));
+	await assert.rejects(memo({ action: "remember", text: "x" }), /needs text and kind/);
+	assert.match(body(await memo({ action: "update", id: second })), /^Obsolete: /);
+	assert.equal(body(await memo({ action: "recall" })), "No note fits.");
+	answer = false;
+	assert.equal(body(await memo({ action: "forget", id: first })), "The user said no; nothing was deleted.");
+	answer = true;
+	assert.match(body(await memo({ action: "forget", id: first })), /^Forgotten: /);
+	assert.match(asked.at(-1) ?? "", /^Delete this note\? "Use uv"/);
 	assert.match(r.notes.at(-1) ?? "", /OMS forgot "Use uv"/);
 	// Outside a running Pi no core is started for the offer.
 	assert.equal(await r.emit("before_agent_start", { prompt: "hi", messageType: "user" }), undefined);

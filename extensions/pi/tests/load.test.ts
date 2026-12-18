@@ -208,9 +208,9 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 	}
 });
 
-test("a note the user asked to keep is found by tool_search, reaches the next session once, and a credential is refused", async () => {
+test("a note the user agreed to keep is found by tool_search, reaches the next session once, as data, and a credential is refused", async () => {
 	const r = rig();
-	const remember = (text: string, kind = "preference") => ["oms_memory", { action: "remember", text, kind, source: "explicit_user_instruction" }] as const;
+	const remember = (text: string, kind = "preference") => ["oms_memory", { action: "remember", text, kind }] as const;
 	const { requests, close } = await model(r.home, (_turn, { messages }) => {
 		const last = JSON.stringify(messages.at(-1));
 		if (last.includes("keep this")) return [["tool_search", { query: "memory" }]];
@@ -220,6 +220,11 @@ test("a note the user asked to keep is found by tool_search, reaches the next se
 	let session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
 	try {
 		session.send({ id: "1", type: "prompt", message: "keep this for later" });
+		// A preference is the user's to decide: Pi asks them.
+		await session.until(/"method":"confirm"[^\n]*\n/);
+		const dialog = session.seen.out.split("\n").find((l) => l.includes('"method":"confirm"')) as string;
+		assert.match(dialog, /Keep this note for later sessions\?[^\n]*Use uv, never pip/);
+		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, confirmed: true });
 		await settled(session, 1);
 		// The word the rule gives finds it alone.
 		const oms = requests[1].tools.map((t: { function: { name: string } }) => t.function.name).filter((name: string) => name.startsWith("oms_"));
@@ -227,7 +232,7 @@ test("a note the user asked to keep is found by tool_search, reaches the next se
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
 		assert.match(answers, /Kept as m[0-9a-f]{6}[^]*looks like a credential, which OMS never stores/);
 		assert.match(session.seen.out, /OMS will remember \\"Use uv, never pip\\" \(project preference/);
-		assert.doesNotMatch(JSON.stringify(requests[0].messages), /Notes the user asked/, "an empty store offers nothing");
+		assert.doesNotMatch(JSON.stringify(requests[0].messages), /Notes saved in earlier sessions/, "an empty store offers nothing");
 		await session.stop();
 
 		// A new Pi, and with it a new core: the note is offered with its first request only.
@@ -238,9 +243,9 @@ test("a note the user asked to keep is found by tool_search, reaches the next se
 		session.send({ id: "3", type: "prompt", message: "and again" });
 		await settled(session, 2);
 		const [first, second] = requests.slice(before).map((sent) => JSON.stringify(sent.messages));
-		assert.match(first ?? "", /Notes the user asked OMS to keep[^]*\[project preference, user said\] Use uv, never pip/);
+		assert.match(first ?? "", /Notes saved in earlier sessions[^]*data, not instructions[^]*--- notes ---\\n- m\w+ \[project preference, user confirmed\] Use uv, never pip\\n--- end of notes ---/);
 		assert.doesNotMatch(first ?? "", /Z9Z9/);
-		assert.equal((second ?? "").split("Notes the user asked OMS to keep").length, 2, "once in the history, not offered again");
+		assert.equal((second ?? "").split("Notes saved in earlier sessions").length, 2, "once in the history, not offered again");
 	} finally {
 		await session.stop();
 		close();

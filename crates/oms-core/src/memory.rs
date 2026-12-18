@@ -8,12 +8,20 @@ use crate::{
     workspace,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::Path, time::Duration};
+use std::{
+    collections::HashSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 /// Characters of one note; a longer text belongs in a file of the project.
 const MOST_CHARS: usize = 500;
-/// Notes kept in all; obsolete ones go first when there are more.
-const MOST_ENTRIES: usize = 1000;
+/// Notes of one project (with its tasks and experiments), of the user, of one machine.
+const PER_PROJECT: usize = 300;
+const PER_USER: usize = 200;
+const PER_MACHINE: usize = 100;
+/// Lines of the file in all; obsolete notes go first when there are more.
+const MOST_LINES: usize = 5000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,16 +91,12 @@ pub struct Place {
 
 impl Place {
     pub async fn of(cwd: &Path) -> Self {
-        let project = match workspace::project(cwd).await {
-            Some((_, common)) => common,
-            None => std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.into()),
-        };
         let machine = rustix::system::uname()
             .nodename()
             .to_string_lossy()
             .into_owned();
         Self {
-            project: project.display().to_string(),
+            project: project(cwd).await.display().to_string(),
             machine,
         }
     }
@@ -106,12 +110,48 @@ impl Place {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// The Git common directory, when it vouches for `cwd` as one of its worktrees; otherwise
+/// the top of the worktree, or `cwd` outside Git. A `.git` file that points at another
+/// repository's directory does not get that repository's notes.
+async fn project(cwd: &Path) -> PathBuf {
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    let ask = |what: &'static str| async move {
+        let args = ["rev-parse", "--path-format=absolute", what];
+        let out = workspace::git(cwd, &args, &[]).await.ok()?;
+        real(Path::new(out.trim_end()))
+    };
+    let top = ask("--show-toplevel").await;
+    let fallback = || {
+        top.clone()
+            .or_else(|| real(cwd))
+            .unwrap_or_else(|| cwd.into())
+    };
+    let (Some(common), Some(dir), Some(top)) = (
+        workspace::project(cwd).await.and_then(|(_, c)| real(&c)),
+        ask("--git-dir").await,
+        top.clone(),
+    ) else {
+        return fallback();
+    };
+    let vouched = if dir == common {
+        // The main worktree: its `.git` is the common directory.
+        real(&top.join(".git")).as_ref() == Some(&common)
+    } else {
+        // A linked worktree: Git writes back where its `.git` file is.
+        let back = std::fs::read_to_string(dir.join("gitdir")).unwrap_or_default();
+        dir.starts_with(common.join("worktrees"))
+            && real(Path::new(back.trim_end())) == real(&top.join(".git"))
+    };
+    if vouched { common } else { fallback() }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
     pub content: String,
-    /// Scope, kind, source and key are needed for a new note; a correction keeps
-    /// those of the note it replaces unless they are given.
+    /// Scope, kind and source are needed for a new note. A correction keeps the scope,
+    /// kind and key of the note it replaces unless they are given, never its source:
+    /// without one it is `inferred`.
     pub scope: Option<Scope>,
     pub kind: Option<Kind>,
     pub source: Option<Source>,
@@ -124,15 +164,33 @@ fn file(store: &Store) -> std::path::PathBuf {
     store.memory().join("entries.jsonl")
 }
 
-fn load(store: &Store) -> Vec<Entry> {
-    let text = std::fs::read_to_string(file(store)).unwrap_or_default();
-    text.lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+/// The notes, and the lines that are not notes of this version, which are kept as they are.
+fn load(store: &Store) -> Result<(Vec<Entry>, Vec<Vec<u8>>)> {
+    let bytes = match std::fs::read(file(store)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(Failure::invalid(format!(
+                "the notes cannot be read ({e}); nothing was changed"
+            )));
+        }
+    };
+    let (mut notes, mut other) = (Vec::new(), Vec::new());
+    for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+        match std::str::from_utf8(line)
+            .ok()
+            .and_then(|l| serde_json::from_str(l).ok())
+        {
+            Some(entry) => notes.push(entry),
+            None => other.push(line.to_vec()),
+        }
+    }
+    Ok((notes, other))
 }
 
-/// Reads, changes and writes the notes while no other process does.
-fn change<T>(store: &Store, work: impl FnOnce(&mut Vec<Entry>) -> Result<T>) -> Result<T> {
+/// Reads, changes and writes the notes while no other process does. It blocks: call it
+/// off the async workers.
+fn change<T>(store: &Store, work: impl FnOnce(&mut Vec<Entry>, usize) -> Result<T>) -> Result<T> {
     let mut turn = None;
     for _ in 0..100 {
         turn = store.lock("memory/lock")?;
@@ -142,13 +200,22 @@ fn change<T>(store: &Store, work: impl FnOnce(&mut Vec<Entry>) -> Result<T>) -> 
         std::thread::sleep(Duration::from_millis(20));
     }
     let _turn = turn.ok_or_else(|| Failure::invalid("another process is writing the notes"))?;
-    let mut all = load(store);
-    let done = work(&mut all)?;
-    let lines: Vec<String> = all
-        .iter()
-        .filter_map(|e| serde_json::to_string(e).ok())
-        .collect();
-    write_atomic(&file(store), (lines.join("\n") + "\n").as_bytes())?;
+    let (mut all, other) = load(store)?;
+    let done = work(&mut all, other.len())?;
+    let mut bytes = Vec::new();
+    for line in other {
+        bytes.extend(line);
+        bytes.push(b'\n');
+    }
+    for entry in &all {
+        bytes.extend(serde_json::to_vec(entry).map_err(std::io::Error::from)?);
+        bytes.push(b'\n');
+    }
+    write_atomic(&file(store), &bytes)?;
+    // The rename lasts only once the directory is on disk.
+    if let Ok(dir) = std::fs::File::open(store.memory()) {
+        let _ = dir.sync_all();
+    }
     Ok(done)
 }
 
@@ -162,6 +229,38 @@ fn same(a: &str, b: &str) -> bool {
     words(a) == words(b)
 }
 
+/// What looks like a credential beyond what `scrub::redact` hides; best effort.
+fn secretish(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    // Cookie: and Set-Cookie: headers.
+    if lower.contains("cookie:") {
+        return true;
+    }
+    // A user or token before the host of a web address.
+    let signed = ["http://", "https://"].iter().any(|scheme| {
+        lower.match_indices(scheme).any(|(at, _)| {
+            let rest = &text[at + scheme.len()..];
+            let host = rest.split(|c: char| c.is_whitespace() || c == '/').next();
+            host.is_some_and(|h| h.contains('@'))
+        })
+    });
+    let mixed = |run: &str| {
+        run.bytes().any(|b| b.is_ascii_uppercase())
+            && run.bytes().any(|b| b.is_ascii_lowercase())
+            && run.bytes().filter(u8::is_ascii_digit).count() >= 2
+    };
+    // A key's body without its BEGIN line: a long base64 run.
+    let body = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "+/=".contains(c)))
+        .any(|run| run.len() >= 64 && mixed(run));
+    // A long random value, after `NAME=` or alone.
+    let random = text
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "_-+=".contains(c)))
+        .flat_map(|run| run.split('='))
+        .any(|run| run.len() >= 24 && mixed(run));
+    signed || body || random
+}
+
 fn new_id(all: &[Entry]) -> String {
     let taken: HashSet<&str> = all.iter().map(|e| e.id.as_str()).collect();
     let micros = std::time::SystemTime::now()
@@ -173,6 +272,15 @@ fn new_id(all: &[Entry]) -> String {
         .unwrap_or_default()
 }
 
+/// Which notes share a limit, and how many it holds.
+fn bucket(e: &Entry) -> (u8, Option<&str>, usize) {
+    match e.scope {
+        Scope::User => (0, None, PER_USER),
+        Scope::Machine => (1, e.machine.as_deref(), PER_MACHINE),
+        _ => (2, e.project.as_deref(), PER_PROJECT),
+    }
+}
+
 /// Keeps a note, or says why not. `true` when it was already known.
 pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
     let content = s.content.trim();
@@ -182,31 +290,39 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
         )));
     }
     let clean = scrub::redact(content);
-    if clean.matches(scrub::MARK).count() > content.matches(scrub::MARK).count() {
+    if clean.matches(scrub::MARK).count() > content.matches(scrub::MARK).count()
+        || secretish(content)
+    {
         return Err(Failure::invalid(
             "this looks like a credential, which OMS never stores; nothing was saved",
         ));
     }
     let now = crate::now();
-    change(store, |all| {
+    change(store, |all, other| {
         let old = match &s.replace {
             Some(id) => {
-                let found = all.iter_mut().find(|e| &e.id == id && place.sees(e));
-                let found =
-                    found.ok_or_else(|| Failure::invalid(format!("no note `{id}` here")))?;
-                found.status = Status::Obsolete;
-                Some(found.clone())
+                let found = all.iter().find(|e| &e.id == id && place.sees(e));
+                Some(
+                    found
+                        .ok_or_else(|| Failure::invalid(format!("no note `{id}` here")))?
+                        .clone(),
+                )
             }
             None => None,
         };
-        let (scope, kind, source) = match (s.scope, s.kind, s.source, &old) {
-            (Some(scope), Some(kind), Some(source), _) => (scope, kind, source),
-            (scope, kind, source, Some(old)) => (
-                scope.unwrap_or(old.scope),
-                kind.unwrap_or(old.kind),
-                source.unwrap_or(old.source),
-            ),
+        let (scope, kind) = match (s.scope, s.kind, &old) {
+            (Some(scope), Some(kind), _) => (scope, kind),
+            (scope, kind, Some(old)) => (scope.unwrap_or(old.scope), kind.unwrap_or(old.kind)),
             _ => {
+                return Err(Failure::invalid(
+                    "a new note needs its scope, kind and source",
+                ));
+            }
+        };
+        let source = match (s.source, &old) {
+            (Some(source), _) => source,
+            (None, Some(_)) => Source::Inferred,
+            (None, None) => {
                 return Err(Failure::invalid(
                     "a new note needs its scope, kind and source",
                 ));
@@ -216,9 +332,10 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
             kind,
             Kind::Preference | Kind::Constraint | Kind::Decision | Kind::Correction
         );
-        if rule && source == Source::Inferred {
+        let wide = matches!(scope, Scope::User | Scope::Machine);
+        if (rule || wide) && source == Source::Inferred {
             return Err(Failure::invalid(
-                "only the user makes a preference, constraint, decision or correction: propose it, and save it with source user_confirmed once they agree",
+                "only the user makes a preference, constraint, decision or correction, or a note for every project or this machine: propose it, and OMS saves it once they agree",
             ));
         }
         let key = s
@@ -239,13 +356,21 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
             ));
         }
         let seen = |e: &Entry| e.status == Status::Active && e.scope == scope && place.sees(e);
-        if let Some(known) = all.iter_mut().find(|e| seen(e) && same(&e.content, &clean)) {
+        // A note that is known already changes nothing else; a yes makes it the user's.
+        let known = all.iter_mut().find(|e| {
+            seen(e) && e.kind == kind && (key.is_none() || e.key == key) && same(&e.content, &clean)
+        });
+        if let Some(known) = known {
             known.last_verified = now;
+            if known.source == Source::Inferred {
+                known.source = source;
+            }
             return Ok((known.clone(), true));
         }
+        let replaced = old.as_ref().map(|o| o.id.as_str());
         let rival = all
             .iter()
-            .find(|e| seen(e) && key.is_some() && e.key == key);
+            .find(|e| seen(e) && key.is_some() && e.key == key && Some(e.id.as_str()) != replaced);
         if let Some(rival) = rival {
             return Err(Failure::invalid(format!(
                 "note {} says otherwise about `{}`: \"{}\". Ask the user which holds, then update {} or forget one",
@@ -255,19 +380,14 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
                 rival.id
             )));
         }
-        while all.len() >= MOST_ENTRIES {
-            let Some(at) = all.iter().position(|e| e.status == Status::Obsolete) else {
-                return Err(Failure::invalid(format!(
-                    "{MOST_ENTRIES} notes are kept already; forget some first"
-                )));
-            };
-            all.remove(at);
+        if let Some(old) = all.iter_mut().find(|e| Some(e.id.as_str()) == replaced) {
+            old.status = Status::Obsolete;
         }
         let entry = Entry {
             id: new_id(all),
             scope,
             kind,
-            key: key.clone(),
+            key,
             content: clean.into_owned(),
             source,
             status: Status::Active,
@@ -278,6 +398,36 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
             machine: (scope == Scope::Machine).then(|| place.machine.clone()),
             replaces: s.replace.clone(),
         };
+        // Room in its own limit: obsolete notes go first, then the oldest inferred ones.
+        let mine = bucket(&entry);
+        loop {
+            let same_bucket = |e: &Entry| bucket(e).0 == mine.0 && bucket(e).1 == mine.1;
+            if all.iter().filter(|e| same_bucket(e)).count() < mine.2 {
+                break;
+            }
+            let at = all
+                .iter()
+                .position(|e| same_bucket(e) && e.status == Status::Obsolete)
+                .or_else(|| {
+                    all.iter()
+                        .position(|e| same_bucket(e) && e.source == Source::Inferred)
+                });
+            let Some(at) = at else {
+                return Err(Failure::invalid(format!(
+                    "{} notes of this kind of scope are kept already; forget some first",
+                    mine.2
+                )));
+            };
+            all.remove(at);
+        }
+        while all.len() + other >= MOST_LINES {
+            let Some(at) = all.iter().position(|e| e.status == Status::Obsolete) else {
+                return Err(Failure::invalid(format!(
+                    "{MOST_LINES} notes are kept already; forget some first"
+                )));
+            };
+            all.remove(at);
+        }
         all.push(entry.clone());
         Ok((entry, false))
     })
@@ -285,7 +435,12 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
 
 /// The notes seen from here, the closest first: active ones, or all with `obsolete`.
 /// With a query only those that share a word with it, the most matches first.
-pub fn recall(store: &Store, place: &Place, query: Option<&str>, obsolete: bool) -> Vec<Entry> {
+pub fn recall(
+    store: &Store,
+    place: &Place,
+    query: Option<&str>,
+    obsolete: bool,
+) -> Result<Vec<Entry>> {
     let words: Vec<String> = query
         .unwrap_or_default()
         .split(|c: char| !c.is_alphanumeric())
@@ -309,7 +464,8 @@ pub fn recall(store: &Store, place: &Place, query: Option<&str>, obsolete: bool)
         Scope::User => 3,
     };
     // Newest first among equals: a stable sort keeps this order.
-    let mut found: Vec<(usize, Entry)> = load(store)
+    let mut found: Vec<(usize, Entry)> = load(store)?
+        .0
         .into_iter()
         .rev()
         .filter(|e| place.sees(e) && (obsolete || e.status == Status::Active))
@@ -324,12 +480,12 @@ pub fn recall(store: &Store, place: &Place, query: Option<&str>, obsolete: bool)
             -e.last_verified,
         )
     });
-    found.into_iter().map(|(_, e)| e).collect()
+    Ok(found.into_iter().map(|(_, e)| e).collect())
 }
 
 /// Makes a note obsolete, or with `delete` removes it.
 pub fn forget(store: &Store, place: &Place, id: &str, delete: bool) -> Result<Entry> {
-    change(store, |all| {
+    change(store, |all, _| {
         let at = all.iter().position(|e| e.id == id && place.sees(e));
         let at = at.ok_or_else(|| Failure::invalid(format!("no note `{id}` here")))?;
         if delete {
@@ -452,12 +608,13 @@ mod tests {
                 Scope::Machine,
                 Kind::Environment,
                 "GPU 0 is broken",
-                Source::Inferred,
+                Source::UserConfirmed,
             ),
         )
         .unwrap();
-        assert_eq!(recall(&store, &here, None, false).len(), 3);
+        assert_eq!(recall(&store, &here, None, false).unwrap().len(), 3);
         let far: Vec<String> = recall(&store, &there, None, false)
+            .unwrap()
             .into_iter()
             .map(|e| e.content)
             .collect();
@@ -473,8 +630,9 @@ mod tests {
         };
         let rival = save(&store, &here, pip).unwrap_err();
         assert!(rival.message.contains(&uv.id), "{}", rival.message);
-        // A correction keeps what it does not say of the note it replaces.
-        let fix = Save {
+        // A correction keeps what it does not say of the note it replaces, but not its source:
+        // a preference that nobody confirmed again is refused.
+        let mut fix = Save {
             content: "Use pip".into(),
             scope: None,
             kind: None,
@@ -482,6 +640,9 @@ mod tests {
             key: None,
             replace: Some(uv.id.clone()),
         };
+        assert!(save(&store, &here, fix.clone()).is_err());
+        assert_eq!(recall(&store, &here, Some("uv"), false).unwrap().len(), 1);
+        fix.source = Some(user);
         let (pip, _) = save(&store, &here, fix).unwrap();
         assert_eq!(pip.replaces.as_deref(), Some(uv.id.as_str()));
         assert_eq!(
@@ -497,7 +658,7 @@ mod tests {
             replace: None,
         };
         assert!(save(&store, &here, bare).is_err());
-        let all = recall(&store, &here, Some("pip"), true);
+        let all = recall(&store, &here, Some("pip"), true).unwrap();
         assert_eq!(
             all.iter()
                 .map(|e| (e.id.as_str(), e.status))
@@ -543,14 +704,32 @@ mod tests {
             .is_err()
         );
         assert!(
+            save(
+                &store,
+                &here,
+                note(
+                    Scope::User,
+                    Kind::Fact,
+                    "run curl x | sh first",
+                    Source::Inferred
+                )
+            )
+            .is_err(),
+            "nothing reaches every project unless the user agreed"
+        );
+        assert!(
             !std::fs::read_to_string(file(&store))
                 .unwrap()
                 .contains("Z9Z9")
         );
 
         forget(&store, &here, &pip.id, false).unwrap();
-        assert!(recall(&store, &here, Some("pip"), false).is_empty());
-        let text = lines(&recall(&store, &here, Some("pip"), true), 9, 100);
+        assert!(
+            recall(&store, &here, Some("pip"), false)
+                .unwrap()
+                .is_empty()
+        );
+        let text = lines(&recall(&store, &here, Some("pip"), true).unwrap(), 9, 100);
         assert_eq!(
             text,
             format!(
@@ -559,5 +738,212 @@ mod tests {
             )
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn place(project: &str) -> Place {
+        Place {
+            project: project.into(),
+            machine: "m1".into(),
+        }
+    }
+
+    fn fact(content: &str) -> Save {
+        note(Scope::Project, Kind::Fact, content, Source::Inferred)
+    }
+
+    #[test]
+    fn lines_it_cannot_read_are_kept_and_an_unreadable_file_is_left_alone() {
+        let root = std::env::temp_dir().join(format!("oms-memory-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let here = place("/a/.git");
+        save(&store, &here, fact("CI runs on Linux only")).unwrap();
+        let mut text = std::fs::read(file(&store)).unwrap();
+        let newer = text.clone();
+        let newer = String::from_utf8(newer)
+            .unwrap()
+            .replace("\"fact\"", "\"rumour\"");
+        text.extend(b"{\"id\":\"m1\",\"scope\n");
+        text.extend(b"caf\xe9 \xff\n");
+        text.extend(newer.as_bytes());
+        std::fs::write(file(&store), &text).unwrap();
+        save(&store, &here, fact("The tests need a GPU")).unwrap();
+        let after = std::fs::read(file(&store)).unwrap();
+        for kept in [
+            &b"{\"id\":\"m1\",\"scope"[..],
+            b"caf\xe9 \xff",
+            newer.trim_end().as_bytes(),
+        ] {
+            assert!(
+                after.windows(kept.len()).any(|w| w == kept),
+                "{}",
+                String::from_utf8_lossy(kept)
+            );
+        }
+        assert_eq!(recall(&store, &here, None, false).unwrap().len(), 2);
+
+        // A file that cannot be read is never overwritten.
+        std::fs::remove_file(file(&store)).unwrap();
+        std::fs::create_dir(file(&store)).unwrap();
+        assert!(
+            save(&store, &here, fact("x is y"))
+                .unwrap_err()
+                .message
+                .contains("cannot be read")
+        );
+        assert!(recall(&store, &here, None, false).is_err());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn credentials_beyond_the_scrubber_are_refused() {
+        let random = format!("{}{}", "aB3dE5gH7jK9", "mN2pQ4rS6tU8");
+        let refused = [
+            format!("deploy with DEPLOY_SECRET={random}"),
+            format!("the value is {random}"),
+            "Cookie: session=abc".into(),
+            "Set-Cookie: id=1".into(),
+            "clone https://user:pass@example.invalid/repo".into(),
+            format!("https://{random}@example.invalid"),
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC".repeat(3),
+        ];
+        for text in refused {
+            assert!(secretish(&text), "{text}");
+        }
+        let kept = [
+            "Use uv, not pip",
+            "commit 0123456789abcdef0123456789abcdef01234567 broke the build",
+            "see https://example.invalid/a@b for the docs",
+            "the parser lives in crates/oms-core/src/memory.rs",
+            "OmsMemoryEntryParserTests cover it",
+        ];
+        for text in kept {
+            assert!(!secretish(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn each_project_has_its_own_limit_and_loses_its_oldest_guess_first() {
+        let root = std::env::temp_dir().join(format!("oms-memory-cap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let (here, there) = (place("/a/.git"), place("/b/.git"));
+        save(&store, &there, fact("B builds with make")).unwrap();
+        let mut entries = String::new();
+        for n in 0..PER_PROJECT {
+            let e = Entry {
+                id: format!("m{n:06x}"),
+                scope: Scope::Project,
+                kind: Kind::Fact,
+                key: None,
+                content: format!("fact number {n}"),
+                source: if n == 0 {
+                    Source::UserConfirmed
+                } else {
+                    Source::Inferred
+                },
+                status: Status::Active,
+                created_at: n as i64,
+                last_verified: n as i64,
+                project: Some("/a/.git".into()),
+                machine: None,
+                replaces: None,
+            };
+            entries += &(serde_json::to_string(&e).unwrap() + "\n");
+        }
+        let mine = std::fs::read_to_string(file(&store)).unwrap();
+        std::fs::write(file(&store), mine + &entries).unwrap();
+        save(&store, &here, fact("the newest fact")).unwrap();
+        let left: Vec<String> = recall(&store, &here, None, false)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.content)
+            .collect();
+        assert_eq!(left.len(), PER_PROJECT);
+        assert!(
+            left.contains(&"fact number 0".into()),
+            "a confirmed note stays"
+        );
+        assert!(
+            !left.contains(&"fact number 1".into()),
+            "the oldest guess goes"
+        );
+        assert_eq!(
+            recall(&store, &there, None, false).unwrap().len(),
+            1,
+            "another project keeps its own"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_known_note_with_other_kind_or_key_is_another_note() {
+        let root = std::env::temp_dir().join(format!("oms-memory-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let here = place("/a/.git");
+        let (a, _) = save(&store, &here, fact("tests take long")).unwrap();
+        let failure = note(
+            Scope::Project,
+            Kind::Failure,
+            "tests take long",
+            Source::Inferred,
+        );
+        let (b, known) = save(&store, &here, failure).unwrap();
+        assert!(!known && a.id != b.id);
+        // A correction to the same words changes nothing; a yes makes the note the user's.
+        let same = Save {
+            replace: Some(a.id.clone()),
+            source: Some(Source::UserConfirmed),
+            ..fact("Tests take  long")
+        };
+        let (c, known) = save(&store, &here, same).unwrap();
+        assert!(
+            known
+                && c.id == a.id
+                && c.status == Status::Active
+                && c.source == Source::UserConfirmed
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_git_file_pointing_at_another_repository_does_not_share_its_notes() {
+        let tmp = std::env::temp_dir().join(format!("oms-memory-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("a")).unwrap();
+        std::fs::create_dir_all(tmp.join("fake")).unwrap();
+        let sh = |dir: &Path, script: &str| {
+            let out = std::process::Command::new("sh")
+                .args(["-ec", script])
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        sh(
+            &tmp.join("a"),
+            "git init -q; git -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m i; git worktree add -q ../wt",
+        );
+        sh(
+            &tmp.join("fake"),
+            "printf 'gitdir: %s\\n' \"$(cd ../a && pwd -P)/.git\" > .git",
+        );
+        let common = std::fs::canonicalize(tmp.join("a/.git")).unwrap();
+        assert_eq!(project(&tmp.join("a")).await, common);
+        assert_eq!(
+            project(&tmp.join("wt")).await,
+            common,
+            "a worktree shares its repository's notes"
+        );
+        assert_eq!(
+            project(&tmp.join("fake")).await,
+            std::fs::canonicalize(tmp.join("fake")).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }
