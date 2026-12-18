@@ -332,6 +332,7 @@ impl Server {
         Ok(json!({
             "protocol_version": PROTOCOL_VERSION,
             "version": VERSION,
+            "revision": crate::build().1,
             "methods": METHODS,
             "providers": manager.ids(),
             "limits": manager.cfg.limits,

@@ -62,6 +62,12 @@ pub fn name(kind: &str, parts: &[&str]) -> String {
     format!("{kind}-{:016x}", hash.finish())
 }
 
+/// The last reading any session kept, however old, without reading anew.
+pub fn peek<T: DeserializeOwned>(store: &Store, name: &str) -> Option<Reading<T>> {
+    let file = store.cache().join(format!("{name}.json"));
+    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
+}
+
 /// The kept reading if `fresh` accepts it, else a new one. `now_please` also
 /// ends the pause after failures; for a request the user made. `read` gets the last
 /// good value.

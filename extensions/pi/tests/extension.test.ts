@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import { join } from "node:path";
 import { test } from "node:test";
 import { Consent } from "../src/consent.ts";
+import { Core, kept } from "../src/core.ts";
 import { report } from "../src/format.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
@@ -208,6 +209,42 @@ run("a core of an older version only finishes its agents", async (r) => {
 	assert.equal(r.notes.filter((n) => /OMS was updated/.test(n)).length, 1, "the user is told once");
 	assert.equal(r.calls().length, 1);
 	writeFileSync(join(r.home, "open"), "");
+});
+
+run("a core of another revision is told once and goes on; one of another protocol is told once", async (r) => {
+	const told: string[] = [];
+	const options = { onNotice() {}, onRecovered() {}, onLost() {}, onSkew: (text: string) => told.push(text) };
+	const theirs = /\((.*)\)/.exec(execFileSync(binary, ["--version"], { encoding: "utf8" }))?.[1];
+	const other = new Core({ ...options, command: binary, revision: "000000000000" });
+	for (let i = 0; i < 2; i++) assert.ok((await other.call("providers.list", {})).providers.length > 0);
+	await other.close();
+	// Built outside Git the core does not know its commit, and that is no news.
+	assert.deepEqual(told.length, theirs === "unknown" ? 0 : 1, told.join("\n"));
+	if (theirs !== "unknown") assert.ok(told[0]?.includes(`000000000000 and a core of ${theirs}. Type /reload`), told[0]);
+
+	// Kept over /reload: one of before revisions is older too; "unknown" is no news.
+	assert.match(kept(undefined, "abc") ?? "", /core of an earlier version\. Type \/reload once they have finished to use abc/);
+	assert.match(kept("def", "abc") ?? "", /core of def\./);
+	assert.equal(kept("abc", "abc"), undefined);
+	assert.equal(kept(undefined, "unknown"), undefined);
+
+	// A core built before cores said their commit.
+	told.length = 0;
+	const older = join(r.home, "older");
+	const hello = '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":2}}';
+	writeFileSync(older, `#!/bin/sh\nread -r _\necho '${hello}'\ncat >/dev/null\n`, { mode: 0o755 });
+	const before = new Core({ ...options, command: older, revision: "000000000000" });
+	assert.equal(await before.policy().then(() => before.revision), undefined);
+	await before.close();
+	assert.deepEqual(told, ["OMS: this Pi has the extension of 000000000000 and a core of an earlier version. Type /reload to use what is installed."]);
+
+	told.length = 0;
+	const newer = join(r.home, "newer");
+	const refusal = "OMS was updated: run /reload in Pi (protocol 2 is not supported, this core speaks 3)";
+	writeFileSync(newer, `#!/bin/sh\nread -r hello\nid=\${hello#*'"id":'}\necho '{"jsonrpc":"2.0","id":'"\${id%%,*}"',"error":{"code":-32000,"message":"${refusal}"}}'\n`, { mode: 0o755 });
+	const ahead = new Core({ ...options, command: newer });
+	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 2 is not supported/);
+	assert.deepEqual(told, [refusal]);
 });
 
 test("a core kept over a reload still lets the user agree to pay", async () => {
