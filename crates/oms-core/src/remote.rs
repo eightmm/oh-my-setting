@@ -585,10 +585,10 @@ pub fn take_over(store: &Store) {
     }
 }
 
-/// Takes over a record that an older version kept in `remote/<id>.json`: the run
-/// is written first, and the old file is only renamed, to `.json.migrated`, once
-/// the run reads back; a later prune removes it. A version that wrote the old file
-/// again after that is taken over again, if it learned more.
+/// Takes over a record that an older version kept in `remote/<id>.json`. The old
+/// file stays where it is, so that an older binary still attached to the job goes
+/// on; when that wrote it again and learned more, it is taken over again. A prune
+/// removes it once nothing wrote it for a week.
 fn adopt(store: &Store, id: &str) {
     let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric());
     let old = store.remote().join(format!("{id}.json"));
@@ -599,21 +599,24 @@ fn adopt(store: &Store, id: &str) {
         return;
     };
     let current = store.load(id).ok().and_then(|r| r.remote);
-    let newer = current.is_none_or(|c| record.seen_at > c.seen_at);
-    if newer && save(store, &record).is_err() {
-        return;
-    }
-    let back = store.load(id).ok().and_then(|r| r.remote);
-    if back.is_some_and(|r| r.seen_at >= record.seen_at)
-        && std::fs::rename(&old, old.with_extension("json.migrated")).is_ok()
-    {
-        lock(&RENAMED).push(id.into());
+    if current.is_none_or(|c| record.seen_at > c.seen_at) && save(store, &record).is_ok() {
+        lock(&ADOPTED).push(id.into());
     }
 }
 
-/// Old records this process renamed: they are removed by a later one, never in
-/// the same step.
-static RENAMED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Whether the run holds all that the old record of `id` says.
+fn taken_over(store: &Store, id: &str) -> bool {
+    let old = std::fs::read(store.remote().join(format!("{id}.json")));
+    let old = old
+        .ok()
+        .and_then(|t| serde_json::from_slice::<Record>(&t).ok());
+    let run = store.load(id).ok().and_then(|r| r.remote);
+    matches!((old, run), (Some(old), Some(run)) if run.seen_at >= old.seen_at)
+}
+
+/// Old records this process took over: removed by a later one, never in the same
+/// step.
+static ADOPTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -625,7 +628,8 @@ fn prune(store: &Store) {
     for old in old.filter(|r| !r.live()) {
         let _ = forget(store, &old.id);
     }
-    // What an interrupted start or fetch has left, and old records taken over.
+    // What an interrupted start or fetch has left, and old records taken over that
+    // no older binary wrote for a week.
     let day = Duration::from_secs(86_400);
     for file in std::fs::read_dir(store.remote()).into_iter().flatten() {
         let Ok(file) = file else { continue };
@@ -634,9 +638,10 @@ fn prune(store: &Store) {
         if old && (name.contains(".index") || name.ends_with(".tar")) {
             let _ = std::fs::remove_file(file.path());
         }
-        let taken = name.strip_suffix(".json.migrated");
-        let now = |id: &str| lock(&RENAMED).iter().any(|r| r == id);
-        if taken.is_some_and(|id| !now(id) && load(store, id).is_ok()) {
+        let week = crate::store::age(&file).is_some_and(|age| age > day * 7);
+        let now = |id: &str| lock(&ADOPTED).iter().any(|r| r == id);
+        let taken = name.strip_suffix(".json").filter(|id| !id.contains('.'));
+        if week && taken.is_some_and(|id| !now(id) && taken_over(store, id)) {
             let _ = std::fs::remove_file(file.path());
         }
     }
@@ -646,7 +651,8 @@ fn prune(store: &Store) {
 pub fn forget(store: &Store, id: &str) -> Result<()> {
     load(store, id)?;
     std::fs::remove_dir_all(store.dir(id))?;
-    let _ = std::fs::remove_file(store.remote().join(format!("{id}.json.migrated")));
+    // Or the next look would take it over again.
+    let _ = std::fs::remove_file(store.remote().join(format!("{id}.json")));
     Ok(())
 }
 

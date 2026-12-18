@@ -91,10 +91,8 @@ fn every_method_and_notification_keeps_its_contract() {
     );
     let statuses: Vec<_> = moves.iter().map(|e| e["to"].as_str().unwrap()).collect();
     assert_eq!(statuses, ["queued", "starting", "running", "succeeded"]);
-    assert_eq!(
-        (&log["seq"], &done["seq"]),
-        (&events.last().unwrap()["seq"], &done["seq"])
-    );
+    assert_eq!(log["seq"], done["seq"]);
+    assert_eq!(events.last().unwrap()["seq"], done["seq"]);
     let later = json!({"id": id["id"], "after": moves[2]["seq"]});
     let later = c.call("agent.events", later).unwrap();
     let later = later["events"].as_array().unwrap();
@@ -912,6 +910,28 @@ fn a_claude_worker_takes_instructions_while_it_works() {
     );
     assert_eq!(run["usage"]["output_tokens"], 10);
     assert_eq!(run["instructions"][0]["delivery"], "acknowledged");
+    // The change was collected after the worker ended: its record keeps what the live
+    // copy learned meanwhile, and the log numbers each entry once.
+    let log = c.call("agent.events", json!({"id": id})).unwrap();
+    let seqs: Vec<_> = log["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "{seqs:?}");
+    assert_eq!(
+        (seqs.last(), run["seq"].as_u64()),
+        (Some(&log["seq"].as_u64().unwrap()), log["seq"].as_u64())
+    );
+    let told: Vec<_> = log["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["kind"] == "instruction")
+        .map(|e| e["delivery"].clone())
+        .collect();
+    assert_eq!(told, [json!("sent"), json!("acknowledged")]);
     let ended = steer(&mut c, &id, "late").unwrap();
     assert_eq!(ended["delivery"], "rejected");
     assert!(ended["why"].as_str().unwrap().contains("has ended"));
@@ -1455,6 +1475,7 @@ fn a_bad_transcript_does_not_block_run_recovery() {
         rig.read("detached").ends_with('\n')
     });
     let bad = c.run("FAKE=hang", json!({"provider": "claude"}));
+    let twice = c.run("FAKE=hang again", json!({"provider": "codex"}));
     c.child.kill().unwrap();
     c.child.wait().unwrap();
 
@@ -1466,6 +1487,20 @@ fn a_bad_transcript_does_not_block_run_recovery() {
         .open(runs.join(&good).join("events.jsonl"))
         .unwrap();
     writeln!(log, "{ended}").unwrap();
+    // Then a crash cut the next line.
+    write!(log, r#"{{"seq":100,"#).unwrap();
+    // A recovery that logged its work and died before it saved the record.
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(runs.join(&twice).join("events.jsonl"))
+        .unwrap();
+    for line in [
+        r#"{"seq":97,"at":1,"kind":"status","from":"running","to":"orphaned"}"#,
+        r#"{"seq":98,"at":1,"kind":"recovered","facts":["its worker had ended"]}"#,
+        r#"{"seq":99,"at":1,"kind":"status","from":"orphaned","to":"interrupted"}"#,
+    ] {
+        writeln!(log, "{line}").unwrap();
+    }
     // A success that its result does not back counts for nothing.
     let mut log = fs::OpenOptions::new()
         .append(true)
@@ -1494,15 +1529,19 @@ fn a_bad_transcript_does_not_block_run_recovery() {
         (kind(&good), &good["status"]),
         ("quota_exhausted", &json!("failed"))
     );
-    // Numbered on from the log, which was ahead of the record.
-    let seqs: Vec<_> = log["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["seq"].as_u64().unwrap())
-        .collect();
+    // Numbered on from the log, which was ahead of the record; the end it logged is
+    // not logged again, and the cut line is passed over.
+    let events = log["events"].as_array().unwrap();
+    let seqs: Vec<_> = events.iter().map(|e| e["seq"].as_u64().unwrap()).collect();
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
-    assert_eq!((seqs.last(), good["seq"].as_u64()), (Some(&101), Some(101)));
+    assert_eq!((seqs.last(), good["seq"].as_u64()), (Some(&100), Some(100)));
+    assert_eq!(events.last().unwrap()["kind"], "recovered");
+    // What the first recovery logged stands; the second only saves the record.
+    let twice = get(&mut c, &twice);
+    assert_eq!(
+        (&twice["status"], &twice["seq"]),
+        (&json!("interrupted"), &json!(99))
+    );
 }
 
 #[test]

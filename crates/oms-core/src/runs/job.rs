@@ -32,7 +32,9 @@ impl Manager {
         let (finished, done) = watch::channel(false);
         let run = {
             let mut live = lock(&self.live);
-            let jobs = live.values().filter(|l| l.run.action == Action::Job);
+            let jobs = live
+                .values()
+                .filter(|l| l.run.action == Action::Job && l.run.status.is_live());
             if jobs.count() >= MAX_JOBS {
                 return Err(Failure::new(
                     FailureKind::LimitReached,
@@ -75,6 +77,7 @@ impl Manager {
                     standing: None,
                     withdrawn: None,
                     logged: None,
+                    writer: Default::default(),
                 },
             );
             run
@@ -101,7 +104,7 @@ impl Manager {
                         observation.before = before;
                     }
                 });
-                me.save_live(&id);
+                let _ = me.save_live(&id);
             }
             let outcome = me.supervise(&id, job, shell, cwd.clone(), cancelled).await;
             let mut run = me.update(&id, |_| {}).expect("live until it is settled");
@@ -203,7 +206,7 @@ impl Manager {
             cancelled,
             |child| {
                 self.update(id, |run| run.child = Some(child.clone()));
-                self.save_live(id);
+                let _ = self.save_live(id);
                 // As for workers: one of us and a canceller always sees the other.
                 if self.store.cancel_requested(id) {
                     process::stop_orphan(Some(&child), id);

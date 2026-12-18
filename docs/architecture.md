@@ -101,15 +101,20 @@ JSON line per entry, each with a `seq` that grows by one and its time. It holds
 each status (an ended one with its error and exit code), each instruction's
 delivery, activity at most every 2 s, and what a recovering core found. A live
 run changes under the lock of the live runs: `Manager::update`, and the start,
-an instruction and the end, which do the same. Each finds what changed, writes
-the entries, then the record; the ended record is saved and taken out of the
-live ones under that lock. A status is synced to disk before its record; activity
-is not. The record's `seq` is that of its last entry, so a reader
-of `agent.list` sees when there is more and asks `agent.events` only then. Past
-256 KB activity and instructions are left out after a `truncated` entry; status
-and recovery have 64 KB more. Only the core that owns a run writes to its log,
-or the one that recovers it; a command on another computer is the exception below,
-so the log is locked while an entry is added.
+an instruction and the end, which do the same. Each finds what changed and puts
+the entries and the record in line for that run; the ended record replaces the
+live copy and leaves the live ones only once it is on disk. The disk is written after the lock,
+under a lock of the run alone, in the order of the changes: the entries, then the
+record, so a slow disk holds up that run and no other. A status is synced to disk
+before its record; activity is not. The record's `seq` is that of its last entry
+written, never of one that failed, so a reader of `agent.list` sees when there is
+more and asks `agent.events` only then. Past 256 KB activity and instructions are
+left out after a `truncated` entry; status and recovery have 64 KB more, and
+`agent.events` reads the whole file, which that bounds. Only the core that owns a
+run writes to its log, or the one that recovers it; a command on another computer
+is the exception below, so the log is locked while an entry is added. A recovery logs only what the
+log does not say yet, so one that dies before it saves the record and runs again
+adds nothing twice.
 
 Each instruction (`agent.steer`) is kept on its run with how far it got:
 `queued` for a run that has not started, then `in_prompt` once its worker started
@@ -349,9 +354,11 @@ learned there under `remote`, and its log each change of status. Every process t
 looks writes it, and a later look can take an end back, as when Slurm requeues a job.
 No process here owns it, so no core takes it for the work of one that died; neither
 `agent.cancel` nor an instruction reaches it, only `attach --stop` by the user. The
-records an older version kept in `remote/<id>.json` are taken over under the same id:
-the run is written first, the old file is renamed to `.json.migrated` once the run
-reads back, and a later prune removes it.
+records an older version kept in `remote/<id>.json` are taken over under the same id.
+The old file stays, so an older binary still attached to the job goes on; what it
+writes there later and newer is taken over again. A start in a later process removes
+it once its run holds it all and nothing wrote it for a week; forgetting the run removes
+it at once.
 A run is a directory there, made by whoever comes first: the start, or the first look for it, which then marks it as never
 started. So a start that arrives late cannot run twice. The command has a process group of its own and writes
 output and exit code to files; `on` follows those files.

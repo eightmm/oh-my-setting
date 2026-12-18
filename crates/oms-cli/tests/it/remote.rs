@@ -1780,9 +1780,8 @@ fn a_remote_job_an_older_version_kept_becomes_a_run_and_keeps_its_rules() {
         (&m2["status"], &m2["exit_code"]),
         (&json!("succeeded"), &json!(0))
     );
-    // Written first, then the old file renamed: nothing of the user's is lost in one step.
-    assert!(!state.join("remote/m1.json").exists());
-    assert!(state.join("remote/m1.json.migrated").exists());
+    // The old file stays, for an older binary that may still follow the job.
+    assert!(state.join("remote/m1.json").exists());
     let listed = c.call("agent.list", json!({})).unwrap();
     assert_eq!(listed["runs"].as_array().unwrap().len(), 2);
     // Only the user stops it, and nothing here can steer it.
@@ -1818,13 +1817,30 @@ fn a_remote_job_an_older_version_kept_becomes_a_run_and_keeps_its_rules() {
         .map(|e| e["to"].clone())
         .collect();
     assert_eq!(moves, [json!("running"), json!("failed")]);
-    assert!(state.join("remote/m1.json.migrated").exists());
-    // A later start prunes what another process renamed, never what it renamed itself.
+    // A start prunes an old file that nothing wrote for a week and that its run holds,
+    // but not one it took over itself, nor one written lately.
+    let aged = |id: &str| {
+        let file = fs::File::options()
+            .write(true)
+            .open(state.join(format!("remote/{id}.json")));
+        let week = std::time::Duration::from_secs(8 * 86_400);
+        file.unwrap()
+            .set_modified(std::time::SystemTime::now() - week)
+            .unwrap();
+    };
     old("m5", json!({"state": "ended", "code": 0}), 200);
+    for id in ["m1", "m5"] {
+        aged(id);
+    }
     rig.cli(&["on", "lab", "--", "true"]);
-    assert!(!state.join("remote/m1.json.migrated").exists());
-    assert!(state.join("remote/m5.json.migrated").exists());
+    assert!(!state.join("remote/m1.json").exists());
+    assert!(state.join("remote/m5.json").exists());
+    assert!(state.join("remote/m2.json").exists());
     rig.cli(&["on", "lab", "--", "true"]);
-    assert!(!state.join("remote/m5.json.migrated").exists());
+    assert!(!state.join("remote/m5.json").exists());
     assert_eq!(get(&mut c, "m5")["status"], "succeeded");
+    // Forgetting a run removes its old file too, which would bring it back.
+    assert!(rig.cli(&["attach", "m2", "--forget"]).status.success());
+    assert!(!state.join("remote/m2.json").exists());
+    assert!(c.call("agent.get", json!({"id": "m2"})).is_err());
 }
