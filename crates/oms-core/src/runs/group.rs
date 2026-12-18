@@ -891,10 +891,8 @@ impl Manager {
             } else if let Some(b) = left.iter().find(|b| needs(&group.parts, at, **b)) {
                 Some(format!("builds on part {}", group.parts[*b].label))
             } else if !part.outside.is_empty() {
-                Some(format!(
-                    "changed files outside its scope: {}",
-                    listed(&part.outside)
-                ))
+                // The files are in `outside`; the reason stays short for labels.
+                Some("changed files outside its scope".into())
             } else {
                 match part.runs.last().map(|id| self.get(id)) {
                     Some(Ok(run)) => {

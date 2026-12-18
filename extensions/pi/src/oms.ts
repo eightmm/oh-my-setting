@@ -538,7 +538,10 @@ export default function oms(pi: ExtensionAPI): void {
 		if (action === "independent" && !task && !review) throw new Error("independent needs task: the question each account answers.");
 		const given = { accounts: named, review, base: since, parts, provider };
 		const other = action === "independent" ? ["parts", "provider"] : ["accounts", "review", "base"];
-		const stray = other.filter((key) => given[key as keyof typeof given] !== undefined);
+		const stray = other.filter((key) => {
+			const value = given[key as keyof typeof given];
+			return value !== undefined && value !== false && !(Array.isArray(value) && !value.length);
+		});
 		if (stray.length) throw new Error(`${action} takes no ${stray.join(", ")}.`);
 		const started =
 			action === "independent"

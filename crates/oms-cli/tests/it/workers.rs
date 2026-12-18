@@ -2013,7 +2013,7 @@ fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_tw
     assert_eq!(
         omitted,
         [
-            "3: changed files outside its scope: c",
+            "3: changed files outside its scope",
             "4: failed",
             "5: blocked"
         ]
@@ -2077,7 +2077,7 @@ fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_tw
         .unwrap();
     assert_eq!(
         applied["entry"]["label"].as_str().unwrap(),
-        "Parts 1 of 4 (not 2: changed files outside its scope: g; not 3: failed; \
+        "Parts 1 of 4 (not 2: changed files outside its scope; not 3: failed; \
          no changes: 4): FAKE=put"
     );
     assert!(rig.repo.join("e").is_file());
