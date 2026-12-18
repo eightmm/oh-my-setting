@@ -55,7 +55,7 @@ pub fn build() -> (&'static str, &'static str) {
 /// Bumped when an existing method or field changes meaning, or when the Pi
 /// extension needs methods that older cores lack: a core of another protocol that
 /// Pi kept over /reload then only finishes its runs.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Milliseconds since the Unix epoch.
 pub fn millis() -> i64 {

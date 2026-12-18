@@ -762,7 +762,7 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 6, since a goal's `settle` names its check's `run` for the core to verify instead of saying `met`), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 5, since the extension uses methods that cores of protocol 4 lack, such as `goal.*`), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 

@@ -1,6 +1,6 @@
 // The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 6;
+export const PROTOCOL_VERSION = 5;
 
 export const RUN_STATUSES = [
 	"queued",
