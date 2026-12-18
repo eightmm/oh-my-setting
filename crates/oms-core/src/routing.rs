@@ -231,6 +231,19 @@ fn candidate(
             format!("{id} is a paid account, which runs only when it is named"),
         );
     }
+    if !status.supports.read_only {
+        let why = status
+            .notes
+            .iter()
+            .find_map(|n| n.strip_prefix("cannot run here: "));
+        return refuse(
+            FailureKind::NotInstalled,
+            format!(
+                "{id} cannot run here{}",
+                why.map(|w| format!(": {w}")).unwrap_or_default()
+            ),
+        );
+    }
     if want.mode == Mode::Write && !status.supports.write {
         let why = status
             .notes
@@ -370,6 +383,7 @@ mod tests {
             auth: Auth::Ok,
             billing: Billing::Subscription,
             supports: Supports {
+                read_only: true,
                 write: id != "pi",
                 ..Supports::default()
             },

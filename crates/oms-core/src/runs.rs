@@ -1030,8 +1030,10 @@ impl Manager {
                 "\n\nFiles that Git ignores, such as installed dependencies and build output, are \
                  not in your copy.",
             );
-            // A CLI's sandbox may leave the temporary directory writable.
-            if !repo.starts_with(std::env::temp_dir()) && !repo.starts_with("/tmp") {
+            // A CLI's sandbox may leave the temporary directory writable. Pi's
+            // tools see only the copy, since files left out of it can be secrets.
+            let shown = call.login.kind != Kind::Pi;
+            if shown && !repo.starts_with(std::env::temp_dir()) && !repo.starts_with("/tmp") {
                 let at = repo.display();
                 prompt.push_str(&format!(
                     " The original is {at}; read it there, never change it."
@@ -1051,6 +1053,12 @@ impl Manager {
             );
             prompt.push_str(&files.map_or(".".into(), |list| format!("; these exist:\n{list}")));
         }
+        let sandbox = call
+            .cached
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.sandbox.clone());
         let command = call.login.kind.command(&Job {
             program: call.program,
             prompt: &prompt,
@@ -1060,7 +1068,9 @@ impl Manager {
             resume: call.resume,
             cfg: &self.cfg,
             paths: &self.paths,
+            cwd: &cwd,
             copy: checkout.as_ref().map(|copy| copy.path.as_path()),
+            sandbox: sandbox.as_deref(),
         });
         let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
         env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));

@@ -1,5 +1,5 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
-use crate::rig::{Client, Rig, alive, eventually};
+use crate::rig::{Client, Rig, WORKER, alive, boundary, eventually};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -7,9 +7,6 @@ use std::{
     process::{Command, Stdio},
     time::Duration,
 };
-
-/// Where the installer puts the extension that Pi workers write with.
-const WORKER: &str = ".local/share/oms-v2/pi/src/worker.ts";
 
 fn kind(run: &Value) -> &str {
     run["error"]["kind"].as_str().unwrap_or("none")
@@ -328,7 +325,7 @@ fn every_reviewer_is_given_the_same_change_without_its_secrets_and_stays_read_on
         (
             "pi",
             Some("openai-codex/gpt-9-luna"),
-            "--tools read,grep,find,ls ",
+            "--tools read_file,list_dir,grep_files,find_files ",
         ),
     ];
     for (provider, model, _) in readers {
@@ -395,13 +392,25 @@ fn every_reviewer_is_given_the_same_change_without_its_secrets_and_stays_read_on
 #[test]
 fn read_only_and_write_runs_get_the_matching_restrictions() {
     let rig = Rig::new();
-    rig.put(WORKER, "");
     rig.put(".ssh/known_hosts", "");
+    let writes = boundary();
     let mut c = rig.serve();
     for provider in ["codex", "claude", "agy", "pi"] {
         // Pi has no model of its own to fall back on.
         let model = (provider == "pi").then_some("openai-codex/gpt-9-luna");
         c.finish("look", json!({"provider": provider, "model": model}));
+        if provider == "pi" {
+            // Its tools may read the repository, the system and toolchains.
+            let env = rig.read("env.pi");
+            let repo = format!("OMS_V2_READ=[\"{}\",\"/usr\"", rig.repo.display());
+            assert!(
+                env.contains(&repo) && !env.contains("OMS_V2_SANDBOX"),
+                "{env}"
+            );
+            if !writes {
+                break;
+            }
+        }
         let write = json!({"provider": provider, "model": model, "mode": "write"});
         c.finish("FAKE=edit", write);
     }
@@ -440,46 +449,58 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         ],
     );
     has(5, &["--mode auto", "--sandbox", r#""useG1Credits":false"#]);
+    // Pi has no sandbox: its tools are those of the worker extension, and the
+    // commands of a writing one run in the boundary that the core names.
+    let tools = "--tools read_file,list_dir,grep_files,find_files --model";
     has(
         6,
         &[
             "--no-extensions",
             "--no-mcp",
-            "--tools read,grep,find,ls --model",
-        ],
-    );
-    assert!(!calls[6].contains(" -e "), "{}", calls[6]);
-    // Pi has no sandbox: its writing tools are those of the worker extension,
-    // and their commands run in the boundary that the core names.
-    has(
-        7,
-        &[
-            "--no-extensions",
             " -e ",
             "pi/src/worker.ts",
-            "--tools read,grep,find,ls,edit_file,write_file,shell ",
+            tools,
         ],
     );
-    let env = rig.read("env.pi");
-    let ssh = format!("--tmpfs\",\"{}/.ssh\"", rig.home.display());
-    let hidden = format!("OMS_V2_HIDDEN=[\"{}/.ssh\"", rig.home.display());
-    for part in [
-        "OMS_V2_COPY=",
-        "OMS_V2_SANDBOX=[",
-        "--unshare-net",
-        "--ro-bind\",\"/\",\"/\"",
-        &ssh,
-        &hidden,
-        "/.kube\"",
-    ] {
-        assert!(env.contains(part), "{part}: {env}");
+    if writes {
+        let tools = "--tools read_file,list_dir,grep_files,find_files,edit_file,write_file,shell ";
+        has(7, &[" -e ", tools]);
+        let env = rig.read("env.pi");
+        let home = format!("--tmpfs\",\"{}\"", rig.home.display());
+        for part in [
+            "OMS_V2_COPY=",
+            "OMS_V2_SANDBOX=[\"/usr/bin/bwrap\"",
+            "\"--tmpfs\",\"/run\"",
+            &home,
+            "--unshare-net",
+            "--clearenv",
+        ] {
+            assert!(env.contains(part), "{part}: {env}");
+        }
+        // Nothing of the host is shown unless it is named.
+        assert!(!env.contains("\"--ro-bind\",\"/\",\"/\""), "{env}");
     }
-    // Where that boundary cannot be made, a write run is refused and says why.
-    for (missing, why) in [("extension", "the OMS Pi extension"), ("bwrap", "uid map")] {
+    // Where that boundary cannot be made, a write run is refused and says why;
+    // without the extension, Pi does not run at all.
+    let refused = [
+        (
+            "bwrap",
+            "pi runs read-only here: write runs need bwrap",
+            "uid map",
+        ),
+        (
+            "extension",
+            "pi cannot run here: ",
+            "the OMS Pi extension; run",
+        ),
+        ("loading", "pi cannot run here: ", "does not load"),
+    ];
+    for (missing, refusal, why) in refused {
         let rig = Rig::new();
-        if missing == "bwrap" {
-            rig.put(WORKER, "");
-            rig.put("bwrap.broken", "");
+        match missing {
+            "bwrap" => rig.break_bwrap(),
+            "extension" => fs::remove_file(rig.home.join(WORKER)).unwrap(),
+            _ => rig.put("pi.worker.broken", ""),
         }
         let denied = rig
             .serve()
@@ -488,12 +509,8 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
                 json!({"provider": "pi", "model": "openai-codex/gpt-9-luna", "mode": "write"}),
             )
             .unwrap_err();
-        assert_eq!(denied["data"]["kind"], "permission_denied");
         let said = denied["message"].as_str().unwrap_or_default();
-        assert!(
-            said.contains("pi runs read-only here: ") && said.contains(why),
-            "{denied}"
-        );
+        assert!(said.contains(refusal) && said.contains(why), "{denied}");
     }
     // A model without a listing tool still has to find its way.
     c.finish("look again", json!({"provider": "agy"}));
@@ -507,18 +524,20 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     let rig = Rig::new();
     fs::write(rig.repo.join("dirty.txt"), "mine\n").unwrap();
     let before = rig.git(&["status", "--porcelain"]);
-    rig.put(WORKER, "");
     let mut c = rig.serve();
     let write = |p: &str| json!({"provider": p, "mode": "write", "action": "delegate"});
     let a = c.run("FAKE=edit", write("codex"));
     let b = c.run("FAKE=edit", write("claude"));
     let mut pi = write("pi");
     pi["model"] = json!("openai-codex/gpt-9-luna");
-    let p = c.run("FAKE=edit", pi);
-    let (a, b, p) = (c.wait(&a), c.wait(&b), c.wait(&p));
+    let p = boundary().then(|| c.run("FAKE=edit", pi));
+    let (a, b) = (c.wait(&a), c.wait(&b));
     assert_eq!(a["changed_files"], json!(["M\ta.txt", "A\tmade-by-codex"]));
     assert_eq!(b["changed_files"], json!(["M\ta.txt", "A\tmade-by-claude"]));
-    assert_eq!(p["changed_files"], json!(["M\ta.txt", "A\tmade-by-pi"]));
+    if let Some(p) = p {
+        let p = c.wait(&p);
+        assert_eq!(p["changed_files"], json!(["M\ta.txt", "A\tmade-by-pi"]));
+    }
     assert_eq!(rig.git(&["status", "--porcelain"]), before);
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
     assert_eq!(a["root"], rig.repo.display().to_string());

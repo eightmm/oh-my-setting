@@ -92,6 +92,8 @@ export interface Provider {
 		source: string;
 	} | null;
 	supports: { streaming: boolean; resume: boolean; read_only: boolean; write: boolean };
+	/** The bwrap that confines the write runs of a CLI without a sandbox of its own. */
+	sandbox: string | null;
 	notes: string[];
 	checked_at: number;
 }

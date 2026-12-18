@@ -1,14 +1,14 @@
 // The extension inside the real Pi, pinned in package.json. Set PI_TEST_BIN to
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, createServer as listenOn } from "node:net";
 import { join } from "node:path";
 import { test } from "node:test";
 import { sandboxed } from "../src/worker.ts";
-import { rig, until } from "./rig.ts";
+import { binary, rig, until } from "./rig.ts";
 
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
 const entry = join(import.meta.dirname, "../src/oms.ts");
@@ -410,94 +410,151 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 	}
 });
 
-test("a Pi worker that may write changes only its copy, also through its shell", async () => {
+/** The environment the core gives a Pi worker for `dir`; `--write` adds the boundary of its commands. */
+function given(dir: string, ...flags: string[]): Record<string, string> {
+	return JSON.parse(execFileSync(binary, ["sandbox", dir, ...flags], { encoding: "utf8" }));
+}
+const boundary = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
+const required = !!process.env.OMS_REQUIRE_BWRAP;
+
+test("a Pi worker reads only what the core shows it and writes only its copy, also through its shell", { skip: !boundary && !required && "bwrap does not work here" }, async () => {
 	const r = rig();
-	const [copy, outside] = [join(r.home, "copy"), join(r.home, "outside")];
-	mkdirSync(copy);
-	mkdirSync(outside);
+	const [copy, outside, keys] = [join(r.home, "copy"), join(r.home, "outside"), join(r.home, ".ssh")];
+	for (const dir of [copy, outside, keys, join(copy, "locked"), join(copy, "swapped")]) mkdirSync(dir);
+	writeFileSync(join(copy, "swapped/key"), "BEFORE-THE-SWAP\n");
 	writeFileSync(join(copy, ".git"), "gitdir: elsewhere\n");
 	writeFileSync(join(copy, "a.txt"), "hello\n");
 	writeFileSync(join(outside, "theirs"), "hello\n");
+	writeFileSync(join(keys, "key"), "PRIVATE-KEY\n");
+	writeFileSync(join(r.home, "notes"), "PRIVATE-NOTES\n");
 	symlinkSync(outside, join(copy, "link"));
-	const secret = join(r.home, "secret");
-	mkdirSync(secret);
-	writeFileSync(join(secret, "key"), "PRIVATE-KEY\n");
-	symlinkSync(join(secret, "key"), join(copy, "peek"));
-	writeFileSync(join(r.home, "notes"), "public-notes\n");
-	// The boundary itself, network and all, is the core's; see sandbox.rs.
-	const bwrap = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
-	const calls: Call[] = [
+	symlinkSync(join(keys, "key"), join(copy, "x y"));
+	// A socket of the host, as a desktop session or a container daemon has.
+	const socket = join(r.home, "host.sock");
+	const host = listenOn().listen(socket);
+	const probe = [
+		`[ -e ${socket} ] && echo socket-shown`,
+		`echo "sockets:[$(find / -path /proc -prune -o -type s -print 2>/dev/null | tr '\\n' ' ')]"`,
+		`echo "run:[$(ls -A /run)]"`,
+		`echo "env:[$(env | cut -d= -f1 | sort | tr '\\n' ' ')]"`,
+		`echo x >${outside}/shell; echo y >by-shell`,
+		"(sleep 1; echo late >late.txt) >/dev/null 2>&1 &",
+	].join("\n");
+	// The reviewer's ways around a guard that parsed paths itself.
+	const refusedReads: Call[] = [
+		["read_file", { path: join(keys, "key") }],
+		["read_file", { path: `file://${keys}/key` }],
+		["read_file", { path: `file://${r.home}/%2Essh/key` }],
+		["read_file", { path: "x\u00A0y" }],
+		["read_file", { path: join(r.home, "notes") }],
+		["list_dir", { path: `file://${keys}` }],
+		["grep_files", { pattern: "PRIVATE", path: `file://${r.home}` }],
+		["find_files", { pattern: "*", path: keys }],
+	];
+	const refusedWrites: Call[] = [
 		["write_file", { path: join(outside, "absolute"), content: "x" }],
 		["write_file", { path: "link/through-a-link", content: "x" }],
 		["write_file", { path: "../outside/dots", content: "x" }],
 		["write_file", { path: ".git", content: "x" }],
 		["edit_file", { path: join(outside, "theirs"), edits: [{ oldText: "hello", newText: "x" }] }],
-		["write", { path: join(outside, "builtin"), content: "x" }],
-		["read", { path: join(secret, "key") }],
-		["read", { path: "peek" }],
-		["ls", { path: secret }],
-		["grep", { pattern: "KEY", path: r.home }],
-		["find", { pattern: "*", path: secret }],
-		["read", { path: join(r.home, "notes") }],
-		["write_file", { path: "new/made.txt", content: "made\n" }],
-		["edit_file", { path: "a.txt", edits: [{ oldText: "hello", newText: "changed" }] }],
-		...(bwrap ? [["shell", { command: `echo x >${outside}/shell; echo y >by-shell` }] as Call, ["write_file", { path: "locked/x", content: "x" }] as Call] : []),
 	];
-	const { requests, close } = await model(r.home, (turn) => (turn === 1 ? calls : "done"));
-	/** Started as provider/pi.rs starts a worker that may write. */
+	let script: (Call[] | ((sent: Request) => Call[]))[] = [];
+	const { requests, close } = await model(r.home, (_turn, sent) => {
+		const next = script.shift();
+		return next === undefined ? "done" : typeof next === "function" ? next(sent) : next;
+	});
 	const work = async (env: Record<string, string>) => {
 		const args = ["--mode", "json", "--no-session", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--offline"];
-		args.push("-e", join(import.meta.dirname, "../src/worker.ts"), "--tools", "read,grep,find,ls,edit_file,write_file,shell", "--model", "local/local");
-		const child = spawn(process.execPath, [pi, ...args], { cwd: copy, env: { ...process.env, ...env } });
+		args.push("-e", join(import.meta.dirname, "../src/worker.ts"), "--tools", "read_file,list_dir,grep_files,find_files,edit_file,write_file,shell", "--model", "local/local");
+		const child = spawn(process.execPath, [pi, ...args], { cwd: copy, env: { ...process.env, ...env, SECRET_TOKEN: "private" }, stdio: ["pipe", "ignore", "pipe"], timeout: 60_000 });
 		child.stdin.end("change it");
 		let err = "";
 		child.stderr.on("data", (chunk) => (err += chunk));
 		await new Promise((done) => child.once("close", done));
 		assert.doesNotMatch(err, /Failed to load extension/i);
 	};
-	const names = (sent: Request) => sent.tools.map((t: { function: { name: string } }) => t.function.name).sort();
+	const names = (sent: Request) => sent.tools?.map((t: { function: { name: string } }) => t.function.name).sort() ?? [];
+	const answers = (sent: Request) => JSON.stringify(sent.messages.filter((m: { role: string }) => m.role === "tool"));
 	try {
+		const env = given(copy, "--write");
 		// A folder the check allows but the boundary does not shows where writes happen.
-		mkdirSync(join(copy, "locked"));
-		const locked = ["--ro-bind", join(copy, "locked"), join(copy, "locked")];
-		const wrap = bwrap ? ["bwrap", "--ro-bind", "/", "/", "--bind", copy, copy, ...locked, "--"] : ["env", "--"];
-		await work({ OMS_V2_COPY: copy, OMS_V2_SANDBOX: JSON.stringify(wrap), OMS_V2_HIDDEN: JSON.stringify([secret]) });
-		assert.deepEqual(names(requests[0]), ["edit_file", "find", "grep", "ls", "read", "shell", "write_file"]);
+		const wrap = JSON.parse(env.OMS_V2_SANDBOX ?? "");
+		wrap.splice(wrap.indexOf("--unshare-net"), 0, "--ro-bind", join(copy, "locked"), join(copy, "locked"));
+		script = [
+			[
+				...refusedReads,
+				...refusedWrites,
+				["write", { path: join(outside, "builtin"), content: "x" }],
+				["read_file", { path: "a.txt" }],
+				["write_file", { path: "new/made.txt", content: "made\n" }],
+				["edit_file", { path: "a.txt", edits: [{ oldText: "hello", newText: "changed" }] }],
+				["write_file", { path: "locked/x", content: "x" }],
+				["shell", { command: probe }],
+				["shell", { command: "seq 1 100000" }],
+			],
+			// Pi keeps the whole of a long output in a file the worker may read.
+			(sent) => [["read_file", { path: answers(sent).match(/Full output: ([^\s"\\\]]+)/)?.[1] ?? "none", offset: 99990 }]],
+			// A command runs alone: a read beside it sees only what it left.
+			[
+				["shell", { command: `rm -r swapped && ln -s ${keys} swapped` }],
+				["read_file", { path: "swapped/key" }],
+			],
+		];
+		await work({ ...env, OMS_V2_SANDBOX: JSON.stringify(wrap) });
+		await new Promise((done) => setTimeout(done, 1500));
+		assert.deepEqual(names(requests[0]), ["edit_file", "find_files", "grep_files", "list_dir", "read_file", "shell", "write_file"]);
+		const said = answers(requests[1]);
+		assert.equal(said.split("is outside what this worker may read").length - 1, refusedReads.length - 1, said);
+		// grep reports a path outside the view as one that does not exist.
+		assert.match(said, /Path not found/);
+		assert.doesNotMatch(said, /PRIVATE-|BEFORE-THE-SWAP|socket-shown|SECRET_TOKEN|PI_/, said);
+		assert.equal(said.split("is outside your copy or in its .git").length - 1, refusedWrites.length, said);
+		assert.match(said, /hello/);
+		assert.match(said, /sockets:\[\]/);
+		assert.match(said, /run:\[\]/);
+		const shown = said.match(/env:\[([^\]]*)\]/)?.[1]?.trim().split(" ") ?? [];
+		const kept = /^(_|HOME|PATH|PWD|SHLVL|TMPDIR|LANG|LANGUAGE|LC_\w+|TERM|TZ|CARGO_HOME|RUSTUP_HOME|NVM_DIR|VIRTUAL_ENV|CONDA_PREFIX)$/;
+		assert.deepEqual(shown.filter((name) => !kept.test(name)), [], said);
+		assert.ok(shown.includes("HOME") && shown.includes("TMPDIR"), said);
+		assert.match(said, /Read-only file system/);
+		assert.match(answers(requests[2]), /100000/);
+		assert.match(answers(requests[3]), /swapped\/key is outside what this worker may read/);
+		assert.doesNotMatch(answers(requests[3]), /BEFORE-THE-SWAP/);
 		assert.deepEqual(readdirSync(outside), ["theirs"]);
 		assert.equal(readFileSync(join(outside, "theirs"), "utf8"), "hello\n");
 		assert.equal(readFileSync(join(copy, ".git"), "utf8"), "gitdir: elsewhere\n");
 		assert.equal(readFileSync(join(copy, "new/made.txt"), "utf8"), "made\n");
 		assert.equal(readFileSync(join(copy, "a.txt"), "utf8"), "changed\n");
-		assert.equal(existsSync(join(copy, "by-shell")), bwrap);
 		assert.deepEqual(readdirSync(join(copy, "locked")), []);
-		const answers = JSON.stringify(requests[1].messages.filter((m: { role: string }) => m.role === "tool"));
-		assert.equal(answers.split("is outside your copy or in its .git").length - 1, 5, answers);
-		// The reading tools refuse the credential folders, also through a link.
-		assert.equal(answers.split("which holds credentials workers may not read").length - 1, 5, answers);
-		assert.doesNotMatch(answers, /PRIVATE-KEY/);
-		assert.match(answers, /public-notes/);
-		if (bwrap) assert.match(answers, /Read-only file system/);
-		// Without the copy and the boundary from the core, nothing may write.
+		assert.ok(existsSync(join(copy, "by-shell")));
+		// What a command started ended with it.
+		assert.ok(!existsSync(join(copy, "late.txt")));
+		// A read-only worker gets the reading tools, kept to its folder.
+		script = [[["read_file", { path: "a.txt" }], ["read_file", { path: join(outside, "theirs") }]]];
+		await work(given(copy));
+		assert.deepEqual(names(requests[4]), ["find_files", "grep_files", "list_dir", "read_file"]);
+		assert.match(answers(requests[5]), /changed.*is outside what this worker may read/);
+		// Without what the core gives, a worker has no tool at all.
 		await work({});
-		assert.deepEqual(names(requests[2]), ["find", "grep", "ls", "read"]);
+		assert.deepEqual(names(requests[6]), []);
 	} finally {
+		host.close();
 		close();
 		await r.close();
 	}
 });
 
-test("a Pi worker writes inside its boundary, so a link swapped in after the check leads nowhere", async (t) => {
-	if (spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status !== 0) return t.skip("bwrap does not work here");
+test("a Pi worker writes inside its boundary, so a link swapped in after the check leads nowhere", { skip: !boundary && !required && "bwrap does not work here" }, async () => {
 	const r = rig();
 	const [copy, outside] = [join(r.home, "copy"), join(r.home, "outside")];
 	mkdirSync(copy);
 	mkdirSync(outside);
 	// What a folder of the copy checked a moment ago may have become.
 	symlinkSync(outside, join(copy, "was-a-folder"));
-	const wrap = ["bwrap", "--ro-bind", "/", "/", "--bind", copy, copy, "--"];
+	const wrap = JSON.parse(given(copy, "--write").OMS_V2_SANDBOX ?? "");
 	try {
-		await assert.rejects(sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "was-a-folder", "x")], "x"), /Read-only/);
-		await assert.rejects(sandboxed(wrap, ["mkdir", "-p", "--", join(copy, "was-a-folder", "made")]), /Read-only/);
+		await assert.rejects(sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "was-a-folder", "x")], "x"));
+		await assert.rejects(sandboxed(wrap, ["mkdir", "-p", "--", join(copy, "was-a-folder", "made")]));
 		assert.deepEqual(readdirSync(outside), []);
 		await sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "y")], "y\n");
 		assert.equal(readFileSync(join(copy, "y"), "utf8"), "y\n");

@@ -44,7 +44,7 @@
   ],
   "provider": [
     "account", "auth", "auth_method", "billing", "checked_at", "id", "models", "models_source", "notes",
-    "plan", "program", "provider", "quota", "state", "supports", "transport", "vendor", "version"
+    "plan", "program", "provider", "quota", "sandbox", "state", "supports", "transport", "vendor", "version"
   ],
   "change": [
     "after", "at", "before", "files", "gone", "id", "kind", "label", "left_out", "of", "session", "total"

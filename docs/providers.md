@@ -9,7 +9,7 @@ the run while its shell tool was working and looked for survivors.
 |---|---|---|---|---|---|
 | Plan | ChatGPT | Claude | Google AI | Kiro | logins made in Pi |
 | Picked automatically | yes | yes | yes | no | no |
-| Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only |
+| Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only, kept to an allowlist |
 | Apps, plugins, MCP, hooks closed by | feature switches | tool list, empty settings | deny rule | untrusted workspace, denied approvals | start options |
 | Write run | yes | yes | yes | no | where bwrap works |
 | Instruction during a run | no | yes | no | no | no |
@@ -31,29 +31,43 @@ the text does not name this case, so automatic use is your decision: add
 ([FAQ](https://antigravity.google/docs/faq)). **Claude** runs through its own
 CLI; Pi's Anthropic login is not used as a worker.
 
-**Pi writes** inside a boundary from OMS, because it has none of its own: its
-working folder "does not prevent commands from accessing other paths". A write
-run loads `src/worker.ts` of the installed extension with `-e`; the other start
-options stay, and the Pi you use never loads that file. Its tools are
-`edit_file`, `write_file` and `shell`, not Pi's names, so a Pi that failed to
-load it has no tool that writes. `edit_file` and `write_file` refuse a target
-whose real path, links resolved and for a new file through its nearest existing
-parent, is outside the copy or in its `.git`, and then write under bwrap, so a
-link swapped in after that check meets a read-only view. `shell` runs each
-command under bwrap, which mirrors Claude's sandbox with no domain allowed and
-Codex's `workspace-write`: no network, only the copy writable and its `.git`
-not, a private `/tmp` as `TMPDIR`, and everything else readable except
-`~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.azure` and `~/.gnupg`, which Claude
-hides by default, and `~/.kube` and `~/.docker`, cluster and registry logins
-that a worker without network cannot use. Pi itself and its read tools stay
-outside, as in a read-only run: its logins and token refreshes write to
-`~/.pi/agent`, which no command may change. Claude's headless worker cannot
-read outside its working folder at all, since no one can approve that, so
-`read`, `ls`, `grep` and `find` refuse those credential folders, and a search
-that would walk into one. The probe starts bwrap once. Where
-that fails (not installed, macOS, user namespaces refused, as by AppArmor on
-newer Ubuntu or on many clusters) Pi stays read-only, and a write run is refused
-with the reason.
+**Pi runs** inside a boundary from OMS, because it has none of its own: its
+working folder "does not prevent commands from accessing other paths". The
+boundary is an allowlist, the way Claude's headless worker cannot read outside
+its working folder (no one can approve that): what is not named does not exist
+for the worker.
+
+- Every Pi run, read-only or write, loads `src/worker.ts` of the installed
+  extension with `-e`; the other start options stay, and the Pi you use never
+  loads that file. Its tools are `read_file`, `list_dir`, `grep_files`,
+  `find_files`, and for a write run `edit_file`, `write_file` and `shell`: not
+  Pi's names, so a Pi that failed to load it has no tool at all. The probe asks
+  Pi, without a model, whether the file loads; if not, Pi does not run.
+- The reading tools take the path Pi itself resolved (`file://` addresses,
+  `~`, look-alike spaces and all), follow its links once, and refuse it unless
+  it lies in the run's folder (the repository, or the copy), the system
+  (`/usr`, `/etc`, `/opt` and the like), the toolchains of the home directory
+  (`~/.cargo/bin`, `~/.cargo/registry`, `~/.cargo/git`, `~/.rustup`, `~/.nvm`,
+  `~/.local/bin`, `~/.local/share/pnpm`), the Git repository behind a copy, or
+  `sandbox_read`. So no login of Pi, Codex, Claude or `gh`, no `~/.ssh`, and no
+  file the copy left out can be read. Pi's own file for a long command's whole
+  output is in a folder of the worker's own.
+- `edit_file` and `write_file` refuse a target whose real path is outside the
+  copy or in its `.git`, then write under bwrap, so a link swapped in after
+  that check meets a read-only view.
+- `shell` runs each command under bwrap, in the same view: the system and
+  toolchains read-only, the copy writable but not its `.git`, an empty home,
+  `/tmp` and `/run`, a fresh `/dev`, no network, and only `PATH`, `HOME`,
+  `TMPDIR`, the locale, `TERM`, `TZ` and the toolchains' own variables; keys,
+  even those `pass_env` gives Pi, stay out. No socket of the host is reachable,
+  neither a desktop bus nor a container daemon. It runs alone, never beside
+  another tool, and what it starts ends with it.
+- The probe runs the real boundary once: the copy must be writable, a folder
+  outside it not, `/run` empty and only the loopback device there. Where that
+  fails (no bwrap, macOS, user namespaces refused, as by AppArmor on newer
+  Ubuntu or on many clusters, no absolute `HOME`) Pi stays read-only, and a
+  write run is refused with the reason. A write run uses the bwrap the probe
+  found.
 
 **Instructions during a run.** Only Claude's headless input takes one that the
 running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has
@@ -258,6 +272,7 @@ nothing decides who is next.
 ```toml
 order = ["codex", "claude", "agy"]
 pass_env = []                       # more variables for workers, `NAME` or `PREFIX*`
+sandbox_read = []                   # more folders Pi workers may read, such as a Python environment
 tmux = true                         # open Pi inside tmux, so that it outlives its terminal
 hud = "auto"                        # or "compact", "minimal", "sidebar", "off"
 bash = true                         # background commands and shorter output in Pi; false leaves its bash alone

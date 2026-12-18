@@ -57,6 +57,17 @@ case "$me $*" in
     echo '{"status":"not_ready"}'
     exit 1 ;;
 "pi auth check"*) echo '{"status":"not_ready"}'; exit 1 ;;
+"pi --mode rpc"*" -e "*)
+    # Lists the command of the worker extension, unless it is missing or broken.
+    read -r _
+    prev=; for word; do [ "$prev" != -e ] || ext=$word; prev=$word; done
+    if [ -f "$ext" ] && [ ! -f "$HOME/pi.worker.broken" ]; then
+        echo '{"id":"1","type":"response","data":{"commands":[{"name":"oms-worker","source":"extension"}]}}'
+    else
+        echo '{"id":"1","type":"response","data":{"commands":[]}}'
+    fi
+    cat >/dev/null
+    exit ;;
 "pi --mode rpc"*)
     read -r _
     answer pi.models '{"id":"1","data":{"models":[{"provider":"openai-codex","id":"gpt-9-luna","baseUrl":"https://chatgpt.com/backend-api","reasoning":true,"thinkingLevelMap":{"off":null,"minimal":"low"},"contextWindow":272000},{"provider":"xai","id":"paid","baseUrl":"https://api.x.ai"},{"provider":"openrouter","id":"any/model","baseUrl":"https://openrouter.ai"}]}}'

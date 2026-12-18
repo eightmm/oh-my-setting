@@ -21,6 +21,23 @@ pub struct Rig {
     _lock: fs::File,
 }
 
+/// Where the Pi worker extension is installed in the private HOME.
+pub const WORKER: &str = ".local/share/oms-v2/pi/src/worker.ts";
+
+/// Whether this host's bwrap can make a boundary, which Pi's write runs need. Where
+/// `OMS_REQUIRE_BWRAP` is set it must; elsewhere a test without it skips that part.
+pub fn boundary() -> bool {
+    let works = Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(
+        works || std::env::var_os("OMS_REQUIRE_BWRAP").is_none(),
+        "bwrap is required"
+    );
+    works
+}
+
 impl Rig {
     pub fn new() -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
@@ -44,7 +61,6 @@ impl Rig {
         for name in ["codex", "claude", "agy", "kiro-cli", "pi"] {
             symlink(&fake, home.join("bin").join(name)).unwrap();
         }
-        symlink(fake.with_file_name("bwrap.sh"), home.join("bin/bwrap")).unwrap();
         // `doctor` asks this one's daemon: no test may find the real one.
         symlink("/usr/bin/false", home.join("bin/tailscale")).unwrap();
         fs::write(home.join("oms"), env!("CARGO_BIN_EXE_oms-v2")).unwrap();
@@ -59,6 +75,8 @@ impl Rig {
         rig.git(&["add", "."]);
         let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
         rig.git(&[&id[..], &["commit", "-qm", "i"]].concat());
+        // Pi runs only with the extension that keeps its tools in their place.
+        rig.put(WORKER, "");
         rig
     }
 
@@ -70,6 +88,12 @@ impl Rig {
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Makes bwrap fail to start, as where user namespaces are refused.
+    pub fn break_bwrap(&self) {
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/bwrap.sh");
+        symlink(fs::canonicalize(fake).unwrap(), self.home.join("bin/bwrap")).unwrap();
     }
 
     /// Replaces a file in the private HOME, such as a probe answer.

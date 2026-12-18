@@ -15,7 +15,7 @@ type Row = [id: string, group: string | null, used: number, resets: number | nul
 
 const provider = (id: string, rows?: Row[], extra: Partial<Provider> = {}, at = now): Provider => ({
 	id, provider: id, vendor: id, transport: "cli", program: `/bin/${id}`, version: "1", auth: "ok", auth_method: null, plan: null, account: null, state: "available",
-	billing: "subscription", models: [], models_source: "", notes: [], checked_at: now,
+	billing: "subscription", models: [], models_source: "", sandbox: null, notes: [], checked_at: now,
 	quota: rows
 		? { windows: rows.map(([w, group, used_percent, resets_at]) => ({ id: w, group, used_percent, resets_at })), overage: "disabled", observed_at: at, source: "test" }
 		: null,

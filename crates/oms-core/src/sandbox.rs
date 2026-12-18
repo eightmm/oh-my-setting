@@ -1,8 +1,9 @@
-//! An OS boundary for the commands of a worker whose CLI brings none: bwrap, on
-//! Linux. It mirrors Claude's sandbox with no domain allowed and Codex's
-//! workspace-write: no network, the copy writable but not its link to the
-//! repository, a private /tmp, and the rest readable except the credentials
-//! Claude hides by default, and those of Kubernetes and Docker.
+//! A boundary for a worker whose CLI brings none, built from an allowlist: what
+//! is not named here does not exist for it. Its commands run under bwrap, on
+//! Linux: the system folders and the toolchains of the home directory
+//! read-only, the copy writable but not its `.git`, an empty home, `/tmp` and
+//! `/run` (so no socket of the host can be reached), no network, and only the
+//! environment named here. Its own file tools read only the same folders.
 use crate::process::{self, Spec};
 use std::{
     ffi::OsString,
@@ -10,16 +11,34 @@ use std::{
     time::Duration,
 };
 
-/// Folders of the home directory that Claude's sandbox hides by default; a
-/// worker without network has no use for cluster and registry logins either.
-const HIDDEN: &[&str] = &[
-    ".ssh",
-    ".aws",
-    ".config/gcloud",
-    ".azure",
-    ".gnupg",
-    ".kube",
-    ".docker",
+/// Folders of a Linux system that commands need.
+const SYSTEM: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt",
+];
+/// Toolchains in the home directory: programs and caches, without the logins
+/// beside them, such as `~/.cargo/credentials.toml`.
+const TOOLCHAINS: &[&str] = &[
+    ".cargo/bin",
+    ".cargo/registry",
+    ".cargo/git",
+    ".rustup",
+    ".nvm",
+    ".local/bin",
+    ".local/share/pnpm",
+];
+/// The environment commands keep, besides `HOME` and `TMPDIR`, which the
+/// boundary sets. Keys and logins, even those `pass_env` gives the worker, stay out.
+const ENV: &[&str] = &[
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "TERM",
+    "TZ",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "NVM_DIR",
+    "VIRTUAL_ENV",
+    "CONDA_PREFIX",
 ];
 
 /// The home directory the worker gets.
@@ -29,106 +48,224 @@ pub fn home() -> Option<PathBuf> {
         .filter(|h| h.is_absolute())
 }
 
-/// The credential folders of `home`, which workers may not read.
-pub fn hidden(home: Option<&Path>) -> Vec<PathBuf> {
-    home.map_or_else(Vec::new, |home| {
-        HIDDEN.iter().map(|name| home.join(name)).collect()
-    })
+/// What a worker may read besides its own folder, where it exists: the system,
+/// the toolchains of `home`, the Git repository behind `dir`, and `extra` from
+/// the config (absolute, or under `~/`).
+pub fn readable(dir: &Path, home: Option<&Path>, extra: &[String]) -> Vec<PathBuf> {
+    let system = SYSTEM.iter().map(PathBuf::from);
+    let tools = home
+        .into_iter()
+        .flat_map(|home| TOOLCHAINS.iter().map(move |t| home.join(t)));
+    let extra = extra.iter().filter_map(|p| match p.strip_prefix("~/") {
+        Some(rest) => home.map(|home| home.join(rest)),
+        None => Some(PathBuf::from(p)).filter(|p| p.is_absolute()),
+    });
+    let mut all: Vec<PathBuf> = system
+        .chain(tools)
+        .chain(repository(dir))
+        .chain(extra)
+        .collect();
+    all.retain(|p| p.exists());
+    all.dedup();
+    all
+}
+
+/// Git's folder for a worktree copy: its `.git` file names it, and `commondir`
+/// there the repository's. Commands read it so that `git status` works.
+fn repository(copy: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(copy.join(".git")).ok()?;
+    let own = copy.join(text.strip_prefix("gitdir:")?.trim());
+    let common = std::fs::read_to_string(own.join("commondir"))
+        .map(|c| own.join(c.trim()))
+        .unwrap_or(own);
+    std::fs::canonicalize(common).ok()
+}
+
+/// The environment commands keep, from this process's.
+pub fn env() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(name, _)| ENV.contains(&name.as_str()) || name.starts_with("LC_"))
+        .collect()
 }
 
 /// The command that runs a program inside the boundary for `copy`, up to its `--`.
-pub fn wrap(bwrap: &Path, copy: &Path, home: Option<&Path>) -> Vec<String> {
+pub fn wrap(
+    bwrap: &Path,
+    copy: &Path,
+    home: &Path,
+    readable: &[PathBuf],
+    env: &[(String, String)],
+) -> Vec<String> {
     let at = |path: &Path| path.display().to_string();
-    let mut args = vec![at(bwrap)];
-    let mut add = |words: &[&str]| args.extend(words.iter().map(|w| w.to_string()));
-    add(&["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
-    add(&["--tmpfs", "/tmp", "--bind", &at(copy), &at(copy)]);
+    // A mount hides what lies below it, so parents go first.
+    let mut mounts: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    let mut mount = |dest: &Path, words: Vec<String>| mounts.push((dest.into(), words));
+    let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    mount(Path::new("/dev"), words(&["--dev", "/dev"]));
+    mount(Path::new("/proc"), words(&["--proc", "/proc"]));
+    for dir in [Path::new("/tmp"), Path::new("/run"), home] {
+        mount(dir, vec!["--tmpfs".into(), at(dir)]);
+    }
+    for path in readable {
+        // A merged /usr has /bin and the like as links into it.
+        let link = SYSTEM
+            .iter()
+            .any(|s| Path::new(s) == path)
+            .then(|| std::fs::read_link(path));
+        match link {
+            Some(Ok(to)) => mount(path, vec!["--symlink".into(), at(&to), at(path)]),
+            _ => mount(path, vec!["--ro-bind".into(), at(path), at(path)]),
+        }
+    }
+    mount(copy, vec!["--bind".into(), at(copy), at(copy)]);
     // A copy is a Git worktree: its `.git` names the caller's repository.
     let link = copy.join(".git");
     if link.exists() {
-        add(&["--ro-bind", &at(&link), &at(&link)]);
+        mount(&link, vec!["--ro-bind".into(), at(&link), at(&link)]);
     }
-    // An empty folder over each; one that does not exist cannot be read anyway.
-    for dir in hidden(home).iter().filter(|dir| dir.is_dir()) {
-        add(&["--tmpfs", &at(dir)]);
-    }
-    add(&[
+    mounts.sort_by_key(|(dest, _)| dest.components().count());
+    let mut args = vec![at(bwrap)];
+    args.extend(mounts.into_iter().flat_map(|(_, words)| words));
+    args.extend(words(&[
         "--unshare-net",
         "--unshare-pid",
+        "--unshare-ipc",
+        "--unshare-uts",
         "--die-with-parent",
         "--new-session",
-    ]);
-    add(&["--setenv", "TMPDIR", "/tmp", "--"]);
+        "--clearenv",
+    ]));
+    for (name, value) in env {
+        args.extend(["--setenv".into(), name.clone(), value.clone()]);
+    }
+    args.extend(["--setenv".into(), "HOME".into(), at(home)]);
+    args.extend(words(&["--setenv", "TMPDIR", "/tmp", "--"]));
     args
 }
 
-/// Where bwrap is, if it can make the boundary here; why not otherwise. Starts
-/// it once in a scratch directory, and calls no model.
-pub async fn check(scratch: &Path) -> Result<PathBuf, String> {
+/// What the probe asks inside the boundary; it prints `sealed` only if all holds.
+const PROBE: &str = r#"echo ok >"$0/made" || exit 1
+if (echo x >"$1/out") 2>/dev/null; then echo "a folder outside the copy is writable"; exit 1; fi
+if [ -n "$(ls -A /run 2>/dev/null)" ]; then echo "the host's /run is shown"; exit 1; fi
+if [ "$(grep -c : /proc/net/dev)" != 1 ]; then echo "the network is shown"; exit 1; fi
+echo sealed"#;
+
+/// Where bwrap is, if it can make the boundary here; why not otherwise. Runs
+/// the real boundary once in a scratch directory, and calls no model.
+pub async fn check(
+    scratch: &Path,
+    home: Option<&Path>,
+    extra: &[String],
+) -> Result<PathBuf, String> {
     if !cfg!(target_os = "linux") {
         return Err("write runs need bwrap, which is Linux only".into());
     }
+    let home = home.ok_or("write runs need HOME to be an absolute path")?;
     let bwrap = crate::provider::find_program(None, "bwrap")
         .ok_or("write runs need bwrap, which is not installed")?;
-    let dir = scratch.join(format!("sandbox-check-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("sandbox check: {e}"))?;
-    let mut args = wrap(&bwrap, &dir, home().as_deref());
+    seal(bwrap, scratch, home, extra).await
+}
+
+async fn seal(
+    bwrap: PathBuf,
+    scratch: &Path,
+    home: &Path,
+    extra: &[String],
+) -> Result<PathBuf, String> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = scratch.join(format!("sandbox-check-{}-{nanos}", std::process::id()));
+    let (copy, outside) = (dir.join("copy"), dir.join("outside"));
+    for d in [&copy, &outside] {
+        std::fs::create_dir_all(d).map_err(|e| format!("sandbox check: {e}"))?;
+    }
+    let readable = readable(&copy, Some(home), extra);
+    let mut args = wrap(&bwrap, &copy, home, &readable, &env());
     let program = PathBuf::from(args.remove(0));
-    args.extend(["/bin/sh", "-c", "echo ok >\"$0/made\""].map(String::from));
-    args.push(dir.display().to_string());
+    args.extend(["/bin/sh", "-c", PROBE].map(String::from));
+    args.extend([&copy, &outside].map(|d| d.display().to_string()));
     let spec = Spec {
         program,
         args: args.into_iter().map(OsString::from).collect(),
         env: process::helper_env(&[]),
         merged: false,
-        cwd: dir.clone(),
+        cwd: copy.clone(),
         stdin: Vec::new(),
         hold_stdin: false,
         timeout: Duration::from_secs(10),
     };
     let ran = process::capture(spec).await;
-    let made = std::fs::read_to_string(dir.join("made")).unwrap_or_default();
+    let made = std::fs::read_to_string(copy.join("made")).unwrap_or_default();
+    let escaped = outside.join("out").exists();
     let _ = std::fs::remove_dir_all(&dir);
-    match ran {
-        Ok((0, ..)) if made == "ok\n" => Ok(bwrap),
-        Ok((_, _, err)) => {
-            let why = err.lines().next().unwrap_or("it failed").trim().to_string();
-            Err(format!(
-                "write runs need bwrap, which does not work here: {why}"
-            ))
+    let why = match ran {
+        Ok((0, out, _)) if out.trim() == "sealed" && made == "ok\n" && !escaped => {
+            return Ok(bwrap);
         }
-        Err(e) => Err(format!(
-            "write runs need bwrap, which does not work here: {e}"
-        )),
-    }
+        Ok((_, out, err)) => {
+            let line = |text: &str| text.lines().next().map(|l| l.trim().to_string());
+            line(&out)
+                .filter(|l| !l.is_empty())
+                .or(line(&err))
+                .unwrap_or("it failed".into())
+        }
+        Err(e) => e.to_string(),
+    };
+    Err(format!(
+        "write runs need bwrap, which does not work here: {why}"
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixListener;
+
+    /// Fails where bwrap must work but does not; otherwise says why it skipped.
+    fn required(why: &str) {
+        assert!(
+            std::env::var_os("OMS_REQUIRE_BWRAP").is_none(),
+            "bwrap is required: {why}"
+        );
+        eprintln!("skipped: {why}");
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::canonicalize(base).unwrap()
+    }
 
     /// The boundary itself, where bwrap works on this host.
     #[tokio::test]
-    async fn only_the_copy_is_writable_and_there_is_no_network_nor_credentials() {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(format!("sandbox-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+    async fn only_the_copy_and_toolchains_exist_with_no_network_socket_or_key() {
+        let base = scratch("sandbox-test");
         let (copy, outside, home) = (base.join("copy"), base.join("outside"), base.join("home"));
-        std::fs::create_dir_all(&copy).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        for dir in hidden(Some(&home)) {
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(dir.join("secret"), "private\n").unwrap();
+        for dir in [
+            &copy,
+            &outside,
+            &home.join(".cargo/bin"),
+            &home.join(".ssh"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
         }
-        std::fs::write(home.join("notes"), "public\n").unwrap();
-        let bwrap = match check(&base).await {
+        let secrets = [".ssh/id_test", ".cargo/credentials.toml", "notes"];
+        for file in secrets {
+            std::fs::write(home.join(file), "private\n").unwrap();
+        }
+        std::fs::write(home.join(".cargo/bin/tool"), "tool\n").unwrap();
+        std::fs::create_dir_all(home.join(".venv")).unwrap();
+        std::fs::write(home.join(".venv/python"), "venv\n").unwrap();
+        // A socket of the host, as a desktop session or a container daemon has.
+        let socket = base.join("host.sock");
+        let _listening = UnixListener::bind(&socket).unwrap();
+        let bwrap = match check(&base, Some(&home), &[]).await {
             Ok(bwrap) => bwrap,
-            Err(why) => {
-                eprintln!("skipped: {why}");
-                return;
-            }
+            Err(why) => return required(&why),
         };
         std::fs::write(copy.join(".git"), "gitdir: elsewhere\n").unwrap();
         let script = r#"echo in >"$0/in"
@@ -136,36 +273,66 @@ mod tests {
             echo x >>"$0/.git" 2>/dev/null && echo wrote-link
             echo tmp >/tmp/t && cat /tmp/t
             grep -c : /proc/net/dev
-            cat "$2/notes" "$2"/.*/secret "$2"/.config/*/secret 2>/dev/null"#;
-        let mut args = wrap(&bwrap, &copy, Some(&home));
+            cat "$2/.cargo/bin/tool" "$2/.venv/python"
+            cat "$2/notes" "$2/.ssh/id_test" "$2/.cargo/credentials.toml" 2>/dev/null
+            [ -e "$3" ] && echo socket-shown
+            find / -path /proc -prune -o -type s -print 2>/dev/null
+            ls -A /run
+            env | cut -d= -f1 | sort | tr '\n' ' '"#;
+        // A folder from `sandbox_read`; a relative one means nothing.
+        let extra = ["~/.venv".to_string(), "relative".to_string()];
+        let readable = readable(&copy, Some(&home), &extra);
+        let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let mut args = wrap(&bwrap, &copy, &home, &readable, &env);
         let program = args.remove(0);
-        // This checkout can lie under /tmp, which the boundary replaces: the
-        // test folder is shown as one elsewhere would be, read-only.
-        let tmp = args.iter().position(|a| a == "/tmp").unwrap() + 1;
-        let shown = base.display().to_string();
-        args.splice(tmp..tmp, ["--ro-bind".into(), shown.clone(), shown]);
         let out = std::process::Command::new(program)
             .args(args)
             .args(["/bin/sh", "-c", script])
-            .arg(&copy)
-            .arg(&outside)
-            .arg(&home)
+            .args([&copy, &outside, &home, &socket])
+            .env("SECRET_TOKEN", "private")
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
         assert_eq!(std::fs::read_to_string(copy.join("in")).unwrap(), "in\n");
-        assert!(
-            !outside.join("out").exists() && !text.contains("wrote-outside"),
-            "{text}"
-        );
-        assert!(!text.contains("wrote-link"), "{text}");
+        assert!(!outside.join("out").exists(), "{text}");
         assert_eq!(
             std::fs::read_to_string(copy.join(".git")).unwrap(),
             "gitdir: elsewhere\n"
         );
-        // A private /tmp, only the loopback device, and no credentials.
+        // A private /tmp, only the loopback device, the toolchain and nothing
+        // else of home, no socket, and only the environment named.
         let lines = text.lines().collect::<Vec<_>>();
-        assert_eq!(lines, ["tmp", "1", "public"], "{text}");
+        assert_eq!(
+            lines,
+            ["tmp", "1", "tool", "venv", "HOME PATH PWD TMPDIR "],
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A bwrap that runs the command but builds no boundary is not taken for one.
+    #[tokio::test]
+    async fn the_probe_refuses_a_boundary_that_does_not_hold() {
+        let base = scratch("sandbox-noop");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let noop = bin.join("bwrap");
+        std::fs::write(
+            &noop,
+            "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n",
+        )
+        .unwrap();
+        let mut mode = std::fs::metadata(&noop).unwrap().permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o755);
+        std::fs::set_permissions(&noop, mode).unwrap();
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let why = seal(noop, &base, &home, &[]).await.unwrap_err();
+        assert!(
+            why.contains("a folder outside the copy is writable"),
+            "{why}"
+        );
+        assert!(check(&base, None, &[]).await.unwrap_err().contains("HOME"));
         let _ = std::fs::remove_dir_all(&base);
     }
 }
