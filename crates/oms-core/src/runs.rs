@@ -1333,7 +1333,7 @@ impl Manager {
                 FailureKind::BillingBlocked,
                 format!(
                     "the user's yes to pay for every run on {account} ended before this run could \
-                     start, so it was not started"
+                     start, so it was not started. Do not start it again unless the user asks"
                 ),
             ));
         }
@@ -1355,7 +1355,7 @@ impl Manager {
             }
             live.withdrawn = Some(format!(
                 "the user withdrew their yes to pay for every run on {on} before this run \
-                 started, so it was not started"
+                 started, so it was not started. Do not start it again unless the user asks"
             ));
             live.cancel.send_replace(true);
             stopped.push(live.run.clone());

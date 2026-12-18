@@ -22,7 +22,7 @@ const AFAR = /\boms-v2\s+(on|attach)\s/;
 /** New sizes often come in rows. */
 const RESIZE_MS = 100;
 /** A reply that only says to go on keeps the goal before it; any other request is the goal. */
-const GO_ON = /^(계속(해|하자|해줘|해 ?주세요|진행(해|해줘)?)?|응|어|네|예|그래|좋아|ㅇㅇ|ㄱㄱ|고|진행(해|해줘|하자|해 ?주세요)?|ok(ay)?|yes|yep|yeah|sure|go( on| ahead)?|continue|proceed|carry on|keep going|do it|please do)[\s.!?~]*$/i;
+const GO_ON = /^((계속(해|하자|해줘|해 ?주세요|진행(해|해줘)?)?|응|어|네|예|그래|좋아|ㅇㅇ|ㄱㄱ|진행(해|해줘|하자|해 ?주세요)?|ok(ay)?|yes|yep|yeah|sure|go( on| ahead)?|continue|proceed|carry on|keep going|do it|please do)[\s.,!?~]*)+$/i;
 
 /** The pane outlives /new and /reload, for which Pi builds the extension anew. */
 const PANES = Symbol.for("oms-v2.pane");

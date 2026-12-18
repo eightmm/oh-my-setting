@@ -136,6 +136,9 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => t.function.name.startsWith("oms_")));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
 		assert.ok(schemas.length + rules.join("\n").length <= 4_900, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		// Cuts keep what a model gets wrong without it.
+		assert.match(rules.join("\n"), /keep short commands in the foreground[^]*outlast Pi as a detached process or cluster job/);
+		assert.match(JSON.stringify(requests[0].tools.find((t: { function: { name: string } }) => t.function.name === "bash")), /record_workspace[^}]*omit for ordinary jobs/);
 		const answers = requests[1].messages.filter((m: { role: string }) => m.role === "tool");
 		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+[^]*Nobody answered whether to pay for codex-api/);
 		assert.equal(r.calls().length, 2);

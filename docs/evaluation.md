@@ -81,10 +81,10 @@ Characters are those of the messages and tools as sent.
 | D. B and pi-mobile | 10,999 | 2,748 | pi-mobile: none while `/remote` is off |
 | E. all | 19,469 | 4,979 | |
 
-Three guidance lines came back after this count (keep short commands in the
-foreground, start what must outlast Pi as a detached process or cluster job,
-`record_workspace` only for verification): 124 characters more, about 30 tokens by
-estimate, not counted again.
+After this count the accounts came back into `provider` of `oms_delegate`, and three
+guidance lines into `bash` (keep short commands in the foreground, start what must
+outlast Pi as a detached process or cluster job, `record_workspace` only for
+verification): 148 characters more, about 35 tokens by estimate, not counted again.
 
 OMS's part, before and now, in tokens: rules in Pi's system prompt 277 and 148,
 `background`, `wake` and `record_workspace` of `bash` 93 and 76, `oms_delegate` 394 and
