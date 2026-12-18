@@ -119,12 +119,17 @@ export function provider(p: Provider, notes = false): string {
 	const login = { ok: "logged in", required: "login required", unknown: "login unknown" }[p.auth];
 	const plan = p.plan ? ` (${p.plan})` : "";
 	const quota = p.quota
-		? `left ${p.quota.windows.map((w) => (REFUSALS[w.id] ? `none: ${REFUSALS[w.id]?.why}, ${REFUSALS[w.id]?.until}` : `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`)).join(", ")}`
+		? `left ${p.quota.windows
+				.map((w) => {
+					const refused = refusal(w.id);
+					return refused ? `none: ${refused.why}, ${refused.until}` : `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`;
+				})
+				.join(", ")}`
 		: p.provider === "pi"
 			? "Pi reports no plan limits"
 			: "quota unknown";
 	const credits = p.quota ? { disabled: ", credits off", enabled: ", account has credits", unknown: ", credits unknown" }[p.quota.overage] : "";
-	const refused = p.quota?.windows.some((w) => REFUSALS[w.id]);
+	const refused = p.quota?.windows.some((w) => refusal(w.id));
 	const state = { exhausted: refused ? "" : ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
 	const text = `${p.id}: ${login}, ${p.billing}${plan}, ${quota}${credits}${state}`;
 	return clean(notes ? [text, `  ${p.program} ${p.version ?? ""}${p.account ? ` account #${p.account}` : ""}`, ...p.notes.map((n) => `  ${n}`)].join("\n") : text);
@@ -135,11 +140,26 @@ function reset(at: number | null): string {
 	return left && ` (resets in${left})`;
 }
 
+interface Refusal {
+	short: string;
+	note: string;
+	why: string;
+	until: string;
+}
+
 /**
  * Windows by which the core reports that a provider refuses plan use (`Window::cause`):
- * no share of a plan, and no reset that is known.
+ * no share of a plan, and no reset that is known. `reached:` and `locked:` carry the
+ * provider's own words.
  */
-export const REFUSALS: Record<string, { short: string; note: string; why: string; until: string }> = {
+export function refusal(id: string): Refusal | undefined {
+	const [kind, said] = [id.slice(0, id.indexOf(":") + 1), id.slice(id.indexOf(":") + 1).replaceAll("_", " ")];
+	if (kind === "reached:") return { short: "limit reached", note: `Codex: ${said}`, why: `Codex reports ${said}`, until: "reset unknown" };
+	if (kind === "locked:") return { short: "plan locked", note: `Claude: ${said}`, why: `Claude reports the plan locked (${said})`, until: "reset unknown" };
+	return REFUSALS[id];
+}
+
+const REFUSALS: Record<string, Refusal> = {
 	spend_limit: {
 		short: "spend limit reached",
 		note: "the admin's setting, not 5h/weekly",

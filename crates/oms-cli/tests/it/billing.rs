@@ -87,21 +87,41 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
     let out = rig.cli(&["run", "w"]);
     assert!(!out.status.success());
     assert_eq!(rig.model_calls().len(), 3);
-    // Limits that cannot be read are no proof of a covered run.
-    rig.put("codex.limits", r#"{"id":3,"result":{}}"#);
-    let out = rig.cli(&["run", "--provider", "codex", "v"]);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("billing_blocked"));
-    // A failed read says why, as the server put it.
+    // A read that fails is tried once more; then the last good reading stands for 15
+    // minutes, saying so, and is judged as before: this one is spent.
+    let servers = || rig.read("calls").matches("codex app-server").count();
+    let before = servers();
     rig.put(
         "codex.limits",
         r#"{"id":3,"error":{"code":-32603,"message":"failed to fetch codex rate limits: error sending request"}}"#,
     );
     let codex = &rig.json(&["status", "--json"])["providers"][0];
-    assert_eq!(codex["billing"], "unknown");
+    assert_eq!(servers() - before, 2);
+    assert_eq!(
+        (&codex["billing"], &codex["state"]),
+        (&json!("subscription"), &json!("exhausted"))
+    );
     let notes = codex["notes"].to_string();
+    let said =
+        "this reading failed (plan limits could not be read: failed to fetch codex rate limits";
     assert!(
-        notes.contains("plan limits could not be read: failed to fetch codex rate limits"),
+        notes.contains(said) && notes.contains("ago stands"),
         "{notes}"
+    );
+    let out = rig.cli(&["run", "--provider", "codex", "v"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("quota_exhausted"));
+    // Older, it is no proof of a covered run.
+    rig.age("codex", 901);
+    rig.put("codex.limits", r#"{"id":3,"result":{}}"#);
+    let out = rig.cli(&["run", "--provider", "codex", "v"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("billing_blocked"), "{said}");
+    let codex = &rig.json(&["status", "--json"])["providers"][0];
+    assert_eq!(codex["billing"], "unknown");
+    assert!(
+        codex["notes"]
+            .to_string()
+            .contains("plan limits could not be read")
     );
     // The same holds when the limit is only met during the run.
     rig.put("codex.limits", &limits(10, false));

@@ -134,7 +134,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     let (account, limits) = match account {
         Ok([account, limits]) => (account, limits),
         Err(e) => {
-            s.notes.push(format!("account: {e}"));
+            s.unread(format!("account: {e}"));
             return;
         }
     };
@@ -163,7 +163,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         let why = why.map_or(String::new(), |m| {
             format!(": {}", m.chars().take(160).collect::<String>())
         });
-        s.notes.push(format!("plan limits could not be read{why}"));
+        s.unread(format!("plan limits could not be read{why}"));
     }
 }
 

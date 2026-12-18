@@ -160,6 +160,10 @@ pub struct Status {
     /// When this process read it, to the instant; `checked_at` counts whole seconds.
     #[serde(skip)]
     pub read: Option<std::time::Instant>,
+    /// Why the limits could not be read, where asking for them failed; not where the
+    /// provider has none to report.
+    #[serde(skip)]
+    pub unread: Option<String>,
 }
 
 impl Status {
@@ -184,10 +188,16 @@ impl Status {
             notes: Vec::new(),
             checked_at: crate::now(),
             read: None,
+            unread: None,
         }
     }
     pub fn installed(&self) -> bool {
         self.program.is_some()
+    }
+    /// The note for limits that could not be read, kept to tell a failure from none.
+    pub fn unread(&mut self, why: String) {
+        self.notes.push(why.clone());
+        self.unread = Some(why);
     }
 }
 
@@ -243,6 +253,11 @@ impl Kind {
             Self::Kiro => "kiro",
             Self::Pi => "pi",
         }
+    }
+    /// The longest one reading may take, all its questions together. Kiro's `/usage`
+    /// opens a chat, which takes longer while the computer is busy.
+    pub fn probe_limit(self) -> std::time::Duration {
+        std::time::Duration::from_secs(if self == Self::Kiro { 25 } else { 15 })
     }
     fn program(self) -> &'static str {
         match self {

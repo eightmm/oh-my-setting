@@ -104,7 +104,7 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 	// Some plans count many model groups; the fullest windows are the ones that matter.
 	const windows = [...p.quota.windows].sort((a, b) => b.used_percent - a.used_percent);
 	const parts = windows.slice(0, 3).map((w) => {
-		const refused = format.REFUSALS[w.id];
+		const refused = format.refusal(w.id);
 		if (refused) return `nothing left: ${refused.why}, ${refused.until}`;
 		if (w.resets_at && w.resets_at <= now) return `${w.id} was reset`;
 		const rest = Math.min(100, Math.max(0, 100 - w.used_percent));

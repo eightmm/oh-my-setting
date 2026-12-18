@@ -213,7 +213,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
                 .map(|m| model(m, s.quota.as_ref()))
                 .collect();
         }
-        Err(e) => s.notes.push(format!("usage: {e}")),
+        Err(e) => s.unread(format!("usage: {e}")),
     }
     if s.models.is_empty() {
         // These aliases always track the latest.

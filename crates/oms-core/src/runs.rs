@@ -34,8 +34,23 @@ mod job;
 
 pub const DEPTH_ENV: &str = "OMS_V2_DEPTH";
 const STATUS_TTL: i64 = 300;
-/// The longest a reading of one CLI may take, all its questions together.
-pub const PROBE_LIMIT: Duration = Duration::from_secs(15);
+/// How long a good reading stands in for ones that failed. Usage only rises, but by
+/// little in this time, and the margins before credits stay as they are.
+const KEPT: i64 = 900;
+
+/// A reading kept after one that failed: its limits are older than the look.
+pub fn standing_in(s: &Status) -> bool {
+    s.quota
+        .as_ref()
+        .is_some_and(|q| s.checked_at - q.observed_at > 60)
+}
+
+/// Seconds the limits of `s` may still stand in for a reading that failed.
+fn kept_for(s: &Status) -> i64 {
+    s.quota
+        .as_ref()
+        .map_or(0, |q| q.observed_at + KEPT - crate::now())
+}
 const MAX_TASK: usize = 256 * 1024;
 const MAX_SUMMARY: usize = 6000;
 /// Instructions a worker has not read yet.
@@ -336,8 +351,8 @@ impl Manager {
     async fn look(&self, login: &Login, cached: &Cached, asked: i64, refresh: bool) -> Status {
         let mut slot = cached.lock().await;
         let fresh = |s: &Status| {
-            // An inconclusive probe is worth repeating soon.
-            let unsure = s.installed() && s.billing == Billing::Unknown;
+            // An inconclusive probe, or one that stands in for it, is worth repeating soon.
+            let unsure = s.installed() && s.billing == Billing::Unknown || standing_in(s);
             asked - s.checked_at <= if unsure { 15 } else { STATUS_TTL }
                 // Callers that waited for the same probe share it.
                 && (!refresh || s.checked_at > asked)
@@ -358,23 +373,24 @@ impl Manager {
     /// `STATUS_TTL` ago for the same login, program and settings. `ask` reads at
     /// once, and so for every session that asks at that moment.
     async fn read(&self, login: &Login, ask: bool) -> Status {
-        let secs = PROBE_LIMIT.as_secs();
+        let limit = login.kind.probe_limit();
+        let secs = limit.as_secs();
         let late = || {
             Failure::new(
                 FailureKind::Timeout,
                 format!("its CLI did not answer within {secs} s"),
             )
         };
-        let until = tokio::time::Instant::now() + PROBE_LIMIT;
-        let probe = async || {
+        let attempt = async || {
             let probe = Kind::probe(login, &self.cfg, &self.paths);
-            let Ok(mut status) = tokio::time::timeout_at(until, probe).await else {
+            let Ok(mut status) = tokio::time::timeout(limit, probe).await else {
                 return Err(late());
             };
             let said = [
                 &mut status.version,
                 &mut status.plan,
                 &mut status.auth_method,
+                &mut status.unread,
             ];
             for text in said.into_iter().flatten().chain(&mut status.notes) {
                 *text = scrub::redact(text).into_owned();
@@ -391,10 +407,36 @@ impl Manager {
             }
             Ok(status)
         };
+        // A busy computer or a passing network error: one more try. Then the limits of
+        // the last good reading stand in for a while; one that timed out stays in the cache.
+        let probe = async |last: Option<Status>| {
+            let first = attempt().await;
+            let mut got = match first {
+                Ok(s) if s.unread.is_none() => return Ok(s),
+                _ => attempt().await?,
+            };
+            if got.unread.is_some()
+                && let Some(last) = last.filter(|l| kept_for(l) > 0)
+            {
+                let seen = last.quota.as_ref().map_or(0, |q| q.observed_at);
+                let ago = billing::span(crate::now() - seen);
+                let why = got.unread.take().unwrap_or_default();
+                got.notes.retain(|n| *n != why);
+                got.notes.push(format!(
+                    "this reading failed ({why}); the one from {ago} ago stands"
+                ));
+                got.quota = last.quota;
+                if got.billing == Billing::Unknown {
+                    got.billing = last.billing;
+                }
+            }
+            Ok(got)
+        };
         // Only a settled subscription login is taken from another session for minutes;
         // a login that is missing, metered or unclear may be changed any moment.
         let fresh = |s: &Status, age: i64| {
-            let settled = s.auth == Auth::Ok && s.billing == Billing::Subscription;
+            let settled =
+                s.auth == Auth::Ok && s.billing == Billing::Subscription && !standing_in(s);
             age <= if settled { STATUS_TTL } else { 15 }
         };
         // A command such as `status` asks the CLIs itself, and keeps what it read for
@@ -406,11 +448,14 @@ impl Manager {
             // Waiting for another session's reading counts too; a moment more lets a
             // probe of our own that ran out say so in the cache first.
             Some(name) => {
-                let shared = cache::shared(&self.store, name, ask, fresh, async |_| probe().await);
-                let last = until + Duration::from_millis(500);
-                match tokio::time::timeout_at(last, shared).await {
+                let shared = cache::shared(&self.store, name, ask, fresh, probe);
+                let last = 2 * limit + Duration::from_millis(500);
+                match tokio::time::timeout(last, shared).await {
                     Ok(shared) => shared,
-                    Err(_) => return self.late(login, Some(late())),
+                    Err(_) => {
+                        let kept = cache::kept(&self.store, name).and_then(|k| k.value);
+                        return self.standing(login, kept, late());
+                    }
                 }
             }
             None => Err(Failure::invalid("not shared")),
@@ -422,12 +467,35 @@ impl Manager {
                 return status;
             }
             // It did not answer, now or a moment ago: no new reading.
-            Ok(got) if got.error.is_some() => return self.late(login, got.error),
-            _ => match probe().await {
+            Ok(got) if got.error.is_some() => {
+                let why = got.error.clone().expect("checked");
+                return self.standing(login, got.value, why);
+            }
+            _ => match probe(None).await {
                 Ok(status) => status,
                 Err(why) => return self.late(login, Some(why)),
             },
         };
+        status.read = Some(Instant::now());
+        status
+    }
+
+    /// A reading that failed: the last good one stands for `KEPT` seconds after it was
+    /// read, saying so, and billing is judged on it; after that nothing is known.
+    fn standing(&self, login: &Login, kept: Option<Status>, why: Failure) -> Status {
+        let Some(mut status) = kept.filter(|s| kept_for(s) > 0) else {
+            return self.late(login, Some(why));
+        };
+        let age = status
+            .quota
+            .as_ref()
+            .map_or(0, |q| crate::now() - q.observed_at);
+        let ago = billing::span(age);
+        status.notes.push(format!(
+            "this reading failed ({}); the one from {ago} ago stands",
+            why.message
+        ));
+        status.checked_at = crate::now();
         status.read = Some(Instant::now());
         status
     }

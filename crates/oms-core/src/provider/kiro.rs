@@ -137,6 +137,6 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
                 (s.plan, s.quota) = (Some(plan), Some(quota));
             }
         }
-        Err(e) => s.notes.push(format!("usage: {e}")),
+        Err(e) => s.unread(format!("usage: {e}")),
     }
 }
