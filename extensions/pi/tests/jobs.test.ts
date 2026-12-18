@@ -146,6 +146,15 @@ run("what was cancelled or already read is not told again", async (r) => {
 	assert.deepEqual(r.messages, []);
 });
 
+run("the end of a log comes without routine lines, a read by offset with all", async (r) => {
+	const id = await start(r, "for i in $(seq 300); do echo \"test case_$i ... ok\"; done; echo 'test last ... FAILED'", { wake: true });
+	await until("the end", () => r.messages.length > 0);
+	const end = body(await r.tool("oms_agents", { action: "result", id, transcript: true }));
+	assert.match(end, /test last \.\.\. FAILED\n\[\d+ routine lines are left out; offset 0 reads all\]\n\[end \w{8}\]/);
+	assert.ok(end.length < 2000, `${end.length}`);
+	assert.match(body(await r.tool("oms_agents", { action: "result", id, transcript: true, offset: 0 })), /case_150 \.\.\. ok/);
+});
+
 run("any part of a log can be read by its offset", async (r) => {
 	const id = await start(r, "seq -f 'line %.0f of the log' 1 9000", { wake: true });
 	await until("the end", () => r.messages.length > 0);

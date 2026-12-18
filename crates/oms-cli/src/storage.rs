@@ -1,6 +1,6 @@
 //! `oms-v2 storage` and `oms-v2 cleanup`: the copies of projects on the user's machines.
-use crate::bench::ago;
 use oms_core::{
+    bench::ago,
     config::{Config, Paths},
     remote::storage::{self, Asked, Copy, Place, Stage},
     scrub,

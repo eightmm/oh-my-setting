@@ -318,6 +318,8 @@ export interface Methods {
 		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
+	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
+	"bench.recent": [{ cwd: string }, { text: string }];
 }
 
 export type Notice =

@@ -75,6 +75,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ("history.list", json!({"cwd": cwd})),
         ("history.show", change.clone()),
         ("history.undo", change),
+        ("bench.recent", json!({"cwd": cwd})),
     ] {
         let reply = c.call(method, params).unwrap();
         assert_eq!(

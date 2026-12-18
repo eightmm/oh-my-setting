@@ -174,6 +174,27 @@ patterns, keeps everything else word for word and leaves diffs alone. Long
 foreground output goes through it before it first enters the context, so no
 prompt cache is lost, and the result names the file with the whole.
 
+## Recap and context
+
+`oms_status` with `about: "recap"` tells where the work stands, to pick it up after `/resume`,
+a handoff, another model or a compaction. It is made of what is already kept and asks no
+model: the session's goal, where the core keeps one (its objective, state, turns and last
+check); the goal, what is left and the next step
+of the last handoff brief on this branch; the repository and its uncommitted files, GitHub's last answer
+for the commit, this session's running, failed and finished agents and jobs (a few of each),
+patches and paid approvals that wait for the user, and the last record of each benchmark.
+Nothing of it is sent unless the model asks.
+
+`about: "context"` splits what Pi sends: Pi's prompt, the project's instructions (`AGENTS.md`
+and the like) and the skills, as the sections of Pi's system message; the tool schemas; then
+the user, the assistant, command output (`bash`, the user's shell, background commands), other
+tool results, agents' reports and summaries, with the five largest items. The total and what is
+left are Pi's count from the provider's last reply plus its estimate since; the parts are
+estimates of characters/4.
+
+The end of a background command's output that `oms_agents` `result` shows goes through `output.digest`
+like foreground output; a read from an offset is word for word.
+
 ## The HUD
 
 `hud.ts` collects, `view.ts` turns the same state into the lines above the input
@@ -395,6 +416,7 @@ type `/reload` once they have finished.
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
+| `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
 | `shutdown` | | cancels what runs, then exits |
 
 An error carries `kind`. If only the user's consent to pay is missing it also has
