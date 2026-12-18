@@ -1238,15 +1238,6 @@ pub async fn environment(command: &str, cwd: &Path, env: &BTreeMap<String, Strin
     out
 }
 
-fn ago(seconds: i64) -> String {
-    match seconds.max(0) {
-        s if s < 60 => format!("{s}s"),
-        s if s < 3600 => format!("{}m", s / 60),
-        s if s < 86_400 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86_400),
-    }
-}
-
 fn words_of<T: Serialize>(value: T) -> String {
     serde_json::to_value(value)
         .ok()
@@ -1296,7 +1287,7 @@ pub fn text(found: &Found, now: i64) -> String {
         if let Some(last) = &c.last {
             let when = last
                 .finished_at
-                .map(|at| format!(" {} ago", ago(now - at)))
+                .map(|at| format!(" {} ago", bench::ago(now - at)))
                 .unwrap_or_default();
             let ended = match last.exit_code {
                 Some(0) => "passed".to_string(),
