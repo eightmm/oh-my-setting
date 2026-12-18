@@ -202,12 +202,15 @@ fn what_a_long_command_said_outlives_many_short_ones() {
 fn progress_shows_as_activity_and_only_its_last_state_is_kept() {
     let rig = Rig::new();
     let mut c = rig.serve();
-    let command = "for i in 1 2 3; do printf '\\r%d/3 steps' $i; sleep 0.4; done; echo; \
+    // Don't require a throttled notification to land between two wall-clock sleeps.
+    let command = "printf '\\r2/3 steps'; while [ ! -e ../next_progress ]; do sleep 0.05; done; \
+                   printf '\\r3/3 steps\\n'; \
                    printf 'dos\\r\\n'; while [ ! -e ../open ]; do sleep 0.05; done; \
                    seq -f 'row %.0f 0123456789012345678901234567890123456789' 1 90000; \
                    while [ ! -e ../close ]; do sleep 0.05; done";
     let run = start(&mut c, &rig, command, json!({})).unwrap();
     c.until(|n| n["params"]["activity"] == "2/3 steps");
+    rig.put("next_progress", "");
     let id = json!({"id": run["id"]});
     eventually("the first lines", || {
         rig.read(&format!(
