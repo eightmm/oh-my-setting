@@ -1605,7 +1605,7 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     let attach = attach.wait_with_output().unwrap();
     assert!(attach.status.success(), "{attach:?}");
     assert!(
-        err(&attach).contains("Slurm has this job again: RUNNING"),
+        err(&attach).contains("Slurm ran this job again: RUNNING"),
         "{attach:?}"
     );
     // So does the list of jobs, by a reading newer than the end it read.
@@ -1654,7 +1654,31 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     );
     assert_eq!(used_by(&seen(&["storage"]), &first)["keep"], Value::Null);
     fs::remove_file(rig.home.join("far/slurm/fail.sacct")).unwrap();
-    assert!(rig.cli(&["attach", &first]).status.success());
+    // Attached while Slurm cannot say whether it ran the job again, nothing is read.
+    let squeue = "far/slurm/fail.squeue";
+    rig.put(
+        squeue,
+        "slurm_load_jobs error: Unable to contact slurm controller\n",
+    );
+    let attach = rig.cli(&["attach", &first]);
+    assert!(
+        err(&attach).contains("may be of an earlier run"),
+        "{attach:?}"
+    );
+    fs::remove_file(rig.home.join(squeue)).unwrap();
+    assert_eq!(used_by(&seen(&["storage"]), &first)["keep"], unread);
+    // Attached, it shows how its last run ended, as only the accounting knows.
+    let job = rig.read("far/slurm/101");
+    let submitted: i64 = job.lines().nth(7).unwrap().parse().unwrap();
+    set(&rig, "101", 1, "FAILED");
+    set(&rig, "101", 5, "3:0");
+    set(&rig, "101", 8, &(submitted + 100).to_string());
+    rig.put("far/slurm/101.gone", "");
+    let attach = rig.cli(&["attach", &first]);
+    assert!(
+        err(&attach).contains("Slurm ran this job again: FAILED"),
+        "{attach:?}"
+    );
     let gone = seen(&["cleanup", "--yes"]);
     assert!(!there(used_by(&gone, &first)), "{gone:?}");
 }
