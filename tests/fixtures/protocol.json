@@ -1,7 +1,7 @@
 {
   "protocol_version": 5,
   "methods": {
-    "initialize": ["bash", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
+    "initialize": ["bash", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["providers"],
     "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],
@@ -30,6 +30,8 @@
     "history.record": ["entry", "files", "tree"],
     "history.show": ["files", "left_out", "text", "total"],
     "history.undo": ["already", "conflicts", "entry", "files", "left_out", "new_modes", "total"],
+    "goal.get": ["goal"],
+    "goal.update": ["goal", "next"],
     "memory.recall": ["entries", "text"],
     "memory.save": ["entry", "known"],
     "memory.forget": ["entry"],
@@ -39,7 +41,7 @@
   },
   "notifications": {
     "agent.started": ["run"],
-    "agent.progress": ["activity", "id", "seq", "status"],
+    "agent.progress": ["activity", "id", "resume_at", "seq", "status"],
     "agent.finished": ["run"]
   },
   "run": [

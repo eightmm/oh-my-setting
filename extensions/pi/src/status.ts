@@ -178,9 +178,6 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 	].join("\n");
 }
 
-/** A core of another version may not know a method; its absence is no error here. */
-type Loose = (method: string, params: object) => Promise<Record<string, unknown>>;
-
 /** One paragraph of the last handoff brief of this branch, by its label. */
 function handed(ctx: ExtensionContext): string[] {
 	const words = (content: unknown) => (typeof content === "string" ? content : Array.isArray(content) ? content.map((c) => c.text ?? "").join(" ") : "");
@@ -201,8 +198,8 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 	const changed = ({ files }: { files: { path: string }[] }) =>
 		files.length ? `${files.slice(0, 20).map((f) => f.path).join(", ")}${files.length > 20 ? ` and ${files.length - 20} more` : ""}` : "none";
 	const [goal, { runs }, repo, files, remote, benches] = await Promise.all([
-		// Kept by the core where it has goals; older cores answer that they do not know the method.
-		(core.call as unknown as Loose)("goal.get", { session: here }).then(({ goal }) => goal as Goal | null, () => undefined),
+		// An older core does not know the method; that is no error here.
+		core.call("goal.get", { session: here }).then(({ goal }) => goal, () => undefined),
 		core.call("agent.list", { session: here, limit: 50 }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(changed, orUnknown),
@@ -212,9 +209,9 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 	const mine = runs.filter((r) => owner(r) === here);
 	const waiting = mine.filter((r) => r.patch && !r.verdict && !isLive(r)).map((r) => r.id);
 	const approved = paid.describe();
-	const said = goal?.checks?.at(-1)?.said;
+	const said = goal?.checks.at(-1)?.said;
 	return [
-		...(goal ? [`Goal (${goal.state}, turn ${goal.turns}${goal.max_turns ? `/${goal.max_turns}` : ""}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, 160)}` : ""}`] : []),
+		...(goal ? [`Goal (${goal.state}, turn ${goal.turns}/${goal.max_turns}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, 160)}` : ""}`] : []),
 		...(goal === null ? ["No goal is set."] : []),
 		...handed(ctx),
 		`Repository: ${repo}`,
@@ -248,15 +245,6 @@ async function clusters(
 }
 
 const WORKERS = new Set(["oms_agents"]);
-
-/** A goal as the core keeps it; only what a recap shows. */
-interface Goal {
-	objective: string;
-	state: string;
-	turns: number;
-	max_turns?: number | null;
-	checks?: { said: string }[];
-}
 
 /** The parts add up to what Pi would send, but only Pi's total is counted. */
 function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
@@ -331,7 +319,8 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
  */
 export const later = (machines: boolean): string =>
 	`tool_search finds oms_changes by "undo" (earlier turns' changes and agents' patches: look there, not in Git), ` +
-	`oms_handoff by "handoff" (go on in a new session or on another model; propose it when context is nearly full), ` +
+	`oms_goal by "persistent" (work until checked), ` +
+	`oms_handoff by "handoff" (go on in a new session or model; propose it when context is nearly full), ` +
 	`oms_memory by "memory" (notes the user kept: recall before asking again)${
 		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
 	}.`;
@@ -365,7 +354,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		description:
 			"Read only: Git, CI, pull request, agents, jobs, other computers, plan limits, paid approvals, context use. " +
 			"recap: where work stands after a resume, handoff or compaction. checks: tests project files name, not run, with last results. " +
-			"models: providers, models, efforts. context: what fills the context window. revoke_paid: withdraw paid approvals when the user asks.",
+			"models: providers, models, efforts. context: what fills the context window. revoke_paid: withdraw paid approvals if asked.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
 		],
