@@ -1,14 +1,18 @@
-// The Agent Hub: recent runs from every session, provider limits and models.
+// The Agent Hub: recent runs from every session, every project at a glance,
+// provider limits and models.
+import { execFile } from "node:child_process";
 import { basename } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import type { Core } from "./core.ts";
+import { type Core, findCore } from "./core.ts";
 import * as format from "./format.ts";
-import { isLive, type Note, type Patch, type Run } from "./protocol.ts";
+import { isLive, type Note, type Patch, type Project, type Run, type TerminalSession } from "./protocol.ts";
 import { Diff, detail } from "./review.ts";
 import { ICONS } from "./view.ts";
 
-export const TABS = ["agents", "providers", "models", "memory"] as const;
+export const TABS = ["agents", "projects", "providers", "models", "memory"] as const;
+/** The projects tab reads files only, so it may look again this often. */
+const PROJECTS_MS = 5000;
 export type Tab = (typeof TABS)[number];
 
 export interface HubHost {
@@ -17,12 +21,28 @@ export interface HubHost {
 	session?: string;
 	/** Pi's own model and who pays for it. */
 	main(): Promise<string | undefined>;
+	/** OMS's terminal sessions on this computer, for the projects tab. */
+	sessions?(): Promise<TerminalSession[]>;
 	/** The goal of this session, if one is set: pause or resume it, or stop it. */
 	goal?: { line(): string | undefined; toggle(): Promise<void>; stop(): Promise<void> };
 	theme: Pick<Theme, "fg" | "bold">;
 	rows(): number;
 	redraw(): void;
 	done(): void;
+}
+
+/** OMS's terminal sessions here, as `oms-v2 sessions` lists them; none where it cannot say. */
+export function terminals(): Promise<TerminalSession[]> {
+	return new Promise((resolve) => {
+		execFile(findCore(), ["sessions", "--json"], { timeout: 3000 }, (error, out) => {
+			try {
+				const all = error ? [] : (JSON.parse(out) as TerminalSession[]);
+				resolve(all.map(({ name, directory, terminals, used_at }) => ({ name, directory, terminals, used_at })));
+			} catch {
+				resolve([]);
+			}
+		});
+	});
 }
 
 export class Hub implements Component {
@@ -47,6 +67,10 @@ export class Hub implements Component {
 	private marked: string | undefined;
 	/** The run the next key decides about. */
 	private asking: { run: Run; apply: boolean } | undefined;
+	private projects: Project[] = [];
+	private project = 0;
+	/** The project whose runs the agents tab lists, chosen in the projects tab. */
+	private only: Project | undefined;
 	/** Notes kept for this project, this machine and the user, obsolete ones too. */
 	private notes: Note[] = [];
 	private note = 0;
@@ -76,20 +100,26 @@ export class Hub implements Component {
 			if (this.reader) await this.read();
 			if (this.tab === "agents") {
 				const scoped = this.sessionOnly;
+				const only = this.only;
 				const { runs } = await this.host.core.call("agent.list", {
-					limit: 50, ...(scoped ? { session: this.host.session } : {}),
+					limit: 50, ...(scoped ? { session: this.host.session } : {}), ...(only ? { cwd: only.root } : {}),
 				});
-				if (scoped === this.sessionOnly) {
+				if (scoped === this.sessionOnly && only === this.only) {
 					this.runs = runs;
 					for (const id of this.cancelling) {
 						const shown = runs.find((run) => run.id === id);
 						if (shown ? !isLive(shown) : !scoped) this.cancelling.delete(id);
 					}
-					this.message = scoped ? "No recent runs started in this session." : "No agents yet.";
+					this.message = scoped ? "No recent runs started in this session." : only ? `No recent runs in ${format.clean(only.name)}.` : "No agents yet.";
 					// Pinned, so a run that starts later does not move the selection.
 					this.selected ??= runs[0]?.id;
 					await this.look().catch(() => {}); // Counts only; opening the diff says why.
 				}
+			} else if (this.tab === "projects") {
+				const sessions = (await this.host.sessions?.().catch(() => [])) ?? [];
+				({ projects: this.projects } = await this.host.core.call("projects.overview", { cwd: this.host.cwd, sessions }));
+				this.project = Math.min(this.project, Math.max(0, this.projects.length - 1));
+				this.message = "Nothing went on in any project this week.";
 			} else if (this.tab === "memory") {
 				({ entries: this.notes } = await this.host.core.call("memory.recall", { cwd: this.host.cwd, obsolete: true }));
 				this.note = Math.min(this.note, Math.max(0, this.notes.length - 1));
@@ -113,6 +143,7 @@ export class Hub implements Component {
 		}
 		clearTimeout(this.timer);
 		if (this.tab === "agents") this.timer = setTimeout(() => void this.load(), 1000).unref();
+		if (this.tab === "projects") this.timer = setTimeout(() => void this.load(), PROJECTS_MS).unref();
 		this.host.redraw();
 	}
 
@@ -272,6 +303,19 @@ export class Hub implements Component {
 			else this.note = Math.min(Math.max(0, this.notes.length - 1), Math.max(0, this.note + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
 			return this.host.redraw();
 		}
+		if (this.tab === "projects" && !this.reader && key("up", "k", "down", "j", "enter")) {
+			const chosen = this.projects[this.project];
+			if (key("enter") && chosen) {
+				// Its runs, with those of its worktrees; escape lists all again.
+				this.only = chosen;
+				this.tab = "agents";
+				this.runs = [];
+				this.selected = undefined;
+				this.message = "Loading…";
+				void this.load();
+			} else this.project = Math.min(Math.max(0, this.projects.length - 1), Math.max(0, this.project + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
+			return this.host.redraw();
+		}
 		if (this.asking) {
 			const { run, apply } = this.asking;
 			const { id } = run;
@@ -283,7 +327,12 @@ export class Hub implements Component {
 		}
 		const step = key("up", "k") ? -1 : key("down", "j") ? 1 : key("pageUp") ? -this.page : key("pageDown") ? this.page : 0;
 		if (key("escape", "q", "ctrl+c")) {
-			if (!this.reader) return this.host.done();
+			if (!this.reader && this.only && this.tab === "agents" && key("escape")) {
+				this.only = undefined;
+				this.runs = [];
+				this.selected = undefined;
+				void this.load();
+			} else if (!this.reader) return this.host.done();
 			this.reader = undefined;
 			this.top = 0;
 		} else if (step && (this.reader || this.tab !== "agents")) {
@@ -356,8 +405,10 @@ export class Hub implements Component {
 			: this.reader
 				? "↑↓ scroll · end follow · x cancel · esc back"
 				: this.tab === "agents"
-					? `↑↓ · ${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab limits · esc close`
-					: this.tab === "memory"
+					? `↑↓ · ${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab projects · esc ${this.only ? "all projects" : "close"}`
+					: this.tab === "projects"
+						? "↑↓ · enter its runs · tab next · esc close"
+						: this.tab === "memory"
 						? "↑↓ · o obsolete · x delete · tab next · esc close"
 						: "↑↓ scroll · tab next · esc close";
 		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
@@ -367,6 +418,7 @@ export class Hub implements Component {
 		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
 		const title = this.reader ? theme.fg("accent", place + this.reader.title) : [
 			this.tab === "agents" && this.host.session ? (this.sessionOnly ? "Started here (s)" : "All sessions (s)") : "",
+			this.tab === "agents" && this.only ? theme.fg("accent", `in ${format.clean(this.only.name)}`) : "",
 			...tabs,
 		].filter(Boolean).join("  ");
 		const foot = this.problem
@@ -385,6 +437,7 @@ export class Hub implements Component {
 
 	private main(width: number): string[] {
 		if (this.tab === "memory") return this.memory();
+		if (this.tab === "projects") return this.overview(width);
 		if (this.tab !== "agents") return this.scroll(this.pages[this.tab] ?? this.message, width);
 		if (!this.runs.length) return [` ${this.host.theme.fg("dim", this.message)}`];
 		const { theme } = this.host;
@@ -412,6 +465,23 @@ export class Hub implements Component {
 		const note = isLive(current) ? [activity, ...known].join("\n") : detail(current, patch, marked);
 		const below = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
+	}
+
+	/** Two lines a project: what waits and goes on, then where and who is there. Counts and states only. */
+	private overview(width: number): string[] {
+		const { theme } = this.host;
+		if (!this.projects.length) return [` ${theme.fg("dim", this.message)}`];
+		const size = Math.max(1, Math.floor(this.page / 2));
+		const start = Math.min(Math.max(0, this.project - size + 1), Math.max(0, this.projects.length - size));
+		return this.projects.slice(start, start + size).flatMap((p, i) => {
+			const mark = start + i === this.project ? theme.fg("accent", "›") : " ";
+			const flag = p.needs_you ? theme.fg("warning", "!") : " ";
+			const name = theme.bold(format.clean(p.name)) + (p.current ? theme.fg("dim", " (here)") : "");
+			const sessions = p.sessions.map((s) => `${format.clean(s.name)}${s.terminals ? "" : " (not shown)"}`).join(", ");
+			const below = [format.clean(p.root), sessions ? `sessions: ${sessions}` : ""].filter(Boolean).join(" · ");
+			const summary = p.needs_you ? theme.fg("warning", p.summary) : theme.fg("muted", p.summary);
+			return [` ${mark} ${flag} ${name}  ${summary}`, truncateToWidth(`     ${theme.fg("dim", below)}`, width)];
+		});
 	}
 
 	private memory(): string[] {

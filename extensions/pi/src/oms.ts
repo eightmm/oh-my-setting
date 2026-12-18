@@ -8,7 +8,7 @@ import { changes } from "./changes.ts";
 import { type Approval, Consent } from "./consent.ts";
 import { Core, type CoreOptions, kept as keptNotice } from "./core.ts";
 import * as format from "./format.ts";
-import { Hub, TABS, type Tab } from "./hub.ts";
+import { Hub, TABS, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
 import { command, jobs, type Told, within } from "./jobs.ts";
 import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
@@ -667,14 +667,18 @@ export default function oms(pi: ExtensionAPI): void {
 			const body =
 				tab === "agents"
 					? (await core.call("agent.list", { limit: 30 })).runs.map(format.line)
-					: tab === "memory"
+					: tab === "projects"
+						? (await core.call("projects.overview", { cwd: ctx.cwd, sessions: await terminals() })).projects.map(
+								(p) => `${p.current ? "*" : " "} ${format.clean(p.name)}  ${p.summary}`,
+							)
+						: tab === "memory"
 						? [(await core.call("memory.recall", { cwd: ctx.cwd, obsolete: true })).text || "No notes."]
 						: (await core.call("providers.list", {})).providers.map((p) =>
 								tab === "models" ? format.models(p) : format.provider(p, true),
 							);
 			const main = tab === "providers" ? await mainLine(ctx) : undefined;
 			if (main) body.unshift(main.text);
-			ctx.ui.notify(body.join("\n") || "No agents yet.", "info");
+			ctx.ui.notify(body.join("\n") || (tab === "projects" ? "Nothing went on in any project this week." : "No agents yet."), "info");
 			return;
 		}
 		await ctx.ui.custom<void>(
@@ -685,6 +689,7 @@ export default function oms(pi: ExtensionAPI): void {
 						theme,
 						cwd: ctx.cwd,
 						session: ctx.sessionManager.getSessionId(),
+						sessions: terminals,
 						main: async () => (await mainLine(ctx))?.text,
 						goal: { line: () => goal.line(), toggle: () => goal.toggle(), stop: () => goal.stop() },
 						rows: () => tui.terminal.rows,
@@ -710,9 +715,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, projects, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "projects", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -744,7 +749,7 @@ export default function oms(pi: ExtensionAPI): void {
 					if (TABS.includes(tab as Tab) && tab !== "memory") {
 						await open(ctx, tab as Tab);
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");

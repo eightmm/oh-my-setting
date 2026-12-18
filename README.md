@@ -33,6 +33,7 @@ log in there with `ssh`; they need nothing of OMS.
 ```bash
 oms-v2                  # in the project: the session that is open there, or a new one
 oms-v2 sessions         # all that are open, the last used first
+oms-v2 projects         # what runs, waits or failed in each project, and what waits for you
 oms-v2 --session NAME   # one of them, from any directory
 oms-v2 --view           # only look; also with --session
 oms-v2 --takeover       # detach the other terminals from it

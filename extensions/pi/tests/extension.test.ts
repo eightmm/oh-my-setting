@@ -915,6 +915,24 @@ run("the HUD is up from the start, can be switched and asks no model", async (r)
 	assert.deepEqual(r.messages, []);
 });
 
+run("the HUD says when another project waits for the user, and the projects command lists it", async (r) => {
+	// A goal paused in another project, as its session keeps it.
+	const cache = join(r.home, ".local/state/oms-v2/cache");
+	mkdirSync(cache, { recursive: true });
+	const elsewhere = join(r.home, "elsewhere");
+	mkdirSync(elsewhere);
+	writeFileSync(join(cache, "goal-1"), JSON.stringify({ cwd: elsewhere, state: "paused", until: null, objective: "SECRET" }));
+	const { text, up } = tui(r);
+	await r.emit("session_start");
+	await until("the widget", up);
+	await until("the cue", () => text().includes("another project waits for you: /oms projects"));
+	r.ctx.mode = "rpc";
+	await r.command("projects");
+	assert.match(r.notes.at(-1) ?? "", /^ {2}elsewhere {2}1 goal paused$/m);
+	assert.doesNotMatch(r.notes.at(-1) ?? "", /SECRET/);
+	assert.deepEqual(r.calls(), [], "no model and no provider");
+});
+
 run("the HUD shows a live run, keeps a failure until the next prompt and never speaks to the model", async (r) => {
 	const { text, up } = tui(r);
 	await r.emit("session_start");
