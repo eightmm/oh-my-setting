@@ -391,18 +391,16 @@ fn status_ends_within_its_bound_when_no_cli_answers_and_leaves_none_running() {
     let rig = Rig::new();
     let pids = hanging(&rig);
     let start = Instant::now();
-    let all = rig.json(&["status"]);
+    let shown = String::from_utf8(rig.cli(&["status"]).stdout).unwrap();
     assert!(
         start.elapsed() < Duration::from_secs(22),
         "{:?}",
         start.elapsed()
     );
-    let providers = all["providers"].as_array().unwrap();
-    assert_eq!(providers.len(), 5, "{all}");
-    for p in providers {
-        let notes = p["notes"].to_string();
-        assert!(notes.contains("did not answer within 15 s"), "{p}");
-    }
+    let late = shown
+        .matches("note: its CLI did not answer within 15 s")
+        .count();
+    assert_eq!(late, 5, "{shown}");
     eventually("no probe is left", || left(&pids).is_empty());
 }
 

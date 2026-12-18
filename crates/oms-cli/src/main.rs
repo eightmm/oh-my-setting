@@ -487,6 +487,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             let wide = providers.iter().map(|p| p.id.len()).max().unwrap_or(0);
             for p in &providers {
                 say!("{}", provider_line(p, wide.max(8)));
+                if let Some(note) = unanswered(p).filter(|_| !full) {
+                    say!("         note: {note}");
+                }
                 if full {
                     match (&p.program, &p.version) {
                         (Some(path), Some(version)) => {
@@ -820,6 +823,14 @@ async fn watch(manager: &Manager, id: Option<String>) -> Result<()> {
 
 fn views(runs: &[RunRecord]) -> Vec<serde_json::Value> {
     runs.iter().map(rpc::view).collect()
+}
+
+/// Why a provider shows nothing: `status` has no room for other notes.
+fn unanswered(p: &Status) -> Option<&str> {
+    p.notes
+        .iter()
+        .map(String::as_str)
+        .find(|n| n.contains("did not answer within"))
 }
 
 fn provider_line(p: &Status, wide: usize) -> String {
