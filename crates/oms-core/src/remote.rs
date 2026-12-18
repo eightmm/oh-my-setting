@@ -334,11 +334,13 @@ impl<'a> Link<'a> {
             held: Vec::new(),
             open: false,
         };
+        // The command there outlives a link that breaks; the link itself is a helper.
+        let mut helper = None;
         let run = process::stream(
             spec,
             None,
             cancel,
-            |_| {},
+            |id| helper = Some(process::Helper::new(&id)),
             |chunk| {
                 let mut go_on = true;
                 marked.push(chunk, |piece| match piece {

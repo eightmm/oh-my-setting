@@ -4,6 +4,8 @@
 # Files in $HOME override probe answers; every call is logged there too.
 me=${0##*/}
 echo "$me $*" >>"$HOME/calls"
+# A file `hang.<name>` makes every call of that CLI hang, with a child of its own.
+[ ! -f "$HOME/hang.$me" ] || { sleep 300 & echo $! >>"$HOME/hung"; wait; }
 
 answer() { # file default
     if [ -f "$HOME/$1" ]; then printf '%s\n' "$(cat "$HOME/$1")"; else printf '%s\n' "$2"; fi

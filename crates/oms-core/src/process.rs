@@ -270,10 +270,11 @@ pub async fn stream(
 pub async fn capture(spec: Spec) -> Result<(i32, String, String)> {
     let (_keep, cancel) = watch::channel(false);
     let mut out = String::new();
+    let mut helper = None;
     let exit = run(
         spec,
         cancel,
-        |_| {},
+        |id| helper = Some(Helper::new(&id)),
         |line| {
             out.push_str(line);
             out.push('\n');
@@ -281,6 +282,7 @@ pub async fn capture(spec: Spec) -> Result<(i32, String, String)> {
         },
     )
     .await?;
+    drop(helper);
     match exit.end {
         End::Exited(code) => Ok((code, out, exit.stderr)),
         End::TimedOut => Err(Failure::new(
@@ -291,6 +293,44 @@ pub async fn capture(spec: Spec) -> Result<(i32, String, String)> {
             FailureKind::MalformedOutput,
             "helper output too large",
         )),
+    }
+}
+
+/// Process groups of the probes and short helpers that run now. Each has a group of
+/// its own, which a signal to this process does not reach, so a stop signal ends them
+/// here first. Runs and jobs are not listed: they end their own way, or outlive us.
+static HELPERS: std::sync::Mutex<Vec<ProcessId>> = std::sync::Mutex::new(Vec::new());
+
+/// Lists a helper's group while it lives.
+pub struct Helper(ProcessId);
+
+impl Helper {
+    pub fn new(id: &ProcessId) -> Self {
+        HELPERS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(id.clone());
+        Self(id.clone())
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let mut all = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+        all.retain(|id| *id != self.0);
+    }
+}
+
+/// Kills the groups of the helpers that still run, before this process ends on a
+/// signal. A leader that is gone was reaped after its group was killed, and its
+/// number may be someone else's by now.
+pub fn end_helpers() {
+    let all = HELPERS.lock().unwrap_or_else(|e| e.into_inner());
+    let ours = all
+        .iter()
+        .filter(|id| id.started.is_empty() || is_alive(id));
+    for pid in ours.filter_map(|id| Pid::from_raw(id.pid)) {
+        let _ = kill_process_group(pid, Signal::KILL);
     }
 }
 

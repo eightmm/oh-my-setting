@@ -34,6 +34,8 @@ mod job;
 
 pub const DEPTH_ENV: &str = "OMS_V2_DEPTH";
 const STATUS_TTL: i64 = 300;
+/// The longest a reading of one CLI may take, all its questions together.
+pub const PROBE_LIMIT: Duration = Duration::from_secs(15);
 const MAX_TASK: usize = 256 * 1024;
 const MAX_SUMMARY: usize = 6000;
 /// Instructions a worker has not read yet.
@@ -290,8 +292,19 @@ impl Manager {
     /// `STATUS_TTL` ago for the same login, program and settings. `ask` reads at
     /// once, and so for every session that asks at that moment.
     async fn read(&self, login: &Login, ask: bool) -> Status {
+        let secs = PROBE_LIMIT.as_secs();
+        let late = || {
+            Failure::new(
+                FailureKind::Timeout,
+                format!("its CLI did not answer within {secs} s"),
+            )
+        };
+        let until = tokio::time::Instant::now() + PROBE_LIMIT;
         let probe = async || {
-            let mut status = Kind::probe(login, &self.cfg, &self.paths).await;
+            let probe = Kind::probe(login, &self.cfg, &self.paths);
+            let Ok(mut status) = tokio::time::timeout_at(until, probe).await else {
+                return Err(late());
+            };
             let said = [
                 &mut status.version,
                 &mut status.plan,
@@ -304,7 +317,7 @@ impl Manager {
                     *text = "an address in this note was left out".into();
                 }
             }
-            status
+            Ok(status)
         };
         // Only a settled subscription login is taken from another session for minutes;
         // a login that is missing, metered or unclear may be changed any moment.
@@ -318,8 +331,15 @@ impl Manager {
         let key = billing::probe_key(&self.cfg, login);
         let name = key.map(|k| cache::name("provider", &[&k]));
         let shared = match &name {
+            // Waiting for another session's reading counts too; a moment more lets a
+            // probe of our own that ran out say so in the cache first.
             Some(name) => {
-                cache::shared(&self.store, name, ask, fresh, async |_| Ok(probe().await)).await
+                let shared = cache::shared(&self.store, name, ask, fresh, async |_| probe().await);
+                let last = until + Duration::from_millis(500);
+                match tokio::time::timeout_at(last, shared).await {
+                    Ok(shared) => shared,
+                    Err(_) => return self.late(login, Some(late())),
+                }
             }
             None => Err(Failure::invalid("not shared")),
         };
@@ -329,9 +349,30 @@ impl Manager {
                 status.read = Instant::now().checked_sub(got.tried_ago());
                 return status;
             }
-            _ => probe().await,
+            // It did not answer, now or a moment ago: no new reading.
+            Ok(got) if got.error.is_some() => return self.late(login, got.error),
+            _ => match probe().await {
+                Ok(status) => status,
+                Err(why) => return self.late(login, Some(why)),
+            },
         };
         status.read = Some(Instant::now());
+        status
+    }
+
+    /// A CLI that did not answer: nothing known, as after a probe that failed. Its last
+    /// reading stays in the cache for `doctor`, but billing is not judged on it.
+    fn late(&self, login: &Login, why: Option<Failure>) -> Status {
+        let mut status = Status {
+            provider: login.kind.id().into(),
+            program: login.kind.find(&self.cfg),
+            checked_at: crate::now(),
+            ..Status::new(&login.id, login.kind.vendor())
+        };
+        if login.account.metered {
+            status.billing = Billing::Metered;
+        }
+        status.notes.extend(why.map(|why| why.message));
         status
     }
 

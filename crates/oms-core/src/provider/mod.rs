@@ -431,10 +431,11 @@ impl Probe<'_> {
         (spec.hold_stdin, spec.stdin) = (true, input.into());
         let (_keep, cancel) = tokio::sync::watch::channel(false);
         let mut replies = [const { None::<Value> }; N];
+        let mut helper = None;
         let exit = process::run(
             spec,
             cancel,
-            |_| {},
+            |id| helper = Some(process::Helper::new(&id)),
             |line| {
                 if let Ok(row) = serde_json::from_str::<Value>(line)
                     && let Some((at, body)) = pick(&row)
@@ -446,6 +447,7 @@ impl Probe<'_> {
             },
         )
         .await?;
+        drop(helper);
         if replies.iter().any(Option::is_none) {
             return Err(classify(&exit.stderr, 1));
         }

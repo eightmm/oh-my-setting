@@ -87,7 +87,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Run the benchmark on the lab server", "submit this with 2 GPUs where I need not wait long",
   "how is my job?": on [computers you registered](docs/machines.md), within limits you set.
 - "Continue in a new session", "continue with another model": it writes a short
-  brief and takes its running agents along. `/resume` goes back.
+  brief and takes its running agents along. What it only proposed waits for your yes
+  there too. `/resume` goes back.
 
 Long builds and tests can run in the background: Pi's own `bash` gets a parameter
 for it. They stop when Pi quits, so a training of days belongs in a process of its

@@ -54,6 +54,12 @@ leader is reaped last, so its group id cannot have been reused. Agent CLIs start
 tools in sessions of their own; on Linux those are found by the run id in their
 environment and killed too. On macOS such a tool can outlive its run.
 
+Probes and short helper commands (`ssh`, `git`, `gh`, a provider's `--version`) run in
+groups of their own too, which a signal to OMS does not reach. A command that gets TERM,
+INT or HUP kills the groups of those still running before it exits, and leaves its runs
+and jobs as they were; the core, stopping on those signals, drops whatever it was still
+asking, and with it each group.
+
 A core that was killed leaves records with its PID and start time. The next
 core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their
@@ -76,6 +82,13 @@ its process group and every process that still carries `OMS_V2_RUN` is stopped
 too. A stopped run has 3 s to clean up, and what outlives its shell 2 s more. One that has left the group and dropped its environment, as with
 `env -i setsid …` or a service started through `sudo`, goes on; on macOS leaving
 the group is enough.
+
+A command that runs while its files change tests neither version. When the model
+edits or writes a file inside the directory of a running job, or starts another
+background command there, that tool result says once per job that the job is
+still running in this tree. The job's own result names the files of its directory
+that changed while it ran, by it or by other work, from `workspace.changes`.
+`oms-v2 result ID --transcript [--offset N]` shows its output as `oms_result` does.
 
 Other extensions and `bash`:
 

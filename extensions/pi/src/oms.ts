@@ -124,6 +124,8 @@ export default function oms(pi: ExtensionAPI): void {
 			missed.push((next) => next.onNotice({ method: "agent.finished", params: { run } }));
 		}
 		ready.clear();
+		notes.clear();
+		looks.clear();
 		core.attach({
 			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
 			onLost: (reason) => missed.push((next) => next.onLost(reason)),
@@ -210,10 +212,30 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!live.has(run.id) && !ended.has(run.id)) live.set(run.id, run);
 	}
 
-	jobs(pi, stale ? undefined : core, (run, wake) => {
-		track(run);
-		announce(run.id, wake ? "result" : "quiet");
-	});
+	/** The files of a job's repository when it began, to say at its end what changed meanwhile. */
+	const trees = new Map<string, string>();
+	/** What OMS adds to a result, by run, and the looks that may add it. */
+	const notes = new Map<string, string>();
+	const looks = new Map<string, Promise<void>>();
+	jobs(
+		pi,
+		stale ? undefined : core,
+		(run, wake, tree) => {
+			if (tree) trees.set(run.id, tree);
+			track(run);
+			announce(run.id, wake ? "result" : "quiet");
+		},
+		() => [...live.values()].filter((run) => run.action === "job" && isLive(run)),
+	);
+
+	/** Files of a job's repository that changed while it ran, by it or by other work. */
+	async function during(run: Run, since: string): Promise<string | undefined> {
+		const { files } = await core.call("workspace.changes", { cwd: run.cwd, since });
+		if (!files.length) return undefined;
+		const named = files.slice(0, 8).map((f) => f.path).join(", ");
+		const more = files.length > 8 ? ` and ${files.length - 8} more` : "";
+		return `[While it ran, files of its repository changed, by it or by other work: ${format.clean(named)}${more}. Its result may not reflect them.]`;
+	}
 
 	/** Hands a follow-up to its run if that still works and takes instructions; it starts as a run of its own otherwise. */
 	async function tell({ continue_run: id, task, provider, model, effort, profile, base }: Partial<RunRequest>): Promise<Run | undefined> {
@@ -233,6 +255,8 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	function deliver(run: Run): void {
+		const tree = trees.get(run.id);
+		trees.delete(run.id);
 		const kind = background.get(run.id);
 		if (!kind || !background.delete(run.id)) return;
 		// Asked for in a session that is not open any more.
@@ -252,8 +276,20 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
 		} else if (run.status !== "cancelled") {
 			ready.set(run.id, { run, kind });
-			soon ??= setTimeout(flush, TOGETHER_MS, false).unref();
+			if (tree) {
+				// A slow look must not hold the result back for long.
+				const late = new Promise<void>((done) => setTimeout(done, 2000).unref());
+				const look = during(run, tree).then((note) => void (note && notes.set(run.id, note)), () => {});
+				looks.set(run.id, Promise.race([look, late]));
+			}
+			soon ??= setTimeout(due, TOGETHER_MS).unref();
 		}
+	}
+
+	/** The regular end of a wait for company: with what the looks found, unless the session went first. */
+	function due(): void {
+		const timer = soon;
+		void Promise.all(looks.values()).then(() => soon === timer && flush(false));
 	}
 
 	/** A session that is being left gets them without a turn. */
@@ -265,6 +301,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!all.length) return;
 		const wakes = !leaving && all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
 		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
+		for (const { run } of all) forget(run.id);
 		if (wakes) return;
 		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
 		context?.ui.notify(what.join("; "), "info");
@@ -274,11 +311,16 @@ export default function oms(pi: ExtensionAPI): void {
 	function known(id: string): void {
 		background.delete(id);
 		ready.delete(id);
+		forget(id);
+	}
+	function forget(id: string): void {
+		notes.delete(id);
+		looks.delete(id);
 	}
 
 	const message = (runs: Run[]) => ({
 		customType: "oms-result",
-		content: runs.map(format.report).join("\n\n"),
+		content: runs.map((run) => [format.report(run), notes.get(run.id)].filter(Boolean).join("\n")).join("\n\n"),
 		display: true,
 		details: { run: runs[0], runs },
 	});
@@ -383,7 +425,7 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "oms_result",
 		label: "OMS result",
-		description: "Full report, transcript or patch path of an agent or background command; can record your verdict.",
+		description: "Full report, transcript or patch path of an agent or job; can record your verdict.",
 		parameters: Type.Object({
 			id: Type.String(),
 			transcript: Type.Optional(Type.Boolean({ description: "Its output so far, or from offset" })),
@@ -421,7 +463,7 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "oms_cancel",
 		label: "OMS cancel",
-		description: "Stop a running agent or background command.",
+		description: "Stop a running agent or job.",
 		parameters: Type.Object({ id: Type.String() }),
 		async execute(_id, { id }) {
 			const { run } = await core.call("agent.cancel", { id });
