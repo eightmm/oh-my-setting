@@ -158,6 +158,8 @@ export interface Run {
 	group?: string | null;
 	/** Of a verify: the run whose result it checks. */
 	of?: string;
+	/** The verifies that named this run with `of`. */
+	checked_by?: string[];
 }
 
 /** Runs one request started: answers each alone (`independent`) or the parts of a change (`batch`). */

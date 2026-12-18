@@ -121,21 +121,34 @@ that arrives after the last answer gets a turn of its own, and the report keeps
 both answers.
 
 A `verify` may name with `of` an ended worker run in the same repository whose result
-it checks: independent verification, the result checked by another than its author. The
-author is the account and the model that run served. Routing never gives the check to that
-account with that model, also when it is named, and ranks the author's vendor after the
-main model's, which ranks after the rest. A run with a patch is checked on its own
-files, so that verify writes: the copy is the snapshot that run started from with its patch put on it; a patch
+it checks: independent verification, the result checked by another than its author.
+Worktrees of one repository are separate copies, so they count as two repositories, and
+a directory outside Git is refused (`… is not in a git repository`); `route.resolve`
+refuses what `agent.run` would. The author is the account and the model that run served.
+Routing never gives the check to that account with that model, also when it is named,
+and ranks the author's vendor after the main model's, which ranks after the rest. Where
+the author's account is the only one left and its model was not named, another of its
+models that the config, the account's billing and the project allow checks.
+
+A run with a patch is checked on its own files, so that verify writes even if asked to
+read: the copy is the snapshot that run started from with its patch put on it. A patch
 that no longer fits, or a snapshot no longer kept, fails the verify rather than check
-other files. The worker is told who made the result and, after OMS's own lines, what it
-reported, each line marked as a worker's text and a claim to test; how that run's own `verify` ended, its last line framed as log
-text; and the checks the project's files name (`verify.discover`, the affected ones
-first, at most 12), with the results recorded for the caller's files, to rerun rather
-than trust. When it ends its route says how independent it was, by the models both runs
-served: `independent of …: another vendor than its author`, `not independent: same vendor
-as the author of …`, `not independent: the same model as …`, or that a vendor is not
-known; the result of the run checked lists them. Where the author's account is the only
-one left and its model was not named, another of its models checks. Nothing starts one:
+other files. What the verify writes is a by-product of the check: shown, never applied
+or undone (`history.undo` refuses it, and neither the report nor the Agent Hub offers
+it). The worker is told, in OMS's own lines first, who made the result, how that run's
+own `verify` ended (its last line framed as log text) and what its copy holds; then what
+it reported, redacted, without invisible characters, cut at 2,000 bytes (`(cut)`), each
+line marked `> ` as a worker's text and a claim to test; then the checks the project's
+files name (`verify.discover`, the affected ones first, at most 12), with the results
+recorded for the caller's files, to rerun rather than trust. Only a verify of a run is
+told the checks: discovering observes the places checks ran, for up to 5 seconds each.
+
+When the attempt that ran ends, its route says how independent it was, by the models
+both runs served: `independent of …: another vendor than its author`, `not independent:
+same vendor as the author of …`, `not independent: the same model as …`, or that a vendor
+is not known. An attempt whose worker never spoke says nothing. The checked run's record
+keeps the ids of its verifies (`checked_by`, noted when each starts), and its
+`agent.result` gives each one's model, state and that note. Nothing starts a verify:
 the model decides when a result deserves it.
 
 A run is `queued` for a place, `waiting` for the run it follows up or a place for

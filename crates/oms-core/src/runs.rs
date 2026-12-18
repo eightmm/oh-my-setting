@@ -686,6 +686,7 @@ impl Manager {
     }
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
+        self.author_of(req).await?;
         let (ids, wanted) = self.wanted(req)?;
         let statuses = self.statuses(&wanted, false).await;
         let plan = self.plan(req, ids, &wanted, &statuses)?;
@@ -696,6 +697,40 @@ impl Manager {
     pub fn route_on(&self, req: &RunRequest, statuses: &[Status]) -> Result<Plan> {
         let (ids, wanted) = self.wanted(req)?;
         self.plan(req, ids, &wanted, statuses)
+    }
+
+    /// The run whose result a verify checks: a worker's, ended, in the same repository.
+    /// Worktrees of one repository are separate copies, so they count as two.
+    async fn author_of(&self, req: &RunRequest) -> Result<Option<RunRecord>> {
+        let Some(of) = req.of.as_deref() else {
+            return Ok(None);
+        };
+        if req.action != Action::Verify {
+            return Err(Failure::invalid("`of` belongs to a verify"));
+        }
+        let author = self.get(of)?;
+        if matches!(author.action, Action::Job | Action::Remote) {
+            return Err(Failure::invalid(format!(
+                "run {of} is a command, not a worker's result"
+            )));
+        }
+        if author.status.is_live() {
+            return Err(Failure::invalid(format!(
+                "run {of} has not ended; check its result once it has"
+            )));
+        }
+        let Some(here) = workspace::root(Path::new(&req.cwd)).await else {
+            return Err(Failure::invalid(format!(
+                "{} is not in a git repository, and a verify of a run works in a copy of one",
+                req.cwd
+            )));
+        };
+        if workspace::root(Path::new(&author.cwd)).await != Some(here) {
+            return Err(Failure::invalid(format!(
+                "run {of} worked in another repository"
+            )));
+        }
+        Ok(Some(author))
     }
 
     /// The logins a request may go to, each once, and what it named or `order`.
@@ -740,7 +775,7 @@ impl Manager {
         wanted: &[&str],
         statuses: &[Status],
     ) -> Result<Plan> {
-        let author = req.of.as_deref().and_then(|id| self.get(id).ok());
+        let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
         let want = Want {
             action: req.action,
             mode: req.mode(),
@@ -966,32 +1001,13 @@ impl Manager {
             .filter(|p| p.is_dir())
             .ok_or_else(|| Failure::invalid(format!("not a directory: {}", req.cwd)))?;
         req.cwd = cwd.display().to_string();
-        if let Some(of) = &req.of {
-            if req.action != Action::Verify {
-                return Err(Failure::invalid("`of` belongs to a verify"));
-            }
-            let author = self.get(of)?;
-            if matches!(author.action, Action::Job | Action::Remote) {
-                return Err(Failure::invalid(format!(
-                    "run {of} is a command, not a worker's result"
-                )));
-            }
-            if author.status.is_live() {
-                return Err(Failure::invalid(format!(
-                    "run {of} has not ended; check its result once it has"
-                )));
-            }
-            if author.patch.is_some() && req.mode() != Mode::Write {
-                return Err(Failure::invalid(format!(
-                    "run {of} left a patch: a verify of it works in a copy that holds it, so it writes"
-                )));
-            }
-            let here = workspace::root(&cwd).await;
-            if here.is_none() || here != workspace::root(Path::new(&author.cwd)).await {
-                return Err(Failure::invalid(format!(
-                    "run {of} worked in another repository"
-                )));
-            }
+        // Its copy holds the run's patch, so a verify of a run with one writes.
+        if self
+            .author_of(&req)
+            .await?
+            .is_some_and(|a| a.patch.is_some())
+        {
+            req.mode = Some(Mode::Write);
         }
         if req.continue_run.is_some() && req.mode() == Mode::Write {
             return Err(Failure::invalid(
@@ -1125,6 +1141,9 @@ impl Manager {
         if let Err(e) = self.open_log(&mut run) {
             lock(&self.live).remove(&run.id);
             return Err(e);
+        }
+        if let Some(of) = &run.of {
+            self.checked(of, &run.id);
         }
         let (me, id) = (self.clone(), run.id.clone());
         // The run it waits for can still end on another provider.
@@ -1437,10 +1456,11 @@ impl Manager {
         // What a verify is told besides its task: the result it checks and the
         // project's checks. A follow-up has it already.
         let mut context = String::new();
-        if req.action == Action::Verify && resume.is_none() {
-            if let Some(author) = req.of.as_deref().and_then(|of| self.get(of).ok()) {
-                context.push_str(&crate::verify::claim(&author));
-            }
+        // Only for a verify of a run: discovering reads the files and observes the places
+        // checks ran, for up to seconds, which no other verify pays for.
+        let author = req.of.as_deref().and_then(|of| self.get(of).ok());
+        if let Some(author) = author.filter(|_| resume.is_none()) {
+            context.push_str(&crate::verify::claim(&author));
             let found = crate::verify::discover(&self.store, Path::new(&req.cwd)).await;
             if let Ok(found) = found {
                 context.push_str(&crate::verify::brief(&found, crate::now()));
@@ -1628,8 +1648,13 @@ impl Manager {
                     req: &req,
                 };
                 let mut failure = self.execute(call, cancelled.clone()).await.err();
-                if let Some(author) = req.of.as_deref().and_then(|of| self.get(of).ok()) {
-                    let note = crate::verify::independence(&author, &snapshot());
+                // Each attempt starts its route anew, so this says who checked in the
+                // attempt that ran, and nothing for one whose worker never spoke.
+                let ran = snapshot();
+                if ran.status != RunStatus::Starting
+                    && let Some(author) = req.of.as_deref().and_then(|of| self.get(of).ok())
+                {
+                    let note = crate::verify::independence(&author, &ran);
                     self.update(id, |run| run.route.push(note));
                 }
                 let mut mismatch = false;
@@ -2201,6 +2226,14 @@ impl Manager {
     pub async fn revert(&self, ask: &history::Request) -> Result<history::Outcome> {
         // `shutdown` waits for this: Git must not be stopped between two files.
         let _writing = self.writing.lock().await;
+        if ask.id.starts_with('r')
+            && let Some(of) = self.get(&ask.id)?.of
+        {
+            return Err(Failure::invalid(format!(
+                "run {} checked run {of}: what it wrote is a by-product of the check, not a change to put in or take out",
+                ask.id
+            )));
+        }
         let history = self.history(&ask.cwd).await?;
         let step = self.step(&history, &ask.id).await?;
         history.revert(step, ask).await
@@ -2498,6 +2531,22 @@ impl Manager {
             stopped.push(live.run.clone());
         }
         stopped
+    }
+
+    /// Notes on an ended run that a verify checks it, for its result to name. Best
+    /// effort: a verify runs whether or not the note is kept.
+    fn checked(&self, of: &str, by: &str) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = lock(&ONE);
+        if let Ok(mut author) = self.store.load(of) {
+            author.checked_by.push(by.into());
+            if let Err(e) = self.store.save(&author) {
+                eprintln!(
+                    "oms: run {of} could not note its verify {by}: {}",
+                    e.message
+                );
+            }
+        }
     }
 
     pub fn judge(&self, id: &str, verdict: Verdict) -> Result<RunRecord> {

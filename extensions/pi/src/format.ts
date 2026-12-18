@@ -105,7 +105,8 @@ export function facts(run: Run): string {
 			`Changed in an isolated copy: ${run.changed_files.join(", ").replaceAll("\t", " ")}`,
 			`Nothing is applied yet. Patch: ${run.patch}`,
 		);
-		if (checked && !checked.passed) out.push("So it is not offered for applying; the user can still apply it in the Agent Hub (/oms).");
+		if (run.of) out.push(`It wrote this checking ${run.of}: a by-product of the check, not a change to adopt.`);
+		else if (checked && !checked.passed) out.push("So it is not offered for applying; the user can still apply it in the Agent Hub (/oms).");
 		else if (run.root) {
 			out.push(
 				`To adopt it: oms_changes with id ${run.id} and action apply, from ${run.root}.`,

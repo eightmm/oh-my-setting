@@ -416,7 +416,7 @@ fn candidate(
             format!("{id} keeps no session to continue; start a new run"),
         );
     }
-    let (model, why) = pick_model(want, status, &settings)?;
+    let (model, why) = pick_model(want, status, &settings, project)?;
     let by = match want.provider {
         Some(_) => "provider named by the caller",
         None => "provider chosen by OMS",
@@ -442,6 +442,7 @@ fn pick_model(
     want: &Want<'_>,
     status: &Status,
     settings: &crate::config::Provider,
+    project: &Project,
 ) -> Result<(ModelInfo, Vec<String>)> {
     let find = |name: &str| status.models.iter().find(|m| m.id == name);
     if let Some(name) = want.model {
@@ -514,8 +515,11 @@ fn pick_model(
     if author.is_some() {
         for profile in [Profile::Balanced, Profile::Deep, Profile::Fast] {
             for fragment in settings.fragments(profile) {
-                let hit = status.models.iter().filter(usable);
-                if let Some(model) = hit.clone().find(|m| m.id.contains(fragment.as_str())) {
+                let mut hit = status.models.iter().filter(usable);
+                let fits = |m: &&ModelInfo| {
+                    m.id.contains(fragment.as_str()) && !project.denies(&status.provider, &m.id)
+                };
+                if let Some(model) = hit.find(fits) {
                     let why =
                         format!("`{fragment}`, as its profile's model made the result under check");
                     return Ok((model.clone(), vec![why]));
@@ -775,6 +779,52 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p.choices[0].model.id, "gpt-6.3-astra", "{p:?}");
+        // Nor one left out by the config, paid otherwise than the account, or denied by
+        // the project.
+        let mut cfg = Config::default();
+        let codex = cfg.providers.entry("codex".into()).or_default();
+        codex.exclude = Some(vec!["astra".into()]);
+        let w = Want {
+            provider: Some("codex"),
+            ..w
+        };
+        let fell = |cfg: &Config, s: &[Status], project: &Project| {
+            let p = plan(&w, s, cfg, project, &|_| false).unwrap();
+            p.choices[0].model.id.clone()
+        };
+        assert_eq!(fell(&cfg, &all(), &Project::default()), "gpt-6-luna");
+        let mut paid = all();
+        paid[0].models[0].billing = Some(Billing::Metered);
+        assert_eq!(
+            fell(&Config::default(), &paid, &Project::default()),
+            "gpt-6-luna"
+        );
+        let mut pi = status(
+            "pi",
+            "openai",
+            &[
+                "openai-codex/gpt-6-sol",
+                "anthropic/claude-opus-9",
+                "openai-codex/gpt-6-luna",
+            ],
+        );
+        pi.capabilities.set(Capability::Write, Support::Supported);
+        let mut cfg = Config::default();
+        let words = |w: &str| Some(vec![w.to_string()]);
+        let settings = cfg.providers.entry("pi".into()).or_default();
+        (settings.balanced, settings.deep, settings.fast) =
+            (words("sol"), words("opus"), words("luna"));
+        let w = Want {
+            provider: Some("pi"),
+            author: author("pi", "openai-codex/gpt-6-sol", Some("openai")),
+            ..w
+        };
+        let deny = Project {
+            deny_providers: vec!["claude".into()],
+            ..Project::default()
+        };
+        let p = plan(&w, std::slice::from_ref(&pi), &cfg, &deny, &|_| false).unwrap();
+        assert_eq!(p.choices[0].model.id, "openai-codex/gpt-6-luna");
         // An author of no known vendor ranks nobody lower.
         let w = Want {
             author: author("other", "grok-9", None),

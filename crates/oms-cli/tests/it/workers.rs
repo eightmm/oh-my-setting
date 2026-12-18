@@ -5,6 +5,7 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Write,
+    path::Path,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -857,12 +858,22 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
             .extend(more.as_object().unwrap().clone());
         params
     };
-    // Neither the main model's vendor nor, last of all, the author's.
-    let checked = c.finish("FAKE=edit check that a.txt changed", verify(json!({})));
+    // Neither the main model's vendor nor, last of all, the author's; its copy holds
+    // the author's patch, so it writes even when asked to read.
+    let checked = c.finish(
+        "FAKE=look check that a.txt changed",
+        verify(json!({"mode": "read_only"})),
+    );
     assert_eq!(
         (&checked["status"], &checked["provider"], &checked["of"]),
         (&json!("succeeded"), &json!("agy"), &json!(of)),
         "{checked}"
+    );
+    assert_eq!(checked["mode"], "write");
+    let seen = checked["summary"].as_str().unwrap();
+    assert!(
+        seen.contains("a.txt: changed made: made-by-codex"),
+        "{seen}"
     );
     let notes = checked["route"].to_string();
     assert!(
@@ -871,8 +882,6 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
         )),
         "{notes}"
     );
-    // Its copy holds the author's files: only what the checker made itself differs.
-    assert_eq!(checked["changed_files"], json!(["A\tmade-by-agy"]));
     let task = rig.read("task.agy");
     for part in [
         format!(
@@ -892,8 +901,19 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
         "gpt-9-astra"
     };
     let same = c.finish(
-        "FAKE=clean",
+        "FAKE=put PUT=tried.txt",
         verify(json!({"provider": "codex", "model": another})),
+    );
+    // What it wrote is a by-product of the check: shown, never put in.
+    assert_eq!(same["changed_files"], json!(["A\ttried.txt"]), "{same}");
+    let apply = json!({"cwd": rig.repo, "id": same["id"], "forward": true});
+    let refused = c.call("history.undo", apply).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("a by-product of the check"),
+        "{refused}"
     );
     let notes = same["route"].to_string();
     assert!(
@@ -902,6 +922,12 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
         )),
         "{notes}"
     );
+    let job = json!({"command": "true", "cwd": rig.repo, "env": {}});
+    let job = c.call("job.start", job).unwrap()["run"]["id"].take();
+    c.wait(job.as_str().unwrap());
+    let (elsewhere, plain) = (rig.home.join("elsewhere"), rig.home.join("plain"));
+    fs::create_dir_all(&plain).unwrap();
+    rig.git(&["init", "-q", elsewhere.to_str().unwrap()]);
     let refused = c
         .try_run("x", verify(json!({"provider": "codex", "model": model})))
         .unwrap_err();
@@ -928,16 +954,30 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
             json!({"action": "ask", "of": of}),
             "`of` belongs to a verify",
         ),
-        (
-            json!({"action": "verify", "of": of, "mode": "read_only"}),
-            "left a patch",
-        ),
         (json!({"action": "verify", "of": "rnone"}), "rnone"),
+        (json!({"action": "verify", "of": job}), "is a command"),
+        (
+            json!({"action": "verify", "of": of, "cwd": elsewhere}),
+            "worked in another repository",
+        ),
+        (
+            json!({"action": "verify", "of": of, "cwd": plain}),
+            "is not in a git repository",
+        ),
     ] {
-        let refused = c.try_run("x", params).unwrap_err();
+        let mut params: Value = params;
+        let refused = c.try_run("x", params.clone()).unwrap_err();
         assert!(
             refused["message"].as_str().unwrap().contains(said),
             "{refused}"
+        );
+        // A dry run of the route says the same.
+        params["task"] = json!("x");
+        params["cwd"] = params.get("cwd").cloned().unwrap_or(json!(rig.repo));
+        let resolved = c.call("route.resolve", params).unwrap_err();
+        assert!(
+            resolved["message"].as_str().unwrap().contains(said),
+            "{resolved}"
         );
     }
     // The same claim about another run is another check, even while the first works.
@@ -949,11 +989,45 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
     let mut second = verify(json!({}));
     second["of"] = other["id"].clone();
     let second = c.try_run("FAKE=slow same claim", second).unwrap();
-    assert_ne!(
-        second["run"]["id"].as_str(),
-        Some(first.as_str()),
-        "{second}"
+    let second = second["run"]["id"].as_str().unwrap();
+    assert_ne!(second, first);
+    // A run still working has no result to check yet.
+    let mut early = verify(json!({}));
+    early["of"] = json!(first);
+    let refused = c.try_run("x", early).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("has not ended"),
+        "{refused}"
     );
+    c.wait(second);
+    // Files that are not the author's are never checked in its name.
+    let dir = Path::new(other["patch"].as_str().unwrap())
+        .parent()
+        .unwrap()
+        .to_owned();
+    let mut again = verify(json!({}));
+    again["of"] = other["id"].clone();
+    let misfit = "--- a/zz.txt\n+++ b/zz.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    fs::write(
+        dir.join("change.patch"),
+        format!("diff --git a/zz.txt b/zz.txt\n{misfit}"),
+    )
+    .unwrap();
+    for said in [
+        "does not fit the files it started from",
+        "are no longer kept",
+    ] {
+        let failed = c.finish("FAKE=clean", again.clone());
+        let error = failed["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            failed["status"] == "failed" && error.contains(said),
+            "{failed}"
+        );
+        fs::remove_file(dir.join("base")).unwrap_or_default();
+    }
     c.call("shutdown", json!({})).unwrap();
 }
 

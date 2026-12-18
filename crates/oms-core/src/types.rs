@@ -480,6 +480,9 @@ pub struct RunRecord {
     /// The run whose result this verify checks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub of: Option<String>,
+    /// The verifies that named this run with `of`, in the order they started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked_by: Vec<String>,
     /// The `seq` of the last entry in its event log: it grows with each, so a
     /// reader asks for the events only when it changed.
     #[serde(default)]
@@ -536,6 +539,7 @@ impl RunRecord {
             instructions: vec![],
             group: None,
             of: None,
+            checked_by: Vec::new(),
             seq: 0,
             resume_at: None,
             verified: None,

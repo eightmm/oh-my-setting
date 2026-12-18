@@ -339,7 +339,7 @@ export class Hub implements Component {
 			else if (key("m")) this.marked = this.marked === run.id ? undefined : run.id;
 			else if (key("v") && isLive(run)) this.problem = "There is no result to judge yet.";
 			else if (key("v")) this.asking = { run, apply: false };
-			else if (key("a") && run.patch && !isLive(run)) this.asking = { run, apply: true };
+			else if (key("a") && run.patch && !run.of && !isLive(run)) this.asking = { run, apply: true };
 		}
 		this.host.redraw();
 	}
@@ -354,8 +354,9 @@ export class Hub implements Component {
 		const rule = theme.fg("borderMuted", "─".repeat(width));
 		const tabs = TABS.map((t) => (t === this.tab ? theme.bold(theme.fg("accent", t)) : theme.fg("dim", t)));
 		const run = this.current;
-		// A patch whose verify command failed is not offered; `a` still applies it.
-		const apply = run?.verified?.passed === false ? "" : "a apply · ";
+		// A patch whose verify command failed is not offered; `a` still applies it. What a
+		// verify of a run wrote is never applied.
+		const apply = run?.verified?.passed === false || run?.of ? "" : "a apply · ";
 		const keys = this.reader?.diff
 			? `↑↓ scroll · n/p file · ${apply}v verdict · esc back`
 			: this.reader

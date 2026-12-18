@@ -523,12 +523,11 @@ impl Server {
                 let text = manager.store.result(&p.id)?;
                 let run = manager.get(&p.id)?;
                 let mut result = json!({"run": view(&run), "text": text});
-                // Every record is read, so only here: the verifies that checked it.
-                let mut checks: Vec<RunRecord> = manager.store.list().unwrap_or_default();
-                checks.retain(|r| r.of.as_deref() == Some(p.id.as_str()));
-                checks.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
-                let checks: Vec<Value> = checks
-                    .into_iter()
+                // What the verifies that checked it found out of their records.
+                let checks: Vec<Value> = run
+                    .checked_by
+                    .iter()
+                    .filter_map(|id| manager.get(id).ok())
                     .map(|r| {
                         let said = |n: &&String| {
                             n.starts_with("independen") || n.starts_with("not independent")
