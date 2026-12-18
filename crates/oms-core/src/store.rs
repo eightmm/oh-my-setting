@@ -52,6 +52,11 @@ pub(crate) fn private_dir(path: &Path) -> Result<()> {
 
 /// Readers see the old or the new file, never a partial one.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    replace(path, bytes, true)
+}
+
+/// As `write_atomic`, and on disk before it returns only when `sync`.
+fn replace(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     static SERIAL: AtomicU32 = AtomicU32::new(0);
     let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_extension(format!("tmp-{}-{serial}", std::process::id()));
@@ -60,7 +65,10 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(&temp)
-        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_data()))
+        .and_then(|mut f| {
+            f.write_all(bytes)?;
+            if sync { f.sync_data() } else { Ok(()) }
+        })
         .and_then(|()| fs::rename(&temp, path));
     if written.is_err() {
         let _ = fs::remove_file(&temp);
@@ -127,9 +135,16 @@ impl Store {
     }
 
     pub fn save(&self, run: &RunRecord) -> Result<()> {
+        self.put_record(run, true)
+    }
+    /// For what a crash may lose, such as the latest activity.
+    pub fn save_unsynced(&self, run: &RunRecord) -> Result<()> {
+        self.put_record(run, false)
+    }
+    fn put_record(&self, run: &RunRecord, sync: bool) -> Result<()> {
         let text = serde_json::to_vec_pretty(run)
             .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
-        write_atomic(&self.dir(&run.id).join("run.json"), &text)
+        replace(&self.dir(&run.id).join("run.json"), &text, sync)
     }
     pub fn load(&self, id: &str) -> Result<RunRecord> {
         let text = fs::read(self.checked(id)?.join("run.json"))?;
@@ -169,6 +184,7 @@ impl Store {
             .open(dir.join("events.jsonl"))?;
         let mut size = file.metadata()?.len();
         let mut text = String::new();
+        let mut sync = false;
         // A line that a crash cut short ends here, so the next one stays whole.
         let mut last = [0];
         if size > 0 {
@@ -181,6 +197,7 @@ impl Store {
         }
         for what in what {
             let kept = matches!(what, Happened::Status { .. } | Happened::Recovered { .. });
+            sync |= kept;
             let what = if kept || size < EVENTS {
                 what
             } else if fs::File::create_new(dir.join("events.truncated")).is_ok() {
@@ -204,6 +221,10 @@ impl Store {
             text.push('\n');
         }
         file.write_all(text.as_bytes())?;
+        // A status is on disk before the record that follows it; activity need not be.
+        if sync {
+            file.sync_data()?;
+        }
         Ok(())
     }
 

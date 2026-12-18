@@ -99,9 +99,11 @@ Each run and background command keeps an append-only log, `events.jsonl`: one
 JSON line per entry, each with a `seq` that grows by one and its time. It holds
 each status (an ended one with its error and exit code), each instruction's
 delivery, activity at most every 2 s, and what a recovering core found. A live
-run changes in one place, `Manager::update`, which writes the entry and then the
-record under one lock; the ended record is saved and taken out of the live ones
-under that lock too. The record's `seq` is that of its last entry, so a reader
+run changes under the lock of the live runs: `Manager::update`, and the start,
+an instruction and the end, which do the same. Each finds what changed, writes
+the entries, then the record; the ended record is saved and taken out of the
+live ones under that lock. A status is synced to disk before its record; activity
+is not. The record's `seq` is that of its last entry, so a reader
 of `agent.list` sees when there is more and asks `agent.events` only then. Past
 256 KB activity and instructions are left out after a `truncated` entry; status
 and recovery have 64 KB more. Only the core that owns a run writes to its log,
@@ -139,7 +141,8 @@ marks the run `interrupted`. Changes that cannot be collected stay in their
 worktree, and the record says where. `initialize` waits 2 s for this at most; until
 it is done such a run counts as `orphaned`. A run whose log already ends, as when
 its owner logged the end and died before saving the record, ends as logged
-instead; files that are there prove nothing. Either way a `recovered` entry names
+instead, and a success of an agent only with its result on disk; files that are
+there prove nothing else. Either way a `recovered` entry names
 what was found: the owner gone, the worker stopped or ended, the copy kept or
 discarded, and the end in the log or its absence.
 

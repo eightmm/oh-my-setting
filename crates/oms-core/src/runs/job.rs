@@ -96,13 +96,12 @@ impl Manager {
             let record = job.record_workspace;
             if record {
                 let before = me.observe_workspace(&cwd).await;
-                if let Some(run) = me.update(&id, |run| {
+                me.update(&id, |run| {
                     if let Some(observation) = &mut run.workspace_observation {
                         observation.before = before;
                     }
-                }) {
-                    let _ = me.store.save(&run);
-                }
+                });
+                me.save_live(&id);
             }
             let outcome = me.supervise(&id, job, shell, cwd.clone(), cancelled).await;
             let mut run = me.update(&id, |_| {}).expect("live until it is settled");
@@ -203,9 +202,8 @@ impl Manager {
             None,
             cancelled,
             |child| {
-                if let Some(run) = self.update(id, |run| run.child = Some(child.clone())) {
-                    let _ = self.store.save(&run);
-                }
+                self.update(id, |run| run.child = Some(child.clone()));
+                self.save_live(id);
                 // As for workers: one of us and a canceller always sees the other.
                 if self.store.cancel_requested(id) {
                     process::stop_orphan(Some(&child), id);

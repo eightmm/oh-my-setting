@@ -224,8 +224,9 @@ impl Manager {
             if let Ok(mut marked) = self.store.load(&run.id)
                 && marked.status.is_live()
                 && marked.status != RunStatus::Orphaned
-                && self.ended_in_log(&run.id).is_none()
+                && let (last, None) = self.read_log(&run.id)
             {
+                marked.seq = marked.seq.max(last);
                 let before = Seen::of(&marked);
                 if marked.enter(RunStatus::Orphaned) {
                     let what = happened(Some(&before), &marked, false);
@@ -244,11 +245,13 @@ impl Manager {
         Ok((count, tokio::spawn(work)))
     }
 
-    /// How a run ended by its log, when its owner logged that and died before the
+    /// The last `seq` in a run's log, which can be ahead of its record, and how
+    /// the run ended by the log when its owner logged that and died before the
     /// record was saved.
-    fn ended_in_log(&self, id: &str) -> Option<(RunStatus, Option<Failure>, Option<i32>, i64)> {
-        let events = self.store.events(id, 0, usize::MAX).ok()?;
-        events.into_iter().rev().find_map(|e| match e.what {
+    fn read_log(&self, id: &str) -> (u64, Option<Ended>) {
+        let events = self.store.events(id, 0, usize::MAX).unwrap_or_default();
+        let last = events.iter().map(|e| e.seq).max().unwrap_or(0);
+        let ended = events.into_iter().rev().find_map(|e| match e.what {
             Happened::Status {
                 to,
                 error,
@@ -256,7 +259,8 @@ impl Manager {
                 ..
             } if !to.is_live() => Some((to, error, exit_code, e.at)),
             _ => None,
-        })
+        });
+        (last, ended)
     }
 
     async fn settle_orphans(&self, orphans: Vec<(RunRecord, Vec<String>)>) -> Result<()> {
@@ -289,7 +293,19 @@ impl Manager {
                     run.route.push(e.to_string());
                 }
             }
-            match self.ended_in_log(&run.id) {
+            let (last, ended) = self.read_log(&run.id);
+            run.seq = run.seq.max(last);
+            // An agent's success also needs its result, which the lost save may not have
+            // been the only record of.
+            let ended = ended.filter(|(to, ..)| {
+                *to != RunStatus::Succeeded
+                    || run.action == Action::Job
+                    || self
+                        .store
+                        .result(&run.id)
+                        .is_ok_and(|r| !r.trim().is_empty())
+            });
+            match ended {
                 // Only an end that its owner logged; files that are there prove nothing.
                 Some((status, error, exit_code, at)) => {
                     let name = serde_json::to_value(status).unwrap_or_default();
@@ -750,8 +766,11 @@ impl Manager {
         {
             let mut live = lock(&self.live);
             let last = live.remove(&run.id).map(|l| l.run);
-            // The copy that ended may predate entries logged since.
-            run.seq = run.seq.max(last.as_ref().map_or(0, |l| l.seq));
+            // The copy that ended may predate entries logged and instructions given since.
+            if let Some(last) = &last {
+                run.seq = run.seq.max(last.seq);
+                run.instructions = last.instructions.clone();
+            }
             let what = happened(last.as_ref().map(Seen::of).as_ref(), &run, false);
             if what.is_empty() {
                 let _ = self.store.save(&run);
@@ -902,11 +921,25 @@ impl Manager {
         if what.is_empty() {
             return;
         }
+        let lasting = !what.iter().all(|w| matches!(w, Happened::Activity { .. }));
         if let Err(e) = self.store.log(&run.id, &mut run.seq, what) {
             eprintln!("oms-v2: cannot log run {}: {e}", run.id);
         }
-        if let Err(e) = self.store.save(run) {
+        let saved = if lasting {
+            self.store.save(run)
+        } else {
+            self.store.save_unsynced(run)
+        };
+        if let Err(e) = saved {
             eprintln!("oms-v2: cannot save run {}: {e}", run.id);
+        }
+    }
+
+    /// Saves the live copy as it is, under the lock, for a change the log does not
+    /// record; a copy saved outside it could replace a newer one.
+    fn save_live(&self, id: &str) {
+        if let Some(live) = lock(&self.live).get(id) {
+            let _ = self.store.save(&live.run);
         }
     }
 
@@ -1361,9 +1394,8 @@ impl Manager {
             more,
             halted,
             |child| {
-                if let Some(run) = self.update(call.id, |run| run.child = Some(child.clone())) {
-                    let _ = self.store.save(&run);
-                }
+                self.update(call.id, |run| run.child = Some(child.clone()));
+                self.save_live(call.id);
                 // Saved first, then checked; a canceller marks first, then looks
                 // for the child. So one of the two always sees the other.
                 if self.store.cancel_requested(call.id) {
@@ -2229,6 +2261,9 @@ fn unchanged(status: &Status) -> bool {
     let secs = modified.and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok());
     secs.is_some_and(|s| i64::try_from(s.as_secs()).is_ok_and(|s| s <= status.checked_at))
 }
+
+/// How a run ended: its status, error, exit code and when.
+type Ended = (RunStatus, Option<Failure>, Option<i32>, i64);
 
 /// What the event log tells apart, to see what a change did.
 struct Seen {

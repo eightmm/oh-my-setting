@@ -1445,6 +1445,16 @@ fn a_bad_transcript_does_not_block_run_recovery() {
         .open(runs.join(&good).join("events.jsonl"))
         .unwrap();
     writeln!(log, "{ended}").unwrap();
+    // A success that its result does not back counts for nothing.
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(runs.join(&bad).join("events.jsonl"))
+        .unwrap();
+    writeln!(
+        log,
+        r#"{{"seq":99,"at":1,"kind":"status","to":"succeeded"}}"#
+    )
+    .unwrap();
     // A transcript can be unreadable even though its run record is intact.
     let path = runs.join(&bad);
     fs::create_dir(path.join("transcript.txt")).unwrap();
@@ -1457,11 +1467,21 @@ fn a_bad_transcript_does_not_block_run_recovery() {
         step.as_str()
             .is_some_and(|text| text.contains("could not read the recovery transcript"))
     }));
+    let log = c.call("agent.events", json!({"id": good})).unwrap();
     let good = get(&mut c, &good);
     assert_eq!(
         (kind(&good), &good["status"]),
         ("quota_exhausted", &json!("failed"))
     );
+    // Numbered on from the log, which was ahead of the record.
+    let seqs: Vec<_> = log["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["seq"].as_u64().unwrap())
+        .collect();
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
+    assert_eq!((seqs.last(), good["seq"].as_u64()), (Some(&101), Some(101)));
 }
 
 #[test]
