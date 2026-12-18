@@ -541,11 +541,11 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
     })
 }
 
-/// Words of two or more letters or digits, lower case, each once.
-fn words(text: &str) -> Vec<String> {
+/// Words of at least `least` letters or digits, lower case, each once, sorted.
+fn words(text: &str, least: usize) -> Vec<String> {
     let mut all: Vec<String> = text
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() > 1)
+        .filter(|w| w.chars().count() >= least)
         .map(str::to_lowercase)
         .collect();
     all.sort_unstable();
@@ -554,8 +554,10 @@ fn words(text: &str) -> Vec<String> {
 }
 
 /// The notes seen from here, the closest first: active ones, or all with `obsolete`.
-/// With a query only those that share a word with it, the most matches first, and
-/// with `fill` the rest after them. A secret in the query is redacted before it is matched.
+/// With a query only those that share a word with it, the most shared words first, and
+/// with `fill` the rest after them. Words match whole; `fill` is for a prompt, whose words
+/// of one or two letters (in, is, to) would match most notes, so they do not count.
+/// A secret in the query is redacted before it is matched.
 pub fn recall(
     store: &Store,
     place: &Place,
@@ -563,16 +565,15 @@ pub fn recall(
     obsolete: bool,
     fill: bool,
 ) -> Result<Vec<Entry>> {
-    let words = words(&scrub::redact(query.unwrap_or_default()).replace(scrub::MARK, " "));
+    let query = scrub::redact(query.unwrap_or_default()).replace(scrub::MARK, " ");
+    let words = words(&query, if fill { 3 } else { 2 });
     let hits = |e: &Entry| {
-        let text = format!(
-            "{} {} {:?}",
-            e.content,
-            e.key.as_deref().unwrap_or_default(),
-            e.kind
-        )
-        .to_lowercase();
-        words.iter().filter(|w| text.contains(w.as_str())).count()
+        let key = e.key.as_deref().unwrap_or_default();
+        let theirs = self::words(&format!("{} {key} {}", e.content, word(&e.kind)), 2);
+        words
+            .iter()
+            .filter(|w| theirs.binary_search(w).is_ok())
+            .count()
     };
     let near = |e: &Entry| match e.scope {
         Scope::Task | Scope::Experiment => 0,
@@ -603,7 +604,7 @@ pub fn recall(
 /// Up to three active notes of the same scope, seen from here, that share at least
 /// half of the words of `note`, the most first: perhaps it was kept already in other words.
 pub fn similar(store: &Store, place: &Place, note: &Entry) -> Result<Vec<Entry>> {
-    let mine = words(&note.content);
+    let mine = words(&note.content, 2);
     let mut found: Vec<(usize, Entry)> = load(store)?
         .0
         .into_iter()
@@ -612,7 +613,7 @@ pub fn similar(store: &Store, place: &Place, note: &Entry) -> Result<Vec<Entry>>
             e.id != note.id && e.status == Status::Active && e.scope == note.scope && place.sees(e)
         })
         .map(|e| {
-            let theirs = words(&e.content);
+            let theirs = words(&e.content, 2);
             let shared = mine.iter().filter(|w| theirs.binary_search(w).is_ok());
             (shared.count(), e)
         })
@@ -760,8 +761,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recall(&store, &here, None, false, false).unwrap().len(), 3);
-        // A first prompt finds its notes, then the closest.
-        let ask = "in korean please";
+        // A first prompt finds its notes by whole words, then the closest: a longer note
+        // with "in", "is" and "it" inside its words does not win.
+        let (long, _) = save(
+            &store,
+            &here,
+            fact("Pinned versions exist inside its lockfile, which this repository commits"),
+        )
+        .unwrap();
+        let ask = "is it in korean, please?";
         let filled: Vec<String> = recall(&store, &here, Some(ask), false, true)
             .unwrap()
             .into_iter()
@@ -769,8 +777,14 @@ mod tests {
             .collect();
         assert_eq!(
             filled,
-            ["Answer in Korean", "Use uv, not pip", "GPU 0 is broken"]
+            [
+                "Answer in Korean",
+                &long.content,
+                "Use uv, not pip",
+                "GPU 0 is broken"
+            ]
         );
+        forget(&store, &here, &long.id, true).unwrap();
         let far: Vec<String> = recall(&store, &there, None, false, false)
             .unwrap()
             .into_iter()

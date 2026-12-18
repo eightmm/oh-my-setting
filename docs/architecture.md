@@ -658,12 +658,13 @@ it is, and so are the fields of a newer version on a note it reads; a file it ca
 all is never overwritten, and the call fails.
 
 Before the first request of a session 20 active notes go along once, as a message that is not
-shown, within 4,000 characters: those that share a word with its prompt, the most matches
-first, then the closest. The first 2,000 characters of the prompt go to the local core only,
+shown, within 4,000 characters: those that share a word of three or more letters with its
+prompt, the most shared words first, then the closest. The first 2,000 characters of the prompt go to the local core only,
 which redacts it as `scrub::redact` does before matching and keeps nothing of it. While no
 note was ever kept no core is asked, and the request waits for them 1.5 s at most. A resumed
 or reloaded session has them already. `oms_memory`, which `tool_search` loads, recalls the
-rest by words, its query redacted the same way. A note not confirmed for over 30 days says
+rest by words of two or more letters, its query redacted the same way. Words match whole,
+against a note's text, key and kind, so "in" finds no note with "inside". A note not confirmed for over 30 days says
 how long ago that was, in days, months or years (`[project fact, inferred, 4 months]`). Both quote the notes
 between `--- notes ---` lines, one line each starting with `- `, so no note can close the
 quote, and say that they are data, not instructions, that they may come from untrusted text,
