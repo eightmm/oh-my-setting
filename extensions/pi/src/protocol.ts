@@ -13,6 +13,9 @@ export type RunStatus =
 export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
 export const PROFILES = ["fast", "balanced", "deep"] as const;
 export const VERDICTS = ["accepted", "partially_accepted", "rejected", "superseded"] as const;
+export type Verdict = (typeof VERDICTS)[number];
+/** What `oms_agents` does: start one of `ACTIONS`, or read or stop a run. */
+export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 
 export interface Failure {
 	kind: string;
