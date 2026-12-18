@@ -426,7 +426,8 @@ pub async fn jobs(store: &Store, cfg: &Config, ask: &Ask<'_>) -> Result<Overview
     })
 }
 
-fn span(secs: i64) -> String {
+/// A time for a reader: `90 s`, `5 min`, `3 h` or `2 days`.
+pub fn span(secs: i64) -> String {
     match secs {
         s if s < 120 => format!("{s} s"),
         s if s < 7200 => format!("{} min", s / 60),

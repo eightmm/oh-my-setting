@@ -42,7 +42,7 @@ export interface View {
 const BAR = 5;
 const GAP = "   ";
 /** Older readings say how old they are, in seconds. */
-const OLD = 1800;
+export const OLD = 1800;
 /** Below this width every line costs more than it tells. */
 export const NARROW = 80;
 
@@ -58,7 +58,7 @@ export const ICONS: Record<Run["status"], [string, "accent" | "success" | "error
 };
 
 /** Untrusted text as a single line. */
-const flat = (text: string): string => clean(text).replace(/\s+/g, " ").trim();
+export const flat = (text: string): string => clean(text).replace(/\s+/g, " ").trim();
 
 /** Cuts the middle out: the ends of branch and model names tell them apart. */
 export function middle(text: string, max: number): string {
