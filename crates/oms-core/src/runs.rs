@@ -731,7 +731,8 @@ impl Manager {
     }
 
     /// The login whose models on computers of the user's may take `req` unnamed: one
-    /// of them must have worked in a run before. `status` reads without asking a CLI.
+    /// of them must have worked in a run before. `status` reads without asking a CLI;
+    /// where it knows no models, a run of that login that worked counts.
     fn local(
         &self,
         req: &RunRequest,
@@ -743,9 +744,17 @@ impl Manager {
         }
         let worked =
             |m: &ModelInfo| m.billing == Some(Billing::Local) && m.last_verified_at.is_some();
-        status(LOCAL_LOGIN)
-            .is_some_and(|s| s.models.iter().any(worked))
-            .then_some(LOCAL_LOGIN)
+        let found = status(LOCAL_LOGIN).filter(|s| !s.models.is_empty());
+        if let Some(found) = found {
+            return found.models.iter().any(worked).then_some(LOCAL_LOGIN);
+        }
+        // Never read yet: a run of Pi that worked is reason enough to read it.
+        let seen = lock(&self.verified);
+        let ran = seen
+            .iter()
+            .flatten()
+            .any(|((login, _), _)| login == LOCAL_LOGIN);
+        ran.then_some(LOCAL_LOGIN)
     }
 
     /// The logins a request may go to, each once, and what it named or `order`.

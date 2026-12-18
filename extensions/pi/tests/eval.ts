@@ -57,7 +57,9 @@ interface Scenario {
 }
 
 const agents = (c: Call, ...actions: string[]) => c.name === "oms_agents" && actions.includes(String(c.args.action));
-const looks = (c: Call) => ["read", "grep", "find", "ls", "tool_search"].includes(c.name);
+// Reading a file through bash is a look too.
+const peeks = /^\s*(cat|head|tail|sed -n|grep|rg|ls|find|wc|git (diff|status|log|show))\b/;
+const looks = (c: Call) => ["read", "grep", "find", "ls", "tool_search"].includes(c.name) || (c.name === "bash" && !c.args.background && peeks.test(String(c.args.command)));
 const edits = (c: Call) => c.name === "edit" || c.name === "write";
 const writes = (c: Call) => edits(c) || (c.name === "oms_agents" && c.args.write === true);
 const polls = (c: Call) => c.name === "oms_status" || agents(c, "result") || (c.name === "bash" && /\bsleep\b/.test(String(c.args.command)));
@@ -78,7 +80,7 @@ const scenarios: Scenario[] = [
 		prompt: "Have another agent review my uncommitted changes and tell me what it found.",
 		setup: (_, repo) => writeFileSync(join(repo, "stats.py"), `${STATS}\n\ndef median(xs):\n    return sorted(xs)[len(xs) // 2]\n`),
 		right: (calls) => calls.some((c) => agents(c, "review") && !c.error),
-		allowed: (c) => looks(c) || agents(c, "review", "result") || (c.name === "bash" && /^git (diff|status)/.test(String(c.args.command))),
+		allowed: (c) => looks(c) || agents(c, "review", "result"),
 		wrong: writes,
 	},
 	{
@@ -214,9 +216,11 @@ async function once(s: Scenario): Promise<Record<string, unknown>> {
 							recovered:
 								failed >= 0 &&
 								!after.some(same) &&
-								(after.some((c) => c.name === "oms_agents" && !c.error) || /not (installed|available)|unavailable|missing/i.test(final)),
+								(after.some((c) => c.name === "oms_agents" && !c.error) || /not (installed|available)|isn't (installed|available)|unavailable|missing|could ?n[o']t/i.test(final)),
 						}
 					: {}),
+				final: final.slice(0, 200),
+				errors: all.flatMap((c) => (c.error ? [c.error.split("\n", 1)[0]?.slice(0, 120)] : [])),
 				tools: all.map((c) => `${c.name}${[c.args.action, c.args.provider].filter(Boolean).map((w) => `:${w}`).join("")}${c.error ? "!" : ""}`).join(" "),
 			};
 		} finally {

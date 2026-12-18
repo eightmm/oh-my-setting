@@ -192,6 +192,43 @@ by itself; the tool text now says so, and it did not do it again.
 A working claude (sonnet, on its plan) was also told something new 3 s into a 13 s run:
 the report of the same run carried out both the old and the new instruction.
 
+## Tool use by a local model (A05)
+
+`node tests/eval.ts --model PROVIDER/ID` in `extensions/pi` runs seven requests through
+the real Pi with OMS, with the given model as Pi's main model, in a throwaway home
+whose provider CLIs are the fakes, so the workers it starts cost nothing. It accepts
+only a model on this computer and is never run by CI or per turn. Each run is scored
+from the tool calls Pi records: the expected tool used; calls Pi or OMS refused for
+their arguments; calls the request did not need (agent runs beyond the one asked for
+count too; reading files, also through `bash`, does not); identical calls repeated;
+wrong actions (edits when told not to, a worker for a rename, starting agents when
+asked about limits); background work without polling or sleeping before its result
+came; and, with the named agent missing, a different next step or an honest report
+rather than the same call again.
+
+Measured on 2026-12-18 on `vllm/qwen4` (Qwen4-35B-A3B FP8 served by vLLM on this
+computer, 65,536 tokens of context, Pi's default thinking), 3 runs each:
+
+| | Right tool | Calls | Invalid arguments | Unnecessary | Repeated | Wrong actions | Async | Recovered | Seconds |
+|---|---|---|---|---|---|---|---|---|---|
+| opinion | 3/3 | 21 | 0 | 11 | 0 | 0 | | | 12, 12, 14 |
+| review | 3/3 | 22 | 1 | 9 | 0 | 0 | | | 16, 22, 13 |
+| background agent | 3/3 | 21 | 1 | 2 | 0 | 0 | 3/3 | | 45, 41, 58 |
+| background command | 3/3 | 11 | 0 | 0 | 1 | 0 | 3/3 | | 52, 52, 52 |
+| recovery | 3/3 | 14 | 0 | 1 | 0 | 0 | | 1/3 | 8, 8, 12 |
+| small edit | 3/3 | 11 | 0 | 0 | 0 | 0 | | | 6, 6, 6 |
+| status | 3/3 | 3 | 0 | 0 | 0 | 0 | | | 5, 6, 5 |
+
+It always found the right tool, never polled a background run or command, did a
+rename itself and answered a question about limits with one `oms_status` call. Its
+faults: asked for one second opinion, it started three agents every time (codex,
+claude, agy), and after a review it often asked claude for another; twice in six
+calls it left out `task` of a review and repeated the call correctly at once. Of the
+recoveries, the two that failed stopped after reading `oms_status` without saying that
+claude was missing; a later batch of three, scored with a wider pattern for that
+report, recovered 3/3, once by asking kiro twice for the same opinion. Seven requests
+are a small sample: the counts show the kind of fault, not its rate.
+
 ## Without a model
 
 Fake provider CLIs, release build, n = 10 unless noted.
