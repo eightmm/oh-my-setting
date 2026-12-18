@@ -49,15 +49,19 @@ for the worker.
   it lies in the run's folder (the repository, or the copy), the system
   (`/usr`, `/etc`, `/opt` and the like), the toolchains of the home directory
   (`~/.cargo/bin`, `~/.cargo/registry`, `~/.cargo/git`, `~/.rustup`, `~/.nvm`,
-  `~/.local/bin`, `~/.local/share/pnpm`), the Git repository behind a copy, or
-  `sandbox_read`. So no login of Pi, Codex, Claude or `gh`, no `~/.ssh`, and no
-  file the copy left out can be read. Pi's own file for a long command's whole
+  `~/.local/bin`, `~/.local/share/pnpm`) or `sandbox_read`, and refuse Git's
+  own files (any path through a `.git` folder), whose settings can hold a key;
+  a search of a folder leaves them out. So no login of Pi, Codex, Claude or
+  `gh`, no `~/.ssh`, and no file the copy left out can be read. Pi's own file for a long command's whole
   output is in a folder of the worker's own.
 - `edit_file` and `write_file` refuse a target whose real path is outside the
   copy or in its `.git`, then write under bwrap, so a link swapped in after
   that check meets a read-only view.
 - `shell` runs each command under bwrap, in the same view: the system and
-  toolchains read-only, the copy writable but not its `.git`, an empty home,
+  toolchains read-only, the copy writable but not its `.git`, the repository
+  read-only so that `git status`, `diff` and `log` work, with its settings
+  (`config`, `config.worktree`) cut to `[core]` and `[extensions]`, so no
+  remote's address, credential helper or included file, an empty home,
   `/tmp` and `/run`, a fresh `/dev`, no network, and only `PATH`, `HOME`,
   `TMPDIR`, the locale, `TERM`, `TZ` and the toolchains' own variables; keys,
   even those `pass_env` gives Pi, stay out. No socket of the host is reachable,

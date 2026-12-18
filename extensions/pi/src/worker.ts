@@ -76,6 +76,26 @@ async function files(pattern: string, from: string, ignore: string[]): Promise<s
 	return found;
 }
 
+const git = (path: string) => path.split(sep).includes(".git");
+
+/** A search of a folder that leaves out Git's files, which ripgrep would read too. */
+function unGit(grep: ToolDefinition<any, any, any>): ToolDefinition<any, any, any> {
+	const search = grep.execute;
+	return {
+		...grep,
+		execute: async (id, params: { glob?: string }, ...rest) => {
+			const result = await search(id, params.glob ? params : { ...params, glob: "!.git" }, ...rest);
+			// A search the caller gave a pattern of files to: its lines from Git's files go.
+			for (const part of result.content) {
+				if (part.type !== "text") continue;
+				const lines = part.text.split("\n");
+				part.text = lines.filter((line: string) => !git(/^(.*?)(?::\d+: |-\d+- )/.exec(line)?.[1]?.replaceAll("/", sep) ?? "")).join("\n").trim() || "No matches found";
+			}
+			return result;
+		},
+	};
+}
+
 const alive = (pid: number) => {
 	try {
 		return process.kill(pid, 0);
@@ -115,9 +135,10 @@ export default function worker(pi: ExtensionAPI): void {
 	// Every path arrives as Pi itself resolved it; links are followed here once,
 	// and the tools then use the real path. No command runs meanwhile: `shell`
 	// runs alone, and what it starts ends with it.
+	// Git's own files can hold keys, such as a remote's address.
 	const seen = (path: string): string => {
 		const at = real(path);
-		if (!roots.some((root) => within(at, root))) throw new Error(`${path} is outside what this worker may read: ${read[0]}, the system and toolchains`);
+		if (!roots.some((root) => within(at, root)) || git(at)) throw new Error(`${path} is outside what this worker may read: ${read[0]} without Git's files, the system and toolchains`);
 		return at;
 	};
 	const exists = (path: string) => access(seen(path)).then(
@@ -133,16 +154,21 @@ export default function worker(pi: ExtensionAPI): void {
 			},
 		}),
 		createLsToolDefinition(cwd, { operations: { exists, stat: (path) => stat(seen(path)), readdir: (path) => readdir(seen(path)) } }),
-		createGrepToolDefinition(cwd, {
-			operations: { isDirectory: async (path) => (await stat(seen(path))).isDirectory(), readFile: (path) => readFile(seen(path), "utf8") },
-		}),
+		unGit(
+			createGrepToolDefinition(cwd, {
+				operations: { isDirectory: async (path) => (await stat(seen(path))).isDirectory(), readFile: (path) => readFile(seen(path), "utf8") },
+			}),
+		),
 		createFindToolDefinition(cwd, {
 			operations: {
 				exists,
 				glob: async (pattern, dir, { ignore, limit }) => {
 					const from = seen(dir);
 					// A pattern can climb out with `..` or be absolute, and a match can be a link.
-					const shown = (path: string) => roots.some((root) => within(real(resolve(from, path)), root));
+					const shown = (path: string) => {
+						const at = real(resolve(from, path));
+						return roots.some((root) => within(at, root)) && !git(at);
+					};
 					return (await files(pattern, from, ignore)).filter(shown).slice(0, limit);
 				},
 			},

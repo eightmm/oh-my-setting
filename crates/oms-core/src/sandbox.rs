@@ -49,9 +49,8 @@ pub fn home() -> Option<PathBuf> {
 }
 
 /// What a worker may read besides its own folder, where it exists: the system,
-/// the toolchains of `home`, the Git repository behind `dir`, and `extra` from
-/// the config (absolute, or under `~/`).
-pub fn readable(dir: &Path, home: Option<&Path>, extra: &[String]) -> Vec<PathBuf> {
+/// the toolchains of `home`, and `extra` from the config (absolute, or under `~/`).
+pub fn readable(home: Option<&Path>, extra: &[String]) -> Vec<PathBuf> {
     let system = SYSTEM.iter().map(PathBuf::from);
     let tools = home
         .into_iter()
@@ -60,25 +59,68 @@ pub fn readable(dir: &Path, home: Option<&Path>, extra: &[String]) -> Vec<PathBu
         Some(rest) => home.map(|home| home.join(rest)),
         None => Some(PathBuf::from(p)).filter(|p| p.is_absolute()),
     });
-    let mut all: Vec<PathBuf> = system
-        .chain(tools)
-        .chain(repository(dir))
-        .chain(extra)
-        .collect();
+    let mut all: Vec<PathBuf> = system.chain(tools).chain(extra).collect();
     all.retain(|p| p.exists());
     all.dedup();
     all
 }
 
-/// Git's folder for a worktree copy: its `.git` file names it, and `commondir`
-/// there the repository's. Commands read it so that `git status` works.
-fn repository(copy: &Path) -> Option<PathBuf> {
+/// Git's folders for a worktree copy, its own and the repository's: its `.git`
+/// file names the first, and `commondir` there the second.
+fn repository(copy: &Path) -> Option<(PathBuf, PathBuf)> {
     let text = std::fs::read_to_string(copy.join(".git")).ok()?;
-    let own = copy.join(text.strip_prefix("gitdir:")?.trim());
+    let own = std::fs::canonicalize(copy.join(text.strip_prefix("gitdir:")?.trim())).ok()?;
     let common = std::fs::read_to_string(own.join("commondir"))
         .map(|c| own.join(c.trim()))
-        .unwrap_or(own);
-    std::fs::canonicalize(common).ok()
+        .unwrap_or_else(|_| own.clone());
+    Some((own, std::fs::canonicalize(common).ok()?))
+}
+
+/// Mounts that show a copy's commands the repository read-only, so that `git
+/// status`, `diff` and `log` work, with its settings cut to what reading needs: a
+/// remote's address, a credential helper or an included file can hold a key.
+/// None if the settings cannot be cut.
+fn git_view(copy: &Path) -> Option<Vec<(PathBuf, PathBuf)>> {
+    let (own, common) = repository(copy)?;
+    let mut binds = vec![(common.clone(), common.clone())];
+    let settings = [
+        (common.join("config"), "oms-config"),
+        (common.join("config.worktree"), "oms-config.common-worktree"),
+        (own.join("config.worktree"), "oms-config.worktree"),
+    ];
+    for (file, shown) in settings {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        // Kept beside the copy's own Git files, which go when the copy does.
+        let shown = own.join(shown);
+        std::fs::write(&shown, reading_settings(&text)).ok()?;
+        binds.push((shown, file));
+    }
+    Some(binds)
+}
+
+/// The `[core]` and `[extensions]` sections of a Git config, which say how to
+/// read the repository; every other section, and anything before the first, goes.
+fn reading_settings(config: &str) -> String {
+    let mut keep = false;
+    let mut out = String::new();
+    for line in config.lines() {
+        if let Some(header) = line.trim_start().strip_prefix('[') {
+            let name = header
+                .split([']', ' ', '"', '.'])
+                .next()
+                .unwrap_or_default();
+            keep = ["core", "extensions"]
+                .iter()
+                .any(|k| name.eq_ignore_ascii_case(k));
+        }
+        if keep {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
 }
 
 /// The environment commands keep, from this process's.
@@ -122,6 +164,9 @@ pub fn wrap(
     let link = copy.join(".git");
     if link.exists() {
         mount(&link, vec!["--ro-bind".into(), at(&link), at(&link)]);
+    }
+    for (from, to) in git_view(copy).unwrap_or_default() {
+        mount(&to, vec!["--ro-bind".into(), at(&from), at(&to)]);
     }
     mounts.sort_by_key(|(dest, _)| dest.components().count());
     let mut args = vec![at(bwrap)];
@@ -180,7 +225,7 @@ async fn seal(
     for d in [&copy, &outside] {
         std::fs::create_dir_all(d).map_err(|e| format!("sandbox check: {e}"))?;
     }
-    let readable = readable(&copy, Some(home), extra);
+    let readable = readable(Some(home), extra);
     let mut args = wrap(&bwrap, &copy, home, &readable, &env());
     let program = PathBuf::from(args.remove(0));
     args.extend(["/bin/sh", "-c", PROBE].map(String::from));
@@ -281,7 +326,7 @@ mod tests {
             env | cut -d= -f1 | sort | tr '\n' ' '"#;
         // A folder from `sandbox_read`; a relative one means nothing.
         let extra = ["~/.venv".to_string(), "relative".to_string()];
-        let readable = readable(&copy, Some(&home), &extra);
+        let readable = readable(Some(&home), &extra);
         let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
         let mut args = wrap(&bwrap, &copy, &home, &readable, &env);
         let program = args.remove(0);
@@ -308,6 +353,95 @@ mod tests {
             "{text}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A copy's commands read its repository, but not a key in its settings.
+    #[tokio::test]
+    async fn git_works_in_a_copy_without_showing_a_key_in_the_repository_settings() {
+        let base = scratch("sandbox-git");
+        let (repo, copy, home) = (base.join("repo"), base.join("copy"), base.join("home"));
+        std::fs::create_dir_all(&home).unwrap();
+        let bwrap = match check(&base, Some(&home), &[]).await {
+            Ok(bwrap) => bwrap,
+            Err(why) => return required(&why),
+        };
+        let key = format!("{}{}", "ghp_", "Z".repeat(36));
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(dir)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+        };
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "--object-format=sha256"]);
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        git(&repo, &["add", "a.txt"]);
+        git(&repo, &["commit", "-qm", "first"]);
+        let url = format!("https://x:{key}@example.invalid/r.git");
+        git(&repo, &["remote", "add", "origin", &url]);
+        git(
+            &repo,
+            &["config", "credential.helper", &format!("!echo {key}")],
+        );
+        git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", copy.to_str().unwrap()],
+        );
+        git(
+            &copy,
+            &["config", "--worktree", "remote.origin.pushurl", &url],
+        );
+        std::fs::write(copy.join("a.txt"), "changed\n").unwrap();
+        let script = r#"cd "$0" || exit 1
+            git status --short
+            git log --oneline | wc -l
+            git diff --stat | tail -1
+            git config extensions.objectformat
+            grep -rl "$1" "$2" 2>/dev/null | head -3
+            git remote"#;
+        let readable = readable(Some(&home), &[]);
+        let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        let mut args = wrap(&bwrap, &copy, &home, &readable, &env);
+        let program = args.remove(0);
+        let out = std::process::Command::new(program)
+            .args(args)
+            .args(["/bin/sh", "-c", script])
+            .arg(&copy)
+            .arg(&key)
+            .arg(repo.join(".git"))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines = text.lines().map(str::trim).collect::<Vec<_>>();
+        assert_eq!(
+            lines,
+            [
+                "M a.txt",
+                "1",
+                "1 file changed, 1 insertion(+), 1 deletion(-)",
+                "sha256"
+            ],
+            "{text}"
+        );
+        // The repository itself keeps its settings.
+        let kept = std::fs::read_to_string(repo.join(".git/config")).unwrap();
+        assert!(kept.contains(&url) && kept.contains("worktreeConfig"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn only_the_settings_for_reading_a_repository_are_kept() {
+        let config = "x = 1\n[core]\n\tbare = false\n[remote \"origin\"]\n\turl = k\n[Extensions]\n\tobjectFormat = sha256\n[includeIf \"gitdir:/\"]\n\tpath = k\n[url \"k\"] insteadOf = y\n[core] x = 2\n";
+        assert_eq!(
+            reading_settings(config),
+            "[core]\n\tbare = false\n[Extensions]\n\tobjectFormat = sha256\n[core] x = 2\n"
+        );
     }
 
     /// A bwrap that runs the command but builds no boundary is not taken for one.

@@ -426,6 +426,9 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 	writeFileSync(join(copy, ".git"), "gitdir: elsewhere\n");
 	writeFileSync(join(copy, "a.txt"), "hello\n");
 	mkdirSync(join(copy, ".github"));
+	// A repository's settings, where a remote's address can hold a key.
+	mkdirSync(join(copy, "nested/.git"), { recursive: true });
+	writeFileSync(join(copy, "nested/.git/config"), "url = GIT-KEY\n");
 	writeFileSync(join(copy, ".github/ci.yml"), "");
 	writeFileSync(join(outside, "theirs"), "hello\n");
 	writeFileSync(join(keys, "key"), "PRIVATE-KEY\n");
@@ -545,10 +548,24 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		// What a command started ended with it.
 		assert.ok(!existsSync(join(copy, "late.txt")));
 		// A read-only worker gets the reading tools, kept to its folder.
-		script = [[["read_file", { path: "a.txt" }], ["read_file", { path: join(outside, "theirs") }], ["find_files", { pattern: "*.yml" }]]];
+		script = [
+			[
+				["read_file", { path: "a.txt" }],
+				["read_file", { path: join(outside, "theirs") }],
+				["find_files", { pattern: "*.yml" }],
+				["read_file", { path: "nested/.git/config" }],
+				["grep_files", { pattern: "GIT-KEY" }],
+				["grep_files", { pattern: "GIT-KEY", glob: "**/config" }],
+				["find_files", { pattern: "config" }],
+			],
+		];
 		await work(given(copy));
 		assert.deepEqual(names(requests[4]), ["find_files", "grep_files", "list_dir", "read_file"]);
-		assert.match(answers(requests[5]), /changed.*is outside what this worker may read.*\.github\/ci\.yml/);
+		const reading = answers(requests[5]);
+		assert.match(reading, /changed.*is outside what this worker may read.*\.github\/ci\.yml.*nested\/\.git\/config is outside/);
+		assert.doesNotMatch(reading, /GIT-KEY/);
+		assert.equal(reading.split("No matches found").length - 1, 2, reading);
+		assert.equal(reading.split("No files found matching pattern").length - 1, 1, reading);
 		// Without what the core gives, a worker has no tool at all.
 		await work({});
 		assert.deepEqual(names(requests[6]), []);

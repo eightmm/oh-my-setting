@@ -34,7 +34,7 @@ pub fn worker_env(cfg: &Config, dir: &Path, bwrap: Option<&Path>) -> Vec<(String
         serde_json::to_string(value).unwrap_or_default()
     }
     let home = crate::sandbox::home();
-    let readable = crate::sandbox::readable(dir, home.as_deref(), &cfg.sandbox_read);
+    let readable = crate::sandbox::readable(home.as_deref(), &cfg.sandbox_read);
     let read: Vec<&Path> = std::iter::once(dir)
         .chain(readable.iter().map(PathBuf::as_path))
         .collect();
