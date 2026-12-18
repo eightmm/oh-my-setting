@@ -222,8 +222,8 @@ computer, 65,536 tokens of context, Pi's default thinking), 3 runs each:
 It always found the right tool, never polled a background run or command, did a
 rename itself and answered a question about limits with one `oms_status` call. Its
 faults: asked for one second opinion, it started three agents every time (codex,
-claude, agy), and after a review it often asked claude for another; twice in six
-calls it left out `task` of a review and repeated the call correctly at once. Of the
+claude, agy), and after a review it often asked claude for another; in two of the six
+runs with a review it first left out `task`, then sent the call again correctly. Of the
 recoveries, the two that failed stopped after reading `oms_status` without saying that
 claude was missing; a later batch of three, scored with a wider pattern for that
 report, recovered 3/3, once by asking kiro twice for the same opinion. Seven requests
