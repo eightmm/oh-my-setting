@@ -228,6 +228,18 @@ impl Store {
         Ok(runs)
     }
 
+    /// The runs with anything since `since`, the newest first; older ones are not read.
+    pub fn recent(&self, since: i64) -> Vec<RunRecord> {
+        let Ok(ids) = fs::read_dir(self.root.join("runs")) else {
+            return Vec::new();
+        };
+        let ids = ids.filter_map(|e| e.ok()?.file_name().into_string().ok());
+        let young = ids.filter(|id| crate::projects::young(&self.dir(id), id, since));
+        let mut runs: Vec<_> = young.filter_map(|id| self.load(&id).ok()).collect();
+        runs.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        runs
+    }
+
     /// Appends to a run's event log and advances `seq` past what it wrote. Only
     /// the process that owns the run appends, or the one that recovers it.
     pub fn log(&self, id: &str, seq: &mut u64, what: Vec<Happened>) -> Result<()> {

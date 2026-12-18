@@ -2169,8 +2169,21 @@ impl Manager {
 
     /// Newest first: this process from memory, everything else from disk.
     pub fn list(&self, session: Option<&str>, limit: usize) -> Result<Vec<RunRecord>> {
+        self.list_in(session, None, limit)
+    }
+
+    /// As `list`, also only of the project that holds `cwd`, with its worktrees.
+    pub fn list_in(
+        &self,
+        session: Option<&str>,
+        cwd: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>> {
         let mut runs = self.store.list()?;
         runs.retain(|r| session.is_none() || r.session.as_deref() == session);
+        if let Some(cwd) = cwd {
+            crate::projects::keep(&self.store, cwd, &mut runs);
+        }
         runs.truncate(limit);
         for run in &mut runs {
             match self.update(&run.id, |_| {}) {
@@ -2968,7 +2981,7 @@ fn happened(before: Option<&Seen>, run: &RunRecord, activity: bool) -> Vec<Happe
 
 /// A run on disk whose owner is gone, until a core settles it. A remote job has
 /// no owner here.
-fn orphaned(run: &mut RunRecord) {
+pub(crate) fn orphaned(run: &mut RunRecord) {
     let owned = run.action != Action::Remote;
     if owned && run.status.is_live() && !run.owner.as_ref().is_some_and(process::is_alive) {
         run.enter(RunStatus::Orphaned);

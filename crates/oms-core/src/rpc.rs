@@ -3,7 +3,7 @@
 use crate::{
     PROTOCOL_VERSION, VERSION, bench, blocking, cluster, digest, github, goal, machines, memory,
     process::Lines,
-    remote,
+    projects, remote,
     runs::{Manager, Notice, Report, Task},
     schedule,
     store::{PAGE, PART},
@@ -37,6 +37,7 @@ pub const METHODS: &[&str] = &[
     "agent.independent",
     "agent.batch",
     "agent.group",
+    "projects.overview",
     "job.start",
     "output.digest",
     "workspace.changes",
@@ -136,7 +137,17 @@ struct Hosted {
 #[serde(default, deny_unknown_fields)]
 struct List {
     session: Option<String>,
+    /// Only runs of the project that holds this directory.
+    cwd: Option<String>,
     limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overview {
+    cwd: String,
+    #[serde(default)]
+    sessions: Vec<projects::Session>,
 }
 
 #[derive(Deserialize)]
@@ -555,7 +566,11 @@ impl Server {
             }
             "agent.list" => {
                 let p: List = parse(params)?;
-                let runs = manager.list(p.session.as_deref(), p.limit.unwrap_or(50))?;
+                let runs = manager.list_in(
+                    p.session.as_deref(),
+                    p.cwd.as_deref(),
+                    p.limit.unwrap_or(50),
+                )?;
                 json!({"runs": runs.iter().map(view).collect::<Vec<_>>()})
             }
             "agent.get" => {
@@ -625,6 +640,12 @@ impl Server {
                     (_, true) => manager.wait_group(&p.id).await?,
                     _ => manager.group(&p.id).await?,
                 })
+            }
+            "projects.overview" => {
+                let p: Overview = parse(params)?;
+                let store = manager.store.clone();
+                let work = move || Ok(projects::overview(&store, &p.cwd, p.sessions, crate::now()));
+                json!({"projects": blocking(work).await?})
             }
             "job.start" => {
                 let p: JobRequest = parse(params)?;

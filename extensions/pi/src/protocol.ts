@@ -267,6 +267,41 @@ export interface Part {
 	after?: number[];
 }
 
+/** A terminal session of OMS, as `oms-v2 sessions --json` gives it. */
+export interface TerminalSession {
+	name: string;
+	directory: string;
+	terminals: number;
+	used_at: number;
+}
+
+export interface ProjectCounts {
+	running: number;
+	waiting: number;
+	/** Ended within a day. */
+	failed: number;
+	done: number;
+	/** Patches that wait for a decision. */
+	patches: number;
+}
+
+/** What goes on in one project, its linked worktrees included. */
+export interface Project {
+	/** The main worktree; a remote job's project name where not one project here has it. */
+	root: string;
+	name: string;
+	current: boolean;
+	/** A patch, or a goal paused within two days, waits for the user. */
+	needs_you: boolean;
+	counts: ProjectCounts;
+	ids: { live: string[]; failed: string[] };
+	goals: { active: number; paused: number; until: number | null };
+	sessions: TerminalSession[];
+	changed_at: number | null;
+	changes: number;
+	summary: string;
+}
+
 /** The goal of a session, as the core keeps it. */
 export interface Goal {
 	objective: string;
@@ -317,11 +352,13 @@ export type GoalOp =
 	  }
 	| { op: "pause"; reason: string; limit?: boolean; until?: number; main_provider?: string }
 	| { op: "resume"; model?: boolean }
-	| { op: "clear"; model?: boolean }
+	/** `asked`: the user began this turn, so the model may end an active goal. */
+	| { op: "clear"; model?: boolean; asked?: boolean }
 	| { op: "stop"; reason: string }
 	| { op: "move"; to: string }
 	| { op: "update"; progress?: string; item?: number; evidence?: string; run?: string }
-	| { op: "settle"; tools: number; tokens: number; continued: boolean; met: boolean; said: string; signature: string };
+	/** `run`: the check's run, which the core verifies; CI it reads itself. */
+	| { op: "settle"; tools: number; tokens: number; continued: boolean; run?: string; said: string; signature: string };
 
 export const EVENT_KINDS = ["status", "activity", "instruction", "recovered", "truncated"] as const;
 
@@ -556,7 +593,10 @@ export interface Methods {
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string }, { run: Run }];
 	"agent.get": [{ id: string }, { run: Run }];
-	"agent.list": [{ session?: string; limit?: number }, { runs: Run[] }];
+	/** `cwd`: only runs of the project that holds it, with its worktrees. */
+	"agent.list": [{ session?: string; cwd?: string; limit?: number }, { runs: Run[] }];
+	/** Each project with something in the last week: counts, states and run ids, never a task. */
+	"projects.overview": [{ cwd: string; sessions?: TerminalSession[] }, { projects: Project[] }];
 	"agent.result": [
 		{ id: string; check_workspace?: boolean },
 		{ run: Run; text: string; workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded" },

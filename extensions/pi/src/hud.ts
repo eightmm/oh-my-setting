@@ -26,6 +26,8 @@ const LIMITS_MS = 5 * 60_000;
 const SETTLE_MS = 400;
 /** Work on another computer that ended well stays visible this many seconds, a failure until the next prompt. */
 const RECENT = 60;
+/** How the HUD's line about other projects ends; it is replaced as a whole. */
+const OTHERS = ": /oms projects";
 /** The same for an agent; a few minutes, so that the pane still lists it. */
 const ENDED = 300;
 /** Commands after which there is something new on another computer. */
@@ -117,11 +119,15 @@ export class Hud {
 		const every = (ms: number, work: () => void) => this.timers.push(setInterval(work, ms).unref());
 		every(LIMITS_MS, () => void this.limits());
 		// Countdowns move by the minute, and files can change outside Pi.
-		every(60_000, () => this.touched());
+		every(60_000, () => {
+			this.touched();
+			void this.others();
+		});
 		this.placed = this.fit();
 		void this.main();
 		void this.limits();
 		void this.elsewhere();
+		void this.others();
 		this.touched();
 	}
 
@@ -314,6 +320,18 @@ export class Hud {
 		} catch (error) {
 			this.view.problem = `limits: ${(error as Error).message}`;
 		}
+		this.paint();
+	}
+
+	/** Whether a patch or a paused goal waits in another project: the core reads only files for it. */
+	async others(): Promise<void> {
+		const { ctx } = this;
+		if (!this.shown || !ctx) return;
+		const reply = await this.host.core.call("projects.overview", { cwd: ctx.cwd }).catch(() => undefined);
+		if (!reply || this.ctx !== ctx) return;
+		const waiting = reply.projects.filter((p) => p.needs_you && !p.current).length;
+		const said = waiting === 1 ? "another project waits for you" : `${waiting} other projects wait for you`;
+		this.view.attention = [...this.view.attention.filter((t) => !t.endsWith(OTHERS)), ...(waiting ? [said + OTHERS] : [])];
 		this.paint();
 	}
 

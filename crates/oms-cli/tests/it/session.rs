@@ -202,6 +202,10 @@ fn every_terminal_reaches_the_one_session_of_its_directory() {
     let listed = rig.json(&["sessions"]);
     assert_eq!(listed.as_array().unwrap().len(), 3);
     assert_eq!(listed[0]["directory"], rig.repo.display().to_string());
+    // The view across projects puts the sessions with their project.
+    let projects = rig.json(&["projects"]);
+    assert_eq!(projects[0]["root"], rig.repo.display().to_string());
+    assert_eq!(projects[0]["sessions"].as_array().unwrap().len(), 3);
     type_in(&mut taken, "\r");
     [taken, beside, account].into_iter().for_each(close);
     tmux(&["kill-server"]);
