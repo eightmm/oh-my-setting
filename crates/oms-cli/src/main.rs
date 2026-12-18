@@ -143,7 +143,8 @@ enum Command {
         /// End it instead.
         #[arg(long)]
         stop: bool,
-        /// Drop its record here. There nothing changes: it goes on if it runs.
+        /// Drop its record here. There nothing changes: it goes on if it runs. Of a job
+        /// whose record is gone, let a read from before OMS kept when Slurm was asked count.
         #[arg(long, conflicts_with_all = ["get", "stop"])]
         forget: bool,
         /// Seconds between two looks at a job.

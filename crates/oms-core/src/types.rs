@@ -470,6 +470,9 @@ pub struct RunRecord {
     /// each instruction got.
     #[serde(default)]
     pub instructions: Vec<Instruction>,
+    /// The group of runs it belongs to: answers to compare, or parts of a batch.
+    #[serde(default)]
+    pub group: Option<String>,
     /// The `seq` of the last entry in its event log: it grows with each, so a
     /// reader asks for the events only when it changed.
     #[serde(default)]
@@ -524,6 +527,7 @@ impl RunRecord {
             owner: None,
             child: None,
             instructions: vec![],
+            group: None,
             seq: 0,
             resume_at: None,
             verified: None,

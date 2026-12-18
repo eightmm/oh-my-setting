@@ -77,6 +77,7 @@ impl Manager {
                     added: Vec::new(),
                     standing: None,
                     withdrawn: None,
+                    from: None,
                     logged: None,
                     writer: Writer::opened(&run),
                 },

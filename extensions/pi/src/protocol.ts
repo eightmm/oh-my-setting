@@ -154,6 +154,49 @@ export interface Run {
 	seq?: number;
 	/** Of a `remote` run: what was last learned there. */
 	remote?: Work;
+	/** The group it belongs to. */
+	group?: string | null;
+}
+
+/** Runs one request started: answers each alone (`independent`) or the parts of a change (`batch`). */
+export interface Group {
+	id: string;
+	kind: "independent" | "batch";
+	task: string;
+	session: string | null;
+	status: "running" | "done" | "cancelled" | "interrupted";
+	parts: {
+		label: string;
+		task: string;
+		scope: string[];
+		after: number[];
+		runs: string[];
+		state: "waiting" | "running" | "succeeded" | "failed" | "blocked" | "cancelled" | "interrupted";
+		error: Failure | null;
+		outside: string[];
+	}[];
+	/** A batch's parts put together: `patch` when those that changed files fit, naming every part left out. */
+	combined: { patch: string | null; parts: string[]; omitted: { part: string; why: string }[]; unchanged: string[]; conflicts: string[]; notes: string[] } | null;
+	notes: string[];
+}
+
+/** What sets independent answers apart, worked out from their structure; never a vote. */
+export interface Comparison {
+	answers: { label: string; run: string | null; model: string | null; same_model_as: string | null; same_vendor_as_caller: boolean; evidence: number; tools: number }[];
+	differences: string[];
+	notes: string[];
+}
+
+export interface GroupReport {
+	group: Group;
+	runs: Run[];
+	comparison: Comparison | null;
+}
+
+export interface Part {
+	task: string;
+	scope?: string[];
+	after?: number[];
 }
 
 /** The goal of a session, as the core keeps it. */
@@ -492,6 +535,10 @@ export interface Methods {
 		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
+	"agent.independent": [{ request: RunRequest; accounts: string[] }, GroupReport];
+	"agent.batch": [{ request: RunRequest; tasks: Part[] }, GroupReport];
+	/** `wait` until it ends; `cancel` stops what still runs. */
+	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	"goal.get": [{ session: string }, { goal: Goal | null }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
 	/** The notes seen from `cwd`, closest first; `text` has a line for each that fits. */
@@ -511,6 +558,7 @@ export interface Methods {
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
 	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus; resume_at?: number | null; seq?: number } }
-	| { method: "agent.finished"; params: { run: Run } };
+	| { method: "agent.finished"; params: { run: Run } }
+	| { method: "agent.group_finished"; params: GroupReport };
 
 export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);
