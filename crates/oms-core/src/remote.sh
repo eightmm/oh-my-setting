@@ -369,7 +369,7 @@ held() {
 		case $? in
 		0) echo "Slurm started a job there again after it was read on the workstation" ;;
 		2) echo "nobody could ask the accounting whether Slurm started a job there again" ;;
-		3) echo "a run there was read before OMS kept when Slurm was asked; read it again to let its copy go" ;;
+		3) echo "a run there was read before OMS kept when Slurm was asked; read it again, or if its record is gone, \`oms-v2 attach $2 --forget\` lets its copy go" ;;
 		esac
 	}
 }
@@ -395,18 +395,20 @@ started() {
 # accounting cannot say, 3 when nobody knows when what was read was asked of Slurm.
 # READ names, for each run read there, when Slurm had last submitted its job then (a
 # requeue submits it anew) and when Slurm was asked for what was read, both by this
-# cluster's clocks, or `-`. A start since then, with a second to spare, is news. The
-# controller names a new submit first, also of a rerun that ended a moment ago; until
-# the accounting has the rerun, its latest row is the one that was requeued. Of a
-# job, `slurmed` must have asked Slurm before.
+# cluster's clocks, or `-`; `vouched` when the user let a read go whose time nobody
+# kept. A start since then is news. The login node that is asked and the controller
+# that stamps starts keep their own clocks: ten seconds to spare cover one that runs
+# that far ahead. The controller names a new submit first, also of a rerun that ended
+# a moment ago; until the accounting has the rerun, its latest row is the one that was
+# requeued. Of a job, `slurmed` must have asked Slurm before.
 reran() {
-	local id=${1##*/} read job seen asked
+	local id=${1##*/} stamp job seen asked
 	[ -s "$1/slurm" ] || return 1
-	read=" $READ "
-	case $read in *" $id@"*) ;; *) return 1 ;; esac
-	read=${read#*" $id@"}
-	read=${read%% *}
-	seen=${read%%@*} asked=${read#*@}
+	stamp=" $READ "
+	case $stamp in *" $id@"*) ;; *) return 1 ;; esac
+	stamp=${stamp#*" $id@"}
+	stamp=${stamp%% *}
+	seen=${stamp%%@*} asked=${stamp#*@}
 	job=$(cat "$1/slurm")
 	[[ $seen =~ ^[0-9]+$ ]] && [ -n "$jobs_known" ] && [[ $job =~ ^[0-9]+$ ]] &&
 		printf '%s\n' "$jobs_now" | awk -v id="$job" -v seen="$seen" '($1 == id || index($1, id "_") == 1 || index($1, id "+") == 1) &&
@@ -423,8 +425,9 @@ reran() {
 		if ($3 ~ /^[0-9]+$/ && $3 + 0 > s) s = $3 + 0
 	} END { print m + 0, s + 0 }')
 	[[ $seen =~ ^[0-9]+$ ]] && [ "$2" != 0 ] && [ "$2" != "$seen" ] && return 0
+	[ "$asked" != vouched ] || return 1
 	[[ $asked =~ ^[0-9]+$ ]] || return 3
-	[ "$1" != 0 ] && [ "$1" -ge $((asked - 1)) ]
+	[ "$1" != 0 ] && [ "$1" -ge $((asked - 10)) ]
 }
 # One copy of a project: what it is and who used it. Unless something speaks against
 # it, OMS made it, no file differs from its commit or is new, and every run that used
@@ -456,7 +459,7 @@ copy() {
 		[ ! -s "$one/slurm" ] || started
 		say used "$place" "$name" "${one##*/}" "$state" "$(stat -c %Y "$one/tree" 2>/dev/null || echo 0)" "$(
 			reran "$one"
-			case $? in 0 | 3) echo again ;; 2) echo unknown ;; esac
+			case $? in 0) echo again ;; 2) echo unknown ;; 3) echo unsure ;; esac
 		)"
 		why=${why:-$(held "$state" "${one##*/}" "$one")}
 	done < <(users "$t")

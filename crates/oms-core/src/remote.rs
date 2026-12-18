@@ -681,8 +681,22 @@ fn prune(store: &Store) {
 }
 
 /// Drops the record. What runs there goes on, and nothing there is deleted.
+/// Of a job whose record is gone already and that was read before OMS kept when Slurm
+/// was asked, nobody can read it again: the user lets that read count, and its copy go.
 pub fn forget(store: &Store, id: &str) -> Result<()> {
-    load(store, id)?;
+    if let Err(missing) = load(store, id) {
+        let file = store.remote().join(format!("{id}.read"));
+        let text = std::fs::read_to_string(&file).map_err(|_| missing)?;
+        let words: Vec<&str> = text.split(' ').map(str::trim).collect();
+        if words.get(3).is_some_and(|at| at.parse::<i64>().is_ok()) {
+            return Err(Failure::invalid(format!(
+                "{id} has no record, and its read needs no word from you"
+            )));
+        }
+        let [machine, place, submitted] = [0, 1, 2].map(|i| words.get(i).copied().unwrap_or("-"));
+        let text = format!("{machine} {place} {submitted} {}", storage::VOUCHED);
+        return write_atomic(&file, text.as_bytes());
+    }
     // First the mark, so that a look under way does not write it again.
     std::fs::write(tombstone(store, id), "")?;
     let _turn = turn_of(store, id)?;
