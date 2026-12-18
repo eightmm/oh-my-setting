@@ -181,6 +181,13 @@ pub fn env() -> Vec<(String, String)> {
     env.map(process::absolute_path).collect()
 }
 
+/// What runs before bwrap: closes every file it was handed beyond the standard
+/// three, as a parent can leak them, then gives bwrap the filter as file 3. Bash,
+/// because dash cannot name a file above 9; no redirection, whose saved copy of
+/// stderr the loop would close.
+const HAND_OVER: &str = r#"for f in /proc/self/fd/*; do n=${f##*/}; [ "$n" -gt 2 ] && [ -L "$f" ] && eval "exec $n<&-"; done
+exec 3<"$0" && exec "$@""#;
+
 /// The command that runs a program inside the boundary for `copy`, up to its
 /// `--`: a shell that hands bwrap the `filter` file, then bwrap.
 pub fn wrap(
@@ -239,7 +246,7 @@ pub fn wrap(
         );
     }
     mounts.sort_by_key(|(dest, _)| dest.components().count());
-    let mut args = words(&["/bin/sh", "-c", "exec 3<\"$0\" && exec \"$@\""]);
+    let mut args = words(&["/bin/bash", "-c", HAND_OVER]);
     args.extend([at(filter), at(bwrap)]);
     args.extend(mounts.into_iter().flat_map(|(_, words)| words));
     args.extend(words(&[
@@ -484,9 +491,11 @@ print("keys", libc.syscall(keyctl, 0, -3, 0), ctypes.get_errno())"#;
         let readable = readable(Some(&home), &extra);
         let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
         let filter = filter_file(&base).unwrap();
-        let mut args = wrap(&bwrap, &filter, &copy, &home, &readable, &env);
-        let program = args.remove(0);
-        let out = std::process::Command::new(program)
+        let args = wrap(&bwrap, &filter, &copy, &home, &readable, &env);
+        // Started by a parent that leaks files to its children, as a Git hook can.
+        let leaky = ["-c", "exec 7</dev/null 12</dev/null; exec \"$@\"", "leaky"];
+        let out = std::process::Command::new("/bin/bash")
+            .args(leaky)
             .args(args)
             .args(["/bin/sh", "-c", script])
             .args([&copy, &outside, &home, &socket])

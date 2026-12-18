@@ -532,7 +532,7 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         let objects = format!("{}/.git/objects\"", rig.repo.display());
         for part in [
             "OMS_V2_COPY=",
-            "OMS_V2_SANDBOX=[\"/bin/sh\"",
+            "OMS_V2_SANDBOX=[\"/bin/bash\"",
             "sandbox-filter.bpf\",\"/usr/bin/bwrap\"",
             "\"--seccomp\",\"3\"",
             "\"--tmpfs\",\"/run\"",

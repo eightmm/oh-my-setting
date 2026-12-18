@@ -91,7 +91,8 @@ for the worker.
   `pass_env` gives Pi, stay out. A seccomp filter refuses Unix sockets, so no
   socket of the host is reachable, even one in a folder that is shown, and the
   kernel's key store, which holds the session's keys; it also refuses io_uring,
-  which would go around the filter, and kills 32-bit programs. A program that
+  which would go around the filter, and kills 32-bit programs. Files a parent
+  process leaked are closed before bwrap starts. A program that
   needs a Unix socket of its own, as Python's `multiprocessing` can, fails
   there. It runs alone, never beside another tool, and what it starts ends
   with it.
