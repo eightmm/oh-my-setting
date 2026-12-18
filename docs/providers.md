@@ -60,8 +60,9 @@ for the worker.
   folders under `/run`, `/proc`, `/sys` and `/dev`; Pi's status names each.
 - `edit_file` and `write_file` refuse a target whose real path is outside the
   copy or in its `.git`, then write under bwrap, so a link swapped in after
-  that check meets a read-only view. The copy is named by its real path, also
-  where the home directory is a link.
+  that check meets a read-only view. Where the copy is reached through a link,
+  as where the home directory is one, it is checked by its real path and shown
+  at both.
 - `shell` runs each command under bwrap, in the same view: the system and
   toolchains read-only, the copy writable but not its `.git`, of the
   repository only what `git status`, `diff` and `log` read (`HEAD`, `objects`,
@@ -89,8 +90,11 @@ for the worker.
 - What a write run leaves out of its patch (files Git ignores, refuses or
   converts, and repositories) moves next to the patch, in the run's
   `left-out` folder, and the copy is removed: a repository the worker made in
-  it would apply its own settings when the user ran `git` there. If a move
-  fails, the copy stays and is named instead.
+  it would apply its own settings, and run their programs, when the user ran
+  `git` there. In that folder each `.git` becomes `.git.left-out`, as does the
+  `HEAD` of a folder laid out as a bare repository, and a `.git` at the top
+  leads nowhere, so Git there stops instead. If a move fails, the copy stays
+  and is named instead.
 
 **Instructions during a run.** Only Claude's headless input takes one that the
 running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has

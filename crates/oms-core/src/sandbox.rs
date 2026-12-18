@@ -72,7 +72,9 @@ fn shared(entry: &str, home: Option<&Path>) -> Result<Option<PathBuf>, &'static 
         Some(rest) => home.map(|home| home.join(rest)),
         None => Some(PathBuf::from(entry)).filter(|p| p.is_absolute()),
     };
-    let Some(path) = path.and_then(|p| std::fs::canonicalize(p).ok()) else {
+    // Checked where it really is, shown where it is named, as its programs name it.
+    let Some((named, path)) = path.and_then(|p| Some((p.clone(), std::fs::canonicalize(p).ok()?)))
+    else {
         return Ok(None);
     };
     let home = home.and_then(|h| std::fs::canonicalize(h).ok());
@@ -85,7 +87,7 @@ fn shared(entry: &str, home: Option<&Path>) -> Result<Option<PathBuf>, &'static 
     if live || path == Path::new("/tmp") {
         return Err("it holds the live state of this computer");
     }
-    Ok(Some(path))
+    Ok(Some(named))
 }
 
 /// The `sandbox_read` entries left out, each with why.
@@ -210,13 +212,24 @@ pub fn wrap(
             _ => mount(path, vec!["--ro-bind".into(), at(path), at(path)]),
         }
     }
-    mount(copy, vec!["--bind".into(), at(copy), at(copy)]);
-    // A copy is a Git worktree: its `.git` names the caller's repository.
-    let link = copy.join(".git");
-    if link.exists() {
-        mount(&link, vec!["--ro-bind".into(), at(&link), at(&link)]);
+    // A copy reached through a link, as where the home directory is one, is
+    // shown at both of its paths, and commands start in it.
+    let real = std::fs::canonicalize(copy).unwrap_or_else(|_| copy.to_path_buf());
+    for place in [real.as_path(), copy]
+        .into_iter()
+        .take(1 + usize::from(real != copy))
+    {
+        mount(place, vec!["--bind".into(), at(&real), at(place)]);
+        // A copy is a Git worktree: its `.git` names the caller's repository.
+        if real.join(".git").exists() {
+            let link = place.join(".git");
+            mount(
+                &link,
+                vec!["--ro-bind".into(), at(&real.join(".git")), at(&link)],
+            );
+        }
     }
-    for (from, to) in git_view(copy).unwrap_or_default() {
+    for (from, to) in git_view(&real).unwrap_or_default() {
         mount(&to, vec!["--ro-bind".into(), at(&from), at(&to)]);
     }
     for file in hidden(Some(home)) {
@@ -244,7 +257,8 @@ pub fn wrap(
         args.extend(["--setenv".into(), name.clone(), value.clone()]);
     }
     args.extend(["--setenv".into(), "HOME".into(), at(home)]);
-    args.extend(words(&["--setenv", "TMPDIR", "/tmp", "--"]));
+    args.extend(words(&["--setenv", "TMPDIR", "/tmp", "--chdir"]));
+    args.extend([at(&real), "--".into()]);
     args
 }
 

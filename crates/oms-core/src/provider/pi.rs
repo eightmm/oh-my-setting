@@ -40,6 +40,7 @@ pub fn worker_env(
         serde_json::to_string(value).unwrap_or_default()
     }
     // Writes are checked against real paths, as on a cluster whose home is a link.
+    let named = dir;
     let dir = &std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
     let home = crate::sandbox::home();
     let readable = crate::sandbox::readable(home.as_deref(), &cfg.sandbox_read);
@@ -57,7 +58,7 @@ pub fn worker_env(
     let filter = crate::sandbox::filter_file(state).ok();
     if let (Some(bwrap), Some(home), Some(filter)) = (bwrap, &home, filter) {
         let shown = crate::sandbox::env();
-        let wrap = crate::sandbox::wrap(bwrap, &filter, dir, home, &readable, &shown);
+        let wrap = crate::sandbox::wrap(bwrap, &filter, named, home, &readable, &shown);
         env.push(("OMS_V2_COPY".into(), dir.display().to_string()));
         env.push(("OMS_V2_SANDBOX".into(), json(&wrap)));
     }

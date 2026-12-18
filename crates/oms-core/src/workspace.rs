@@ -593,6 +593,32 @@ pub(crate) fn unquote(name: &str) -> PathBuf {
     std::ffi::OsString::from_vec(out).into()
 }
 
+/// Makes what a worker left in `dir` no repository for Git: their settings
+/// could run a program when the user runs `git` there. Each `.git` is renamed,
+/// and so is the `HEAD` of a folder laid out as a bare repository; a `.git` at
+/// the top that leads nowhere stops Git from looking further up.
+fn inert(dir: &Path) {
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(at) = todo.pop() {
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            continue;
+        };
+        let bare = at.join("HEAD").is_file() && at.join("objects").is_dir();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if name == ".git" || (bare && name == "HEAD") {
+                let mut renamed = name.clone();
+                renamed.push(".left-out");
+                let _ = std::fs::rename(&path, at.join(renamed));
+            } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                todo.push(path);
+            }
+        }
+    }
+    let _ = std::fs::write(dir.join(".git"), "gitdir: /nonexistent/left-out\n");
+}
+
 /// A name for a reader: quoted only where special characters make it necessary.
 fn readable(name: &str) -> String {
     let special = |c: char| c.is_control() || c == '"' || c == '\\';
@@ -1192,6 +1218,7 @@ impl Checkout {
             }
             moved.push((from, dest));
         }
+        inert(to);
         self.remove().await;
         Ok(())
     }

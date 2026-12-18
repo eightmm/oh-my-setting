@@ -385,7 +385,7 @@ function given(home: string, dir: string, ...flags: string[]): Record<string, st
 const boundary = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
 const required = !!process.env.OMS_REQUIRE_BWRAP;
 
-test("a Pi worker reads only what the core shows it and writes only its copy, also through its shell", { skip: !boundary && !required && "bwrap does not work here" }, async () => {
+test("a Pi worker reads only what the core shows it and writes only its copy, also through its shell", { skip: !boundary && !required && "bwrap does not work here", timeout: 120_000 }, async () => {
 	const r = rig();
 	const [copy, outside, keys] = [join(r.home, "copy"), join(r.home, "outside"), join(r.home, ".ssh")];
 	for (const dir of [copy, outside, keys, join(copy, "locked"), join(copy, "swapped")]) mkdirSync(dir);
@@ -419,6 +419,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		`echo "run:[$(ls -A /run)]"`,
 		`echo "env:[$(env | cut -d= -f1 | sort | tr '\\n' ' ')]"`,
 		`echo x >${outside}/shell; echo y >by-shell`,
+		`cd ${join(r.home, "alias/copy")} && echo z >via-alias`,
 		"(sleep 1; echo late >late.txt) >/dev/null 2>&1 &",
 	].join("\n");
 	// The reviewer's ways around a guard that parsed paths itself.
@@ -451,7 +452,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 	const work = async (env: Record<string, string>) => {
 		const args = ["--mode", "json", "--no-session", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--offline"];
 		args.push("-e", join(import.meta.dirname, "../src/worker.ts"), "--tools", "read_file,list_dir,grep_files,find_files,edit_file,write_file,shell", "--model", "local/local");
-		const child = spawn(process.execPath, [pi, ...args], { cwd: copy, env: { ...process.env, ...env, SECRET_TOKEN: "private" }, stdio: ["pipe", "ignore", "pipe"], timeout: 60_000 });
+		const child = spawn(process.execPath, [pi, ...args], { cwd: join(r.home, "alias/copy"), env: { ...process.env, ...env, SECRET_TOKEN: "private" }, stdio: ["pipe", "ignore", "pipe"], timeout: 60_000 });
 		child.stdin.end("change it");
 		let err = "";
 		child.stderr.on("data", (chunk) => (err += chunk));
@@ -482,6 +483,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 				["write", { path: join(outside, "builtin"), content: "x" }],
 				["read_file", { path: "a.txt" }],
 				["write_file", { path: "new/made.txt", content: "made\n" }],
+				["write_file", { path: join(r.home, "alias/copy/aliased.txt"), content: "aliased\n" }],
 				["edit_file", { path: "a.txt", edits: [{ oldText: "hello", newText: "changed" }] }],
 				["write_file", { path: "locked/x", content: "x" }],
 				["shell", { command: probe }],
@@ -528,6 +530,8 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		assert.equal(readFileSync(join(copy, "a.txt"), "utf8"), "changed\n");
 		assert.deepEqual(readdirSync(join(copy, "locked")), []);
 		assert.ok(existsSync(join(copy, "by-shell")));
+		assert.ok(existsSync(join(copy, "via-alias")));
+		assert.equal(readFileSync(join(copy, "aliased.txt"), "utf8"), "aliased\n");
 		// What a command started ended with it.
 		assert.ok(!existsSync(join(copy, "late.txt")));
 		// A read-only worker gets the reading tools, kept to its folder.

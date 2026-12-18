@@ -427,7 +427,12 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
             );
             let path = format!("PATH={}:/usr/bin:/bin\n", rig.home.join("bin").display());
             assert!(env.contains(&path), "{env}");
-            if let Some(rg) = oms_core::provider::find_program(None, "rg") {
+            // Found as the core finds it, in its own PATH.
+            let rg = [rig.home.join("bin"), "/usr/bin".into(), "/bin".into()]
+                .map(|dir| dir.join("rg"))
+                .into_iter()
+                .find(|rg| rg.exists());
+            if let Some(rg) = rg {
                 assert!(env.contains(&format!("OMS_V2_RG={}\n", rg.display())));
             }
             if !writes {
@@ -1308,8 +1313,18 @@ fn files_git_ignores_are_named_and_kept_until_the_run_is_pruned() {
         fs::read_to_string(kept.join("config/settings")).unwrap(),
         "made\n"
     );
-    // They wait beside the patch; the copy itself is gone.
+    // They wait beside the patch; the copy itself is gone, and a repository the
+    // worker made there runs nothing when the user runs Git in it.
     assert!(kept.ends_with("left-out"), "{kept:?}");
+    for at in [kept.clone(), kept.join("sub")] {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&at)
+            .arg("status")
+            .output();
+    }
+    assert!(!rig.home.join("fired").exists());
+    assert!(kept.join("sub/.git.left-out/config").exists());
     let copies = fs::read_dir(rig.home.join(".local/state/oms-v2/worktrees"));
     assert_eq!(copies.unwrap().count(), 0);
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
