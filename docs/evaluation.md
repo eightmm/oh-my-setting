@@ -97,9 +97,7 @@ and the parameters of the handoff brief, which shape what the next session gets.
 tool text was not tried on a model after the cut. A test now fails if it grows past
 5,300 characters: 4,896 after the cut, then 5,274 with the cluster view of `oms_status`
 (about 95 tokens more by estimate), and 5,273 with its `machines` view and the handoff's
-`proposed` part. `oms_memory` added 925 characters, 208 tokens counted with
-tiktoken `o200k_base` as sent (73 of them its description); the limit became 6,250, with
-6,199 used.
+`proposed` part.
 
 Later on 2026-12-18 the tools were regrouped ([the model's tools](architecture.md#the-models-tools)):
 `oms_agents` took over `oms_delegate`, `oms_result` and `oms_cancel`; `oms_changes`,
@@ -126,7 +124,9 @@ two loaded a request carries 1,319, a little more than before. Without `tool_sea
 them. Switching `tool_search` on also lets the model load the user's own deferred MCP
 tools. The test's limit is now 3,600 characters of `oms_` tools, `tool_search` and their
 rules (3,596 measured), for the `tool_search` case only; the regrouped text was not tried
-on a model.
+on a model. `oms_memory` then became a deferred tool as well: the `oms_status` rule names it
+with 74 characters, 18 tokens with `o200k_base`, in every request; loaded, its declaration
+adds 952 characters, 214 tokens. The limit became 3,700, with 3,670 used.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

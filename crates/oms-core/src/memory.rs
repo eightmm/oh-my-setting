@@ -109,10 +109,12 @@ impl Place {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Save {
-    pub scope: Scope,
-    pub kind: Kind,
     pub content: String,
-    pub source: Source,
+    /// Scope, kind, source and key are needed for a new note; a correction keeps
+    /// those of the note it replaces unless they are given.
+    pub scope: Option<Scope>,
+    pub kind: Option<Kind>,
+    pub source: Option<Source>,
     pub key: Option<String>,
     /// The id of the note this one corrects; that one becomes obsolete.
     pub replace: Option<String>,
@@ -185,37 +187,58 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
             "this looks like a credential, which OMS never stores; nothing was saved",
         ));
     }
-    let rule = matches!(
-        s.kind,
-        Kind::Preference | Kind::Constraint | Kind::Decision | Kind::Correction
-    );
-    if rule && s.source == Source::Inferred {
-        return Err(Failure::invalid(
-            "only the user makes a preference, constraint, decision or correction: propose it, and save it with source user_confirmed once they agree",
-        ));
-    }
-    let key = s
-        .key
-        .map(|k| k.trim().to_lowercase())
-        .filter(|k| !k.is_empty());
-    let plain = |k: &String| {
-        k.len() <= 40
-            && k.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    };
-    if key.as_ref().is_some_and(|k| !plain(k)) {
-        return Err(Failure::invalid(
-            "a key is a short topic of letters, digits, `.`, `_` or `-`, such as package-manager",
-        ));
-    }
     let now = crate::now();
     change(store, |all| {
-        let seen = |e: &Entry| e.status == Status::Active && e.scope == s.scope && place.sees(e);
-        if let Some(old) = &s.replace {
-            let found = all.iter_mut().find(|e| &e.id == old && place.sees(e));
-            let found = found.ok_or_else(|| Failure::invalid(format!("no note `{old}` here")))?;
-            found.status = Status::Obsolete;
+        let old = match &s.replace {
+            Some(id) => {
+                let found = all.iter_mut().find(|e| &e.id == id && place.sees(e));
+                let found =
+                    found.ok_or_else(|| Failure::invalid(format!("no note `{id}` here")))?;
+                found.status = Status::Obsolete;
+                Some(found.clone())
+            }
+            None => None,
+        };
+        let (scope, kind, source) = match (s.scope, s.kind, s.source, &old) {
+            (Some(scope), Some(kind), Some(source), _) => (scope, kind, source),
+            (scope, kind, source, Some(old)) => (
+                scope.unwrap_or(old.scope),
+                kind.unwrap_or(old.kind),
+                source.unwrap_or(old.source),
+            ),
+            _ => {
+                return Err(Failure::invalid(
+                    "a new note needs its scope, kind and source",
+                ));
+            }
+        };
+        let rule = matches!(
+            kind,
+            Kind::Preference | Kind::Constraint | Kind::Decision | Kind::Correction
+        );
+        if rule && source == Source::Inferred {
+            return Err(Failure::invalid(
+                "only the user makes a preference, constraint, decision or correction: propose it, and save it with source user_confirmed once they agree",
+            ));
         }
+        let key = s
+            .key
+            .as_deref()
+            .or(old.as_ref().and_then(|o| o.key.as_deref()));
+        let key = key
+            .map(|k| k.trim().to_lowercase())
+            .filter(|k| !k.is_empty());
+        let plain = |k: &String| {
+            k.len() <= 40
+                && k.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        if key.as_ref().is_some_and(|k| !plain(k)) {
+            return Err(Failure::invalid(
+                "a key is a short topic of letters, digits, `.`, `_` or `-`, such as package-manager",
+            ));
+        }
+        let seen = |e: &Entry| e.status == Status::Active && e.scope == scope && place.sees(e);
         if let Some(known) = all.iter_mut().find(|e| seen(e) && same(&e.content, &clean)) {
             known.last_verified = now;
             return Ok((known.clone(), true));
@@ -225,7 +248,7 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
             .find(|e| seen(e) && key.is_some() && e.key == key);
         if let Some(rival) = rival {
             return Err(Failure::invalid(format!(
-                "note {} says otherwise about `{}`: \"{}\". Ask the user which holds, then save again with replace={} or forget one",
+                "note {} says otherwise about `{}`: \"{}\". Ask the user which holds, then update {} or forget one",
                 rival.id,
                 rival.key.as_deref().unwrap_or_default(),
                 rival.content,
@@ -242,17 +265,17 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
         }
         let entry = Entry {
             id: new_id(all),
-            scope: s.scope,
-            kind: s.kind,
+            scope,
+            kind,
             key: key.clone(),
             content: clean.into_owned(),
-            source: s.source,
+            source,
             status: Status::Active,
             created_at: now,
             last_verified: now,
-            project: matches!(s.scope, Scope::Project | Scope::Task | Scope::Experiment)
+            project: matches!(scope, Scope::Project | Scope::Task | Scope::Experiment)
                 .then(|| place.project.clone()),
-            machine: (s.scope == Scope::Machine).then(|| place.machine.clone()),
+            machine: (scope == Scope::Machine).then(|| place.machine.clone()),
             replaces: s.replace.clone(),
         };
         all.push(entry.clone());
@@ -366,10 +389,10 @@ mod tests {
 
     fn note(scope: Scope, kind: Kind, content: &str, source: Source) -> Save {
         Save {
-            scope,
-            kind,
+            scope: Some(scope),
+            kind: Some(kind),
             content: content.into(),
-            source,
+            source: Some(source),
             key: None,
             replace: None,
         }
@@ -450,13 +473,30 @@ mod tests {
         };
         let rival = save(&store, &here, pip).unwrap_err();
         assert!(rival.message.contains(&uv.id), "{}", rival.message);
+        // A correction keeps what it does not say of the note it replaces.
         let fix = Save {
-            key: Some("package-manager".into()),
+            content: "Use pip".into(),
+            scope: None,
+            kind: None,
+            source: None,
+            key: None,
             replace: Some(uv.id.clone()),
-            ..note(Scope::Project, Kind::Preference, "Use pip", user)
         };
         let (pip, _) = save(&store, &here, fix).unwrap();
         assert_eq!(pip.replaces.as_deref(), Some(uv.id.as_str()));
+        assert_eq!(
+            (pip.scope, pip.kind, pip.key.as_deref()),
+            (Scope::Project, Kind::Preference, Some("package-manager"))
+        );
+        let bare = Save {
+            content: "Use poetry".into(),
+            scope: None,
+            kind: None,
+            source: None,
+            key: None,
+            replace: None,
+        };
+        assert!(save(&store, &here, bare).is_err());
         let all = recall(&store, &here, Some("pip"), true);
         assert_eq!(
             all.iter()

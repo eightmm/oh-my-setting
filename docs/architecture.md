@@ -39,6 +39,7 @@ parameters, so that every provider's models can fill them in.
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
 | `oms_machines` | `machines`, `clusters` (Slurm jobs, or where a job of `gpus` could go) | on demand, and gone without machines |
+| `oms_memory` | `remember`, `recall`, `forget`, `update` notes kept across sessions ([Memory](#memory)) | on demand |
 
 "On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
@@ -46,8 +47,8 @@ parameters, so that every provider's models can fill them in.
 MCP server needs it (the user's own deferred MCP tools become loadable too). A rule of
 `oms_status` names each of these tools with the word that finds it alone (a search
 for a name finds all of them, by "oms") and the rules they carry: earlier changes
-are found there and not in Git, and a handoff is proposed when the context is nearly
-full. A rule of a deferred tool would reach the model only once it is loaded. A
+are found there and not in Git, a handoff is proposed when the context is nearly
+full, and kept notes are recalled before the user is asked again. A rule of a deferred tool would reach the model only once it is loaded. A
 user's `--tools` still decides what is declared. Where Pi has no
 `tool_search` (`pi -ne`), these tools are declared like the others. `oms_machines` is
 hidden when the core, if it already runs at the start of a session, reports no
@@ -346,15 +347,18 @@ The core refuses a note that looks like a credential (what `scrub::redact` would
 preference, constraint, decision or correction that is only `inferred`: those the user makes,
 or agrees to when the model proposes them. The same words again only confirm the note. Two
 active notes of one `key` and scope that say different things are a conflict: the second is
-refused with the first, so that the model asks the user, then saves with `replace`, which
-makes the old one obsolete. At most 1000 notes are kept; obsolete ones go first. Each new
+refused with the first, so that the model asks the user, then corrects one with `update`
+and its id, which makes the old note obsolete and keeps its scope, kind, source and key
+unless given; `update` with an id alone marks a note obsolete, when the code or the user
+now say otherwise, and `forget` deletes it. At most 1000 notes are kept; obsolete ones go first. Each new
 note is shown to the user with how to take it back; the Agent Hub lists them under `memory`,
 where `o` marks one obsolete and `x` deletes it. Repository files such as `AGENTS.md` are
 never written.
 
 Before the first request of a session the 20 closest active notes go along once, as a message
 that is not shown, within 4,000 characters. While no note was ever kept no core is asked, and the request
-waits for them 1.5 s at most. A resumed or reloaded session has them already. `oms_memory` recalls the rest by words. Notes are older than the code: its
+waits for them 1.5 s at most. A resumed or reloaded session has them already. `oms_memory`, which
+`tool_search` loads, recalls the rest by words. Notes are older than the code: its
 description and the message say that the code, the config and the user's words win.
 
 ## Tools and packages
@@ -422,7 +426,7 @@ field changes meaning.
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
 | `memory.recall` | `cwd`, `query`, `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, and a `text` line for each that fits |
-| `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` | the `entry`; `known` when the same note was kept already |
+| `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `shutdown` | | cancels what runs, then exits |
 

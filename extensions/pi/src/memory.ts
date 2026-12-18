@@ -30,7 +30,7 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 		name: "oms_memory",
 		label: "OMS memory",
 		description:
-			"Notes kept across sessions for the user, this machine or project (default). remember only what the user asked or agreed to keep, " +
+			"Notes kept across sessions for the user, this computer or project (default). remember only what the user asked or agreed to keep, " +
 			"never your guesses; recall (text: words) before asking again. update id with text corrects it; update id alone marks it obsolete, when code or user now say otherwise (they win). forget deletes. key: topic, e.g. package-manager.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof ACTIONS)[number]>({ type: "string", enum: ACTIONS }),
