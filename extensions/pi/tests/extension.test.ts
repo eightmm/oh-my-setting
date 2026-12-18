@@ -74,7 +74,7 @@ run("parallel calls run side by side and one failure hurts only itself", async (
 	assert.match(c, /succeeded/);
 	const state = body(await r.tool("oms_status", {}));
 	assert.match(state, /^Repository: repo, \w+ at \w+, no upstream; clean\nMain model: openai-codex\/gpt-9-sol: verified subscription, plan login; context 45k of 400k tokens used \(11%\), 355k left\n/);
-	assert.match(state, /\nFailed, newest first:\n {2}r\w+ failed delegate claude .*provider_crashed: .*segfault.*\nFinished, newest first:\n( {2}r\w+ succeeded .*\n){2}Left of each plan:\n {2}codex: 90% weekly \(resets in \d+d\)\n/);
+	assert.match(state, /\nFailed, newest first:\n {2}r\w+ failed delegate claude .*provider_crashed: .*segfault.*\nFinished, newest first:\n( {2}r\w+ succeeded .*\n){2}Left of each plan:\n {2}codex: 90% of weekly left \(resets in \d+d\)\n/);
 	assert.ok(state.length < 1500, `${state.length} characters`);
 });
 

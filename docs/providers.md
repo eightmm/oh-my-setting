@@ -101,6 +101,20 @@ follow-up that waits for the run (`queued_followup`).
 | kiro | not reported | refuses from 98% |
 | pi | accounts, limits and credits are not reported | runs when you name it, and says so in the route |
 
+**What each provider reports and how OMS reads it.** All of it is read without a model
+call. Percentages in the pane and in status are the share *left* ("8% left · week · 3d").
+
+| | Asked with | What comes back | What OMS makes of it | Not read |
+|---|---|---|---|---|
+| codex | `codex app-server`: `account/rateLimits/read` | `primary`/`secondary` windows (`usedPercent`, `windowDurationMins`, `resetsAt`), limits of single models in `rateLimitsByLimitId`, `credits.hasCredits`/`unlimited`, `spendControlReached`, `ordinaryUsageAllowed`, `planType` | one window per entry, named by its length (`5h`, `weekly`); credits on → refuse from 98%; the two refusals below | `individualLimit`, `rateLimitReachedType`, credit balance |
+| claude | `claude -p` control request `get_usage` | `rate_limits.limits[]` (`kind`, `percent_precise`, `resets_at`, model `scope`), `extra_usage.is_enabled`, `credits_can_pay` | `weekly`, `5h`, and `<model>-weekly` for a limit of one model; extra usage on → refuse from 98% | `locked_reason`, `extra_usage.spend_limit_reached`, `is_active` of a model's limit |
+| agy | `agy usage --json` | groups of models, each with buckets (`remaining_fraction`, `reset_time`) | `gemini-weekly`, `3p-5h` …, each for its own group of models; the pane shows the group that binds first | the group descriptions |
+| kiro | `kiro-cli chat --no-interactive /usage` (text) | `resets on DATE \| PLAN` and `Credits (X of N covered in plan), P%` | one `monthly` window of P% used; credits beyond the plan unknown → refuse from 98% | — |
+| pi | — | Pi reads no plan limits | "Pi reports no limits"; its routes run only when named | — |
+
+A reading that fails says why in the provider's notes, such as Codex's own `failed to
+fetch codex rate limits`, and the account runs nothing until a reading succeeds.
+
 **Refusals beside the limits.** Codex can refuse plan use while its 5-hour and weekly
 windows have room. OMS refuses then too, because it cannot tell whether a run would
 spend the workspace's credits or fail, and names the cause instead of a window:
@@ -269,7 +283,7 @@ alone; agy has its own. One model through several routes stays several routes, e
 with its own account and limits; `vendor` says that they are one model. Each model
 also carries `last_verified_at`, when a run of that account on it last succeeded,
 taken from the run records. In the pane each provider in Pi has a row, such as
-`github-copilot  available · limits unknown` or `ollama  local · qwen… · not checked`.
+`github-copilot  available · Pi reports no limits` or `ollama  local · qwen… · not checked`.
 
 ### Pi's own model
 
