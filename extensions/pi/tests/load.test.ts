@@ -130,12 +130,13 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		await session.until(/slow answer/);
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
-		const ours = ["oms_delegate", "oms_status", "oms_result", "oms_cancel", "oms_handoff", "oms_changes"];
+		// oms_goal is deferred; without tool_search nothing else could find it.
+		const ours = ["oms_delegate", "oms_status", "oms_result", "oms_cancel", "oms_handoff", "oms_changes", "oms_goal"];
 		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ours);
 		// What OMS adds to every request of the main model may not grow unnoticed; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => t.function.name.startsWith("oms_")));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 5_430, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 6_600, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /keep short commands in the foreground[^]*outlast Pi as a detached process or cluster job/);
 		assert.match(JSON.stringify(requests[0].tools.find((t: { function: { name: string } }) => t.function.name === "bash")), /record_workspace[^}]*omit for ordinary jobs/);

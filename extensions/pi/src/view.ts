@@ -19,7 +19,7 @@ export interface View {
 	settled?: number;
 	/** The user's request; the HUD shows its first line. */
 	objective?: string;
-	/** The goal the user set with `/oms goal`, in a few words; it takes the request's place. */
+	/** The goal of the session (`oms_goal`), in a few words; it takes the request's place. */
 	goal?: string;
 	/** What the main agent does now (a tool and its first argument), and since when. */
 	doing?: { text: string; at: number };

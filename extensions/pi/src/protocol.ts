@@ -77,12 +77,13 @@ export interface Run {
 	verified?: { command: string; passed: boolean; exit_code: number | null; tail: string };
 }
 
-/** The user's goal for a session; the core applies its rules. */
+/** The goal of a session, as the core keeps it. */
 export interface Goal {
-	condition: string;
+	objective: string;
 	check: string | null;
 	ci: boolean;
 	items: { text: string; done: boolean; evidence: string | null; verified: boolean }[];
+	stop_when: string | null;
 	cwd: string;
 	state: "active" | "paused" | "met" | "stopped";
 	reason: string | null;
@@ -91,18 +92,36 @@ export interface Goal {
 	max_turns: number;
 	tokens: number;
 	max_tokens: number | null;
+	deadline: number | null;
+	max_workers: number | null;
 	idle: number;
-	last: string | null;
+	same: number;
+	checks: { at: number; said: string; passed: boolean }[];
+	progress: string | null;
+	report: string | null;
 	started_at: number;
 }
 
 export type GoalOp =
-	| { op: "set"; cwd: string; condition: string; check?: string; ci?: boolean; turns?: number; tokens?: number }
+	| {
+			op: "start";
+			cwd: string;
+			objective: string;
+			check?: string;
+			ci?: boolean;
+			criteria?: string[];
+			stop_when?: string;
+			turns?: number;
+			tokens?: number;
+			hours?: number;
+			workers?: number;
+	  }
 	| { op: "pause"; reason: string; limit?: boolean; until?: number; main_provider?: string }
 	| { op: "resume" | "clear" }
+	| { op: "stop"; reason: string; report?: string }
 	| { op: "move"; to: string }
-	| { op: "tick"; item: number; evidence: string; run?: string }
-	| { op: "settle"; tools: number; tokens: number; continued: boolean; met: boolean; said: string };
+	| { op: "update"; progress?: string; item?: number; evidence?: string; run?: string }
+	| { op: "settle"; tools: number; tokens: number; continued: boolean; met: boolean; said: string; signature: string };
 
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
 export type Billing = "subscription" | "metered" | "unknown" | "local";

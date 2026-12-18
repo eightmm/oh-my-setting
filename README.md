@@ -92,6 +92,17 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Continue in a new session", "continue with another model": it writes a short
   brief and takes its running agents along. What it only proposed waits for your yes
   there too. `/resume` goes back.
+- "Fix it until the tests pass", "improve this for the next 12 hours", "keep at it until
+  CI is green": Pi sets itself a goal and works on it turn after turn. After each turn OMS
+  checks it, by a command's exit code, the checks of your commit on GitHub, or criteria
+  ticked with evidence, and goes on with a message you see. A model's word alone does not
+  count as done. It stops at its limits (20 turns unless you say otherwise, a time, tokens,
+  how many agents at once), after 3 turns without a tool call, or when the check keeps
+  failing the same way, and then says what is left. "Pause the goal" or "stop it" does that, as do
+  `g` and `e` in the Agent Hub. It survives `/reload` and a handoff.
+- "Go on when the usage limit resets": a goal paused by a used-up plan, and a queued agent run
+  that meets one, resume at its reset (`waiting for reset 14:05`) if that is known and
+  within 24 hours, and are routed and billed anew.
 
 Long builds and tests can run in the background: Pi's own `bash` gets a parameter
 for it. They stop when Pi quits, so a training of days belongs in a process of its
@@ -101,19 +112,9 @@ stays in use outside the sandbox. `bash = false` in the [settings](docs/provider
 leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
 
 The model decides when help is worth it; nothing is planned, reviewed or
-delegated automatically. A write delegate can be given a `verify` command, which runs in
-its copy afterwards: a patch whose command failed is marked so and not offered, though you
-can still apply it in the Agent Hub.
-
-`/oms goal` keeps Pi working, turn after turn, until a condition holds that a program
-decides, not a model: a command that exits 0 (`--check "cargo test"`), the checks of the
-commit here on GitHub (`--ci`), or a checklist the model ticks with evidence. It goes on
-only between turns, with nothing queued, and each step is a message you see. It stops when
-it holds, after 20 turns (`--turns N`) or `--tokens N`, where the model then says what is
-left, and after 3 turns in a row with no tool call. A used-up plan pauses it until the
-plan resets, if that is known and within 24 hours; another error, or a turn you stop, pauses it.
-The goal survives `/reload` and a handoff. A queued agent run that meets a used-up plan
-likewise waits for its reset (`waiting for reset 14:05`), then is routed and billed anew.
+delegated automatically. A delegate that edits can be given a command to verify its
+patch in its copy ("have Codex port it and check it with cargo test"): a patch whose
+command failed is marked so and not offered, though you can still apply it in the Agent Hub.
 
 What you need to know stays in view: uncommitted work, the checks of your commit, what is **left** of each
 plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
@@ -128,7 +129,6 @@ tmux pane; Pi goes on.
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |
-| `/oms goal CONDITION [--check CMD \| --ci] [--turns N] [--tokens N]` | work toward a goal across turns; `/oms goal` shows it, also `pause`, `resume`, `clear` |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
 | `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
 

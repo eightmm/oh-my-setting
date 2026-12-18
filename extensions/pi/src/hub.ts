@@ -17,6 +17,8 @@ export interface HubHost {
 	session?: string;
 	/** Pi's own model and who pays for it. */
 	main(): Promise<string | undefined>;
+	/** The goal of this session, if one is set: pause or resume it, or stop it. */
+	goal?: { line(): string | undefined; toggle(): Promise<void>; stop(): Promise<void> };
 	theme: Pick<Theme, "fg" | "bold">;
 	rows(): number;
 	redraw(): void;
@@ -274,6 +276,9 @@ export class Hub implements Component {
 			void this.load();
 		} else if (key("enter") && this.tab === "agents") {
 			this.act(this.open("report"));
+		} else if (key("g", "e") && this.tab === "agents" && !this.reader && this.host.goal?.line()) {
+			const { goal } = this.host;
+			this.act(key("g") ? goal.toggle() : goal.stop());
 		} else if (key("t") && this.tab === "agents") {
 			this.act(this.open("transcript"));
 		} else if (key("x") && this.tab === "agents") {
@@ -298,7 +303,8 @@ export class Hub implements Component {
 	}
 
 	private get page(): number {
-		return Math.max(3, Math.floor(this.host.rows() * 0.8) - 4);
+		const goal = this.tab === "agents" && !this.reader && this.host.goal?.line() ? 2 : 0;
+		return Math.max(3, Math.floor(this.host.rows() * 0.8) - 4 - goal);
 	}
 
 	render(width: number): string[] {
@@ -315,7 +321,9 @@ export class Hub implements Component {
 				: this.tab === "agents"
 					? `↑↓ · ${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab limits · esc close`
 					: "↑↓ scroll · tab next · esc close";
-		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : this.main(width);
+		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
+		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}  ${theme.fg("dim", "g pause/resume · e end")}`, ""] : [];
+		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
 		// After the body, which knows where a diff is scrolled to.
 		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
 		const title = this.reader ? theme.fg("accent", place + this.reader.title) : [

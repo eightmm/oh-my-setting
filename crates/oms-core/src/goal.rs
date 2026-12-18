@@ -1,7 +1,8 @@
-//! The goal a user set for one Pi session with `/oms goal`. The core keeps it, so
-//! that it outlives /reload and moves with a handoff, and judges it by fixed rules:
-//! the caller's check (a command's exit code, the commit's CI) or a checklist whose
-//! items are ticked with evidence. No model judges it.
+//! A goal of one Pi session: work that goes on across turns until it is met. The
+//! main model starts one when the user asks for such work; the core keeps it, so
+//! that it outlives /reload and moves with a handoff, and holds it to fixed rules.
+//! It is met by the caller's check (a command's exit code, the commit's CI) or by
+//! criteria the model ticks with evidence, never by a model's word alone.
 use crate::{
     billing,
     provider::{self, ModelInfo},
@@ -11,10 +12,14 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Turns when the user names no limit.
+/// Turns when none are named, and when only a duration is.
 pub const TURNS: u32 = 20;
+const LONG_TURNS: u32 = 1000;
 /// Continuations in a row without a tool call that stop a goal.
 const IDLE: u32 = 3;
+/// Checks in a row that failed the same way and stop a goal.
+const SAME: u32 = 5;
+const CHECKS: usize = 10;
 const MAX_TEXT: usize = 4000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,15 +40,25 @@ pub struct Item {
     pub verified: bool,
 }
 
+/// A check the caller ran after a turn.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Check {
+    pub at: i64,
+    pub said: String,
+    pub passed: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Goal {
-    pub condition: String,
+    pub objective: String,
     /// A command whose exit code 0 meets it.
     pub check: Option<String>,
     /// Passed checks of the commit checked out meet it.
     pub ci: bool,
-    /// Without a check: the parts of the condition, each to be ticked.
+    /// Criteria the model ticks with evidence; all ticked meets it.
     pub items: Vec<Item>,
+    /// When the model is to stop and report instead.
+    pub stop_when: Option<String>,
     pub cwd: String,
     pub state: State,
     /// Why it is paused or stopped.
@@ -54,24 +69,38 @@ pub struct Goal {
     pub max_turns: u32,
     pub tokens: u64,
     pub max_tokens: Option<u64>,
+    pub deadline: Option<i64>,
+    /// Agents of the session that may run at once.
+    pub max_workers: Option<u32>,
     /// Continuations in a row that called no tool.
     pub idle: u32,
-    /// What the last check said.
-    pub last: Option<String>,
+    /// Failed checks in a row that ended the same way.
+    pub same: u32,
+    #[serde(default)]
+    signature: String,
+    /// The last checks, oldest first.
+    pub checks: Vec<Check>,
+    pub progress: Option<String>,
+    pub report: Option<String>,
     pub started_at: i64,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
-    Set {
+    Start {
         cwd: String,
-        condition: String,
+        objective: String,
         check: Option<String>,
         #[serde(default)]
         ci: bool,
+        #[serde(default)]
+        criteria: Vec<String>,
+        stop_when: Option<String>,
         turns: Option<u32>,
         tokens: Option<u64>,
+        hours: Option<f64>,
+        workers: Option<u32>,
     },
     /// `limit`: a plan ran out, so it goes on at `until`, or at the reset of the
     /// plan of `main_provider` as the core last read it.
@@ -83,15 +112,22 @@ pub enum Op {
         main_provider: Option<String>,
     },
     Resume,
+    /// Ends it, not met, with the model's report.
+    Stop {
+        reason: String,
+        report: Option<String>,
+    },
     Clear,
     /// A handoff: the goal goes on in the session `to`.
     Move {
         to: String,
     },
-    /// Ticks item `item`, counted from 1. `run` is evidence that can be checked.
-    Tick {
-        item: usize,
-        evidence: String,
+    /// Progress in the model's words, and or a criterion, counted from 1, ticked
+    /// with evidence; `run` is evidence that can be checked.
+    Update {
+        progress: Option<String>,
+        item: Option<usize>,
+        evidence: Option<String>,
         run: Option<String>,
     },
     /// A turn has ended: what it cost and what the caller's check said.
@@ -104,11 +140,14 @@ pub enum Op {
         met: bool,
         #[serde(default)]
         said: String,
+        /// What makes two failed checks the same.
+        #[serde(default)]
+        signature: String,
     },
 }
 
 #[derive(Deserialize)]
-pub struct Update {
+pub struct Request {
     pub session: String,
     #[serde(flatten)]
     pub op: Op,
@@ -121,7 +160,7 @@ pub enum Next {
     None,
     Continue,
     Met,
-    /// A turn or token limit: the model says what is left.
+    /// A limit: the model reports what is left.
     Capped,
     Stopped,
 }
@@ -129,6 +168,13 @@ pub enum Next {
 pub fn get(manager: &Manager, session: &str) -> Option<Goal> {
     let text = manager.store.recall("goal", &[session])?;
     serde_json::from_str(&text).ok()
+}
+
+/// How many agents the active goal of `session` lets run at once, if it says.
+pub fn workers(manager: &Manager, session: &str) -> Option<u32> {
+    get(manager, session)
+        .filter(|g| g.state == State::Active)?
+        .max_workers
 }
 
 fn put(manager: &Manager, session: &str, goal: Option<&Goal>) -> Result<()> {
@@ -151,52 +197,76 @@ fn text(what: &str, value: &str) -> Result<String> {
     Ok(scrub::redact(value).into_owned())
 }
 
-pub async fn update(manager: &Manager, up: Update) -> Result<(Option<Goal>, Next)> {
-    let session = up.session.as_str();
+pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
+    let session = request.session.as_str();
     let found = get(manager, session);
-    let none = || Failure::invalid("no goal is set; only the user sets one, with /oms goal");
+    let none = || Failure::invalid("this session has no goal");
     let mut next = Next::None;
-    let goal = match up.op {
-        Op::Set {
+    let goal = match request.op {
+        Op::Start {
             cwd,
-            condition,
+            objective,
             check,
             ci,
+            criteria,
+            stop_when,
             turns,
             tokens,
+            hours,
+            workers,
         } => {
-            let condition = text("a goal", &condition)?;
-            let check = check.map(|c| text("a check", &c)).transpose()?;
-            let items = match (&check, ci) {
-                (None, false) => condition
-                    .split(';')
-                    .map(str::trim)
-                    .filter(|t| !t.is_empty())
-                    .take(20)
-                    .map(|t| Item {
-                        text: t.into(),
+            if found.as_ref().is_some_and(|g| g.state == State::Active) {
+                return Err(Failure::invalid(
+                    "a goal is active already; stop it first if the user wants another",
+                ));
+            }
+            let check = check.map(|c| text("check", &c)).transpose()?;
+            if check.is_some() && ci {
+                return Err(Failure::invalid("give a check command or ci, not both"));
+            }
+            let items = criteria.iter().take(20).map(|c| text("a criterion", c));
+            let items = items
+                .map(|t| {
+                    t.map(|text| Item {
+                        text,
                         done: false,
                         evidence: None,
                         verified: false,
                     })
-                    .collect(),
-                _ => Vec::new(),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let deadline = match hours {
+                Some(h) if h > 0.0 && h <= 168.0 => Some(crate::now() + (h * 3600.0) as i64),
+                Some(_) => return Err(Failure::invalid("hours must be above 0, at most 168")),
+                None => None,
             };
+            let max_turns = turns.unwrap_or(if deadline.is_some() {
+                LONG_TURNS
+            } else {
+                TURNS
+            });
             Some(Goal {
-                condition,
+                objective: text("objective", &objective)?,
                 check,
                 ci,
                 items,
+                stop_when: stop_when.map(|s| text("stop_when", &s)).transpose()?,
                 cwd,
                 state: State::Active,
                 reason: None,
                 until: None,
                 turns: 0,
-                max_turns: turns.unwrap_or(TURNS).clamp(1, 1000),
+                max_turns: max_turns.clamp(1, LONG_TURNS),
                 tokens: 0,
                 max_tokens: tokens.filter(|t| *t > 0),
+                deadline,
+                max_workers: workers.filter(|w| *w > 0),
                 idle: 0,
-                last: None,
+                same: 0,
+                signature: String::new(),
+                checks: Vec::new(),
+                progress: None,
+                report: None,
                 started_at: crate::now(),
             })
         }
@@ -207,7 +277,7 @@ pub async fn update(manager: &Manager, up: Update) -> Result<(Option<Goal>, Next
             main_provider,
         } => {
             let mut goal = found.ok_or_else(none)?;
-            if goal.state == State::Met {
+            if matches!(goal.state, State::Met | State::Stopped) {
                 return Ok((Some(goal), next));
             }
             let mut reason = scrub::head(&scrub::redact(&reason), 300).to_string();
@@ -240,13 +310,23 @@ pub async fn update(manager: &Manager, up: Update) -> Result<(Option<Goal>, Next
         Op::Resume => {
             let mut goal = found.ok_or_else(none)?;
             if goal.state == State::Met {
-                return Err(Failure::invalid("this goal was met; set a new one"));
+                return Err(Failure::invalid("this goal was met; start a new one"));
             }
             if goal.state == State::Stopped {
-                // Another budget, as for a new goal.
-                (goal.turns, goal.tokens, goal.idle) = (0, 0, 0);
+                // Another budget, as for a new goal; a deadline that passed stays.
+                (goal.turns, goal.tokens, goal.idle, goal.same) = (0, 0, 0, 0);
+                goal.report = None;
             }
             (goal.state, goal.reason, goal.until) = (State::Active, None, None);
+            Some(goal)
+        }
+        Op::Stop { reason, report } => {
+            let mut goal = found.ok_or_else(none)?;
+            if goal.state != State::Met {
+                goal.state = State::Stopped;
+                goal.reason = Some(text("reason", &reason)?);
+            }
+            goal.report = report.map(|r| text("report", &r)).transpose()?;
             Some(goal)
         }
         Op::Clear => None,
@@ -256,35 +336,19 @@ pub async fn update(manager: &Manager, up: Update) -> Result<(Option<Goal>, Next
             put(manager, session, None)?;
             return Ok((Some(goal), next));
         }
-        Op::Tick {
+        Op::Update {
+            progress,
             item,
             evidence,
             run,
         } => {
             let mut goal = found.ok_or_else(none)?;
-            let count = goal.items.len();
-            let started = goal.started_at;
-            let Some(entry) = item.checked_sub(1).and_then(|at| goal.items.get_mut(at)) else {
-                return Err(Failure::invalid(match count {
-                    0 => "this goal has no checklist; its check decides".to_string(),
-                    n => format!("item must be 1 to {n}"),
-                }));
-            };
-            let mut evidence = text("evidence", &evidence)?;
-            if let Some(id) = &run {
-                let r = manager.get(id)?;
-                let good = r.status == RunStatus::Succeeded
-                    && r.exit_code.is_none_or(|c| c == 0)
-                    && r.finished_at.is_some_and(|at| at >= started);
-                if !good {
-                    let how = format!("{:?}", r.status).to_lowercase();
-                    return Err(Failure::invalid(format!(
-                        "run {id} did not succeed after the goal was set ({how}); nothing was ticked"
-                    )));
-                }
-                evidence = format!("{evidence} (run {id})");
+            if let Some(progress) = progress {
+                goal.progress = Some(text("progress", &progress)?);
             }
-            (entry.done, entry.evidence, entry.verified) = (true, Some(evidence), run.is_some());
+            if let Some(item) = item {
+                tick(manager, &mut goal, item, evidence, run)?;
+            }
             Some(goal)
         }
         Op::Settle {
@@ -293,12 +357,29 @@ pub async fn update(manager: &Manager, up: Update) -> Result<(Option<Goal>, Next
             continued,
             met,
             said,
+            signature,
         } => {
             let mut goal = match found {
                 Some(goal) if goal.state == State::Active => goal,
                 other => return Ok((other, next)),
             };
-            next = settle(&mut goal, tools, tokens, continued, met, said);
+            let passed = met || goal.check.is_none() && !goal.ci;
+            if goal.check.is_some() || goal.ci {
+                goal.same = match !met && signature == goal.signature {
+                    true => goal.same + 1,
+                    false => 0,
+                };
+                goal.signature = signature;
+                let said = scrub::head(&scrub::redact(&said), 300).to_string();
+                goal.checks.push(Check {
+                    at: crate::now(),
+                    said,
+                    passed,
+                });
+                let extra = goal.checks.len().saturating_sub(CHECKS);
+                goal.checks.drain(..extra);
+            }
+            next = settle(&mut goal, tools, tokens, continued, met, crate::now());
             Some(goal)
         }
     };
@@ -306,41 +387,67 @@ pub async fn update(manager: &Manager, up: Update) -> Result<(Option<Goal>, Next
     Ok((goal, next))
 }
 
-/// The fixed rules after a turn of an active goal.
-fn settle(
+fn tick(
+    manager: &Manager,
     goal: &mut Goal,
-    tools: u32,
-    tokens: u64,
-    continued: bool,
-    met: bool,
-    said: String,
-) -> Next {
+    item: usize,
+    evidence: Option<String>,
+    run: Option<String>,
+) -> Result<()> {
+    let count = goal.items.len();
+    let started = goal.started_at;
+    let Some(entry) = item.checked_sub(1).and_then(|at| goal.items.get_mut(at)) else {
+        return Err(Failure::invalid(match count {
+            0 => "this goal has no criteria; its check decides".to_string(),
+            n => format!("item must be 1 to {n}"),
+        }));
+    };
+    let mut evidence = text("evidence", evidence.as_deref().unwrap_or_default())?;
+    if let Some(id) = &run {
+        let r = manager.get(id)?;
+        let good = r.status == RunStatus::Succeeded
+            && r.exit_code.is_none_or(|c| c == 0)
+            && r.finished_at.is_some_and(|at| at >= started);
+        if !good {
+            let how = format!("{:?}", r.status).to_lowercase();
+            return Err(Failure::invalid(format!(
+                "run {id} did not succeed after the goal was started ({how}); nothing was ticked"
+            )));
+        }
+        evidence = format!("{evidence} (run {id})");
+    }
+    (entry.done, entry.evidence, entry.verified) = (true, Some(evidence), run.is_some());
+    Ok(())
+}
+
+/// The fixed rules after a turn of an active goal.
+fn settle(goal: &mut Goal, tools: u32, tokens: u64, continued: bool, met: bool, now: i64) -> Next {
     goal.turns += 1;
     goal.tokens += tokens;
-    let ticked = goal.items.iter().filter(|i| i.done).count();
     let listed = !goal.items.is_empty();
-    goal.last = Some(match listed {
-        true => format!("{ticked} of {} items ticked", goal.items.len()),
-        false => scrub::head(&scrub::redact(&said), 300).to_string(),
-    });
-    if met || (listed && ticked == goal.items.len()) {
+    let ticked = goal.items.iter().all(|i| i.done);
+    // Criteria alone need every tick; with a check, the check decides.
+    let checked = goal.check.is_some() || goal.ci;
+    if met || (!checked && listed && ticked) {
         goal.state = State::Met;
         return Next::Met;
     }
-    goal.idle = if continued && tools == 0 {
-        goal.idle + 1
-    } else {
-        0
+    goal.idle = match continued && tools == 0 {
+        true => goal.idle + 1,
+        false => 0,
     };
     let (stop, next) = if goal.idle >= IDLE {
-        (
-            format!("{IDLE} continuations in a row called no tool"),
-            Next::Stopped,
-        )
+        let why = format!("{IDLE} continuations in a row called no tool");
+        (why, Next::Stopped)
+    } else if goal.same >= SAME {
+        let why = format!("the check failed the same way {} times in a row", SAME + 1);
+        (why, Next::Stopped)
     } else if goal.turns >= goal.max_turns {
         (format!("{} turns", goal.max_turns), Next::Capped)
     } else if goal.max_tokens.is_some_and(|max| goal.tokens >= max) {
         (format!("{} tokens", goal.tokens), Next::Capped)
+    } else if goal.deadline.is_some_and(|at| now >= at) {
+        ("its time".into(), Next::Capped)
     } else {
         return Next::Continue;
     };
@@ -375,10 +482,11 @@ mod tests {
             verified: false,
         };
         Goal {
-            condition: "x".into(),
-            check: None,
+            objective: "x".into(),
+            check: Some("true".into()),
             ci: false,
             items: (0..items).map(item).collect(),
+            stop_when: None,
             cwd: "/".into(),
             state: State::Active,
             reason: None,
@@ -387,64 +495,65 @@ mod tests {
             max_turns: 4,
             tokens: 0,
             max_tokens: Some(1000),
+            deadline: None,
+            max_workers: None,
             idle: 0,
-            last: None,
+            same: 0,
+            signature: String::new(),
+            checks: Vec::new(),
+            progress: None,
+            report: None,
             started_at: 0,
         }
     }
 
     #[test]
-    fn a_goal_stops_at_its_limits_and_after_idle_continuations() {
+    fn a_goal_stops_at_its_limits_and_after_idle_or_repeated_turns() {
         let mut g = goal(0);
-        assert_eq!(
-            settle(&mut g, 0, 10, false, false, "exit 1".into()),
-            Next::Continue
-        );
+        assert_eq!(settle(&mut g, 0, 10, false, false, 0), Next::Continue);
         assert_eq!(g.idle, 0, "the user's own turn is no continuation");
-        assert_eq!(
-            settle(&mut g, 2, 10, true, false, "exit 1".into()),
-            Next::Continue
-        );
-        assert_eq!(
-            settle(&mut g, 1, 10, true, false, "exit 1".into()),
-            Next::Continue
-        );
-        assert_eq!(
-            settle(&mut g, 1, 10, true, false, "exit 1".into()),
-            Next::Capped
-        );
+        assert_eq!(settle(&mut g, 2, 10, true, false, 0), Next::Continue);
+        assert_eq!(settle(&mut g, 1, 10, true, false, 0), Next::Continue);
+        assert_eq!(settle(&mut g, 1, 10, true, false, 0), Next::Capped);
         assert_eq!(
             (g.state, g.reason.as_deref()),
             (State::Stopped, Some("4 turns"))
         );
 
         let mut g = goal(0);
-        assert_eq!(
-            settle(&mut g, 1, 1200, true, false, String::new()),
-            Next::Capped
-        );
+        assert_eq!(settle(&mut g, 1, 1200, true, false, 0), Next::Capped);
         assert_eq!(g.reason.as_deref(), Some("1200 tokens"));
+
+        let mut g = goal(0);
+        g.deadline = Some(100);
+        assert_eq!(settle(&mut g, 1, 0, true, false, 99), Next::Continue);
+        assert_eq!(settle(&mut g, 1, 0, true, false, 100), Next::Capped);
+        assert_eq!(g.reason.as_deref(), Some("its time"));
 
         let mut g = goal(0);
         g.max_turns = 10;
         for _ in 0..2 {
-            assert_eq!(
-                settle(&mut g, 0, 0, true, false, String::new()),
-                Next::Continue
-            );
+            assert_eq!(settle(&mut g, 0, 0, true, false, 0), Next::Continue);
         }
+        assert_eq!(settle(&mut g, 0, 0, true, false, 0), Next::Stopped);
+
+        let mut g = goal(0);
+        (g.max_turns, g.same) = (10, SAME);
+        assert_eq!(settle(&mut g, 1, 0, true, false, 0), Next::Stopped);
         assert_eq!(
-            settle(&mut g, 0, 0, true, false, String::new()),
-            Next::Stopped
+            g.reason.as_deref(),
+            Some("the check failed the same way 6 times in a row")
         );
 
         // Met wins over a limit reached in the same turn.
         let mut g = goal(0);
         g.max_turns = 1;
-        assert_eq!(settle(&mut g, 0, 0, true, true, "exit 0".into()), Next::Met);
+        assert_eq!(settle(&mut g, 0, 0, true, true, 0), Next::Met);
+        // Criteria alone: all ticked meets it; with a check, the check decides.
         let mut g = goal(2);
         g.items.iter_mut().for_each(|i| i.done = true);
-        assert_eq!(settle(&mut g, 0, 0, true, false, String::new()), Next::Met);
-        assert_eq!(g.last.as_deref(), Some("2 of 2 items ticked"));
+        assert_eq!(settle(&mut g, 1, 0, true, false, 0), Next::Continue);
+        g.check = None;
+        assert_eq!(settle(&mut g, 1, 0, true, false, 0), Next::Met);
     }
 }

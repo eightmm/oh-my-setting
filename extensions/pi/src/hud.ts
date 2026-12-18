@@ -47,7 +47,7 @@ export interface HudHost {
 	accounts(): string[];
 	/** Paid accounts the user agreed to, with how long. */
 	approvals(): string[];
-	/** The goal of `/oms goal` in a few words, if one is set. */
+	/** The goal of the session (`oms_goal`) in a few words, if one is set. */
 	goal?(): string | undefined;
 }
 

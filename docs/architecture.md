@@ -191,28 +191,38 @@ own tmux keeps your look.
 
 ## A goal
 
-`/oms goal` stores one goal per Pi session in the core (`goal.update`), so it
-survives `/reload`, and a handoff moves it to the new session. Only the user's
-command sets, resumes or clears one; the model gets `oms_goal`, only while a goal
-is set, to read it and tick checklist items. A tick that names a run is
-`verified` only if that run succeeded after the goal was set; words alone count as
-claimed.
+The main model starts a goal with `oms_goal` when the user asks for work over many
+turns with a checkable end, and pauses, resumes or stops it when the user says so;
+there is no command for it. The user can also pause (`g`) or end (`e`) it in the
+Agent Hub. The core keeps one goal per Pi session (`goal.update`), so it survives
+`/reload`, and a handoff moves it to the new session. It holds the objective, the
+check (a command, or CI) or criteria, when to give up, the limits (turns, default 20 or
+1000 with a duration; tokens; hours; agents at once, which `agent.run` enforces for
+the session), the last 10 check results, the model's progress and its final report.
+A criterion ticked with a run that succeeded after the start is `verified`; words
+alone count as claimed. With a check, only the check meets the goal.
+
+`oms_goal` is a deferred tool. Where Pi's `tool_search` is active it is declared only
+while a goal is set or paused; without `tool_search` nothing else could find it, so it
+is declared always (about 285 tokens a request).
 
 When a turn has settled, and nothing is queued, no background work of the
 session is out and no handoff waits, the extension checks the goal: it runs the
-`--check` command as a background command of OMS, which nobody is told of,
-reads `github.status` for `--ci` (a pending check waits on a timer, not a turn),
-or leaves a checklist to the core. A result that arrives after another turn
-began is dropped. The core then applies the rules in `goal.rs`: count the turn
-and its tokens, met, the turn or token limit, 3 continuations in a row without a
-tool call. The extension goes on with a message the user sees (`goal: not met
-yet (cargo test: exit 1); continue toward: …`), which starts the next turn. At a
-limit the model is asked once to say what is left. A turn that ended in an error
-pauses the goal; for a usage limit until Pi's "try again in" time, or else the
-reset of the account whose vendor matches Pi's model, if that is known and
-within 24 h. That turn counts, so a plan that never resets as said cannot wake
-the goal forever; Pi's own retry that worked does not pause it. A timer resumes it while the session is open; a session that starts
-after that time says so and leaves resuming to the user.
+check command as a background command of OMS, which nobody is told of, or reads
+`github.status` for CI (a pending check waits on a timer, not a turn). A result
+that arrives after another turn began is dropped. The core then applies the
+rules in `goal.rs`: count the turn and its tokens; met; 3 continuations in a row
+without a tool call; the same failed check (its result and the end of its output) 6
+times in a row; the turn, token or time limit. The extension goes on with a message
+the user sees (`goal: not met yet (cargo test: exit 1); continue toward: …`), which
+names the criteria left and warns of a coming stop. When the goal ends the model is
+asked once to report. A turn that ended in an error pauses the goal; for a usage
+limit until Pi's "try again in" time, or else the reset of the account whose vendor
+matches Pi's model, if that is known and within 24 h. That turn counts, so a plan
+that never resets as said cannot wake the goal forever; Pi's own retry that worked
+does not pause it. A timer resumes it while the session is open; a session that starts
+after that time says so and leaves resuming to the user. An ended goal is cleared at
+the user's next request.
 
 ## Sessions
 
@@ -391,7 +401,7 @@ field changes meaning.
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
 | `goal.get` | `session` | its `goal` or null |
-| `goal.update` | `session`, `op` (`set`, `pause`, `resume`, `clear`, `move`, `tick`, `settle`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
+| `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume`, `stop`, `clear`, `move`, `settle`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
 | `shutdown` | | cancels what runs, then exits |
 
 An error carries `kind`. If only the user's consent to pay is missing it also has

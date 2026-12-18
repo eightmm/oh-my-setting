@@ -14,7 +14,7 @@ const base: Run = {
 	name: null, exit_code: null, log: null,
 };
 
-function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, session?: string) {
+function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, session?: string, goal?: HubHost["goal"]) {
 	const calls: [string, unknown][] = [];
 	let rows = 40;
 	let closed = false;
@@ -31,6 +31,7 @@ function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, 
 		cwd: "/w",
 		session,
 		main: async () => "main m: local",
+		goal,
 		theme: { fg: (c: string, t: string) => (tint ? `\u001b[3${c.length % 8}m${t}\u001b[39m` : t), bold: (t: string) => t } as HubHost["theme"],
 		rows: () => rows,
 		redraw: () => {},
@@ -359,6 +360,22 @@ test("a patch whose verify command failed is marked, not offered, and applied on
 	t.after(() => w.hub.dispose());
 	await w.settle();
 	assert.match(w.text(), new RegExp(`waiting for reset ${clock(reset)}`));
+});
+
+test("the goal of the session is shown above the runs, and g and e pause and end it", async (t) => {
+	const did: string[] = [];
+	let line: string | undefined = "tests pass · turn 3/20 · active";
+	const goal = { line: () => line, toggle: async () => void did.push("toggle"), stop: async () => void did.push("stop") };
+	const h = open([base], {}, false, undefined, goal);
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	assert.match(h.text(), /\n goal tests pass · turn 3\/20 · active {2}g pause\/resume · e end\n\n › ✓ review/);
+	await h.press("g", "e");
+	assert.deepEqual(did, ["toggle", "stop"]);
+	line = undefined;
+	await h.press("g");
+	assert.doesNotMatch(h.text(), /goal/);
+	assert.deepEqual(did, ["toggle", "stop"]);
 });
 
 test("a narrow confirmation keeps the action keys visible", async (t) => {

@@ -704,6 +704,18 @@ impl Manager {
             if let Some(twin) = twin(&live) {
                 return Ok(twin);
             }
+            let session = req.session.as_deref();
+            if let Some(max) = session.and_then(|s| crate::goal::workers(self, s)) {
+                let mine = live
+                    .values()
+                    .filter(|l| l.run.session.as_deref() == session);
+                if mine.filter(|l| l.run.action != Action::Job).count() >= max as usize {
+                    return Err(Failure::new(
+                        FailureKind::LimitReached,
+                        format!("the goal of this session lets {max} agents run at once"),
+                    ));
+                }
+            }
             let mut run = self.record(&req)?;
             if let (Some(id), Some(_)) = (&req.continue_run, &after) {
                 run.activity = Some(format!("waiting for {id}"));

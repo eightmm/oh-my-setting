@@ -95,10 +95,12 @@ one thing twice, and shortened descriptions. These stayed: the paid-use, undo/ap
 handoff consent rules, the warnings not to poll background commands, every parameter,
 and the parameters of the handoff brief, which shape what the next session gets. The
 tool text was not tried on a model after the cut. A test now fails if it grows past
-5,430 characters: 4,896 after the cut, then 5,274 with the cluster view of `oms_status`
+6,600 characters: 4,896 after the cut, then 5,274 with the cluster view of `oms_status`
 (about 95 tokens more by estimate), 5,273 with its `machines` view and the handoff's
-`proposed` part, and 5,405 with `verify` of `oms_delegate`. `oms_goal` is declared only
-while a goal is set, so it is not in this count.
+`proposed` part, 5,405 with `verify` of `oms_delegate`, and 6,576 with `oms_goal`
+(1,139 characters, about 285 tokens). That tool is deferred: where Pi's `tool_search`
+is active it is declared only while a goal is set, and costs nothing otherwise; this
+test runs Pi as installed, without `tool_search`, so the model could not find it otherwise.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

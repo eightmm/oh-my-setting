@@ -159,7 +159,7 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
     // A goal paused on the plan behind Pi's own model waits for the same reset.
     let cwd = rig.repo.display().to_string();
     let set =
-        json!({"session": "s1", "op": "set", "cwd": cwd, "condition": "done", "check": "true"});
+        json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "done", "check": "true"});
     c.call("goal.update", set).unwrap();
     let pause = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "main_provider": "openai-codex/gpt-9-sol"});
     let paused = c.call("goal.update", pause).unwrap();
@@ -184,7 +184,7 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
             .ends_with("when its plan resets is not known")
     );
     // A turn that meets the limit counts, so the last one allowed ends the goal.
-    let set = json!({"session": "s1", "op": "set", "cwd": cwd, "condition": "done", "check": "true", "turns": 1});
+    let set = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "done", "check": "true", "turns": 1});
     c.call("goal.update", set).unwrap();
     let pause = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "until": soon});
     let ended = c.call("goal.update", pause).unwrap();

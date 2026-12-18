@@ -545,6 +545,7 @@ export default function oms(pi: ExtensionAPI): void {
 						cwd: ctx.cwd,
 						session: ctx.sessionManager.getSessionId(),
 						main: async () => (await mainLine(ctx))?.text,
+						goal: { line: () => goal.line(), toggle: () => goal.toggle(), stop: () => goal.stop() },
 						rows: () => tui.terminal.rows,
 						redraw: () => tui.requestRender(),
 						done: () => done(),
@@ -568,10 +569,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description:
-			"Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], goal <condition>|pause|resume|clear, hud auto|compact|minimal|sidebar|off, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "goal", "goal pause", "goal resume", "goal clear", "advisor now", ...HUDS.map((m) => `hud ${m}`), ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -581,8 +581,6 @@ export default function oms(pi: ExtensionAPI): void {
 					await core.call("agent.cancel", { id: value });
 				} else if (verb === "use" && value) {
 					await use(ctx, value);
-				} else if (verb === "goal") {
-					await goal.command(ctx, args.trim().slice(4));
 				} else if (verb === "paid") {
 					paidCommand(ctx, value, args.trim().split(/\s+/)[2]);
 				} else if (verb === "hud" && HUDS.includes(value as HudMode)) {
@@ -601,7 +599,7 @@ export default function oms(pi: ExtensionAPI): void {
 					if (TABS.includes(tab as Tab)) {
 						await open(ctx, tab as Tab);
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], goal, hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");

@@ -149,7 +149,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 	const api = {
 		registerTool: (tool: Any) => {
 			self.tools[tool.name] = tool;
-			if (tool.defaultActive !== false) active.add(tool.name);
+			if (tool.defaultActive ?? !["deferred", "codemode", "hidden"].includes(tool.exposure)) active.add(tool.name);
 		},
 		registerCommand: (name: string, command: Any) => {
 			commands[name] = command;
