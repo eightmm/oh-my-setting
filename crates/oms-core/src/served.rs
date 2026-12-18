@@ -1,6 +1,6 @@
 //! Whether the model a provider says it served is the one that was asked for.
 
-use crate::routing::vendor;
+use crate::provider::vendor;
 
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 

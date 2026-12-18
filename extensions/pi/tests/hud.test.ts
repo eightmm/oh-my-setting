@@ -142,7 +142,7 @@ test("a plan shows what is left, rounded down and never made up", () => {
 test("what is not known is said and no number stands in for it", () => {
 	for (const [p, said] of [
 		[provider("claude"), /limits unknown/],
-		[provider("pi-work", undefined, { provider: "pi" }), /—/],
+		[provider("pi-work", undefined, { provider: "pi" }), /^pi-work limits unknown$/],
 		[provider("kiro", undefined, { auth: "required" }), /login required/],
 		[provider("kiro", [["m", null, 5, null]], { auth: "required" }), /login required/],
 		[provider("claude-api", undefined, { billing: "metered" }), /paid API/],
@@ -153,6 +153,26 @@ test("what is not known is said and no number stands in for it", () => {
 		assert.doesNotMatch(out, /\d|%/, out);
 	}
 	assert.match(quota(provider("codex-work"), theme, now, true, true), /^codex-work limits unknown · in use$/);
+	// Pi: a row for each provider in it, by how it is paid; no limits, since Pi reads none.
+	const model = (id: string, billing: Provider["billing"], execution_location: "cloud" | "local" | "remote" = "cloud") => ({
+		id, efforts: [], default_effort: null, quota_group: id.split("/")[0] ?? null, context_window: null, billing, execution_location,
+	});
+	const pi = provider("pi", undefined, {
+		models: [
+			model("github-copilot/claude-sonnet-9", "subscription"),
+			model("github-copilot/gpt-9", "subscription"),
+			model("minimax/m-9", "unknown"),
+			model("deepinfra/any", "metered"),
+			model("ollama/qwen-9-coder-32b-instruct-q4", "local", "local"),
+			model("lab/qwen-9-big", "local", "remote"),
+		],
+	});
+	assert.equal(
+		quota(pi, theme, now),
+		"github-copilot available · limits unknown · minimax billing unknown · only by name · deepinfra paid API · ollama local · qwen-9-cod…struct-q4 · not checked · lab remote · qwen-9-big · not checked",
+	);
+	const rows = column({ ...heavy(), attention: [], providers: [pi] }, theme, 60, 200, now).join("\n");
+	assert.match(rows, /\n limits\n github-copilot +available · limits unknown\n minimax +billing unknown · only by name\n deepinfra +paid API\n ollama +local · [^\n]+\n lab +remote · qwen-9-big · not checked$/);
 	const loading = compact({ ...heavy(), providers: undefined, attention: [] }, theme, 80, now).join("\n");
 	assert.match(loading, /limits: loading/);
 	assert.match(compact({ ...heavy(), providers: undefined, problem: "limits: core stopped", attention: [] }, theme, 80, now).join("\n"), /core stopped/);
@@ -325,10 +345,10 @@ test("above Pi the parts stand side by side, each in its place and within the si
 	const plans = [["codex", 88], ["claude", 79], ["agy", 50], ["kiro", 0], ["zed", 0]].map(([id, used]) => provider(id as string, [["weekly", null, used as number, null]]));
 	const many = { ...view, attention: [], runs: [], elsewhere: undefined, using: ["zed"], providers: [...plans, provider("pi")] };
 	const low = band(many, theme, 140, 6, now).join("\n");
-	assert.match(low, /\n.* {2}kiro 100% · pi —/);
+	assert.match(low, /\n.* {2}kiro 100% · pi unknown/);
 	assert.doesNotMatch(low, /more/);
 	assert.match(low, / zed +█████ 100% week · in use/, "one in use is told");
-	assert.doesNotMatch(band(many, theme, 140, 20, now).join("\n"), /· pi —/);
+	assert.doesNotMatch(band(many, theme, 140, 20, now).join("\n"), /· pi unknown/);
 	assert.deepEqual(band(view, theme, 60, 20, now), column(view, theme, 60, 20, now));
 });
 

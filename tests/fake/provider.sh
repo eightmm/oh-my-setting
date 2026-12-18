@@ -56,7 +56,7 @@ case "$me $*" in
     [ -z "${OPENROUTER_API_KEY-}" ] || { echo '{"status":"ready","authType":"api_key"}'; exit; }
     echo '{"status":"not_ready"}'
     exit 1 ;;
-"pi auth check"*) echo '{"status":"not_ready"}'; exit 1 ;;
+"pi auth check"*) answer "pi.auth.$4" '{"status":"not_ready"}'; [ -f "$HOME/pi.auth.$4" ] || exit 1; exit ;;
 "pi --mode rpc"*)
     read -r _
     answer pi.models '{"id":"1","data":{"models":[{"provider":"openai-codex","id":"gpt-9-luna","baseUrl":"https://chatgpt.com/backend-api","reasoning":true,"thinkingLevelMap":{"off":null,"minimal":"low"},"contextWindow":272000},{"provider":"xai","id":"paid","baseUrl":"https://api.x.ai"},{"provider":"openrouter","id":"any/model","baseUrl":"https://openrouter.ai"}]}}'
