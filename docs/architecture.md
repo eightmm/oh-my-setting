@@ -98,6 +98,25 @@ run whose owner is gone and that no core has settled yet; its worker may still
 run. `RunStatus::allows` is the one table of which state may follow which; an
 ended run stays ended. There is no paused state: no provider can pause.
 
+Each run and background command keeps an append-only log, `events.jsonl`: one
+JSON line per entry, each with a `seq` that grows by one and its time. It holds
+each status (an ended one with its error and exit code), each instruction's
+delivery, activity at most every 2 s, and what a recovering core found. A live
+run changes under the lock of the live runs: `Manager::update`, and the start,
+an instruction and the end, which do the same. Each finds what changed and puts
+the entries and the record in line for that run; the ended record replaces the
+live copy and leaves the live ones only once it is on disk. The disk is written after the lock,
+under a lock of the run alone, in the order of the changes: the entries, then the
+record, so a slow disk holds up that run and no other. A status is synced to disk
+before its record; activity is not. The record's `seq` is that of its last entry
+written, never of one that failed, so a reader of `agent.list` sees when there is
+more and asks `agent.events` only then. Past 256 KB activity and instructions are
+left out after a `truncated` entry; status and recovery have 64 KB more, and
+`agent.events` reads the whole file, which that bounds. Only the core that owns a
+run writes to its log, or the one that recovers it. A recovery logs only what the
+log does not say yet, so one that dies before it saves the record and runs again
+adds nothing twice.
+
 Each instruction (`agent.steer`) is kept on its run with how far it got:
 `queued` for a run that has not started, then `in_prompt` once its worker started
 with a prompt that carries it; `sent` to a worker's input; `acknowledged` once the
@@ -128,7 +147,12 @@ A core that was killed leaves records with its PID and start time. The next
 core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their
 worktree, and the record says where. `initialize` waits 2 s for this at most; until
-it is done such a run counts as `orphaned`.
+it is done such a run counts as `orphaned`. A run whose log already ends, as when
+its owner logged the end and died before saving the record, ends as logged
+instead, and a success of an agent only with its result on disk; files that are
+there prove nothing else. Either way a `recovered` entry names
+what was found: the owner gone, the worker stopped or ended, the copy kept or
+discarded, and the end in the log or its absence.
 
 ## A background command
 
@@ -358,8 +382,8 @@ look per machine (`cache.rs`).
 
 ## State
 
-`~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `result.md`,
-`transcript.txt` and `change.patch`. The 200 runs that ended last stay. `cache/` holds
+`~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `events.jsonl`
+(appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay. `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` a record of each command started
 elsewhere (the last 200; none that still runs is dropped), `machines/` how the last
 connection to each went, `bench/` one file per project with the last 1000 measured numbers
@@ -506,6 +530,7 @@ type `/reload` once they have finished.
 | `agent.list` | `session`, `limit` | `runs`, newest first |
 | `agent.result` | `id` | `run`, full `text` |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
+| `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
 | `agent.verdict` | `id`, `verdict` | `run` |
@@ -538,7 +563,7 @@ withdrawal, so a request sent on an older yes that arrives after it never starts
 either. Runs already started go on.
 
 Notifications: `agent.started` (one per attempt), `agent.progress` (with the
-run's `status`) and
+run's `status` and `seq`) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
 core is only in the list). At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;

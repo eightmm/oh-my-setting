@@ -10,6 +10,7 @@
     "agent.get": ["run"],
     "agent.result": ["run", "text"],
     "agent.output": ["next", "text"],
+    "agent.events": ["events", "seq"],
     "agent.patch": ["cut", "files", "text"],
     "agent.steer": ["delivery", "duplicate", "run", "why"],
     "agent.cancel": ["run"],
@@ -37,13 +38,13 @@
   },
   "notifications": {
     "agent.started": ["run"],
-    "agent.progress": ["activity", "id", "status"],
+    "agent.progress": ["activity", "id", "seq", "status"],
     "agent.finished": ["run"]
   },
   "run": [
     "action", "activity", "attempts", "candidates", "changed_files", "created_at", "cwd", "effort", "error",
     "evidence", "exit_code", "findings", "finished_at", "id", "instructions", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
-    "provider_session", "root", "route", "served_mismatch", "served_model", "served_note", "session", "started_at", "status", "summary",
+    "provider_session", "root", "route", "served_mismatch", "served_model", "served_note", "seq", "session", "started_at", "status", "summary",
     "task", "tools", "usage", "verdict"
   ],
   "provider": [
@@ -78,6 +79,7 @@
   ],
   "fit": ["eligible", "free", "name", "unknown", "why"],
   "error": ["code", "data", "message"],
+  "event_kinds": ["status", "activity", "instruction", "recovered", "truncated"],
   "run_status": [
     "queued", "waiting", "starting", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted", "orphaned"
   ],

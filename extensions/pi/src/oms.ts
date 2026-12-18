@@ -182,9 +182,9 @@ export default function oms(pi: ExtensionAPI): void {
 
 	function receive(notice: Notice): void {
 		if (notice.method === "agent.progress") {
-			const { id, activity, status } = notice.params;
+			const { id, activity, status, seq } = notice.params;
 			const run = live.get(id);
-			if (run) Object.assign(run, { activity }, status && { status });
+			if (run) Object.assign(run, { activity }, status && { status }, seq && { seq });
 			progress.get(id)?.(format.clean(activity));
 			// The hub has its own clock while something runs.
 			if (hud.shown) hud.paint();

@@ -22,7 +22,10 @@ function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, 
 		core: {
 			call: (async (method: string, params: unknown) => {
 				calls.push([method, params]);
-				const fallback = method === "agent.cancel" ? { run: runs.find((run) => run.id === (params as { id: string }).id) } : { runs };
+				const fallback =
+					method === "agent.cancel"
+						? { run: runs.find((run) => run.id === (params as { id: string }).id) }
+						: method === "agent.events" ? { events: [], seq: 0 } : { runs };
 				const reply = replies[method] ?? fallback;
 				if (reply instanceof Error) throw reply;
 				return reply;
@@ -87,7 +90,14 @@ test("selection, report and escape", async () => {
 			{ provider: "claude", outcome: "skipped", kind: "auth_required", reasons: ["claude needs a login in its own CLI"] },
 		],
 	};
-	const report = { "agent.result": { run: why, text: "Full report text" } };
+	const events = [
+		{ seq: 1, at: 100, kind: "status", to: "queued" },
+		{ seq: 2, at: 100, kind: "status", from: "queued", to: "starting" },
+		{ seq: 3, at: 101, kind: "activity", text: "working" },
+		{ seq: 4, at: 112, kind: "recovered", facts: ["the process that ran it had ended"] },
+		{ seq: 5, at: 112, kind: "status", from: "starting", to: "succeeded" },
+	];
+	const report = { "agent.result": { run: why, text: "Full report text" }, "agent.events": { events, seq: 5 } };
 	const h = open([base, failed], report);
 	await h.settle();
 	assert.match(h.text(), /› ✓ review {3}codex gpt-9-sol high 12s {2}check this/);
@@ -97,6 +107,7 @@ test("selection, report and escape", async () => {
 	// Each candidate once, and what the route says besides.
 	assert.match(h.text(), /codex gpt-9-sol chosen: deep profile matches `sol`\n.*claude skipped: claude needs a login in its own CLI\n.*no diff attached[^]*Full report text/);
 	assert.equal(h.text().match(/needs a login/g)?.length, 1);
+	assert.match(h.text(), /History: queued → starting → succeeded \+12s\n\s*Recovered: the process that ran it had ended\./);
 	await h.press(ESC as string);
 	assert.equal(h.closed(), false);
 	await h.press(ESC as string);
