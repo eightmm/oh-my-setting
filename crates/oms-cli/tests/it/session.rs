@@ -304,6 +304,8 @@ fn no_second_pi_starts_unseen() {
     let mut started = desk.shell("deep", "exec $oms");
     let started = started.current_dir(&deep).spawn().unwrap();
     eventually("it is named after the top", || shown() == "repo 1\n");
+    // A session is shown before the program in it has started.
+    eventually("pi opens", || count() == 3);
     let listed = rig.json(&["sessions"]);
     assert_eq!(listed[0]["directory"], deep.display().to_string());
     let mut top = desk.shell("top", "exec $oms 2>\"$HOME/joined\"");
@@ -333,6 +335,7 @@ fn no_second_pi_starts_unseen() {
     eventually("each has its own", || {
         shown() == "inner 1\nrepo 0\ntree 1\n"
     });
+    eventually("each has a pi", || count() == 5);
     apart.into_iter().for_each(close);
     // One that an earlier version keyed by this directory alone is still found from here.
     for name in ["=inner", "=tree", "=repo"] {
