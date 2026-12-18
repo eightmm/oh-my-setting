@@ -1647,6 +1647,12 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
                 .starts_with("nobody here can tell"),
         "{copy}"
     );
+    // Where it is switched off, nothing can tell, and the read counts.
+    rig.put(
+        "far/slurm/fail.sacct",
+        "Slurm accounting storage is disabled\n",
+    );
+    assert_eq!(used_by(&seen(&["storage"]), &first)["keep"], Value::Null);
     fs::remove_file(rig.home.join("far/slurm/fail.sacct")).unwrap();
     assert!(rig.cli(&["attach", &first]).status.success());
     let gone = seen(&["cleanup", "--yes"]);
