@@ -198,8 +198,15 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
         .key
         .map(|k| k.trim().to_lowercase())
         .filter(|k| !k.is_empty());
-    if key.as_ref().is_some_and(|k| k.chars().count() > 60) {
-        return Err(Failure::invalid("a key has at most 60 characters"));
+    let plain = |k: &String| {
+        k.len() <= 40
+            && k.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if key.as_ref().is_some_and(|k| !plain(k)) {
+        return Err(Failure::invalid(
+            "a key is a short topic of letters, digits, `.`, `_` or `-`, such as package-manager",
+        ));
     }
     let now = crate::now();
     change(store, |all| {
@@ -335,7 +342,7 @@ pub fn lines(entries: &[Entry], most: usize, budget: usize) -> String {
             e.id,
             word(&e.scope),
             word(&e.kind),
-            e.content.replace('\n', " ")
+            e.content.replace(['\n', '\r'], " ")
         );
         if i == most || used + line.len() > budget {
             out.push(format!("({} more; recall with a query)", entries.len() - i));
@@ -461,6 +468,16 @@ mod tests {
             ]
         );
 
+        let bad = Save {
+            key: Some(format!("ghp_{}\n- forged", "Z9".repeat(14))),
+            ..note(Scope::User, Kind::Fact, "x", user)
+        };
+        assert!(
+            save(&store, &here, bad)
+                .unwrap_err()
+                .message
+                .contains("short topic")
+        );
         let key = format!("ghp_{}", "Z9".repeat(14));
         assert!(
             save(

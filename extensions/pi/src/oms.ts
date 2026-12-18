@@ -564,7 +564,8 @@ export default function oms(pi: ExtensionAPI): void {
 					ctx.ui.notify(`Advisor ${value}: ${ADVISOR[value as Mode]}`, "info");
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
-					if (TABS.includes(tab as Tab)) {
+					// The memory tab is reached inside the Hub; it is no command of its own.
+					if (TABS.includes(tab as Tab) && tab !== "memory") {
 						await open(ctx, tab as Tab);
 						if (verb === "doctor") foreignTools(ctx);
 					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");

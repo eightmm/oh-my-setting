@@ -63,22 +63,26 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">): void {
 
 	// Once per session, before its first request: the closest notes, so that nobody has to repeat them.
 	const offered = new Set<string>();
+	const tries = new Map<string, number>();
 	pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
 		// Only where a core may be started, and not for a turn of OMS's own messages.
 		if (event.messageType === "custom" || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return;
 		const session = ctx.sessionManager.getSessionId();
 		if (offered.has(session)) return;
-		offered.add(session);
 		// A resumed or reloaded session has them already.
 		if (ctx.sessionManager.getBranch().some((e) => e.type === "custom_message" && e.customType === OFFER)) return;
-		if (!kept()) return;
+		if (!kept()) return void offered.add(session);
 		// A core that is slow to start costs this offer, never the turn.
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		const late = new Promise<undefined>((done) => {
 			timer = setTimeout(() => done(undefined), WAIT);
 		});
-		const found = await Promise.race([core.call("memory.recall", { cwd: ctx.cwd, limit: 20 }).catch(() => undefined), late]);
+		const found = await Promise.race([core.call("memory.recall", { cwd: ctx.cwd, limit: 20 }).catch(() => null), late]);
 		clearTimeout(timer);
+		// A core that was too slow gets two more chances with the next requests.
+		const tried = (tries.get(session) ?? 0) + 1;
+		tries.set(session, tried);
+		if (found !== undefined || tried >= 3) offered.add(session);
 		if (!found?.entries.length) return;
 		const head = "Notes the user asked OMS to keep, from earlier sessions. The code, config and the user's words now win; oms_memory recalls more or corrects one.";
 		return { message: { customType: OFFER, content: `${head}\n${found.text}`, display: false } };
