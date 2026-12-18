@@ -6,7 +6,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
-import type { HudMode } from "./hud.ts";
+import type { HudSettings } from "./hud.ts";
 import { type MainPolicy, type Methods, type Notice, type Paid, PROTOCOL_VERSION } from "./protocol.ts";
 
 const MAX_BUFFER = 32 * 1024 * 1024;
@@ -43,7 +43,7 @@ interface Connection {
 	pending: Map<number, Pending>;
 	ended: Promise<void>;
 	policy: MainPolicy;
-	hud: HudMode;
+	hud: HudSettings;
 	bash: boolean;
 	/** Minutes a yes to every paid run on an account holds; 0 is the whole session. */
 	approval: number;
@@ -51,6 +51,7 @@ interface Connection {
 
 /** What applies while no core has answered. */
 const STRICT: MainPolicy = { subscription_only: true, metered_allowed: false, allow_main_providers: [] };
+const HUD: HudSettings = { mode: "auto", height: "auto", mouse: true };
 
 export interface CoreOptions {
 	command?: string;
@@ -109,7 +110,7 @@ export class Core {
 	problem: string | undefined;
 	policy = (): Promise<MainPolicy> => this.setting("policy", STRICT);
 	/** How the user wants the HUD. */
-	hud = (): Promise<HudMode> => this.setting("hud", "auto");
+	hud = (): Promise<HudSettings> => this.setting("hud", HUD);
 	/** Whether Pi's `bash` may be extended. Not while that is unknown. */
 	bash = (): Promise<boolean> => this.setting("bash", false);
 	approval = (): Promise<number> => this.setting("approval", 0);
@@ -185,7 +186,7 @@ export class Core {
 		);
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
-		const connection: Connection = { child, pending, ended, policy: STRICT, hud: "auto", bash: false, approval: 0 };
+		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, bash: false, approval: 0 };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
 			client: "oms-v2-pi",
@@ -198,11 +199,13 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered, hud, bash, protocol_version, paid_approval_minutes, revision } = reply as {
+			const { main_policy, recovered, hud, hud_height, hud_mouse, bash, protocol_version, paid_approval_minutes, revision } = reply as {
 				main_policy?: MainPolicy;
 				paid_approval_minutes?: number;
 				recovered?: number;
-				hud?: HudMode;
+				hud?: HudSettings["mode"];
+				hud_height?: HudSettings["height"];
+				hud_mouse?: boolean;
 				bash?: boolean;
 				protocol_version?: number;
 				revision?: string;
@@ -213,7 +216,7 @@ export class Core {
 				this.skew(`OMS: this Pi has the extension of ${ours} and a core of ${revision ?? "an earlier version"}. Type /reload to use what is installed.`);
 			}
 			connection.policy = main_policy ?? STRICT;
-			connection.hud = hud ?? "auto";
+			connection.hud = { mode: hud ?? HUD.mode, height: hud_height ?? HUD.height, mouse: hud_mouse ?? HUD.mouse };
 			connection.bash = bash ?? false;
 			connection.approval = paid_approval_minutes ?? 0;
 			this.problem = undefined;

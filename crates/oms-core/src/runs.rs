@@ -107,6 +107,14 @@ struct Pending {
 }
 
 impl Writer {
+    /// A new run's writer, with its first entries in line before anything else
+    /// can queue: made in the same lock as the run joins the live ones.
+    fn opened(run: &RunRecord) -> Arc<Self> {
+        let writer = Arc::new(Self::default());
+        writer.queue(happened(None, run, false), run, true);
+        writer
+    }
+
     /// `lasting` asks for a synced record even when nothing in `what` does.
     fn queue(&self, what: Vec<Happened>, run: &RunRecord, lasting: bool) {
         let mut pending = lock(&self.pending);
@@ -781,7 +789,7 @@ impl Manager {
                     standing: req.standing.and(req.paid.clone()),
                     withdrawn: None,
                     logged: None,
-                    writer: Arc::default(),
+                    writer: Writer::opened(&run),
                 },
             );
             run
@@ -836,7 +844,21 @@ impl Manager {
             })
         };
         match writer {
-            Some(writer) => run.seq = self.flush(&run.id, &writer).0,
+            // Waiters read the store: it says how the run ended before they wake,
+            // and its live copy says so meanwhile.
+            Some(writer) => {
+                let mut pause = Duration::from_secs(1);
+                loop {
+                    let (seq, written) = self.flush(&run.id, &writer);
+                    run.seq = seq;
+                    if written.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(Duration::from_secs(30));
+                    writer.queue(Vec::new(), &run, true);
+                }
+            }
             None => {
                 let _ = self.store.save(&run);
             }
@@ -953,43 +975,52 @@ impl Manager {
             record,
             lasting,
         } = std::mem::take(&mut *lock(&writer.pending));
-        let mut saved = Ok(());
+        let mut written = Ok(());
         if let Some(mut run) = record {
-            // Then the record claims no entry that is not there.
-            if let Err(e) = self.store.log(id, &mut seq, what) {
-                eprintln!("oms-v2: cannot log run {id}: {e}");
+            // Once more at once: a status must not go missing for a passing error.
+            let mut logged = self.store.log(id, &mut seq, what.clone());
+            if logged.is_err() {
+                logged = self.store.log(id, &mut seq, what.clone());
             }
+            if let Err(e) = logged {
+                eprintln!("oms-v2: cannot log run {id}: {e}");
+                // In line again for the next write, before what came since; activity
+                // is a hint and goes.
+                let kept = what
+                    .into_iter()
+                    .filter(|w| !matches!(w, Happened::Activity { .. }));
+                let mut pending = lock(&writer.pending);
+                pending.what.splice(0..0, kept);
+                pending.lasting = true;
+                pending.record.get_or_insert_with(|| run.clone());
+                written = Err(e);
+            }
+            // Then the record claims no entry that is not there.
             run.seq = *seq;
-            saved = if lasting {
+            let saved = if lasting {
                 self.store.save(&run)
             } else {
                 self.store.save_unsynced(&run)
             };
-            if let Err(e) = &saved {
+            if let Err(e) = saved {
                 eprintln!("oms-v2: cannot save run {id}: {e}");
+                written = written.and(Err(e));
             }
         }
         let seq = *seq;
         if let Some(live) = lock(&self.live).get_mut(id) {
             live.run.seq = live.run.seq.max(seq);
         }
-        (seq, saved)
+        (seq, written)
     }
 
-    /// The first entry of a new run's log, and its first record.
+    /// Writes a new run's first entries and record, queued when it became live;
+    /// it does not start without them.
     fn open_log(&self, run: &mut RunRecord) -> Result<()> {
         let writer = lock(&self.live).get(&run.id).map(|l| l.writer.clone());
-        let writer = writer.unwrap_or_default();
-        let mut seq = lock(&writer.io);
-        self.store
-            .log(&run.id, &mut seq, happened(None, run, false))?;
-        run.seq = *seq;
-        self.store.save(run)?;
-        drop(seq);
-        if let Some(live) = lock(&self.live).get_mut(&run.id) {
-            live.run.seq = live.run.seq.max(run.seq);
-        }
-        Ok(())
+        let (seq, written) = self.flush(&run.id, &writer.unwrap_or_default());
+        run.seq = seq;
+        written
     }
 
     /// Logs what happened to a run that is not live, as one being recovered, and
@@ -1400,8 +1431,10 @@ impl Manager {
                 "\n\nFiles that Git ignores, such as installed dependencies and build output, are \
                  not in your copy.",
             );
-            // A CLI's sandbox may leave the temporary directory writable.
-            if !repo.starts_with(std::env::temp_dir()) && !repo.starts_with("/tmp") {
+            // A CLI's sandbox may leave the temporary directory writable. Pi's
+            // tools see only the copy, since files left out of it can be secrets.
+            let shown = call.login.kind != Kind::Pi;
+            if shown && !repo.starts_with(std::env::temp_dir()) && !repo.starts_with("/tmp") {
                 let at = repo.display();
                 prompt.push_str(&format!(
                     " The original is {at}; read it there, never change it."
@@ -1421,6 +1454,12 @@ impl Manager {
             );
             prompt.push_str(&files.map_or(".".into(), |list| format!("; these exist:\n{list}")));
         }
+        let sandbox = call
+            .cached
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.sandbox.clone());
         let command = call.login.kind.command(&Job {
             program: call.program,
             prompt: &prompt,
@@ -1429,10 +1468,15 @@ impl Manager {
             mode,
             resume: call.resume,
             cfg: &self.cfg,
+            paths: &self.paths,
+            cwd: &cwd,
+            copy: checkout.as_ref().map(|copy| copy.path.as_path()),
+            sandbox: sandbox.as_deref(),
         });
         let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
         env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
         env.push((process::RUN_ENV.into(), call.id.into()));
+        env.extend(command.env);
         let limit = call
             .req
             .timeout_secs
@@ -1557,21 +1601,40 @@ impl Manager {
         // What a verifier writes is a by-product, but work must not vanish.
         if run.action == Action::Verify || change.left_out.is_empty() {
             // A core that dies while it removes the copy leaves half of it.
-            let (files, patch) = (run.changed_files.clone(), run.patch.clone());
-            let found = self.update(&run.id, |live| {
-                (live.changed_files, live.patch) = (files, patch)
-            });
-            match found {
-                Some(_) => self.save_live(&run.id)?,
-                None => self.store.save(run)?,
-            }
-            self.store.collected(&run.id)?;
+            self.collected(run)?;
             copy.remove().await;
-        } else {
-            run.left_out = change.left_out;
-            run.kept = Some(copy.path.display().to_string());
+            return Ok(());
+        }
+        // The rest goes beside the patch, and the copy goes: a repository the
+        // worker made there would run its settings on the user's `git status`.
+        // A core that dies meanwhile finds the copy with the rest and collects again.
+        let shelf = self.store.dir(&run.id).join("left-out");
+        run.left_out = change.left_out;
+        let path = copy.path.clone();
+        match copy.shelve(&run.left_out, &shelf).await {
+            Ok(()) => {
+                run.kept = Some(shelf.display().to_string());
+                self.collected(run)?;
+            }
+            Err(_) => run.kept = Some(path.display().to_string()),
         }
         Ok(())
+    }
+
+    /// Saves what was taken from a run's copy, through the live copy while there
+    /// is one, then notes that nothing more is to be taken from it.
+    fn collected(&self, run: &RunRecord) -> Result<()> {
+        let found = self.update(&run.id, |live| {
+            live.changed_files = run.changed_files.clone();
+            live.patch = run.patch.clone();
+            live.left_out = run.left_out.clone();
+            live.kept = run.kept.clone();
+        });
+        match found {
+            Some(_) => self.save_live(&run.id)?,
+            None => self.store.save(run)?,
+        }
+        self.store.collected(&run.id)
     }
 
     /// Only a look that may start a turn (`turn`) is kept for `record_turn`;

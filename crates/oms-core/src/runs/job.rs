@@ -77,7 +77,7 @@ impl Manager {
                     standing: None,
                     withdrawn: None,
                     logged: None,
-                    writer: Default::default(),
+                    writer: Writer::opened(&run),
                 },
             );
             run
