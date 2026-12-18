@@ -234,6 +234,9 @@ struct Recall {
     query: Option<String>,
     #[serde(default)]
     obsolete: bool,
+    /// Words whose notes come first, all others after them: an older core ignores it
+    /// and offers the closest, as before.
+    prefer: Option<String>,
     limit: Option<usize>,
 }
 
@@ -690,8 +693,10 @@ impl Server {
                 let p: Recall = parse(params)?;
                 let place = memory::Place::of(Path::new(&p.cwd)).await;
                 let store = manager.store.clone();
-                let query = p.query.clone();
-                let work = move || memory::recall(&store, &place, query.as_deref(), p.obsolete);
+                let fill = p.prefer.is_some();
+                let query = p.prefer.or(p.query);
+                let work =
+                    move || memory::recall(&store, &place, query.as_deref(), p.obsolete, fill);
                 let mut found = blocking(work).await?;
                 let most = p.limit.unwrap_or(200);
                 let text = memory::lines(&found, most, NOTES);
@@ -705,8 +710,17 @@ impl Server {
                 let note: memory::Save = parse(params)?;
                 let place = memory::Place::of(Path::new(&cwd)).await;
                 let store = manager.store.clone();
-                let (entry, known) = blocking(move || memory::save(&store, &place, note)).await?;
-                json!({"entry": entry, "known": known})
+                let work = move || {
+                    let (entry, known) = memory::save(&store, &place, note)?;
+                    // Only a hint: a note that was kept is never reported as failed.
+                    let similar = match known {
+                        true => vec![],
+                        false => memory::similar(&store, &place, &entry).unwrap_or_default(),
+                    };
+                    Ok((entry, known, similar))
+                };
+                let (entry, known, similar) = blocking(work).await?;
+                json!({"entry": entry, "known": known, "similar": similar})
             }
             "memory.forget" => {
                 let p: Forget = parse(params)?;
