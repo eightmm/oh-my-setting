@@ -23,11 +23,12 @@ claim() {
 	(umask 077 && mkdir "$run") 2>/dev/null
 }
 
-# A copy may take another run only as OMS made it: no file differs from the commit
-# or is new, also none that Git ignores, and every run that used it has ended.
+# A copy may take another run when every run that used it has ended and no file
+# differs from the commit or is new. What Git ignores, such as build caches, stays
+# for the next run, as in any checkout.
 free() {
 	[ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] && ! busy "$1" &&
-		[ -z "$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain --ignored 2>&1)" ]
+		[ -z "$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain 2>&1)" ]
 }
 # The runs that name this copy, of every project: a run with --in may name one too.
 # One that cannot be read counts as one of them.
@@ -307,7 +308,7 @@ how() {
 # speaks against it now: OMS made it, no file differs from its commit or is new, and
 # every run that used it has ended and was read on the workstation (DONE).
 copy() {
-	local t=$1 name=${1##*/} own=0 head=- changed=? size=- made=0 one state why= words phys
+	local t=$1 name=${1##*/} own=0 head=- changed=? ignored=? size=- made=0 one state why= words phys
 	phys=$(cd "$t" 2>/dev/null && pwd -P) || phys=$t
 	if [ -d "$t" ] && [ ! -L "$t" ] && [[ $name =~ ^[0-9a-f]{12}(-[0-9]+)?$ ]] &&
 		printf '%s\n' "$listed" | grep -qFx -e "$t" -e "$phys"; then
@@ -315,14 +316,16 @@ copy() {
 		head=$(git -C "$t" rev-parse HEAD 2>/dev/null) || head=-
 		made=$(stat -c %Y "$t/.git" 2>/dev/null) || made=0
 		# Ignored files too: results and checkpoints often are.
-		words=$(GIT_OPTIONAL_LOCKS=0 timeout 60 git -C "$t" status --porcelain --ignored 2>/dev/null) &&
-			changed=$(printf '%s' "$words" | grep -c '')
+		words=$(GIT_OPTIONAL_LOCKS=0 timeout 60 git -C "$t" status --porcelain --ignored 2>/dev/null) && {
+			changed=$(printf '%s' "$words" | grep -vc '^!! ')
+			ignored=$(printf '%s' "$words" | grep -c '^!! ')
+		}
 		[ -z "$SIZE" ] || {
 			size=$(timeout 60 du -sk -- "$t" 2>/dev/null | cut -f1)
 			size=${size:-?}
 		}
 	fi
-	say copy "$place" "$name" "$own" "$head" "$made" "$changed" "$size" "$t"
+	say copy "$place" "$name" "$own" "$head" "$made" "$changed" "$ignored" "$size" "$t"
 	[ $own = 1 ] || return 0
 	while IFS= read -r one; do
 		state=$(how "${one%/tree}")
@@ -332,7 +335,7 @@ copy() {
 	done < <(users "$t")
 	[ -n "$REMOVE" ] || return 0
 	[ "${head:0:12}" = "${name:0:12}" ] || why="its checkout is at another commit"
-	[ "$changed" = 0 ] || why="files there differ from its commit or are new"
+	[ "$changed" = 0 ] && [ "$ignored" = 0 ] || why="files there differ from its commit or are new"
 	why=${why:-$nolock}
 	if [ -z "$why" ] && words=$(git -C "$home/repo.git" worktree remove "$t" 2>&1); then
 		say removed "$place" "$name"

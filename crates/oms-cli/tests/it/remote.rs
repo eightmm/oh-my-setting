@@ -849,6 +849,18 @@ fn only_copies_that_hold_nothing_of_value_go_and_only_when_asked() {
             .all(|id| !there(used_by(&gone, id)))
     );
     assert_eq!(gone.iter().filter(|c| there(c)).count(), 3);
+
+    // What Git ignores, such as a build cache, stays for the next run of that code.
+    fs::write(rig.repo.join(".gitignore"), "cache/\n").unwrap();
+    let cached = |script: &str| id(&rig.cli(&["on", "lab", "--", script]));
+    let first = cached("mkdir -p cache; echo 1 >> cache/x");
+    let second = cached("cat cache/x");
+    let seen = copies(&rig, &["cleanup", "--size"]);
+    let copy = used_by(&seen, &first);
+    assert_eq!(copy, used_by(&seen, &second));
+    assert_eq!((&copy["differs"], &copy["ignored"]), (&json!(0), &json!(1)));
+    assert_eq!(copy["keep"], "only ignored files (caches or results)");
+    assert!(copy["size_kb"].as_u64().is_some(), "{copy}");
 }
 
 #[test]

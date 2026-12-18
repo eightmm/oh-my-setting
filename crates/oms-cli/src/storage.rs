@@ -101,6 +101,14 @@ fn shown(copy: &Copy, now: i64) {
         Some(0) => "files as in the commit".into(),
         Some(n) => format!("{} or new", count(n, "file differs", "files differ")),
     });
+    facts.extend(copy.ignored.filter(|n| *n > 0).map(|n| {
+        let what = count(
+            n,
+            "ignored file or directory",
+            "ignored files or directories",
+        );
+        format!("{what} (caches or results)")
+    }));
     facts.extend(copy.size_kb.map(mb));
     say!("    {}", facts.join(", "));
     for run in &copy.runs {

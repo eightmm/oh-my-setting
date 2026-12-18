@@ -52,9 +52,11 @@ pub struct Copy {
     pub commit: Option<String>,
     pub created: Option<i64>,
     pub last_used: Option<i64>,
-    /// Files that differ from the commit or are not in it, ignored ones too; none
-    /// when nobody could tell.
+    /// Files that differ from the commit or are not in it, without those Git
+    /// ignores; none when nobody could tell.
     pub differs: Option<usize>,
+    /// Files and directories Git ignores: caches, or results written there.
+    pub ignored: Option<usize>,
     pub size_kb: Option<u64>,
     pub runs: Vec<Use>,
     /// Why it stays; none when it may go.
@@ -218,15 +220,17 @@ async fn one(
     }
 }
 
-/// `place name own head made changed size path`, the path last as it may hold spaces.
+/// `place name own head made changed ignored size path`, the path last as it may
+/// hold spaces.
 fn copy(rest: &str) -> Option<Copy> {
-    let mut w = rest.splitn(8, ' ');
+    let mut w = rest.splitn(9, ' ');
     let place = w.next()?.to_string();
     let name = w.next()?.to_string();
     let own = w.next()? == "1";
     let head = w.next()?;
     let made: i64 = w.next()?.parse().unwrap_or(0);
     let differs = w.next()?.parse().ok();
+    let ignored = w.next()?.parse().ok();
     let size_kb = w.next()?.parse().ok();
     let path = w.next()?.to_string();
     // The place is the project's name and a number for where it came from.
@@ -243,6 +247,7 @@ fn copy(rest: &str) -> Option<Copy> {
         created: made,
         last_used: made,
         differs: differs.filter(|_| own),
+        ignored: ignored.filter(|_| own),
         size_kb,
         runs: Vec::new(),
         keep: None,
@@ -291,10 +296,12 @@ fn keep(copy: &Copy) -> Option<String> {
     if !copy.commit.as_deref().is_some_and(|c| c.starts_with(short)) {
         return Some("its checkout is at another commit".into());
     }
-    match copy.differs {
+    match copy.differs.zip(copy.ignored) {
         None => return Some("nobody could tell whether its files differ from its commit".into()),
-        Some(0) => {}
-        Some(n) => {
+        Some((0, 0)) => {}
+        // Its size is beside it, for the user to decide.
+        Some((0, _)) => return Some("only ignored files (caches or results)".into()),
+        Some((n, _)) => {
             let files = if n == 1 {
                 "file differs"
             } else {

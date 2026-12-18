@@ -66,9 +66,12 @@ Submodules arrive empty and Git LFS files as pointers. The code goes over SSH to
 never through a hosting service.
 
 Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
-not finished with, or that holds any file not in its commit, ignored ones too, is never given to
-another run. A copy of the same commit as it came is used again, and the code is sent only once;
-Git's objects are shared by all copies of a project, the files of each copy are not. Before a new
+not finished with, or that holds a changed file or a new one Git does not ignore, is never given to
+another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
+`target/` or `__pycache__`, so builds go on where they stopped; the code is sent only once, and
+Git's objects are shared by all copies of a project, the files of each copy are not. As in any
+checkout, a later run of the same commit may overwrite results that the project writes to an
+ignored directory: keep those in `$OMS_SCRATCH` or in a directory named after `$OMS_RUN`. Before a new
 copy is begun, OMS checks that the disk there has room for it.
 
 Nothing there is ever deleted by itself, since your results may lie beside the code:
@@ -80,7 +83,8 @@ oms-v2 cleanup --yes                                    # removes those, and say
 ```
 
 A copy may go only if OMS made it, its files are exactly those of its commit, and every run that
-used it has ended and its output was read here (`on` or `attach` to its end). A run still running
+used it has ended and its output was read here (`on` or `attach` to its end). One that holds only
+ignored files is kept and shown as such, with its size under `--size`, for you to decide. A run still running
 or waiting, one whose state nobody can tell, a run started from another computer, results,
 checkpoints, edits, whatever OMS did not make there, your own directories and a machine that
 cannot be reached are always kept. The machine checks all of it again when it removes a copy,
