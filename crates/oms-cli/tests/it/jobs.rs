@@ -120,14 +120,23 @@ fn a_job_can_record_the_git_tree_at_both_ends() {
     assert_eq!(compare(&mut c, &same_run), "matches_snapshot");
     let same = &same_run["workspace_observation"];
     assert!(same["before"]["tree"].is_string());
-    assert_eq!(same["before"], same["after"]);
+    // Only the start says whether the commit is all there is.
+    let files = |point: &Value| {
+        (
+            point["tree"].clone(),
+            point["omitted"].clone(),
+            point["head"].clone(),
+        )
+    };
+    assert_eq!(files(&same["before"]), files(&same["after"]));
+    assert!(same["after"].get("clean").is_none(), "{same}");
 
     let changed_run = check(&mut c, "printf 'changed\\n' > tracked.txt");
     assert_eq!(changed_run["exit_code"], 0);
     assert_eq!(compare(&mut c, &changed_run), "changed_during");
     assert_eq!(compare(&mut c, &same_run), "changed_since");
     let changed = &changed_run["workspace_observation"];
-    assert_eq!(changed["before"], same["after"]);
+    assert_eq!(files(&changed["before"]), files(&same["after"]));
     assert!(changed["after"]["tree"].is_string());
     assert_ne!(changed["before"]["tree"], changed["after"]["tree"]);
 
