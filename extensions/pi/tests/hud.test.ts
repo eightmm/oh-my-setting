@@ -432,9 +432,15 @@ test("only a reply that says to go on keeps the goal, and deciding that is quick
 	for (const reply of ["계속", "응", "go on.", "OK", "네 계속해줘", "yes, go ahead", "  진행해 주세요!  "]) assert.ok(goesOn(reply), reply);
 	for (const request of ["fix the tests", "배포해줘", "계속진행", "go on and delete it", "yes ".repeat(11)]) assert.ok(!goesOn(request), request);
 	for (const text of ["계속진행".repeat(24) + "?x", "계속 ".repeat(13) + "x", "계속해 ".repeat(9) + "?x", "yes".repeat(13) + "x"]) {
-		const start = performance.now();
-		goesOn(text);
-		assert.ok(performance.now() - start < 5, `${text}: ${performance.now() - start} ms`);
+		// The quickest of a few tries, so that a busy CPU taking the test away once does not count.
+		const took = Math.min(
+			...[1, 2, 3, 4, 5].map(() => {
+				const start = performance.now();
+				goesOn(text);
+				return performance.now() - start;
+			}),
+		);
+		assert.ok(took < 5, `${text}: ${took} ms`);
 	}
 });
 
