@@ -247,10 +247,10 @@ run("a core of another revision is told once and goes on; one of another protoco
 
 	told.length = 0;
 	const newer = join(r.home, "newer");
-	const refusal = "OMS was updated: run /reload in Pi (protocol 3 is not supported, this core speaks 4)";
+	const refusal = "OMS was updated: run /reload in Pi (protocol 4 is not supported, this core speaks 5)";
 	writeFileSync(newer, `#!/bin/sh\nread -r hello\nid=\${hello#*'"id":'}\necho '{"jsonrpc":"2.0","id":'"\${id%%,*}"',"error":{"code":-32000,"message":"${refusal}"}}'\n`, { mode: 0o755 });
 	const ahead = new Core({ ...options, command: newer });
-	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 3 is not supported/);
+	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 4 is not supported/);
 	assert.deepEqual(told, [refusal]);
 });
 
