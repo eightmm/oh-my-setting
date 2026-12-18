@@ -396,6 +396,7 @@ fn every_reviewer_is_given_the_same_change_without_its_secrets_and_stays_read_on
 fn read_only_and_write_runs_get_the_matching_restrictions() {
     let rig = Rig::new();
     rig.put(WORKER, "");
+    rig.put(".ssh/known_hosts", "");
     let mut c = rig.serve();
     for provider in ["codex", "claude", "agy", "pi"] {
         // Pi has no model of its own to fall back on.
@@ -460,11 +461,13 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         ],
     );
     let env = rig.read("env.pi");
+    let ssh = format!("--tmpfs\",\"{}/.ssh\"", rig.home.display());
     for part in [
         "OMS_V2_COPY=",
         "OMS_V2_SANDBOX=[",
         "--unshare-net",
         "--ro-bind\",\"/\",\"/\"",
+        &ssh,
     ] {
         assert!(env.contains(part), "{part}: {env}");
     }

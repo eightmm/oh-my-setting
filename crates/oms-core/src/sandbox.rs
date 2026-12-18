@@ -1,7 +1,8 @@
 //! An OS boundary for the commands of a worker whose CLI brings none: bwrap, on
-//! Linux. Everything stays readable; the copy is writable but not its link to
-//! the repository, /tmp is private, and there is no network, as in Claude's
-//! sandbox with no domain allowed.
+//! Linux. It mirrors Claude's sandbox with no domain allowed and Codex's
+//! workspace-write: no network, the copy writable but not its link to the
+//! repository, a private /tmp, and the rest readable except the credentials
+//! Claude hides by default.
 use crate::process::{self, Spec};
 use std::{
     ffi::OsString,
@@ -9,8 +10,18 @@ use std::{
     time::Duration,
 };
 
+/// Folders of the home directory that Claude's sandbox hides by default.
+const HIDDEN: &[&str] = &[".ssh", ".aws", ".config/gcloud", ".azure", ".gnupg"];
+
+/// The home directory the worker gets.
+pub fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute())
+}
+
 /// The command that runs a program inside the boundary for `copy`, up to its `--`.
-pub fn wrap(bwrap: &Path, copy: &Path) -> Vec<String> {
+pub fn wrap(bwrap: &Path, copy: &Path, home: Option<&Path>) -> Vec<String> {
     let at = |path: &Path| path.display().to_string();
     let mut args = vec![at(bwrap)];
     let mut add = |words: &[&str]| args.extend(words.iter().map(|w| w.to_string()));
@@ -20,6 +31,13 @@ pub fn wrap(bwrap: &Path, copy: &Path) -> Vec<String> {
     let link = copy.join(".git");
     if link.exists() {
         add(&["--ro-bind", &at(&link), &at(&link)]);
+    }
+    // An empty folder over each; one that does not exist cannot be read anyway.
+    for name in HIDDEN {
+        let dir = home.map(|home| home.join(name));
+        if let Some(dir) = dir.filter(|dir| dir.is_dir()) {
+            add(&["--tmpfs", &at(&dir)]);
+        }
     }
     add(&[
         "--unshare-net",
@@ -42,7 +60,7 @@ pub async fn check(scratch: &Path) -> Result<PathBuf, String> {
     let dir = scratch.join(format!("sandbox-check-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).map_err(|e| format!("sandbox check: {e}"))?;
-    let mut args = wrap(&bwrap, &dir);
+    let mut args = wrap(&bwrap, &dir, home().as_deref());
     let program = PathBuf::from(args.remove(0));
     args.extend(["/bin/sh", "-c", "echo ok >\"$0/made\""].map(String::from));
     args.push(dir.display().to_string());
@@ -79,14 +97,19 @@ mod tests {
 
     /// The boundary itself, where bwrap works on this host.
     #[tokio::test]
-    async fn only_the_copy_is_writable_and_there_is_no_network() {
+    async fn only_the_copy_is_writable_and_there_is_no_network_nor_credentials() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target")
             .join(format!("sandbox-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
-        let (copy, outside) = (base.join("copy"), base.join("outside"));
+        let (copy, outside, home) = (base.join("copy"), base.join("outside"), base.join("home"));
         std::fs::create_dir_all(&copy).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(home.join(".config/gcloud")).unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::write(home.join(".ssh/id_test"), "private\n").unwrap();
+        std::fs::write(home.join(".config/gcloud/token"), "private\n").unwrap();
+        std::fs::write(home.join("notes"), "public\n").unwrap();
         let bwrap = match check(&base).await {
             Ok(bwrap) => bwrap,
             Err(why) => {
@@ -99,14 +122,21 @@ mod tests {
             echo out >"$1/out" 2>/dev/null && echo wrote-outside
             echo x >>"$0/.git" 2>/dev/null && echo wrote-link
             echo tmp >/tmp/t && cat /tmp/t
-            grep -c : /proc/net/dev"#;
-        let mut args = wrap(&bwrap, &copy);
+            grep -c : /proc/net/dev
+            cat "$2/notes" "$2/.ssh/id_test" "$2/.config/gcloud/token" 2>/dev/null"#;
+        let mut args = wrap(&bwrap, &copy, Some(&home));
         let program = args.remove(0);
+        // This checkout can lie under /tmp, which the boundary replaces: the
+        // test folder is shown as one elsewhere would be, read-only.
+        let tmp = args.iter().position(|a| a == "/tmp").unwrap() + 1;
+        let shown = base.display().to_string();
+        args.splice(tmp..tmp, ["--ro-bind".into(), shown.clone(), shown]);
         let out = std::process::Command::new(program)
             .args(args)
             .args(["/bin/sh", "-c", script])
             .arg(&copy)
             .arg(&outside)
+            .arg(&home)
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
@@ -120,8 +150,9 @@ mod tests {
             std::fs::read_to_string(copy.join(".git")).unwrap(),
             "gitdir: elsewhere\n"
         );
-        // A private /tmp, and only the loopback device.
-        assert_eq!(text.lines().collect::<Vec<_>>(), ["tmp", "1"], "{text}");
+        // A private /tmp, only the loopback device, and no credentials.
+        let lines = text.lines().collect::<Vec<_>>();
+        assert_eq!(lines, ["tmp", "1", "public"], "{text}");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

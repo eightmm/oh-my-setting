@@ -39,10 +39,13 @@ options stay, and the Pi you use never loads that file. Its tools are
 load it has no tool that writes. `edit_file` and `write_file` refuse a target
 whose real path, links resolved and for a new file through its nearest existing
 parent, is outside the copy or in its `.git`. `shell` runs each command under
-bwrap: everything readable, only the copy writable and its `.git` not, a private
-`/tmp` and no network, as Claude's sandbox with no domain allowed. Pi itself
-stays outside, as Claude does: its logins and token refreshes write to
-`~/.pi/agent`, which no command may change. The probe starts bwrap once. Where
+bwrap, which mirrors Claude's sandbox with no domain allowed and Codex's
+`workspace-write`: no network, only the copy writable and its `.git` not, a
+private `/tmp` as `TMPDIR`, and everything else readable except `~/.ssh`,
+`~/.aws`, `~/.config/gcloud`, `~/.azure` and `~/.gnupg`, which Claude hides by
+default. Pi itself and its read tools stay outside, as in a read-only run and
+as Claude does: its logins and token refreshes write to `~/.pi/agent`, which no
+command may change. The probe starts bwrap once. Where
 that fails (not installed, macOS, user namespaces refused, as by AppArmor on
 newer Ubuntu or on many clusters) Pi stays read-only, and a write run is refused
 with the reason.
