@@ -5,11 +5,13 @@ import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { describe, inspect } from "./main.ts";
-import { type GitState, type Hosted, isLive, type Reading, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
+import { type Candidate, type GitState, type Hosted, isLive, type Reading, type Machine, type Provider, type Run, type RunRequest, type Work } from "./protocol.ts";
 import { lives, OLD, silent, span } from "./view.ts";
 
 export interface StatusHost {
 	core: Pick<Core, "call">;
+	/** What every run request of this session carries. */
+	base(ctx: ExtensionContext): Pick<RunRequest, "cwd" | "accounts" | "main_provider">;
 	/** The session that gets a run's result; a handoff passes runs on. */
 	owner(run: Run): string | null;
 	/** The user's yes to pay for every run on an account. */
@@ -335,6 +337,27 @@ export const later = (machines: boolean): string =>
 		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
 	}.`;
 
+/** Providers and their models, then who a read-only ask and a write delegate would go to now, and why; no model is asked. */
+async function models(host: StatusHost, ctx: ExtensionContext): Promise<string> {
+	const route = (mode: "read_only" | "write") =>
+		host.core
+			.call("route.resolve", { ...host.base(ctx), action: mode === "write" ? "delegate" : "ask", task: "", mode })
+			.then(({ candidates }) => candidates, (e: Error) => e.message);
+	const [{ providers }, read, write] = await Promise.all([host.core.call("providers.list", {}), route("read_only"), route("write")]);
+	const out = providers.map((p) => `${format.provider(p)}\n${format.models(p)}`);
+	const capped = (lines: string[], most = 20) => (lines.length > most ? [...lines.slice(0, most), `+${lines.length - most} more`] : lines).map((l) => `  ${l}`);
+	out.push("Routing now, a dry run:", "read-only asks:");
+	if (typeof read === "string") out.push(`  ${read}`);
+	else out.push(...capped(format.why(read)));
+	const same = (c: Candidate) => typeof read !== "string" && read.some((r) => r.provider === c.provider && r.outcome === c.outcome && r.model === c.model);
+	if (typeof write === "string") out.push(`write delegates: ${write}`);
+	else {
+		const changed = write.filter((c) => !same(c));
+		out.push(changed.length ? "write delegates, where they differ:" : "write delegates: the same.", ...capped(format.why(changed)));
+	}
+	return out.join("\n");
+}
+
 export function status(pi: ExtensionAPI, host: StatusHost) {
 	const abouts = ["work", "recap", "models", "context"] as const;
 	const status = defineTool({
@@ -363,7 +386,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 					: about === "recap"
 						? await recap(host, ctx)
 					: about === "models"
-						? (await host.core.call("providers.list", {})).providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n")
+						? await models(host, ctx)
 						: await work(host, ctx);
 			return { content: [{ type: "text", text }], details: { about: about ?? "work" } };
 		},

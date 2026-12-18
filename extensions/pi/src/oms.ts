@@ -565,7 +565,7 @@ export default function oms(pi: ExtensionAPI): void {
 		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
 	}
 
-	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent });
+	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base });
 
 	async function result(id: string, { transcript, offset, verdict, check_workspace }: { transcript?: boolean; offset?: number; verdict?: Verdict; check_workspace?: boolean }) {
 		if (verdict) await core.call("agent.verdict", { id, verdict });

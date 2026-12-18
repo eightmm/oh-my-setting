@@ -661,6 +661,18 @@ fn a_key_is_paid_for_only_when_its_account_is_named() {
     let auto = c.finish("x", json!({}));
     assert_eq!(auto["provider"], "codex");
     assert!(auto["route"].to_string().contains("only when it is named"));
+    // Why each login ran or not is on the record, logins outside `order` too.
+    let why = |id: &str| {
+        let all = auto["candidates"].as_array().unwrap().iter();
+        all.clone().find(|c| c["provider"] == id).unwrap().clone()
+    };
+    assert_eq!(why("codex")["outcome"], "chosen", "{auto}");
+    assert_eq!(why("claude-api")["kind"], "billing_blocked");
+    let paid = "codex-api is a paid account, which runs only when it is named";
+    assert_eq!(why("codex-api")["reasons"], json!([paid]));
+    let unlisted = "claude is not in `order`, so it runs only when named";
+    assert_eq!(why("claude")["reasons"], json!([unlisted]));
+    assert!(!auto["route"].to_string().contains("not in `order`"));
     // So does a switch, which would make every later request a paid one.
     for (extra, said) in [
         (

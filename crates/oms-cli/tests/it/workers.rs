@@ -65,7 +65,7 @@ fn every_method_and_notification_keeps_its_contract() {
     assert!(refused["message"].as_str().unwrap().contains("credential"));
     let note = json!({"cwd": cwd, "id": note["entry"]["id"]});
     let task = json!({"action": "ask", "task": "check", "cwd": cwd, "session": "s1"});
-    let started = c.call("agent.run", task).unwrap();
+    let started = c.call("agent.run", task.clone()).unwrap();
     assert_eq!(keys(&started), names(&contract["methods"]["agent.run"]));
     assert_eq!(keys(&started["run"]), names(&contract["run"]));
     let id = json!({"id": started["run"]["id"]});
@@ -110,6 +110,7 @@ fn every_method_and_notification_keeps_its_contract() {
             json!({"protocol_version": 5, "client": "test"}),
         ),
         ("providers.list", json!({})),
+        ("route.resolve", task),
         ("agent.wait", id.clone()),
         ("agent.list", json!({"session": "s1"})),
         ("agent.get", id.clone()),

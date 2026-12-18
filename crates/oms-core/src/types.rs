@@ -406,6 +406,9 @@ pub struct RunRecord {
     pub error: Option<Failure>,
     pub usage: Option<Usage>,
     pub route: Vec<String>,
+    /// Every login routing looked at, and why it ran, waited or did not.
+    #[serde(default)]
+    pub candidates: Vec<crate::routing::Candidate>,
     pub attempts: Vec<Attempt>,
     pub provider_session: Option<String>,
     pub verdict: Option<Verdict>,
@@ -533,6 +536,16 @@ pub enum Happened {
 #[cfg(test)]
 mod tests {
     use super::RunStatus::{self, *};
+
+    #[test]
+    fn a_record_written_before_candidates_existed_still_loads() {
+        let old = r#"{"id":"r1","action":"ask","mode":"read_only","task":"t","cwd":"/w",
+            "status":"succeeded","created_at":1,"summary":"","findings":[],"evidence":[],
+            "changed_files":[],"route":["chosen"],"attempts":[]}"#;
+        let run: super::RunRecord = serde_json::from_str(old).unwrap();
+        assert!(run.candidates.is_empty());
+        assert_eq!(run.route, ["chosen"]);
+    }
 
     #[test]
     fn every_transition_is_decided_in_one_table() {

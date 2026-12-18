@@ -1,13 +1,23 @@
 // Plain text for the model, the footer and non-TUI modes.
 import { randomBytes } from "node:crypto";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { type GroupReport, isLive, type Methods, type Provider, type Run, type TaskEvent } from "./protocol.ts";
+import { type Candidate, type GroupReport, isLive, type Methods, type Provider, type Run, type TaskEvent } from "./protocol.ts";
 
 /** Worker text is untrusted: no escape sequence of it may reach the terminal. */
 export const clean = (text: string): string =>
 	stripTerminalSequences(text)
 		.replace(/\t/g, "  ")
 		.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "");
+
+/** Who decided is plain from the outcome. */
+const SAID = new Set(["provider chosen by OMS", "provider named by the caller"]);
+
+/** Why each login ran, waited or did not, one line each. */
+export const why = (candidates: Candidate[]): string[] =>
+	candidates.map((c) => {
+		const model = c.model ? ` ${c.model}` : "";
+		return clean(`${c.provider}${model} ${c.outcome}: ${c.reasons.filter((r) => !SAID.has(r)).join("; ")}`);
+	});
 
 /** Untrusted text as a single line. */
 export const flat = (text: string): string => clean(text).replace(/\s+/g, " ").trim();
