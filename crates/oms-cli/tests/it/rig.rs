@@ -171,6 +171,23 @@ impl Rig {
             .current_dir(&self.repo);
         cmd
     }
+    /// Makes the kept reading of a provider `secs` older, as if read that much earlier.
+    pub fn age(&self, provider: &str, secs: i64) {
+        let dir = self.home.join(".local/state/oms-v2/cache");
+        for file in fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+            let name = file.file_name().unwrap().to_string_lossy().into_owned();
+            let Ok(mut kept) = serde_json::from_slice::<Value>(&fs::read(&file).unwrap()) else {
+                continue;
+            };
+            if !name.starts_with("provider-") || kept["value"]["id"] != provider {
+                continue;
+            }
+            let older = |v: &Value| json!(v.as_i64().unwrap() - secs);
+            kept["observed_at"] = older(&kept["observed_at"]);
+            kept["value"]["quota"]["observed_at"] = older(&kept["value"]["quota"]["observed_at"]);
+            fs::write(&file, kept.to_string()).unwrap();
+        }
+    }
     pub fn cli(&self, args: &[&str]) -> Output {
         self.command().args(args).output().unwrap()
     }

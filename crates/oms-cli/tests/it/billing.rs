@@ -87,20 +87,57 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
     let out = rig.cli(&["run", "w"]);
     assert!(!out.status.success());
     assert_eq!(rig.model_calls().len(), 3);
-    // Limits that cannot be read are no proof of a covered run.
-    rig.put("codex.limits", r#"{"id":3,"result":{}}"#);
-    let out = rig.cli(&["run", "--provider", "codex", "v"]);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("billing_blocked"));
-    // A failed read says why, as the server put it.
+    // A read that fails is tried once more; then the last good reading stands for 15
+    // minutes, saying so, and is judged as before: this one is spent.
+    rig.put("codex.limits", &limits(100, false));
+    rig.json(&["status", "--json"]);
+    let servers = || rig.read("calls").matches("codex app-server").count();
+    let before = servers();
     rig.put(
         "codex.limits",
         r#"{"id":3,"error":{"code":-32603,"message":"failed to fetch codex rate limits: error sending request"}}"#,
     );
     let codex = &rig.json(&["status", "--json"])["providers"][0];
-    assert_eq!(codex["billing"], "unknown");
+    assert_eq!(servers() - before, 2);
+    assert_eq!(
+        (&codex["billing"], &codex["state"]),
+        (&json!("subscription"), &json!("exhausted"))
+    );
     let notes = codex["notes"].to_string();
+    let said =
+        "this reading failed (plan limits could not be read: failed to fetch codex rate limits";
     assert!(
-        notes.contains("plan limits could not be read: failed to fetch codex rate limits"),
+        notes.contains(said) && notes.contains("ago stands"),
+        "{notes}"
+    );
+    let out = rig.cli(&["run", "--provider", "codex", "v"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("quota_exhausted"));
+    // Older, it is no proof of a covered run.
+    rig.age("codex", 901);
+    rig.put("codex.limits", r#"{"id":3,"result":{}}"#);
+    let out = rig.cli(&["run", "--provider", "codex", "v"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("billing_blocked"), "{said}");
+    let codex = &rig.json(&["status", "--json"])["providers"][0];
+    assert_eq!(
+        (&codex["billing"], &codex["quota"]),
+        (&json!("unknown"), &Value::Null)
+    );
+    assert!(
+        codex["notes"]
+            .to_string()
+            .contains("plan limits could not be read")
+    );
+    // Claude's extra usage at its own spend limit pays for nothing more.
+    rig.put(
+        "claude.usage",
+        r#"{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"extra_usage":{"is_enabled":true,"spend_limit_reached":true},"limits":[{"kind":"weekly_all","percent":20,"resets_at":"2099-01-01T00:00:00Z"}]}}}}"#,
+    );
+    let claude = &rig.json(&["status", "--json"])["providers"][1];
+    assert_eq!(claude["quota"]["overage"], "disabled");
+    let notes = claude["notes"].to_string();
+    assert!(
+        notes.contains("extra usage spend limit reached: credits can't pay"),
         "{notes}"
     );
     // The same holds when the limit is only met during the run.
@@ -108,6 +145,93 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
     let run = rig.json(&["run", "FAKE=quota@codex"]);
     assert_eq!(run["run"]["error"]["kind"], "quota_exhausted");
     assert_eq!(rig.model_calls().len(), 4);
+}
+
+#[test]
+fn a_reading_that_stands_in_routes_only_where_credits_cannot_take_over() {
+    let rig = Rig::new();
+    let status = |id: &str| {
+        let all = rig.json(&["status", "--json"])["providers"].clone();
+        let all = all.as_array().unwrap().iter();
+        all.into_iter().find(|p| p["id"] == id).unwrap().clone()
+    };
+    let routes = |id: &str| {
+        let named = rig.cli(&["run", "--dry-run", "--provider", id, "u"]);
+        let plan = rig.json(&["run", "--dry-run", "--json", "u"]);
+        // Unnamed, one that does not route is passed over.
+        let listed = plan["choices"].as_array().unwrap().iter();
+        let listed = listed.into_iter().any(|c| c["provider"] == id);
+        let ok = named.status.success();
+        let blocked = String::from_utf8_lossy(&named.stderr).contains("billing_blocked");
+        assert!(ok || blocked && !listed, "{named:?} {plan}");
+        ok
+    };
+    let flag = |name: &str, on: bool| match on {
+        true => rig.put(name, ""),
+        false => fs::remove_file(rig.home.join(name)).unwrap_or_default(),
+    };
+    // Codex: only with credits known off. Its guard keeps billing unknown otherwise.
+    let failed =
+        r#"{"id":3,"error":{"code":-32603,"message":"failed to fetch codex rate limits"}}"#;
+    for (credits, ok, billing) in [
+        (r#","credits":{"hasCredits":true}"#, false, "unknown"),
+        ("", false, "unknown"),
+        (r#","credits":{"hasCredits":false}"#, true, "subscription"),
+    ] {
+        let limits = format!(
+            r#"{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":50,"resetsAt":4102444800}}{credits}}}}}}}"#
+        );
+        rig.put("codex.limits", &limits);
+        assert!(routes("codex"), "{limits}");
+        rig.put("codex.limits", failed);
+        let codex = status("codex");
+        assert_eq!(
+            (&codex["quota"]["kept"], &codex["billing"]),
+            (&json!(true), &json!(billing)),
+            "{limits}"
+        );
+        assert_eq!(routes("codex"), ok, "{limits}");
+    }
+    // Claude without a word on extra usage: shown, not routed.
+    rig.put(
+        "claude.usage",
+        r#"{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"limits":[{"kind":"weekly_all","percent":20,"resets_at":"2099-01-01T00:00:00Z"}]}}}}"#,
+    );
+    assert!(routes("claude"));
+    flag("claude.unread", true);
+    assert_eq!(status("claude")["quota"]["kept"], true);
+    assert!(!routes("claude"));
+    // Logged out meanwhile: a new reading, nothing kept.
+    rig.put("claude.auth", r#"{"loggedIn":false}"#);
+    let claude = status("claude");
+    assert_eq!(
+        (&claude["auth"], &claude["quota"]),
+        (&json!("required"), &Value::Null),
+        "{claude}"
+    );
+    assert!(
+        !claude["notes"].to_string().contains("ago stands"),
+        "{claude}"
+    );
+    // Kiro never says whether credits pay: up to 80% used it routes.
+    let kiro = |used: u32| {
+        format!(
+            r#"{{"type":"runFinished","data":{{"status":"success","finalText":"Estimated Usage | resets on 2099-01-01 | KIRO PRO\nCredits ({used}.00 of 100 covered in plan), {used}.0%"}}}}"#
+        )
+    };
+    for (used, ok) in [(50, true), (90, false)] {
+        flag("kiro.unread", false);
+        rig.put("kiro.usage", &kiro(used));
+        assert!(routes("kiro"), "{used}");
+        flag("kiro.unread", true);
+        let kept = status("kiro");
+        assert_eq!(
+            (&kept["quota"]["kept"], &kept["billing"]),
+            (&json!(true), &json!("subscription")),
+            "{kept}"
+        );
+        assert_eq!(routes("kiro"), ok, "{used}");
+    }
 }
 
 #[test]

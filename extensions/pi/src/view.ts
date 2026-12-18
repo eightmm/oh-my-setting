@@ -2,7 +2,7 @@
 // the same state gives the lines above the editor and the side pane.
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { clean, left, REFUSALS, seconds, until, who } from "./format.ts";
+import { clean, left, refusal, seconds, until, who } from "./format.ts";
 import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
@@ -80,18 +80,27 @@ type Level = "success" | "warning" | "error";
 const level = (rest: number): Level => (rest <= 10 ? "error" : rest <= 25 ? "warning" : "success");
 
 const SPANS: Record<string, string> = { weekly: "week", monthly: "month", daily: "day" };
-const GROUPS: Record<string, string> = { "3p": "other models", gemini: "Gemini" };
+const GROUPS: Record<string, string> = { "3p": "Claude/GPT", gemini: "Gemini" };
 
-/** A limit's name in plain words: `fable-weekly` is "Fable · week", `3p-weekly` "other models · week". */
+/** A group of models in plain words: a one-word family reads as a name; a model slug stays as it is. */
+const named = (group: string): string => GROUPS[group.toLowerCase()] ?? (/^[a-z]+$/.test(group) ? group[0]?.toUpperCase() + group.slice(1) : group);
+
+/** A limit's name in plain words: `fable-weekly` is "Fable · week", `3p-weekly` "Claude/GPT · week". */
 export function label(w: Window): string {
 	const id = flat(w.id);
 	const group = w.group && id.startsWith(`${flat(w.group)}-`) ? flat(w.group) : null;
 	const span = group ? id.slice(group.length + 1) : id;
 	const said = SPANS[span] ?? span;
-	if (!group) return said;
-	// A one-word family reads as a name; a model slug stays as it is.
-	const named = GROUPS[group.toLowerCase()] ?? (/^[a-z]+$/.test(group) ? group[0]?.toUpperCase() + group.slice(1) : group);
-	return `${named} · ${said}`;
+	return group ? `${named(group)} · ${said}` : said;
+}
+
+/** What is left of one window: the share, coloured, and a word for whoever does not see colour. */
+function share(w: Window, theme: Paint, pad = 0): { rest: number; text: string } {
+	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
+	const word = rest === 0 ? "used up" : rest <= 10 ? "low" : "";
+	// "left", since a bare share reads as the share used.
+	const amount = rest === 0 ? "" : theme.fg(level(rest), `${left(w.used_percent).padStart(pad)} left`);
+	return { rest, text: [amount, word && theme.fg("error", word)].filter(Boolean).join(SEP) };
 }
 
 /** One account in one row: the limit that binds first, or why there is none. */
@@ -114,28 +123,40 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 	if (p.billing === "metered") return only("warning", "paid API");
 	if (!p.quota?.windows.length) return p.provider === "pi" ? only("muted", "Pi reports no limits", "no limits reported") : only("muted", "limits unknown", "unknown");
 	const age = now - p.quota.observed_at;
-	const old = age > OLD ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.round(age / 60)}m` : `${Math.round(age / 3600)}h`} ago`) : "";
+	// Also a recent reading that stands in for one that failed says how old it is.
+	const old = age > OLD || p.quota.kept ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.max(1, Math.round(age / 60))}m` : `${Math.round(age / 3600)}h`} ago`) : "";
 	// After its reset a window says nothing until the next reading.
 	const open = p.quota.windows.filter((w) => !(w.resets_at && w.resets_at <= now));
-	const refused = open.map((r) => REFUSALS[r.id]).find(Boolean);
+	const refused = open.map((r) => refusal(r.id)).find(Boolean);
 	if (refused) {
 		const empty = bar ? `${theme.fg("dim", "░".repeat(BAR))} ` : "";
 		return { name, text: empty + theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark, rest: 0 };
 	}
-	const w = open.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
+	const fullest = (all: Window[]) => all.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
+	const w = fullest(open);
 	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark, rest: 101 };
 	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
-	const color = level(rest);
 	// Never empty for a little left, nor full for a little used.
 	const full = Math.min(BAR, Math.max(rest > 0 ? 1 : 0, Math.round((rest / 100) * BAR)));
-	const blocks = bar ? `${theme.fg(color, "█".repeat(full))}${theme.fg("dim", "░".repeat(BAR - full))} ` : "";
-	// A word too, for whoever does not see the colour.
-	const word = rest === 0 ? "used up" : rest <= 10 ? "low" : "";
-	// "left", since a bare share reads as the share used.
-	const share = rest === 0 ? "" : theme.fg(color, `${left(w.used_percent).padStart(table ? 4 : 0)} left`);
-	const amount = [share, word && theme.fg("error", word)].filter(Boolean).join(SEP);
-	const tail = theme.fg("muted", `${SEP}${[label(w), until(w.resets_at, now).trim()].filter(Boolean).join(SEP)}`);
+	const blocks = bar ? `${theme.fg(level(rest), "█".repeat(full))}${theme.fg("dim", "░".repeat(BAR - full))} ` : "";
 	const healthy = rest === 100 && !old ? `${left(w.used_percent)} left` : undefined;
+	// Limits that each cover a group of models, as agy's: one part a group, the tightest first.
+	const groups = open.every((x) => x.group) ? [...new Set(open.map((x) => x.group as string))] : [];
+	if (groups.length > 1) {
+		const parts = groups
+			.map((g) => fullest(open.filter((x) => x.group === g)) as Window)
+			.sort((a, b) => b.used_percent - a.used_percent)
+			.map((x) => {
+				const group = named(x.group as string);
+				const { rest, text } = share(x, theme);
+				if (!bar) return `${group[0]} ${rest === 0 ? "0%" : left(x.used_percent)}`;
+				return `${group} ${text}${theme.fg("muted", until(x.resets_at, now) && `${SEP}${until(x.resets_at, now).trim()}`)}`;
+			});
+		const text = bar ? parts.join(theme.fg("muted", " | ")) : theme.fg(level(rest), parts.join(SEP));
+		return { name, text: blocks + text + old + mark, rest, ...(healthy && !used ? { quiet: healthy } : {}) };
+	}
+	const amount = share(w, theme, table ? 4 : 0).text;
+	const tail = theme.fg("muted", `${SEP}${[label(w), until(w.resets_at, now).trim()].filter(Boolean).join(SEP)}`);
 	return { name, text: blocks + amount + tail + old + mark, rest, ...(healthy && !used ? { quiet: healthy } : {}) };
 }
 

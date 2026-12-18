@@ -143,8 +143,10 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
         Err(e) => {
             if e.kind == FailureKind::AuthRequired {
                 s.auth = Auth::Required;
+                s.notes.push(format!("usage: {e}"));
+            } else {
+                s.unread(format!("usage: {e}"));
             }
-            s.notes.push(format!("usage: {e}"));
         }
     }
 }

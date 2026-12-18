@@ -377,17 +377,19 @@ fn left(pids: &std::path::Path) -> Vec<String> {
 
 #[test]
 fn status_ends_within_its_bound_when_no_cli_answers_and_leaves_none_running() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    rig.env.push(("OMS_V2_PROBE_SECS".into(), "3".into()));
     let pids = hanging(&rig);
     let start = Instant::now();
     let shown = String::from_utf8(rig.cli(&["status"]).stdout).unwrap();
+    // Each gets a second try.
     assert!(
-        start.elapsed() < Duration::from_secs(22),
+        start.elapsed() < Duration::from_secs(12),
         "{:?}",
         start.elapsed()
     );
     let late = shown
-        .matches("note: its CLI did not answer within 15 s")
+        .matches("note: its CLI did not answer within 3 s")
         .count();
     assert_eq!(late, 5, "{shown}");
     eventually("no probe is left", || left(&pids).is_empty());
@@ -433,8 +435,9 @@ fn a_stop_signal_ends_the_probes_of_a_command_and_of_the_core() {
 }
 
 #[test]
-fn a_cli_that_stops_answering_is_shown_unknown_and_its_last_reading_stays() {
-    let rig = Rig::new();
+fn a_cli_that_stops_answering_leaves_its_last_reading_standing_for_a_while() {
+    let mut rig = Rig::new();
+    rig.env.push(("OMS_V2_PROBE_SECS".into(), "3".into()));
     let first = rig.json(&["status"]);
     let claude = |all: &Value| {
         let rows = all["providers"].as_array().unwrap();
@@ -445,17 +448,17 @@ fn a_cli_that_stops_answering_is_shown_unknown_and_its_last_reading_stays() {
     let start = Instant::now();
     let late = claude(&rig.json(&["status"]));
     assert!(
-        start.elapsed() < Duration::from_secs(22),
+        start.elapsed() < Duration::from_secs(10),
         "{:?}",
         start.elapsed()
     );
-    assert!(
-        late["notes"]
-            .to_string()
-            .contains("did not answer within 15 s"),
-        "{late}"
+    let notes = late["notes"].to_string();
+    let said = "this reading failed (its CLI did not answer within 3 s); the one from";
+    assert!(notes.contains(said), "{late}");
+    assert_eq!(
+        (&late["auth"], &late["state"]),
+        (&json!("ok"), &json!("available"))
     );
-    assert_ne!(late["auth"], "ok", "{late}");
     eventually("no probe is left", || {
         left(&rig.home.join("hung")).is_empty()
     });
@@ -464,6 +467,18 @@ fn a_cli_that_stops_answering_is_shown_unknown_and_its_last_reading_stays() {
     assert_eq!(kept["auth"], "ok", "{kept}");
     assert!(kept["checked_at"].as_i64() > Some(0), "{kept}");
     assert_eq!(kept["checked_at"], claude(&first)["checked_at"], "{kept}");
+    // After 15 minutes it says nothing; a session takes that without asking again.
+    rig.age("claude", 901);
+    let mut core = rig.serve();
+    let all = core.call("providers.list", json!({})).unwrap();
+    let late = claude(&all);
+    assert_ne!(late["auth"], "ok", "{late}");
+    assert!(
+        late["notes"]
+            .to_string()
+            .contains("did not answer within 3 s"),
+        "{late}"
+    );
 }
 
 fn send(signal: &str, pid: u32) {

@@ -269,6 +269,10 @@ fn limit(cfg: &Config, overage: Overage) -> f64 {
     }
 }
 
+/// The most a reading that stands in may show used, for a provider that never says
+/// whether credits pay beyond its plan: room for 15 minutes of use.
+const KEPT_USED: f64 = 80.0;
+
 /// Who pays for a model through this account.
 pub fn source(status: &Status, model: &ModelInfo) -> Source {
     model.billing.unwrap_or(status.billing)
@@ -407,6 +411,31 @@ fn admit_at(
             ),
         ));
     }
+    // A reading that stands in for a failed one may be 15 minutes old. Runs start on it
+    // only where use since then cannot have moved silently to credits.
+    if status.standing_in() && !cfg.billing.allow_credit_overage {
+        let used = status
+            .quota
+            .as_ref()
+            .and_then(|q| q.fullest(model.quota_group.as_deref(), now))
+            .map_or(0.0, |w| w.used_percent);
+        let says = Kind::parse(&status.provider).is_some_and(Kind::reports_overage);
+        let why = match overage {
+            Overage::Disabled => None,
+            Overage::Enabled => Some("credits on the account would pay beyond the plan"),
+            Overage::Unknown if says => {
+                Some("whether credits would pay beyond the plan is unknown")
+            }
+            Overage::Unknown if used > KEPT_USED => Some("it was over 80% used then"),
+            Overage::Unknown => None,
+        };
+        if let Some(why) = why {
+            return blocked(format!(
+                "{id}: its limits could not be read just now, and the older reading is no \
+                 proof that the plan covers a run: {why}"
+            ));
+        }
+    }
     if cfg.billing.strict_no_overage && (state, overage) != (State::Available, Overage::Disabled) {
         return blocked(format!(
             "{id}: strict_no_overage needs a current quota and credits that are known to be off \
@@ -465,6 +494,7 @@ mod tests {
                 overage,
                 observed_at: now - age,
                 source: "test".into(),
+                kept: false,
             }),
             ..Status::new("codex", "openai")
         }

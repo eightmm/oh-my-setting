@@ -7,8 +7,9 @@ use crate::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{hash::Hasher, path::PathBuf, time::Duration};
 
-/// How long to wait for another process that reads the same; longer than a read takes.
-const PATIENCE: Duration = Duration::from_secs(35);
+/// How long to wait for another process that reads the same; longer than a read takes,
+/// a second try included.
+const PATIENCE: Duration = Duration::from_secs(60);
 /// Milliseconds.
 const FIRST_RETRY: i64 = 60_000;
 const LAST_RETRY: i64 = 900_000;
