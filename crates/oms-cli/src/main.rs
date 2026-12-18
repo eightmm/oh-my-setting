@@ -407,7 +407,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                         let read = if p.checked_at == 0 {
                             "not read yet".into()
                         } else {
-                            format!("read {} min ago by a Pi session", ago.max(0) / 60)
+                            format!("read {} min ago", ago.max(0) / 60)
                         };
                         say!("         {read}; `oms-v2 status` asks it now");
                     }
