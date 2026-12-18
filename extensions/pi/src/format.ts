@@ -166,6 +166,12 @@ const REFUSALS: Record<string, Refusal> = {
 		why: "workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply",
 		until: "until the admin raises it",
 	},
+	individual_unread: {
+		short: "member cap unread",
+		note: "a spend cap is set; what is left is not said",
+		why: "a member spend cap is set, but how much of it is left could not be read",
+		until: "reset unknown",
+	},
 	ordinary_usage_off: {
 		short: "plan usage off",
 		note: "only credits would run",

@@ -14,6 +14,8 @@ pub struct Window {
 pub const SPEND_LIMIT: &str = "spend_limit";
 /// Codex allows no plan usage now; only credits would run.
 pub const ORDINARY_USAGE_OFF: &str = "ordinary_usage_off";
+/// Codex sets a member's own spend cap (`individualLimit`) without saying how much is left.
+pub const INDIVIDUAL_UNREAD: &str = "individual_unread";
 /// Codex names a limit that is reached (`rateLimitReachedType`): `reached:` and its words.
 pub const REACHED: &str = "reached:";
 /// Claude says the plan is locked (`locked_reason`): `locked:` and its words.
@@ -40,6 +42,11 @@ impl Window {
             SPEND_LIMIT => Some(
                 "the workspace spend limit is reached, which is the admin's setting: the 5h and \
                  weekly limits do not apply, and it holds until the admin raises it"
+                    .into(),
+            ),
+            INDIVIDUAL_UNREAD => Some(
+                "a spend cap of this member is set but how much of it is left could not be read; \
+                 when that changes is unknown"
                     .into(),
             ),
             ORDINARY_USAGE_OFF => Some(
@@ -138,13 +145,23 @@ pub fn codex(result: &Value) -> Option<Quota> {
         // A member's own spend cap in a workspace, given as the share left.
         let cap = limits
             .get("individualLimit")
-            .filter(|c| c["limit"] != "unlimited");
-        if let Some(left) = cap.and_then(|c| c.get("remainingPercent")?.as_f64()) {
-            found.push(Window {
-                id: group.map_or("individual".into(), |g| format!("{g}-individual")),
-                group: group.map(Into::into),
-                used_percent: 100.0 - left,
-                resets_at: cap.and_then(|c| c.get("resetsAt")?.as_i64()),
+            .filter(|c| !c["limit"].is_null() && c["limit"] != "unlimited");
+        if let Some(cap) = cap {
+            let left = cap.get("remainingPercent").and_then(Value::as_f64);
+            found.push(match left {
+                Some(left) => Window {
+                    id: group.map_or("individual".into(), |g| format!("{g}-individual")),
+                    group: group.map(Into::into),
+                    used_percent: (100.0 - left).clamp(0.0, 100.0),
+                    resets_at: cap.get("resetsAt").and_then(Value::as_i64),
+                },
+                // A cap of unknown use may be spent.
+                None => Window {
+                    id: INDIVIDUAL_UNREAD.into(),
+                    group: group.map(Into::into),
+                    used_percent: 100.0,
+                    resets_at: None,
+                },
             });
         }
         if let Some(said) = limits.get("rateLimitReachedType").and_then(Value::as_str) {
@@ -286,9 +303,15 @@ pub fn claude_usage(reply: &Value) -> Option<Quota> {
             })
         })
         .collect();
-    let mut rows = limits.as_object().into_iter().flatten();
-    let locked = rows.find_map(|(_, row)| row.get("locked_reason")?.as_str());
-    windows.extend(locked.map(|said| refusal(LOCKED, said, None)));
+    let listed = limits.get("limits").and_then(Value::as_array);
+    let rows = limits.as_object().into_iter().flatten().map(|(_, row)| row);
+    let locked = rows
+        .chain(listed.into_iter().flatten())
+        .filter_map(|row| row.get("locked_reason"))
+        .find(|why| !why.is_null());
+    // Any reason locks it; one that is no text says nothing more.
+    windows
+        .extend(locked.map(|said| refusal(LOCKED, said.as_str().unwrap_or("unspecified"), None)));
     (!windows.is_empty()).then(|| Quota {
         windows,
         overage,
@@ -427,6 +450,14 @@ mod tests {
                 "reached:b_odd_value_b_that_goes_on_and_on_and_on_and_on_and_on_and_on"
             ]
         );
+        // A cap whose share left is missing may be spent; one out of range is bounded.
+        capped["rateLimits"]["rateLimitReachedType"] = Value::Null;
+        capped["rateLimits"]["individualLimit"] = json!({"limit": "100", "remainingPercent": -20});
+        assert_eq!(codex(&capped).unwrap().windows[1].used_percent, 100.0);
+        capped["rateLimits"]["individualLimit"] = json!({"limit": "100", "remainingPercent": "x"});
+        let quota = codex(&capped).unwrap();
+        assert_eq!(quota.windows[1].id, INDIVIDUAL_UNREAD);
+        assert!(quota.windows[1].cause().is_some());
         row["rateLimits"]["credits"]["hasCredits"] = json!(false);
         assert_eq!(codex(&row).unwrap().overage, Overage::Disabled);
         row["rateLimits"]["credits"] = Value::Null;
@@ -517,6 +548,12 @@ mod tests {
                 .unwrap()
                 .contains("plan locked (payment failed)")
         );
+        // In a row of `limits` as well, and a reason that is no text still locks it.
+        real["rate_limits"]["seven_day"]["locked_reason"] = Value::Null;
+        real["rate_limits"]["limits"][0]["locked_reason"] = json!(true);
+        let quota = claude_usage(&real).unwrap();
+        let full = quota.fullest(None, crate::now()).unwrap();
+        assert_eq!(full.id, "locked:unspecified");
     }
 
     #[test]

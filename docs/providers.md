@@ -125,7 +125,8 @@ spend the workspace's credits or fail, and names the cause instead of a window:
 | `spendControlReached` | workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply | when the admin raises it; no reset time is known |
 | `ordinaryUsageAllowed: false` | plan usage not allowed now; only credits would run | unknown |
 | `rateLimitReachedType`, such as `workspace_member_credits_depleted` | limit reached, in Codex's words | unknown |
-| Claude's `locked_reason` | plan locked, with its reason | unknown |
+| a member's `individualLimit` without its `remainingPercent` | member cap unread: the cap may be spent | unknown |
+| Claude's `locked_reason`, on any limit, of any kind | plan locked, with its reason where it is text | unknown |
 
 Neither borrows the reset of another window, and neither expires by itself: it holds
 until a later reading no longer reports it.
@@ -164,9 +165,11 @@ opens a chat: 25), and one that fails, by time or because the limits could not b
 is tried once more, so at most twice that, waiting for another session included. After
 that the last good reading stands in for up to 15 minutes from when it was read: it is
 shown with its age ("read 4m ago") and the note "this reading failed (…); the one from
-4m ago stands", and runs are judged on it with the usual margins, except where the
-account holds credits that would pay beyond the plan unasked: no run starts on such a
-reading unless `allow_credit_overage` is set. A login that now says
+4m ago stands", and runs are judged on it with the usual margins, but start only where
+use since then cannot have moved silently to credits: credits known to be off (agy's
+runs switch them off themselves); for Kiro, which never says, at most 80% used; with `allow_credit_overage`, always. Otherwise
+the reading is shown and no run starts on it, and a Codex account shows billing unknown, as
+for any Codex reading without limits. A login that now says
 it is logged out or metered is a new reading, not a failure. Older than 15 minutes, the
 account is shown as unknown with the note, such as "its CLI did not answer within 15 s",
 and a run is judged as for any login whose billing is unknown; `oms-v2 doctor` still

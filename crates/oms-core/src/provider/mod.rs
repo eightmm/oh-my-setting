@@ -270,6 +270,10 @@ impl Kind {
                 .unwrap_or(if self == Self::Kiro { 25 } else { 15 }),
         )
     }
+    /// Whether its limits say if credits pay beyond the plan; agy and Kiro never do.
+    pub fn reports_overage(self) -> bool {
+        matches!(self, Self::Codex | Self::Claude)
+    }
     /// The longest a reading may take: two tries.
     pub fn read_limit(self) -> std::time::Duration {
         2 * self.probe_limit() + std::time::Duration::from_millis(500)

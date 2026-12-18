@@ -37,6 +37,18 @@ const STATUS_TTL: i64 = 300;
 /// How long a good reading stands in for ones that failed. Usage only rises, but by
 /// little in this time, and the margins before credits stay as they are.
 const KEPT: i64 = 900;
+/// How the note of a reading that stands in begins.
+const STANDS: &str = "this reading failed (";
+
+/// Whether a session may answer with a reading it holds, asked at `asked`.
+fn reusable(s: &Status, failed: u32, asked: i64) -> bool {
+    let unsure = s.installed() && s.billing == Billing::Unknown;
+    let expired = s
+        .quota
+        .as_ref()
+        .is_some_and(|q| q.kept && q.observed_at + KEPT <= asked);
+    asked - s.checked_at <= keep_for(failed, unsure) && !expired
+}
 
 /// Seconds a session keeps a reading: an inconclusive one is worth repeating soon;
 /// limits that keep failing (`failed` readings in a row), less and less often.
@@ -372,10 +384,7 @@ impl Manager {
             .copied()
             .unwrap_or(0);
         let fresh = |s: &Status| {
-            // An inconclusive probe is worth repeating soon; limits that keep failing,
-            // less and less often.
-            let unsure = s.installed() && s.billing == Billing::Unknown;
-            asked - s.checked_at <= keep_for(failed, unsure)
+            reusable(s, failed, asked)
                 // Callers that waited for the same probe share it.
                 && (!refresh || s.checked_at > asked)
         };
@@ -447,18 +456,27 @@ impl Manager {
                 Ok(s) if s.unread.is_none() => return Ok(s),
                 _ => attempt().await?,
             };
+            // A login that now says it is logged out is a new reading, not a failure.
             if got.unread.is_some()
+                && got.auth != Auth::Required
                 && let Some(last) = last.filter(|l| kept_for(l) > 0)
+                && let Some(quota) = last.quota
             {
-                let seen = last.quota.as_ref().map_or(0, |q| q.observed_at);
-                let ago = billing::span(crate::now() - seen);
+                let ago = billing::span(crate::now() - quota.observed_at);
                 let why = got.unread.clone().unwrap_or_default();
                 got.notes.retain(|n| *n != why);
-                got.notes.push(format!(
-                    "this reading failed ({why}); the one from {ago} ago stands"
-                ));
-                got.quota = last.quota.map(|q| crate::quota::Quota { kept: true, ..q });
-                if got.billing == Billing::Unknown {
+                got.notes
+                    .push(format!("{STANDS}{why}); the one from {ago} ago stands"));
+                // What this reading said about credits wins over the older one.
+                let overage = got.quota.as_ref().map_or(quota.overage, |q| q.overage);
+                got.quota = Some(crate::quota::Quota {
+                    kept: true,
+                    overage,
+                    ..quota
+                });
+                // Codex's guard leaves billing unknown where credits could pay unseen.
+                let free = !login.kind.reports_overage() || overage == Overage::Disabled;
+                if got.billing == Billing::Unknown && free {
                     got.billing = last.billing;
                 }
             }
@@ -469,7 +487,7 @@ impl Manager {
         let fresh = |s: &Status, age: i64| {
             let settled =
                 s.auth == Auth::Ok && s.billing == Billing::Subscription && !s.standing_in();
-            age <= if settled { STATUS_TTL } else { 15 }
+            age <= if settled { STATUS_TTL } else { 15 } && !(s.standing_in() && kept_for(s) <= 0)
         };
         // A command such as `status` asks the CLIs itself, and keeps what it read for
         // the sessions and for `doctor`.
@@ -522,8 +540,9 @@ impl Manager {
             .as_ref()
             .map_or(0, |q| crate::now() - q.observed_at);
         let ago = billing::span(age);
+        status.notes.retain(|n| !n.starts_with(STANDS));
         status.notes.push(format!(
-            "this reading failed ({}); the one from {ago} ago stands",
+            "{STANDS}{}); the one from {ago} ago stands",
             why.message
         ));
         status.checked_at = crate::now();
@@ -2268,6 +2287,18 @@ mod tests {
         let waits: Vec<_> = (1..=4).map(|n| keep_for(n, false)).collect();
         assert_eq!(waits, [15, 60, STATUS_TTL, STATUS_TTL]);
         assert_eq!((keep_for(0, true), keep_for(0, false)), (15, STATUS_TTL));
+        // A reading that stands in is not reused past 15 minutes from when it was read.
+        let mut s = Status::new("codex", "openai");
+        s.checked_at = 10_000;
+        s.quota = Some(crate::quota::Quota {
+            windows: vec![],
+            overage: Overage::Disabled,
+            observed_at: 10_000 - KEPT + 100,
+            source: String::new(),
+            kept: true,
+        });
+        assert!(reusable(&s, 3, 10_099));
+        assert!(!reusable(&s, 3, 10_100));
         let secs = |k: Kind| k.probe_limit().as_secs();
         assert_eq!((secs(Kind::Codex), secs(Kind::Kiro)), (15, 25));
     }
