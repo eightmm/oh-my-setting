@@ -903,4 +903,62 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
     rig.config("[billing]\nallow_credit_overage = true\n");
     let mut other = [rig.serve()];
     assert!(ask_together(&rig, &mut other, false) > 0);
+
+    // What only the project, the shell or the terminal differ in is the same login:
+    // sessions in other directories, inside tmux or not, over ssh or not, share.
+    let mut rig = Rig::new();
+    rig.config("pass_env = [\"SSH_*\"]\n");
+    let shells: [&[(&str, &str)]; 3] = [
+        &[("SHLVL", "1"), ("LANG", "C.UTF-8")],
+        &[
+            ("TMUX", "/tmp/tmux-1/oms-v2,7,0"),
+            ("TMUX_PANE", "%3"),
+            ("SHLVL", "3"),
+            ("_", "/usr/bin/oms-v2"),
+            ("OLDPWD", "/"),
+            ("WINDOWID", "41"),
+            ("COLUMNS", "120"),
+            ("LS_COLORS", "di=01;34"),
+            ("TERM_PROGRAM", "tmux"),
+            ("LC_TERMINAL", "iTerm2"),
+            ("VIRTUAL_ENV", "/w/venv"),
+        ],
+        &[
+            ("SSH_CLIENT", "192.0.2.1 50000 22"),
+            ("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22"),
+            ("SSH_TTY", "/dev/pts/9"),
+            ("SSH_AUTH_SOCK", "/tmp/ssh-x/agent.1"),
+            ("LC_TERMINAL", "other"),
+            ("LC_TERMINAL_VERSION", "3.5"),
+            ("LANG", "ko_KR.UTF-8"),
+            ("CONDA_PREFIX", "/w/conda"),
+            ("OMS_V2_DEPTH", "1"),
+        ],
+    ];
+    let mut cores = Vec::new();
+    for (n, vars) in shells.iter().enumerate() {
+        let (repo, env) = (rig.repo.clone(), rig.env.len());
+        rig.repo = rig.home.join(format!("project{n}"));
+        std::fs::create_dir_all(&rig.repo).unwrap();
+        let pwd = rig.repo.display().to_string();
+        rig.env.push(("PWD".into(), pwd));
+        rig.env
+            .extend(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        cores.push(rig.serve());
+        (rig.repo, _) = (repo, rig.env.truncate(env));
+    }
+    let three = ask_together(&rig, &mut cores, false);
+    assert_eq!(
+        three, one,
+        "three sessions in three terminals cost what one costs"
+    );
+    // Another CODEX_HOME is another login, of codex only.
+    let codex = rig.home.join("other-codex").display().to_string();
+    rig.env.push(("CODEX_HOME".into(), codex));
+    let before = rig.read("calls").lines().count();
+    let mut apart = [rig.serve()];
+    assert!(ask_together(&rig, &mut apart, false) > 0);
+    let calls = rig.read("calls");
+    let new: Vec<_> = calls.lines().skip(before).collect();
+    assert!(new.iter().all(|l| l.starts_with("codex")), "{new:?}");
 }
