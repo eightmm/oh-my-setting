@@ -2,7 +2,7 @@
 // the same state gives the lines above the editor and the side pane.
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { clean, left, seconds, until, who } from "./format.ts";
+import { clean, left, REFUSALS, seconds, until, who } from "./format.ts";
 import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
@@ -45,12 +45,15 @@ export const NARROW = 80;
 /** Icons differ in shape too, so nothing rests on colour alone. */
 export const ICONS: Record<Run["status"], [string, "accent" | "success" | "error" | "warning" | "muted"]> = {
 	queued: ["○", "muted"],
+	waiting: ["◌", "muted"],
+	starting: ["◔", "accent"],
 	running: ["●", "accent"],
 	succeeded: ["✓", "success"],
 	failed: ["✗", "error"],
 	timed_out: ["⏱", "warning"],
 	cancelled: ["■", "warning"],
 	interrupted: ["!", "warning"],
+	orphaned: ["?", "warning"],
 };
 
 /** Untrusted text as a single line. */
@@ -114,6 +117,11 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 	const old = age > OLD ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.round(age / 60)}m` : `${Math.round(age / 3600)}h`} ago`) : "";
 	// After its reset a window says nothing until the next reading.
 	const open = p.quota.windows.filter((w) => !(w.resets_at && w.resets_at <= now));
+	const refused = open.map((r) => REFUSALS[r.id]).find(Boolean);
+	if (refused) {
+		const empty = bar ? `${theme.fg("dim", "░".repeat(BAR))} ` : "";
+		return { name, text: empty + theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark, rest: 0 };
+	}
 	const w = open.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
 	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark, rest: 101 };
 	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
@@ -391,7 +399,7 @@ function mainRow(view: View, theme: Paint, now: number): string {
 function tally(view: View): [number, number, number] {
 	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
 	const all = [...view.runs.map((run) => run.status), ...afar.map((work) => fate(work, machines))];
-	const live = all.filter((s) => s === "queued" || s === "running").length;
+	const live = all.filter((status) => isLive({ status })).length;
 	const done = all.filter((s) => s === "succeeded" || s === "cancelled").length;
 	return [live, done, all.length - live - done];
 }
