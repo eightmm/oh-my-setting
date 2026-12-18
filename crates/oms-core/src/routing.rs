@@ -3,7 +3,7 @@
 use crate::{
     billing,
     config::{Config, OnExhausted, Project},
-    provider::{Auth, Billing, Capability, ModelInfo, Status, vendor},
+    provider::{Auth, Billing, Capability, ModelInfo, Status, Support, vendor},
     types::{Action, Failure, FailureKind, Mode, Profile, Result},
 };
 use serde::Serialize;
@@ -219,7 +219,8 @@ fn candidate(
             format!("{id} is a paid account, which runs only when it is named"),
         );
     }
-    if !status.capabilities.usable(Capability::ReadOnly) {
+    // Unknown, as in a reading that ran out, is left to the checks below.
+    if status.capabilities.get(Capability::ReadOnly) == Support::Unavailable {
         let why = status
             .notes
             .iter()
@@ -424,7 +425,6 @@ mod tests {
             billing: Billing::Subscription,
             capabilities: {
                 let mut caps = Capabilities::default();
-                caps.set(Capability::ReadOnly, Support::Supported);
                 let write = if id == "pi" {
                     Support::Unsupported
                 } else {
