@@ -34,7 +34,7 @@ parameters, so that every provider's models can fill them in.
 | Tool | Actions | Declared |
 |---|---|---|
 | `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
-| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `models`, `context`; `revoke_paid` | always |
+| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `recap`, `checks`, `models`, `context`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
@@ -213,6 +213,37 @@ estimates of characters/4.
 
 The end of a background command's output that `oms_agents` `result` shows goes through `output.digest`
 like foreground output; a read from an offset is word for word.
+
+## Checks
+
+`oms_status` with `about: "checks"` lists the checks a project names in its own files, and
+runs none of them: the model picks what to run, as a job. The core's `verify.discover` reads,
+from Git's tracked and new files up to three directories deep (outside Git, the directory
+itself and `.github/workflows`):
+
+- the top `Cargo.toml` (`cargo fmt --check`, `cargo clippy`, `cargo test`) and each workspace
+  member (`cargo test -p NAME`);
+- each `package.json`'s scripts named like a check, with the runner its lock file names;
+- `pyproject.toml` (`pytest` when the file or a `conftest.py` mentions it, `ruff`, `mypy`,
+  through `uv run` or `poetry run` when there is a lock file);
+- Makefile targets and justfile recipes named like a check;
+- the `run:` steps of GitHub workflows that look like checks, a `run: |` block as one;
+- commands in backticks or code blocks of `AGENTS.md` and `PROJECT.md`, when they start with
+  a known runner and, for a path, name one of the project's files.
+
+Each check has a level: `quick` (formatting, linting, type checks), `affected` (one package
+of several, or what the project calls a check of changed files, such as `--affected`) or
+`full` (the whole suite, a CI step, a gate). `declared` says whether the file names the kind
+(a script or target name, a CI step, words such as "must pass" or "quick" around the command)
+or the level was guessed from the command's words. Each check names every `path:line` that
+mentions it and where to run it. Its cost is measured, not estimated: the seconds the same
+command took when it last ran as a job in the same place, or nothing.
+
+The files are the project's text, so the commands are data: secrets are hidden with
+`scrub::redact` where they are read, control characters dropped, a command over 300
+characters is skipped rather than cut, a file behind a link is not followed, and a file over
+256 KiB or not UTF-8 is listed as not read. At most 200 files and 60 checks; `node_modules`,
+`fixtures`, `testdata`, `vendor`, `examples` and `target` are not searched.
 
 ## The HUD
 
@@ -494,6 +525,7 @@ type `/reload` once they have finished.
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
+| `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `level`, `declared`, `sources` and `last_seconds`; files `skipped` and why; `text` for the model |
 | `shutdown` | | cancels what runs, then exits |
 
 An error carries `kind`. If only the user's consent to pay is missing it also has

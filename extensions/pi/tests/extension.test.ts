@@ -7,7 +7,7 @@ import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
 import { HANDED, report } from "../src/format.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, DELIVERIES, KINDS, PROTOCOL_VERSION, RUN_STATUSES, type Run, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, CHECK_LEVELS, DELIVERIES, KINDS, PROTOCOL_VERSION, RUN_STATUSES, type Run, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -35,6 +35,7 @@ test("the types agree with the shared protocol contract", () => {
 	assert.deepEqual([contract.memory_scopes, contract.memory_kinds, contract.memory_sources], [SCOPES, KINDS, SOURCES]);
 	assert.deepEqual(contract.run_status, RUN_STATUSES);
 	assert.deepEqual(contract.deliveries, DELIVERIES);
+	assert.deepEqual(contract.check_levels, CHECK_LEVELS);
 });
 
 run("loading starts no process and says nothing", async (r) => {
@@ -520,6 +521,14 @@ run("the status names what waits, other sessions and what fills the context", as
 	const parts = body(await r.tool("oms_status", { about: "context" }));
 	assert.match(parts, /context use unknown of 400k tokens[^]*Estimated parts[^]*system prompt: 50\n {2}project instructions: 20\n {2}skills: 30\n {2}schemas of 7 tools: [\d.]+k?\n {2}user: 10\n/);
 	assert.match(parts, /command output: 2.5k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
+});
+
+run("the project's checks come from its files, framed as their text and never run", async (r) => {
+	writeFileSync(join(r.repo, "Makefile"), "lint:\n\ttouch linted\ntest:\n\ttouch tested\n");
+	writeFileSync(join(r.repo, "AGENTS.md"), "`make test` must pass before you finish.\n");
+	const text = body(await r.tool("oms_status", { about: "checks" }));
+	assert.match(text, /^Checks named by this project's files, none of them run; [^\n]*\nquick:\n {2}make lint {2}\[Makefile:1\]\nfull:\n {2}make test {2}\[AGENTS\.md:1, also Makefile:3\]$/);
+	assert.ok(!existsSync(join(r.repo, "tested")) && !existsSync(join(r.repo, "linted")), "nothing ran");
 });
 
 run("a recap gathers the brief, the work, the files and the benchmarks without asking a model", async (r) => {

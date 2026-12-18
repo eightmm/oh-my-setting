@@ -33,6 +33,7 @@
     "memory.save": ["entry", "known"],
     "memory.forget": ["entry"],
     "bench.recent": ["text"],
+    "verify.discover": ["checks", "skipped", "text"],
     "shutdown": []
   },
   "notifications": {
@@ -86,5 +87,7 @@
   "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"],
   "memory_scopes": ["user", "machine", "project", "task", "experiment"],
   "memory_kinds": ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"],
-  "memory_sources": ["explicit_user_instruction", "user_confirmed", "inferred"]
+  "memory_sources": ["explicit_user_instruction", "user_confirmed", "inferred"],
+  "verify_check": ["command", "declared", "dir", "last_seconds", "level", "sources"],
+  "check_levels": ["quick", "affected", "full"]
 }

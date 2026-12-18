@@ -335,13 +335,13 @@ export const later = (machines: boolean): string =>
 	}.`;
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
-	const abouts = ["work", "recap", "models", "context"] as const;
+	const abouts = ["work", "recap", "checks", "models", "context"] as const;
 	const status = defineTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"All in one call, read only: Git, CI and pull request, agents and jobs, other computers, plan limits, paid approvals, context use. " +
-			"recap: where work stands, after a resume, handoff or compaction. " +
+			"Read only: Git, CI and pull request, agents and jobs, other computers, plan limits, paid approvals, context use. " +
+			"recap: where work stands, after a resume, handoff or compaction. checks: the project's test and lint commands. " +
 			"models: providers, models, efforts. context: what fills the context window. revoke_paid: withdraw the user's paid approvals, when they ask.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
@@ -361,6 +361,8 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 					? context(pi, ctx)
 					: about === "recap"
 						? await recap(host, ctx)
+					: about === "checks"
+						? (await host.core.call("verify.discover", { cwd: ctx.cwd })).text
 					: about === "models"
 						? (await host.core.call("providers.list", {})).providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n")
 						: await work(host, ctx);

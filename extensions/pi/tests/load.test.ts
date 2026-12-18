@@ -92,7 +92,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_750, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_790, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -102,6 +102,24 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		await session.until(/"type":"agent_end"/);
 		assert.match(requests[3].messages[0].content, /, oms_machines by "machines" \(/);
 		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_machines", "oms_status"]);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("Pi's own agent loop asks for the project's checks and gets them as data, none run", async () => {
+	const r = rig();
+	writeFileSync(join(r.repo, "Makefile"), "test:\n\ttouch tested\n");
+	const { requests, close } = await model(r.home, (turn) => (turn === 1 ? [["oms_status", { about: "checks" }]] : "done"));
+	const session = start(r.repo, "--model", "local/local");
+	try {
+		session.send({ id: "1", type: "prompt", message: "how do I test this?" });
+		await session.until(/"type":"agent_end"/);
+		const answers = JSON.stringify(requests[1].messages.filter((m: { role: string }) => m.role === "tool"));
+		assert.match(answers, /Checks named by this project's files, none of them run[^]*full:\\n {2}make test {2}\[Makefile:1\]/);
+		assert.equal(existsSync(join(r.repo, "tested")), false);
 	} finally {
 		await session.stop();
 		close();

@@ -26,6 +26,16 @@ export type Verdict = (typeof VERDICTS)[number];
 /** What `oms_agents` does: start one of `ACTIONS`, or read or stop a run. */
 export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 
+export const CHECK_LEVELS = ["quick", "affected", "full"] as const;
+/** A check named by one of the project's files. */
+export interface Check {
+	command: string;
+	dir: string;
+	level: (typeof CHECK_LEVELS)[number];
+	declared: boolean;
+	sources: string[];
+	last_seconds: number | null;
+}
 export const SCOPES = ["user", "machine", "project", "task", "experiment"] as const;
 export const KINDS = ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"] as const;
 export const SOURCES = ["explicit_user_instruction", "user_confirmed", "inferred"] as const;
@@ -369,6 +379,8 @@ export interface Methods {
 	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
+	/** The checks the project's files name, none run; `text` frames them for the model. */
+	"verify.discover": [{ cwd: string }, { checks: Check[]; skipped: string[]; text: string }];
 }
 
 export type Notice =

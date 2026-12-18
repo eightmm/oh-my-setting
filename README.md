@@ -90,6 +90,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Run the benchmark on the lab server", "submit this with 2 GPUs where I need not wait long",
   "how is my job?": on [computers you registered](docs/machines.md), within limits you set.
 - "Where were we?": goal, agents, files, checks, benchmarks and what waits, without a model call.
+- "How do I test this project?": the checks its Cargo, package.json, pyproject, Makefile,
+  justfile, CI workflows and AGENTS.md name, quick, affected or full, with how long each last took.
 - "Remember that this project uses uv", "forget that": a short note for later sessions of this
   project, this machine or every project. It asks you first for a preference or decision, for a
   note beyond this project and before deleting one; the code wins over a note.

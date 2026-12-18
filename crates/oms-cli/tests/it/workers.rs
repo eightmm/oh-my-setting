@@ -119,10 +119,22 @@ fn every_method_and_notification_keeps_its_contract() {
         let notice = c.until(|n| n["method"] == **method);
         assert_eq!(keys(&notice["params"]), names(fields), "{method}");
     }
-    let job = json!({"command": "true", "cwd": cwd, "env": {}});
+    // A check the project names, and how long it took when it last ran as a job.
+    fs::write(rig.repo.join("Makefile"), "check:\n\ttrue\n").unwrap();
+    let job = json!({"command": "make check", "cwd": cwd, "env": {}});
     let job = c.call("job.start", job).unwrap();
     assert_eq!(keys(&job), names(&contract["methods"]["job.start"]));
     assert_eq!(keys(&job["run"]), names(&contract["run"]));
+    c.wait(job["run"]["id"].as_str().unwrap());
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    assert_eq!(keys(&found), names(&contract["methods"]["verify.discover"]));
+    let check = &found["checks"][0];
+    assert_eq!(keys(check), names(&contract["verify_check"]));
+    assert_eq!(
+        (check["command"].as_str(), check["level"].as_str()),
+        (Some("make check"), Some("full"))
+    );
+    assert!(check["last_seconds"].is_i64(), "{found}");
     let error = c.call("agent.get", json!({"id": "nope"})).unwrap_err();
     assert_eq!(keys(&error), names(&contract["error"]));
     c.call("shutdown", json!({})).unwrap();
