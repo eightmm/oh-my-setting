@@ -14,7 +14,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const MAX_DIFF: usize = 200 * 1024;
+/// Most of a change a reviewer is shown; the list of files comes in full.
+const MAX_DIFF: usize = 60_000;
 /// How a file in Git LFS looks to whoever lacks its content.
 pub(crate) const LFS: &[u8] = b"version https://git-lfs";
 
@@ -140,6 +141,10 @@ pub async fn files(cwd: &Path) -> Option<String> {
     Some(shown)
 }
 
+fn plain<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    [&PLAIN_NAMES[..], args].concat()
+}
+
 /// The change under review, for a reviewer that has no shell: what is not
 /// committed, everything since a commit or branch, or `A..B`.
 pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
@@ -173,29 +178,66 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
             if head.is_ok() { "HEAD" } else { "--cached" }.to_string()
         }
     };
-    let mut args = PLAIN_NAMES.to_vec();
-    args.extend(["diff", "--no-ext-diff", "--no-textconv", "--no-color"]);
-    args.push(&from);
-    args.extend(upto.as_deref());
-    let mut text = git(&root, &args, &[]).await?;
+    let range: Vec<&str> = [from.as_str()].into_iter().chain(upto.as_deref()).collect();
+    let names = [&["diff", "--name-only", "--no-renames"][..], &range].concat();
+    let names = git(&root, &plain(&names), &[]).await?;
     let new = match upto {
         Some(_) => String::new(),
         None => {
             let args = ["ls-files", "--others", "--exclude-standard"];
-            git(&root, &[&PLAIN_NAMES[..], &args].concat(), &[]).await?
+            git(&root, &plain(&args), &[]).await?
         }
     };
-    if text.len() > MAX_DIFF {
-        let cut = crate::scrub::head(&text, MAX_DIFF).len();
-        let rest = text.len() - cut;
-        text.truncate(cut);
-        text.push_str(&format!(
-            "\n[diff cut: {rest} more bytes; read the files]\n"
-        ));
+    let private: Vec<&str> = (names.lines().chain(new.lines()))
+        .filter(|name| is_private(name))
+        .collect();
+    let skip: Vec<String> = private
+        .iter()
+        .map(|name| format!(":(top,literal,exclude){name}"))
+        .collect();
+    let skip: Vec<&str> = ["--"]
+        .into_iter()
+        .chain(skip.iter().map(String::as_str))
+        .collect();
+    let show = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+    let show = [&show[..], &range, &skip].concat();
+    let mut diff = git(&root, &plain(&show), &[]).await?;
+    if diff.len() > MAX_DIFF {
+        let stat = [&["diff", "--stat=1000"][..], &range, &skip].concat();
+        let stat = git(&root, &plain(&stat), &[]).await?;
+        let stat = crate::scrub::head(&stat, 16 * 1024);
+        let cut = crate::scrub::head(&diff, MAX_DIFF.saturating_sub(stat.len())).len();
+        diff = format!(
+            "Every changed file (`git diff --stat`):\n{stat}\n\
+             The diff is cut after {cut} of {} bytes; read the files for the rest.\n\n{}",
+            diff.len(),
+            &diff[..cut]
+        );
     }
+    let mut text = String::new();
+    if upto.is_none() {
+        let status = git(
+            &root,
+            &plain(&["--no-optional-locks", "status", "--short"]),
+            &[],
+        )
+        .await?;
+        if !status.trim().is_empty() {
+            let status = crate::scrub::head(&status, 8 * 1024);
+            text.push_str(&format!("`git status --short`:\n{status}\n"));
+        }
+    }
+    text.push_str(&diff);
+    let new: Vec<&str> = new.lines().filter(|n| !private.contains(n)).collect();
     if !new.is_empty() {
         text.push_str("\nUntracked files (read them directly):\n");
-        text.push_str(crate::scrub::head(&new, 8 * 1024));
+        text.push_str(crate::scrub::head(&(new.join("\n") + "\n"), 8 * 1024));
+    }
+    if !private.is_empty() {
+        let names = crate::scrub::head(&private.join(", "), 4 * 1024).to_string();
+        text.push_str(&format!(
+            "\nLeft out because they may hold secrets; do not read them: {names}\n"
+        ));
     }
     Ok((!text.trim().is_empty()).then_some(text))
 }
