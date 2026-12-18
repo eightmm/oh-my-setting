@@ -4,6 +4,7 @@ use crate::{
     billing, cache,
     config::{Config, Login, OnExhausted, Paths, Project},
     history::{self, History},
+    millis,
     process::{self, End, Spec},
     provider::{Auth, Billing, Capabilities, Capability, Event, Job, Kind, Status, classify},
     quota::Overage,
@@ -2146,9 +2147,4 @@ fn wire_id(run: &str, key: &str) -> String {
         b >> 52,
         b & 0xffff_ffff_ffff
     )
-}
-
-fn millis() -> i64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.map_or(0, |d| d.as_millis() as i64)
 }
