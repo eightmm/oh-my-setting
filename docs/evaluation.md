@@ -150,8 +150,9 @@ request; loaded, its declaration adds 2,269 characters. The limit became 3,863, 
 3,798 plus these 65, with 3,862 used.
 
 `oms_status about=all_models` (every model, where `models` shows the newest of each
-family) adds 13 characters to the schema; "pull request" written "PR" in the same tool
-pays 10 of them. The limit became 3,866, with 3,865 used.
+family) adds 13 characters to the schema; "pull request" written "PR" and "the context
+window" written "the context" in the same tool pay for them, so 3,858 are used under the
+same limit.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

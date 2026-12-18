@@ -672,10 +672,13 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 }
             }
             let hidden: usize = shelves.iter().map(|s| s.hidden).sum();
+            let fewer = shelves.iter().any(|s| s.lines.len() < s.all.len());
             if !all && hidden > 0 {
                 say!(
                     "\n+{hidden} older hidden: `oms-v2 models --all` lists every model; a hidden one still runs when named."
                 );
+            } else if !all && fewer {
+                say!("\n`oms-v2 models --all` lists every model.");
             }
         }
         Command::Run(args) => return start(&manager, args, json).await,

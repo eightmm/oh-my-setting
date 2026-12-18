@@ -356,7 +356,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		description:
 			"Read only: Git, CI, PR, agents, jobs, other computers, plan limits, paid approvals, context use. " +
 			"recap: where work stands after a resume, handoff or compaction. checks: tests project files name, not run, with last results. " +
-			"models: providers, models, efforts. context: what fills the context window. revoke_paid: withdraw paid approvals if asked.",
+			"models: providers, models, efforts. context: what fills the context. revoke_paid: withdraw paid approvals if asked.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
 		],

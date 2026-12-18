@@ -696,6 +696,7 @@ export default function oms(pi: ExtensionAPI): void {
 						done: () => done(),
 					},
 					tab,
+					all,
 				);
 				return hub;
 			},
@@ -714,7 +715,7 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, quota, models [all], doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
 			["agents", "quota", "models", "models all", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
@@ -748,7 +749,7 @@ export default function oms(pi: ExtensionAPI): void {
 					if (TABS.includes(tab as Tab) && tab !== "memory") {
 						await open(ctx, tab as Tab, tab === "models" && value === "all");
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models [all], doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");

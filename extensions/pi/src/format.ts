@@ -234,10 +234,11 @@ export function models(p: Provider, shelves?: Shelf[], all = false): string {
 	return [provider(p), ...shelf(p, shelves, all), ...capabilities(p)].join("\n");
 }
 
-/** The line after a view that leaves models out, with `how` to see them all; nothing when none is left out. */
+/** The line after a view that shows fewer models than there are, with `how` to see them all. */
 export function hidden(shelves: Shelf[] | undefined, how: string): string[] {
 	const count = (shelves ?? []).reduce((sum, s) => sum + s.hidden, 0);
-	return count ? [`+${count} older hidden: ${how} lists every model; a hidden one still runs when named.`] : [];
+	if (count) return [`+${count} older hidden: ${how} lists every model; a hidden one still runs when named.`];
+	return (shelves ?? []).some((s) => s.lines.length < s.all.length) ? [`${how} lists every model.`] : [];
 }
 
 /** What OMS can do with it, by level; unsupported is left out, never shown as more. */

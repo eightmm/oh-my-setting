@@ -63,9 +63,11 @@ export class Hub implements Component {
 	private again = false;
 	private closed = false;
 
-	constructor(host: HubHost, tab: Tab = "agents") {
+	/** `all`: the models tab starts with every model. */
+	constructor(host: HubHost, tab: Tab = "agents", all = false) {
 		this.host = host;
 		this.tab = tab;
+		this.all = all;
 		void this.load();
 	}
 

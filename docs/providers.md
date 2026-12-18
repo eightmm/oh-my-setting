@@ -453,10 +453,11 @@ show each account's models from the core's one view (`models` of
 - A dated snapshot (`…-2026-01-02`, `…-20260102`) goes behind the same name
   without the date. A variant `<name>-<word>` (`-healthcare`, `-mini`) goes behind
   `<name>` and is named on its row as `+healthcare`.
-- What automatic routing picks on that account for each profile stays, marked
-  `default` (an ask's profile), `fast` or `deep`, and so does a model run on that
-  account in the last 30 days of run records (`used 3d ago`). A model on this
-  computer is marked `local`.
+- What automatic routing picks on that account for each profile by its settings
+  stays, marked `default` (an ask's profile), `fast` or `deep`; a spent plan keeps
+  these marks. So does a model that a run of that account last succeeded on in the
+  past 30 days, as far as the kept run records go (`used 3d ago`). A model on this
+  computer is marked `local`, and `only when named` where routing runs it only then.
 - An account that needs a login, or is a metered API key, is one line with its
   count. So is a group of Pi's models paid for otherwise than the account, such as
   an API key Pi found: `openai (billing unknown): 45 models, run only when named`.

@@ -5,7 +5,7 @@
 use crate::{
     bench::ago,
     config::{Config, Project},
-    provider::{Auth, Billing, Location, ModelInfo, Status},
+    provider::{Auth, Billing, Location, ModelInfo, State, Status},
     routing::{self, Want},
     types::{Action, Mode, Profile},
 };
@@ -109,15 +109,21 @@ fn parse(id: &str) -> Name {
     }
 }
 
-/// Paid for otherwise than the account and not on the user's computers: such a
-/// model runs only when a request names it.
-fn elsewhere(status: &Status, m: &ModelInfo) -> Option<Billing> {
-    let local = matches!(
+/// On this computer or one of the user's.
+fn local(m: &ModelInfo) -> bool {
+    matches!(
         m.execution_location,
         Some(Location::Local | Location::Remote)
-    );
-    m.billing
-        .filter(|b| *b != status.billing && *b != Billing::Local && !local)
+    ) || m.billing == Some(Billing::Local)
+}
+
+/// How a model is paid for when that is not the account's own plan or key, which
+/// routing reads the same way: such a model, and one on the user's computers,
+/// runs only when a request names it.
+fn elsewhere(status: &Status, m: &ModelInfo) -> Option<Billing> {
+    m.billing.filter(|b| {
+        !(*b == status.billing && matches!(b, Billing::Subscription | Billing::Metered))
+    })
 }
 
 fn billed(billing: Billing) -> &'static str {
@@ -129,7 +135,7 @@ fn billed(billing: Billing) -> &'static str {
     }
 }
 
-fn named_only(billing: Billing) -> &'static str {
+fn only_when(billing: Billing) -> &'static str {
     match billing {
         Billing::Metered => "run only when named, with the user's yes",
         _ => "run only when named",
@@ -146,8 +152,14 @@ fn efforts(m: &ModelInfo) -> String {
 
 /// What automatic routing would pick on this account for each profile, as the
 /// tag each pick gets.
+/// They follow the settings, not what is left now: a spent plan keeps its marks.
 fn picks(status: &Status, cfg: &Config) -> BTreeMap<String, Vec<&'static str>> {
     let mut out: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
+    let status = &Status {
+        quota: None,
+        state: State::Available,
+        ..status.clone()
+    };
     let default = Action::Ask.default_profile();
     for (profile, tag) in [
         (Profile::Fast, "fast"),
@@ -252,15 +264,16 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
             .flatten()
             .map(|t| t.to_string())
             .collect();
-        if matches!(m.execution_location, Some(Location::Local))
-            || m.billing == Some(Billing::Local)
-        {
-            tags.push("local".into());
-        } else if matches!(m.execution_location, Some(Location::Remote)) {
-            tags.push("on your host".into());
+        let named = elsewhere(status, m).is_some();
+        match m.execution_location {
+            Some(Location::Remote) => tags.push("on your host".into()),
+            _ if local(m) => tags.push("local".into()),
+            _ => {}
         }
-        if let Some(b) = elsewhere(status, m) {
-            tags.push(format!("{}, only when named", billed(b)));
+        match elsewhere(status, m) {
+            _ if local(m) && named => tags.push("only when named".into()),
+            Some(b) => tags.push(format!("{}, only when named", billed(b))),
+            None => {}
         }
         tags.extend(recent(m));
         tags
@@ -284,7 +297,7 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
         return shelf;
     }
     if status.billing == Billing::Metered {
-        let only = named_only(Billing::Metered);
+        let only = only_when(Billing::Metered);
         shelf.lines = vec![format!("  API key, metered: {count} models, {only}")];
         return shelf;
     }
@@ -300,8 +313,11 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
     let mut groups = Vec::new();
     let mut open: Vec<&ModelInfo> = Vec::new();
     for (key, list) in inner {
+        // Models on the user's computers stay rows, marked.
         let bill = elsewhere(status, list[0]);
-        let same = list.iter().all(|m| elsewhere(status, m) == bill);
+        let same = list
+            .iter()
+            .all(|m| elsewhere(status, m) == bill && !local(m));
         match bill.filter(|_| same) {
             Some(b) => {
                 let name = if key.is_empty() {
@@ -313,7 +329,7 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
                     "  {name} ({}): {} models, {}",
                     billed(b),
                     list.len(),
-                    named_only(b)
+                    only_when(b)
                 ));
             }
             _ => open.extend(list),
@@ -502,11 +518,21 @@ mod tests {
             gone,
             model("gpt-9-luna", &[]),
         ];
-        let shelf = shelf(
-            &account("codex", "codex", models),
-            &Config::default(),
-            1_000_000,
-        );
+        // A spent plan keeps the marks of its settings.
+        let mut spent = account("codex", "codex", models);
+        spent.state = State::Exhausted;
+        spent.quota = Some(crate::quota::Quota {
+            windows: vec![crate::quota::Window {
+                id: "weekly".into(),
+                group: None,
+                used_percent: 100.0,
+                resets_at: Some(crate::now() + 86_400),
+            }],
+            overage: crate::quota::Overage::Disabled,
+            observed_at: crate::now(),
+            source: "test".into(),
+        });
+        let shelf = shelf(&spent, &Config::default(), 1_000_000);
         assert_eq!(
             ids(&shelf.lines),
             ["gpt-9.2-sol", "gpt-9.1-sol", "gpt-9-luna"]
@@ -545,7 +571,7 @@ mod tests {
             shelf.lines.iter().map(words).collect::<Vec<_>>(),
             [
                 "openai-codex/gpt-9.2-sol",
-                "vllm/qwen9 local",
+                "vllm/qwen9 local, only when named",
                 "openai (billing unknown): 3 models, run only when named"
             ]
         );

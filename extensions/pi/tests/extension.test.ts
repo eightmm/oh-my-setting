@@ -555,6 +555,7 @@ run("the status names what waits, other sessions and what fills the context", as
 	const models = body(await r.tool("oms_status", { about: "models" }));
 	assert.match(models, /^codex: logged in, subscription \(pro\), [^\n]*\n {2}gpt-9-astra {2}low…high {2}deep\n/);
 	assert.match(models, /\nclaude: login required, [^\n]*\n {2}login required: 3 models\n/);
+	assert.match(models, /\nabout=all_models lists every model\.\nRouting now/);
 	assert.match(body(await r.tool("oms_status", { about: "all_models" })), /^codex: [^\n]*\n {2}gpt-9-astra /);
 	// Why each provider would or would not run, read without asking a model.
 	assert.match(models, /\nread-only asks:\n {2}agy gemini-9-neon chosen: [^\n]*left out unless named: gemini-9-argon/);
