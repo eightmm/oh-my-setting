@@ -91,6 +91,9 @@ pub struct Goal {
     /// Usage limits in a row that paused it; each pauses it longer.
     #[serde(default)]
     pub limits: u32,
+    /// What the shell of the session puts before every command, a line of its own.
+    #[serde(default)]
+    pub prefix: Option<String>,
     #[serde(default)]
     signature: String,
     /// The last checks, oldest first.
@@ -129,6 +132,8 @@ pub enum Op {
         /// The user asked in a new message, so a paused or stopped goal may go.
         #[serde(default)]
         replace: bool,
+        /// The user's shell prefix, which a run of a criterion's command carries.
+        prefix: Option<String>,
     },
     /// `limit`: a plan ran out, so it goes on at `until`, or at the reset of the
     /// plan of `main_provider` as the core last read it.
@@ -285,6 +290,7 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
             workers,
             approved,
             replace,
+            prefix,
         } => {
             match found?.map(|g| g.state) {
                 Some(State::Active) => {
@@ -362,6 +368,7 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
                 idle: 0,
                 same: 0,
                 limits: 0,
+                prefix,
                 signature: String::new(),
                 checks: Vec::new(),
                 progress: None,
@@ -537,6 +544,7 @@ fn tick(
     run: Option<String>,
 ) -> Result<()> {
     let (count, started, goal_cwd) = (goal.items.len(), goal.started_at, goal.cwd.clone());
+    let prefix = goal.prefix.clone();
     let Some(entry) = item.checked_sub(1).and_then(|at| goal.items.get_mut(at)) else {
         return Err(Failure::invalid(match count {
             0 => "this goal has no criteria; its check decides".to_string(),
@@ -552,7 +560,7 @@ fn tick(
         };
         let r = manager.get(id)?;
         let good = r.action == Action::Job
-            && r.task == *command
+            && (r.task == *command || prefix.is_some_and(|p| r.task == format!("{p}\n{command}")))
             && r.cwd == goal_cwd
             && r.session.as_deref() == Some(session)
             && r.created_at >= started
@@ -656,6 +664,7 @@ mod tests {
             idle: 0,
             same: 0,
             limits: 0,
+            prefix: None,
             signature: String::new(),
             checks: Vec::new(),
             progress: None,

@@ -293,7 +293,10 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 				const checked = ci ? { ci: true } : check ? { check } : {};
 				const limits = { ...(turns ? { turns } : {}), ...(hours ? { hours } : {}), ...(tokens ? { tokens } : {}), ...(workers ? { workers } : {}) };
 				const asked = { ...(criteria?.length ? { criteria } : {}), ...(stop_when ? { stop_when } : {}), ...(unlocked ? { replace: true } : {}) };
-				const start = (approved: boolean) => update({ op: "start", cwd: ctx.cwd, objective, ...checked, ...asked, ...limits, ...(approved ? { approved } : {}) });
+				// Pi's bash runs each command behind it.
+				const prefix = pi.getSettings().shellCommandPrefix;
+				const start = (approved: boolean) =>
+					update({ op: "start", cwd: ctx.cwd, objective, ...checked, ...asked, ...limits, ...(prefix ? { prefix } : {}), ...(approved ? { approved } : {}) });
 				// The core says first whether it would take this goal; a check command then waits for the user,
 				// since it runs after every turn outside the guards of a tool call.
 				const { goal: g } = await start(false).catch(async (error: Error) => {

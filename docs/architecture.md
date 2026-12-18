@@ -333,7 +333,7 @@ limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
 `agent.run` enforces for the session), the last 10 check results and the model's
 progress.
 A criterion is `{text, command}`, the command optional. A tick is `verified` by a run
-of exactly that command, started by the same session (a background `bash`) where the
+of exactly that command (behind Pi's shell prefix, if one is set), started by the same session (a background `bash`) where the
 goal works, since the second the goal was set, that exited 0; one run verifies every
 criterion of the same command, and a tick that names a run still going waits for it.
 Agents' answers, other commands and words alone count as claimed, and a criterion

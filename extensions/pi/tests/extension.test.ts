@@ -1159,6 +1159,8 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	}
 	await assert.rejects(r.tool("oms_goal", { action: "set", objective: "better" }), /a goal needs a check: a command, ci, or criteria/);
 	const { details } = await r.tool("oms_agents", { action: "review", task: "look" });
+	// Pi's bash runs commands behind the user's prefix.
+	r.settings.shellCommandPrefix = "set -e";
 	r.ctx.mode = "rpc";
 	await r.emit("resources_discover", {});
 	// The user approves the commands that verify the criteria.

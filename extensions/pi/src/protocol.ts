@@ -133,6 +133,7 @@ export interface Goal {
 	idle: number;
 	same: number;
 	limits: number;
+	prefix: string | null;
 	checks: { at: number; said: string; passed: boolean }[];
 	progress: string | null;
 	started_at: number;
@@ -156,6 +157,8 @@ export type GoalOp =
 			approved?: boolean;
 			/** The user asked in this turn, so a paused or stopped goal may be replaced. */
 			replace?: boolean;
+			/** Pi's shell prefix, a line before each command of its bash. */
+			prefix?: string;
 	  }
 	| { op: "pause"; reason: string; limit?: boolean; until?: number; main_provider?: string }
 	| { op: "resume"; model?: boolean }

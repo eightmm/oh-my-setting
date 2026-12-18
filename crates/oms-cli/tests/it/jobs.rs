@@ -160,7 +160,7 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     // Times count in seconds: one from the second before the goal is older.
     let early = finish(&mut c, &rig, "true", json!({"session": "s1"}));
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    let mut start = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "port it", "criteria": criteria, "turns": 5, "workers": 1});
+    let mut start = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "port it", "criteria": criteria, "turns": 5, "workers": 1, "prefix": "set -e"});
     let unasked = c.call("goal.update", start.clone()).unwrap_err();
     assert!(message(unasked).contains("once the user approved it"));
     start["approved"] = json!(true);
@@ -196,7 +196,8 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
         let refused = c.call("goal.update", tick(item, &run)).unwrap_err();
         assert!(message(refused).contains("where the goal works, in this session"));
     }
-    let passed = finish(&mut c, &rig, "test -f a.txt", s1.clone());
+    // Behind the user's shell prefix it is still that command.
+    let passed = finish(&mut c, &rig, "set -e\ntest -f a.txt", s1.clone());
     let ticked = c.call("goal.update", tick(1, &passed)).unwrap();
     assert_eq!(ticked["goal"]["items"][0]["verified"], true);
     let progress = json!({"session": "s1", "op": "update", "progress": "ported; tests left"});
