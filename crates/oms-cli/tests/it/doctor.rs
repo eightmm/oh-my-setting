@@ -522,3 +522,75 @@ fn a_command_that_waits_for_the_stop_signal_ends_its_own_way() {
     assert_eq!(out.status.code(), Some(130));
     eventually("the command is gone", || !alive(&measured()));
 }
+
+#[test]
+fn doctor_says_per_provider_what_worked_what_failed_and_where_a_failure_goes() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let run = c.finish("FAKE=auth@codex x", json!({}));
+    assert_eq!(run["provider"], "claude", "{run}");
+    let why = run["candidates"].as_array().unwrap().iter();
+    let why: Vec<_> = why
+        .map(|c| (c["provider"].clone(), c["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        why[..2],
+        [
+            (json!("codex"), json!("tried")),
+            (json!("claude"), json!("chosen"))
+        ]
+    );
+    drop(c);
+    let (before, models) = (rig.read("calls"), rig.model_calls().len());
+    let out = rig.cli(&["doctor"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    // A provider's line and the indented lines under it.
+    let said = |id: &str| {
+        let mut rest = text
+            .lines()
+            .skip_while(|l| !l.starts_with(&format!("{id} ")));
+        let head = rest.next().unwrap_or_default();
+        let under = rest.take_while(|l| l.starts_with(' '));
+        [head]
+            .into_iter()
+            .chain(under)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let codex = said("codex");
+    assert!(
+        codex.contains("version codex 9.9.9: no run seen working on it yet"),
+        "{text}"
+    );
+    // However long ago, in whatever unit the span uses.
+    assert!(
+        codex.contains("no success recorded; last failure "),
+        "{codex}"
+    );
+    assert!(
+        codex.contains(" ago: auth_required: Not logged in"),
+        "{codex}"
+    );
+    assert!(codex.contains("a read-only ask goes here; if it fails: claude, then agy"));
+    let claude = said("claude");
+    assert!(
+        claude.contains("version claude 9.9.9: runs seen working on it"),
+        "{text}"
+    );
+    assert!(claude.contains("3 models; limits readable"));
+    assert!(claude.contains("last success ") && claude.contains(" ago; no failure recorded"));
+    assert!(claude.contains("a read-only ask comes here as a fallback; if it fails: agy"));
+    let kiro = "a read-only ask skips it: kiro is not in `order`, so it runs only when named";
+    assert!(said("kiro").contains(kiro), "{text}");
+    let all = rig.json(&["doctor"])["compatibility"].clone();
+    assert_eq!(
+        all[0]["last_failure"]["error"]["kind"], "auth_required",
+        "{all}"
+    );
+    assert_eq!(all[1]["verified_version"], "claude 9.9.9");
+    assert_eq!(all[1]["routing"]["if_it_fails"], json!(["agy"]));
+    // Read from records and the readings a session kept: no provider CLI was
+    // started, only Pi's version for the Tools part.
+    let calls = rig.read("calls").replace("pi --version\n", "");
+    assert_eq!((calls, rig.model_calls().len()), (before, models));
+}
