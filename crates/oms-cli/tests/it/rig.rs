@@ -182,7 +182,7 @@ impl Rig {
     pub fn serve(&self) -> Client {
         let mut client = self.serve_raw();
         client
-            .call("initialize", json!({"protocol_version": 4}))
+            .call("initialize", json!({"protocol_version": 5}))
             .unwrap();
         client
     }

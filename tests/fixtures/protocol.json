@@ -1,5 +1,5 @@
 {
-  "protocol_version": 4,
+  "protocol_version": 5,
   "methods": {
     "initialize": ["bash", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["providers"],
@@ -85,6 +85,8 @@
   ],
   "deliveries": ["queued", "in_prompt", "sent", "acknowledged", "rejected", "unsupported"],
   "actions": ["ask", "delegate", "review", "verify"],
+  "run_actions": ["ask", "delegate", "review", "verify", "job", "remote"],
+  "remote_run": ["remote"],
   "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"],
   "memory_scopes": ["user", "machine", "project", "task", "experiment"],
   "memory_kinds": ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"],

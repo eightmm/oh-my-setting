@@ -29,6 +29,7 @@ export function seconds(run: Run, now = Date.now() / 1000): number {
 /** The agent, or for a job what it runs. */
 export const who = (run: Run): string => {
 	if (run.action === "job") return (clean(run.name ?? run.task).trim().split("\n", 1)[0] ?? "").slice(0, 80);
+	if (run.action === "remote") return `${run.remote?.machine ?? "elsewhere"}: ${clean(run.task).trim().split("\n", 1)[0] ?? ""}`.slice(0, 80);
 	const paid = run.route.find((r) => r.endsWith("paid per use"));
 	return [run.provider ?? "unassigned", run.model, run.effort, paid].filter(Boolean).join(" ");
 };

@@ -1,6 +1,6 @@
 // The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 5;
 
 export const RUN_STATUSES = [
 	"queued",
@@ -20,6 +20,8 @@ const LIVE: readonly RunStatus[] = ["queued", "waiting", "starting", "running", 
 export const DELIVERIES = ["queued", "in_prompt", "sent", "acknowledged", "rejected", "unsupported"] as const;
 export type Delivery = (typeof DELIVERIES)[number];
 export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
+/** `job` is a shell command in the background, `remote` one on another computer; no agent does either. */
+export const RUN_ACTIONS = [...ACTIONS, "job", "remote"] as const;
 export const PROFILES = ["fast", "balanced", "deep"] as const;
 export const VERDICTS = ["accepted", "partially_accepted", "rejected", "superseded"] as const;
 export type Verdict = (typeof VERDICTS)[number];
@@ -63,8 +65,7 @@ export interface Paid {
 
 export interface Run {
 	id: string;
-	/** `job` is a shell command in the background; no agent does it. */
-	action: (typeof ACTIONS)[number] | "job";
+	action: (typeof RUN_ACTIONS)[number];
 	mode: "read_only" | "write";
 	task: string;
 	cwd: string;
@@ -111,6 +112,8 @@ export interface Run {
 	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
 	/** The `seq` of the last entry of its event log; absent from a core built before the log. */
 	seq?: number;
+	/** Of a `remote` run: what was last learned there. */
+	remote?: Work;
 }
 
 export const EVENT_KINDS = ["status", "activity", "instruction", "recovered", "truncated"] as const;
