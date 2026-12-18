@@ -124,8 +124,7 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 	if (!p.quota?.windows.length) return p.provider === "pi" ? only("muted", "Pi reports no limits", "no limits reported") : only("muted", "limits unknown", "unknown");
 	const age = now - p.quota.observed_at;
 	// Also a recent reading that stands in for one that failed says how old it is.
-	const kept = p.checked_at - p.quota.observed_at > 60;
-	const old = age > OLD || kept ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.max(1, Math.round(age / 60))}m` : `${Math.round(age / 3600)}h`} ago`) : "";
+	const old = age > OLD || p.quota.kept ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.max(1, Math.round(age / 60))}m` : `${Math.round(age / 3600)}h`} ago`) : "";
 	// After its reset a window says nothing until the next reading.
 	const open = p.quota.windows.filter((w) => !(w.resets_at && w.resets_at <= now));
 	const refused = open.map((r) => refusal(r.id)).find(Boolean);

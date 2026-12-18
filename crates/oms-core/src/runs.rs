@@ -2268,5 +2268,7 @@ mod tests {
         let waits: Vec<_> = (1..=4).map(|n| keep_for(n, false)).collect();
         assert_eq!(waits, [15, 60, STATUS_TTL, STATUS_TTL]);
         assert_eq!((keep_for(0, true), keep_for(0, false)), (15, STATUS_TTL));
+        let secs = |k: Kind| k.probe_limit().as_secs();
+        assert_eq!((secs(Kind::Codex), secs(Kind::Kiro)), (15, 25));
     }
 }

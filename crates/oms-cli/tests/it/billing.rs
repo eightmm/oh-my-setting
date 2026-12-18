@@ -139,6 +139,9 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
             "{said}"
         );
         assert_eq!(out.status.success(), !refused, "{said}");
+        // Unnamed, it is passed over.
+        let plan = rig.json(&["run", "--dry-run", "--json", "u"]);
+        assert_eq!(plan["choices"][0]["provider"] != "codex", refused, "{plan}");
     }
     // Claude's extra usage at its own spend limit pays for nothing more.
     rig.put(

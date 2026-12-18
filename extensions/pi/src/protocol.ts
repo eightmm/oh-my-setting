@@ -146,6 +146,8 @@ export interface Provider {
 		overage: "disabled" | "enabled" | "unknown";
 		observed_at: number;
 		source: string;
+		/** Kept from an earlier reading because this one failed. */
+		kept?: boolean;
 	} | null;
 	/** What OMS can do with it, by capability: see `Support`. Absent from a core built before they were added. */
 	capabilities?: Record<string, Support>;

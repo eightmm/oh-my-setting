@@ -138,7 +138,9 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	// Limits of one model beside the plan's own stay one row: the binding one.
 	assert.equal(text(provider("claude", [["weekly", null, 85.8, now + 37 * 3600], ["fable-weekly", "fable", 2.5, now + 37 * 3600]])), "claude █░░░░ 14% left · week · 37h");
 	// A reading that stands in for one that failed says how old it is, however recent.
-	const kept = provider("codex", [["weekly", null, 92, now + 3 * 86400]], { checked_at: now }, now - 240);
+	const kept = provider("codex", [["weekly", null, 92, now + 3 * 86400]], {}, now - 240);
+	assert.equal(text(kept), "codex █░░░░ 8% left · low · week · 3d");
+	kept.quota!.kept = true;
 	assert.equal(text(kept), "codex █░░░░ 8% left · low · week · 3d · read 4m ago");
 	// A refusal beside the limits names its cause and borrows no reset of theirs, now or hours later.
 	const edu = provider("codex-work", [["5h", null, 0, now + 3600], ["weekly", null, 20, now + 5 * 86400], ["spend_limit", null, 100, null]]);
