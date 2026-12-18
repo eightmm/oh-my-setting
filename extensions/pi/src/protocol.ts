@@ -31,6 +31,8 @@ export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 export const CHECK_KINDS = ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"] as const;
 export const CHECK_SCOPES = ["affected", "full"] as const;
 export const RESULT_STATES = ["passed", "failed", "blocked", "inconclusive", "stale"] as const;
+/** Why a check did not pass, as its files, log and earlier jobs suggest; only `code` is fixed by editing; `unknown` when nothing said. */
+export const FAILURE_CAUSES = ["code", "environment", "dependency", "network", "resources", "timeout", "flaky", "pre_existing", "unknown"] as const;
 /** A check named by one of the project's files, with the last result of the job that ran it. */
 export interface Check {
 	command: string;
@@ -54,6 +56,8 @@ export interface Check {
 		summary: string;
 		log: string | null;
 		environment: string[];
+		cause: (typeof FAILURE_CAUSES)[number] | null;
+		evidence: string | null;
 	} | null;
 }
 export const SCOPES = ["user", "machine", "project", "task", "experiment"] as const;
@@ -133,11 +137,13 @@ export interface Run {
 	exit_code: number | null;
 	log: string | null;
 	workspace_observation?: {
-		before: { tree: string; omitted: number; head?: string } | null;
-		after: { tree: string; omitted: number; head?: string } | null;
+		before: { tree: string; omitted: number; head?: string; clean?: boolean } | null;
+		after: { tree: string; omitted: number; head?: string; clean?: boolean } | null;
 		machine?: string;
 		environment?: string[];
 	};
+	/** Why a job that failed or timed out did so, as its record tells. */
+	failure_cause?: { cause: (typeof FAILURE_CAUSES)[number]; evidence: string | null };
 	/** A queued run that waits until then for its plan to reset. */
 	resume_at?: number | null;
 	/** How the `verify` command of a write run ended in its copy. */
@@ -535,12 +541,15 @@ export interface Methods {
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	"goal.get": [{ session: string }, { goal: Goal | null }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
-	/** The notes seen from `cwd`, closest first; `text` has a line for each that fits. */
-	"memory.recall": [{ cwd: string; query?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
-	/** `known`: the same note was kept already. A new note needs scope, kind and source; a correction (`replace`) keeps those it omits. */
+	/** The notes seen from `cwd`, closest first: only those `query` matches, or those `prefer` matches first. `text` has a line for each that fits. */
+	"memory.recall": [{ cwd: string; query?: string; prefer?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
+	/**
+	 * `known`: the same note was kept already. `similar`: up to three that share half its words, never a refusal; absent from older cores.
+	 * A new note needs scope, kind and source; a correction (`replace`) keeps those it omits.
+	 */
 	"memory.save": [
 		{ cwd: string; scope?: Note["scope"]; kind?: Note["kind"]; content: string; source?: Note["source"]; key?: string; replace?: string },
-		{ entry: Note; known: boolean },
+		{ entry: Note; known: boolean; similar?: Note[] },
 	];
 	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
