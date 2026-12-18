@@ -1017,8 +1017,13 @@ async fn outlast(
 /// Its output, or the end of a job's, reached the user here: what it left there
 /// may go once its files are as they came.
 /// It names where the run was, as it outlives the record.
+/// Of a job, also when Slurm had last submitted it: a requeue submits it anew.
 fn seen(store: &Store, record: &Record) {
-    let what = format!("{} {}", record.machine, record.place);
+    let mut what = format!("{} {}", record.machine, record.place);
+    let rows = record.slurm.iter().flat_map(|s| &s.rows);
+    if let Some(at) = rows.filter_map(|r| r.submitted_at).max() {
+        what += &format!(" {at}");
+    }
     let _ = write_atomic(
         &store.remote().join(format!("{}.read", record.id)),
         what.as_bytes(),

@@ -374,11 +374,11 @@ started() {
 	starts_asked=1
 	local one ids=
 	for one in $READ; do
-		one=$(cat "$base"/*/runs/"${one%@*}"/slurm 2>/dev/null | head -n 1)
+		one=$(cat "$base"/*/runs/"${one%%@*}"/slurm 2>/dev/null | head -n 1)
 		[[ $one =~ ^[0-9]+$ ]] && ids=$ids,$one
 	done
 	[ -n "$ids" ] || return 0
-	if starts_now=$(quiet sacct -X -n -P -j "${ids#,}" -o JobID,Start); then
+	if starts_now=$(quiet sacct -X -n -P -j "${ids#,}" -o JobID,Start,Submit); then
 		starts_known=1
 	else
 		case $starts_now in *"storage is disabled"*) starts_known=off ;; esac
@@ -386,23 +386,31 @@ started() {
 }
 # Whether Slurm started the job of run $1 again after it was read on the workstation,
 # as when it was requeued: then what it did since was not read. 1 for no, 2 when the
-# accounting cannot say. READ says how many seconds ago each was read there; the time
-# on the way counts as later reading, so a start in those few seconds is not told apart.
+# accounting cannot say. READ names, for each run read there, how many seconds ago and
+# when Slurm had last submitted its job then; a requeue submits it anew. Of a read
+# that names no submit time only the clock tells, with two seconds to spare.
 reran() {
-	local id=${1##*/} ago job at
+	local id=${1##*/} ago job seen
 	[ -s "$1/slurm" ] || return 1
 	ago=" $READ "
 	case $ago in *" $id@"*) ;; *) return 1 ;; esac
 	ago=${ago#*" $id@"}
 	ago=${ago%% *}
+	case $ago in *@*) seen=${ago#*@} ago=${ago%%@*} ;; esac
 	[ "$starts_known" != off ] || return 1
 	job=$(cat "$1/slurm")
 	[ -n "$starts_known" ] && [[ $ago =~ ^[0-9]+$ ]] && [[ $job =~ ^[0-9]+$ ]] || return 2
-	at=$(printf '%s\n' "$starts_now" | awk -F '|' -v id="$job" '$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 {
+	# The latest start and submit time of any part of it.
+	set -- $(printf '%s\n' "$starts_now" | awk -F '|' -v id="$job" '$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 {
 		if ($2 ~ /^[0-9]+$/ && $2 + 0 > m) m = $2 + 0
-	} END { print m + 0 }')
+		if ($3 ~ /^[0-9]+$/ && $3 + 0 > s) s = $3 + 0
+	} END { print m + 0, s + 0 }')
 	: "${clock:=$(date +%s)}"
-	[ "$at" -gt $((clock - ago)) ]
+	if [[ $seen =~ ^[0-9]+$ ]]; then
+		[ "$2" != 0 ] && [ "$2" != "$seen" ] || [ "$1" -gt $((clock - ago)) ]
+	else
+		[ "$1" != 0 ] && [ "$1" -ge $((clock - ago - 2)) ]
+	fi
 }
 # One copy of a project: what it is and who used it. Unless something speaks against
 # it, OMS made it, no file differs from its commit or is new, and every run that used

@@ -260,7 +260,11 @@ pub(super) fn done(store: &Store, machine: &str, of: impl Fn(&str) -> bool) -> S
         };
         let age = crate::store::age(&file).unwrap_or(FORGOTTEN);
         let text = std::fs::read_to_string(file.path()).unwrap_or_default();
-        let (m, place) = text.split_once(' ').unwrap_or_default();
+        let mut words = text.split(' ');
+        let (m, place) = (
+            words.next().unwrap_or_default(),
+            words.next().unwrap_or_default(),
+        );
         if age < FORGOTTEN && here(m, place) {
             done.push(id.into());
         }
@@ -268,13 +272,23 @@ pub(super) fn done(store: &Store, machine: &str, of: impl Fn(&str) -> bool) -> S
     done.join(" ")
 }
 
-/// How many seconds ago each run of `done` was read here, for those read at all:
-/// the machine tells by its own clock whether Slurm started one again since.
+/// How many seconds ago each run of `done` was read here, for those read at all, and
+/// of a job when Slurm had last submitted it then: the machine tells whether Slurm
+/// started one again since.
 pub(super) fn read_ago(store: &Store, done: &str) -> String {
     let ago = |id: &str| {
-        let file = std::fs::metadata(store.remote().join(format!("{id}.read"))).ok()?;
+        let path = store.remote().join(format!("{id}.read"));
+        let file = std::fs::metadata(&path).ok()?;
         let ago = file.modified().ok()?.elapsed().map_or(0, |d| d.as_secs());
-        Some(format!("{id}@{ago}"))
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        let submitted = text
+            .split(' ')
+            .nth(2)
+            .and_then(|t| t.trim().parse::<i64>().ok());
+        Some(match submitted {
+            Some(at) => format!("{id}@{ago}@{at}"),
+            None => format!("{id}@{ago}"),
+        })
     };
     let all: Vec<_> = done.split(' ').filter_map(ago).collect();
     all.join(" ")

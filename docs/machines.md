@@ -90,7 +90,7 @@ a requeued job keeps its copy; while the queue cannot be read, every copy with a
 that Slurm started again after its output was read, as when it was requeued, counts as unread
 until you `attach` it again: `attach` and `jobs` follow it anew while it waits or runs, `attach`
 shows how its last run ended, and once it has ended the accounting (`sacct`) says when it last
-started. If Slurm cannot be asked, `attach` says that what it shows may be of an earlier run, and
+started and was last submitted (a requeue submits it anew). If Slurm cannot be asked, `attach` says that what it shows may be of an earlier run, and
 that does not count as read. While the accounting does not answer,
 such a copy is kept; where it is switched off, nothing can tell, and the read counts. A run
 still running or waiting, one whose state nobody can tell, a copy whose files Git cannot list

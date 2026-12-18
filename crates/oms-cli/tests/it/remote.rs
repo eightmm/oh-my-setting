@@ -1679,6 +1679,28 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
         err(&attach).contains("Slurm ran this job again: FAILED"),
         "{attach:?}"
     );
+    // Requeued within the second it was read: the accounting names another submit.
+    let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let read = fs::metadata(&mark).unwrap().modified().unwrap();
+    rig.put(
+        "far/slurm/101.start",
+        &format!("{}\n", secs(read).as_secs() - 1),
+    );
+    set(&rig, "101", 8, &(submitted + 200).to_string());
+    let copy = used_by(&seen(&["storage"]), &first).clone();
+    assert_eq!(copy["keep"], unread, "{copy}");
+    // A read that names no submit, as before: the clock, with two seconds to spare.
+    let text = rig.read(&format!(".local/state/oms-v2/remote/{first}.read"));
+    let words: Vec<_> = text.split(' ').take(2).collect();
+    rig.put(
+        &format!(".local/state/oms-v2/remote/{first}.read"),
+        &words.join(" "),
+    );
+    let file = fs::File::options().write(true).open(&mark).unwrap();
+    file.set_modified(read).unwrap();
+    let copy = used_by(&seen(&["storage"]), &first).clone();
+    assert_eq!(copy["keep"], unread, "{copy}");
+    rig.cli(&["attach", &first]);
     let gone = seen(&["cleanup", "--yes"]);
     assert!(!there(used_by(&gone, &first)), "{gone:?}");
 }
