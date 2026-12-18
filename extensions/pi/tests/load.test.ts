@@ -509,8 +509,9 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		// Its own folder for long outputs goes with it.
 		assert.deepEqual(readdirSync(tmpdir()).filter((name) => name.startsWith(`oms-pi-${child.pid}-`)), []);
 	};
-	// What a worker that was killed left behind.
-	const left = join(tmpdir(), "oms-pi-2147483646-left");
+	// What a worker that was killed left behind: no process has a number above the
+	// kernel's limit, and this run's own number keeps another run of the suite apart.
+	const left = join(tmpdir(), `oms-pi-${2147483646 - process.pid}-left`);
 	mkdirSync(left, { recursive: true });
 	const names = (sent: Request) => sent.tools?.map((t: { function: { name: string } }) => t.function.name).sort() ?? [];
 	const answers = (sent: Request | undefined) => {
