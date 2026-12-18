@@ -1668,4 +1668,50 @@ mod tests {
         look(&mut all, now, &nobody);
         assert!(all.is_empty(), "an old ended schedule goes");
     }
+
+    #[test]
+    fn ended_schedules_go_with_their_directory_and_past_the_newest_hundred() {
+        let now = utc("2026-07-01T12:00Z");
+        let add = || Add {
+            in_minutes: Some(5),
+            remind: Some("x".into()),
+            ..Add::default()
+        };
+        let mut all: Vec<Schedule> = (0..105)
+            .map(|i| {
+                let mut s = schedule(add(), now);
+                s.end(State::Cancelled, "test", now - 1000 + i as i64);
+                s
+            })
+            .collect();
+        let mut gone = schedule(add(), now);
+        gone.cwd = "/nonexistent/oms-test-dir".into();
+        gone.end(State::Cancelled, "test", now - 10);
+        all.push(gone);
+        let mut stays = schedule(add(), now);
+        stays.cwd = "/nonexistent/oms-test-dir".into();
+        stays.end(State::Cancelled, "test", now - 2000);
+        stays
+            .history
+            .push(Fire::new(now - 5, now - 5, Outcome::Started, None));
+        all.push(stays);
+        look(&mut all, now, &nobody);
+        let there = all
+            .iter()
+            .filter(|s| s.cwd == "/nonexistent/oms-test-dir")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            (there.len(), there[0].ended_at),
+            (1, Some(now - 2000)),
+            "the one whose directory is gone goes; the one whose run may go on stays"
+        );
+        let smallest = all
+            .iter()
+            .filter(|s| s.cwd != "/nonexistent/oms-test-dir")
+            .filter_map(|s| s.ended_at)
+            .min()
+            .unwrap();
+        assert_eq!(smallest, now - 1000 + 5);
+        assert_eq!(all.len(), 101);
+    }
 }
