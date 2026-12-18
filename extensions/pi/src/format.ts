@@ -250,12 +250,19 @@ export function group({ group: g, runs, comparison }: GroupReport): string {
 	}
 	const combined = g.combined;
 	if (combined) {
-		const missing = g.parts.filter((p) => !combined.parts.includes(p.label)).map((p) => p.label);
-		const which = missing.length ? `Parts ${combined.parts.join(", ")} (not ${missing.join(", ")})` : `All of ${combined.parts.join(", ")}`;
-		out.push("", combined.patch ? `${which} fit together: oms_changes apply ${g.id} adopts them at once.` : "No combined patch.");
+		out.push("", combined.patch ? `${holds(g)} fit together: oms_changes apply ${g.id} adopts them at once.` : "No combined patch.");
 		out.push(...combined.conflicts.map((c) => `Conflict: ${c}`), ...combined.notes);
 		if (!combined.patch && runs.some((run) => run.patch)) out.push("Single parts can be adopted by their run ids.");
 	}
 	out.push(...g.notes);
 	return clean(out.join("\n"));
+}
+
+/** Which parts a batch's combined patch holds, and every one it leaves out, with why. */
+export function holds(g: GroupReport["group"]): string {
+	const taken = g.combined?.parts ?? [];
+	const why = (p: GroupReport["group"]["parts"][number]) =>
+		p.state !== "succeeded" ? p.state : p.outside.length ? "changed files outside its scope" : "changed no file";
+	const out = g.parts.filter((p) => !taken.includes(p.label)).map((p) => `part ${p.label} (${why(p)})`);
+	return out.length ? `Parts ${taken.join(", ")} of ${g.parts.length}, without ${out.join(", ")},` : `All ${g.parts.length} parts`;
 }

@@ -1019,8 +1019,34 @@ impl Manager {
                 "group {id} has no combined patch: {why}"
             )));
         };
-        Ok((group.task, base.commit, PathBuf::from(patch)))
+        // Never silently partial: the change's label names what it leaves out.
+        let label = format!("{} ({})", group.task, holds(&group.parts, &combined.parts));
+        Ok((label, base.commit, PathBuf::from(patch)))
     }
+}
+
+/// Which parts a combined patch holds and, by name and why, which it leaves out.
+fn holds(parts: &[Part], taken: &[String]) -> String {
+    let out: Vec<String> = parts
+        .iter()
+        .filter(|p| !taken.contains(&p.label))
+        .map(|p| match p.state {
+            PartState::Succeeded if !p.outside.is_empty() => {
+                format!("{} changed files outside its scope", p.label)
+            }
+            PartState::Succeeded => format!("{} changed no file", p.label),
+            state => format!("{} {}", p.label, format!("{state:?}").to_lowercase()),
+        })
+        .collect();
+    let all = parts.len();
+    if out.is_empty() {
+        return format!("all {all} parts");
+    }
+    format!(
+        "parts {} of {all}; left out: part {}",
+        taken.join(", "),
+        out.join(", part ")
+    )
 }
 
 #[cfg(test)]

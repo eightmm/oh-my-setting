@@ -7,7 +7,7 @@ import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionCont
 import { Type } from "typebox";
 import type { Look } from "./advisor.ts";
 import type { Core } from "./core.ts";
-import { clean, rough, who } from "./format.ts";
+import { clean, holds, rough, who } from "./format.ts";
 import type { Change, Changes, Methods, Run } from "./protocol.ts";
 
 /** Longer than this a look may not hold up the agent. */
@@ -21,6 +21,12 @@ const HARMLESS =
 	/^(read|grep|find|ls|tool_search|oms_(agents|status|changes|handoff|machines)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
 
 export function changes(pi: ExtensionAPI, core: Core) {
+	/** For a batch, which parts its patch holds and which it leaves out: it is never silently partial. */
+	async function partial(id: string): Promise<string | undefined> {
+		if (!id.startsWith("g")) return undefined;
+		const { group } = await core.call("agent.group", { id });
+		return group.combined?.patch ? `${holds(group)} are in this patch.` : undefined;
+	}
 	/** The state before the part of the turn that is not recorded yet; null when there is no repository. */
 	let before: string | null | undefined;
 	/** The end of the last turn, for the advisor, which asks for the same. */
@@ -142,12 +148,13 @@ export function changes(pi: ExtensionAPI, core: Core) {
 				const session = ctx.sessionManager.getSessionId();
 				const forward = action === "apply";
 				const done = await core.call("history.undo", { ...which, session, forward });
-				return text(outcome(done, id, forward), done.entry ? (forward ? "applied" : "undone") : "unchanged", id, done.entry?.id);
+				return text([await partial(id), outcome(done, id, forward)].filter(Boolean).join("\n"), done.entry ? (forward ? "applied" : "undone") : "unchanged", id, done.entry?.id);
 			}
 			const forward = /^[rg]/.test(id);
 			const shown = await core.call("history.show", which);
 			const trial = shown.total ? await core.call("history.undo", { ...which, forward, dry_run: true }) : undefined;
-			return text([...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"), "shown", id);
+			const note = await partial(id);
+			return text([...(note ? [note] : []), ...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"), "shown", id);
 		},
 	});
 	pi.registerTool({ ...tool, exposure: "deferred" });

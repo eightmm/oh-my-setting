@@ -98,19 +98,22 @@ run("independent answers come back labelled, with where they differ and no vote"
 	assert.equal(r.messages.length, 0, "the members send no messages of their own");
 });
 
-run("a background batch arrives as one message and its parts go in together", async (r) => {
-	const parts = [{ task: "PUT=x" }, { task: "PUT=y", scope: ["y"] }];
+run("a background batch arrives as one message and its parts go in together, naming any left out", async (r) => {
+	const crash = ["codex", "claude", "agy", "kiro", "pi"].map((p) => `FAKE=crash@${p}`).join(" ");
+	const parts = [{ task: "PUT=x" }, { task: crash }, { task: "PUT=y", scope: ["y"] }];
 	const started = await r.tool("oms_team", { action: "batch", task: "FAKE=put", parts, background: true });
-	const id = /Started (g\w+) with 2 runs/.exec(body(started))?.[1] ?? "";
+	const id = /Started (g\w+) with 3 runs/.exec(body(started))?.[1] ?? "";
 	assert.ok(id, body(started));
 	await until("message", () => r.messages.length > 0);
 	await r.tool("oms_status", {});
 	assert.equal(r.messages.length, 1);
-	assert.match(r.messages[0]?.message.content, new RegExp(`Part 1: succeeded\n[^]*Part 2: succeeded\n[^]*All of 1, 2 fit together: oms_changes apply ${id} adopts them at once`));
+	const told = r.messages[0]?.message.content;
+	assert.match(told, new RegExp(`Part 1: succeeded\n[^]*Part 2: failed, tried 2 times\n[^]*Part 3: succeeded\n[^]*Parts 1, 3 of 3, without part 2 \\(failed\\), fit together: oms_changes apply ${id} adopts them at once`));
 	assert.equal(existsSync(join(r.repo, "x")), false, "nothing is applied before it is asked for");
-	assert.match(body(await r.tool("oms_changes", { id })), /apply would fit/);
-	await r.tool("oms_changes", { id, action: "apply" });
+	assert.match(body(await r.tool("oms_changes", { id })), /^Parts 1, 3 of 3, without part 2 \(failed\), are in this patch\.\n[^]*apply would fit/);
+	assert.match(body(await r.tool("oms_changes", { id, action: "apply" })), /^Parts 1, 3 of 3, without part 2 \(failed\), are in this patch\.\nApplied/);
 	assert.ok(existsSync(join(r.repo, "x")) && existsSync(join(r.repo, "y")));
+	assert.match(body(await r.tool("oms_changes", {})), /left out: part 2 failed/);
 	assert.match(body(await r.tool("oms_team", { action: "result", id })), /· done\]/);
 });
 
