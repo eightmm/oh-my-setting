@@ -1619,18 +1619,18 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     set(&rig, "101", 1, "COMPLETED");
     assert!(rig.cli(&["attach", &first]).status.success());
     // Requeued, run and ended while nobody looked: the accounting says it started after
-    // it was read, and nothing takes its copy until it is read again.
+    // Slurm was asked for what was read, and nothing takes its copy until it is read
+    // again. Both by the cluster's clock, so a slow connection changes nothing.
     let mark = rig
         .home
         .join(format!(".local/state/oms-v2/remote/{first}.read"));
-    let read = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
-    let file = fs::File::options().write(true).open(&mark).unwrap();
-    file.set_modified(read).unwrap();
-    let started = std::time::SystemTime::now() - std::time::Duration::from_secs(50);
-    let started = started.duration_since(std::time::UNIX_EPOCH).unwrap();
-    rig.put("far/slurm/101.start", &format!("{}\n", started.as_secs()));
+    let text = fs::read_to_string(&mark).unwrap();
+    let asked: i64 = text.split(' ').nth(3).unwrap().trim().parse().unwrap();
+    rig.put("far/slurm/101.start", &format!("{}\n", asked + 1));
+    rig.put("far.slow", "2");
     let third = submit();
     let all = seen(&["cleanup", "--yes"]);
+    fs::remove_file(rig.home.join("far.slow")).unwrap();
     assert_ne!(used_by(&all, &first)["path"], used_by(&all, &third)["path"]);
     let copy = used_by(&all, &first);
     assert!(there(copy) && copy["keep"] == unread, "{copy}");
@@ -1680,25 +1680,23 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
         err(&attach).contains("Slurm ran this job again: FAILED"),
         "{attach:?}"
     );
-    // Requeued within the second it was read: the accounting names another submit.
+    // Requeued, by a start well before it was read: the accounting names another submit.
     let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap();
     let read = fs::metadata(&mark).unwrap().modified().unwrap();
     rig.put(
         "far/slurm/101.start",
-        &format!("{}\n", secs(read).as_secs() - 1),
+        &format!("{}\n", secs(read).as_secs() - 5),
     );
     set(&rig, "101", 8, &(submitted + 200).to_string());
     let copy = used_by(&seen(&["storage"]), &first).clone();
     assert_eq!(copy["keep"], unread, "{copy}");
-    // A read that names no submit, as before: the clock, with two seconds to spare.
+    // A read from before OMS kept when Slurm was asked: nobody can tell, so it stays.
     let text = rig.read(&format!(".local/state/oms-v2/remote/{first}.read"));
     let words: Vec<_> = text.split(' ').take(2).collect();
     rig.put(
         &format!(".local/state/oms-v2/remote/{first}.read"),
         &words.join(" "),
     );
-    let file = fs::File::options().write(true).open(&mark).unwrap();
-    file.set_modified(read).unwrap();
     let copy = used_by(&seen(&["storage"]), &first).clone();
     assert_eq!(copy["keep"], unread, "{copy}");
     // Requeued, run and ended again a moment ago: the controller names the new submit

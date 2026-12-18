@@ -121,6 +121,10 @@ pub struct Submitted {
     pub rows: Vec<Job>,
     /// Looks in a row that found nothing certain.
     unsure: u32,
+    /// When Slurm was last asked about it, by the cluster's own clock: what a read
+    /// showed is of then, and only a start since then is news.
+    #[serde(default)]
+    pub asked_at: Option<i64>,
 }
 
 impl Record {
@@ -789,7 +793,7 @@ pub async fn start(
     let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());
     let done = storage::done(store, asked.machine, |place| place == record.place);
-    let read = storage::read_ago(store, &done);
+    let read = storage::reads(store, &done);
     let vars = [
         ("DONE", done.as_str()),
         ("READ", read.as_str()),
@@ -927,6 +931,8 @@ struct Found {
     odd: usize,
     /// The accounting did not answer, so a job that is missing may well have ended.
     blind: bool,
+    /// The cluster's clock before it asked Slurm.
+    clock: Option<i64>,
 }
 
 /// One connection for all that lives on a machine, shared by every session. A
@@ -957,6 +963,7 @@ async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading<Found>> {
         let texts = Mutex::new(vec![Vec::new()]);
         let mut said = |line: &str| match word(line) {
             Word::Run(id, code) => found.runs.push((id, code)),
+            Word::Clock(at) => found.clock = Some(at),
             Word::Other if line == "blind" => found.blind = true,
             Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
             other => ended = Some(other),
@@ -1013,6 +1020,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     if slurm.job.is_none() {
         return false;
     }
+    slurm.asked_at = found.clock.or(slurm.asked_at);
     let rows = owned;
     if rows.is_empty() && found.blind {
         slurm.state = "out of the queue; the accounting does not answer".into();
@@ -1180,12 +1188,14 @@ async fn outlast(
 /// Its output, or the end of a job's, reached the user here: what it left there
 /// may go once its files are as they came.
 /// It names where the run was, as it outlives the record.
-/// Of a job, also when Slurm had last submitted it: a requeue submits it anew.
+/// Of a job, also when Slurm had last submitted it, as a requeue submits it anew, and
+/// when Slurm was asked for what was read, by the cluster's clock (`-` for unknown).
 fn seen(store: &Store, record: &Record) {
     let mut what = format!("{} {}", record.machine, record.place);
-    let rows = record.slurm.iter().flat_map(|s| &s.rows);
-    if let Some(at) = rows.filter_map(|r| r.submitted_at).max() {
-        what += &format!(" {at}");
+    if let Some(slurm) = &record.slurm {
+        let submitted = slurm.rows.iter().filter_map(|r| r.submitted_at).max();
+        let known = |at: Option<i64>| at.map_or("-".into(), |at| at.to_string());
+        what += &format!(" {} {}", known(submitted), known(slurm.asked_at));
     }
     let _ = write_atomic(
         &store.remote().join(format!("{}.read", record.id)),
@@ -1260,7 +1270,9 @@ async fn again(
         ("SLURM", "1"),
     ];
     let (texts, mut heard, mut blind) = (Mutex::new(vec![Vec::new()]), None, false);
+    let mut clock = None;
     let mut said = |line: &str| match word(line) {
+        Word::Clock(at) => clock = Some(at),
         Word::Other if line == "blind" => blind = true,
         Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
         Word::Other => {}
@@ -1293,6 +1305,11 @@ async fn again(
     let later = |j: &Job| j.submitted_at.zip(before).is_some_and(|(at, b)| at > b);
     let owned = || jobs.iter().filter(|j| record.owns(j));
     if !owned().any(|j| j.live() || later(j)) {
+        // What is read now is of this moment.
+        if let Some(slurm) = record.slurm.as_mut().filter(|_| clock.is_some()) {
+            slurm.asked_at = clock;
+            save(link.store, record)?;
+        }
         return Ok(true);
     }
     let mut now = record.clone();
@@ -1300,6 +1317,7 @@ async fn again(
         &mut now,
         &Found {
             jobs: owned().cloned().collect(),
+            clock,
             ..Found::default()
         },
     );
@@ -1494,6 +1512,8 @@ enum Word {
     Job(String),
     /// How a command ended that nobody follows.
     Run(String, Option<i32>),
+    /// The machine's clock, in Unix seconds.
+    Clock(i64),
     Other,
 }
 
@@ -1514,6 +1534,7 @@ fn word(line: &str) -> Word {
         "refused" => Word::Not(rest.into()),
         "note" => Word::Note(rest.into()),
         "job" => Word::Job(rest.trim().into()),
+        "clock" => rest.trim().parse().map_or(Word::Other, Word::Clock),
         "run" => {
             let (id, code) = rest.split_once(' ').unwrap_or((rest, ""));
             Word::Run(id.into(), code.trim().parse().ok())

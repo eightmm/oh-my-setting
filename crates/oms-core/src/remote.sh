@@ -369,6 +369,7 @@ held() {
 		case $? in
 		0) echo "Slurm started a job there again after it was read on the workstation" ;;
 		2) echo "nobody could ask the accounting whether Slurm started a job there again" ;;
+		3) echo "a run there was read before OMS kept when Slurm was asked; read it again to let its copy go" ;;
 		esac
 	}
 }
@@ -391,26 +392,27 @@ started() {
 }
 # Whether Slurm started the job of run $1 again after it was read on the workstation,
 # as when it was requeued: then what it did since was not read. 1 for no, 2 when the
-# accounting cannot say. READ names, for each run read there, how many seconds ago and
-# when Slurm had last submitted its job then; a requeue submits it anew. Of a read
-# that names no submit time only the clock tells, with two seconds to spare. The
+# accounting cannot say, 3 when nobody knows when what was read was asked of Slurm.
+# READ names, for each run read there, when Slurm had last submitted its job then (a
+# requeue submits it anew) and when Slurm was asked for what was read, both by this
+# cluster's clocks, or `-`. A start since then, with a second to spare, is news. The
 # controller names a new submit first, also of a rerun that ended a moment ago; until
 # the accounting has the rerun, its latest row is the one that was requeued. Of a
 # job, `slurmed` must have asked Slurm before.
 reran() {
-	local id=${1##*/} ago job seen
+	local id=${1##*/} read job seen asked
 	[ -s "$1/slurm" ] || return 1
-	ago=" $READ "
-	case $ago in *" $id@"*) ;; *) return 1 ;; esac
-	ago=${ago#*" $id@"}
-	ago=${ago%% *}
-	case $ago in *@*) seen=${ago#*@} ago=${ago%%@*} ;; esac
+	read=" $READ "
+	case $read in *" $id@"*) ;; *) return 1 ;; esac
+	read=${read#*" $id@"}
+	read=${read%% *}
+	seen=${read%%@*} asked=${read#*@}
 	job=$(cat "$1/slurm")
 	[[ $seen =~ ^[0-9]+$ ]] && [ -n "$jobs_known" ] && [[ $job =~ ^[0-9]+$ ]] &&
 		printf '%s\n' "$jobs_now" | awk -v id="$job" -v seen="$seen" '($1 == id || index($1, id "_") == 1 || index($1, id "+") == 1) &&
 			$3 ~ /^[0-9]+$/ && $3 + 0 > seen + 0 { found = 1 } END { exit !found }' && return 0
 	[ "$starts_known" != off ] || return 1
-	[ -n "$starts_known" ] && [[ $ago =~ ^[0-9]+$ ]] && [[ $job =~ ^[0-9]+$ ]] || return 2
+	[ -n "$starts_known" ] && [[ $job =~ ^[0-9]+$ ]] || return 2
 	# Requeued, and the accounting does not have the rerun yet.
 	printf '%s\n' "$starts_now" | awk -F '|' -v id="$job" '$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 {
 		if (!($1 in at) || $3 + 0 >= at[$1]) { at[$1] = $3 + 0; state[$1] = $4 }
@@ -420,12 +422,9 @@ reran() {
 		if ($2 ~ /^[0-9]+$/ && $2 + 0 > m) m = $2 + 0
 		if ($3 ~ /^[0-9]+$/ && $3 + 0 > s) s = $3 + 0
 	} END { print m + 0, s + 0 }')
-	: "${clock:=$(date +%s)}"
-	if [[ $seen =~ ^[0-9]+$ ]]; then
-		[ "$2" != 0 ] && [ "$2" != "$seen" ] || [ "$1" -gt $((clock - ago)) ]
-	else
-		[ "$1" != 0 ] && [ "$1" -ge $((clock - ago - 2)) ]
-	fi
+	[[ $seen =~ ^[0-9]+$ ]] && [ "$2" != 0 ] && [ "$2" != "$seen" ] && return 0
+	[[ $asked =~ ^[0-9]+$ ]] || return 3
+	[ "$1" != 0 ] && [ "$1" -ge $((asked - 1)) ]
 }
 # One copy of a project: what it is and who used it. Unless something speaks against
 # it, OMS made it, no file differs from its commit or is new, and every run that used
@@ -457,7 +456,7 @@ copy() {
 		[ ! -s "$one/slurm" ] || started
 		say used "$place" "$name" "${one##*/}" "$state" "$(stat -c %Y "$one/tree" 2>/dev/null || echo 0)" "$(
 			reran "$one"
-			case $? in 0) echo again ;; 2) echo unknown ;; esac
+			case $? in 0 | 3) echo again ;; 2) echo unknown ;; esac
 		)"
 		why=${why:-$(held "$state" "${one##*/}" "$one")}
 	done < <(users "$t")
@@ -561,6 +560,7 @@ control)
 	say end 0
 	;;
 state)
+	say clock "$(date +%s)"
 	for one in $RUNS; do
 		run=$base/$one
 		if [ -e "$run/exit" ]; then
