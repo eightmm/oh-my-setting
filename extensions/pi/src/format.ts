@@ -138,6 +138,9 @@ export function facts(run: Run): string {
 	const unread = told.filter((t) => t.delivery !== "acknowledged" && t.delivery !== "in_prompt").map((t) => t.delivery);
 	if (unread.length) out.push(`Instructions given while it ran: ${told.length}; not acknowledged by its CLI: ${unread.length} (${[...new Set(unread)].join(", ")}).`);
 	for (const note of run.route.filter((r) => /^(no diff|overlap: |verify did not run|independen|not independent)/.test(r))) out.push(note);
+	const counts = new Map<string, number>();
+	for (const { severity } of run.findings) counts.set(severity, (counts.get(severity) ?? 0) + 1);
+	if (counts.size) out.push(`Findings, worst first in its report: ${[...counts].map(([s, n]) => `${n} ${s}`).join(", ")}.`);
 	return clean(out.join("\n"));
 }
 

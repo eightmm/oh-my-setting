@@ -16,6 +16,7 @@ import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
+import { detached, focused, Notifier } from "./notify.ts";
 import { later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
@@ -57,7 +58,7 @@ const KEPT = Symbol.for("oms-v2.kept");
 const CHOSEN = Symbol.for("oms-v2.chosen");
 const shelf = globalThis as {
 	[KEPT]?: Kept;
-	[CHOSEN]?: { advisor: Mode; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval> };
+	[CHOSEN]?: { advisor: Mode; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
 };
 
 const ADVISOR: Record<Mode, string> = {
@@ -119,10 +120,33 @@ export default function oms(pi: ExtensionAPI): void {
 	let told = false;
 	// A core of another protocol, kept over /reload, only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
+	const notifier = new Notifier(
+		{
+			settings: () => core.notify(),
+			pi: (text, level) => context?.ui.notify(text, level),
+			watching: (id) => hub?.watching(id) ?? false,
+			focused,
+			get write() {
+				return context?.mode === "tui" && process.stdout.isTTY ? (text: string) => void process.stdout.write(text) : undefined;
+			},
+			run: detached,
+		},
+		// Kept until Pi quits: a run's end can be told again to the next session.
+		(chosen.told ??= new Set()),
+	);
+	let asked = 0;
+	/** Checks of the goal that run now: the goal's end is told, not each check's. */
+	const checks = new Set<string>();
 	const consent = new Consent((chosen.approvals ??= new Map()), {
 		session: () => context?.sessionManager.getSessionId(),
 		minutes: () => core.approval(),
 		withdraw: (session, account) => void core.call("agent.withdraw", { session, account }).catch(() => {}),
+		asking: () =>
+			notifier.notify({
+				key: `paid:${process.pid}:${++asked}`,
+				title: "OMS: a paid run waits for your answer",
+				text: "Answer in Pi; this notice answers nothing.",
+			}),
 	});
 	pi.on("input", (event) => {
 		if (event.source !== "extension") consent.heard();
@@ -207,6 +231,9 @@ export default function oms(pi: ExtensionAPI): void {
 		else {
 			live.delete(run.id);
 			ended.set(run.id, run);
+			// The advisor's reviews are no work the user waits for.
+			const checked = checks.delete(run.id);
+			if (!checked && owner(run) === context?.sessionManager.getSessionId() && background.get(run.id) !== "advice") notifier.ended(run);
 			const [oldest] = ended.keys();
 			if (ended.size > 50 && oldest) ended.delete(oldest);
 			deliver(run);
@@ -408,7 +435,7 @@ export default function oms(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String({ description: "Goal, paths, constraints, what to report" })),
-			id: Type.Optional(Type.String({ description: "result, cancel, verify: the run; ask, delegate: follow up" })),
+			id: Type.Optional(Type.String({ description: "result, cancel, verify: the run; ask, delegate, review: follow up" })),
 			provider: Type.Optional(
 				Type.String({ description: "Omit to let OMS choose, or an account from oms_status; paid only if the user asked" }),
 			),
@@ -418,7 +445,7 @@ export default function oms(pi: ExtensionAPI): void {
 			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy" })),
 			verify: Type.Optional(Type.String({ description: "write: test command" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
-			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B" })),
+			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			transcript: Type.Optional(Type.Boolean({ description: "result: output so far, or from offset" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
@@ -636,7 +663,11 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const goal = goals(pi, {
 		core,
-		command: (ctx, line, timeout) => command(pi, core, ctx, line, timeout),
+		command: async (ctx, line, timeout) => {
+			const run = await command(pi, core, ctx, line, timeout);
+			checks.add(run.id);
+			return run;
+		},
 		waiting: () =>
 			ready.size > 0 ||
 			[...background].some(([id, kind]) => {
@@ -645,6 +676,7 @@ export default function oms(pi: ExtensionAPI): void {
 			}),
 		leaving: () => passing.waiting,
 		changed: () => hud.paint(),
+		tell: (event) => notifier.notify(event),
 	});
 
 	/** Uses an account for its provider until Pi quits; the provider's name goes back. */
@@ -857,6 +889,9 @@ export default function oms(pi: ExtensionAPI): void {
 		void goal.settled(ctx, aborted);
 	});
 	pi.on("session_shutdown", async (event) => {
+		// Who quits is at Pi; after /new or /reload a notice still due goes out now.
+		if (event.reason !== "quit") await notifier.flush();
+		notifier.close();
 		context = undefined;
 		goal.leave();
 		hud.stop(event.reason !== "quit");

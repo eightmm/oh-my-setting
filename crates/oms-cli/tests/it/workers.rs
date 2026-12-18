@@ -407,9 +407,10 @@ fn a_result_carries_summary_findings_evidence_and_usage() {
                 .unwrap()
                 .starts_with("The change is fine.")
         );
+        // The worst first.
         assert_eq!(
-            run["findings"][0],
-            json!({"severity": "high", "text": "a.txt:1 wrong greeting"})
+            run["findings"],
+            json!([{"severity": "high", "text": "a.txt:1 wrong greeting"}, {"severity": "low", "text": "gone.txt:9 unused"}])
         );
         // gone.txt does not exist, so it is no evidence.
         assert_eq!(run["evidence"], json!(["a.txt:1"]));
@@ -520,6 +521,19 @@ fn a_review_shows_no_secret_however_it_is_named_moved_or_nested() {
         prompt.contains(r#"do not read them: "caf\351/.env""#),
         "{prompt}"
     );
+    // As a pull request is seen: what its base did since they parted stays out.
+    rig.git(&["checkout", "-q", "-b", "later", &before]);
+    fs::write(rig.repo.join("later.txt"), "the base moved on\n").unwrap();
+    commit("later");
+    rig.git(&["checkout", "-q", "-"]);
+    let prompt = review(&mut c, Some(format!("later...{after}")));
+    assert!(
+        !prompt.contains("kept-out") && !prompt.contains("later.txt"),
+        "{prompt}"
+    );
+    assert!(prompt.contains(r#""caf\351/.env""#), "{prompt}");
+    let prompt = review(&mut c, Some(format!("later..{after}")));
+    assert!(prompt.contains("later.txt"), "{prompt}");
 
     for (n, name) in odd.iter().enumerate() {
         fs::write(rig.repo.join(name), format!("kept-out-{n}\n")).unwrap();
@@ -1232,6 +1246,17 @@ fn a_follow_up_continues_the_provider_session() {
     assert_eq!(run["provider"], "claude");
     assert!(rig.model_calls()[1].contains("--resume s-claude"));
     assert!(!rig.read("task.claude").contains("You are a worker"));
+    // A review again, after a fix: with what it found before.
+    let review = json!({"action": "review", "provider": "claude"});
+    let first = c.finish("look", review.clone());
+    let mut again = review;
+    again["continue_run"] = first["id"].clone();
+    assert_eq!(c.finish("fixed", again)["status"], "succeeded");
+    let told = rig.read("task.claude");
+    assert!(
+        told.contains("whether it is fixed or still present"),
+        "{told}"
+    );
     let moved = c.try_run(
         "x",
         json!({"continue_run": first["id"], "provider": "codex"}),

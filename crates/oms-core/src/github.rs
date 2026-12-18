@@ -143,6 +143,14 @@ impl Hosted {
     }
 }
 
+impl Here {
+    /// `owner/name#N` of a pull request asked for by number, in lower case.
+    pub fn asked(&self) -> Option<String> {
+        let n = self.number?;
+        Some(format!("{}/{}#{n}", self.owner, self.name).to_lowercase())
+    }
+}
+
 pub fn over(pull: &Pull) -> bool {
     matches!(pull.state.as_str(), "closed" | "merged")
 }
@@ -157,6 +165,8 @@ pub struct Here {
     name: String,
     /// The branch under its name there; empty when detached.
     branch: String,
+    /// The pull request asked about by number, whose head this commit was.
+    pub number: Option<u64>,
 }
 
 /// None without a commit, or where Git would not push to GitHub.
@@ -205,7 +215,68 @@ pub async fn here(cwd: &Path) -> Result<Option<Here>> {
         owner,
         name,
         branch: branch.into(),
+        number: None,
     }))
+}
+
+/// A pull request by its number in the repository of `cwd`, or by its address on
+/// github.com; there it is followed at its head as it is now.
+pub async fn pull_request(cwd: &Path, asked: &str) -> Result<Here> {
+    let refuse = || {
+        Failure::invalid(format!(
+            "`{asked}` is no pull request: give its number, or https://github.com/OWNER/REPO/pull/N"
+        ))
+    };
+    let (mut here, number) = if let Ok(number) = asked.parse::<u64>() {
+        let here = self::here(cwd).await?.ok_or_else(|| {
+            Failure::invalid("a number needs a repository here that is pushed to GitHub")
+        })?;
+        (here, number)
+    } else {
+        let path = asked
+            .strip_prefix("https://github.com/")
+            .ok_or_else(refuse)?;
+        let parts: Vec<&str> = path.strip_suffix('/').unwrap_or(path).split('/').collect();
+        let plain = |w: &str| {
+            !w.is_empty()
+                && !w.starts_with('.')
+                && w.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        };
+        let [owner, name, "pull", number] = parts[..] else {
+            return Err(refuse());
+        };
+        let number = number.parse().ok().filter(|_| plain(owner) && plain(name));
+        let worktree = git(cwd, &["rev-parse", "--show-toplevel"], &[]).await;
+        let here = Here {
+            worktree: worktree.map_or_else(|_| cwd.into(), |w| w.trim().into()),
+            commit: String::new(),
+            host: "github.com".into(),
+            owner: owner.into(),
+            name: name.into(),
+            branch: String::new(),
+            number: None,
+        };
+        (here, number.ok_or_else(refuse)?)
+    };
+    let query = "query($owner:String!,$name:String!,$pr:Int!){repository(owner:$owner,name:$name){pullRequest(number:$pr){headRefOid}}}";
+    let pr = format!("pr={number}");
+    let repo = [&*here.owner, &*here.name];
+    let reply = graphql(&here, query, repo, &["-F", &pr]).await?;
+    let found = words(&reply, "/data/repository/pullRequest/headRefOid");
+    let found = found.filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()));
+    here.commit = found
+        .ok_or_else(|| {
+            Failure::invalid(format!(
+                "{}/{} has no pull request #{number}",
+                here.owner, here.name
+            ))
+        })?
+        .into();
+    // Its branch may be in a fork, and one of the same name here is another.
+    here.branch.clear();
+    here.number = Some(number);
+    Ok(here)
 }
 
 /// Host, owner and name in the address of a remote, if the host is a GitHub.
@@ -245,14 +316,29 @@ pub async fn status(store: &Store, here: &Here, refresh: bool) -> Result<Reading
         &here.commit,
         &here.branch,
     ];
-    let name = cache::name("github", &parts.map(String::as_str));
+    let number = here.number.map(|n| n.to_string()).unwrap_or_default();
+    let by_number = here.number.map(|_| &*number);
+    let parts: Vec<&str> = parts.iter().map(|p| p.as_str()).chain(by_number).collect();
+    let name = cache::name("github", &parts);
     let read = async |before: Option<Hosted>| {
         let (branch, oid) = (
             format!("ref=refs/heads/{}", here.branch),
             format!("oid={}", here.commit),
         );
         let repo = [&*here.owner, &*here.name];
-        let reply = graphql(here, QUERY, repo, &["-f", &branch, "-f", &oid]).await?;
+        let (mut query, mut more) = (QUERY.to_string(), vec!["-f", &branch, "-f", &oid]);
+        let pr = here.number.map(|n| format!("pr={n}"));
+        if let Some(pr) = &pr {
+            query = query
+                .replacen("$oid:GitObjectID!)", "$oid:GitObjectID!,$pr:Int!)", 1)
+                .replacen(
+                    "{nameWithOwner\n",
+                    "{nameWithOwner pullRequest(number:$pr){...pull}\n",
+                    1,
+                );
+            more.extend(["-F", pr]);
+        }
+        let reply = graphql(here, &query, repo, &more).await?;
         parse(&reply, here, before).ok_or_else(|| {
             let text = "gh answered without a repository";
             Failure::new(FailureKind::MalformedOutput, text)
@@ -337,10 +423,19 @@ fn parse(reply: &Value, here: &Here, before: Option<Hosted>) -> Option<Hosted> {
     let linked = "associatedPullRequests/nodes";
     // Other pull requests may contain this commit as well.
     let this = |p: &&Value| words(p, "/headRefOid") == Some(&here.commit);
-    let mut pulls: Vec<_> = rows(repo, &format!("/object/{linked}"))
-        .filter(this)
-        .chain(rows(repo, &format!("/ref/{linked}")))
-        .collect();
+    // One asked for by number is that one, also when it has moved on or comes from a
+    // fork, whose commits GitHub links to no pull request.
+    let mut pulls: Vec<_> = match here.number {
+        Some(_) => repo
+            .get("pullRequest")
+            .filter(|p| p.is_object())
+            .into_iter()
+            .collect(),
+        None => rows(repo, &format!("/object/{linked}"))
+            .filter(this)
+            .chain(rows(repo, &format!("/ref/{linked}")))
+            .collect(),
+    };
     pulls.sort_by_key(|p| words(p, "/state") != Some("OPEN"));
     let name = words(repo, "/nameWithOwner")?;
     let theirs = |p| head(p).map(checks).unwrap_or_default();

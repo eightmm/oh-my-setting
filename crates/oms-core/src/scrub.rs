@@ -98,6 +98,29 @@ fn patterns(text: &str) -> Cow<'_, str> {
     }
 }
 
+/// Others' text as a terminal and a model would see it: without controls, line and
+/// paragraph separators, direction marks and invisible characters, which could hide
+/// words or pass for a line of ours. Newlines stay only where `lines` allows them.
+pub fn visible(text: &str, lines: bool) -> String {
+    let unseen = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{2028}' | '\u{2029}' | '\u{feff}'
+            )
+            || ('\u{200b}'..='\u{200f}').contains(&c)
+            || ('\u{202a}'..='\u{202e}').contains(&c)
+            || ('\u{2060}'..='\u{2069}').contains(&c)
+    };
+    let one = |c: char| match c {
+        '\n' if lines => Some('\n'),
+        '\n' | '\t' => Some(' '),
+        c if unseen(c) => None,
+        c => Some(c),
+    };
+    text.chars().filter_map(one).collect()
+}
+
 /// Cuts on a character boundary.
 pub fn head(text: &str, max: usize) -> &str {
     if text.len() <= max {

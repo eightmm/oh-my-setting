@@ -351,6 +351,26 @@ fn hud_settings<'de, D: serde::Deserializer<'de>>(
     from.deserialize_any(Either)
 }
 
+/// Where Pi tells the user that long work ended or waits for them, besides its own
+/// notices. Off unless asked for: a notice on the desktop goes where others may see it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Notify {
+    pub desktop: bool,
+    pub via: Via,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Via {
+    /// `notify-send` on a computer with a display of its own, the terminal otherwise.
+    #[default]
+    Auto,
+    /// An escape sequence that the terminal turns into a notice (OSC 9 or 777).
+    Terminal,
+    NotifySend,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GoalSettings {
@@ -387,6 +407,7 @@ pub struct Config {
     pub hud: HudSettings,
     /// Let Pi's `bash` run commands in the background and shorten long output.
     pub bash: bool,
+    pub notify: Notify,
     pub goal: GoalSettings,
     pub providers: BTreeMap<String, Provider>,
     pub accounts: BTreeMap<String, Account>,
@@ -407,6 +428,7 @@ impl Default for Config {
             tmux: true,
             hud: HudSettings::default(),
             bash: true,
+            notify: Notify::default(),
             goal: GoalSettings::default(),
             providers: BTreeMap::new(),
             accounts: BTreeMap::new(),
@@ -803,6 +825,17 @@ mod tests {
     fn a_misspelled_key_is_an_error_not_a_silent_default() {
         assert!(toml::from_str::<Config>("[billing]\nsubscripton_only = false").is_err());
         assert!(toml::from_str::<Config>("[hud]\nheigth = 9").is_err());
+    }
+
+    #[test]
+    fn desktop_notices_are_off_unless_asked_for() {
+        let notify = |text: &str| toml::from_str::<Config>(text).map(|c| c.notify);
+        assert_eq!(notify("").unwrap(), Notify::default());
+        assert!(!Notify::default().desktop);
+        let on = notify("[notify]\ndesktop = true\nvia = \"notify-send\"").unwrap();
+        assert_eq!((on.desktop, on.via), (true, Via::NotifySend));
+        assert!(notify("[notify]\nvia = \"mail\"").is_err());
+        assert!(notify("[notify]\ndesktp = true").is_err());
     }
 
     #[test]
