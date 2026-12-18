@@ -107,7 +107,7 @@ fn every_method_and_notification_keeps_its_contract() {
     for (method, params) in [
         (
             "initialize",
-            json!({"protocol_version": 4, "client": "test"}),
+            json!({"protocol_version": 5, "client": "test"}),
         ),
         ("providers.list", json!({})),
         ("route.resolve", task),
@@ -146,7 +146,7 @@ fn every_method_and_notification_keeps_its_contract() {
         }
     }
     let hello = c
-        .call("initialize", json!({"protocol_version": 4}))
+        .call("initialize", json!({"protocol_version": 5}))
         .unwrap();
     assert_eq!(names(&hello["methods"]), keys(&contract["methods"]));
     for (method, fields) in contract["notifications"].as_object().unwrap() {
@@ -215,7 +215,7 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
         .call("initialize", json!({"protocol_version": 1}))
         .unwrap_err();
     assert!(old["message"].as_str().unwrap().contains("/reload"));
-    c.call("initialize", json!({"protocol_version": 4}))
+    c.call("initialize", json!({"protocol_version": 5}))
         .unwrap();
     c.send_line("{not json");
     assert_eq!(c.reply(Value::Null)["error"]["code"], -32700);
@@ -1425,7 +1425,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     fs::write(rig.repo.join(format!(".git/worktrees/{id}/index.lock")), "").unwrap();
     let mut c = rig.serve_raw();
     let hello = c
-        .call("initialize", json!({"protocol_version": 4}))
+        .call("initialize", json!({"protocol_version": 5}))
         .unwrap();
     assert_eq!(hello["recovered"], 1);
     let get = |c: &mut Client| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
@@ -1443,7 +1443,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
 
     // The next one is told to end while it works, and finishes first.
     let mut c = rig.serve_raw();
-    c.call("initialize", json!({"protocol_version": 4}))
+    c.call("initialize", json!({"protocol_version": 5}))
         .unwrap();
     drop(c.stdin.take());
     std::thread::sleep(Duration::from_millis(500));
