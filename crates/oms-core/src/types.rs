@@ -330,6 +330,9 @@ pub struct WorkspacePoint {
     /// The commit checked out; the tree holds the files as they were, changes included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
+    /// Nothing but ignored files differs from `head`: a result of the commit itself.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clean: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -450,6 +453,9 @@ pub struct RunRecord {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_observation: Option<WorkspaceObservation>,
+    /// Why a job that failed or timed out did so, as far as its record tells.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_cause: Option<crate::verify::FailureCause>,
     #[serde(default)]
     pub log: Option<String>,
     /// A queued run that waits for its plan to reset, until this time.
@@ -516,6 +522,7 @@ impl RunRecord {
             name: None,
             exit_code: None,
             workspace_observation: None,
+            failure_cause: None,
             log: None,
             owner: None,
             child: None,
