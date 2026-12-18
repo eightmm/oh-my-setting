@@ -42,9 +42,12 @@ oms-v2 --new            # another session beside it
 Several terminals can show one session at once, also from inside another tmux. There is
 one Pi behind them, and OMS starts a second one in a directory only when you say `--new`.
 Its window has the size of the terminal you typed in last; with tmux 3.0, as in Ubuntu
-20.04, that of the smallest one, a viewer's included. Every directory is a place of its
-own: another Git worktree, and also a subdirectory of the project, has its own session.
-So does each account you open with `oms-v2 cli ACCOUNT`.
+20.04, that of the smallest one, a viewer's included. A Git worktree has one session:
+`oms-v2` in any of its subdirectories joins it. Another worktree, a submodule or a
+directory outside Git has its own, and so does each account you open with
+`oms-v2 cli ACCOUNT`. The sessions run on a tmux server of OMS's own (`-L oms-v2`), so the
+options OMS sets stay away from your tmux; a plain `tmux ls` does not list them, but
+`oms-v2 sessions` or `tmux -L oms-v2 ls` does.
 
 `scripts/install.sh --uninstall` removes the command and the extension.
 
