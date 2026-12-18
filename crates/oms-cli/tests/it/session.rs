@@ -38,6 +38,10 @@ impl Desk {
             rig.uninstall(name);
             rig.program(&format!("bin/{name}"), shim);
         }
+        // These tests look at real scopes; no schedule here arms a timer.
+        for name in ["systemd-run", "systemctl"] {
+            rig.uninstall(name);
+        }
         // Sessions follow Git worktrees: none of the directories above this one counts.
         let above = rig.home.parent().unwrap().display().to_string();
         rig.env.push(("GIT_CEILING_DIRECTORIES".into(), above));

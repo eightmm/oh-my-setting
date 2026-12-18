@@ -48,6 +48,79 @@ export interface Note {
 	replaces: string | null;
 }
 
+export const SCHEDULE_STATES = ["active", "paused", "done", "cancelled", "expired", "failed"] as const;
+export const SCHEDULE_OUTCOMES = ["reminded", "starting", "started", "ended", "skipped", "waiting", "refused", "not_needed", "lost"] as const;
+export const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
+
+/** When a schedule fires; times are seconds since the epoch, `daily` the local clock's `HH:MM`. */
+export type When =
+	| { kind: "at"; at: number }
+	| { kind: "every"; minutes: number; from: number }
+	| { kind: "daily"; at: string; days: (typeof DAYS)[number][] }
+	| { kind: "after_run"; run: string }
+	| { kind: "ci"; on: "done" | "failed"; commit: string }
+	| { kind: "quota_reset"; provider: string; at: number };
+
+export interface Fire {
+	due: number;
+	at: number;
+	late_secs: number;
+	outcome: (typeof SCHEDULE_OUTCOMES)[number];
+	run: string | null;
+	status: RunStatus | null;
+	note: string | null;
+}
+
+/** Work the user asked for later, as the core keeps it. */
+export interface Schedule {
+	schema: number;
+	id: string;
+	session: string | null;
+	cwd: string;
+	text: string;
+	when: When;
+	do: { kind: "remind"; text: string } | { kind: "agent"; action: (typeof ACTIONS)[number]; task: string; provider?: string; model?: string };
+	until: number | null;
+	max_fires: number | null;
+	approved: boolean;
+	state: (typeof SCHEDULE_STATES)[number];
+	why: string | null;
+	created_at: number;
+	ended_at: number | null;
+	next_due: number | null;
+	wait_until: number | null;
+	waits: number;
+	fires: number;
+	history: Fire[];
+	/** Fires the session has not been told of yet, by due time. */
+	pending: number[];
+}
+
+/** Exactly one of the times or events, and either `remind` or `task`. */
+export interface ScheduleRequest {
+	session?: string;
+	cwd: string;
+	text?: string;
+	at?: string;
+	in_minutes?: number;
+	every_minutes?: number;
+	daily?: string;
+	days?: (typeof DAYS)[number][];
+	after_run?: string;
+	ci?: "done" | "failed";
+	quota_reset?: string;
+	until?: string | number;
+	max_fires?: number;
+	remind?: string;
+	action?: (typeof ACTIONS)[number];
+	task?: string;
+	provider?: string;
+	model?: string;
+	/** The user's yes in a dialog, never a model's word. */
+	approved?: boolean;
+	dry_run?: boolean;
+}
+
 export interface Failure {
 	kind: string;
 	message: string;
@@ -403,11 +476,24 @@ export interface Methods {
 	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
+	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored. */
+	"schedule.set": [
+		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean; session?: string; cwd?: string },
+		{ schedule: Schedule; needs_approval: boolean },
+	];
+	/** With `session` and `cwd`, the core tells that session of fires from now on. */
+	"schedule.list": [
+		{ session?: string; cwd?: string; all?: boolean },
+		{ schedules: Schedule[]; timer: { unit: string; armed: boolean; at: number; boot: string | null; note: string | null } | null },
+	];
+	"schedule.history": [{ id: string }, { fires: Fire[] }];
 }
 
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
 	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus; seq?: number } }
-	| { method: "agent.finished"; params: { run: Run } };
+	| { method: "agent.finished"; params: { run: Run } }
+	/** `earlier`: of a session in this directory that has gone. */
+	| { method: "schedule.fired"; params: { schedule: Schedule; fire: Fire; earlier: boolean } };
 
 export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);

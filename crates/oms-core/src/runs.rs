@@ -68,6 +68,13 @@ pub enum Notice {
     Finished {
         run: Box<RunRecord>,
     },
+    /// A schedule fired, or the run it started ended; `earlier`: it is of a session
+    /// that has gone, in the same directory.
+    Fired {
+        schedule: Box<crate::schedule::Schedule>,
+        fire: crate::schedule::Fire,
+        earlier: bool,
+    },
 }
 
 struct Live {
@@ -203,8 +210,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Manager {
     pub fn open(notices: Option<mpsc::Sender<Notice>>) -> Result<Arc<Self>> {
+        Self::opened(notices, false)
+    }
+    /// One whose runs are never paid, whatever the config allows: see [`Config::never_paying`].
+    pub fn unpaid(notices: Option<mpsc::Sender<Notice>>) -> Result<Arc<Self>> {
+        Self::opened(notices, true)
+    }
+    fn opened(notices: Option<mpsc::Sender<Notice>>, unpaid: bool) -> Result<Arc<Self>> {
         let paths = Paths::from_env()?;
-        let cfg = Config::load(&paths)?;
+        let mut cfg = Config::load(&paths)?;
+        if unpaid {
+            cfg.never_paying();
+        }
         let store = Store::open(&paths.state)?;
         let names = cfg.accounts.values().filter_map(|a| a.key_env.as_ref());
         scrub::hide(names.filter_map(|name| std::env::var(name).ok()));

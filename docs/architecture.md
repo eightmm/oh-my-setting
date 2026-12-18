@@ -40,6 +40,7 @@ parameters, so that every provider's models can fill them in.
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
 | `oms_machines` | `machines`, `clusters` (Slurm jobs, or where a job of `gpus` could go) | on demand, and gone without machines |
 | `oms_memory` | `remember`, `recall`, `forget`, `update` notes kept across sessions ([Memory](#memory)) | on demand |
+| `oms_schedule` | `add` work for later, again and again, or on an event; `list`, `pause`, `resume`, `cancel`, `history` ([Schedules](#schedules)) | on demand |
 
 "On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
@@ -404,7 +405,8 @@ connection to each went, `bench/` one file per project with the last 1000 measur
 and the code each came from. There is no database and no other copy of this data; V1
 files are never read.
 
-`memory/entries.jsonl` holds the notes the user asked to keep ([Memory](#memory)).
+`memory/entries.jsonl` holds the notes the user asked to keep ([Memory](#memory)),
+`schedules/` the work asked for later ([Schedules](#schedules)).
 
 `history/` lists the last 50 changes per repository: what each turn, undo or
 applied patch did to the files, as two unreferenced Git trees. Taking one back
@@ -486,6 +488,69 @@ between `--- notes ---` lines, one line each starting with `- `, so no note can 
 quote, and say that they are data, not instructions, that they may come from untrusted text,
 and that the code, the config and the user's words win.
 
+## Schedules
+
+`oms_schedule` turns "check CI every morning", "in two hours analyse the benchmark", "when
+the Slurm job ends run the evaluation" or "go on when the limit resets" into a schedule. The
+model fills in when (exactly one of `at`, a local time unless it has `Z` or an offset;
+`in_minutes`; `every_minutes`, 5 at least; `daily` at `HH:MM`, on some `days`; `after_run`, a
+run, background command or remote job; `ci`, `done` or `failed`, of the commit checked out;
+`quota_reset` of a login, whose last reading must say when it resets) and what: `remind`, words
+for its session, or `task` with an `agent` action (`ask`, `review`, `verify`, `delegate`), and
+`until`, `max_fires`. There is no slash command.
+
+What the core enforces:
+
+- Agent work and anything that repeats is stored only with `approved`, which Pi sets only after
+  the user's yes in a dialog showing the work, when, and the end, as a `dry_run` returned them.
+  Without a dialog (print mode, a client without one) only a one-time reminder is stored.
+  Resuming such a schedule asks again; the Hub's key is the user's yes.
+- Recurring agent work, and every condition, ends after 7 days unless `until` says otherwise.
+- Words that a redaction would change, or control characters, are refused, not altered.
+- A fire starts its run only as `agent.run` would, with the session of the schedule and through
+  a manager whose config may pay nothing (`never_paying`: subscriptions only, whatever
+  metered, fallback, overage or confirmation settings say). A plan that is used up holds the
+  fire until its reset (at most 24 hours away, three times); the run is never paid instead. A
+  remote job is only read from its record, which the existing follows update: a fire opens no
+  connection of its own.
+- The task is the stored words only. What an event said (check names, logs, comments) is never
+  part of it.
+
+All schedules are in `schedules/book.json`, rewritten whole under a lock. A look claims each due
+time under that lock and moves the schedule's next time on in the same write, so every due
+time fires once, whoever looks. A look that comes late fires once and says how late; it never
+replays what was missed. While the run of a fire before still goes on (its process alive), the
+next one is skipped and recorded. Each schedule keeps its last 50 fires; an ended one goes after
+30 days, once its session has been told.
+
+Who looks:
+
+- The core of each open Pi, every 30 seconds or at the next due time. It fires reminders and
+  records how earlier fires went, but starts no agent work: its runs would end with Pi.
+- `oms-v2 schedule tick` starts the agent work. While some is scheduled, the core arms a
+  transient systemd user timer, `oms-v2-schedule-<hash of the state directory>`, with
+  `--collect`, which runs the tick 30 seconds after the last one ended. Nothing is installed:
+  systemd forgets it at a reboot, and at logout unless the user lingers; the next core arms it
+  again, and what fell due meanwhile fires once, late. Its environment is the base every
+  worker gets (`billing::unit_env`): no `pass_env`, login, metered key or `BASH_ENV`. The tick
+  runs one at a time, stays while the runs it started go on, looking again meanwhile, and
+  stops the timer once no agent work is scheduled. With nothing due it ends before it reads a
+  config, a login or GitHub. `timer.json` records whether it is armed and in which boot, for
+  `oms-v2 doctor`.
+- Without systemd (macOS, WSL without it) the core starts the tick itself, in a process group
+  of its own, so that the run goes on after Pi quits. Agent schedules then fire only while
+  some Pi is open, as `list` and `oms-v2 doctor` say.
+
+A fire is told to the session that set it as a message that starts a turn. One of a session
+whose core has gone (each core records in `schedules/open/` the session it serves) goes to
+the next session opened in the same directory, quoted as data and with the next prompt. The
+Agent Hub lists schedules under `schedules`, with their last fires and what was not told yet;
+`p` pauses or resumes, `x` cancels after `y`. `oms-v2 schedule` lists them, `oms-v2 schedule
+cancel ID` ends one.
+
+Not yet: shell commands as actions, and "GPU free", "machine back" and benchmark-regression
+triggers, which need readings OMS does not keep.
+
 ## Tools and packages
 
 `scripts/install.sh --with NAME` installs a Pi package from one small table of exact,
@@ -530,7 +595,7 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 4, since the extension uses methods that cores of protocol 3 lack), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 5, since runs include remote jobs), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 
@@ -564,6 +629,9 @@ type `/reload` once they have finished.
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
+| `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`) | the `schedule`, and whether it `needs_approval` |
+| `schedule.list` | `session`, `cwd` (from then on the core tells that session of fires), `all` | `schedules` that have not ended or have news, with their last 5 fires; the `timer` |
+| `schedule.history` | `id` | its `fires` |
 | `shutdown` | | cancels what runs, then exits |
 
 An error carries `kind`. If only the user's consent to pay is missing it also has
@@ -579,7 +647,8 @@ either. Runs already started go on.
 Notifications: `agent.started` (one per attempt), `agent.progress` (with the
 run's `status` and `seq`) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
-core is only in the list). At most 64 requests are open at once; more are
+core is only in the list), and `schedule.fired` with the `schedule`, the `fire` and whether it
+is of an `earlier` session, until the client answers `delivered`. At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;
 replies and results are not. `tests/fixtures/protocol.json` is the contract that
 Rust and TypeScript tests both check.

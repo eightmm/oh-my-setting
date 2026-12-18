@@ -88,6 +88,7 @@ impl Store {
             "remote",
             "bench",
             "memory",
+            "schedules",
         ] {
             private_dir(&state.join(dir))?;
         }
@@ -333,6 +334,11 @@ impl Store {
     /// The notes the user asked to keep.
     pub(crate) fn memory(&self) -> PathBuf {
         self.root.join("memory")
+    }
+
+    /// What the user asked for later, and the timer that fires it.
+    pub(crate) fn schedules(&self) -> PathBuf {
+        self.root.join("schedules")
     }
 
     /// Readings that all cores of this user share.

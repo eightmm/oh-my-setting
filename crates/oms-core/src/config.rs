@@ -567,6 +567,20 @@ impl Config {
     pub fn metered_allowed(&self) -> bool {
         !self.billing.subscription_only && self.billing.allow_metered_api
     }
+
+    /// For work that starts while nobody watches, such as a schedule's: subscriptions
+    /// only, whatever this config would otherwise allow to be paid.
+    pub fn never_paying(&mut self) {
+        let b = &mut self.billing;
+        b.subscription_only = true;
+        b.allow_metered_api = false;
+        b.allow_paid_fallback = false;
+        b.require_paid_confirmation = true;
+        b.allow_credit_overage = false;
+        for account in self.accounts.values_mut() {
+            account.metered = false;
+        }
+    }
 }
 
 fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {

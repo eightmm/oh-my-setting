@@ -7,7 +7,7 @@ import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
 import { HANDED, report } from "../src/format.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, DELIVERIES, EVENT_KINDS, KINDS, PROTOCOL_VERSION, RUN_ACTIONS, RUN_STATUSES, type Run, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, DELIVERIES, EVENT_KINDS, KINDS, PROTOCOL_VERSION, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -37,6 +37,7 @@ test("the types agree with the shared protocol contract", () => {
 	assert.deepEqual(contract.run_status, RUN_STATUSES);
 	assert.deepEqual(contract.deliveries, DELIVERIES);
 	assert.deepEqual(contract.event_kinds, EVENT_KINDS);
+	assert.deepEqual([contract.schedule_states, contract.schedule_outcomes], [SCHEDULE_STATES, SCHEDULE_OUTCOMES]);
 });
 
 run("loading starts no process and says nothing", async (r) => {
@@ -528,7 +529,7 @@ run("the status names what waits, other sessions and what fills the context", as
 	});
 	r.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 400_000, percent: null });
 	const parts = body(await r.tool("oms_status", { about: "context" }));
-	assert.match(parts, /context use unknown of 400k tokens[^]*Estimated parts[^]*system prompt: 50\n {2}project instructions: 20\n {2}skills: 30\n {2}schemas of 7 tools: [\d.]+k?\n {2}user: 10\n/);
+	assert.match(parts, /context use unknown of 400k tokens[^]*Estimated parts[^]*system prompt: 50\n {2}project instructions: 20\n {2}skills: 30\n {2}schemas of 8 tools: [\d.]+k?\n {2}user: 10\n/);
 	assert.match(parts, /command output: 2.5k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
 });
 
@@ -592,6 +593,47 @@ run("a note is kept, recalled, corrected, made obsolete and forgotten, with the 
 	assert.match(r.notes.at(-1) ?? "", /OMS forgot "Use uv"/);
 	// Outside a running Pi no core is started for the offer.
 	assert.equal(await r.emit("before_agent_start", { prompt: "hi", messageType: "user" }), undefined);
+});
+
+run("work for later is set from the user's words, agents and repeats only with their yes, and its fires reach the session", async (r) => {
+	const plan = (params: object) => r.tool("oms_schedule", params);
+	// Print mode has no dialog: only a one-time reminder is stored.
+	await assert.rejects(plan({ action: "add", every_minutes: 60, remind: "stretch" }), /needs the user's yes/);
+	await assert.rejects(plan({ action: "add", in_minutes: 30, task: "check CI", agent: "review" }), /needs the user's yes/);
+	await assert.rejects(plan({ action: "add", in_minutes: 30, remind: "look\u001b[2J" }), /control characters/);
+	const once = body(await plan({ action: "add", in_minutes: 30, remind: "look at the benchmark" }));
+	assert.match(once, /^Scheduled: (s[0-9a-f]+) active · once at \d\d-\d\d \d\d:\d\d · next \d\d-\d\d \d\d:\d\d · remind: look at the benchmark$/);
+	const asked: string[] = [];
+	let answer = false;
+	r.ctx.hasUI = true;
+	r.ctx.ui.confirm = async (title: string, message: string) => (asked.push(`${title}\n${message}`), answer);
+	const daily = { action: "add", daily: "09:00", task: "check CI", agent: "review", provider: "codex" };
+	assert.equal(body(await plan(daily)), "The user said no; nothing was scheduled.");
+	assert.match(asked[0] ?? "", /^Run this agent daily 09:00\?\nreview on codex: check CI\nWhen: daily 09:00\nFirst: [^\n]+\nUntil: [^\n]+, unless cancelled earlier\nreview in [^\n]+, on your subscriptions only; it waits rather than pays\.$/);
+	answer = true;
+	const id = /s[0-9a-f]+/.exec(body(await plan(daily)))?.[0] as string;
+	assert.match(r.notes.at(-1) ?? "", /^Scheduled s[0-9a-f]+: daily 09:00\. The Agent Hub \(\/oms\) lists, pauses and cancels it\.$/);
+	const listed = body(await plan({ action: "list" })).split("\n");
+	assert.equal(listed.length, 2);
+	assert.match(listed[1] ?? "", new RegExp(`^${id} active · daily 09:00 · next [^·]+ · until [^·]+ · review on codex: check CI$`));
+	assert.match(body(await plan({ action: "pause", id })), /^s\w+ paused/);
+	// Resuming agent work asks again.
+	answer = false;
+	assert.equal(body(await plan({ action: "resume", id })), "The user said no; it stays paused.");
+	assert.match(body(await plan({ action: "cancel", id })), /cancelled/);
+
+	// When the reminder is due the session gets it, once, and it starts a turn.
+	const file = join(r.home, ".local/state/oms-v2/schedules/book.json");
+	const book = JSON.parse(readFileSync(file, "utf8"));
+	for (const s of book.schedules) if (s.next_due) s.next_due = Math.floor(Date.now() / 1000) - 300;
+	writeFileSync(file, JSON.stringify(book));
+	await plan({ action: "list" });
+	await until("the reminder arrives", () => r.messages.some((m) => m.message.customType === "oms-schedule"));
+	const [told] = r.messages.filter((m) => m.message.customType === "oms-schedule");
+	assert.match(told?.message.content, /^\[OMS schedule s\w+, once at [^,]+, set [^;]+; 5 min late\] The user asked to be reminded: look at the benchmark$/);
+	assert.deepEqual(told?.options, { deliverAs: "followUp", triggerTurn: true });
+	await until("it is marked as told", () => JSON.parse(readFileSync(file, "utf8")).schedules[0].pending.length === 0);
+	assert.match(body(await plan({ action: "history", id: book.schedules[0].id })), /^\d\d-\d\d \d\d:\d\d reminded, 5 min late$/);
 });
 
 test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {

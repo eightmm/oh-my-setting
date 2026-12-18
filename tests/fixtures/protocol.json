@@ -34,12 +34,16 @@
     "memory.save": ["entry", "known"],
     "memory.forget": ["entry"],
     "bench.recent": ["text"],
+    "schedule.set": ["needs_approval", "schedule"],
+    "schedule.list": ["schedules", "timer"],
+    "schedule.history": ["fires"],
     "shutdown": []
   },
   "notifications": {
     "agent.started": ["run"],
     "agent.progress": ["activity", "id", "seq", "status"],
-    "agent.finished": ["run"]
+    "agent.finished": ["run"],
+    "schedule.fired": ["earlier", "fire", "schedule"]
   },
   "run": [
     "action", "activity", "attempts", "candidates", "changed_files", "created_at", "cwd", "effort", "error",
@@ -90,5 +94,12 @@
   "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"],
   "memory_scopes": ["user", "machine", "project", "task", "experiment"],
   "memory_kinds": ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"],
-  "memory_sources": ["explicit_user_instruction", "user_confirmed", "inferred"]
+  "memory_sources": ["explicit_user_instruction", "user_confirmed", "inferred"],
+  "schedule": [
+    "approved", "created_at", "cwd", "do", "ended_at", "fires", "history", "id", "max_fires", "next_due",
+    "pending", "schema", "session", "state", "text", "until", "wait_until", "waits", "when", "why"
+  ],
+  "schedule_fire": ["at", "due", "late_secs", "note", "outcome", "run", "status"],
+  "schedule_states": ["active", "paused", "done", "cancelled", "expired", "failed"],
+  "schedule_outcomes": ["reminded", "starting", "started", "ended", "skipped", "waiting", "refused", "not_needed", "lost"]
 }

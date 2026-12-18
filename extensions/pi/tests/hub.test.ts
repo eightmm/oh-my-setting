@@ -256,6 +256,30 @@ test("the memory tab lists the notes, marks one obsolete and deletes one only af
 	h.hub.dispose();
 });
 
+test("the schedules tab lists them with their last fires, pauses with p and cancels only after y", async () => {
+	const fire = { due: 100, at: 160, late_secs: 0, outcome: "ended", run: "r9", status: "failed", note: null };
+	const plan = (id: string, state: string, cwd = "/w") => ({
+		schema: 1, id, session: "s", cwd, text: "t", when: { kind: "every", minutes: 60, from: 0 },
+		do: { kind: "agent", action: "review", task: "check CI\u001b[2J" }, until: null, max_fires: null, approved: true, state, why: null,
+		created_at: 1, ended_at: null, next_due: 4000, wait_until: null, waits: 0, fires: 1, history: [fire], pending: [100],
+	});
+	const replies = { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "memory.recall": { entries: [], text: "" },
+		"schedule.list": { schedules: [plan("s1", "active"), plan("s2", "paused", "/other/place")], timer: null }, "schedule.set": {} };
+	const h = open([], replies);
+	await h.press(TAB as string, TAB as string, TAB as string, TAB as string);
+	const shown = h.text(120);
+	assert.match(shown, /› s1 active · every 60 min · next [^·]+ · review: check CI\n {3}s2 paused · every 60 min · review: check CI \[place\]/);
+	assert.match(shown, /1 not told to its session yet\n {3}\d\d-\d\d \d\d:\d\d ended r9 failed[^]*p pause\/resume · x cancel/);
+	assert.doesNotMatch(shown, /\u001b/);
+	await h.press("p", DOWN as string, "p", "x");
+	assert.match(h.text(), /Cancel schedule s2\? y cancel/);
+	await h.press("n", "x", "y");
+	const sets = h.calls.filter(([m]) => m === "schedule.set").map(([, p]) => p);
+	assert.deepEqual(sets, [{ id: "s1", op: "pause", approved: true }, { id: "s2", op: "resume", approved: true }, { id: "s2", op: "cancel" }]);
+	assert.deepEqual(h.calls.find(([m]) => m === "schedule.list")?.[1], {});
+	h.hub.dispose();
+});
+
 const written: Run = {
 	...base, id: "w1", action: "delegate", mode: "write", patch: "/s/w1/change.patch", root: "/w", usage: { input_tokens: 90, output_tokens: 7, cached_tokens: 0 },
 	changed_files: ["M\ta.ts", "R090\told.ts\tnew.ts"], left_out: ["data/"], kept: "/s/copy",
