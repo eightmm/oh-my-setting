@@ -81,7 +81,11 @@ checks are as strict as without sharing; what sharing can show is the state of u
 5 minutes ago, also after a new login or logout in another terminal. Commands such as
 `oms-v2 status` always ask the CLIs themselves and keep what they read, for the sessions
 and for `oms-v2 doctor`, which only shows the last reading. The file holds what `providers.list` shows, without
-notes that contain an address.
+notes that contain an address. A reading takes at most 15 seconds, waiting for another
+session included. A CLI that has not answered by then is shown as unknown with the note
+"its CLI did not answer within 15 s"; the failure is kept, but the last reading is not
+replaced, so `oms-v2 doctor` still shows it. A run is judged as for any login whose
+billing is unknown, not on that last reading.
 
 ### Paid runs
 

@@ -54,6 +54,12 @@ leader is reaped last, so its group id cannot have been reused. Agent CLIs start
 tools in sessions of their own; on Linux those are found by the run id in their
 environment and killed too. On macOS such a tool can outlive its run.
 
+Probes and short helper commands (`ssh`, `git`, `gh`, a provider's `--version`) run in
+groups of their own too, which a signal to OMS does not reach. A command that gets TERM,
+INT or HUP kills the groups of those still running before it exits, and leaves its runs
+and jobs as they were; the core, stopping on those signals, drops whatever it was still
+asking, and with it each group.
+
 A core that was killed leaves records with its PID and start time. The next
 core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their

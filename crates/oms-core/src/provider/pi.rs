@@ -116,20 +116,23 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             return catalog(p, s, &[(only, None)]).await;
         }
     }
+    // Three at a time: one CLI is not given more processes than that at once.
+    let only = p.login.account.pi_provider.as_deref();
+    let wanted: Vec<_> = PLANS
+        .iter()
+        .filter(|(id, _)| only.is_none_or(|only| only == *id))
+        .collect();
     let mut plans = Vec::new();
-    for (id, host) in PLANS {
-        let only = p.login.account.pi_provider.as_deref();
-        if only.is_some_and(|only| only != *id) {
-            continue;
-        }
-        // Only the kind of credential is read, never its value.
-        let args = ["auth", "check", "--provider", id, "--json", "--no-refresh"];
-        if let Ok(row) = p.json(&args).await
-            && text(&row, "status") == "ready"
-            && text(&row, "authType") == "oauth"
-        {
-            plans.push((*id, Some(*host)));
-        }
+    for some in wanted.chunks(3) {
+        let check = async |(id, host): &(&'static str, &'static str)| {
+            // Only the kind of credential is read, never its value.
+            let args = ["auth", "check", "--provider", id, "--json", "--no-refresh"];
+            let row = p.json(&args).await.ok()?;
+            let oauth = text(&row, "status") == "ready" && text(&row, "authType") == "oauth";
+            oauth.then_some((*id, Some(*host)))
+        };
+        let checked = crate::runs::together(some.iter().map(|plan| check(plan))).await;
+        plans.extend(checked.into_iter().flatten());
     }
     if plans.is_empty() {
         s.auth = Auth::Required;
