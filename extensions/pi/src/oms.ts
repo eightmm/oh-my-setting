@@ -14,6 +14,7 @@ import { AGENT_ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, t
 import { Hud, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
+import { memory } from "./memory.ts";
 import { later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
@@ -515,9 +516,11 @@ export default function oms(pi: ExtensionAPI): void {
 			const body =
 				tab === "agents"
 					? (await core.call("agent.list", { limit: 30 })).runs.map(format.line)
-					: (await core.call("providers.list", {})).providers.map((p) =>
-							tab === "models" ? format.models(p) : format.provider(p, true),
-						);
+					: tab === "memory"
+						? [(await core.call("memory.recall", { cwd: ctx.cwd, obsolete: true })).text || "No notes."]
+						: (await core.call("providers.list", {})).providers.map((p) =>
+								tab === "models" ? format.models(p) : format.provider(p, true),
+							);
 			const main = tab === "providers" ? await mainLine(ctx) : undefined;
 			if (main) body.unshift(main.text);
 			ctx.ui.notify(body.join("\n") || "No agents yet.", "info");
@@ -582,7 +585,8 @@ export default function oms(pi: ExtensionAPI): void {
 					ctx.ui.notify(`Advisor ${value}: ${ADVISOR[value as Mode]}`, "info");
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
-					if (TABS.includes(tab as Tab)) {
+					// The memory tab is reached inside the Hub; it is no command of its own.
+					if (TABS.includes(tab as Tab) && tab !== "memory") {
 						await open(ctx, tab as Tab);
 						if (verb === "doctor") foreignTools(ctx);
 					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, advisor ${MODES.join("|")}|now`, "warning");
@@ -631,6 +635,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	// Its hooks come before the advisor's below, which then shares its looks.
 	const { look, tool: changesTool } = changes(pi, core);
+	const { tool: memoryTool } = memory(pi, core);
 
 	/** Whether the user has other computers; while that is unknown their tool stays findable. */
 	let machinesHere: boolean | undefined;
@@ -643,6 +648,7 @@ export default function oms(pi: ExtensionAPI): void {
 		const exposure = search ? "deferred" : "direct";
 		pi.registerTool({ ...changesTool, exposure });
 		pi.registerTool({ ...passing.tool, exposure });
+		pi.registerTool({ ...memoryTool, exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
 		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere === true)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);

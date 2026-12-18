@@ -2,7 +2,7 @@
 // the same state gives the lines above the editor and the side pane.
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { clean, left, seconds, until, who } from "./format.ts";
+import { clean, left, REFUSALS, seconds, until, who } from "./format.ts";
 import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
@@ -112,11 +112,16 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 	const only = (color: "warning" | "muted", text: string, quiet?: string): Limit => ({ name, text: theme.fg(color, text) + mark, rest: 101, ...(quiet && !used ? { quiet } : {}) });
 	if (p.auth === "required") return only("warning", "login required");
 	if (p.billing === "metered") return only("warning", "paid API");
-	if (!p.quota?.windows.length) return only("muted", "limits unknown", "unknown");
+	if (!p.quota?.windows.length) return p.provider === "pi" ? only("muted", "Pi reports no limits", "no limits reported") : only("muted", "limits unknown", "unknown");
 	const age = now - p.quota.observed_at;
 	const old = age > OLD ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.round(age / 60)}m` : `${Math.round(age / 3600)}h`} ago`) : "";
 	// After its reset a window says nothing until the next reading.
 	const open = p.quota.windows.filter((w) => !(w.resets_at && w.resets_at <= now));
+	const refused = open.map((r) => REFUSALS[r.id]).find(Boolean);
+	if (refused) {
+		const empty = bar ? `${theme.fg("dim", "░".repeat(BAR))} ` : "";
+		return { name, text: empty + theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark, rest: 0 };
+	}
 	const w = open.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
 	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark, rest: 101 };
 	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
@@ -126,10 +131,11 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 	const blocks = bar ? `${theme.fg(color, "█".repeat(full))}${theme.fg("dim", "░".repeat(BAR - full))} ` : "";
 	// A word too, for whoever does not see the colour.
 	const word = rest === 0 ? "used up" : rest <= 10 ? "low" : "";
-	const share = rest === 0 ? "" : theme.fg(color, left(w.used_percent).padStart(table ? 4 : 0));
-	const amount = [share, word && theme.fg("error", word)].filter(Boolean).join(" ");
-	const tail = theme.fg("muted", `${word ? SEP : " "}${[label(w), until(w.resets_at, now).trim()].filter(Boolean).join(SEP)}`);
-	const healthy = rest === 100 && !old ? left(w.used_percent) : undefined;
+	// "left", since a bare share reads as the share used.
+	const share = rest === 0 ? "" : theme.fg(color, `${left(w.used_percent).padStart(table ? 4 : 0)} left`);
+	const amount = [share, word && theme.fg("error", word)].filter(Boolean).join(SEP);
+	const tail = theme.fg("muted", `${SEP}${[label(w), until(w.resets_at, now).trim()].filter(Boolean).join(SEP)}`);
+	const healthy = rest === 100 && !old ? `${left(w.used_percent)} left` : undefined;
 	return { name, text: blocks + amount + tail + old + mark, rest, ...(healthy && !used ? { quiet: healthy } : {}) };
 }
 
@@ -148,7 +154,7 @@ function routes(p: Provider, theme: Paint, used: boolean): Limit[] {
 			...(quiet && !used ? { quiet } : {}),
 		});
 		const model = middle(flat(m.id.slice(group.length + 1) || m.id), 20);
-		if (m.billing === "subscription") return row("success", "available · limits unknown", "available");
+		if (m.billing === "subscription") return row("success", "available · Pi reports no limits", "available");
 		if (m.billing === "metered") return row("warning", "paid API");
 		// Part of what OMS checks before it routes there is still to come.
 		if (m.billing === "local") return row("muted", `${m.execution_location === "remote" ? "remote" : "local"} · ${model} · not checked`);

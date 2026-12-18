@@ -39,6 +39,7 @@ parameters, so that every provider's models can fill them in.
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
 | `oms_machines` | `machines`, `clusters` (Slurm jobs, or where a job of `gpus` could go) | on demand, and gone without machines |
+| `oms_memory` | `remember`, `recall`, `forget`, `update` notes kept across sessions ([Memory](#memory)) | on demand |
 
 "On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
@@ -46,8 +47,8 @@ parameters, so that every provider's models can fill them in.
 MCP server needs it (the user's own deferred MCP tools become loadable too). A rule of
 `oms_status` names each of these tools with the word that finds it alone (a search
 for a name finds all of them, by "oms") and the rules they carry: earlier changes
-are found there and not in Git, and a handoff is proposed when the context is nearly
-full. A rule of a deferred tool would reach the model only once it is loaded. A
+are found there and not in Git, a handoff is proposed when the context is nearly
+full, and kept notes are recalled before the user is asked again. A rule of a deferred tool would reach the model only once it is loaded. A
 user's `--tools` still decides what is declared. Where Pi has no
 `tool_search` (`pi -ne`), these tools are declared like the others. `oms_machines` is
 hidden when the core, if it already runs at the start of a session, reports no
@@ -371,6 +372,8 @@ connection to each went, `bench/` one file per project with the last 1000 measur
 and the code each came from. There is no database and no other copy of this data; V1
 files are never read.
 
+`memory/entries.jsonl` holds the notes the user asked to keep ([Memory](#memory)).
+
 `history/` lists the last 50 changes per repository: what each turn, undo or
 applied patch did to the files, as two unreferenced Git trees. Taking one back
 merges it out of the working files, three ways, so later edits elsewhere stay.
@@ -396,6 +399,60 @@ A change holds what Git would store, not every byte on disk:
 Pi takes the first snapshot before the first tool call that could change a file.
 One that fails costs that turn; one that takes over 1.5 seconds ends recording
 for the session.
+
+## Memory
+
+`oms_memory` keeps short notes across sessions: what the user prefers, decided or corrected,
+how this machine or project works. The model decides what to keep and when to look; the core
+stores and refuses. A note has a scope (`user`, `machine`, `project`, `task`, `experiment`), a
+kind, the text (at most 500 characters), its source (`explicit_user_instruction`,
+`user_confirmed` or `inferred`), whether it is still active, and when it was made and last
+confirmed. Project, task and experiment notes belong to the Git common directory when it
+vouches for the worktree (the main worktree's `.git`, or a linked worktree whose `gitdir`
+points back), so every worktree of a repository shares them; a `.git` file that points at
+another repository's directory gets the worktree's own notes instead, as does a directory
+outside Git. Machine notes belong to the host name, since a home directory can be shared.
+Nothing else sees them.
+
+The model's word is no proof of the user's. A preference, constraint, decision or correction,
+a note for the user or the machine (which reach every project), and every correction of a
+note are kept only once the user says yes in Pi's dialog, and then as `user_confirmed`;
+without a dialog (print mode) they are refused. Other project notes are kept as `inferred`,
+and the core refuses `inferred` for the rest. The core also refuses, as a best effort, a note
+that looks like a credential: what `scrub::redact` would hide, a key's body without its BEGIN
+line, a long random value (24 or more characters with upper and lower case and digits), a
+value of 24 or more letters and digits after `NAME=` or `NAME:`, a `Cookie:` or `Set-Cookie:`
+header at the start of a line, and a user or token before the host of a web address. A SHA-1
+or SHA-256 in hex, a UUID, an identifier made of words and short numbers, and a path (short
+segments of letters, digits, `.`, `_` and `-`, none random-looking, and no `+` or `=`, so that
+base64 with `/` is still refused) are not taken for secrets. The refusal names the likely cause. The dialog shows the note as it will be kept,
+without control characters, with the note a correction replaces.
+
+The same words, kind and key again only confirm the note (a yes makes an inferred one the
+user's). Two active notes of one `key` and scope that say different things are a conflict:
+the second is refused with the first, so that the model asks the user, then corrects one with
+`update` and its id, which makes the old note obsolete and keeps its scope, kind and key
+unless given. `update` with an id alone marks a note obsolete, when the code or the user now
+say otherwise; its words stay. `forget` deletes once the user agrees in a dialog. An inferred
+note is set aside without asking (`forget` without a dialog marks it obsolete); the user's own
+notes are made obsolete or deleted only with their yes. Each project keeps at most 300 notes, the user 200 and each
+machine 100: obsolete ones go first, then the oldest inferred ones. In Pi's interactive and
+RPC modes each new note is shown to the user with how to take it back; the Agent Hub lists them under `memory`, where `o`
+marks one obsolete and `x` deletes it after `y`. Repository files such as `AGENTS.md` are
+never written.
+
+The file is rewritten whole under a lock, through a temporary file, a rename and a sync of
+the directory. A line it cannot read (cut short, not UTF-8, or of a newer version) is kept as
+it is, and so are the fields of a newer version on a note it reads; a file it cannot read at
+all is never overwritten, and the call fails.
+
+Before the first request of a session the 20 closest active notes go along once, as a message
+that is not shown, within 4,000 characters. While no note was ever kept no core is asked, and
+the request waits for them 1.5 s at most. A resumed or reloaded session has them already.
+`oms_memory`, which `tool_search` loads, recalls the rest by words. Both quote the notes
+between `--- notes ---` lines, one line each starting with `- `, so no note can close the
+quote, and say that they are data, not instructions, that they may come from untrusted text,
+and that the code, the config and the user's words win.
 
 ## Tools and packages
 
@@ -433,8 +490,7 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 3, since the extension no longer works around older cores that lack
-methods), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 4, since the extension uses methods that cores of protocol 3 lack), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 
@@ -464,6 +520,9 @@ type `/reload` once they have finished.
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
+| `memory.recall` | `cwd`, `query`, `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, and a `text` line for each that fits |
+| `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already |
+| `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
 | `shutdown` | | cancels what runs, then exits |
 
