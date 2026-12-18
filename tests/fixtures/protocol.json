@@ -33,7 +33,7 @@
     "goal.get": ["goal"],
     "goal.update": ["goal", "next"],
     "memory.recall": ["entries", "text"],
-    "memory.save": ["entry", "known"],
+    "memory.save": ["entry", "known", "similar"],
     "memory.forget": ["entry"],
     "bench.recent": ["text"],
     "verify.discover": ["checks", "skipped", "text"],

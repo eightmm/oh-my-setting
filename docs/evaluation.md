@@ -143,6 +143,12 @@ shorter wording of `oms_agents` (review, base, result, workers, verify, id, prov
 check_workspace), of `revoke_paid` and of the `oms_goal` and `oms_handoff` rules
 brought it to 3,797; the limit, 3,798, is v2's 3,780 plus this 18 (`node tests/context.ts`: 4,149). `oms_goal`
 itself, 1,339 characters or about 335 tokens, is declared only while a goal is set.
+Saying that `oms_memory` keeps what the user asks to keep (`keep what the user asks to;
+recall before asking again`) cost 7 characters, paid for by shorter wording of the
+`oms_changes` and `oms_handoff` rules and of `recap`: 3,796 under the same limit
+(`node tests/context.ts`: 4,148). The lines it adds to `oms_memory`'s own description
+(no note for one task's instruction; propose keeping a correction made twice), 111
+characters, are read only once `tool_search` loads it.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

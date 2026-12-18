@@ -541,20 +541,29 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
     })
 }
 
+/// Words of two or more letters or digits, lower case, each once.
+fn words(text: &str) -> Vec<String> {
+    let mut all: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() > 1)
+        .map(str::to_lowercase)
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
 /// The notes seen from here, the closest first: active ones, or all with `obsolete`.
-/// With a query only those that share a word with it, the most matches first.
+/// With a query only those that share a word with it, the most matches first, and
+/// with `fill` the rest after them. A secret in the query is redacted before it is matched.
 pub fn recall(
     store: &Store,
     place: &Place,
     query: Option<&str>,
     obsolete: bool,
+    fill: bool,
 ) -> Result<Vec<Entry>> {
-    let words: Vec<String> = query
-        .unwrap_or_default()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() > 1)
-        .map(str::to_lowercase)
-        .collect();
+    let words = words(&scrub::redact(query.unwrap_or_default()).replace(scrub::MARK, " "));
     let hits = |e: &Entry| {
         let text = format!(
             "{} {} {:?}",
@@ -578,7 +587,7 @@ pub fn recall(
         .rev()
         .filter(|e| place.sees(e) && (obsolete || e.status == Status::Active))
         .map(|e| (hits(&e), e))
-        .filter(|(n, _)| words.is_empty() || *n > 0)
+        .filter(|(n, _)| words.is_empty() || fill || *n > 0)
         .collect();
     found.sort_by_key(|(n, e)| {
         (
@@ -589,6 +598,28 @@ pub fn recall(
         )
     });
     Ok(found.into_iter().map(|(_, e)| e).collect())
+}
+
+/// Up to three active notes of the same scope, seen from here, that share at least
+/// half of the words of `note`, the most first: perhaps it was kept already in other words.
+pub fn similar(store: &Store, place: &Place, note: &Entry) -> Result<Vec<Entry>> {
+    let mine = words(&note.content);
+    let mut found: Vec<(usize, Entry)> = load(store)?
+        .0
+        .into_iter()
+        .rev()
+        .filter(|e| {
+            e.id != note.id && e.status == Status::Active && e.scope == note.scope && place.sees(e)
+        })
+        .map(|e| {
+            let theirs = words(&e.content);
+            let shared = mine.iter().filter(|w| theirs.binary_search(w).is_ok());
+            (shared.count(), e)
+        })
+        .filter(|(n, _)| *n > 0 && n * 2 >= mine.len())
+        .collect();
+    found.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
+    Ok(found.into_iter().take(3).map(|(_, e)| e).collect())
 }
 
 /// Makes a note obsolete, or with `delete` removes it.
@@ -605,9 +636,11 @@ pub fn forget(store: &Store, place: &Place, id: &str, delete: bool) -> Result<En
 }
 
 /// One line each, at most `most` within `budget` characters; the rest are counted.
+/// A note not confirmed for over a month says how long ago that was.
 pub fn lines(entries: &[Entry], most: usize, budget: usize) -> String {
     let mut out = Vec::new();
     let mut used = 0;
+    let now = crate::now();
     for (i, e) in entries.iter().enumerate() {
         let source = match e.source {
             Source::ExplicitUserInstruction => "user said",
@@ -619,13 +652,19 @@ pub fn lines(entries: &[Entry], most: usize, budget: usize) -> String {
         } else {
             ""
         };
+        let age = match (now - e.last_verified) / 86_400 {
+            ..=30 => String::new(),
+            days @ ..=59 => format!(", {days} days"),
+            days @ ..=729 => format!(", {} months", days / 30),
+            days => format!(", {} years", days / 365),
+        };
         let key = e
             .key
             .as_deref()
             .map(|k| format!(" {k}:"))
             .unwrap_or_default();
         let line = format!(
-            "- {} [{} {}, {source}{gone}]{key} {}",
+            "- {} [{} {}, {source}{gone}{age}]{key} {}",
             e.id,
             word(&e.scope),
             word(&e.kind),
@@ -720,8 +759,19 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(recall(&store, &here, None, false).unwrap().len(), 3);
-        let far: Vec<String> = recall(&store, &there, None, false)
+        assert_eq!(recall(&store, &here, None, false, false).unwrap().len(), 3);
+        // A first prompt finds its notes, then the closest.
+        let ask = "in korean please";
+        let filled: Vec<String> = recall(&store, &here, Some(ask), false, true)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.content)
+            .collect();
+        assert_eq!(
+            filled,
+            ["Answer in Korean", "Use uv, not pip", "GPU 0 is broken"]
+        );
+        let far: Vec<String> = recall(&store, &there, None, false, false)
             .unwrap()
             .into_iter()
             .map(|e| e.content)
@@ -749,7 +799,12 @@ mod tests {
             replace: Some(uv.id.clone()),
         };
         assert!(save(&store, &here, fix.clone()).is_err());
-        assert_eq!(recall(&store, &here, Some("uv"), false).unwrap().len(), 1);
+        assert_eq!(
+            recall(&store, &here, Some("uv"), false, false)
+                .unwrap()
+                .len(),
+            1
+        );
         fix.source = Some(user);
         let (pip, _) = save(&store, &here, fix).unwrap();
         assert_eq!(pip.replaces.as_deref(), Some(uv.id.as_str()));
@@ -766,7 +821,7 @@ mod tests {
             replace: None,
         };
         assert!(save(&store, &here, bare).is_err());
-        let all = recall(&store, &here, Some("pip"), true).unwrap();
+        let all = recall(&store, &here, Some("pip"), true, false).unwrap();
         assert_eq!(
             all.iter()
                 .map(|e| (e.id.as_str(), e.status))
@@ -833,11 +888,15 @@ mod tests {
 
         forget(&store, &here, &pip.id, false).unwrap();
         assert!(
-            recall(&store, &here, Some("pip"), false)
+            recall(&store, &here, Some("pip"), false, false)
                 .unwrap()
                 .is_empty()
         );
-        let text = lines(&recall(&store, &here, Some("pip"), true).unwrap(), 9, 100);
+        let text = lines(
+            &recall(&store, &here, Some("pip"), true, false).unwrap(),
+            9,
+            100,
+        );
         assert_eq!(
             text,
             format!(
@@ -902,7 +961,7 @@ mod tests {
                 String::from_utf8_lossy(kept)
             );
         }
-        assert_eq!(recall(&store, &here, None, false).unwrap().len(), 3);
+        assert_eq!(recall(&store, &here, None, false, false).unwrap().len(), 3);
 
         // A file that cannot be read is never overwritten.
         std::fs::remove_file(file(&store)).unwrap();
@@ -913,7 +972,7 @@ mod tests {
                 .message
                 .contains("cannot be read")
         );
-        assert!(recall(&store, &here, None, false).is_err());
+        assert!(recall(&store, &here, None, false, false).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1002,7 +1061,7 @@ mod tests {
         let mine = std::fs::read_to_string(file(&store)).unwrap();
         std::fs::write(file(&store), mine + &entries).unwrap();
         save(&store, &here, fact("the newest fact")).unwrap();
-        let left: Vec<String> = recall(&store, &here, None, false)
+        let left: Vec<String> = recall(&store, &here, None, false, false)
             .unwrap()
             .into_iter()
             .map(|e| e.content)
@@ -1017,7 +1076,7 @@ mod tests {
             "the oldest guess goes"
         );
         assert_eq!(
-            recall(&store, &there, None, false).unwrap().len(),
+            recall(&store, &there, None, false, false).unwrap().len(),
             1,
             "another project keeps its own"
         );
@@ -1051,6 +1110,40 @@ mod tests {
                 && c.id == a.id
                 && c.status == Status::Active
                 && c.source == Source::UserConfirmed
+        );
+        // Half the words of another note of its scope make it look kept already; three at most, the most shared first.
+        let (d, _) = save(&store, &here, fact("the tests take very long")).unwrap();
+        let ids = |found: Vec<Entry>| found.into_iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(similar(&store, &here, &d).unwrap()),
+            [b.id.clone(), a.id.clone()]
+        );
+        let (e, _) = save(&store, &here, fact("logs are redacted")).unwrap();
+        assert!(similar(&store, &here, &e).unwrap().is_empty());
+        for n in ["one", "two"] {
+            save(
+                &store,
+                &here,
+                fact(&format!("the tests take very long {n}")),
+            )
+            .unwrap();
+        }
+        assert_eq!(similar(&store, &here, &d).unwrap().len(), 3);
+        // A secret in a query is redacted, and the mark left for it matches nothing.
+        let ask = format!("very ghp_{}", "Z9".repeat(14));
+        let found = recall(&store, &here, Some(&ask), false, false).unwrap();
+        assert!(found.len() == 3 && found.iter().all(|f| f.content.contains("very")));
+        // A note not confirmed for months says so.
+        let old = Entry {
+            last_verified: crate::now() - 125 * 86_400,
+            ..a
+        };
+        assert_eq!(
+            lines(std::slice::from_ref(&old), 9, 500),
+            format!(
+                "- {} [project fact, inferred, 4 months] tests take long",
+                old.id
+            )
         );
         let _ = std::fs::remove_dir_all(root);
     }

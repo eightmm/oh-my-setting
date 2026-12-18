@@ -38,7 +38,8 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 		name: "oms_memory",
 		label: "OMS memory",
 		description:
-			"Notes kept across sessions for the user, this computer or project (default). remember what the user asked to keep or agreed to; OMS asks the user " +
+			"Notes kept across sessions for the user, this computer or project (default). remember what the user asked to keep or agreed to " +
+			"(an instruction for this task alone is no note); the user corrected you the same way twice: propose keeping it. OMS asks the user " +
 			"before a correction, a preference, constraint or decision, or a note beyond this project. recall (text: words) before asking again. " +
 			"update id with text corrects it; update id alone marks it obsolete, when code or user now say otherwise (they win). forget deletes, once the user agrees. " +
 			"key: topic, e.g. package-manager. Credentials are refused, as far as OMS can tell.",
@@ -83,9 +84,12 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 				if (ask && !(await yes("Keep this note for later sessions?", what))) return text("The user said no; nothing was saved.");
 				const source = ask ? "user_confirmed" : "inferred";
 				const keep = { ...(given ? { scope: given } : old ? {} : { scope }), ...(kind ? { kind } : {}), ...(key ? { key } : {}) };
-				const { entry, known } = await core.call("memory.save", { cwd, ...keep, source, content: words, ...(id ? { replace: id } : {}) });
+				const { entry, known, similar = [] } = await core.call("memory.save", { cwd, ...keep, source, content: words, ...(id ? { replace: id } : {}) });
 				if (!known) ctx.ui.notify(`OMS will remember ${said(entry)}. Ask to forget it, or remove it under memory in /oms.`, "info");
-				return text(known ? `Already kept as ${entry.id} (${entry.source.replace("_", " ")}).` : `Kept as ${entry.id} (${source.replace("_", " ")})${id ? `; ${id} is obsolete` : ""}.`);
+				if (known) return text(`Already kept as ${entry.id} (${entry.source.replace("_", " ")}).`);
+				// Only a hint: whether two notes say the same is the model's to judge.
+				const like = similar.length ? ` Already kept as ${similar.map(said).join(", ")}? Then update that one and forget ${entry.id}.` : "";
+				return text(`Kept as ${entry.id} (${source.replace("_", " ")})${id ? `; ${id} is obsolete` : ""}.${like}`);
 			}
 			if (!id) throw new Error(`${action} needs the id of a note.`);
 			// A guess may be set aside freely; the user's own notes change only with their yes.
@@ -103,7 +107,8 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 	// Found through Pi's tool_search; oms.ts declares it outright when that is missing.
 	pi.registerTool({ ...tool, exposure: "deferred" });
 
-	// Once per session, before its first request: the closest notes, so that nobody has to repeat them.
+	// Once per session, before its first request: the notes its prompt names, then the closest, so that nobody has to repeat them.
+	// The prompt goes only to the local core, which redacts it, matches it and keeps nothing of it.
 	const offered = new Set<string>();
 	const tries = new Map<string, number>();
 	pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
@@ -119,7 +124,10 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 		const late = new Promise<undefined>((done) => {
 			timer = setTimeout(() => done(undefined), WAIT);
 		});
-		const found = await Promise.race([core.call("memory.recall", { cwd: ctx.cwd, limit: 20 }).catch(() => null), late]);
+		// Its start is enough to match: a pasted file would only slow the core.
+		const query = ("prompt" in event ? event.prompt : "").slice(0, 2000);
+		const recall = core.call("memory.recall", { cwd: ctx.cwd, query, fill: true, limit: 20 });
+		const found = await Promise.race([recall.catch(() => null), late]);
 		clearTimeout(timer);
 		// A core that was too slow gets two more chances with the next requests.
 		const tried = (tries.get(session) ?? 0) + 1;

@@ -207,6 +207,8 @@ struct Recall {
     query: Option<String>,
     #[serde(default)]
     obsolete: bool,
+    #[serde(default)]
+    fill: bool,
     limit: Option<usize>,
 }
 
@@ -632,7 +634,8 @@ impl Server {
                 let place = memory::Place::of(Path::new(&p.cwd)).await;
                 let store = manager.store.clone();
                 let query = p.query.clone();
-                let work = move || memory::recall(&store, &place, query.as_deref(), p.obsolete);
+                let work =
+                    move || memory::recall(&store, &place, query.as_deref(), p.obsolete, p.fill);
                 let mut found = blocking(work).await?;
                 let most = p.limit.unwrap_or(200);
                 let text = memory::lines(&found, most, NOTES);
@@ -646,8 +649,16 @@ impl Server {
                 let note: memory::Save = parse(params)?;
                 let place = memory::Place::of(Path::new(&cwd)).await;
                 let store = manager.store.clone();
-                let (entry, known) = blocking(move || memory::save(&store, &place, note)).await?;
-                json!({"entry": entry, "known": known})
+                let work = move || {
+                    let (entry, known) = memory::save(&store, &place, note)?;
+                    let similar = match known {
+                        true => vec![],
+                        false => memory::similar(&store, &place, &entry)?,
+                    };
+                    Ok((entry, known, similar))
+                };
+                let (entry, known, similar) = blocking(work).await?;
+                json!({"entry": entry, "known": known, "similar": similar})
             }
             "memory.forget" => {
                 let p: Forget = parse(params)?;
