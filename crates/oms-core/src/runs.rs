@@ -616,6 +616,20 @@ impl Manager {
     }
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
+        let (ids, wanted) = self.wanted(req)?;
+        let statuses = self.statuses(&wanted, false).await;
+        let plan = self.plan(req, ids, &wanted, &statuses)?;
+        Ok((plan, statuses))
+    }
+
+    /// The route over readings the caller has, as `doctor` has them: no CLI is asked.
+    pub fn route_on(&self, req: &RunRequest, statuses: &[Status]) -> Result<Plan> {
+        let (ids, wanted) = self.wanted(req)?;
+        self.plan(req, ids, &wanted, statuses)
+    }
+
+    /// The logins a request may go to, each once, and what it named or `order`.
+    fn wanted<'a>(&'a self, req: &'a RunRequest) -> Result<(&'a [String], Vec<&'a str>)> {
         if req.action == Action::Job {
             return Err(Failure::invalid("job.start runs a shell command, no agent"));
         }
@@ -638,7 +652,16 @@ impl Manager {
                 wanted.push(id);
             }
         }
-        let statuses = self.statuses(&wanted, false).await;
+        Ok((ids, wanted))
+    }
+
+    fn plan(
+        &self,
+        req: &RunRequest,
+        ids: &[String],
+        wanted: &[&str],
+        statuses: &[Status],
+    ) -> Result<Plan> {
         let want = Want {
             action: req.action,
             mode: req.mode(),
@@ -657,8 +680,36 @@ impl Manager {
                 .get(id)
                 .is_some_and(|(count, last)| *count >= 2 && now - last < 600)
         };
-        let plan = routing::plan(&want, &wanted, &statuses, &self.cfg, &project, &shaky)?;
-        Ok((plan, statuses))
+        let mut plan = routing::plan(&want, wanted, statuses, &self.cfg, &project, &shaky)?;
+        if req.provider.is_none() {
+            // Never read: a login outside `order` is not asked about.
+            let unlisted = self.ids().into_iter();
+            let unlisted =
+                unlisted.filter(|id| !wanted.contains(id) && !ids.iter().any(|i| i == *id));
+            for id in unlisted {
+                // A key account is paid for whatever its CLI says; see `Kind::probe`.
+                let paid = self
+                    .cfg
+                    .login(id)
+                    .is_ok_and(|l| l.account.metered || l.account.key_env.is_some());
+                let (kind, text) = if paid {
+                    (
+                        FailureKind::BillingBlocked,
+                        "is a paid account, which runs only when it is named",
+                    )
+                } else {
+                    (
+                        FailureKind::PermissionDenied,
+                        "is not in `order`, so it runs only when named",
+                    )
+                };
+                plan.others.push(routing::Excluded {
+                    provider: id.into(),
+                    reason: Failure::new(kind, format!("{id} {text}")),
+                });
+            }
+        }
+        Ok(plan)
     }
 
     /// The account the user switched this provider to, or the provider itself.
@@ -953,6 +1004,7 @@ impl Manager {
             error: None,
             usage: None,
             route: vec![],
+            candidates: vec![],
             attempts: vec![],
             provider_session: None,
             verdict: None,
@@ -1237,6 +1289,7 @@ impl Manager {
                 run.model = Some(choice.model.id.clone());
                 run.effort = choice.effort.clone();
                 run.route = choice.reasons.clone();
+                run.candidates = plan.candidates(at, &run.attempts);
                 let skipped = plan.excluded.iter();
                 run.route
                     .extend(skipped.map(|e| format!("skipped {}: {}", e.provider, e.reason)));
