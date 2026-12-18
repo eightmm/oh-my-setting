@@ -88,6 +88,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	let job: string | undefined;
 	/** The user began this turn, so the model may set a goal over a paused or stopped one. */
 	let unlocked = false;
+	/** The user began this turn, so the model may end an active goal. */
+	let theirs = false;
 	/** The next turn is a handoff's brief, which only seems to be the user's. */
 	let handed = false;
 	/** Why the goal of this session cannot be read: the Agent Hub shows it, and ends it. */
@@ -178,9 +180,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	async function check(ctx: ExtensionContext, mine: number): Promise<void> {
 		const g = goal;
 		if (!g || judged === mine) return;
-		let met = false;
 		let said = "";
 		let checked: Run | undefined;
+		let proof: string | undefined;
 		if (g.check) {
 			show(g, "checking");
 			// A check that hangs ends by its limit, or with the goal's time.
@@ -190,7 +192,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			const { run } = await core.call("agent.wait", { id: started.id }).finally(() => {
 				if (job === started.id) job = undefined;
 			});
-			met = run.status === "succeeded";
+			// The core decides from the run itself; this only picks what the model is shown.
+			proof = run.id;
+			const met = run.status === "succeeded" && run.exit_code === 0;
 			said = `${g.check}: ${run.exit_code === null ? run.status : `exit ${run.exit_code}`}`;
 			if (!met && run.summary) checked = run;
 		} else if (g.ci) {
@@ -207,7 +211,6 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 				timer.unref();
 				return;
 			}
-			met = state === "passed";
 			const bad = hosted?.checks.bad.map((check) => check.name).slice(0, 5).join(", ");
 			said = !hosted ? (reading?.error?.message ?? "no GitHub repository here") : !hosted.pushed_at ? "this commit is not on GitHub yet" : `CI ${state}${bad ? `: ${bad}` : ""}`;
 		}
@@ -216,7 +219,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		judged = mine;
 		// The same failure twice is the same result and the same end of the output, timings aside.
 		const signature = `${said}\n${checked?.summary.slice(-500) ?? ""}`.replace(/\d+/g, "#");
-		const { goal: next, next: what } = await update({ op: "settle", tools: turnTools, tokens: turnTokens, continued, met, said, signature });
+		const { goal: next, next: what } = await update({ op: "settle", tools: turnTools, tokens: turnTokens, continued, ...(proof ? { run: proof } : {}), said, signature });
 		if (!next) return;
 		const last = next.checks.at(-1)?.said;
 		if (what === "continue") {
@@ -238,7 +241,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		turnTools = turnTokens = 0;
 		failure = undefined;
 		continued = event.messageType === "custom" && event.message.customType === "oms-goal";
-		unlocked = event.messageType === "user" && !handed;
+		unlocked = theirs = event.messageType === "user" && !handed;
 		handed = false;
 		if (note === "waiting for CI") {
 			clearTimeout(timer);
@@ -338,7 +341,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 				}
 				await update({ op: "update", item, evidence, ...(run ? { run } : {}), ...(words ? { progress: words } : {}) });
 			} else if (action === "clear") {
-				await update({ op: "clear", model: true });
+				await update({ op: "clear", model: true, ...(theirs ? { asked: true } : {}) });
 				halt();
 				return { content: [{ type: "text", text: "The goal is cleared." }], details: {} };
 			} else show((await core.call("goal.get", { session: session() })).goal, note);

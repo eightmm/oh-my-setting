@@ -254,6 +254,9 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     assert!(message(onto.unwrap_err()).contains("has a goal already"));
     let pause = json!({"session": "taken", "op": "pause", "reason": "Escape"});
     c.call("goal.update", pause).unwrap();
+    let note = json!({"session": "taken", "op": "update", "progress": "more"});
+    let refused = c.call("goal.update", note).unwrap_err();
+    assert!(message(refused).contains("only an active goal takes ticks and progress"));
     let away = c.call(
         "goal.update",
         json!({"session": "taken", "op": "move", "to": "t2"}),
@@ -266,8 +269,12 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let mut asked = fresh;
     asked["replace"] = json!(true);
     c.call("goal.update", asked).unwrap();
-    c.call("goal.update", json!({"session": "t2", "op": "clear"}))
-        .unwrap();
+    // The model ends an active goal only in a turn the user's message began.
+    let mut clear = json!({"session": "t2", "op": "clear", "model": true});
+    let refused = c.call("goal.update", clear.clone()).unwrap_err();
+    assert!(message(refused).contains("only when the user asks for it in a new message"));
+    clear["asked"] = json!(true);
+    c.call("goal.update", clear).unwrap();
     let refused = c.call("goal.update", claim).unwrap_err();
     assert!(message(refused).contains("only an active goal takes ticks"));
     c.call(
@@ -326,6 +333,39 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
         checks[2]["said"], "cargo test: exit 101",
         "the runtime keeps what each check said"
     );
+    // The core meets a check goal itself, by a run of its check where the goal works,
+    // in this session, since the start, that exited 0; the caller cannot claim it.
+    let early = finish(&mut c, &rig, "test -f a.txt", json!({"session": "s3"}));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let gate = json!({"session": "s3", "op": "start", "cwd": cwd, "objective": "a.txt", "check": "test -f a.txt", "approved": true});
+    c.call("goal.update", gate).unwrap();
+    let settle = |run: &Value| json!({"session": "s3", "op": "settle", "tools": 1, "tokens": 0, "said": "exit 0", "run": run["id"]});
+    let mut claim = settle(&Value::Null);
+    claim["met"] = json!(true);
+    assert!(c.call("goal.update", claim).is_err());
+    let s3 = json!({"session": "s3"});
+    for run in [
+        early,
+        finish(&mut c, &rig, "true", s3.clone()),
+        finish(&mut c, &rig, "test -f a.txt", json!({"session": "other"})),
+        finish(&mut c, &rig, "test -f gone.txt", s3.clone()),
+    ] {
+        assert_eq!(
+            c.call("goal.update", settle(&run)).unwrap()["next"],
+            "continue"
+        );
+    }
+    let checks = get(&mut c, "s3")["checks"].take();
+    assert_eq!(
+        checks[0]["said"],
+        "exit 0; not a run of the goal's check where it works"
+    );
+    assert_eq!(checks[3]["said"], "exit 0");
+    let passed = finish(&mut c, &rig, "test -f a.txt", s3);
+    assert_eq!(
+        c.call("goal.update", settle(&passed)).unwrap()["next"],
+        "met"
+    );
     let stop = json!({"session": "s2", "op": "stop", "reason": "the user asked"});
     let stopped = c.call("goal.update", stop).unwrap()["goal"].take();
     assert_eq!(
@@ -372,7 +412,7 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let env = json!({"PATH": "/usr/bin:/bin", "HOME": rig.home});
     let boxed = json!({"sandbox": true, "env": env});
     let there = |c: &mut Client| {
-        let hello = c.call("initialize", json!({"protocol_version": 5}));
+        let hello = c.call("initialize", json!({"protocol_version": 6}));
         hello.unwrap()["goal_check_sandbox"].as_bool().unwrap()
     };
     if boundary() {

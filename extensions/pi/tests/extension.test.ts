@@ -295,10 +295,10 @@ run("a core of another revision is told once and goes on; one of another protoco
 
 	told.length = 0;
 	const newer = join(r.home, "newer");
-	const refusal = "OMS was updated: run /reload in Pi (protocol 5 is not supported, this core speaks 6)";
+	const refusal = "OMS was updated: run /reload in Pi (protocol 6 is not supported, this core speaks 7)";
 	writeFileSync(newer, `#!/bin/sh\nread -r hello\nid=\${hello#*'"id":'}\necho '{"jsonrpc":"2.0","id":'"\${id%%,*}"',"error":{"code":-32000,"message":"${refusal}"}}'\n`, { mode: 0o755 });
 	const ahead = new Core({ ...options, command: newer });
-	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 5 is not supported/);
+	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 6 is not supported/);
 	assert.deepEqual(told, [refusal]);
 });
 
@@ -1302,6 +1302,10 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	// The user's new message may.
 	await r.emit("before_agent_start", { prompt: "something else", messageType: "user" });
 	await r.tool("oms_goal", { action: "set", objective: "other", criteria: [{ text: "b" }] });
+	// In a turn of its own the model does not end it either; the user's message may.
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
+	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /only when the user asks for it in a new message/);
+	await r.emit("before_agent_start", { prompt: "drop it", messageType: "user" });
 	assert.equal(body(await r.tool("oms_goal", { action: "clear" })), "The goal is cleared.");
 	await goalTurn(r, 1);
 	await new Promise((resolve) => setTimeout(resolve, 200));
