@@ -1,7 +1,7 @@
 //! The `Tools` part of `doctor`: what runs beside OMS. Local probes only, with
 //! no model and no network; a missing optional tool is normal, never an error.
 use oms_core::{
-    PROTOCOL_VERSION, VERSION,
+    PROTOCOL_VERSION, REVISION, VERSION,
     config::Paths,
     process::{self, Spec},
     provider::find_program,
@@ -9,8 +9,9 @@ use oms_core::{
 };
 use serde_json::{Value, json};
 use std::{
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The packages `scripts/install.sh --with` installs; a test keeps both in step.
@@ -29,21 +30,31 @@ const NOT_INSTALLED: &str = "not installed";
 const NOT_CONFIGURED: &str = "not configured";
 const UNSUPPORTED: &str = "unsupported version";
 const LOGIN: &str = "login required";
+const OUTDATED: &str = "outdated";
+const MISMATCH: &str = "mismatch";
+const TIMED_OUT: &str = "timed out";
+/// How long the default waits for each check. They run at once, so this bounds them all.
+pub const QUICK: Duration = Duration::from_millis(700);
+/// With `--deep`, which also asks the providers' CLIs and loads Pi's extensions.
+pub const DEEP: Duration = Duration::from_secs(20);
 
 pub struct Tool {
-    name: &'static str,
+    name: String,
     state: &'static str,
     version: Option<String>,
     note: String,
+    /// How long the check took.
+    ms: Option<u128>,
 }
 
 impl Tool {
-    fn new(name: &'static str, state: &'static str, note: impl Into<String>) -> Self {
+    fn new(name: impl Into<String>, state: &'static str, note: impl Into<String>) -> Self {
         Self {
-            name,
+            name: name.into(),
             state,
             version: None,
             note: note.into(),
+            ms: None,
         }
     }
     fn version(mut self, version: &str) -> Self {
@@ -64,42 +75,94 @@ impl Tool {
     }
     pub fn json(&self) -> Value {
         json!({"name": self.name, "state": self.state, "version": self.version,
-            "note": self.note})
+            "note": self.note, "ms": self.ms})
     }
 }
 
-pub async fn tools(paths: &Paths) -> Vec<Tool> {
-    let (mut all, tmux, git, ssh, gh, tailscale, slurm) = tokio::join!(
-        pi(),
-        program(
-            "tmux",
-            "tmux",
-            "-V",
-            "install it to keep sessions across disconnects"
-        ),
-        program("git", "git", "--version", "install it; workers use git"),
-        program("ssh", "ssh", "-V", ""),
-        github(),
-        tailscale(),
-        program("Slurm", "squeue", "--version", ""),
-    );
-    let agent = agent_dir();
-    if let Some(listed) = settings(&agent) {
-        all.push(oms_extension(paths, &agent, &listed));
-        all.extend(packages(paths, &agent, &listed));
-    } else {
-        let note = "Pi cannot read settings.json, so it loads no packages";
-        all.push(Tool::new("Pi settings", NOT_CONFIGURED, note));
-    }
-    all.extend([tmux, git, ssh, gh, tailscale, slurm, language_servers()]);
+/// The checks of `names`, or as many lines that say it took longer than `limit`.
+/// A probe that is dropped ends its process group.
+pub async fn timed(
+    names: &[&str],
+    limit: Duration,
+    check: impl Future<Output = Vec<Tool>>,
+) -> Vec<Tool> {
+    let start = Instant::now();
+    let Ok(mut all) = tokio::time::timeout(limit, check).await else {
+        let more = if limit < DEEP {
+            "; `oms-v2 doctor --deep` waits longer"
+        } else {
+            ""
+        };
+        let note = format!("no answer within {:.1} s{more}", limit.as_secs_f64());
+        let late = |name: &&str| Tool {
+            ms: Some(limit.as_millis()),
+            ..Tool::new(*name, TIMED_OUT, &note)
+        };
+        return names.iter().map(late).collect();
+    };
+    let ms = start.elapsed().as_millis();
+    all.iter_mut().for_each(|t| t.ms = Some(ms));
     all
+}
+
+pub async fn tools(paths: &Paths, deep: bool) -> Vec<Tool> {
+    let limit = if deep { DEEP } else { QUICK };
+    let agent = agent_dir();
+    let listed = settings(&agent);
+    let (mut all, oms, tmux, git, ssh, gh, tailscale, slurm) = tokio::join!(
+        timed(&["Pi"], limit, pi(deep)),
+        timed(&["oms-v2"], limit, oms(paths, &agent, listed.as_deref())),
+        timed(
+            &["tmux"],
+            limit,
+            one(program(
+                "tmux",
+                "tmux",
+                "-V",
+                "install it to keep sessions across disconnects"
+            ))
+        ),
+        timed(
+            &["git"],
+            limit,
+            one(program(
+                "git",
+                "git",
+                "--version",
+                "install it; workers use git"
+            ))
+        ),
+        timed(&["ssh"], limit, one(program("ssh", "ssh", "-V", ""))),
+        timed(&["gh"], limit, one(github())),
+        timed(&["tailscale"], limit, one(tailscale())),
+        timed(
+            &["Slurm"],
+            limit,
+            one(program("Slurm", "squeue", "--version", ""))
+        ),
+    );
+    all.extend(oms);
+    if let Some(listed) = &listed {
+        all.extend(packages(paths, &agent, listed));
+    }
+    all.extend([tmux, git, ssh, gh, tailscale, slurm].into_iter().flatten());
+    all.push(language_servers());
+    all
+}
+
+async fn one(tool: impl Future<Output = Tool>) -> Vec<Tool> {
+    vec![tool.await]
 }
 
 /// Runs a probe for a few seconds. `None` is a program that is not there; a
 /// program that hangs or fails to start answers with exit code -1.
 async fn probe(program: &str, args: &[&str], secs: u64) -> Option<(i32, String, String)> {
+    run(find_program(None, program)?, args, secs).await
+}
+
+async fn run(program: PathBuf, args: &[&str], secs: u64) -> Option<(i32, String, String)> {
     let spec = Spec {
-        program: find_program(None, program)?,
+        program,
         args: args.iter().map(Into::into).collect(),
         env: process::own_env(),
         merged: false,
@@ -132,7 +195,7 @@ fn version_in(text: &str) -> Option<String> {
         .map(Into::into)
 }
 
-async fn pi() -> Vec<Tool> {
+async fn pi(deep: bool) -> Vec<Tool> {
     let how = "install it: npm install -g @earendil-works/pi-coding-agent";
     let pi = program("Pi", "pi", "--version", how).await;
     if pi.state != READY {
@@ -142,6 +205,10 @@ async fn pi() -> Vec<Tool> {
     let mut parts = version.split('.').map(|p| p.parse().unwrap_or(0_u32));
     if (parts.next(), parts.next()) < (Some(1), Some(10)) {
         return vec![pi.turn(UNSUPPORTED, "OMS needs Pi 1.10 or newer")];
+    }
+    if !deep {
+        let note = "not loaded; `oms-v2 doctor --deep` loads them";
+        return vec![pi, Tool::new("Pi extensions", "not checked", note)];
     }
     // One extension that fails to load stops all of Pi at its start.
     let (code, _, err) = probe("pi", &["--help", "--offline"], 10)
@@ -201,7 +268,172 @@ fn settings(agent: &Path) -> Option<Vec<(String, bool)>> {
     Some(entries.filter_map(entry).collect())
 }
 
-fn oms_extension(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Tool {
+/// The installed binary, the installed extension, and every running core of this user.
+async fn oms(paths: &Paths, agent: &Path, listed: Option<&[(String, bool)]>) -> Vec<Tool> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    // Where the installer puts it, and the extension looks first.
+    let bin = home.join(".local/bin/oms-v2");
+    let at = std::fs::metadata(&bin).ok().map(|m| (m.dev(), m.ino()));
+    let me = std::env::current_exe().and_then(std::fs::metadata);
+    let installed = match at {
+        None => None,
+        Some(at) if me.is_ok_and(|m| (m.dev(), m.ino()) == at) => {
+            Some((VERSION.to_string(), REVISION.to_string()))
+        }
+        Some(_) => Some(version_of(bin.clone()).await),
+    };
+    let mut all = vec![match &installed {
+        None => {
+            let note = format!("this command is {REVISION}; run scripts/install.sh --pi");
+            Tool::new("oms-v2", NOT_INSTALLED, note)
+        }
+        Some((version, revision)) => {
+            let mut note = format!("revision {revision}, {}", bin.display());
+            if *revision != REVISION {
+                note += &format!("; this command is {REVISION}");
+            }
+            Tool::new("oms-v2", READY, note).version(version)
+        }
+    }];
+    let revision = installed.as_ref().map(|(_, r)| r.as_str());
+    all.push(match listed {
+        Some(listed) => oms_extension(paths, agent, listed, revision),
+        None => {
+            let note = "Pi cannot read settings.json, so it loads no packages";
+            Tool::new("Pi settings", NOT_CONFIGURED, note)
+        }
+    });
+    let cores = serving().into_iter().map(|c| core(c, at, revision));
+    all.extend(oms_core::runs::together(cores).await);
+    all
+}
+
+/// The version and revision a binary says it is; "unknown" where it does not say.
+async fn version_of(program: PathBuf) -> (String, String) {
+    let said = run(program, &["--version"], 5).await;
+    let said = said.filter(|(code, ..)| *code == 0).unwrap_or_default().1;
+    let mut words = said.split_whitespace().skip(1);
+    let version = words.next().unwrap_or("unknown").to_string();
+    let revision = words
+        .next()
+        .and_then(|r| r.strip_prefix('(')?.strip_suffix(')'));
+    (version, revision.unwrap_or("unknown").to_string())
+}
+
+/// An `oms-v2 serve` of this user, which a Pi started.
+struct Serving {
+    pid: u32,
+    /// Device and inode of its binary, also when that was replaced since.
+    file: Option<(u64, u64)>,
+    replaced: bool,
+    secs: Option<u64>,
+    cwd: Option<PathBuf>,
+    session: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn serving() -> Vec<Serving> {
+    let uid = rustix::process::getuid().as_raw();
+    let all = std::fs::read_dir("/proc").into_iter().flatten().flatten();
+    let pids = all.filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok());
+    let pids = pids.filter(|pid| *pid != std::process::id());
+    let one = |pid: u32| {
+        let dir = PathBuf::from(format!("/proc/{pid}"));
+        if std::fs::metadata(&dir).ok()?.uid() != uid {
+            return None;
+        }
+        let cmdline = std::fs::read(dir.join("cmdline")).ok()?;
+        let args: Vec<_> = cmdline.split(|b| *b == 0).collect();
+        let binary = args.first().and_then(|a| a.rsplit(|b| *b == b'/').next());
+        if binary != Some(b"oms-v2") || args.get(1) != Some(&&b"serve"[..]) {
+            return None;
+        }
+        let exe = std::fs::read_link(dir.join("exe")).ok()?;
+        let file = std::fs::metadata(dir.join("exe")).ok();
+        let env = std::fs::read(dir.join("environ")).unwrap_or_default();
+        let var = |name: &str| {
+            let prefix = format!("{name}=");
+            let found = env
+                .split(|b| *b == 0)
+                .find_map(|v| v.strip_prefix(prefix.as_bytes()));
+            found.map(|v| String::from_utf8_lossy(v).into_owned())
+        };
+        // Only our own server is asked, and only about a pane of it.
+        let socket = var("TMUX").and_then(|t| Some(PathBuf::from(t.rsplitn(3, ',').nth(2)?)));
+        let in_ours = socket.is_some_and(|s| crate::session::is_ours(&s));
+        let session = var("TMUX_PANE").filter(|_| in_ours);
+        Some(Serving {
+            pid,
+            file: file.map(|m| (m.dev(), m.ino())),
+            replaced: exe.to_string_lossy().ends_with(" (deleted)"),
+            secs: age(pid),
+            cwd: std::fs::read_link(dir.join("cwd")).ok(),
+            session: session.and_then(|pane| crate::session::of_pane(&pane)),
+        })
+    };
+    pids.filter_map(one).collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn serving() -> Vec<Serving> {
+    Vec::new()
+}
+
+/// Seconds since the process started. The kernel counts that in USER_HZ, 100 on Linux.
+fn age(pid: u32) -> Option<u64> {
+    let started: u64 = process::identify(pid as i32)?.started.parse().ok()?;
+    let uptime = std::fs::read_to_string("/proc/uptime").ok()?;
+    let uptime: f64 = uptime.split_whitespace().next()?.parse().ok()?;
+    Some((uptime - started as f64 / 100.0).max(0.0) as u64)
+}
+
+fn ago(secs: u64) -> String {
+    match secs {
+        0..120 => format!("{secs} s"),
+        120..7200 => format!("{} min", secs / 60),
+        7200..172_800 => format!("{} h", secs / 3600),
+        _ => format!("{} days", secs / 86_400),
+    }
+}
+
+async fn core(c: Serving, installed: Option<(u64, u64)>, revision: Option<&str>) -> Tool {
+    let same = c.file.is_some() && c.file == installed;
+    let (version, its) = match revision {
+        Some(revision) if same => (VERSION.to_string(), revision.to_string()),
+        // The file it runs, even if replaced; running it again disturbs nothing.
+        _ => version_of(PathBuf::from(format!("/proc/{}/exe", c.pid))).await,
+    };
+    let mut note = format!("revision {its}");
+    if let Some(secs) = c.secs {
+        note += &format!(", started {} ago", ago(secs));
+    }
+    if let Some(cwd) = &c.cwd {
+        note += &format!(" in {}", cwd.display());
+    }
+    if let Some(session) = &c.session {
+        note += &format!(", session {session}");
+    }
+    let older = match revision {
+        Some(r) if its != "unknown" && r != "unknown" => its != r,
+        // Built before binaries said their commit: only the file tells.
+        Some(_) => !same || c.replaced,
+        None => false,
+    };
+    let state = if older {
+        note += "; type /reload in that Pi to use the installed one";
+        OUTDATED
+    } else {
+        READY
+    };
+    Tool::new(format!("core {}", c.pid), state, note).version(&version)
+}
+
+fn oms_extension(
+    paths: &Paths,
+    agent: &Path,
+    listed: &[(String, bool)],
+    binary: Option<&str>,
+) -> Tool {
     const NAME: &str = "OMS extension";
     let dir = paths.data.join("pi");
     let manifest = file_json(&dir.join("package.json")).unwrap_or_default();
@@ -235,6 +467,18 @@ fn oms_extension(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Tool
             }
         }
     };
+    // Before the installer recorded it, the extension has no revision of its own.
+    let revision = std::fs::read_to_string(dir.join("revision"));
+    let revision = revision.as_deref().map_or("unknown", str::trim);
+    let note = format!("{note}, revision {revision}");
+    let differs = binary.is_some_and(|b| b != revision && b != "unknown" && revision != "unknown");
+    if differs && state != UNSUPPORTED {
+        let note = format!(
+            "{note}; oms-v2 is {}: run scripts/install.sh --pi",
+            binary.unwrap_or("")
+        );
+        return Tool::new(NAME, MISMATCH, note).version(version);
+    }
     Tool::new(NAME, state, note).version(version)
 }
 

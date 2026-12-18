@@ -161,6 +161,12 @@ mv -f "$bin.new" "$bin"
 rm -rf "$share/pi.new"
 mkdir "$share/pi.new"
 cp -R "$root/extensions/pi/package.json" "$root/extensions/pi/src" "$share/pi.new/"
+# The commit of these files, which `oms-v2 doctor` and the extension compare with the core's.
+revision=unknown # also for a copy of the sources inside another repository
+if [ "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" = "$root" ]; then
+    revision=$(git -C "$root" rev-parse --short=12 HEAD 2>/dev/null) || revision=unknown
+fi
+echo "$revision" >"$share/pi.new/revision"
 rm -rf "$share/pi"
 mv "$share/pi.new" "$share/pi"
 echo "Installed $("$bin" --version) to $bin"

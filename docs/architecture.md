@@ -252,8 +252,19 @@ twice) would stop all of Pi, so that package is removed again. The record is wri
 before Pi installs, so what an interrupted run left is still known as ours.
 
 `oms-v2 doctor` ends with one line per tool: ready, available, not installed, not
-configured, unsupported version, login required, disabled or conflict. It runs local
-probes in parallel, each with a few seconds' limit, and calls no model and no network.
+configured, unsupported version, login required, disabled, conflict, outdated, mismatch
+or timed out. It runs local probes in parallel and waits 0.7 s for each, and calls no
+model and no network: providers are shown as a Pi session last read them. `--deep` asks
+the providers' CLIs and loads Pi's extensions, and waits 20 s for each; `--json` has the
+milliseconds of every check.
+
+The build puts its Git commit into the binary (`oms-v2 --version`, and `initialize`), and
+`install.sh` writes the commit of the extension beside it. `doctor` compares the installed
+binary, the installed extension and every `oms-v2 serve` of this user: a core whose file was
+replaced runs on, and its commit comes from running its own file with `--version`
+(`/proc/PID/exe`). An older one is named with its directory and session, to `/reload` there.
+The extension tells once when its core is of another commit (it goes on) or protocol (only
+running work finishes).
 `gh` login is only whether `gh auth token` succeeds, its output going to `/dev/null`; from
 `tailscale status` only `BackendState` is kept. The pins in `doctor.rs` and in
 `install.sh` are kept equal by a test. `/oms doctor` adds a note when `bash`, `read`,

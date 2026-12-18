@@ -6,7 +6,7 @@ import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
 import { changes } from "./changes.ts";
 import { Consent } from "./consent.ts";
-import { Core, type CoreError, type CoreOptions } from "./core.ts";
+import { Core, type CoreError, type CoreOptions, differs, REVISION } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
 import { jobs, type Told } from "./jobs.ts";
@@ -85,9 +85,13 @@ export default function oms(pi: ExtensionAPI): void {
 	const advisor = new Advisor();
 	advisor.set(chosen.advisor);
 
+	/** What could not be told while no session was there. */
+	let skew: string | undefined;
+	const warn = (text: string) => (context ? context.ui.notify(text, "warning") : (skew = text));
 	const listener: CoreOptions = {
 		onNotice: receive,
 		onLost: lost,
+		onSkew: warn,
 		onRecovered: (count) =>
 			context?.ui.notify(`${count} agent run(s) of an earlier session were interrupted; /oms agents lists them.`, "warning"),
 	};
@@ -95,6 +99,10 @@ export default function oms(pi: ExtensionAPI): void {
 	let told = false;
 	// An older core does not know that a paid run needs consent, nor jobs: it only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
+	const theirs = kept?.core.revision;
+	if (!stale && differs(theirs, REVISION)) {
+		warn(`OMS: agents still run on the core of ${theirs}. Type /reload once they have finished to use ${REVISION}.`);
+	}
 
 	function hold(): void {
 		// What has ended but was not told yet is news for the next one too.
@@ -110,6 +118,7 @@ export default function oms(pi: ExtensionAPI): void {
 		core.attach({
 			onNotice: (notice) => missed.push((next) => next.onNotice(notice)),
 			onLost: (reason) => missed.push((next) => next.onLost(reason)),
+			onSkew: (text) => missed.push((next) => next.onSkew?.(text)),
 			onRecovered: () => {},
 		});
 	}
@@ -521,6 +530,8 @@ export default function oms(pi: ExtensionAPI): void {
 
 	pi.on("session_start", async (_event, ctx) => {
 		context = ctx;
+		if (skew) warn(skew);
+		skew = undefined;
 		if (ctx.mode === "tui") void core.hud().then((mode) => {
 			if (context !== ctx) return;
 			hud.mode = chosen.hud ??= mode;

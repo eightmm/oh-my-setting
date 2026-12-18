@@ -224,6 +224,22 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Whether a tmux socket is that of our server, as `tmux()` reaches it.
+pub fn is_ours(socket: &Path) -> bool {
+    let dir = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty());
+    let dir = Path::new(dir.as_deref().unwrap_or(OsStr::new("/tmp")));
+    let ours = dir.join(format!("tmux-{}", rustix::process::getuid().as_raw()));
+    let real = |p: &Path| std::fs::canonicalize(p).ok();
+    real(&ours.join("oms-v2")).is_some_and(|o| real(socket) == Some(o))
+}
+
+/// The name of the session that holds this pane of our server.
+pub fn of_pane(pane: &str) -> Option<String> {
+    let name = ask(&["display-message", "-p", "-t", pane, "#{session_name}"]);
+    let name = name.trim_end_matches('\n');
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 fn in_our_tmux() -> bool {
     std::env::var("TMUX").is_ok_and(|t| t.contains("/oms-v2,"))
 }

@@ -36,7 +36,7 @@ mod session;
 #[derive(Parser)]
 #[command(
     name = "oms-v2",
-    version,
+    version = oms_core::LONG_VERSION,
     about = "Run other coding agents as supervised workers",
     after_help = "Without a command, oms-v2 opens Pi with the OMS extension, inside tmux if there is one. \
                   It then goes on when the terminal closes; run oms-v2 in the same directory, on any \
@@ -56,8 +56,14 @@ struct Cli {
 enum Command {
     /// Providers, limits and running agents at a glance.
     Status,
-    /// Status plus paths and every probe note, for troubleshooting.
-    Doctor,
+    /// Status plus paths, versions and every probe note, for troubleshooting.
+    ///
+    /// Local and quick: providers as a Pi session last read them. `--deep` asks
+    /// each provider's CLI and loads Pi's extensions, and waits longer.
+    Doctor {
+        #[arg(long)]
+        deep: bool,
+    },
     /// Models and efforts each provider offers now.
     Models {
         provider: Option<String>,
@@ -336,17 +342,21 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         | Command::Sessions => {
             unreachable!("handled above")
         }
-        Command::Status | Command::Doctor => {
-            let full = matches!(command, Command::Doctor);
-            let providers = manager.statuses(&manager.ids(), true).await;
+        Command::Status | Command::Doctor { .. } => {
+            let deep = match command {
+                Command::Doctor { deep } => Some(deep),
+                _ => None,
+            };
+            let full = deep.is_some();
+            let paths = Paths::from_env()?;
+            let (providers, tools) = tokio::join!(providers(&manager, deep), async {
+                match deep {
+                    Some(deep) => doctor::tools(&paths, deep).await,
+                    None => Vec::new(),
+                }
+            });
             let mut live = manager.list(None, usize::MAX)?;
             live.retain(|r| r.status.is_live());
-            let paths = Paths::from_env()?;
-            let tools = if full {
-                doctor::tools(&paths).await
-            } else {
-                Vec::new()
-            };
             if json {
                 let mut all = json!({"providers": providers, "running": views(&live),
                     "config": paths.config_file(), "state": paths.state});
@@ -360,12 +370,12 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             for p in &providers {
                 say!("{}", provider_line(p, wide.max(8)));
                 if full {
-                    if let Some(path) = &p.program {
-                        say!(
-                            "         {} ({})",
-                            path.display(),
-                            p.version.as_deref().unwrap_or("?")
-                        );
+                    match (&p.program, &p.version) {
+                        (Some(path), Some(version)) => {
+                            say!("         {} ({version})", path.display());
+                        }
+                        (Some(path), None) => say!("         {}", path.display()),
+                        _ => {}
                     }
                     let home = manager.cfg.login(&p.id)?.account.home;
                     let home = home.map(|h| format!(" from {}", h.display()));
@@ -378,6 +388,15 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                         );
                     }
                     p.notes.iter().for_each(|n| say!("         note: {n}"));
+                    if deep == Some(false) && p.installed() {
+                        let ago = oms_core::now() - p.checked_at;
+                        let read = if p.checked_at == 0 {
+                            "not read yet".into()
+                        } else {
+                            format!("read {} min ago by a Pi session", ago.max(0) / 60)
+                        };
+                        say!("         {read}; `oms-v2 status` asks it now");
+                    }
                 }
             }
             say!("\n{} running", live.len());
@@ -484,6 +503,34 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// For `status` and `doctor --deep` read now, each as long as `doctor` waits; for `doctor`
+/// as a session read them last.
+async fn providers(manager: &Manager, deep: Option<bool>) -> Vec<Status> {
+    let ids = manager.ids();
+    if deep == Some(false) {
+        return ids
+            .iter()
+            .filter_map(|id| manager.kept_status(id))
+            .collect();
+    }
+    if deep.is_none() {
+        return manager.statuses(&ids, true).await;
+    }
+    let one = async |id: &str| {
+        let read = tokio::time::timeout(doctor::DEEP, manager.statuses(&[id], true)).await;
+        let late = || {
+            let mut kept = manager.kept_status(id)?;
+            let secs = doctor::DEEP.as_secs();
+            kept.notes
+                .push(format!("its CLI did not answer within {secs} s"));
+            Some(kept)
+        };
+        read.ok().and_then(|mut all| all.pop()).or_else(late)
+    };
+    let all = oms_core::runs::together(ids.iter().map(|id| one(id))).await;
+    all.into_iter().flatten().collect()
 }
 
 async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Result<ExitCode> {

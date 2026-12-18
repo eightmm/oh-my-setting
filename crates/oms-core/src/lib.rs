@@ -24,6 +24,9 @@ pub mod types;
 pub mod workspace;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The commit of this build, or "unknown".
+pub const REVISION: &str = env!("OMS_REVISION");
+pub const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("OMS_REVISION"), ")");
 /// Bumped only when an existing method or field changes meaning.
 pub const PROTOCOL_VERSION: u32 = 2;
 

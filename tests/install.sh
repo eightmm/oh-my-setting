@@ -17,6 +17,10 @@ for _ in 1 2; do
     scripts/install.sh --pi --binary "${CARGO_TARGET_DIR:-$root/target}/debug/oms-v2" >/dev/null
 done
 oms-v2 --version | grep -q '^oms-v2 2\.'
+# Both halves say which commit they came from.
+revision=$(git rev-parse --short=12 HEAD)
+[ "$(cat "$home/.local/share/oms-v2/pi/revision")" = "$revision" ]
+oms-v2 --version | grep -qF "($revision)"
 oms-v2 agents
 # The installed copy has no node_modules: Pi itself must supply the imports.
 commands=$(echo '{"id":"1","type":"get_commands"}' | (cat; sleep 4) | pi --mode rpc --no-session --offline)
