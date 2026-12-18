@@ -435,7 +435,9 @@ pub fn accounted(text: &str) -> Vec<Listed> {
             true => (None, job.task.clone()),
             false => (job.task.clone(), None),
         };
-        let job = Job { task, ..job };
+        // What was given to it, and no GPU among it.
+        let gpus = job.gpus.or((!parts[5].is_empty()).then_some(0));
+        let job = Job { task, gpus, ..job };
         let key = (job.id.clone(), job.task.clone(), part.clone());
         let gpu_type = gpu_type(&parts[5..6]);
         all.insert(
@@ -633,6 +635,8 @@ mod tests {
             ]
         );
         assert_eq!(all[0].gpu_type.as_deref(), Some("a100"));
+        let counts: Vec<_> = all.iter().map(|l| l.job.gpus).collect();
+        assert_eq!(counts, [Some(1), Some(0), Some(1), None, Some(0)]);
 
         // As 23.11 prints `sinfo -N`: a node drained, one without GPUs, a partition of two kinds.
         let nodes = [

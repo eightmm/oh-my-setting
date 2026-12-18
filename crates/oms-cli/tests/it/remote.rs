@@ -312,6 +312,9 @@ fn only_machines_that_may_be_used_are_reached() {
         let no = rig.cli(&["on", name, "--", "true"]);
         assert!(!no.status.success() && err(&no).contains(why), "{no:?}");
     }
+    // Not even looked at once it is over.
+    let look = rig.cli(&["machines", "old"]);
+    assert!(err(&look).contains("ended on 2020-01-31"), "{look:?}");
     fs::write(rig.repo.join(".oms-v2.toml"), "deny_machines = [\"*\"]").unwrap();
     let barred = rig.cli(&["on", "lab", "--", "true"]);
     assert!(err(&barred).contains("keeps its code off"), "{barred:?}");
@@ -727,7 +730,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
          [machines.down]\nscheduler = \"slurm\"\n[machines.down.submit]\nmax_gpus = 8\nmax_hours = 9\n\
          [machines.slow]\nscheduler = \"slurm\"\n\
          [machines.old]\nscheduler = \"slurm\"\nuntil = \"2020-01-31\"\n[machines.old.submit]\nmax_gpus = 8\nmax_hours = 9\n\
-         [machines.box]\nhost = \"lab\""
+         [machines.nos]\nscheduler = \"slurm\"\n[machines.box]\nhost = \"lab\""
     ));
     // One job of OMS, 101 on lab; the same number on the other cluster is another job.
     let sent = rig.cli(&[
@@ -813,6 +816,8 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     );
     slurm_in(&rig, "far-slow");
     rig.put("far-slow.slow", "6");
+    // One where Slurm's programs are not found at all.
+    fs::create_dir_all(rig.home.join("far-nos")).unwrap();
 
     let before = (counted(&rig), connections(&rig));
     let started = std::time::Instant::now();
@@ -837,6 +842,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         ("down", "unreachable", Value::Null),
         ("gpu", "ok", json!("no_answer")),
         ("lab", "ok", json!("answered")),
+        ("nos", "no_slurm", Value::Null),
         ("old", "expired", Value::Null),
         ("slow", "slow", Value::Null),
     ];
@@ -909,10 +915,11 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         .skip(before.1)
         .map(String::from)
         .collect();
-    assert!(
-        new.iter().filter(|c| c.contains("-- down ")).count() == 1,
-        "{new:?}"
-    );
+    for quiet in ["-- down ", "-- slow "] {
+        let tried = new.iter().filter(|c| c.contains(quiet)).count();
+        assert_eq!(tried, 1, "{quiet}{new:?}");
+    }
+    assert!(text.contains("slow: slow (no answer within 2 s)"), "{text}");
     for line in [
         "gpu: ok, 1 running; its accounting did not answer, so ended jobs are missing",
         "lab: ok, 2 running, 3 waiting, 2 failed (ended: last 24 h)",
@@ -1009,7 +1016,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     assert_eq!(keys(&fit["machines"][0]), names(&contract()["fit"]));
     let text = fit["text"].as_str().unwrap();
     assert!(
-        text.starts_with("Where a job of 2 GPUs could go.") && text.lines().count() == 6,
+        text.starts_with("Where a job of 2 GPUs could go.") && text.lines().count() == 7,
         "{text}"
     );
     let mine = server

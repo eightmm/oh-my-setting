@@ -301,13 +301,8 @@ async fn gather<'a>(
                 Err(_) => {
                     let text = format!("no answer within {} s", wait.as_secs());
                     let error = Failure::new(FailureKind::Timeout, text);
-                    match cache::kept::<Seen>(store, &key) {
-                        Some(mut kept) => {
-                            kept.error = Some(error);
-                            Ok(kept)
-                        }
-                        None => Err(error),
-                    }
+                    // Its pause keeps a login that hangs from being tried at every question.
+                    cache::gave_up::<Seen>(store, &key, error.clone()).ok_or(error)
                 }
             };
         let (seen, observed_at, error) = match reading {

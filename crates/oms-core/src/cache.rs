@@ -134,6 +134,26 @@ pub fn kept<T: DeserializeOwned>(store: &Store, name: &str) -> Option<Reading<T>
     serde_json::from_slice(&std::fs::read(file).ok()?).ok()
 }
 
+/// Counts an attempt that was given up as a failure, so that nobody tries again
+/// before its pause is over. A read that still goes on may replace it.
+pub fn gave_up<T: Serialize + DeserializeOwned>(
+    store: &Store,
+    name: &str,
+    error: Failure,
+) -> Option<Reading<T>> {
+    let kept = kept::<T>(store, name);
+    let reading = Reading {
+        observed_at: kept.as_ref().map_or(0, |k| k.observed_at),
+        failures: kept.as_ref().map_or(0, |k| k.failures).saturating_add(1),
+        value: kept.and_then(|k| k.value),
+        error: Some(error),
+        tried_at: millis(),
+    };
+    let text = serde_json::to_vec(&reading).ok()?;
+    store::write_atomic(&store.cache().join(format!("{name}.json")), &text).ok()?;
+    Some(reading)
+}
+
 /// Readings of commits and branches that are gone. The words beside them, which have
 /// no `.json`, are small and say what was told already.
 fn prune(dir: PathBuf) {
