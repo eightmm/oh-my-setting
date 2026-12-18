@@ -1,7 +1,7 @@
 // Plain text for the model, the footer and non-TUI modes.
 import { randomBytes } from "node:crypto";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { type GroupReport, isLive, type Methods, type Provider, type Run } from "./protocol.ts";
+import { type GroupReport, isLive, type Methods, type Provider, type Run, type TaskEvent } from "./protocol.ts";
 
 /** Worker text is untrusted: no escape sequence of it may reach the terminal. */
 export const clean = (text: string): string =>
@@ -27,6 +27,18 @@ export function line(run: Run): string {
 	const note = run.error ? `${run.error.kind}: ${run.error.message}` : isLive(run) ? run.activity : run.summary;
 	const first = clean(note ?? "").split("\n", 1)[0] ?? "";
 	return `${run.id} ${run.status} ${run.action} ${who(run)} ${seconds(run)}s ${first.slice(0, 160)}`.trimEnd();
+}
+
+/** How a run went from its event log: each status with its time since the first, and what recovery found. */
+export function timeline(events: TaskEvent[]): string {
+	const first = events[0]?.at ?? 0;
+	const moves = events.flatMap((e) => (e.kind === "status" ? [`${e.to}${e.at > first ? ` +${e.at - first}s` : ""}`] : []));
+	const facts = events.flatMap((e) => (e.kind === "recovered" ? e.facts : []));
+	const cut = events.some((e) => e.kind === "truncated") ? " (its log was cut short)" : "";
+	return [
+		moves.length > 1 ? `History: ${moves.join(" → ")}${cut}` : "",
+		facts.length ? `Recovered: ${clean(facts.join("; "))}.` : "",
+	].filter(Boolean).join("\n");
 }
 
 export function workspaceComparison(value: Methods["agent.result"][1]["workspace_comparison"]): string | undefined {

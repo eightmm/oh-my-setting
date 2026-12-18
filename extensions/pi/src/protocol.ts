@@ -107,6 +107,8 @@ export interface Run {
 	};
 	/** What the caller added while it was queued or at work, and how far each got; absent from a core built before they were added, which Pi can keep over /reload. */
 	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
+	/** The `seq` of the last entry of its event log; absent from a core built before the log. */
+	seq?: number;
 	/** The group it belongs to. */
 	group?: string | null;
 }
@@ -151,6 +153,17 @@ export interface Part {
 	scope?: string[];
 	after?: number[];
 }
+
+export const EVENT_KINDS = ["status", "activity", "instruction", "recovered", "truncated"] as const;
+
+/** One entry of a run's event log (`agent.events`). */
+export type TaskEvent = { seq: number; at: number } & (
+	| { kind: "status"; from?: RunStatus; to: RunStatus; error?: Failure; exit_code?: number }
+	| { kind: "activity"; text: string }
+	| { kind: "instruction"; key: string; delivery: Delivery }
+	| { kind: "recovered"; facts: string[] }
+	| { kind: "truncated" }
+);
 
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
 export type Billing = "subscription" | "metered" | "unknown" | "local";
@@ -365,6 +378,8 @@ export interface Methods {
 		{ run: Run; text: string; workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded" },
 	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
+	/** Its event log after `after`, oldest first, and its `seq` now. */
+	"agent.events": [{ id: string; after?: number; limit?: number }, { events: TaskEvent[]; seq: number }];
 	"agent.patch": [{ id: string }, Patch];
 	/** `key`: the same instruction is delivered once; `why` says why it was not. */
 	"agent.steer": [
@@ -422,7 +437,7 @@ export interface Methods {
 
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
-	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus } }
+	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus; seq?: number } }
 	| { method: "agent.finished"; params: { run: Run } }
 	| { method: "agent.group_finished"; params: GroupReport };
 
