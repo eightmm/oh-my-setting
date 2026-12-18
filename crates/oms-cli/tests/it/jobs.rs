@@ -40,6 +40,33 @@ fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
     );
     assert_eq!(run["summary"], said);
     assert_eq!(log(&run), said + "\n");
+    // On the command line as for the model: the end so far, or on from a byte.
+    let id = run["id"].as_str().unwrap();
+    let shown = |args: &[&str]| {
+        String::from_utf8(
+            rig.cli(&[&["result", id, "--transcript"], args].concat())
+                .stdout,
+        )
+        .unwrap()
+    };
+    let end = shown(&[]);
+    assert!(
+        end.contains(&format!(
+            "{}\n\n[the end so far; --offset 0 is the beginning]",
+            run["summary"].as_str().unwrap()
+        )),
+        "{end}"
+    );
+    let on = shown(&["--offset", "4"]);
+    assert!(
+        on.contains("\ntwo\nthree\n")
+            && !on.contains("one\n")
+            && on.contains("[continue with --offset"),
+        "{on}"
+    );
+    assert!(
+        shown(&["--offset", &log(&run).len().to_string()]).contains("[nothing after this offset]")
+    );
     assert_eq!(
         (&run["status"], &run["exit_code"], &run["error"]),
         (

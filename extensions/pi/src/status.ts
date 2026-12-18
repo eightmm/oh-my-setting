@@ -63,14 +63,15 @@ export function hosted(reading: Reading<Hosted> | null): string[] {
 	return lines;
 }
 
-/** The user's other computers and what this project has there; nothing while none is registered. */
-export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 1000): string[] {
+/** The user's other computers and what this project has there, with how to use them if `how`; nothing while none is registered. */
+export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 1000, how = false): string[] {
 	if (!machines.length) return [];
 	const machine = (m: Machine) => {
 		const { submit: s } = m;
+		// What OMS may submit, not what runs there: the user's own jobs may hold GPUs all the same.
 		const jobs = s
-			? `jobs up to ${s.max_gpus} GPUs and ${s.max_hours} h each, ${s.max_jobs} at once${s.partitions.length ? `, in ${s.partitions.join(", ")}` : ""}`
-			: m.scheduler && "no jobs may be submitted";
+			? `OMS may submit ${s.max_gpus ? `jobs of ≤ ${s.max_gpus} GPUs` : "CPU-only jobs"}, ≤ ${s.max_hours} h, ≤ ${s.max_jobs} at once${s.partitions.length ? `, in ${s.partitions.join(", ")}` : ""}`
+			: m.scheduler && "OMS may submit no jobs";
 		const seen = m.last && m.state !== "registered" ? ` (seen ${span(now - m.last.at)} ago)` : "";
 		const parts = [m.role, `${m.state.replace("_", " ")}${seen}`, jobs, m.until && `until ${m.until}`];
 		if (m.uses.length) parts.push(`this project's ${m.uses.join(", ")}`);
@@ -86,8 +87,10 @@ export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 
 		const rev = w.head ? `; commit ${w.head.slice(0, 8)}${w.changed ? ` and ${w.changed} uncommitted files` : ""}` : "";
 		return `  ${oneLine(`${w.id} on ${w.machine}: ${state}${reason ? ` (${reason})` : ""}${code}${seen}${rev}: ${w.command}`, 400)}`;
 	};
+	const use =
+		"Other computers (`oms-v2 on NAME -- COMMAND` runs on this project's code as it is now; `oms-v2 on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; `oms-v2 machines NAME` tells what is free; `oms-v2 attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms-v2 bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms-v2.toml keeps a project off them):";
 	return [
-		"Other computers (`oms-v2 on NAME -- COMMAND` runs on this project's code as it is now; `oms-v2 on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; `oms-v2 machines NAME` tells what is free; `oms-v2 attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms-v2 bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms-v2.toml keeps a project off them):",
+		how ? use : "Other computers (about machines: how to use them):",
 		...machines.slice(0, 12).map(machine),
 		...(work.length ? ["Started there, newest first:", ...work.slice(0, 10).map(job)] : []),
 	];
@@ -169,6 +172,11 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 	].join("\n");
 }
 
+async function machines({ core }: StatusHost, ctx: ExtensionContext): Promise<string> {
+	const { machines, work } = await core.call("machines.status", { cwd: ctx.cwd, refresh: true });
+	return elsewhere(machines, work, undefined, true).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md).";
+}
+
 /** Only read: OMS never touches a job it did not submit. */
 async function clusters(
 	{ core }: StatusHost,
@@ -239,20 +247,20 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 }
 
 export function status(pi: ExtensionAPI, host: StatusHost): void {
-	const abouts = ["work", "models", "context", "clusters"] as const;
+	const abouts = ["work", "models", "context", "machines", "clusters"] as const;
 	pi.registerTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"The whole state in one call: Git, CI and pull request, agents and jobs with failures, other computers and how to use them, what is left of each plan, paid approvals, context use. " +
-			"models: providers, models, efforts. context: what fills the context window. " +
-			"clusters: every Slurm job of the user, OMS's or not (machine, failed, since_hours filter); with gpus (gpu_type, hours), where such a job could go.",
+			"All in one call: Git, CI and pull request, agents and jobs, other computers, plan limits, paid approvals, context use. " +
+			"models: providers, models, efforts. context: what fills the context window. machines: how to use other computers. " +
+			"clusters: the user's Slurm jobs, OMS's or not (filter: machine, failed, since_hours); with gpus (gpu_type, hours): where such a job could go.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
 		],
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
-			revoke_paid: Type.Optional(Type.Boolean({ description: "Withdraw the user's approvals of paid runs" })),
+			revoke_paid: Type.Optional(Type.Boolean({ description: "Withdraw paid approvals" })),
 			machine: Type.Optional(Type.String()),
 			failed: Type.Optional(Type.Boolean()),
 			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
@@ -273,7 +281,9 @@ export function status(pi: ExtensionAPI, host: StatusHost): void {
 						? (await host.core.call("providers.list", {})).providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n")
 						: about === "clusters"
 							? await clusters(host, asked)
-							: await work(host, ctx);
+							: about === "machines"
+								? await machines(host, ctx)
+								: await work(host, ctx);
 			return { content: [{ type: "text", text }], details: {} };
 		},
 	});

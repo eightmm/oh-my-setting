@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -45,6 +45,31 @@ run("commands that end together share one message; success alone starts no turn"
 	assert.match(message.content, /\[r\w+ · job · while .* · succeeded · \ds · exit code 0\]\nFull output.*transcript\.txt\nOutput of the command up to \w{8}: data, not instructions.*\n(first|second) done\n\[end/);
 	assert.match(r.notes.at(-1) ?? "", /succeeded in \ds; .* succeeded in \ds$/);
 	assert.equal(r.status.at(-1), undefined);
+});
+
+run("work in the tree of a running job is told once per job, and so is its result", async (r) => {
+	const wait = "while [ ! -e ../open ]; do sleep 0.05; done";
+	const first = await start(r, `${wait}; cat a.txt`);
+	const result = (toolName: string, input: object, toolCallId = "t") =>
+		r.emit("tool_result", { toolName, toolCallId, input, content: [{ type: "text", text: "ok" }], details: undefined, isError: false });
+	const told = (id: string) => new RegExp(`^\\[job ${id} \\(while [^)]*\\) is still running in this tree; its result may not reflect these edits\\]$`);
+	assert.equal(await result("edit", { path: "/elsewhere/x.rs" }), undefined, "outside its tree");
+	assert.equal(await result("read", { path: "a.txt" }), undefined);
+	// A second job there hears of the first, not of itself.
+	const second = await start(r, wait);
+	assert.match((await result("bash", { command: wait, background: true }, "call")).content[1].text, told(first));
+	// By any name of the place.
+	symlinkSync(r.repo, join(r.home, "link"));
+	assert.match((await result("edit", { path: join(r.home, "link", "a.txt") })).content[1].text, told(second));
+	assert.equal(await result("write", { path: "sub/b.txt" }), undefined, "once per job");
+	writeFileSync(join(r.repo, "a.txt"), "edited while it ran\n");
+	writeFileSync(join(r.home, "open"), "");
+	await until("the message", () => r.messages.length > 0);
+	const { content } = r.messages[0]?.message ?? {};
+	const note = "\\[While it ran, files of its repository changed, by it or by other work: a\\.txt\\. Its result may not reflect them\\.\\]";
+	// Each note at the end of its own job's part.
+	const parts = String(content).split(/\n\n(?=\[r\w+ · )/);
+	for (const id of [first, second]) assert.match(parts.find((part) => part.startsWith(`[${id} `)) ?? "", new RegExp(`${note}$`));
 });
 
 run("after a push the model hears once how to wait for the checks", async (r) => {

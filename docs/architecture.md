@@ -77,6 +77,13 @@ too. A stopped run has 3 s to clean up, and what outlives its shell 2 s more. On
 `env -i setsid …` or a service started through `sudo`, goes on; on macOS leaving
 the group is enough.
 
+A command that runs while its files change tests neither version. When the model
+edits or writes a file inside the directory of a running job, or starts another
+background command there, that tool result says once per job that the job is
+still running in this tree. The job's own result names the files of its directory
+that changed while it ran, by it or by other work, from `workspace.changes`.
+`oms-v2 result ID --transcript [--offset N]` shows its output as `oms_result` does.
+
 Other extensions and `bash`:
 
 - A `tool_call` handler for `bash` sees and can block a background command. A
