@@ -71,9 +71,9 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	const r = rig();
 	const search = (query: string): Call => ["tool_search", { query }];
 	const turns: Record<number, Call[]> = {
-		1: [search("slurm cluster machines"), search("undo an earlier change")],
+		1: [search("slurm cluster machines"), search("undo")],
 		2: [["oms_changes", {}]],
-		4: [search("slurm cluster machines")],
+		4: [search("machines")],
 	};
 	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? "done");
 	let session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
@@ -83,7 +83,8 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
 		const declared = names(requests[0]).filter((name) => /^(oms_|tool_search)/.test(name));
 		assert.deepEqual(declared.sort(), ["oms_agents", "oms_status", "tool_search"]);
-		assert.ok(names(requests[1]).includes("oms_changes"), names(requests[1]).join());
+		// The word the rule gives finds that tool alone.
+		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status"]);
 		// No machine is configured, so its tool cannot be found.
 		assert.ok(!names(requests[2]).includes("oms_machines"));
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
@@ -91,15 +92,16 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_620, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
-		assert.match(rules.join("\n"), /oms_changes[^\n]*not in Git[^\n]*oms_handoff[^\n]*context is nearly full/);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_600, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
 		onCluster(r);
 		session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
 		session.send({ id: "1", type: "prompt", message: "my jobs?" });
 		await session.until(/"type":"agent_end"/);
-		assert.ok(names(requests[4]).includes("oms_machines"), names(requests[4]).join());
+		assert.match(requests[3].messages[0].content, /, oms_machines by "machines" \(/);
+		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_machines", "oms_status"]);
 	} finally {
 		await session.stop();
 		close();

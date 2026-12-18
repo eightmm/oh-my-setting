@@ -246,10 +246,15 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 	].join("\n");
 }
 
-/** How the model learns of the tools that Pi's `tool_search` loads, with the rules they carry. */
-export const LATER =
-	"tool_search loads oms_changes (earlier turns' changes and agents' patches: find them there, not in Git; undo or apply them) " +
-	"and oms_handoff (go on in a new session or on another model; propose it when the context is nearly full).";
+/**
+ * How the model learns of the tools that Pi's `tool_search` loads, with the rules they carry.
+ * Each is named with a word that finds it alone: a search for a name finds all, by "oms".
+ */
+export const later = (machines: boolean): string =>
+	`tool_search finds oms_changes by "undo" (earlier turns' changes and agents' patches: look there, not in Git), ` +
+	`oms_handoff by "handoff" (go on in a new session or on another model; propose it when the context is nearly full)${
+		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
+	}.`;
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
 	const abouts = ["work", "models", "context"] as const;

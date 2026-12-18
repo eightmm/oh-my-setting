@@ -14,7 +14,7 @@ import { AGENT_ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, t
 import { Hud, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
-import { LATER, status } from "./status.ts";
+import { later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
@@ -638,13 +638,13 @@ export default function oms(pi: ExtensionAPI): void {
 		pi.registerTool({ ...changesTool, exposure });
 		pi.registerTool({ ...passing.tool, exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
-		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [LATER] : [])] });
+		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere === true)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
 	}
 	/** Asks only a core that runs already: nothing starts one for this. */
 	async function gate(ctx: ExtensionContext): Promise<void> {
 		if (!core.started || stale) return;
-		const reply = await within(500, core.call("machines.status", { cwd: ctx.cwd }).catch(() => undefined));
+		const reply = await within(1500, core.call("machines.status", { cwd: ctx.cwd }).catch(() => undefined));
 		if (!reply || reply.machines.length > 0 === machinesHere) return;
 		machinesHere = reply.machines.length > 0;
 		arrange();

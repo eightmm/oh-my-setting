@@ -43,20 +43,23 @@ parameters, so that every provider's models can fill them in.
 "On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
 `tool_search` on at the start of each session, since Pi leaves it off unless an
-MCP server needs it, and a rule of `oms_status` names `oms_changes` and
-`oms_handoff` with the two rules they carry: earlier changes are found there and not
-in Git, and a handoff is proposed when the context is nearly full. A rule of a
-deferred tool would reach the model only once it is loaded. Where Pi has no
+MCP server needs it (the user's own deferred MCP tools become loadable too). A rule of
+`oms_status` names each of these tools with the word that finds it alone (a search
+for a name finds all of them, by "oms") and the rules they carry: earlier changes
+are found there and not in Git, and a handoff is proposed when the context is nearly
+full. A rule of a deferred tool would reach the model only once it is loaded. A
+user's `--tools` still decides what is declared. Where Pi has no
 `tool_search` (`pi -ne`), these tools are declared like the others. `oms_machines` is
 hidden when the core, if it already runs at the start of a session, reports no
-machine; while that is unknown it stays findable. A tool that `tool_search` loads
+machine; while that is unknown it stays findable, but is not named. A tool that `tool_search` loads
 changes the tools of the following requests, which a provider's prompt cache then
 reads anew once.
 
 A tool's text is what the model reads: it names the run, its state and what to do
 next. Its `details`, which Pi keeps in the session but never sends to the model,
-hold the same for other clients: `id`, `state`, `next_actions` (each a tool, its
-arguments and why) and the `run`. Long output stays behind an offset: `result`
+hold the same for other clients: of `oms_agents` the `id`, `state`, `next_actions`
+(each a tool, its arguments and why) and the `run`; of the others what they did
+(`state`, or the `about` read). Long output stays behind an offset: `result`
 pages a report by 24,000 characters and a transcript by the core's byte offsets.
 
 `node tests/context.ts` in `extensions/pi` measures what OMS adds to each request
