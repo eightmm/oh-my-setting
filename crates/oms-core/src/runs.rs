@@ -107,6 +107,14 @@ struct Pending {
 }
 
 impl Writer {
+    /// A new run's writer, with its first entries in line before anything else
+    /// can queue: made in the same lock as the run joins the live ones.
+    fn opened(run: &RunRecord) -> Arc<Self> {
+        let writer = Arc::new(Self::default());
+        writer.queue(happened(None, run, false), run, true);
+        writer
+    }
+
     /// `lasting` asks for a synced record even when nothing in `what` does.
     fn queue(&self, what: Vec<Happened>, run: &RunRecord, lasting: bool) {
         let mut pending = lock(&self.pending);
@@ -771,7 +779,7 @@ impl Manager {
                     standing: req.standing.and(req.paid.clone()),
                     withdrawn: None,
                     logged: None,
-                    writer: Arc::default(),
+                    writer: Writer::opened(&run),
                 },
             );
             run
@@ -826,7 +834,21 @@ impl Manager {
             })
         };
         match writer {
-            Some(writer) => run.seq = self.flush(&run.id, &writer).0,
+            // Waiters read the store: it says how the run ended before they wake,
+            // and its live copy says so meanwhile.
+            Some(writer) => {
+                let mut pause = Duration::from_secs(1);
+                loop {
+                    let (seq, written) = self.flush(&run.id, &writer);
+                    run.seq = seq;
+                    if written.is_ok() {
+                        break;
+                    }
+                    tokio::time::sleep(pause).await;
+                    pause = (pause * 2).min(Duration::from_secs(30));
+                    writer.queue(Vec::new(), &run, true);
+                }
+            }
             None => {
                 let _ = self.store.save(&run);
             }
@@ -978,43 +1000,52 @@ impl Manager {
             record,
             lasting,
         } = std::mem::take(&mut *lock(&writer.pending));
-        let mut saved = Ok(());
+        let mut written = Ok(());
         if let Some(mut run) = record {
-            // Then the record claims no entry that is not there.
-            if let Err(e) = self.store.log(id, &mut seq, what) {
-                eprintln!("oms-v2: cannot log run {id}: {e}");
+            // Once more at once: a status must not go missing for a passing error.
+            let mut logged = self.store.log(id, &mut seq, what.clone());
+            if logged.is_err() {
+                logged = self.store.log(id, &mut seq, what.clone());
             }
+            if let Err(e) = logged {
+                eprintln!("oms-v2: cannot log run {id}: {e}");
+                // In line again for the next write, before what came since; activity
+                // is a hint and goes.
+                let kept = what
+                    .into_iter()
+                    .filter(|w| !matches!(w, Happened::Activity { .. }));
+                let mut pending = lock(&writer.pending);
+                pending.what.splice(0..0, kept);
+                pending.lasting = true;
+                pending.record.get_or_insert_with(|| run.clone());
+                written = Err(e);
+            }
+            // Then the record claims no entry that is not there.
             run.seq = *seq;
-            saved = if lasting {
+            let saved = if lasting {
                 self.store.save(&run)
             } else {
                 self.store.save_unsynced(&run)
             };
-            if let Err(e) = &saved {
+            if let Err(e) = saved {
                 eprintln!("oms-v2: cannot save run {id}: {e}");
+                written = written.and(Err(e));
             }
         }
         let seq = *seq;
         if let Some(live) = lock(&self.live).get_mut(id) {
             live.run.seq = live.run.seq.max(seq);
         }
-        (seq, saved)
+        (seq, written)
     }
 
-    /// The first entry of a new run's log, and its first record.
+    /// Writes a new run's first entries and record, queued when it became live;
+    /// it does not start without them.
     fn open_log(&self, run: &mut RunRecord) -> Result<()> {
         let writer = lock(&self.live).get(&run.id).map(|l| l.writer.clone());
-        let writer = writer.unwrap_or_default();
-        let mut seq = lock(&writer.io);
-        self.store
-            .log(&run.id, &mut seq, happened(None, run, false))?;
-        run.seq = *seq;
-        self.store.save(run)?;
-        drop(seq);
-        if let Some(live) = lock(&self.live).get_mut(&run.id) {
-            live.run.seq = live.run.seq.max(run.seq);
-        }
-        Ok(())
+        let (seq, written) = self.flush(&run.id, &writer.unwrap_or_default());
+        run.seq = seq;
+        written
     }
 
     /// Logs what happened to a run that is not live, as one being recovered, and

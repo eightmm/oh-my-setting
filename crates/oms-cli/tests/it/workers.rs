@@ -1591,3 +1591,32 @@ fn a_model_of_another_vendor_is_flagged_and_fails_only_when_it_was_named() {
         (Some("succeeded"), &json!(false), &Value::Null)
     );
 }
+
+#[test]
+fn an_end_that_cannot_be_logged_is_tried_again_before_anyone_hears_of_it() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=hang", json!({"provider": "codex"}));
+    c.until(|n| n["params"]["status"] == "running");
+    let dir = rig.home.join(format!(".local/state/oms-v2/runs/{id}"));
+    let log = dir.join("events.jsonl");
+    fs::rename(&log, dir.join("events.kept")).unwrap();
+    fs::create_dir(&log).unwrap();
+    c.call("agent.cancel", json!({"id": id})).unwrap();
+    // The record is saved; the log is not, so nobody is told yet.
+    eventually("its record says it ended", || {
+        fs::read_to_string(dir.join("run.json")).is_ok_and(|r| r.contains("\"cancelled\""))
+    });
+    c.drain(std::time::Duration::from_millis(1500));
+    assert!(!c.notices.iter().any(|n| n["method"] == "agent.finished"));
+    fs::remove_dir(&log).unwrap();
+    let run = c.wait(&id);
+    assert_eq!(run["status"], "cancelled");
+    let events = c.call("agent.events", json!({"id": id})).unwrap();
+    let last = events["events"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(
+        (&last["kind"], &last["to"]),
+        (&json!("status"), &json!("cancelled"))
+    );
+    assert_eq!(events["seq"], run["seq"]);
+}
