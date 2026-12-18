@@ -96,6 +96,8 @@ pub fn worker_env(
             wanted
                 && (own(name) || name != CLAUDE_TOKEN)
                 && !is_account_key(cfg, name)
+                // A worker's shell would run what they name, outside any boundary.
+                && !crate::sandbox::starts_code(name)
                 && (!metered(name) || cfg.metered_allowed() && !login.own())
                 && chosen.iter().all(|(n, _)| n != name)
         })
@@ -167,7 +169,13 @@ pub fn probe_key(cfg: &Config, login: &Login) -> Option<String> {
             built.len(),
             built.modified()
         ),
-        serde_json::to_string(&(&cfg.billing, &cfg.pass_env, &login.account)).ok()?,
+        serde_json::to_string(&(
+            &cfg.billing,
+            &cfg.pass_env,
+            &cfg.sandbox_read,
+            &login.account,
+        ))
+        .ok()?,
         serde_json::to_string(&cfg.provider(login.kind.id())).ok()?,
     ];
     let mut env = worker_env(cfg, login, crate::process::own_env().into_iter());

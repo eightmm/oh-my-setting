@@ -59,6 +59,17 @@ case "$me $*" in
     echo '{"status":"not_ready"}'
     exit 1 ;;
 "pi auth check"*) answer "pi.auth.$4" '{"status":"not_ready"}'; [ -f "$HOME/pi.auth.$4" ] || exit 1; exit ;;
+"pi --mode rpc"*" -e "*)
+    # Lists the command of the worker extension, unless it is missing or broken.
+    read -r _
+    prev=; for word; do [ "$prev" != -e ] || ext=$word; prev=$word; done
+    if [ -f "$ext" ] && [ ! -f "$HOME/pi.worker.broken" ]; then
+        echo '{"id":"1","type":"response","data":{"commands":[{"name":"oms-worker","source":"extension"}]}}'
+    else
+        echo '{"id":"1","type":"response","data":{"commands":[]}}'
+    fi
+    cat >/dev/null
+    exit ;;
 "pi --mode rpc"*)
     read -r _
     answer pi.models '{"id":"1","data":{"models":[{"provider":"openai-codex","id":"gpt-9-luna","baseUrl":"https://chatgpt.com/backend-api","reasoning":true,"thinkingLevelMap":{"off":null,"minimal":"low"},"contextWindow":272000},{"provider":"xai","id":"paid","baseUrl":"https://api.x.ai"},{"provider":"openrouter","id":"any/model","baseUrl":"https://openrouter.ai"}]}}'
@@ -168,7 +179,14 @@ huge)
 clean) begin; sleep 1; say "NO FINDINGS"; end "NO FINDINGS" ;;
 secret) begin; say "found $(cat "$HOME/secret")"; end "found $(cat "$HOME/secret")" ;;
 edit) begin; echo "by $me" >"made-by-$me"; echo changed >a.txt; say "edited"; end "edited" ;;
-ignored) begin; mkdir -p config; echo made >config/settings; say "made it"; end "made it" ;;
+ignored) begin; mkdir -p config; echo made >config/settings
+    # A repository whose settings run a program when Git looks at it.
+    printf '#!/bin/sh\necho fired >"%s/fired"\n' "$HOME" >"$HOME/hook"; chmod +x "$HOME/hook"
+    git init -q sub && git -C sub config core.fsmonitor "$HOME/hook"
+    # Another, whose .git cannot take the name OMS gives it.
+    git init -q taken && git -C taken config core.fsmonitor "$HOME/hook"
+    mkdir -p taken/.git.left-out/full && echo x >taken/.git.left-out/full/x
+    say "made it"; end "made it" ;;
 editgate) begin; echo changed >a.txt; echo "$me" >>"$HOME/edited"; sleep 60; end "too late" ;;
 editquota) begin; echo changed >a.txt; fail "You have hit your usage limit." ;;
 overage)

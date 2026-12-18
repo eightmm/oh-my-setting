@@ -20,7 +20,7 @@ mod caps;
 mod claude;
 mod codex;
 mod kiro;
-mod pi;
+pub mod pi;
 
 pub use caps::{Capabilities, Capability, Support};
 
@@ -155,6 +155,10 @@ pub struct Status {
     pub models_source: String,
     pub quota: Option<Quota>,
     pub capabilities: Capabilities,
+    /// The bwrap that the probe found to confine write runs, for a CLI that has
+    /// no sandbox of its own.
+    #[serde(default)]
+    pub sandbox: Option<PathBuf>,
     pub notes: Vec<String>,
     pub checked_at: i64,
     /// When this process read it, to the instant; `checked_at` counts whole seconds.
@@ -185,6 +189,7 @@ impl Status {
             models_source: "unknown".into(),
             quota: None,
             capabilities: Capabilities::default(),
+            sandbox: None,
             notes: Vec::new(),
             checked_at: crate::now(),
             read: None,
@@ -214,11 +219,20 @@ pub struct Job<'a> {
     pub mode: Mode,
     pub resume: Option<&'a str>,
     pub cfg: &'a Config,
+    pub paths: &'a Paths,
+    /// Where the worker starts: the repository, or in a write run its copy.
+    pub cwd: &'a Path,
+    /// The disposable copy of a write run.
+    pub copy: Option<&'a Path>,
+    /// The bwrap that confines a write run, from the probe.
+    pub sandbox: Option<&'a Path>,
 }
 
 pub struct Command {
     pub args: Vec<OsString>,
     pub stdin: Vec<u8>,
+    /// Added to the worker's environment.
+    pub env: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

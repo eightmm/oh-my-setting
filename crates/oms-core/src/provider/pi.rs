@@ -15,6 +15,56 @@ const PLANS: &[(&str, &str)] = &[
     ("xai", "api.x.ai"),
 ];
 
+/// A worker's tools are those of `worker.ts`, under names that are not Pi's
+/// own: were that file not loaded, it would have no tool at all.
+const READ_TOOLS: &str = "read_file,list_dir,grep_files,find_files";
+const WRITE_TOOLS: &str = "read_file,list_dir,grep_files,find_files,edit_file,write_file,shell";
+
+/// The extension that keeps a worker's tools in its folder. The Pi you use never
+/// loads it.
+pub fn worker(paths: &Paths) -> PathBuf {
+    paths.data.join("pi/src/worker.ts")
+}
+
+/// What `worker.ts` gets: the folders its tools may read, `dir` first, files in
+/// them it may not, ripgrep, and for a write run, confined by `bwrap`, the copy
+/// and the boundary of its commands, whose filter lives in `state`.
+pub fn worker_env(
+    cfg: &Config,
+    state: &Path,
+    dir: &Path,
+    bwrap: Option<&Path>,
+) -> Vec<(String, String)> {
+    // A path that is not text leaves a value empty, and the extension then no tool.
+    fn json(value: &impl serde::Serialize) -> String {
+        serde_json::to_string(value).unwrap_or_default()
+    }
+    // Writes are checked against real paths, as on a cluster whose home is a link.
+    let named = dir;
+    let dir = &std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
+    let home = crate::sandbox::home();
+    let readable = crate::sandbox::readable(home.as_deref(), &cfg.sandbox_read);
+    let read: Vec<&Path> = std::iter::once(dir.as_path())
+        .chain(readable.iter().map(PathBuf::as_path))
+        .collect();
+    let hidden = crate::sandbox::hidden(home.as_deref());
+    let mut env = vec![
+        ("OMS_V2_READ".to_string(), json(&read)),
+        ("OMS_V2_HIDE".to_string(), json(&hidden)),
+    ];
+    if let Some(rg) = find_program(None, "rg") {
+        env.push(("OMS_V2_RG".into(), rg.display().to_string()));
+    }
+    let filter = crate::sandbox::filter_file(state).ok();
+    if let (Some(bwrap), Some(home), Some(filter)) = (bwrap, &home, filter) {
+        let shown = crate::sandbox::env();
+        let wrap = crate::sandbox::wrap(bwrap, &filter, named, home, &readable, &shown);
+        env.push(("OMS_V2_COPY".into(), dir.display().to_string()));
+        env.push((crate::sandbox::SANDBOX_ENV.into(), json(&wrap)));
+    }
+    env
+}
+
 pub fn command(job: &Job<'_>) -> Command {
     let mut args: Vec<OsString> = [
         "--mode",
@@ -25,19 +75,38 @@ pub fn command(job: &Job<'_>) -> Command {
         "--no-skills",
         "--no-prompt-templates",
         "--no-mcp",
-        "--tools",
-        "read,grep,find,ls",
-        "--model",
-        &job.model.id,
     ]
     .map(Into::into)
     .into();
+    let bwrap = match (job.mode, job.copy) {
+        (Mode::Write, Some(_)) => job.sandbox,
+        _ => None,
+    };
+    let env = worker_env(
+        job.cfg,
+        &job.paths.state,
+        job.copy.unwrap_or(job.cwd),
+        bwrap,
+    );
+    // What the extension registers follows what it was given.
+    let tools = if env
+        .iter()
+        .any(|(name, _)| name == crate::sandbox::SANDBOX_ENV)
+    {
+        WRITE_TOOLS
+    } else {
+        READ_TOOLS
+    };
+    args.extend(["-e".into(), worker(job.paths).into_os_string()]);
+    args.extend(["--tools", tools].map(OsString::from));
+    args.extend(["--model", &job.model.id].map(OsString::from));
     if let Some(effort) = job.effort {
         args.extend(["--thinking", effort].map(OsString::from));
     }
     Command {
         args,
         stdin: job.prompt.as_bytes().to_vec(),
+        env,
     }
 }
 
@@ -90,6 +159,25 @@ pub fn events(row: &Value) -> Vec<Event> {
 
 pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     s.transport = "pi_native".into();
+    // Pi has no sandbox of its own: its tools get one from OMS.
+    if let Err(why) = loads(p).await {
+        s.capabilities.unavailable();
+        s.notes.push(format!("cannot run here: {why}"));
+    } else {
+        let home = crate::sandbox::home();
+        for why in crate::sandbox::refused(&p.cfg.sandbox_read, home.as_deref()) {
+            s.notes.push(format!("sandbox_read leaves out {why}"));
+        }
+        match crate::sandbox::check(&p.paths.state, home.as_deref(), &p.cfg.sandbox_read).await {
+            Ok(bwrap) => s.sandbox = Some(bwrap),
+            Err(why) => {
+                s.capabilities.set(Capability::Write, Support::Unavailable);
+                s.capabilities
+                    .set(Capability::Sandbox, Support::Unavailable);
+                s.notes.push(format!("read-only here: {why}"));
+            }
+        }
+    }
     let only = p.login.account.pi_provider.as_deref();
     s.models_source = "pi get_available_models".into();
     let rows = catalog(p).await.unwrap_or_else(|e| {
@@ -243,6 +331,38 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             .push("Pi does not report accounts or plan limits".into());
     }
     s.notes.extend(notes);
+}
+
+/// Whether Pi loads the worker extension, which it answers without a model.
+async fn loads(p: &Probe<'_>) -> std::result::Result<(), String> {
+    let missing = "Pi runs need the OMS Pi extension; run scripts/install.sh";
+    let file = worker(p.paths);
+    let file = file.to_str().filter(|_| file.is_file()).ok_or(missing)?;
+    let args = [
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--offline",
+        "--no-extensions",
+        "--no-skills",
+        "--no-mcp",
+        "--no-approve",
+        "-e",
+        file,
+    ];
+    let ask = "{\"id\":\"1\",\"type\":\"get_commands\"}\n";
+    let reply = p.ask::<1>(&args, ask, |row| {
+        (text(row, "id") == "1").then(|| (0, row.get("data").cloned().unwrap_or_default()))
+    });
+    let commands = reply.await.map_err(|e| format!("Pi did not start: {e}"))?;
+    let rows = commands[0].get("commands").and_then(Value::as_array);
+    let listed = rows
+        .into_iter()
+        .flatten()
+        .any(|row| text(row, "name") == "oms-worker");
+    listed
+        .then_some(())
+        .ok_or_else(|| "the OMS Pi extension does not load; run scripts/install.sh".into())
 }
 
 /// Providers whose logins are checked in one probe, a process each.
