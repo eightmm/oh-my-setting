@@ -1,5 +1,7 @@
 //! What OMS can do with each provider through its adapter, which is less than
 //! what a CLI advertises: only what the adapter starts, enforces or parses.
+//! Routing and steering decide by `Write`, `SessionResume`, `LiveSteering` and
+//! `QueuedFollowup`; the other rows are informational.
 use super::Kind;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

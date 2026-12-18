@@ -5,7 +5,7 @@ use crate::{
     config::{Config, Login, OnExhausted, Paths, Project},
     history::{self, History},
     process::{self, End, Spec},
-    provider::{Auth, Billing, Capability, Event, Job, Kind, Status, classify},
+    provider::{Auth, Billing, Capabilities, Capability, Event, Job, Kind, Status, classify},
     quota::Overage,
     routing::{self, Choice, Plan, Want},
     scrub, served,
@@ -42,6 +42,8 @@ const MAX_SUMMARY: usize = 6000;
 const UNREAD: usize = 8;
 /// Instructions for one run; more than that is another task.
 const MAX_ADDED: usize = 32;
+/// Longest key a caller may give an instruction.
+const MAX_KEY: usize = 128;
 /// How long an instruction's receipt is awaited before it is reported as sent.
 const ACK_WAIT: Duration = Duration::from_secs(1);
 /// Turn starts the core remembers: one per session, and a few turns more.
@@ -716,6 +718,16 @@ impl Manager {
         {
             return Err(Failure::invalid(format!("run {id} belongs to {used}")));
         }
+        // A follow-up sent while the run works waits for it, where its provider allows.
+        let kind = old.provider.as_deref().and_then(|p| self.login(p));
+        if let Some((login, _)) = kind.filter(|_| old.status.is_live())
+            && !Capabilities::of(login.kind).usable(Capability::QueuedFollowup)
+        {
+            let name = login.kind.id();
+            return Err(Failure::invalid(format!(
+                "run {id} is on {name}, which takes no follow-up"
+            )));
+        }
         if !old.status.is_live() && (old.provider.is_none() || old.provider_session.is_none()) {
             return Err(Failure::invalid(format!(
                 "run {id} has no provider session"
@@ -936,7 +948,7 @@ impl Manager {
                 // The prompt below carries what was queued for it.
                 for told in &mut run.instructions {
                     if told.delivery == Delivery::Queued {
-                        told.delivery = Delivery::Sent;
+                        told.delivery = Delivery::InPrompt;
                     }
                 }
                 run.started_at = run.started_at.or(Some(crate::now()));
@@ -1006,20 +1018,18 @@ impl Manager {
                     }
                 }
             }
-            let version = statuses.iter().find(|s| s.id == name);
-            if let Some(version) = version.and_then(|s| s.version.as_deref()) {
+            // The version read before the run, unless its program changed since.
+            let status = statuses.iter().find(|s| s.id == name);
+            if let Some((status, version)) = status.and_then(|s| Some((s, s.version.as_deref()?)))
+                && unchanged(status)
+            {
                 let run = snapshot();
-                let seen = match failure.as_ref().map(|f| f.kind) {
-                    None if !mismatch => seen(&run, req.mode(), resume.is_some()),
-                    // Only a worker that had begun was stopped by the cancel.
-                    Some(FailureKind::Cancelled) if run.provider_session.is_some() => {
-                        vec![Capability::Cancellation]
-                    }
-                    _ => vec![],
-                };
-                for capability in seen {
+                let failed = failure.as_ref().map(|f| f.kind);
+                for (capability, works) in shown(&run, failed, mismatch, resume.is_some()) {
                     let about = [login.kind.id(), capability.id()];
-                    let _ = self.store.remember("verified", &about, version);
+                    // An empty word matches no version, so a failure takes it back.
+                    let word = if works { version } else { "" };
+                    let _ = self.store.remember("verified", &about, word);
                 }
             }
             let status = match failure.as_ref().map(|f| f.kind) {
@@ -1447,7 +1457,8 @@ impl Manager {
     /// Gives a run another instruction and says how far it got: kept for the
     /// prompt of a run that has not started, sent to a worker that reads during
     /// its turn, or refused with what to do instead. The same `key` is delivered
-    /// once; `session`, when given, must be the run's own.
+    /// once, also when asked again after the run ended; a run that has a session
+    /// takes instructions only from it.
     pub async fn steer(
         &self,
         id: &str,
@@ -1461,6 +1472,12 @@ impl Manager {
                 "an instruction must be 1 to {MAX_TASK} bytes"
             )));
         }
+        if key.is_some_and(|k| k.is_empty() || k.len() > MAX_KEY) {
+            return Err(Failure::invalid(format!(
+                "a key must be 1 to {MAX_KEY} bytes"
+            )));
+        }
+        let digest = Instruction::digest(&text);
         let run = self.get(id)?;
         let instead = match run.mode {
             Mode::ReadOnly => "a follow-up with continue_run starts when it has ended",
@@ -1474,10 +1491,28 @@ impl Manager {
                 duplicate: false,
             })
         };
-        if let (Some(asked), Some(own)) = (session, &run.session)
-            && asked != own
+        // What was delivered under this key before, as it stands now.
+        let earlier = |run: RunRecord, key: &str| {
+            let same = run.instructions.iter().find(|t| t.key == key)?;
+            Some(if same.digest == digest {
+                Ok(Steered {
+                    delivery: same.delivery,
+                    run: run.clone(),
+                    why: None,
+                    duplicate: true,
+                })
+            } else {
+                let why = format!("was given another instruction with the key {key}");
+                refuse(run.clone(), Delivery::Rejected, &why)
+            })
+        };
+        if let Some(own) = &run.session
+            && session != Some(own.as_str())
         {
             return refuse(run, Delivery::Rejected, "belongs to another session");
+        }
+        if let Some(reply) = key.and_then(|k| earlier(run.clone(), k)) {
+            return reply;
         }
         if !run.status.is_live() {
             return refuse(run, Delivery::Rejected, "has ended");
@@ -1495,13 +1530,8 @@ impl Manager {
                 return refuse(run, Delivery::Rejected, "works in another OMS process");
             };
             let key = key.map_or_else(|| format!("{id}-{}", live.added.len()), Into::into);
-            if let Some(same) = live.run.instructions.iter().find(|t| t.key == key) {
-                return Ok(Steered {
-                    delivery: same.delivery,
-                    run: live.run.clone(),
-                    why: None,
-                    duplicate: true,
-                });
+            if let Some(reply) = earlier(live.run.clone(), &key) {
+                return reply;
             }
             if live.added.len() >= MAX_ADDED {
                 let why = format!("has had {MAX_ADDED} instructions already");
@@ -1514,7 +1544,9 @@ impl Manager {
                     return refuse(live.run.clone(), Delivery::Rejected, "is just starting");
                 }
                 (_, Some(kind)) => {
-                    let Some(message) = kind.message(&told, &wire_id(id, &key)) else {
+                    let steers = Capabilities::of(kind).usable(Capability::LiveSteering);
+                    let message = steers.then(|| kind.message(&told, &wire_id(id, &key)));
+                    let Some(message) = message.flatten() else {
                         let why = format!(
                             "is on {}, which takes no instruction during a run",
                             kind.id()
@@ -1536,9 +1568,12 @@ impl Manager {
             live.run.instructions.push(Instruction {
                 key: key.clone(),
                 text: scrub::head(&text, 200).into(),
+                digest,
                 delivery,
                 at: crate::now(),
             });
+            // Other processes see it, and a retry after a restart finds the key.
+            let _ = self.store.save(&live.run);
             (delivery, key)
         };
         if let Ok(mut log) = self.store.open_transcript(id) {
@@ -2046,21 +2081,43 @@ fn withdrawn_text(account: &str) -> String {
     )
 }
 
-/// What a run that succeeded showed of its provider. A receipt for an
-/// instruction does not show that the turn used it, so steering is not among them.
-fn seen(run: &RunRecord, mode: Mode, resumed: bool) -> Vec<Capability> {
-    let mut seen = vec![Capability::Streaming];
-    let checks = [
-        (mode == Mode::ReadOnly, Capability::ReadOnly),
-        (
-            mode == Mode::Write && !run.changed_files.is_empty(),
-            Capability::Write,
-        ),
-        (resumed, Capability::SessionResume),
-        (run.usage.is_some(), Capability::UsageReporting),
-    ];
-    seen.extend(checks.into_iter().filter(|(yes, _)| *yes).map(|(_, c)| c));
-    seen
+/// What a run showed of its provider: each capability that it used, and whether
+/// it worked. Only what a run itself demonstrates counts. A run that kept to read
+/// only or a worker that died on cancel shows nothing of the provider's own
+/// controls, and a receipt for an instruction does not show that the turn used it.
+fn shown(
+    run: &RunRecord,
+    failed: Option<FailureKind>,
+    mismatch: bool,
+    resumed: bool,
+) -> Vec<(Capability, bool)> {
+    match failed {
+        None if !mismatch => {
+            let mut shown = vec![
+                (Capability::Streaming, true),
+                (Capability::UsageReporting, run.usage.is_some()),
+            ];
+            if run.mode == Mode::Write && !run.changed_files.is_empty() {
+                shown.push((Capability::Write, true));
+            }
+            if resumed {
+                shown.push((Capability::SessionResume, true));
+            }
+            shown
+        }
+        Some(FailureKind::MalformedOutput) => vec![(Capability::Streaming, false)],
+        _ => vec![],
+    }
+}
+
+/// Whether the program a status was read from is still the one there.
+fn unchanged(status: &Status) -> bool {
+    let modified = status
+        .program
+        .as_ref()
+        .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
+    let secs = modified.and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok());
+    secs.is_some_and(|s| i64::try_from(s.as_secs()).is_ok_and(|s| s <= status.checked_at))
 }
 
 /// A run on disk whose owner is gone, until a core settles it.
@@ -2071,7 +2128,8 @@ fn orphaned(run: &mut RunRecord) {
 }
 
 /// The id an instruction carries to the worker, as the UUID that Claude expects;
-/// the same for the same run and key, so a repeated call matches the first.
+/// the same for the same run and key, so a repeated call matches the first. It
+/// lives as long as one worker, so it need not stay the same across builds.
 fn wire_id(run: &str, key: &str) -> String {
     use std::hash::{DefaultHasher, Hash, Hasher};
     let half = |salt: u8| {

@@ -55,7 +55,7 @@ fn every_method_and_notification_keeps_its_contract() {
     for (method, params) in [
         (
             "initialize",
-            json!({"protocol_version": 4, "client": "test"}),
+            json!({"protocol_version": 3, "client": "test"}),
         ),
         ("providers.list", json!({})),
         ("route.resolve", task),
@@ -90,7 +90,7 @@ fn every_method_and_notification_keeps_its_contract() {
         }
     }
     let hello = c
-        .call("initialize", json!({"protocol_version": 4}))
+        .call("initialize", json!({"protocol_version": 3}))
         .unwrap();
     assert_eq!(names(&hello["methods"]), keys(&contract["methods"]));
     for (method, fields) in contract["notifications"].as_object().unwrap() {
@@ -111,22 +111,33 @@ fn every_method_and_notification_keeps_its_contract() {
 fn a_capability_seen_working_is_verified_until_the_cli_changes() {
     let rig = Rig::new();
     let mut c = rig.serve();
-    let level = |c: &mut Client, what: &str| {
+    let level = |c: &mut Client, provider: &str, what: &str| {
         let all = c.call("providers.list", json!({"refresh": true})).unwrap();
         let mut all = all["providers"].as_array().unwrap().iter();
-        let claude = all.find(|p| p["id"] == "claude").unwrap();
-        claude["capabilities"][what].clone()
+        let found = all.find(|p| p["id"] == provider).unwrap();
+        found["capabilities"][what].clone()
     };
-    assert_eq!(level(&mut c, "read_only"), "supported");
-    assert_eq!(level(&mut c, "session_fork"), "unsupported");
+    assert_eq!(level(&mut c, "claude", "session_fork"), "unsupported");
+    let run = c.finish("look", json!({"provider": "codex"}));
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(level(&mut c, "codex", "streaming"), "verified");
+    assert_eq!(level(&mut c, "claude", "streaming"), "supported");
     let run = c.finish("look", json!({"provider": "claude"}));
     assert_eq!(run["status"], "succeeded");
-    for what in ["read_only", "streaming", "usage_reporting"] {
-        assert_eq!(level(&mut c, what), "verified", "{what}");
+    for what in ["streaming", "usage_reporting"] {
+        assert_eq!(level(&mut c, "claude", what), "verified", "{what}");
     }
-    assert_eq!(level(&mut c, "write"), "supported");
+    // Keeping to read only is the run's restriction, not something it shows.
+    for what in ["read_only", "write"] {
+        assert_eq!(level(&mut c, "claude", what), "supported", "{what}");
+    }
+    // A later failure of the same capability takes it back.
+    let run = c.finish("FAKE=garbage", json!({"provider": "claude"}));
+    assert_eq!(kind(&run), "malformed_output");
+    assert_eq!(level(&mut c, "claude", "streaming"), "supported");
+    assert_eq!(level(&mut c, "claude", "usage_reporting"), "verified");
     rig.put("version.claude", "claude 10.0.0");
-    assert_eq!(level(&mut c, "read_only"), "supported");
+    assert_eq!(level(&mut c, "claude", "usage_reporting"), "supported");
 }
 
 #[test]
@@ -148,7 +159,7 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
         .call("initialize", json!({"protocol_version": 1}))
         .unwrap_err();
     assert!(old["message"].as_str().unwrap().contains("/reload"));
-    c.call("initialize", json!({"protocol_version": 4}))
+    c.call("initialize", json!({"protocol_version": 3}))
         .unwrap();
     c.send_line("{not json");
     assert_eq!(c.reply(Value::Null)["error"]["code"], -32700);
@@ -754,7 +765,7 @@ fn a_follow_up_waits_for_a_run_that_still_works() {
     assert_eq!(calls.len(), 3);
     assert!(calls[1..].iter().all(|l| l.contains("--resume s-claude")));
     let second = c.call("agent.get", json!({"id": second["id"]})).unwrap();
-    assert_eq!(second["run"]["instructions"][0]["delivery"], "sent");
+    assert_eq!(second["run"]["instructions"][0]["delivery"], "in_prompt");
 }
 
 #[test]
@@ -896,15 +907,20 @@ fn a_run_takes_only_so_many_instructions_each_once_and_from_its_session() {
         json!({"provider": "claude", "session": "s1"}),
     );
     c.until(|n| n["params"]["activity"] == "listening");
-    let mut tell = |key: String, session: &str| {
-        let params = json!({"id": id, "text": "more", "key": key, "session": session});
-        c.call("agent.steer", params).unwrap()
+    let steer = |c: &mut Client, key: &str, session: Option<&str>, text: &str| {
+        let params = json!({"id": id, "text": text, "key": key, "session": session});
+        c.call("agent.steer", params)
     };
-    let other = tell("k".into(), "s2");
-    assert_eq!(other["delivery"], "rejected");
-    assert!(other["why"].as_str().unwrap().contains("another session"));
-    let first = tell("k".into(), "s1");
-    let again = tell("k".into(), "s1");
+    let tell = |c: &mut Client, key: &str| steer(c, key, Some("s1"), "more").unwrap();
+    for session in [Some("s2"), None] {
+        let other = steer(&mut c, "k", session, "more").unwrap();
+        assert_eq!(other["delivery"], "rejected");
+        assert!(other["why"].as_str().unwrap().contains("another session"));
+    }
+    let long = steer(&mut c, &"k".repeat(129), Some("s1"), "more");
+    assert_eq!(long.unwrap_err()["data"]["kind"], "invalid_request");
+    let first = tell(&mut c, "k");
+    let again = tell(&mut c, "k");
     assert_eq!(
         (&first["delivery"], &first["duplicate"]),
         (&json!("acknowledged"), &json!(false))
@@ -914,15 +930,31 @@ fn a_run_takes_only_so_many_instructions_each_once_and_from_its_session() {
         (&json!("acknowledged"), &json!(true))
     );
     for n in 1..32 {
-        assert_eq!(tell(format!("k{n}"), "s1")["delivery"], "acknowledged");
+        assert_eq!(tell(&mut c, &format!("k{n}"))["delivery"], "acknowledged");
     }
-    let over = tell("k32".into(), "s1");
+    let over = tell(&mut c, "k32");
     assert_eq!(over["delivery"], "rejected");
     assert!(
         over["why"]
             .as_str()
             .unwrap()
             .contains("32 instructions already")
+    );
+    let reused = steer(&mut c, "k", Some("s1"), "something else").unwrap();
+    assert_eq!(reused["delivery"], "rejected");
+    assert!(
+        reused["why"]
+            .as_str()
+            .unwrap()
+            .contains("another instruction with the key k")
+    );
+    // A retry after the run ended is still the first delivery, not a new one.
+    c.call("agent.cancel", json!({"id": id})).unwrap();
+    c.wait(&id);
+    let late = steer(&mut c, "k", Some("s1"), "more").unwrap();
+    assert_eq!(
+        (&late["delivery"], &late["duplicate"]),
+        (&json!("acknowledged"), &json!(true))
     );
 }
 
@@ -959,6 +991,14 @@ fn an_instruction_is_refused_where_it_could_not_arrive_and_kept_for_a_fallback()
         "{message}"
     );
     assert!(message.contains("continue_run"), "{message}");
+    c.call("agent.cancel", json!({"id": id})).unwrap();
+    // Nor does a follow-up wait for a provider that cannot resume.
+    let pi = json!({"provider": "pi", "model": "openai-codex/gpt-9-luna"});
+    let id = c.run("FAKE=hang", pi);
+    c.until(|n| n["params"]["id"] == *id && n["params"]["activity"] == "partial finding");
+    let follow = c.try_run("and?", json!({"continue_run": id}));
+    let follow = follow.unwrap_err()["message"].to_string();
+    assert!(follow.contains("pi, which takes no follow-up"), "{follow}");
     c.call("agent.cancel", json!({"id": id})).unwrap();
 
     let id = c.run("FAKE=gatequota@claude", json!({}));
@@ -1146,7 +1186,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     fs::write(rig.repo.join(format!(".git/worktrees/{id}/index.lock")), "").unwrap();
     let mut c = rig.serve_raw();
     let hello = c
-        .call("initialize", json!({"protocol_version": 4}))
+        .call("initialize", json!({"protocol_version": 3}))
         .unwrap();
     assert_eq!(hello["recovered"], 1);
     let get = |c: &mut Client| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
@@ -1164,7 +1204,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
 
     // The next one is told to end while it works, and finishes first.
     let mut c = rig.serve_raw();
-    c.call("initialize", json!({"protocol_version": 4}))
+    c.call("initialize", json!({"protocol_version": 3}))
         .unwrap();
     drop(c.stdin.take());
     std::thread::sleep(Duration::from_millis(500));

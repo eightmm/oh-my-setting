@@ -25,10 +25,16 @@ with it through its adapter, which can be less than its CLI offers. The table is
 `provider/caps.rs`. A level is `supported`, `unsupported` (OMS does not do it
 with this provider), `experimental` (through an interface its CLI calls
 experimental), `unknown`, `unavailable` (the CLI or its login is missing, or a
-requirement on this machine is not met) or `verified`: supported and seen working
-in a run of the installed version (live steering never is: a receipt does not
-show that the turn used it). A new version starts over at `supported`.
-`oms_status about=models` and `oms-v2 doctor` show them.
+requirement on this machine is not met) or `verified`: supported and shown working
+by a run of the installed version. A run shows only what it does itself: streaming,
+usage reporting, a write that changed files, a resumed session. Read only and
+cancel are restrictions on the run, and a receipt for an instruction does not
+show that the turn used it, so these are never verified. A later run that fails
+at it (a stream OMS cannot read, a result without usage) takes it back, a run of
+a CLI that changed after it was read records nothing, and a new version starts
+over at `supported`. OMS decides by `write`, `session_resume`, `live_steering` and
+`queued_followup`; the others are informational. `oms_status about=models` and
+`oms-v2 doctor` show them.
 
 **Kiro** is used only when you name it. Its
 [FAQ](https://kiro.dev/faq/) allows Kiro CLI and software development
@@ -52,6 +58,29 @@ reports `command_lifecycle` `queued` for a message with a `uuid` once it has
 taken it in for a turn, even while that turn still waits for its API (seen with
 2.1.352); that is when an instruction counts as `acknowledged`, which does not
 say that the work used it. A live haiku run did use one.
+
+**Persistent workers are deferred.** Two protocols would let a run take
+instructions and stay resumable, but each loses a guard that the one-shot
+adapters keep, so OMS does not use them yet:
+
+- `codex app-server` (0.178.0) has `thread/start`, `turn/steer` and
+  `turn/interrupt`, but none of `codex exec`'s `--ignore-user-config` and
+  `--ignore-rules`. The user's configuration then applies to the worker: MCP
+  servers (`-c mcp_servers={}` did not remove them in a test with a scratch
+  configuration), its notify program, hooks, model providers and execpolicy
+  rules. It becomes usable once app-server can ignore the user's configuration
+  and rules, or a thread can start from a clean configuration instead of one
+  merged onto the user's.
+- `agy acp` (1.6.0) has `session/new`, `session/load`, `session/prompt` and
+  `session/cancel`, and takes `--sandbox`, but not `--settings`. Its sessions
+  set only `model`, `thought_level` and `mode` (`default`, `accept-edits`,
+  `auto`, `plan`). That loses `useG1Credits: false`, so AI credits could be
+  spent, and the deny rules of a read-only run, so read only would rest on the
+  user's own settings. It becomes usable once ACP takes settings, or at least a
+  credits switch and permission rules per session.
+
+Until then live steering is Claude's only, and codex, agy and kiro take a
+follow-up that waits for the run (`queued_followup`).
 
 ## Billing
 

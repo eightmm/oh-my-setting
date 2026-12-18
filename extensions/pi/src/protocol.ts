@@ -1,6 +1,6 @@
 // The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 4;
+export const PROTOCOL_VERSION = 3;
 
 export const RUN_STATUSES = [
 	"queued",
@@ -17,7 +17,7 @@ export const RUN_STATUSES = [
 export type RunStatus = (typeof RUN_STATUSES)[number];
 const LIVE: readonly RunStatus[] = ["queued", "waiting", "starting", "running", "orphaned"];
 /** How far an instruction to a run got; nothing claims more than the provider showed. */
-export const DELIVERIES = ["queued", "sent", "acknowledged", "rejected", "unsupported"] as const;
+export const DELIVERIES = ["queued", "in_prompt", "sent", "acknowledged", "rejected", "unsupported"] as const;
 export type Delivery = (typeof DELIVERIES)[number];
 export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
 export const PROFILES = ["fast", "balanced", "deep"] as const;
@@ -85,7 +85,7 @@ export interface Run {
 		before: { tree: string; omitted: number } | null;
 		after: { tree: string; omitted: number } | null;
 	};
-	/** What the caller added while it was queued or at work, and how far each got; absent from a core of an earlier protocol, which Pi can keep over /reload. */
+	/** What the caller added while it was queued or at work, and how far each got; absent from a core built before they were added, which Pi can keep over /reload. */
 	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
 }
 
@@ -127,7 +127,7 @@ export interface Provider {
 		observed_at: number;
 		source: string;
 	} | null;
-	/** What OMS can do with it, by capability: see `Support`. Absent from a core of an earlier protocol. */
+	/** What OMS can do with it, by capability: see `Support`. Absent from a core built before they were added. */
 	capabilities?: Record<string, Support>;
 	notes: string[];
 	checked_at: number;

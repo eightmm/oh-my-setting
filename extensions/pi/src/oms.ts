@@ -251,6 +251,7 @@ export default function oms(pi: ExtensionAPI): void {
 		const { run, delivery } = await core.call("agent.steer", { id, text: task, key, session });
 		return {
 			queued: `Queued for ${run.id}, which has not started: its prompt will carry it.`,
+			in_prompt: `${run.id} has it in its prompt, written when it started.`,
 			sent: `Sent to ${run.id}, which has not confirmed reading it yet. It reads it after its current step; whether it did shows in its result.`,
 			acknowledged: `${run.id} acknowledged it: its CLI took it in for a turn. Whether the work used it shows in its result.`,
 		}[delivery as string];

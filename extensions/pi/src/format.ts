@@ -89,9 +89,9 @@ export function facts(run: Run): string {
 		// The core was lost; the next one finds the log.
 		else if (!isLive(run)) out.push("What it printed until then: oms_agents result with its id.");
 	} else if (run.status === "succeeded" && !run.tools) out.push("It used no tool: it read no file and ran nothing.");
-	// Sent is not received: only an acknowledged instruction is known to have arrived.
+	// Sent is not received: only an acknowledged instruction, or one its prompt carried, is known to have arrived.
 	const told = run.instructions ?? [];
-	const unread = told.filter((t) => t.delivery !== "acknowledged").map((t) => t.delivery);
+	const unread = told.filter((t) => t.delivery !== "acknowledged" && t.delivery !== "in_prompt").map((t) => t.delivery);
 	if (unread.length) out.push(`Instructions given while it ran: ${told.length}; not acknowledged by its CLI: ${unread.length} (${[...new Set(unread)].join(", ")}).`);
 	for (const note of run.route.filter((r) => /^(no diff|overlap: )/.test(r))) out.push(note);
 	return clean(out.join("\n"));

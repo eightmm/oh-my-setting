@@ -240,7 +240,7 @@ run("a core of another revision is told once and goes on; one of another protoco
 	// A core built before cores said their commit.
 	told.length = 0;
 	const older = join(r.home, "older");
-	const hello = '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":4}}';
+	const hello = '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":3}}';
 	writeFileSync(older, `#!/bin/sh\nread -r _\necho '${hello}'\ncat >/dev/null\n`, { mode: 0o755 });
 	const before = new Core({ ...options, command: older, revision: "000000000000" });
 	assert.equal(await before.policy().then(() => before.revision), undefined);
@@ -249,10 +249,10 @@ run("a core of another revision is told once and goes on; one of another protoco
 
 	told.length = 0;
 	const newer = join(r.home, "newer");
-	const refusal = "OMS was updated: run /reload in Pi (protocol 4 is not supported, this core speaks 5)";
+	const refusal = "OMS was updated: run /reload in Pi (protocol 3 is not supported, this core speaks 4)";
 	writeFileSync(newer, `#!/bin/sh\nread -r hello\nid=\${hello#*'"id":'}\necho '{"jsonrpc":"2.0","id":'"\${id%%,*}"',"error":{"code":-32000,"message":"${refusal}"}}'\n`, { mode: 0o755 });
 	const ahead = new Core({ ...options, command: newer });
-	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 4 is not supported/);
+	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 3 is not supported/);
 	assert.deepEqual(told, [refusal]);
 });
 

@@ -449,6 +449,8 @@ impl RunRecord {
 pub enum Delivery {
     /// Kept for the run's prompt, which has not been sent yet.
     Queued,
+    /// Written into the run's prompt when its worker started.
+    InPrompt,
     /// Written to the worker's input; it has not shown that it read it.
     Sent,
     /// The worker said it took it in for a turn; not that the turn used it.
@@ -465,8 +467,21 @@ pub struct Instruction {
     pub key: String,
     /// The beginning of the text.
     pub text: String,
+    /// Tells the whole text apart from another under the same key.
+    #[serde(default)]
+    pub digest: String,
     pub delivery: Delivery,
     pub at: i64,
+}
+
+impl Instruction {
+    /// FNV-1a, which stays the same across builds, unlike the standard hasher.
+    pub fn digest(text: &str) -> String {
+        let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        format!("{hash:016x}")
+    }
 }
 
 #[cfg(test)]

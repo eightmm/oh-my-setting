@@ -1,5 +1,5 @@
 {
-  "protocol_version": 4,
+  "protocol_version": 3,
   "methods": {
     "initialize": ["bash", "hud", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["providers"],
@@ -74,7 +74,7 @@
   "run_status": [
     "queued", "waiting", "starting", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted", "orphaned"
   ],
-  "deliveries": ["queued", "sent", "acknowledged", "rejected", "unsupported"],
+  "deliveries": ["queued", "in_prompt", "sent", "acknowledged", "rejected", "unsupported"],
   "actions": ["ask", "delegate", "review", "verify"],
   "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"]
 }

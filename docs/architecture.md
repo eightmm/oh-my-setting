@@ -96,13 +96,15 @@ run. `RunStatus::allows` is the one table of which state may follow which; an
 ended run stays ended. There is no paused state: no provider can pause.
 
 Each instruction (`agent.steer`) is kept on its run with how far it got:
-`queued` for a run that has not started, whose prompt then carries it; `sent` to
-a worker's input; `acknowledged` once the worker says it took it in (Claude does so
-once it takes in a message with a `uuid`, which is not proof that the turn used
-it); `rejected` with what to do instead; or
-`unsupported` where the provider reads no instruction during a run. Nothing is
-reported as received on a write alone. The same `key` is delivered once, and a
-`session` that is not the run's own is refused.
+`queued` for a run that has not started, then `in_prompt` once its worker started
+with a prompt that carries it; `sent` to a worker's input; `acknowledged` once the
+worker says it took it in (Claude does so once it takes in a message with a
+`uuid`, which is not proof that the turn used it); `rejected` with what to do
+instead; or `unsupported` where the provider reads no instruction during a run.
+Nothing is reported as received on a write alone. The same `key` (at most 128
+bytes) is delivered once: asked again, also after the run ended, it answers with
+the first delivery and `duplicate`, and with another text under it, `rejected`.
+A run that has a `session` takes instructions only from that session.
 
 When a write run starts and ends, its route names files that another write run of
 the last day, not judged yet, or the user changed as well (`overlap: …`). That is
@@ -381,8 +383,8 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 4, since a run has more states and `agent.steer` answers with a delivery instead
-of an error), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 3, since the extension no longer works around older cores that lack
+methods), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 
