@@ -160,7 +160,8 @@ state and no credential, and it ends with Pi. `place` in `pane.ts` decides from 
 size of the whole window whether it stands beside Pi or above it. Above, it is as high as
 its content, four to eight rows, and grows or shrinks with it at most every three seconds.
 A new window size moves the running pane; a size the user gave it stays until then, and
-above Pi it then no longer follows its content. Closing it changes nothing for Pi.
+above Pi it then no longer follows its content. A pane kept over /reload runs the new
+code, and a height an earlier version gave it is not taken for the user's. Closing it changes nothing for Pi.
 Automatic panes open only in the tmux server `oms-v2` made, never in yours.
 
 ## Sessions
