@@ -506,6 +506,13 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         let write = json!({"provider": provider, "model": model, "mode": "write"});
         c.finish("FAKE=edit", write);
     }
+    // No worker's shell runs a file or function from them; Pi's would start
+    // the boundary's commands from outside it.
+    for provider in ["codex", "claude", "agy", "pi"] {
+        let env = rig.read(&format!("env.{provider}"));
+        let start = ["BASH_ENV=", "\nENV=", "BASH_FUNC_"];
+        assert!(start.iter().all(|s| !env.contains(s)), "{env}");
+    }
     let calls = rig.model_calls();
     let has = |at: usize, words: &[&str]| {
         words
@@ -578,9 +585,6 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         assert!(!env.contains("\"--ro-bind\",\"/\",\"/\""), "{env}");
         let git = format!("{}/.git\",", rig.repo.display());
         assert!(!env.contains(&git), "{env}");
-        // Its shell starts commands for the boundary from outside it.
-        let start = ["BASH_ENV=", "\nENV=", "BASH_FUNC_"];
-        assert!(start.iter().all(|s| !env.contains(s)), "{env}");
     }
     // Where that boundary cannot be made, a write run is refused and says why;
     // without the extension, Pi does not run at all.

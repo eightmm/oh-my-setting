@@ -96,6 +96,8 @@ pub fn worker_env(
             wanted
                 && (own(name) || name != CLAUDE_TOKEN)
                 && !is_account_key(cfg, name)
+                // A worker's shell would run what they name, outside any boundary.
+                && !crate::sandbox::starts_code(name)
                 && (!metered(name) || cfg.metered_allowed() && !login.own())
                 && chosen.iter().all(|(n, _)| n != name)
         })

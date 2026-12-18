@@ -201,8 +201,8 @@ fn reading_settings(config: &str) -> String {
 /// The variable that gives a worker the command from `wrap`.
 pub const SANDBOX_ENV: &str = "OMS_V2_SANDBOX";
 
-/// Whether a shell runs code that the variable `name` gives at its start: a
-/// shell that starts a command for the boundary does so outside it.
+/// Whether a shell runs code that the variable `name` gives at its start; no
+/// worker gets one, as Pi's shell starts the boundary's commands from outside it.
 pub fn starts_code(name: &str) -> bool {
     name == "BASH_ENV" || name == "ENV" || name.starts_with("BASH_FUNC_")
 }

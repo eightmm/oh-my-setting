@@ -100,9 +100,9 @@ for the worker.
   which is checked), the kernel's key store, which holds the session's keys,
   io_uring, which would go around the filter, BPF programs, performance
   counters and `userfaultfd`, and kills 32-bit programs. The shell that starts
-  bwrap has an empty environment and closes files a parent process leaked; Pi
-  itself gets no `BASH_ENV`, `ENV` or exported Bash function, which its shell
-  would run before the boundary. A program that needs a Unix socket of its
+  bwrap has an empty environment and closes files a parent process leaked; no
+  worker gets `BASH_ENV`, `ENV` or an exported Bash function (see Billing),
+  which Pi's shell would run before the boundary. A program that needs a Unix socket of its
   own, as Python's `multiprocessing` can, fails there. It runs alone, never beside another tool, and what it starts ends
   with it.
 - The probe runs the real boundary once: the copy must be writable, a folder
@@ -164,7 +164,8 @@ follow-up that waits for the run (`queued_followup`).
 - A worker inherits a short allowlist of variables. API keys, endpoints and cloud
   switches are dropped even if `pass_env` names them, except the key of the
   worker's own [account](#several-accounts), and a login variable goes
-  only to the CLI it belongs to. `oms-v2 doctor` lists what was kept back.
+  only to the CLI it belongs to. So are `BASH_ENV`, `ENV` and exported Bash
+  functions, which a worker's shell would run first. `oms-v2 doctor` lists what was kept back.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
   `local`, a model on a computer of yours that Pi reaches, runs when it is named.
 - A plan login and its remaining quota are separate questions, and so are

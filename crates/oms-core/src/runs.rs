@@ -1223,13 +1223,6 @@ impl Manager {
         env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
         env.push((process::RUN_ENV.into(), call.id.into()));
         env.extend(command.env);
-        // Its shell starts the boundary's commands from outside it.
-        if env
-            .iter()
-            .any(|(name, _)| name == crate::sandbox::SANDBOX_ENV)
-        {
-            env.retain(|(name, _)| !crate::sandbox::starts_code(name));
-        }
         let limit = call
             .req
             .timeout_secs
