@@ -22,7 +22,10 @@ function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, 
 		core: {
 			call: (async (method: string, params: unknown) => {
 				calls.push([method, params]);
-				const fallback = method === "agent.cancel" ? { run: runs.find((run) => run.id === (params as { id: string }).id) } : { runs };
+				const fallback =
+					method === "agent.cancel"
+						? { run: runs.find((run) => run.id === (params as { id: string }).id) }
+						: method === "agent.events" ? { events: [], seq: 0 } : { runs };
 				const reply = replies[method] ?? fallback;
 				if (reply instanceof Error) throw reply;
 				return reply;
@@ -80,14 +83,32 @@ test("run reports distinguish selected, reported and unknown models", () => {
 
 test("selection, report and escape", async () => {
 	const failed: Run = { ...base, id: "r2", cwd: "/x/other", status: "failed", error: { kind: "timeout", message: "no result" }, summary: "" };
-	const report = { "agent.result": { run: base, text: "Full report text" } };
+	const why: Run = {
+		...base,
+		route: ["deep profile matches `sol`", "skipped claude: claude needs a login in its own CLI", "no diff attached: nothing has changed"],
+		candidates: [
+			{ provider: "codex", outcome: "chosen", model: "gpt-9-sol", reasons: ["provider chosen by OMS", "deep profile matches `sol`"] },
+			{ provider: "claude", outcome: "skipped", kind: "auth_required", reasons: ["claude needs a login in its own CLI"] },
+		],
+	};
+	const events = [
+		{ seq: 1, at: 100, kind: "status", to: "queued" },
+		{ seq: 2, at: 100, kind: "status", from: "queued", to: "starting" },
+		{ seq: 3, at: 101, kind: "activity", text: "working" },
+		{ seq: 4, at: 112, kind: "recovered", facts: ["the process that ran it had ended"] },
+		{ seq: 5, at: 112, kind: "status", from: "starting", to: "succeeded" },
+	];
+	const report = { "agent.result": { run: why, text: "Full report text" }, "agent.events": { events, seq: 5 } };
 	const h = open([base, failed], report);
 	await h.settle();
 	assert.match(h.text(), /› ✓ review {3}codex gpt-9-sol high 12s {2}check this/);
 	await h.press(DOWN as string);
 	assert.match(h.text(), /› ✗ .*\[other\] check this[^]*Error: timeout: no result/);
 	await h.press(UP as string, ENTER as string);
-	assert.match(h.text(), /deep profile matches[^]*Full report text/);
+	// Each candidate once, and what the route says besides.
+	assert.match(h.text(), /codex gpt-9-sol chosen: deep profile matches `sol`\n.*claude skipped: claude needs a login in its own CLI\n.*no diff attached[^]*Full report text/);
+	assert.equal(h.text().match(/needs a login/g)?.length, 1);
+	assert.match(h.text(), /History: queued → starting → succeeded \+12s\n\s*Recovered: the process that ran it had ended\./);
 	await h.press(ESC as string);
 	assert.equal(h.closed(), false);
 	await h.press(ESC as string);

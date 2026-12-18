@@ -423,6 +423,9 @@ pub struct RunRecord {
     pub error: Option<Failure>,
     pub usage: Option<Usage>,
     pub route: Vec<String>,
+    /// Every login routing looked at, and why it ran, waited or did not.
+    #[serde(default)]
+    pub candidates: Vec<crate::routing::Candidate>,
     pub attempts: Vec<Attempt>,
     pub provider_session: Option<String>,
     pub verdict: Option<Verdict>,
@@ -448,6 +451,10 @@ pub struct RunRecord {
     /// each instruction got.
     #[serde(default)]
     pub instructions: Vec<Instruction>,
+    /// The `seq` of the last entry in its event log: it grows with each, so a
+    /// reader asks for the events only when it changed.
+    #[serde(default)]
+    pub seq: u64,
 }
 
 impl RunRecord {
@@ -507,9 +514,58 @@ impl Instruction {
     }
 }
 
+/// One entry of a run's event log, `runs/<id>/events.jsonl`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskEvent {
+    pub seq: u64,
+    pub at: i64,
+    #[serde(flatten)]
+    pub what: Happened,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Happened {
+    /// `from` is absent for the first. An ended run carries how it ended, so
+    /// that recovery can finish a record whose last save was lost.
+    Status {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<RunStatus>,
+        to: RunStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Failure>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+    /// What it was doing; at most one every few seconds.
+    Activity {
+        text: String,
+    },
+    Instruction {
+        key: String,
+        delivery: Delivery,
+    },
+    /// What a core that took over found, and what it concluded from it.
+    Recovered {
+        facts: Vec<String>,
+    },
+    /// Later activity and instructions were left out: the log reached its size.
+    Truncated,
+}
+
 #[cfg(test)]
 mod tests {
     use super::RunStatus::{self, *};
+
+    #[test]
+    fn a_record_written_before_candidates_existed_still_loads() {
+        let old = r#"{"id":"r1","action":"ask","mode":"read_only","task":"t","cwd":"/w",
+            "status":"succeeded","created_at":1,"summary":"","findings":[],"evidence":[],
+            "changed_files":[],"route":["chosen"],"attempts":[]}"#;
+        let run: super::RunRecord = serde_json::from_str(old).unwrap();
+        assert!(run.candidates.is_empty());
+        assert_eq!(run.route, ["chosen"]);
+    }
 
     #[test]
     fn every_transition_is_decided_in_one_table() {

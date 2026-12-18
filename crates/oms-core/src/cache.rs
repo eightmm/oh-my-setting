@@ -1,6 +1,7 @@
 //! Readings of slow or remote sources, shared by every core of this user: however
 //! many sessions ask, one of them reads and the others take its answer.
 use crate::{
+    millis,
     store::{self, Store},
     types::{Failure, Result},
 };
@@ -45,11 +46,6 @@ impl<T> Reading<T> {
         let failed = self.error.is_some() && self.failures > 0;
         failed.then(|| self.pause(millis()).max(0) / 1000 + 1)
     }
-}
-
-fn millis() -> i64 {
-    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    since.map_or(0, |d| d.as_millis() as i64)
 }
 
 /// A file name for what identifies a reading.

@@ -7,7 +7,7 @@ import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionCont
 import { Type } from "typebox";
 import type { Look } from "./advisor.ts";
 import type { Core } from "./core.ts";
-import { clean, who } from "./format.ts";
+import { clean, rough, who } from "./format.ts";
 import type { Change, Changes, Methods, Run } from "./protocol.ts";
 
 /** Longer than this a look may not hold up the agent. */
@@ -203,8 +203,7 @@ function names(files: Change["files"], total: number, most: number): string {
 }
 
 function line(entry: Change, session: string): string {
-	const minutes = Math.round((Date.now() / 1000 - entry.at) / 60);
-	const ago = minutes < 60 ? `${minutes}m` : minutes < 48 * 60 ? `${Math.round(minutes / 60)}h` : `${Math.round(minutes / 1440)}d`;
+	const ago = rough(Date.now() / 1000 - entry.at);
 	const what = { turn: "", undo: `undo of ${entry.of} `, apply: `apply of ${entry.of} ` }[entry.kind];
 	const others = entry.files.filter((file) => !file.by_tool);
 	const notes = [

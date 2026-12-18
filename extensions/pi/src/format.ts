@@ -1,13 +1,26 @@
 // Plain text for the model, the footer and non-TUI modes.
 import { randomBytes } from "node:crypto";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { isLive, type Methods, type Provider, type Run } from "./protocol.ts";
+import { type Candidate, isLive, type Methods, type Provider, type Run, type TaskEvent } from "./protocol.ts";
 
 /** Worker text is untrusted: no escape sequence of it may reach the terminal. */
 export const clean = (text: string): string =>
 	stripTerminalSequences(text)
 		.replace(/\t/g, "  ")
 		.replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/g, "");
+
+/** Who decided is plain from the outcome. */
+const SAID = new Set(["provider chosen by OMS", "provider named by the caller"]);
+
+/** Why each login ran, waited or did not, one line each. */
+export const why = (candidates: Candidate[]): string[] =>
+	candidates.map((c) => {
+		const model = c.model ? ` ${c.model}` : "";
+		return clean(`${c.provider}${model} ${c.outcome}: ${c.reasons.filter((r) => !SAID.has(r)).join("; ")}`);
+	});
+
+/** Untrusted text as a single line. */
+export const flat = (text: string): string => clean(text).replace(/\s+/g, " ").trim();
 
 export function seconds(run: Run, now = Date.now() / 1000): number {
 	return Math.max(0, Math.round((run.finished_at ?? now) - (run.started_at ?? run.created_at)));
@@ -35,6 +48,18 @@ export function line(run: Run): string {
 	const note = run.error ? `${run.error.kind}: ${run.error.message}` : isLive(run) ? activity(run) : run.summary;
 	const first = clean(note ?? "").split("\n", 1)[0] ?? "";
 	return `${run.id} ${run.status} ${run.action} ${who(run)} ${seconds(run)}s ${first.slice(0, 160)}`.trimEnd();
+}
+
+/** How a run went from its event log: each status with its time since the first, and what recovery found. */
+export function timeline(events: TaskEvent[]): string {
+	const first = events[0]?.at ?? 0;
+	const moves = events.flatMap((e) => (e.kind === "status" ? [`${e.to}${e.at > first ? ` +${e.at - first}s` : ""}`] : []));
+	const facts = events.flatMap((e) => (e.kind === "recovered" ? e.facts : []));
+	const cut = events.some((e) => e.kind === "truncated") ? " (its log was cut short)" : "";
+	return [
+		moves.length > 1 ? `History: ${moves.join(" → ")}${cut}` : "",
+		facts.length ? `Recovered: ${clean(facts.join("; "))}.` : "",
+	].filter(Boolean).join("\n");
 }
 
 export function workspaceComparison(value: Methods["agent.result"][1]["workspace_comparison"]): string | undefined {
@@ -178,12 +203,16 @@ export function left(used: number): string {
 	return rest > 0 && rest < 1 ? "<1%" : `${Math.floor(rest)}%`;
 }
 
+/** A time in whole minutes, hours or days: `40m`, `5h`, `3d`. */
+export function rough(secs: number): string {
+	const minutes = Math.max(0, Math.round(secs / 60));
+	if (minutes < 60) return `${minutes}m`;
+	return minutes > 48 * 60 ? `${Math.round(minutes / 1440)}d` : `${Math.round(minutes / 60)}h`;
+}
+
 /** The time left until `at` with a leading space, or nothing when unknown. */
 export function until(at: number | null, now: number): string {
-	if (!at) return "";
-	const minutes = Math.max(0, Math.round((at - now) / 60));
-	if (minutes < 60) return ` ${minutes}m`;
-	return minutes > 48 * 60 ? ` ${Math.round(minutes / 1440)}d` : ` ${Math.round(minutes / 60)}h`;
+	return at ? ` ${rough(at - now)}` : "";
 }
 
 /** Models with the same efforts and context share a line; a catalog can be long. */

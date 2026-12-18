@@ -4,9 +4,10 @@ use crate::{
     billing,
     config::{Config, OnExhausted, Project},
     provider::{Auth, Billing, Capability, ModelInfo, Status, Support, vendor},
-    types::{Action, Failure, FailureKind, Mode, Profile, Result},
+    types::{Action, Attempt, Failure, FailureKind, Mode, Profile, Result},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
 pub struct Want<'a> {
@@ -43,6 +44,100 @@ pub struct Plan {
     /// First entry runs; the rest are fallbacks in order.
     pub choices: Vec<Choice>,
     pub excluded: Vec<Excluded>,
+    /// Looked at but neither run nor refused for this request: logins outside
+    /// `order`, and choices past `max_fallbacks`. Kept out of the run's notes.
+    #[serde(skip)]
+    pub others: Vec<Excluded>,
+}
+
+impl Plan {
+    /// Every login looked at, with choice `at` the one that runs; the choices
+    /// before it were tried, and `tried` says how each failed.
+    pub fn candidates(&self, at: usize, tried: &[Attempt]) -> Vec<Candidate> {
+        let chosen = self.choices.iter().enumerate().map(|(i, c)| {
+            let failed = tried.iter().rev().find(|a| a.provider == c.provider);
+            let (outcome, reasons, kind) = match i.cmp(&at) {
+                std::cmp::Ordering::Less => (
+                    Outcome::Tried,
+                    // A worker's error can quote anything; it is kept short and scrubbed.
+                    vec![failed.map_or("not run".into(), |a| {
+                        let text = crate::scrub::redact(&a.error.message);
+                        crate::scrub::head(&text, 160).to_string()
+                    })],
+                    failed.map(|a| a.error.kind),
+                ),
+                std::cmp::Ordering::Equal => (Outcome::Chosen, c.reasons.clone(), None),
+                std::cmp::Ordering::Greater => (Outcome::Fallback, c.reasons.clone(), None),
+            };
+            Candidate {
+                provider: c.provider.clone(),
+                outcome,
+                model: Some(c.model.id.clone()),
+                effort: c.effort.clone(),
+                kind,
+                reasons,
+            }
+        });
+        let skipped = self.excluded.iter().chain(&self.others).map(|e| Candidate {
+            provider: e.provider.clone(),
+            outcome: Outcome::Skipped,
+            model: None,
+            effort: None,
+            kind: Some(e.reason.kind),
+            reasons: vec![e.reason.message.clone()],
+        });
+        chosen.chain(skipped).collect()
+    }
+
+    /// The plan as a dry run answers it.
+    pub fn json(&self) -> Value {
+        let mut all = json!(self);
+        all["candidates"] = json!(self.candidates(0, &[]));
+        all
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Chosen,
+    /// Next in line should the chosen one fail.
+    Fallback,
+    /// Ran before the chosen one and failed.
+    Tried,
+    Skipped,
+}
+
+/// One login routing looked at for a run, and why it runs, waits or does not.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Candidate {
+    pub provider: String,
+    pub outcome: Outcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Why it was skipped or failed, as a kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<FailureKind>,
+    pub reasons: Vec<String>,
+}
+
+impl Candidate {
+    pub fn line(&self) -> String {
+        let outcome = json!(self.outcome);
+        let model = self.model.as_deref().map(|m| {
+            let effort = self.effort.as_deref().unwrap_or("default");
+            format!(" {m} effort={effort}")
+        });
+        let reasons = self.reasons.join("; ");
+        format!(
+            "{}{} {}: {reasons}",
+            self.provider,
+            model.unwrap_or_default(),
+            outcome.as_str().unwrap_or_default()
+        )
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -169,8 +264,24 @@ pub fn plan(
             ),
         });
     }
-    choices.truncate(1 + cfg.limits.max_fallbacks);
-    Ok(Plan { choices, excluded })
+    let keep = 1 + cfg.limits.max_fallbacks;
+    let others = choices.split_off(keep.min(choices.len())).into_iter();
+    let others = others.map(|c| Excluded {
+        reason: Failure::new(
+            FailureKind::LimitReached,
+            format!(
+                "{} comes after the {} fallbacks that max_fallbacks allows",
+                c.provider,
+                keep - 1
+            ),
+        ),
+        provider: c.provider,
+    });
+    Ok(Plan {
+        choices,
+        excluded,
+        others: others.collect(),
+    })
 }
 
 /// Used up, when every account that is here is; a run waits for that. Otherwise the
@@ -250,6 +361,11 @@ fn candidate(
             .notes
             .iter()
             .find_map(|n| n.strip_prefix("read-only here: "));
+        // A missing note is the adapter itself, as the capability table says.
+        let why = why.map(String::from).or_else(|| {
+            (status.capabilities.get(Capability::Write) == Support::Unsupported)
+                .then(|| "OMS does not write with it".into())
+        });
         return refuse(
             FailureKind::PermissionDenied,
             format!(
@@ -339,8 +455,14 @@ fn pick_model(
                 );
                 return Ok((other.clone(), vec![why]));
             }
-            let why = format!("{:?} profile matches `{fragment}`", want.profile).to_lowercase();
-            return Ok((model.clone(), vec![why]));
+            let mut why =
+                vec![format!("{:?} profile matches `{fragment}`", want.profile).to_lowercase()];
+            let out = status.models.iter().filter(|m| !usable(m) && own(m));
+            let out: Vec<_> = out.map(|m| m.id.as_str()).collect();
+            if !out.is_empty() {
+                why.push(format!("left out unless named: {}", out.join(", ")));
+            }
+            return Ok((model.clone(), why));
         }
     }
     Err(Failure::new(
@@ -708,6 +830,98 @@ mod tests {
             &|id| id == "claude",
         );
         assert_eq!(ids(&p.unwrap()), ["agy", "codex", "claude"]);
+    }
+
+    #[test]
+    fn every_candidate_says_why_it_runs_waits_or_not() {
+        let mut s = all();
+        s[0] = used(s[0].clone(), 95.0);
+        s[1].program = None;
+        let p = go(&want(Action::Ask), &s).unwrap();
+        let line = |c: &Candidate| (c.provider.clone(), c.outcome, c.reasons.join("; "));
+        let seen: Vec<_> = p.candidates(0, &[]).iter().map(line).collect();
+        assert_eq!(seen[0].1, Outcome::Chosen);
+        assert!(
+            seen[0].2.contains("left out unless named: gemini-argon"),
+            "{seen:?}"
+        );
+        assert_eq!(seen[1].1, Outcome::Fallback);
+        assert!(
+            seen[1]
+                .2
+                .contains("5% of weekly left; little of its plan is left"),
+            "{seen:?}"
+        );
+        assert_eq!(
+            seen[2],
+            (
+                "claude".into(),
+                Outcome::Skipped,
+                "claude is not installed".into()
+            )
+        );
+        // The run moved on to the fallback after the first failed.
+        let failed = Attempt {
+            provider: "agy".into(),
+            model: None,
+            error: Failure::new(FailureKind::RateLimited, "busy"),
+        };
+        let moved = p.candidates(1, std::slice::from_ref(&failed));
+        assert_eq!(
+            (moved[0].outcome, moved[0].kind),
+            (Outcome::Tried, Some(FailureKind::RateLimited))
+        );
+        assert_eq!(moved[0].reasons, ["busy"]);
+        let long = Attempt {
+            error: Failure::new(FailureKind::RateLimited, "x".repeat(500)),
+            ..failed
+        };
+        assert_eq!(p.candidates(1, &[long])[0].reasons[0].len(), 160);
+        assert_eq!(p.candidates(1, &[])[0].reasons, ["not run"]);
+        assert_eq!(
+            (moved[1].outcome, &moved[1].reasons[..]),
+            (
+                Outcome::Chosen,
+                &seen[1].2.split("; ").map(String::from).collect::<Vec<_>>()[..]
+            )
+        );
+
+        // Past `max_fallbacks` is a reason too, and not one of the run's notes.
+        let mut cfg = Config::default();
+        cfg.limits.max_fallbacks = 0;
+        let p = plan(&want(Action::Ask), &s, &cfg, &Project::default(), &|_| {
+            false
+        })
+        .unwrap();
+        assert_eq!(ids(&p), ["agy"]);
+        let last = p.candidates(0, &[]).pop().unwrap();
+        assert_eq!(
+            (last.provider.as_str(), last.kind),
+            ("codex", Some(FailureKind::LimitReached))
+        );
+        assert_eq!(
+            last.reasons,
+            ["codex comes after the 0 fallbacks that max_fallbacks allows"]
+        );
+        assert_eq!(p.excluded.len(), 1);
+
+        // A capability the adapter lacks names itself.
+        let mut w = want(Action::Delegate);
+        w.mode = Mode::Write;
+        let s = [all().remove(0), status("pi", "pi", &["gpt"])];
+        let p = super::plan(
+            &w,
+            &["pi", "codex"],
+            &s,
+            &Config::default(),
+            &Project::default(),
+            &|_| false,
+        );
+        let skipped = &p.unwrap().excluded[0];
+        assert_eq!(
+            skipped.reason.message,
+            "pi runs read-only here: OMS does not write with it"
+        );
     }
 
     #[test]

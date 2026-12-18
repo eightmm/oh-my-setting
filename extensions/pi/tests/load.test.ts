@@ -501,7 +501,8 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 	const host = listenOn().listen(socket);
 	const probe = [
 		`[ -e ${socket} ] && echo socket-shown`,
-		`echo "sockets:[$(find / \\( -path /proc -o -path /sys -o -path /usr -o -path /dev \\) -prune -o -type s -print 2>/dev/null | tr '\\n' ' ')]"`,
+		// Not the system trees: /opt alone holds hundreds of thousands of files on a CI runner.
+		`echo "sockets:[$(find / \\( -path /proc -o -path /sys -o -path /usr -o -path /dev -o -path /opt -o -path /etc \\) -prune -o -type s -print 2>/dev/null | tr '\\n' ' ')]"`,
 		`echo "fds:[$(ls /proc/self/fd | tr '\\n' ' ')]"`,
 		`echo "run:[$(ls -A /run)]"`,
 		`echo "env:[$(env | cut -d= -f1 | sort | tr '\\n' ' ')]"`,
@@ -543,7 +544,8 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		child.stdin.end("change it");
 		let err = "";
 		child.stderr.on("data", (chunk) => (err += chunk));
-		await new Promise((done) => child.once("close", done));
+		const [, signal] = await new Promise<[number | null, string | null]>((done) => child.once("close", (code, signal) => done([code, signal])));
+		assert.equal(signal, null, `the worker was stopped by ${signal} after ${requests.length} model requests in all; its stderr:\n${err.slice(-2000)}`);
 		assert.doesNotMatch(err, /Failed to load extension/i);
 		// Its own folder for long outputs goes with it.
 		assert.deepEqual(readdirSync(tmpdir()).filter((name) => name.startsWith(`oms-pi-${child.pid}-`)), []);
@@ -552,7 +554,10 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 	const left = join(tmpdir(), "oms-pi-2147483646-left");
 	mkdirSync(left, { recursive: true });
 	const names = (sent: Request) => sent.tools?.map((t: { function: { name: string } }) => t.function.name).sort() ?? [];
-	const answers = (sent: Request) => JSON.stringify(sent.messages.filter((m: { role: string }) => m.role === "tool"));
+	const answers = (sent: Request | undefined) => {
+		assert.ok(sent, `the worker sent ${requests.length} model requests, fewer than the test expects`);
+		return JSON.stringify(sent.messages.filter((m: { role: string }) => m.role === "tool"));
+	};
 	try {
 		const env = given(r.home, join(r.home, "alias/copy"), "--write");
 		assert.equal(env.OMS_V2_COPY, realpathSync(copy));

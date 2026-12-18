@@ -189,9 +189,9 @@ export default function oms(pi: ExtensionAPI): void {
 
 	function receive(notice: Notice): void {
 		if (notice.method === "agent.progress") {
-			const { id, activity, status, resume_at = null } = notice.params;
+			const { id, activity, status, seq, resume_at = null } = notice.params;
 			const run = live.get(id);
-			if (run) Object.assign(run, { activity, resume_at }, status && { status });
+			if (run) Object.assign(run, { activity, resume_at }, status && { status }, seq && { seq });
 			progress.get(id)?.(format.clean(activity), resume_at);
 			// The hub has its own clock while something runs.
 			if (hud.shown) hud.paint();
@@ -480,7 +480,7 @@ export default function oms(pi: ExtensionAPI): void {
 		},
 	});
 
-	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent });
+	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base });
 
 	async function result(id: string, { transcript, offset, verdict, check_workspace }: { transcript?: boolean; offset?: number; verdict?: Verdict; check_workspace?: boolean }) {
 		if (verdict) await core.call("agent.verdict", { id, verdict });

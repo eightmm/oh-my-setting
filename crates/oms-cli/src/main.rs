@@ -546,12 +546,18 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 }
             });
             let mut live = manager.list(None, usize::MAX)?;
+            let compat = if full {
+                doctor::compat(&manager, &providers, &live)
+            } else {
+                Vec::new()
+            };
             live.retain(|r| r.status.is_live());
             if json {
                 let mut all = json!({"providers": providers, "running": views(&live),
                     "config": paths.config_file(), "state": paths.state});
                 if full {
                     all["tools"] = tools.iter().map(doctor::Tool::json).collect();
+                    all["compatibility"] = compat.iter().map(doctor::Compat::json).collect();
                 }
                 show(all);
                 return Ok(ExitCode::SUCCESS);
@@ -584,6 +590,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                     if let Some(line) = capabilities(p) {
                         say!("         can {line}");
                     }
+                    let lines = compat.iter().filter(|c| c.id() == p.id);
+                    lines
+                        .flat_map(doctor::Compat::lines)
+                        .for_each(|l| say!("         {l}"));
                     if deep == Some(false) && p.installed() {
                         let ago = oms_core::now() - p.checked_at;
                         let read = if p.checked_at == 0 {
@@ -797,22 +807,12 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
             }
         };
         if json {
-            say!("{:#}", json!(plan));
+            say!("{:#}", plan.json());
             return Ok(ExitCode::SUCCESS);
         }
-        for (at, c) in plan.choices.iter().enumerate() {
-            let role = if at == 0 { "use" } else { "then" };
-            let effort = c.effort.as_deref().unwrap_or("default");
-            say!(
-                "{role:<5}{} {} effort={effort}: {}",
-                c.provider,
-                c.model.id,
-                c.reasons.join("; ")
-            );
+        for c in plan.candidates(0, &[]) {
+            say!("{}", c.line());
         }
-        plan.excluded
-            .iter()
-            .for_each(|e| say!("skip {}: {}", e.provider, e.reason));
         return Ok(ExitCode::SUCCESS);
     }
     let started = match manager.start(req.clone()).await {

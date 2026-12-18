@@ -2,7 +2,7 @@
 // the same state gives the lines above the editor and the side pane.
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { clean, clock, left, REFUSALS, seconds, until, who } from "./format.ts";
+import { clean, clock, flat, left, REFUSALS, seconds, until, who } from "./format.ts";
 import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
@@ -57,9 +57,6 @@ export const ICONS: Record<Run["status"], [string, "accent" | "success" | "error
 	interrupted: ["!", "warning"],
 	orphaned: ["?", "warning"],
 };
-
-/** Untrusted text as a single line. */
-export const flat = (text: string): string => clean(text).replace(/\s+/g, " ").trim();
 
 /** Cuts the middle out: the ends of branch and model names tell them apart. */
 export function middle(text: string, max: number): string {
