@@ -260,6 +260,38 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         (&last["value"], &last["conditions"]["dataset"]),
         (&json!(0.4), &json!("casf"))
     );
+    // One run read into another benchmark leaves this one's reading alone.
+    let other = bench(&rig, &["epochs", "--metric", "loss", "--from", &ids[1]]);
+    assert!(other.status.success(), "{other:?}");
+    assert_eq!(
+        (records(&rig, "fit").len(), records(&rig, "epochs").len()),
+        (2, 1)
+    );
+    // A reading again that fails keeps the one with a value.
+    let words = [
+        "fit",
+        "--metric",
+        "loss",
+        "--lower",
+        "--from",
+        &ids[1],
+        "--meta",
+        "/nonexistent.json",
+    ];
+    let failed = bench(&rig, &words);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    assert!(
+        err(&failed).contains(&format!(
+            "the earlier reading of {} has a value and stays",
+            ids[1]
+        )),
+        "{failed:?}"
+    );
+    let kept: Vec<_> = records(&rig, "fit")
+        .iter()
+        .map(|r| r["value"].clone())
+        .collect();
+    assert_eq!(kept, [json!(0.5), json!(0.4)]);
     // Once the code here changes, an old run's number is not the current code's.
     fs::write(rig.repo.join("a.txt"), "changed\n").unwrap();
     let old = go(&ids[0]);

@@ -149,8 +149,13 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
     (record.value, record.exit) = (value, exit);
     // The same run read again is no repeat of it.
     let mut earlier = bench::load(&store, &key);
-    earlier.retain(|r| r.from.is_none() || r.from != record.from);
-    bench::save(&store, &key, &record)?;
+    earlier.retain(|r| !bench::same_reading(r, &record));
+    if !bench::save(&store, &key, &record)? {
+        notes.push(format!(
+            "the earlier reading of {} has a value and stays",
+            record.from.as_deref().unwrap_or_default()
+        ));
+    }
     let compared = bench::compare(&earlier, &record);
     for line in notes
         .iter()

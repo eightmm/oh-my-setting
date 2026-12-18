@@ -228,11 +228,8 @@ pub fn read_meta(
 ) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
     let json = serde_json::from_str::<Value>(text).or_else(|e| {
         // Python writes NaN where JSON has none; only the fields read must be finite.
-        let marked = Regex::new(r"([\[:,]\s*)(-?Infinity|NaN)\b")
-            .map(|r| r.replace_all(text, format!(r#"${{1}}"{NOT_FINITE}${{2}}""#)))
-            .ok();
-        marked
-            .and_then(|m| serde_json::from_str(&m).ok())
+        serde_json::from_str(&mark_not_finite(text))
+            .ok()
             .ok_or(match () {
                 () if text.trim().is_empty() => "is empty".to_string(),
                 () if e.is_eof() => "ends too early: the output is incomplete".to_string(),
@@ -277,6 +274,27 @@ pub fn read_meta(
         },
     };
     Ok((found, value))
+}
+
+/// Bare NaN and Infinity as marked strings; nothing inside a string changes.
+fn mark_not_finite(text: &str) -> String {
+    let (mut out, mut rest) = (String::with_capacity(text.len()), text);
+    let (mut quoted, mut escaped) = (false, false);
+    while let Some(c) = rest.chars().next() {
+        let word = ["NaN", "-Infinity", "Infinity"].into_iter();
+        if let Some(word) = word.filter(|_| !quoted).find(|w| rest.starts_with(w)) {
+            out.push_str(&format!(r#""{NOT_FINITE}{word}""#));
+            rest = &rest[word.len()..];
+            continue;
+        }
+        if c == '"' && !escaped {
+            quoted = !quoted;
+        }
+        escaped = quoted && c == '\\' && !escaped;
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
 }
 
 /// `read_meta` of a file.
@@ -340,9 +358,16 @@ pub fn load(store: &Store, key: &str) -> Vec<Record> {
         .collect()
 }
 
-/// Rewrites the file under a lock, so that two processes lose nothing. A record read
-/// from the same command elsewhere as an earlier one replaces it.
-pub fn save(store: &Store, key: &str, record: &Record) -> Result<()> {
+/// Whether two records are one reading: the same benchmark and metric read from the
+/// same command elsewhere.
+pub fn same_reading(a: &Record, b: &Record) -> bool {
+    a.from.is_some() && a.from == b.from && a.name == b.name && a.metric == b.metric
+}
+
+/// Rewrites the file under a lock, so that two processes lose nothing. A reading
+/// again replaces the earlier one, unless that has a value and this has none: then
+/// the earlier stays, and false says so.
+pub fn save(store: &Store, key: &str, record: &Record) -> Result<bool> {
     let mut turn = None;
     for _ in 0..100 {
         turn = store.lock(&format!("bench/{key}.lock"))?;
@@ -356,12 +381,21 @@ pub fn save(store: &Store, key: &str, record: &Record) -> Result<()> {
     let old = std::fs::read_to_string(file(store, key)).unwrap_or_default();
     let again = |l: &&str| {
         let earlier = serde_json::from_str::<Record>(l).ok();
-        record.from.is_some() && earlier.is_some_and(|r| r.from == record.from)
+        earlier.filter(|r| same_reading(r, record))
     };
-    let mut lines: Vec<&str> = old.lines().filter(|l| !again(l)).collect();
+    if record.value.is_none()
+        && old
+            .lines()
+            .filter_map(|l| again(&l))
+            .any(|r| r.value.is_some())
+    {
+        return Ok(false);
+    }
+    let mut lines: Vec<&str> = old.lines().filter(|l| again(l).is_none()).collect();
     lines.push(&line);
     let text = lines[lines.len().saturating_sub(MOST_RECORDS)..].join("\n") + "\n";
-    write_atomic(&file(store, key), text.as_bytes())
+    write_atomic(&file(store, key), text.as_bytes())?;
+    Ok(true)
 }
 
 /// `3f2a91bc+2 files`
@@ -1022,7 +1056,8 @@ mod tests {
         );
         // A metric named like a condition is no condition; NaN where nothing is read is
         // no matter.
-        let metrics = r#"{"auc": 0.9, "precision": 0.83, "seed": 1, "curve": [NaN, -Infinity]}"#;
+        let metrics = r#"{"auc": 0.9, "precision": 0.83, "seed": 1, "curve": [NaN, -Infinity],
+            "note": "x: NaN \"y, Infinity\" \\", "z": NaN}"#;
         assert_eq!(
             read_meta(metrics, "auc", &[]).unwrap(),
             (BTreeMap::new(), Some(0.9))
