@@ -13,7 +13,7 @@ import type { Goal, GoalOp, Methods, Run } from "./protocol.ts";
 export interface GoalHost {
 	core: Pick<Core, "call" | "started">;
 	/** Starts a command as `bash` with background would; nobody is told of its end. */
-	command(ctx: ExtensionContext, line: string): Promise<Run>;
+	command(ctx: ExtensionContext, line: string, timeout?: number): Promise<Run>;
 	/** Work of this session whose end starts a turn or is told anyway. */
 	waiting(): boolean;
 	/** A handoff takes over when this turn has ended. */
@@ -183,7 +183,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		let checked: Run | undefined;
 		if (g.check) {
 			show(g, "checking");
-			const started = await host.command(ctx, g.check);
+			// A check that hangs ends by its limit, or with the goal's time.
+			const left = g.deadline === null ? Number.POSITIVE_INFINITY : g.deadline - Date.now() / 1000;
+			const started = await host.command(ctx, g.check, Math.max(1, Math.ceil(Math.min(g.check_secs || 1800, left))));
 			job = started.id;
 			const { run } = await core.call("agent.wait", { id: started.id }).finally(() => {
 				if (job === started.id) job = undefined;

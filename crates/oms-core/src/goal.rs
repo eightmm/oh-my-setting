@@ -94,6 +94,10 @@ pub struct Goal {
     /// What the shell of the session puts before every command, a line of its own.
     #[serde(default)]
     pub prefix: Option<String>,
+    /// How long one run of the check may take (`limits.timeout_secs`), and never past
+    /// the deadline.
+    #[serde(default)]
+    pub check_secs: u64,
     #[serde(default)]
     signature: String,
     /// The last checks, oldest first.
@@ -369,6 +373,7 @@ fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
                 same: 0,
                 limits: 0,
                 prefix,
+                check_secs: manager.cfg.limits.timeout_secs,
                 signature: String::new(),
                 checks: Vec::new(),
                 progress: None,
@@ -665,6 +670,7 @@ mod tests {
             same: 0,
             limits: 0,
             prefix: None,
+            check_secs: 0,
             signature: String::new(),
             checks: Vec::new(),
             progress: None,

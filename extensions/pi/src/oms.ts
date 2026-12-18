@@ -524,7 +524,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const goal = goals(pi, {
 		core,
-		command: (ctx, line) => command(pi, core, ctx, line),
+		command: (ctx, line, timeout) => command(pi, core, ctx, line, timeout),
 		waiting: () =>
 			ready.size > 0 ||
 			[...background].some(([id, kind]) => {

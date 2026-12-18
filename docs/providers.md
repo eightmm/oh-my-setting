@@ -469,7 +469,7 @@ max_global_workers = 6              # over all sessions of this user
 max_provider_workers = 3            # over all sessions, for one account
 max_nested_depth = 1
 max_fallbacks = 2
-timeout_secs = 1800
+timeout_secs = 1800                 # an agent run, a verify command, a goal's check
 keep_runs = 200
 
 [providers.agy]                     # name fragments, matched against the catalog

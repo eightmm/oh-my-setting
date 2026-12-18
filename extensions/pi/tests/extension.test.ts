@@ -1148,6 +1148,11 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await new Promise((resolve) => setTimeout(resolve, 2500));
 	assert.equal(existsSync(join(r.repo, "ended")), false);
 	assert.equal(existsSync(outside), spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status !== 0);
+	// A check runs at most until the goal's time is up, which then ends the goal.
+	const seen = said().length;
+	await userTurn(r, "for a few seconds", { action: "set", objective: "never", check: "sleep 30; touch late", hours: 0.001 });
+	await until("the time limit", () => said().length > seen);
+	assert.match(said().at(-1) ?? "", /^goal stopped after [^(]*\(sleep 30; touch late: timed_out\)/);
 });
 
 run("a goal with criteria is met only by runs of the commands the user approved for them, and the model clears it while it runs", async (r) => {

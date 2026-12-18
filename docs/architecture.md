@@ -356,7 +356,9 @@ Loaded it adds about 335 tokens to a request, also where Pi has no `tool_search`
 
 When a turn has settled, and nothing is queued, no background work of the
 session is out and no handoff waits, the extension checks the goal: it runs the
-check command as a background command of OMS, which nobody is told of, or reads
+check command as a background command of OMS, which nobody is told of, for at most
+`limits.timeout_secs` (30 minutes unless set) and never past the goal's time, so a check
+that hangs cannot outlast its deadline, or reads
 `github.status` for CI (a pending check waits on a timer, not a turn, until the
 deadline). A result that arrives after another turn began is dropped, a turn is
 settled once even when it is asked for twice, and pausing, clearing, stopping or

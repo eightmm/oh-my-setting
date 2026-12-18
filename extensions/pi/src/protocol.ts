@@ -134,6 +134,7 @@ export interface Goal {
 	same: number;
 	limits: number;
 	prefix: string | null;
+	check_secs: number;
 	checks: { at: number; said: string; passed: boolean }[];
 	progress: string | null;
 	started_at: number;
