@@ -129,11 +129,10 @@ on a model. The `recap` view of `oms_status` then added 73 characters, about 18 
 `oms_memory` then became a deferred tool as well: the `oms_status` rule names it
 with 74 characters, 18 tokens with `o200k_base`, in every request; loaded, its declaration
 adds 1,017 characters, 228 tokens. The limit became 3,750, with 3,743 used.
-Groups of runs then gave `oms_agents` two parameters, `independent` and `tasks`
-([Groups](architecture.md#groups-of-runs)); shorter wording of its description and of
-`provider`, `base`, `transcript` and `check_workspace` won back 95 characters of the 412 they
-took, so `oms_agents` grew from 1,732 to 2,049 characters (about 79 tokens, characters/4),
-most of it the schema of a part. The limit became 4,075, with 4,060 used.
+`oms_team` ([Groups](architecture.md#groups-of-runs)) then came as a deferred tool too:
+its name in that rule adds 65 characters, about 16 tokens (characters/4), to every
+request; loaded, its declaration adds 2,243 characters. The limit became 3,825, with
+3,808 used.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

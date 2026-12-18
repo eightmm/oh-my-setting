@@ -33,13 +33,14 @@ parameters, so that every provider's models can fill them in.
 
 | Tool | Actions | Declared |
 |---|---|---|
-| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along; `independent` asks several accounts, `tasks` makes a batch: [Groups](#groups-of-runs)); `result` reads a run's or group's report, transcript or records a verdict; `cancel` stops a run, group or background command | always |
+| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
 | `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `models`, `context`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
 | `oms_machines` | `machines`, `clusters` (Slurm jobs, or where a job of `gpus` could go) | on demand, and gone without machines |
 | `oms_memory` | `remember`, `recall`, `forget`, `update` notes kept across sessions ([Memory](#memory)) | on demand |
+| `oms_team` | `independent` answers of several accounts, compared; a `batch` of parts that write in parallel; `result`, `cancel` of such a group ([Groups](#groups-of-runs)) | on demand |
 
 "On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
@@ -132,13 +133,13 @@ it is done such a run counts as `orphaned`.
 
 ## Groups of runs
 
-One call can start several runs that belong together; the core drives them and keeps
+One call of `oms_team` can start several runs that belong together; the core drives them and keeps
 the group in `state/groups/<id>/` (ids begin with `g`, the last `keep_runs` are kept).
 Each member is an ordinary run with `group` set, routed and billed as any other.
 
-**Independent answers** (`ask` or `review` with `independent: [accounts]`, at most 5)
+**Independent answers** (`independent` with 2 to 5 `accounts`, `review` for a review)
 ask each named account the same question alone. Each is a named-provider run: an
-account that cannot run (logged out, at its limit, paid without consent) is reported
+account that cannot run (logged out, at its limit, or paid: a group asks for no consent, so a paid account runs only alone) is reported
 as such and never replaced by another, and no model is chosen for all of them (agy's
 excluded models stay excluded, as for any named provider without a model). The same
 account twice runs twice. Once all have ended the core compares their reports by
@@ -150,7 +151,7 @@ that used no tool is said to rest on the question alone, and without findings at
 places it says that nothing structured can be compared. No further model call
 merges them; the caller weighs the evidence.
 
-**A batch** (`delegate` with `tasks: [{task, scope, after}]`, 2 to 12 parts) writes
+**A batch** (`batch` with `parts: [{task, scope, after}]`, 2 to 12 of them) writes
 the parts in parallel. The files are taken once, as for a write run, and every
 part's copy starts from them; a part with `after` (numbers of other parts) starts
 once those have succeeded, from their patches put on those files, and is `blocked`
@@ -166,7 +167,8 @@ succeeded on the batch's files, in the order of their needs: parts that change t
 same file are named, a patch that does not fit is a conflict with the parts it
 shares files with, and only when every part fits is there a combined patch.
 `oms_changes` applies it under the group's id, all or nothing as any change; with
-conflicts it refuses and single parts can still be applied by their run ids. Cancel
+conflicts it refuses and single parts can still be applied by their run ids. The core
+runs no tests on the combined patch; a `verify` run after applying it does. Cancel
 reaches every member. A group whose core ended while it ran is shown `interrupted`.
 
 ## A background command
@@ -523,7 +525,7 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 5, since the extension uses the group methods that cores of protocol 4 lack), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 4, since the extension uses methods that cores of protocol 3 lack), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 
@@ -574,7 +576,8 @@ either. Runs already started go on.
 Notifications: `agent.started` (one per attempt), `agent.progress` (with the
 run's `status`) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
-core is only in the list), and `agent.group_finished` with what `agent.group` returns. At most 64 requests are open at once; more are
+core is only in the list), and `agent.group_finished` with what `agent.group` returns. The group methods came within
+protocol 4, before any core of it was released. At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;
 replies and results are not. `tests/fixtures/protocol.json` is the contract that
 Rust and TypeScript tests both check.

@@ -1,5 +1,5 @@
 {
-  "protocol_version": 5,
+  "protocol_version": 4,
   "methods": {
     "initialize": ["bash", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["providers"],

@@ -63,7 +63,7 @@ esac"#,
     );
     rig.put(
         ".local/share/oms-v2/pi/src/protocol.ts",
-        "export const PROTOCOL_VERSION = 5;\n",
+        "export const PROTOCOL_VERSION = 4;\n",
     );
     let settings = format!(
         r#"{{"packages":["{}","npm:@ian-pascoe/pi-lsp@0.15.6","npm:pi-mobile@0.3.0"]}}"#,
@@ -123,7 +123,7 @@ fn doctor_names_what_runs_beside_oms_and_keeps_secrets_off_the_screen() {
     seen("Pi ", &["ready", "1.10.0"]);
     seen("Pi extensions", &["ready"]);
     // The version is longer than the others and still stands apart from the note.
-    let version = concat!(" ", env!("CARGO_PKG_VERSION"), " protocol 5");
+    let version = concat!(" ", env!("CARGO_PKG_VERSION"), " protocol 4");
     seen("OMS extension", &["ready", version]);
     seen("Pi lsp", &["ready", "0.15.6", "installed by OMS"]);
     seen(
