@@ -32,6 +32,10 @@ test("only a documented plan login at its own endpoint is a subscription", () =>
 	assert.equal(billing("openrouter", "https://openrouter.ai/api/v1", { oauth: true }), "unknown_billing");
 	assert.equal(billing("anthropic", "https://api.anthropic.com", { oauth: true }), "verified_metered");
 	assert.equal(billing("openai", "https://api.openai.com/v1"), "verified_metered");
+	const openai = look("openai", "https://api.openai.com/v1", { oauth: true });
+	assert.equal(openai?.billing, "unknown_billing");
+	assert.match(openai?.why ?? "", /billed per token/);
+	assert.ok(openai && !allowed(openai, strict) && allowed(openai, { ...strict, allow_main_providers: ["openai"] }));
 	assert.equal(billing("zai", "https://api.z.ai/v1"), "unknown_billing");
 	assert.equal(billing("any", codex, { oauth: true, api: "pi-virtual" }), "unknown_billing");
 	assert.equal(billing("openai", "https://api.openai.com/v1", { auth: { configured: false } }), "unknown_billing");

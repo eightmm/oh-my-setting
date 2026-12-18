@@ -195,7 +195,7 @@ its class, its maker (`vendor`) where the id tells it, and where it computes
 | Class | What | Runs |
 |---|---|---|
 | `subscription` | a sign-in Pi documents as a plan, at that plan's own address | also picked by OMS, where `[providers.pi]` lists name fragments |
-| `unknown` | another sign-in, or a plan sign-in sent to another address | only when named, with `subscription_only = false`, as a paid run |
+| `unknown` | another sign-in, such as OpenAI's at api.openai.com (an API organization may pay for it per token, which OMS cannot tell), or a plan sign-in sent to another address | only when named, with `subscription_only = false`, as a paid run |
 | `metered` | an API key | only when named, as a [paid run](#paid-runs) |
 | `local` | an endpoint on this computer (`localhost`, `127.*`, `[::1]`) or on one listed in `own_hosts` | only when named; whether it answers is not checked yet |
 
@@ -222,7 +222,7 @@ checks it, from the kind of login only. `/oms quota` shows the result:
 | `verified subscription` | a plan login of a provider Pi documents as one; sent |
 | `local` | an endpoint on this machine; sent |
 | `verified metered` | an API key, or a Claude login, which Anthropic bills per token in Pi; stopped |
-| `unknown billing` | virtual models, unknown logins, keys that may belong to a plan; stopped |
+| `unknown billing` | virtual models, unknown logins (OpenAI's sign-in at api.openai.com among them), keys that may belong to a plan; stopped |
 
 Pi cannot refuse a model switch, so the request is stopped before it is sent:
 prompts, follow-ups, retries, compaction and cache warming. Not covered: Pi

@@ -195,12 +195,13 @@ fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
     ];
     let out = rig.cli(&[&wanted[..], &["--effort", "max", "x"]].concat());
     assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_effort"));
-    // `openai` serves both plans and paid keys from one address; the login decides.
+    // `openai` takes keys and sign-ins at one address; a sign-in there may be billed per
+    // token to an API organization, so neither is known to be a plan.
     rig.put(
         "pi.models",
         r#"{"id":"1","data":{"models":[{"provider":"openai","id":"gpt-9-sol","baseUrl":"https://api.openai.com/v1"}]}}"#,
     );
-    for (kind, billing) in [("api_key", "metered"), ("oauth", "subscription")] {
+    for (kind, billing) in [("api_key", "metered"), ("oauth", "unknown")] {
         rig.put(
             "pi.openai",
             &format!(r#"{{"status":"ready","authType":"{kind}"}}"#),
@@ -208,6 +209,8 @@ fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
         let found = rig.json(&["models", "pi"])[0]["models"].clone();
         assert_eq!(found[0]["billing"], billing, "{kind}: {found}");
     }
+    let pi = &rig.json(&["status"])["providers"][4];
+    assert!(pi["notes"].to_string().contains("api.openai.com"), "{pi}");
     // A plan login sent elsewhere is shown, but as a login of unknown billing.
     rig.put(
         "pi.models",

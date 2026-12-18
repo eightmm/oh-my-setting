@@ -4,10 +4,10 @@ use super::*;
 
 /// Account sign-ins that Pi documents as subscription plans, with the endpoint
 /// each belongs to. Anthropic is left out on purpose: its terms keep plan logins
-/// inside its own client.
+/// inside its own client. So is `openai`: a sign-in at api.openai.com can be billed
+/// per token to an API organization, and nothing tells which.
 const PLANS: &[(&str, &str)] = &[
     ("openai-codex", "chatgpt.com"),
-    ("openai", "api.openai.com"),
     ("google-ai-ultra", "generativelanguage.googleapis.com"),
     ("github-copilot", "githubcopilot.com"),
     ("kimi-coding", "api.kimi.com"),
@@ -170,11 +170,23 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             }
             (_, Some(kind)) => class(provider, kind, text(row, "baseUrl")),
         };
-        if billing == Billing::Unknown && PLANS.iter().any(|(id, _)| *id == provider) {
-            let note = format!("{provider} points to another endpoint, so it is no plan");
-            if !s.notes.contains(&note) {
-                s.notes.push(note);
-            }
+        let plan = PLANS.iter().any(|(id, _)| *id == provider);
+        let note = match provider {
+            _ if billing != Billing::Unknown => None,
+            "openai" => Some(
+                "openai: a sign-in at api.openai.com can be billed per token \
+                 to an API organization, which OMS cannot tell"
+                    .to_string(),
+            ),
+            _ if plan => Some(format!(
+                "{provider} points to another endpoint, so it is no plan"
+            )),
+            _ => None,
+        };
+        if let Some(note) = note
+            && !s.notes.contains(&note)
+        {
+            s.notes.push(note);
         }
         s.models.push(ModelInfo {
             efforts: efforts(row),
@@ -391,6 +403,9 @@ mod tests {
             class("minimax", "oauth", "https://api.minimax.test"),
             Billing::Unknown
         );
+        let openai = "https://api.openai.com/v1";
+        assert_eq!(class("openai", "oauth", openai), Billing::Unknown);
+        assert_eq!(class("openai", "api_key", openai), Billing::Metered);
     }
 
     #[test]
