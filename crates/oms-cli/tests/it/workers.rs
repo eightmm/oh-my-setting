@@ -109,6 +109,39 @@ fn every_method_and_notification_keeps_its_contract() {
 }
 
 #[test]
+fn a_capability_seen_working_is_verified_until_the_cli_changes() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let level = |c: &mut Client, provider: &str, what: &str| {
+        let all = c.call("providers.list", json!({"refresh": true})).unwrap();
+        let mut all = all["providers"].as_array().unwrap().iter();
+        let found = all.find(|p| p["id"] == provider).unwrap();
+        found["capabilities"][what].clone()
+    };
+    assert_eq!(level(&mut c, "claude", "session_fork"), "unsupported");
+    let run = c.finish("look", json!({"provider": "codex"}));
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(level(&mut c, "codex", "streaming"), "verified");
+    assert_eq!(level(&mut c, "claude", "streaming"), "supported");
+    let run = c.finish("look", json!({"provider": "claude"}));
+    assert_eq!(run["status"], "succeeded");
+    for what in ["streaming", "usage_reporting"] {
+        assert_eq!(level(&mut c, "claude", what), "verified", "{what}");
+    }
+    // Keeping to read only is the run's restriction, not something it shows.
+    for what in ["read_only", "write"] {
+        assert_eq!(level(&mut c, "claude", what), "supported", "{what}");
+    }
+    // A later failure of the same capability takes it back.
+    let run = c.finish("FAKE=garbage", json!({"provider": "claude"}));
+    assert_eq!(kind(&run), "malformed_output");
+    assert_eq!(level(&mut c, "claude", "streaming"), "supported");
+    assert_eq!(level(&mut c, "claude", "usage_reporting"), "verified");
+    rig.put("version.claude", "claude 10.0.0");
+    assert_eq!(level(&mut c, "claude", "usage_reporting"), "supported");
+}
+
+#[test]
 fn bad_input_gets_an_error_and_the_server_goes_on() {
     let rig = Rig::new();
     let mut c = rig.serve_raw();
@@ -485,6 +518,12 @@ fn failures_are_told_apart() {
             "{run}"
         );
     }
+    // Only a provider that says when its limit resets gives the time.
+    let limit = c.finish("FAKE=quota", json!({"provider": "claude"}));
+    assert_eq!(kind(&limit), "quota_exhausted", "{limit}");
+    assert_eq!(limit["error"]["resets_at"], 4102444800_i64);
+    let other = c.finish("again FAKE=quota", codex.clone());
+    assert_eq!(other["error"].get("resets_at"), None);
     let crash = c.finish("again FAKE=crash", codex);
     assert_eq!(crash["summary"], "half done", "partial text is kept");
     assert!(
@@ -699,8 +738,12 @@ fn a_follow_up_waits_for_a_run_that_still_works() {
     let first = c.run("look FAKE=gate", json!({"provider": "claude"}));
     let second = c.try_run("and why?", json!({"continue_run": first}));
     let second = second.unwrap()["run"].take();
-    assert_eq!(second["status"], "queued");
+    assert_eq!(second["status"], "waiting");
     assert_eq!(second["activity"], format!("waiting for {first}"));
+    // Kept for its prompt, which is written when it starts.
+    let told = json!({"id": second["id"], "text": "mind c.txt"});
+    let told = c.call("agent.steer", told).unwrap();
+    assert_eq!(told["delivery"], "queued");
     let third = c.run("go on", json!({"continue_run": second["id"]}));
     let twin = c.try_run("and why?", json!({"continue_run": first}));
     assert_eq!(twin.unwrap()["run"]["id"], second["id"]);
@@ -722,6 +765,8 @@ fn a_follow_up_waits_for_a_run_that_still_works() {
     let calls = rig.model_calls();
     assert_eq!(calls.len(), 3);
     assert!(calls[1..].iter().all(|l| l.contains("--resume s-claude")));
+    let second = c.call("agent.get", json!({"id": second["id"]})).unwrap();
+    assert_eq!(second["run"]["instructions"][0]["delivery"], "in_prompt");
 }
 
 #[test]
@@ -780,16 +825,15 @@ fn a_claude_worker_takes_instructions_while_it_works() {
     c.until(|n| n["params"]["activity"] == "at work");
     let reply = steer(&mut c, &id, "/also \"b.txt\"\nplease").unwrap();
     assert_eq!(keys(&reply), names(&contract()["methods"]["agent.steer"]));
+    assert_eq!(reply["delivery"], "acknowledged", "{reply}");
     let run = c.wait(&id);
     assert_eq!(
         (&run["status"], &run["summary"]),
         (&json!("succeeded"), &json!("heard it"))
     );
-    assert!(
-        run["route"]
-            .to_string()
-            .contains("told while it worked: /also")
-    );
+    let told = &run["instructions"][0];
+    assert_eq!(told["delivery"], "acknowledged");
+    assert!(told["text"].as_str().unwrap().starts_with("/also"));
     let sent: Value = serde_json::from_str(&rig.read("more.claude")).unwrap();
     let text = sent["message"]["content"].as_str().unwrap();
     assert!(text.starts_with("Further instruction") && text.ends_with("/also \"b.txt\"\nplease"));
@@ -801,7 +845,8 @@ fn a_claude_worker_takes_instructions_while_it_works() {
     let id = c.run("FAKE=gate", write);
     c.until(|n| n["method"] == "agent.started" && n["params"]["run"]["id"] == *id);
     eventually("it takes input", || rig.model_calls().len() == 2);
-    steer(&mut c, &id, "more").unwrap();
+    // Not read during the turn: sent, and confirmed only when it is read.
+    assert_eq!(steer(&mut c, &id, "more").unwrap()["delivery"], "sent");
     rig.put("open", "");
     let run = c.wait(&id);
     assert_eq!(
@@ -809,8 +854,10 @@ fn a_claude_worker_takes_instructions_while_it_works() {
         (&json!("succeeded"), &json!("let through\n\nand that"))
     );
     assert_eq!(run["usage"]["output_tokens"], 10);
-    let ended = steer(&mut c, &id, "late").unwrap_err();
-    assert!(ended["message"].as_str().unwrap().contains("has ended"));
+    assert_eq!(run["instructions"][0]["delivery"], "acknowledged");
+    let ended = steer(&mut c, &id, "late").unwrap();
+    assert_eq!(ended["delivery"], "rejected");
+    assert!(ended["why"].as_str().unwrap().contains("has ended"));
     assert_eq!(rig.model_calls().len(), 2);
 }
 
@@ -824,7 +871,7 @@ fn a_later_turn_that_dies_keeps_the_answer_before_it() {
     );
     eventually("it takes input", || rig.model_calls().len() == 1);
     let steer = json!({"id": id, "text": "more HANG"});
-    eventually_ok(|| c.call("agent.steer", steer.clone()));
+    delivered(|| c.call("agent.steer", steer.clone()));
     rig.put("open", "");
     let run = c.wait(&id);
     assert_eq!(run["status"], "succeeded", "{run}");
@@ -853,34 +900,76 @@ fn a_cancel_from_another_process_reaches_a_waiting_follow_up() {
 }
 
 #[test]
-fn a_run_takes_only_so_many_instructions() {
+fn a_run_takes_only_so_many_instructions_each_once_and_from_its_session() {
     let rig = Rig::new();
     let mut c = rig.serve();
-    let id = c.run("FAKE=gate", json!({"provider": "claude"}));
-    eventually("it takes input", || rig.model_calls().len() == 1);
-    let mut tell = |n: usize| {
-        let params = json!({"id": id, "text": format!("more {n}")});
+    let id = c.run(
+        "FAKE=listen",
+        json!({"provider": "claude", "session": "s1"}),
+    );
+    c.until(|n| n["params"]["activity"] == "listening");
+    let steer = |c: &mut Client, key: &str, session: Option<&str>, text: &str| {
+        let params = json!({"id": id, "text": text, "key": key, "session": session});
         c.call("agent.steer", params)
     };
-    for n in 0..32 {
-        // A burst can outrun the pipe; then it is said to be unread.
-        eventually_ok(|| tell(n));
+    let tell = |c: &mut Client, key: &str| steer(c, key, Some("s1"), "more").unwrap();
+    for session in [Some("s2"), None] {
+        let other = steer(&mut c, "k", session, "more").unwrap();
+        assert_eq!(other["delivery"], "rejected");
+        assert!(other["why"].as_str().unwrap().contains("another session"));
     }
-    let error = tell(32).unwrap_err();
+    let long = steer(&mut c, &"k".repeat(129), Some("s1"), "more");
+    assert_eq!(long.unwrap_err()["data"]["kind"], "invalid_request");
+    let first = tell(&mut c, "k");
+    let again = tell(&mut c, "k");
+    assert_eq!(
+        (&first["delivery"], &first["duplicate"]),
+        (&json!("acknowledged"), &json!(false))
+    );
+    assert_eq!(
+        (&again["delivery"], &again["duplicate"]),
+        (&json!("acknowledged"), &json!(true))
+    );
+    for n in 1..32 {
+        assert_eq!(tell(&mut c, &format!("k{n}"))["delivery"], "acknowledged");
+    }
+    let over = tell(&mut c, "k32");
+    assert_eq!(over["delivery"], "rejected");
     assert!(
-        error["message"]
+        over["why"]
             .as_str()
             .unwrap()
             .contains("32 instructions already")
     );
+    let reused = steer(&mut c, "k", Some("s1"), "something else").unwrap();
+    assert_eq!(reused["delivery"], "rejected");
+    assert!(
+        reused["why"]
+            .as_str()
+            .unwrap()
+            .contains("another instruction with the key k")
+    );
+    // A retry after the run ended is still the first delivery, not a new one.
+    c.call("agent.cancel", json!({"id": id})).unwrap();
+    c.wait(&id);
+    let late = steer(&mut c, "k", Some("s1"), "more").unwrap();
+    assert_eq!(
+        (&late["delivery"], &late["duplicate"]),
+        (&json!("acknowledged"), &json!(true))
+    );
 }
 
-fn eventually_ok(mut try_it: impl FnMut() -> Result<Value, Value>) {
+/// Tries until the worker has read the earlier ones; a burst can outrun its pipe.
+fn delivered(mut try_it: impl FnMut() -> Result<Value, Value>) {
     for _ in 0..200 {
-        match try_it() {
-            Ok(_) => return,
-            Err(e) => assert!(e["message"].as_str().unwrap().contains("not read"), "{e}"),
+        let reply = try_it().unwrap();
+        if reply["delivery"] != "rejected" {
+            return;
         }
+        assert!(
+            reply["why"].as_str().unwrap().contains("not read"),
+            "{reply}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     panic!("never accepted");
@@ -893,24 +982,30 @@ fn an_instruction_is_refused_where_it_could_not_arrive_and_kept_for_a_fallback()
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex"}));
     c.until(|n| n["params"]["activity"] == "partial finding");
-    let error = c
+    let reply = c
         .call("agent.steer", json!({"id": id, "text": "x"}))
-        .unwrap_err();
-    let message = error["message"].as_str().unwrap();
+        .unwrap();
+    assert_eq!(reply["delivery"], "unsupported");
+    let message = reply["why"].as_str().unwrap();
     assert!(
         message.contains("codex, which takes no instruction"),
         "{message}"
     );
     assert!(message.contains("continue_run"), "{message}");
     c.call("agent.cancel", json!({"id": id})).unwrap();
+    // Nor does a follow-up wait for a provider that cannot resume.
+    let pi = json!({"provider": "pi", "model": "openai-codex/gpt-9-luna"});
+    let id = c.run("FAKE=hang", pi);
+    c.until(|n| n["params"]["id"] == *id && n["params"]["activity"] == "partial finding");
+    let follow = c.try_run("and?", json!({"continue_run": id}));
+    let follow = follow.unwrap_err()["message"].to_string();
+    assert!(follow.contains("pi, which takes no follow-up"), "{follow}");
+    c.call("agent.cancel", json!({"id": id})).unwrap();
 
     let id = c.run("FAKE=gatequota@claude", json!({}));
     eventually("claude is up", || rig.model_calls().len() == 2);
-    c.call(
-        "agent.steer",
-        json!({"id": id, "text": "look at b.txt too"}),
-    )
-    .unwrap();
+    let told = json!({"id": id, "text": "look at b.txt too"});
+    delivered(|| c.call("agent.steer", told.clone()));
     rig.put("open", "");
     let run = c.wait(&id);
     assert_eq!(
@@ -1077,6 +1172,8 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex", "mode": "write"}));
     eventually("worker is up", || rig.read("detached").ends_with('\n'));
+    // The partial work below is what the core had read when it died.
+    c.until(|n| n["params"]["activity"] == "partial finding");
     let copy = rig.home.join(".local/state/oms-v2/worktrees").join(&id);
     fs::write(copy.join("half.txt"), "half\n").unwrap();
     c.child.kill().unwrap();
@@ -1094,7 +1191,8 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
         .unwrap();
     assert_eq!(hello["recovered"], 1);
     let get = |c: &mut Client| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
-    assert_eq!(get(&mut c)["status"], "running");
+    // Its owner is gone, and it is not settled yet.
+    assert_eq!(get(&mut c)["status"], "orphaned");
     assert!(!alive(&rig.read("grandchild")));
     rig.put("collect", "");
     eventually("the change is kept", || {
@@ -1234,7 +1332,7 @@ fn sessions_share_their_places_and_a_dead_one_gives_them_back() {
     // Codex has one place, and another provider still finds one.
     let waiting = b.run("x", json!({"provider": "codex"}));
     eventually("b waits", || state(&waiting)["activity"].is_string());
-    assert_eq!(state(&waiting)["status"], "queued");
+    assert_eq!(state(&waiting)["status"], "waiting");
     let other = b.run("y FAKE=gate", json!({"provider": "claude"}));
     eventually("claude works", || rig.model_calls().len() == 2);
     // Now both places are taken, whoever asks.
@@ -1257,6 +1355,8 @@ fn another_process_can_see_and_cancel_a_run() {
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex"}));
     eventually("worker is up", || rig.read("detached").ends_with('\n'));
+    // Running from the worker's first word, which the core may read a moment later.
+    c.until(|n| n["params"]["status"] == "running");
     assert_eq!(rig.json(&["agents"])[0]["status"], "running");
     assert!(rig.cli(&["cancel", &id]).status.success());
     let run = c.wait(&id);

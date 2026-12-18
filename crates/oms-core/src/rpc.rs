@@ -165,6 +165,10 @@ struct Long {
 struct Steer {
     id: String,
     text: String,
+    /// The same key is delivered once.
+    key: Option<String>,
+    /// The caller's session; a run of another session is not told.
+    session: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -199,9 +203,14 @@ pub fn view(run: &RunRecord) -> Value {
 fn notification(notice: Notice) -> Value {
     let (method, params) = match notice {
         Notice::Started { run } => ("agent.started", json!({"run": view(&run)})),
-        Notice::Progress { id, activity } => {
-            ("agent.progress", json!({"id": id, "activity": activity}))
-        }
+        Notice::Progress {
+            id,
+            activity,
+            status,
+        } => (
+            "agent.progress",
+            json!({"id": id, "activity": activity, "status": status}),
+        ),
         Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
     };
     json!({"jsonrpc": "2.0", "method": method, "params": params})
@@ -439,7 +448,10 @@ impl Server {
             }
             "agent.steer" => {
                 let p: Steer = parse(params)?;
-                json!({"run": view(&manager.steer(&p.id, &p.text)?)})
+                let (key, session) = (p.key.as_deref(), p.session.as_deref());
+                let steered = manager.steer(&p.id, &p.text, key, session).await?;
+                json!({"run": view(&steered.run), "delivery": steered.delivery,
+                    "why": steered.why, "duplicate": steered.duplicate})
             }
             "agent.cancel" => {
                 let p: Id = parse(params)?;

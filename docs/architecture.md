@@ -82,11 +82,29 @@ tools and their rules grows.
    transport trouble, and only if no file changed. Billing is checked again
    before each one.
 
-A follow-up to a run that still works is queued and starts when that run
+A follow-up to a run that still works waits (`waiting`) and starts when that run
 succeeds; if it ends otherwise, so does the follow-up. A Claude worker can take
 an instruction at once, because its stdin stays open until its final event. One
 that arrives after the last answer gets a turn of its own, and the report keeps
 both answers.
+
+A run is `queued` for a place, `waiting` for the run it follows up or a place for
+its login, `starting` until its worker says something, then `running`, and ends
+`succeeded`, `failed`, `timed_out`, `cancelled` or `interrupted`. `orphaned` is a
+run whose owner is gone and that no core has settled yet; its worker may still
+run. `RunStatus::allows` is the one table of which state may follow which; an
+ended run stays ended. There is no paused state: no provider can pause.
+
+Each instruction (`agent.steer`) is kept on its run with how far it got:
+`queued` for a run that has not started, then `in_prompt` once its worker started
+with a prompt that carries it; `sent` to a worker's input; `acknowledged` once the
+worker says it took it in (Claude does so once it takes in a message with a
+`uuid`, which is not proof that the turn used it); `rejected` with what to do
+instead; or `unsupported` where the provider reads no instruction during a run.
+Nothing is reported as received on a write alone. The same `key` (at most 128
+bytes) is delivered once: asked again, also after the run ended, it answers with
+the first delivery and `duplicate`, and with another text under it, `rejected`.
+A run that has a `session` takes instructions only from that session.
 
 When a write run starts and ends, its route names files that another write run of
 the last day, not judged yet, or the user changed as well (`overlap: …`). That is
@@ -107,7 +125,7 @@ A core that was killed leaves records with its PID and start time. The next
 core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their
 worktree, and the record says where. `initialize` waits 2 s for this at most; until
-it is done such a run still counts as `running`.
+it is done such a run counts as `orphaned`.
 
 ## A background command
 
@@ -393,7 +411,7 @@ type `/reload` once they have finished.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `providers.list` | `refresh` | `providers` with login, billing, models, quota |
+| `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities` |
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons |
 | `agent.run` | `action`, `task`, `cwd`, options | `run`, `duplicate`; returns at once |
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
@@ -402,7 +420,7 @@ type `/reload` once they have finished.
 | `agent.result` | `id` | `run`, full `text` |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
-| `agent.steer` | `id`, `text` | `run`; refused where the CLI takes no instruction now |
+| `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell` | `run`; returns at once |
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
@@ -429,7 +447,8 @@ fails as `billing_blocked` without starting. The core keeps the time of the last
 withdrawal, so a request sent on an older yes that arrives after it never starts
 either. Runs already started go on.
 
-Notifications: `agent.started` (one per attempt), `agent.progress` and
+Notifications: `agent.started` (one per attempt), `agent.progress` (with the
+run's `status`) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
 core is only in the list). At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;

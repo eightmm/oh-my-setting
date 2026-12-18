@@ -90,11 +90,6 @@ pub fn events(row: &Value) -> Vec<Event> {
 
 pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     s.transport = "pi_native".into();
-    s.supports = Supports {
-        streaming: true,
-        read_only: true,
-        ..Supports::default()
-    };
     let only = p.login.account.pi_provider.as_deref();
     s.models_source = "pi get_available_models".into();
     let rows = catalog(p).await.unwrap_or_else(|e| {
