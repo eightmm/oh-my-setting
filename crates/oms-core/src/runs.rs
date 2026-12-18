@@ -1129,13 +1129,15 @@ impl Manager {
                     if let Some(Err(mut e)) = admitted {
                         if at + 1 == total || stay && e.kind == FailureKind::QuotaExhausted {
                             drop((_slots, permit));
-                            // A login the user can give helps sooner than a reset.
+                            // A login the user can give helps sooner than a reset; a
+                            // provider that was named stays named, so others do not count.
                             let login = plan
                                 .excluded
                                 .iter()
-                                .find(|x| x.reason.kind == FailureKind::AuthRequired);
+                                .find(|x| !stay && x.reason.kind == FailureKind::AuthRequired);
                             if let Some(login) = login {
                                 e.message.push_str(&format!("; {}", login.reason.message));
+                                e.kind = FailureKind::AuthRequired;
                                 return finish(snapshot(), RunStatus::Failed, Some(e));
                             }
                             return match self

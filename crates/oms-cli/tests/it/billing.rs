@@ -122,6 +122,28 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
         "{out:?}"
     );
     assert_eq!(rig.model_calls().len(), 5);
+    // Where OMS may switch, and another account is logged out, the login the user
+    // can give is the answer, not a reset to wait for.
+    rig.config("");
+    for name in ["agy", "kiro-cli", "pi"] {
+        rig.uninstall(name);
+    }
+    rig.put(
+        "claude.auth",
+        r#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#,
+    );
+    let hour = soon + 3600;
+    rig.put(
+        "codex.limits",
+        &limits(100, false).replace("4102444800", &hour.to_string()),
+    );
+    let out = rig.cli(&["run", "u"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && said.contains("auth_required") && !said.contains("waits"),
+        "{out:?}"
+    );
+    assert_eq!(rig.model_calls().len(), 5);
 }
 
 #[test]
@@ -174,7 +196,7 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         at.unwrap().as_secs()
     };
-    let soon = clock() + 7;
+    let soon = clock() + 10;
     rig.put("codex.limits", &limits(100, soon));
     rig.put("open", "");
     let parked = c.until(|n| n["params"]["id"] == next && !n["params"]["resume_at"].is_null());

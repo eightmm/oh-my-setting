@@ -1000,6 +1000,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	r.ctx.hasUI = true;
 	r.ctx.ui.confirm = async (title: string, text: string) => (asked.push(`${title}\n${text}`), yes);
 	await assert.rejects(r.tool("oms_goal", start), /The user did not approve the check command/);
+	await assert.rejects(r.tool("oms_goal", { ...start, check: "true\u001b[2J" }), /control characters, which cannot be shown as they are/);
 	yes = true;
 	const started = await userTurn(r, "fix it until a.txt says done", start);
 	assert.deepEqual(asked, Array(2).fill(`Run this command after every turn of the goal?\n${check}`));
@@ -1055,6 +1056,14 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await r.emit("agent_settled", { aborted: false });
 	await new Promise((resolve) => setTimeout(resolve, 100));
 	await assert.rejects(r.tool("oms_goal", { action: "status" }), /This session has no goal/);
+	// A limit that says when to try again pauses it, even when it names credits; a billing error ends it.
+	const never = { action: "set", objective: "never", check: "grep -q never a.txt" };
+	await userTurn(r, "until never", never);
+	await goalTurn(r, 1, { stopReason: "error", errorMessage: "Usage limit reached. Purchase more credits or try again in ~42 min." });
+	await until("the pause", () => r.notes.at(-1)?.startsWith("goal paused: Usage limit reached") === true);
+	await userTurn(r, "until never, again", never);
+	await goalTurn(r, 1, { stopReason: "error", errorMessage: "429 You exceeded your current quota, please check your plan and billing details." });
+	await until("the end", () => r.notes.at(-1)?.startsWith("Goal stopped: 429 You exceeded your current quota") === true);
 	// A check that hangs is cancelled when the user pauses the goal.
 	const hang = { action: "set", objective: "never", check: "touch ../began; sleep 2; touch ../ended" };
 	await userTurn(r, "wait for it", hang);
@@ -1134,6 +1143,13 @@ run("a CI goal reads the checks of the commit here and waits on them without a t
 	await goalTurn(r, 1);
 	await until("the end", () => r.messages.length === 2);
 	assert.match(r.messages[1]?.message.content, /^goal met: green CI \(CI passed\)\./);
+	// CI verifies a criterion only for a commit first seen on GitHub after the goal was set.
+	await new Promise((resolve) => setTimeout(resolve, 1100));
+	await r.tool("oms_goal", { action: "set", objective: "docs", criteria: ["the docs build"] });
+	const byCI = { action: "tick", item: 1, evidence: "the docs job", run: "ci" };
+	await assert.rejects(r.tool("oms_goal", byCI), /CI does not verify it: this commit was on GitHub before the goal was set; nothing was ticked/);
+	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "docs", "--allow-empty"], { cwd: r.repo });
+	assert.match(body(await r.tool("oms_goal", byCI)), /\[x\] 1\. the docs build \(verified: the docs job \(CI passed on \w+\)\)/);
 });
 
 /** One turn as Pi reports it: the prompt, each tool call before it runs, the end. */

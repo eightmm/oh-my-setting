@@ -289,9 +289,10 @@ only once that plan has reset; every other pause is the user's to end. The model
 neither clears a paused or stopped goal nor sets a new one over it (which would
 reset its limits), unless the user began this turn: a new message of theirs allows
 one such `set`. A check command runs after every turn outside the guards of a tool
-call, with the session's environment, so `set` shows it to the user first and the
-core takes it only as approved; where no question can be shown, as in print mode, a
-check command is refused and CI or criteria are left. The core keeps
+call, with the session's environment, so once the core would take the goal `set` shows
+the command, exactly as it runs, to the user, and the core takes it only as approved; a
+command with tabs or control characters, or one where no question can be shown, as in
+print mode, is refused, and CI or criteria are left. The core keeps
 one goal per Pi session (`goal.update`), so it survives
 `/reload`, and a handoff moves it to the new session. It holds the objective, the
 check (a command, or CI) or criteria, one of which it needs, when to give up, the
@@ -299,7 +300,8 @@ limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
 `agent.run` enforces for the session), the last 10 check results and the model's
 progress.
 A criterion ticked with a command of the same session (a background `bash`) that
-exited 0 after the start, or with `ci` while the commit's checks pass, is `verified`;
+exited 0 after the start, or with `ci` while the checks pass of a commit OMS first saw
+on GitHub after the start, is `verified`;
 a tick that names a command still running waits for it. Agents' answers and words
 alone count as claimed. Criteria alone meet the goal only when all are verified; one
 that is only claimed keeps it going to its limit, and the last message names it. With
@@ -330,8 +332,8 @@ model is asked once to report. A turn that ended in an error pauses the goal; fo
 usage or rate limit until Pi's "try again in" time, or else the reset of the one OMS
 account whose vendor matches Pi's model, if there is one, its reset is ahead and within
 24 h; never sooner than a minute, and longer for each limit in a row (1, 5, 15, 60
-minutes). An error of billing or credit ends the goal with that error, since waiting
-does not mend it. That turn counts, so a plan
+minutes). An error of billing or credit that does not say when to try again ends the
+goal with that error, since waiting does not mend it. That turn counts, so a plan
 that never resets as said cannot wake the goal forever; Pi's own retry that worked
 does not pause it. A timer resumes it while the session is open; a session that starts
 after that time says so, and the model may resume it when the user asks. An ended

@@ -252,7 +252,9 @@ pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>
     apply(manager, request, ci)
 }
 
-/// Whether the checks of the commit checked out where the goal works passed.
+/// Whether the checks of the commit checked out where the goal works passed, for a
+/// commit OMS first saw on GitHub after the goal was set: an older one shows nothing
+/// of the work toward it.
 async fn ci_passed(manager: &Manager, session: &str) -> std::result::Result<String, String> {
     let goal = get(manager, session)
         .ok()
@@ -265,6 +267,9 @@ async fn ci_passed(manager: &Manager, session: &str) -> std::result::Result<Stri
         .map_err(|e| e.to_string())?;
     let hosted = reading.value.ok_or("GitHub could not be read")?;
     match (hosted.pushed_at, hosted.checks.state) {
+        (Some(at), _) if at < goal.started_at => {
+            Err("this commit was on GitHub before the goal was set".into())
+        }
         (Some(_), github::CheckState::Passed) => Ok(hosted.commit.chars().take(12).collect()),
         (None, _) => Err("this commit is not on GitHub yet".into()),
         (_, state) => Err(format!("CI of this commit is {state:?}").to_lowercase()),
@@ -313,11 +318,6 @@ fn apply(
             if check.is_some() && ci {
                 return Err(Failure::invalid("give a check command or ci, not both"));
             }
-            if check.is_some() && !approved {
-                return Err(Failure::invalid(
-                    "a check command runs only once the user approved it",
-                ));
-            }
             let items = criteria.iter().take(20).map(|c| text("a criterion", c));
             let items = items
                 .map(|t| {
@@ -339,13 +339,21 @@ fn apply(
                 Some(_) => return Err(Failure::invalid("hours must be above 0, at most 168")),
                 None => None,
             };
+            let objective = text("objective", &objective)?;
+            let stop_when = stop_when.map(|s| text("stop_when", &s)).transpose()?;
+            // Last, so that a goal the user approved is not refused for another reason.
+            if check.is_some() && !approved {
+                return Err(Failure::invalid(
+                    "a check command runs only once the user approved it",
+                ));
+            }
             prune(manager);
             Some(Goal {
-                objective: text("objective", &objective)?,
+                objective,
                 check,
                 ci,
                 items,
-                stop_when: stop_when.map(|s| text("stop_when", &s)).transpose()?,
+                stop_when,
                 cwd,
                 state: State::Active,
                 reason: None,

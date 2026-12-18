@@ -146,8 +146,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		const minutes = Number(AGAIN.exec(failure ?? "")?.[1]);
 		const until = limit && minutes >= 0 ? Math.round(Date.now() / 1000 + minutes * 60) : undefined;
 		const main = context?.model ? `${context.model.provider}/${context.model.id}` : undefined;
-		halt();
 		const { goal: g } = await update({ op: "pause", reason, ...(limit ? { limit, ...(until ? { until } : {}), ...(main ? { main_provider: main } : {}) } : {}) });
+		halt();
 		arm();
 		if (g?.state === "paused") context?.ui.notify(`goal paused: ${g.reason}${g.until ? `; it goes on at ${format.clock(g.until)}` : ""}.`, "warning");
 		else if (g) context?.ui.notify(`Goal stopped: ${g.reason}.`, "warning");
@@ -172,7 +172,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	}
 	async function check(ctx: ExtensionContext, mine: number): Promise<void> {
 		const g = goal;
-		if (!g) return;
+		if (!g || judged === mine) return;
 		let met = false;
 		let said = "";
 		let checked: Run | undefined;
@@ -282,17 +282,22 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					throw new Error("A check command needs OMS's background bash, which is off here (another extension provides bash, or bash = false); give criteria, or check ci.");
 				}
 				const ci = check?.trim().toLowerCase() === "ci";
-				// It runs after every turn, outside the guards of a tool call: the user approves it as it is.
-				if (check && !ci) {
-					const nobody = "nothing was set; give criteria, or check ci";
-					if (!ctx.hasUI) throw new Error(`A check command needs the user's approval, and no question can be shown here: ${nobody}.`);
-					const ok = await ctx.ui.confirm("Run this command after every turn of the goal?", format.clean(check), { signal });
-					if (!ok) throw new Error(`The user did not approve the check command: ${nobody}. Do not ask for it again on your own.`);
-				}
-				const checked = ci ? { ci: true } : check ? { check, approved: true } : {};
+				const checked = ci ? { ci: true } : check ? { check } : {};
 				const limits = { ...(turns ? { turns } : {}), ...(hours ? { hours } : {}), ...(tokens ? { tokens } : {}), ...(workers ? { workers } : {}) };
 				const asked = { ...(criteria?.length ? { criteria } : {}), ...(stop_when ? { stop_when } : {}), ...(unlocked ? { replace: true } : {}) };
-				const { goal: g } = await update({ op: "start", cwd: ctx.cwd, objective, ...checked, ...asked, ...limits });
+				const start = (approved: boolean) => update({ op: "start", cwd: ctx.cwd, objective, ...checked, ...asked, ...limits, ...(approved ? { approved } : {}) });
+				// The core says first whether it would take this goal; a check command then waits for the user,
+				// since it runs after every turn outside the guards of a tool call.
+				const { goal: g } = await start(false).catch(async (error: Error) => {
+					if (!check || ci || !/once the user approved it/.test(error.message)) throw error;
+					const nobody = "nothing was set; give criteria, or check ci";
+					if (!ctx.hasUI) throw new Error(`A check command needs the user's approval, and no question can be shown here: ${nobody}.`);
+					if (format.clean(check) !== check) throw new Error(`The check command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
+					if (!(await ctx.ui.confirm("Run this command after every turn of the goal?", check, { signal }))) {
+						throw new Error(`The user did not approve the check command: ${nobody}. Do not ask for it again on your own.`);
+					}
+					return start(true);
+				});
 				unlocked = false;
 				if (g) ctx.ui.notify(`Goal set: ${describe(g)}. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it.`, "info");
 			} else if (action === "update") {
@@ -306,6 +311,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 				if (item === undefined || !evidence) throw new Error("Give item and the evidence: what shows that it is done.");
 				// A command that still runs is waited for; Escape ends the wait.
 				if (run && run !== "ci") {
+					signal?.throwIfAborted();
 					const ended = core.call("agent.wait", { id: run }).catch(() => undefined);
 					await new Promise<void>((done, fail) => {
 						void ended.then(() => done());
@@ -383,7 +389,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			try {
 				if (aborted) return await pause("the turn was stopped");
 				const why = failure && format.clean(failure).replace(/\s+/g, " ").slice(0, 200);
-				if (why && HARD.test(why)) {
+				// What says when to try again is a limit, whatever else it names.
+				if (why && HARD.test(why) && !AGAIN.test(why)) {
 					await update({ op: "stop", reason: why });
 					return ctx.ui.notify(`Goal stopped: ${why}.`, "warning");
 				}
