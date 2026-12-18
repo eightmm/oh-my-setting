@@ -228,7 +228,7 @@ export interface Work {
 		held: boolean;
 		/** Slurm's words, such as `RUNNING` or, for an array, `2 RUNNING, 1 PENDING`. */
 		state: string;
-		rows: { reason: string | null; gpus: number | null; output: string | null }[];
+		rows: { reason: string | null; gpus: number | null; gpu_type?: string | null; output: string | null }[];
 	} | null;
 }
 

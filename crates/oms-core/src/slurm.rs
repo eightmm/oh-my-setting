@@ -22,6 +22,10 @@ pub struct Job {
     pub cpus: u64,
     /// Of one task. None when the cluster does not count them.
     pub gpus: Option<u64>,
+    /// The kind Slurm names, as `a100`; none where it names none. Records written
+    /// before it was kept have none.
+    #[serde(default)]
+    pub gpu_type: Option<String>,
     pub memory: Option<String>,
     pub elapsed: String,
     /// Seconds; none for no limit.
@@ -212,6 +216,7 @@ pub fn queue(text: &str) -> Result<(Vec<Job>, usize), String> {
             nodes,
             cpus: cpus.parse().unwrap_or(0),
             gpus: gpus.or((!asked).then_some(0)),
+            gpu_type: gpu_type(&[tres, node, whole, each]),
             memory: counted(tres, "mem").map(plain),
             elapsed: plain(elapsed),
             limit: seconds(limit),
@@ -267,6 +272,7 @@ pub fn history(text: &str) -> Vec<Job> {
             nodes: nodes.parse().unwrap_or(0),
             cpus: cpus.parse().unwrap_or(0),
             gpus: counted(tres, "gres/gpu").and_then(|n| n.parse().ok()),
+            gpu_type: gpu_type(&[tres]),
             memory: counted(tres, "mem").map(plain),
             elapsed: plain(elapsed),
             limit: seconds(limit),
@@ -370,16 +376,16 @@ pub fn partitions(text: &str) -> Vec<String> {
     all.iter().map(line).collect()
 }
 
-/// A row of the user's own view: a job with the part of a heterogeneous job and the
-/// kind of GPU, where Slurm names them.
+/// A row of the user's own view: a job with the part of a heterogeneous job, where
+/// it is one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listed {
     pub job: Job,
     pub part: Option<String>,
-    pub gpu_type: Option<String>,
 }
 
-/// The first kind of GPU named, as in `gres/gpu:a100=2` or `gres:gpu:a100:2`.
+/// The first kind of GPU named, as in `gres/gpu:a100=2`, `gres/gpu:a100:1`,
+/// `gres:gpu:a100:2` or `gres/gpu:6000ada`. `gres/gpu=2` and `gres/gpu:2` name none.
 fn gpu_type(texts: &[&str]) -> Option<String> {
     let items = texts.iter().flat_map(|t| t.split(','));
     items
@@ -412,12 +418,7 @@ pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
             (Ok(raw), Ok(first)) if first != 0 && raw >= first => Some((raw - first).to_string()),
             _ => None,
         };
-        let gpu_type = gpu_type(&parts[9..13]);
-        all.push(Listed {
-            job,
-            part,
-            gpu_type,
-        });
+        all.push(Listed { job, part });
     }
     Ok((all, odd))
 }
@@ -439,15 +440,7 @@ pub fn accounted(text: &str) -> Vec<Listed> {
         let gpus = job.gpus.or((!parts[5].is_empty()).then_some(0));
         let job = Job { task, gpus, ..job };
         let key = (job.id.clone(), job.task.clone(), part.clone());
-        let gpu_type = gpu_type(&parts[5..6]);
-        all.insert(
-            key,
-            Listed {
-                job,
-                part,
-                gpu_type,
-            },
-        );
+        all.insert(key, Listed { job, part });
     }
     all.into_values().collect()
 }
@@ -580,6 +573,34 @@ mod tests {
         assert!(long.contains("time limit"), "{long}");
     }
 
+    /// As 23.11 and 24.11 write the GPUs given to a job; a bare count names no kind.
+    #[test]
+    fn the_kind_of_gpu_is_kept_where_slurm_names_it() {
+        let kinds = [
+            (
+                "cpu=8,mem=64G,node=1,billing=8,gres/gpu=4,gres/gpu:tesla=4",
+                Some("tesla"),
+            ),
+            ("gres/gpu:a100:1", Some("a100")),
+            ("cpu=2,gres/gpu:6000ada", Some("6000ada")),
+            ("cpu=2,mem=1G,node=1,gres/gpu=2", None),
+            ("gres/gpu:2", None),
+            ("cpu=2,mem=1G", None),
+        ];
+        for (tres, kind) in kinds {
+            assert_eq!(gpu_type(&[tres]).as_deref(), kind, "{tres}");
+        }
+        let row = "7~COMPLETED~gpu~1~8~cpu=8,gres/gpu=4,gres/gpu:tesla=4~00:10:00~01:00:00~1797000000~0:0~/w~x";
+        let job = &history(&row.replace('~', "\u{1f}"))[0];
+        assert_eq!(
+            (job.gpus, job.gpu_type.as_deref()),
+            (Some(4), Some("tesla"))
+        );
+        // A record kept before the kind was.
+        let old: Job = serde_json::from_str(r#"{"id":"7","task":null,"name":"x","state":"RUNNING","reason":null,"partition":"gpu","nodes":1,"cpus":1,"gpus":2,"memory":null,"elapsed":"0:01","limit":null,"submitted_at":null,"exit":null,"account":null,"directory":"/w","output":null}"#).unwrap();
+        assert_eq!((old.gpus, old.gpu_type), (Some(2), None));
+    }
+
     /// The user's own view: parts of a heterogeneous job, tasks of an array, kinds of GPU.
     #[test]
     fn every_row_of_the_user_is_told_apart() {
@@ -592,7 +613,7 @@ mod tests {
         assert_eq!(odd, 0);
         let parts: Vec<_> = all
             .iter()
-            .map(|l| (&*l.job.id, l.part.as_deref(), l.gpu_type.as_deref()))
+            .map(|l| (&*l.job.id, l.part.as_deref(), l.job.gpu_type.as_deref()))
             .collect();
         assert_eq!(
             parts,
@@ -634,7 +655,7 @@ mod tests {
                 ("42", None, None, Phase::Failed),
             ]
         );
-        assert_eq!(all[0].gpu_type.as_deref(), Some("a100"));
+        assert_eq!(all[0].job.gpu_type.as_deref(), Some("a100"));
         let counts: Vec<_> = all.iter().map(|l| l.job.gpus).collect();
         assert_eq!(counts, [Some(1), Some(0), Some(1), None, Some(0)]);
 

@@ -358,7 +358,7 @@ fn rows(name: &str, seen: &Seen, ours: &BTreeMap<(String, String), String>) -> V
             reason: job.reason.clone(),
             partition: job.partition.clone(),
             gpus: job.gpus,
-            gpu_type: l.gpu_type.clone(),
+            gpu_type: job.gpu_type.clone(),
             elapsed: job.elapsed.clone(),
             left: job
                 .limit

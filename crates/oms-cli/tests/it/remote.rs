@@ -595,6 +595,8 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     set(&rig, "101", 1, "RUNNING");
     eventually("it runs", || job()["state"] == "RUNNING");
     assert_eq!(job()["rows"][0]["gpus"], 1);
+    // The kind too, which a benchmark compares.
+    assert_eq!(job()["rows"][0]["gpu_type"], "a100");
     let mut server = rig.serve();
     let shown = json!({"cwd": rig.repo, "refresh": true});
     let shown = server.call("machines.status", shown).unwrap();
