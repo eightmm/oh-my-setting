@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, bench, cluster, digest, github, goal, machines, memory,
+    PROTOCOL_VERSION, VERSION, bench, blocking, cluster, digest, github, goal, machines, memory,
     process::Lines,
     remote,
     runs::{Manager, Notice, Report, Task},
@@ -900,13 +900,4 @@ fn error(code: i32, message: &str, data: Option<Value>) -> Value {
         body["data"] = data;
     }
     json!({"error": body})
-}
-
-/// Work that waits on files or locks, off the async workers.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?
 }

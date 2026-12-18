@@ -228,7 +228,7 @@ pub async fn together<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Out
     all.into_iter().filter_map(|(_, out)| out).collect()
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // State behind these locks is valid between statements, so a panic
     // elsewhere does not make it unusable.
     mutex.lock().unwrap_or_else(|e| e.into_inner())

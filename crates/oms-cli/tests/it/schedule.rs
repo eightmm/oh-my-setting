@@ -271,8 +271,10 @@ fn a_used_up_plan_holds_scheduled_work_until_its_reset_and_nothing_is_paid() {
         };
         eventually("the run starts", || run().is_some());
         let run = run().unwrap();
+        // At a reset ahead: this one, or what a shared reading of a moment ago says.
         eventually("it waits for the reset", || {
-            c.call("agent.get", json!({"id": run})).unwrap()["run"]["resume_at"] == json!(reset)
+            let at = c.call("agent.get", json!({"id": run})).unwrap()["run"]["resume_at"].as_u64();
+            at.is_some_and(|at| at > clock() && at <= reset)
         });
         (tick, run)
     };

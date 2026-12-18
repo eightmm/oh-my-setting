@@ -400,6 +400,18 @@ impl Store {
         self.root.join("cache")
     }
 
+    /// [`Store::lock`], waiting up to two seconds for another process to let go. It
+    /// blocks; `busy` says what that other process does.
+    pub(crate) fn hold(&self, name: &str, busy: &str) -> Result<fs::File> {
+        for _ in 0..100 {
+            if let Some(turn) = self.lock(name)? {
+                return Ok(turn);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(Failure::invalid(format!("another process {busy}")))
+    }
+
     pub(crate) fn lock(&self, name: &str) -> Result<Option<fs::File>> {
         let file = fs::OpenOptions::new()
             .write(true)

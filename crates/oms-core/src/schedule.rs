@@ -7,10 +7,10 @@
 //! `agent.run`'s own path, with its checks and never paid. What an event said
 //! is never part of that work.
 use crate::{
-    billing,
+    billing, blocking,
     github::{self, CheckState},
     process,
-    runs::{Manager, Notice},
+    runs::{Manager, Notice, lock},
     scrub,
     store::{Store, private_dir, write_atomic},
     types::{Action, Failure, FailureKind, ProcessId, Result, RunRecord, RunRequest, RunStatus},
@@ -24,7 +24,10 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time, Weekday};
+use time::{
+    Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset,
+    format_description::{parse_borrowed, parse_owned},
+};
 use tokio::sync::{Notify, mpsc};
 
 const SCHEMA: u32 = 1;
@@ -58,16 +61,9 @@ pub enum Day {
 }
 
 impl Day {
-    fn of(day: Weekday) -> Self {
-        match day {
-            Weekday::Monday => Self::Mon,
-            Weekday::Tuesday => Self::Tue,
-            Weekday::Wednesday => Self::Wed,
-            Weekday::Thursday => Self::Thu,
-            Weekday::Friday => Self::Fri,
-            Weekday::Saturday => Self::Sat,
-            Weekday::Sunday => Self::Sun,
-        }
+    fn of(day: time::Weekday) -> Self {
+        use Day::*;
+        [Mon, Tue, Wed, Thu, Fri, Sat, Sun][usize::from(day.number_days_from_monday())]
     }
 }
 
@@ -199,65 +195,37 @@ fn daily(at: &str, days: &[Day], t: i64, offset: Offset) -> Result<i64> {
 /// `YYYY-MM-DDTHH:MM[:SS]`, in local time or with `Z` or `±HH:MM`.
 pub fn moment(text: &str, offset: Offset) -> Result<i64> {
     let bad = || bad_time(text);
-    let t = text.trim();
-    let (day, rest) = t.split_at_checked(10).ok_or_else(bad)?;
-    let rest = rest.strip_prefix(['T', 't', ' ']).ok_or_else(bad)?;
-    let (hms, zone) = rest.split_at(rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len()));
-    let number = |s: &str| s.parse::<u32>().map_err(|_| bad());
-    let ymd: Vec<_> = day.split('-').map(number).collect::<Result<_>>()?;
-    let hms: Vec<_> = hms.split(':').map(number).collect::<Result<_>>()?;
-    let ([y, mo, d], [h, mi, rest @ ..]) = (&ymd[..], &hms[..]) else {
-        return Err(bad());
-    };
-    let s = match rest {
-        [] => 0,
-        [s] => *s,
-        _ => return Err(bad()),
-    };
-    let month = Month::try_from(*mo as u8).map_err(|_| bad())?;
-    let date = Date::from_calendar_date(*y as i32, month, *d as u8).map_err(|_| bad())?;
-    let time = Time::from_hms(*h as u8, *mi as u8, s as u8).map_err(|_| bad())?;
-    let wall = PrimitiveDateTime::new(date, time)
-        .assume_utc()
-        .unix_timestamp();
-    match zone {
-        "" => local(wall, offset),
-        "Z" | "z" => Ok(wall),
-        z => {
-            let sign = if z.starts_with('-') { -1 } else { 1 };
-            let digits = z[1..].replace(':', "");
-            let (zh, zm) = digits.split_at_checked(2).ok_or_else(bad)?;
-            let (zh, zm) = (number(zh)? as i64, number(zm)? as i64);
-            if digits.len() != 4 || zh > 23 || zm > 59 {
-                return Err(bad());
-            }
-            Ok(wall - sign * (zh * 3600 + zm * 60))
-        }
+    let t = text.trim().replacen([' ', 't'], "T", 1).replace('z', "Z");
+    let t = t
+        .strip_suffix('Z')
+        .map_or(t.clone(), |t| format!("{t}+00:00"));
+    let wall = "[year]-[month]-[day]T[hour]:[minute][optional [:[second]]]";
+    let zoned = format!("{wall}[offset_hour sign:mandatory]:[offset_minute]");
+    let form = |f: &str| parse_owned::<2>(f).map_err(|_| bad());
+    if let Ok(at) = OffsetDateTime::parse(&t, &form(&zoned)?) {
+        return Ok(at.unix_timestamp());
     }
+    let at = PrimitiveDateTime::parse(&t, &form(wall)?).map_err(|_| bad())?;
+    local(at.assume_utc().unix_timestamp(), offset)
 }
 
 /// Asks `date` rather than a time zone database of our own; GNU and BSD spell it apart.
 pub fn local_offset(t: i64) -> Result<i64> {
     let (at, plain) = (format!("@{t}"), t.to_string());
+    let form = parse_borrowed::<2>("[offset_hour sign:mandatory][offset_minute]");
+    let form = form.map_err(|e| Failure::invalid(e.to_string()))?;
     for args in [["-d", &at, "+%z"], ["-r", &plain, "+%z"]] {
         let out = Command::new("date")
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output();
-        let Some(out) = out.ok().filter(|o| o.status.success()) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let (sign, digits) = match text.trim().split_at_checked(1) {
-            Some(("-", digits)) => (-1, digits),
-            Some(("+", digits)) => (1, digits),
-            _ => continue,
-        };
-        if digits.len() == 4
-            && let (Ok(h), Ok(m)) = (digits[..2].parse::<i64>(), digits[2..].parse::<i64>())
-        {
-            return Ok(sign * (h * 3600 + m * 60));
+        let text = out.ok().filter(|o| o.status.success()).map(|o| o.stdout);
+        let text = String::from_utf8_lossy(&text.unwrap_or_default())
+            .trim()
+            .to_string();
+        if let Ok(offset) = UtcOffset::parse(&text, &form) {
+            return Ok(offset.whole_seconds().into());
         }
     }
     Err(Failure::invalid(
@@ -333,6 +301,21 @@ pub struct Fire {
     pub note: Option<String>,
 }
 
+impl Fire {
+    fn new(due: i64, at: i64, outcome: Outcome, note: Option<String>) -> Self {
+        let (late_secs, run, status) = (0, None, None);
+        Self {
+            due,
+            at,
+            late_secs,
+            outcome,
+            run,
+            status,
+            note,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schedule {
     pub schema: u32,
@@ -385,6 +368,12 @@ impl Schedule {
         self.pending
             .retain(|due| self.history.iter().any(|f| f.due == *due));
     }
+    fn advance(&mut self, now: i64, offset: Offset) {
+        match self.when.after(now, offset) {
+            Ok(next) => self.next_due = next,
+            Err(e) => self.end(State::Failed, e.message, now),
+        }
+    }
     fn open(&self) -> bool {
         self.history
             .iter()
@@ -424,15 +413,7 @@ pub fn load(store: &Store) -> Result<Vec<Schedule>> {
 
 /// Reads, changes and writes them while no other process does. It blocks.
 fn change<T>(store: &Store, work: impl FnOnce(&mut Vec<Schedule>) -> Result<T>) -> Result<T> {
-    let mut turn = None;
-    for _ in 0..250 {
-        turn = store.lock("schedules/lock")?;
-        if turn.is_some() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let _turn = turn.ok_or_else(|| Failure::invalid("another process holds the schedules"))?;
+    let _turn = store.hold("schedules/lock", "holds the schedules")?;
     let mut all = load(store)?;
     let before = all.clone();
     let done = work(&mut all)?;
@@ -858,15 +839,7 @@ fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
             _ if on == CiOn::Done => Some(now),
             _ => {
                 let note = Some("the checks passed, so there was nothing to do".into());
-                s.record(Fire {
-                    due: now,
-                    at: now,
-                    late_secs: 0,
-                    outcome: Outcome::NotNeeded,
-                    run: None,
-                    status: None,
-                    note,
-                });
+                s.record(Fire::new(now, now, Outcome::NotNeeded, note));
                 s.tell(now);
                 s.end(State::Done, "the checks passed", now);
                 None
@@ -905,32 +878,13 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
                 "{} still went on",
                 busy.run.as_deref().unwrap_or("the run before")
             ));
-            s.record(Fire {
-                due,
-                at: now,
-                late_secs: 0,
-                outcome: Outcome::Skipped,
-                run: None,
-                status: None,
-                note,
-            });
-            match s.when.after(now, seen.offset) {
-                Ok(next) => s.next_due = next,
-                Err(e) => s.end(State::Failed, e.message, now),
-            }
+            s.record(Fire::new(due, now, Outcome::Skipped, note));
+            s.advance(now, seen.offset);
             continue;
         }
         s.fires += 1;
-        let late_secs = if now - due > LATE { now - due } else { 0 };
-        let mut fire = Fire {
-            due,
-            at: now,
-            late_secs,
-            outcome: Outcome::Reminded,
-            run: None,
-            status: None,
-            note: None,
-        };
+        let mut fire = Fire::new(due, now, Outcome::Reminded, None);
+        fire.late_secs = if now - due > LATE { now - due } else { 0 };
         match &s.action {
             Do::Remind { .. } => s.tell(due),
             Do::Agent {
@@ -966,10 +920,7 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
             }
         }
         s.record(fire);
-        match s.when.after(now, seen.offset) {
-            Ok(next) => s.next_due = next,
-            Err(e) => s.end(State::Failed, e.message, now),
-        }
+        s.advance(now, seen.offset);
         if s.state == State::Active {
             if s.max_fires.is_some_and(|most| s.fires >= most) {
                 s.end(State::Done, "it fired as often as asked", now);
@@ -1029,14 +980,6 @@ fn next_look(all: &[Schedule], now: i64) -> u64 {
         .filter_map(|s| s.next_due)
         .min();
     soonest.map_or(PASS, |d| (d - now).clamp(1, PASS as i64) as u64)
-}
-
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?
 }
 
 /// The state of a commit's checks as all sessions share them, through `gh`.
@@ -1162,10 +1105,6 @@ pub struct Client {
     wake: Notify,
 }
 
-fn guard<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 #[derive(Serialize, Deserialize)]
 struct Open {
     owner: ProcessId,
@@ -1180,12 +1119,12 @@ impl Client {
             fs::canonicalize(cwd).map_or_else(|_| cwd.to_string(), |p| p.display().to_string());
         let place = Some((session.to_string(), cwd));
         // Asked by a session, the look comes now.
-        if *guard(&self.place) == place {
+        if *lock(&self.place) == place {
             self.wake.notify_one();
             return;
         }
-        *guard(&self.place) = place;
-        guard(&self.told).clear();
+        *lock(&self.place) = place;
+        lock(&self.told).clear();
         if let Some(owner) = process::identify(std::process::id() as i32) {
             let dir = store.schedules().join("open");
             let open = Open {
@@ -1253,11 +1192,11 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
         if agent_due(&all, now) && !armed(&store) {
             hand_over();
         }
-        let place = guard(&client.place).clone();
+        let place = lock(&client.place).clone();
         if let Some((session, cwd)) = place {
             let open = open_sessions(&store);
             for (schedule, fire, earlier) in fired(&all, &session, &cwd, &open) {
-                if guard(&client.told).insert((schedule.id.clone(), fire.due)) {
+                if lock(&client.told).insert((schedule.id.clone(), fire.due)) {
                     let schedule = Box::new(schedule);
                     let _ = tx
                         .send(Notice::Fired {
