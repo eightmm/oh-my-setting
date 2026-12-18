@@ -1257,18 +1257,15 @@ fn a_run_takes_only_so_many_instructions_each_once_and_from_its_session() {
 
 /// Tries until the worker has read the earlier ones; a burst can outrun its pipe.
 fn delivered(mut try_it: impl FnMut() -> Result<Value, Value>) {
-    for _ in 0..200 {
+    eventually("accepted", || {
         let reply = try_it().unwrap();
-        if reply["delivery"] != "rejected" {
-            return;
-        }
+        let rejected = reply["delivery"] == "rejected";
         assert!(
-            reply["why"].as_str().unwrap().contains("not read"),
+            !rejected || reply["why"].as_str().unwrap().contains("not read"),
             "{reply}"
         );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("never accepted");
+        !rejected
+    });
 }
 
 #[test]
