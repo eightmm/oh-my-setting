@@ -41,6 +41,7 @@ parameters, so that every provider's models can fill them in.
 | `oms_goal` | `set` a goal worked on over many turns, `update` its progress (or go on after its plan reset), `tick` a criterion, `clear`, `status` | on demand, and while a goal is set or paused |
 | `oms_machines` | `machines`, `clusters` (Slurm jobs, or where a job of `gpus` could go) | on demand, and gone without machines |
 | `oms_memory` | `remember`, `recall`, `forget`, `update` notes kept across sessions ([Memory](#memory)) | on demand |
+| `oms_team` | `independent` answers of several accounts, compared; a `batch` of parts that write in parallel; `result`, `cancel` of such a group ([Groups](#groups-of-runs)) | on demand |
 
 "On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
@@ -182,6 +183,55 @@ instead, and a success of an agent only with its result on disk; files that are
 there prove nothing else. Either way a `recovered` entry names
 what was found: the owner gone, the worker stopped or ended, the copy kept or
 discarded, and the end in the log or its absence.
+
+## Groups of runs
+
+One call of `oms_team` can start several runs that belong together; the core drives them and keeps
+the group in `state/groups/<id>/` (ids begin with `g`, the last `keep_runs` are kept).
+Each member is an ordinary run with `group` set, routed and billed as any other.
+
+**Independent answers** (`independent` with 2 to 5 `accounts`, `review` for a review)
+ask each named account the same question alone. Each is a named-provider run: an
+account that cannot run (logged out, at its limit, or paid) is reported
+as such and never replaced by another, and no model is chosen for all of them (agy's
+excluded models stay excluded, as for any named provider without a model). The same
+account twice runs twice. Once all have ended the core compares their reports by
+structure, never by counting: each answer's account, model and whether it is the
+same model as an earlier answer (the provider prefix aside) or of the caller's vendor;
+then, place by place (`path:line` of the findings), who named it and who did not, and
+where severities differ. Answers of one model are said to be one view, an answer
+that used no tool is said to rest on the question alone, and without findings at
+places it says that nothing structured can be compared. No further model call
+merges them; the caller weighs the evidence. A group runs no paid account: a
+request that brings `paid` or `standing` is refused whole, since a yes to pay is
+given for one run, so a paid account runs only alone. Cancelling one answer leaves
+the others to end and be told; only cancelling the group ends it `cancelled`.
+
+**A batch** (`batch` with `parts: [{task, scope, after}]`, 2 to 12 of them) writes
+the parts in parallel. The files are taken once, as for a write run, and every
+part's copy starts from them; a part with `after` (numbers of other parts) starts
+once those have succeeded, from their patches put on those files, and is `blocked`
+if one did not succeed or their patches do not fit. Ready parts are all started:
+how many work at once is decided by the same places, per-login limits and routing as
+any run, not by a fixed count. `scope` paths (from the caller's directory, inside
+the repository) go into the part's prompt; files changed outside them are named and
+keep the part out of the combined patch. A part that fails for a reason that says
+nothing about its task (transport, crash, malformed output, an interruption) and
+changed no file runs once more at once; a limit is not retried, since routing already
+tried the other accounts. At the end the core puts the patches of the parts that
+succeeded on the batch's files, in the order of their needs. A part that did not
+succeed, changed files outside its scope or builds on a part left out is left out by
+name, with why (`combined.omitted`); one that succeeded without changing a file is
+named too (`unchanged`). Parts that change the same file are named, and a patch that
+does not fit is a conflict with the parts it shares files with: then there is no
+combined patch. Otherwise the patch of the rest is there, never silently partial: the
+tool's text, `oms_changes` and the change's label all begin with what it holds and
+leaves out ("Parts 1, 3 of 3 (not 2: failed)"). `oms_changes` applies it under the
+group's id, all or nothing as any change; with conflicts it refuses and single parts
+can still be applied by their run ids. The core runs no tests on the combined patch;
+a `verify` run after applying it does. Cancel reaches every member. A group whose
+core ended while it ran is shown `interrupted`, its unfinished parts `interrupted`
+too, and the parts that finished still put together.
 
 ## A background command
 
@@ -729,6 +779,9 @@ type `/reload` once they have finished.
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
 | `agent.verdict` | `id`, `verdict` | `run` |
+| `agent.independent` | `request` (as `agent.run`, without `model`), `accounts` | `group`, its `runs`, `comparison` once it has ended; returns at once |
+| `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after` | as `agent.independent` |
+| `agent.group` | `id`, `wait`, `cancel` | as `agent.independent` |
 | `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
@@ -763,7 +816,7 @@ either. Runs already started go on.
 Notifications: `agent.started` (one per attempt), `agent.progress` (with the
 run's `status` and `seq`, and `resume_at` while it waits for a reset) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
-core is only in the list). At most 64 requests are open at once; more are
+core is only in the list), and `agent.group_finished` with what `agent.group` returns. At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;
 replies and results are not. `tests/fixtures/protocol.json` is the contract that
 Rust and TypeScript tests both check.

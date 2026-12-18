@@ -185,6 +185,19 @@ ignored) begin; mkdir -p config; echo made >config/settings
     git init -q taken && git -C taken config core.fsmonitor "$HOME/hook"
     mkdir -p taken/.git.left-out/full && echo x >taken/.git.left-out/full/x
     say "made it"; end "made it" ;;
+# Each PUT=path in the task gets a line of its own; flaky crashes the first time.
+put|flaky)
+    if [ "$mode" = flaky ] && [ ! -e "$HOME/crashed" ]; then : >"$HOME/crashed"; kill -SEGV $$; fi
+    begin
+    for at in $(printf '%s\n' "$task" | grep -o 'PUT=[A-Za-z0-9./_-]*'); do
+        at=${at#PUT=}; mkdir -p "$(dirname "$at")"
+        printf '%s\n' "$task" | cksum | cut -d' ' -f1 >"$at"
+    done
+    say "put"; end "put" ;;
+other)
+    begin
+    text='Risky.\n- [low] a.txt:1 wrong greeting\n- [high] b.txt:3 race'
+    say "$text"; end "$text" ;;
 editgate) begin; echo changed >a.txt; echo "$me" >>"$HOME/edited"; sleep 60; end "too late" ;;
 editquota) begin; echo changed >a.txt; fail "You have hit your usage limit." ;;
 overage)

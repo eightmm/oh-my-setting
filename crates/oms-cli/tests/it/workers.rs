@@ -147,6 +147,39 @@ fn every_method_and_notification_keeps_its_contract() {
             assert_eq!(reply["runs"].as_array().unwrap().len(), 1);
         }
     }
+    let ask = json!({"action": "ask", "task": "check", "cwd": cwd});
+    let write = json!({"action": "delegate", "task": "FAKE=put", "cwd": cwd});
+    let parts = json!([{"task": "PUT=p"}, {"task": "PUT=q"}]);
+    for (method, params) in [
+        (
+            "agent.independent",
+            json!({"request": ask, "accounts": ["codex", "claude"]}),
+        ),
+        ("agent.batch", json!({"request": write, "tasks": parts})),
+    ] {
+        let reply = c.call(method, params).unwrap();
+        assert_eq!(
+            keys(&reply),
+            names(&contract["methods"][method]),
+            "{method}"
+        );
+        assert_eq!(keys(&reply["group"]), names(&contract["group"]), "{method}");
+        let id = json!({"id": reply["group"]["id"], "wait": true});
+        let reply = c.call("agent.group", id).unwrap();
+        assert_eq!(keys(&reply), names(&contract["methods"]["agent.group"]));
+        let group = &reply["group"];
+        assert_eq!(keys(&group["parts"][0]), names(&contract["group_part"]));
+        if method == "agent.batch" {
+            assert_eq!(keys(&group["combined"]), names(&contract["group_combined"]));
+        } else {
+            let compared = &reply["comparison"];
+            assert_eq!(keys(compared), names(&contract["group_comparison"]));
+            assert_eq!(
+                keys(&compared["answers"][0]),
+                names(&contract["group_answer"])
+            );
+        }
+    }
     let hello = c
         .call("initialize", json!({"protocol_version": 5}))
         .unwrap();
@@ -1849,6 +1882,388 @@ fn a_model_of_another_vendor_is_flagged_and_fails_only_when_it_was_named() {
             &same["served_note"]
         ),
         (Some("succeeded"), &json!(false), &Value::Null)
+    );
+}
+
+pub fn group(c: &mut Client, method: &str, params: Value) -> Result<Value, Value> {
+    let id = c.call(method, params)?["group"]["id"].clone();
+    Ok(c.call("agent.group", json!({"id": id, "wait": true}))
+        .unwrap())
+}
+
+#[test]
+fn independent_answers_are_compared_by_place_and_labelled_by_model() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let ask = |task: &str| json!({"action": "ask", "task": task, "cwd": rig.repo});
+    let accounts = json!(["codex", "claude", "codex"]);
+    let params = json!({"request": ask("FAKE=other@claude is it right?"), "accounts": accounts});
+    let done = group(&mut c, "agent.independent", params).unwrap();
+    assert_eq!(done["group"]["status"], "done", "{done}");
+    let labels: Vec<_> = done["group"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| &p["label"])
+        .collect();
+    assert_eq!(labels, ["codex", "claude", "codex #2"]);
+    let compared = &done["comparison"];
+    assert_eq!(
+        compared["differences"],
+        json!([
+            "a.txt:1: severity differs, codex (high), claude (low), codex #2 (high)",
+            "b.txt:3: named by claude (high); not by codex, codex #2",
+            "gone.txt:9: named by codex (low), codex #2 (low); not by claude",
+        ])
+    );
+    assert_eq!(compared["answers"][2]["same_model_as"], "codex");
+    assert_eq!(compared["answers"][1]["same_model_as"], Value::Null);
+    let notes = compared["notes"].to_string();
+    assert!(
+        notes.contains("codex #2 and codex are the same model"),
+        "{notes}"
+    );
+    assert!(!notes.contains("majority") && !compared.to_string().contains("votes"));
+    let finished = c.until(|n| n["method"] == "agent.group_finished");
+    assert_eq!(finished["params"]["group"]["id"], done["group"]["id"]);
+    assert!(finished["params"]["group"].get("owner").is_none());
+    // Each account is asked as named: no other stands in, and no model is picked for all.
+    let refused = c.call(
+        "agent.independent",
+        json!({"request": ask("x"), "accounts": ["codex", "nobody"]}),
+    );
+    assert!(
+        refused.unwrap_err()["message"]
+            .to_string()
+            .contains("nobody")
+    );
+    let alone = c.call(
+        "agent.independent",
+        json!({"request": ask("x"), "accounts": ["codex"]}),
+    );
+    assert!(
+        alone.unwrap_err()["message"]
+            .to_string()
+            .contains("one is a plain ask")
+    );
+    let mut one = ask("x");
+    one["model"] = json!("gpt-9-astra");
+    let refused = c.call(
+        "agent.independent",
+        json!({"request": one, "accounts": ["codex", "pi"]}),
+    );
+    assert!(
+        refused.unwrap_err()["message"]
+            .to_string()
+            .contains("names accounts only")
+    );
+    let quota = json!({"request": ask("FAKE=quota@claude x"), "accounts": ["claude", "codex"]});
+    let done = group(&mut c, "agent.independent", quota).unwrap();
+    let runs = done["runs"].as_array().unwrap();
+    assert_eq!(
+        (kind(&runs[0]), &runs[0]["provider"]),
+        ("quota_exhausted", &json!("claude"))
+    );
+    assert_eq!(runs.len(), 2, "{done}");
+    assert!(
+        done["comparison"]["notes"]
+            .to_string()
+            .contains("Fewer than two answers")
+    );
+}
+
+#[test]
+fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let before = rig.git(&["status", "--porcelain"]);
+    let request = json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo});
+    let tasks = json!([
+        {"task": "PUT=x/one", "scope": ["x"]},
+        {"task": "FAKE=flaky PUT=y"},
+        {"task": "PUT=z PUT=x/one", "after": [1]},
+    ]);
+    let done = group(
+        &mut c,
+        "agent.batch",
+        json!({"request": request, "tasks": tasks}),
+    )
+    .unwrap();
+    let parts = done["group"]["parts"].as_array().unwrap();
+    let states: Vec<_> = parts.iter().map(|p| &p["state"]).collect();
+    assert_eq!(states, ["succeeded"; 3], "{done}");
+    // The crash said nothing about the part, so it ran again.
+    assert_eq!(parts[1]["runs"].as_array().unwrap().len(), 2);
+    let third = done["runs"][2]["task"].as_str().unwrap();
+    assert!(
+        third.contains("already has the changes of parts 1"),
+        "{third}"
+    );
+    let combined = &done["group"]["combined"];
+    assert_eq!(combined["parts"], json!(["1", "2", "3"]), "{combined}");
+    assert_eq!(combined["conflicts"], json!([]));
+    assert_eq!(
+        rig.git(&["status", "--porcelain"]),
+        before,
+        "nothing applied yet"
+    );
+    // Alone, the part that built on part 1 does not fit the files without part 1.
+    let third =
+        json!({"id": parts[2]["runs"][0], "forward": true, "dry_run": true, "cwd": rig.repo});
+    let tried = c.call("history.undo", third).unwrap();
+    assert!(tried["conflicts"].to_string().contains("x/one"), "{tried}");
+    let id = &done["group"]["id"];
+    let applied = c.call(
+        "history.undo",
+        json!({"id": id, "forward": true, "cwd": rig.repo}),
+    );
+    assert_eq!(applied.unwrap()["entry"]["of"], *id);
+    for name in ["x/one", "y", "z"] {
+        assert!(rig.repo.join(name).is_file(), "{name}");
+    }
+}
+
+#[test]
+fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_two_collide() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request = json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo});
+    let tasks = json!([
+        {"task": "PUT=a.txt one"},
+        {"task": "PUT=a.txt two"},
+        {"task": "PUT=b PUT=c", "scope": ["b"]},
+        {"task": "FAKE=crash@codex FAKE=crash@claude FAKE=crash@agy FAKE=crash@kiro FAKE=crash@pi", "after": [3]},
+        {"task": "PUT=d", "after": [4]},
+    ]);
+    let done = group(
+        &mut c,
+        "agent.batch",
+        json!({"request": request, "tasks": tasks}),
+    )
+    .unwrap();
+    let parts = done["group"]["parts"].as_array().unwrap();
+    assert_eq!(parts[2]["outside"], json!(["c"]));
+    assert_eq!(
+        (
+            &parts[4]["state"],
+            parts[4]["runs"].as_array().unwrap().len()
+        ),
+        (&json!("blocked"), 0)
+    );
+    let combined = &done["group"]["combined"];
+    assert_eq!(
+        combined["conflicts"],
+        json!(["part 2 does not fit with part 1 (a.txt)"])
+    );
+    let omitted: Vec<_> = combined["omitted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            format!(
+                "{}: {}",
+                o["part"].as_str().unwrap(),
+                o["why"].as_str().unwrap()
+            )
+        })
+        .collect();
+    assert_eq!(
+        omitted,
+        [
+            "3: changed files outside its scope",
+            "4: failed",
+            "5: blocked"
+        ]
+    );
+    assert_eq!(combined["patch"], Value::Null);
+    let id = &done["group"]["id"];
+    let refused = c.call(
+        "history.undo",
+        json!({"id": id, "forward": true, "cwd": rig.repo}),
+    );
+    let message = refused.unwrap_err()["message"].to_string();
+    assert!(
+        message.contains("do not fit together") && message.contains("run ids"),
+        "{message}"
+    );
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
+        "hello\n"
+    );
+    // A single part still goes in by its run.
+    let one = parts[0]["runs"][0].clone();
+    c.call(
+        "history.undo",
+        json!({"id": one, "forward": true, "cwd": rig.repo}),
+    )
+    .unwrap();
+    assert_ne!(
+        fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
+        "hello\n"
+    );
+    // Without a collision the rest goes in together, and the change says what it lacks.
+    let tasks = json!([
+        {"task": "PUT=e"},
+        {"task": "PUT=f PUT=g", "scope": ["f"]},
+        {"task": "FAKE=crash@codex FAKE=crash@claude FAKE=crash@agy FAKE=crash@kiro FAKE=crash@pi"},
+        {"task": "nothing to put"},
+    ]);
+    let done = group(
+        &mut c,
+        "agent.batch",
+        json!({"request": request, "tasks": tasks}),
+    )
+    .unwrap();
+    let combined = &done["group"]["combined"];
+    assert_eq!(
+        (
+            &combined["parts"],
+            &combined["unchanged"],
+            &combined["conflicts"]
+        ),
+        (&json!(["1"]), &json!(["4"]), &json!([])),
+        "{combined}"
+    );
+    assert!(combined["patch"].is_string(), "{combined}");
+    let id = &done["group"]["id"];
+    let applied = c
+        .call(
+            "history.undo",
+            json!({"id": id, "forward": true, "cwd": rig.repo}),
+        )
+        .unwrap();
+    assert_eq!(
+        applied["entry"]["label"].as_str().unwrap(),
+        "Parts 1 of 4 (not 2: changed files outside its scope; not 3: failed; \
+         no changes: 4): FAKE=put"
+    );
+    assert!(rig.repo.join("e").is_file());
+    assert!(!rig.repo.join("f").exists() && !rig.repo.join("g").exists());
+    for (tasks, why) in [
+        (json!([{"task": "a"}]), "2 to 12 parts"),
+        (
+            json!([{"task": "a", "after": [2]}, {"task": "b", "after": [1]}]),
+            "wait for each other",
+        ),
+        (
+            json!([{"task": "a", "scope": ["../out"]}, {"task": "b"}]),
+            "not a path in the repository",
+        ),
+    ] {
+        let request = json!({"action": "delegate", "task": "", "cwd": rig.repo});
+        let error = c
+            .call("agent.batch", json!({"request": request, "tasks": tasks}))
+            .unwrap_err();
+        assert!(error["message"].to_string().contains(why), "{error}");
+    }
+}
+
+#[test]
+fn a_cancelled_group_stops_every_run_and_one_left_by_its_core_says_so() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request = json!({"action": "delegate", "task": "FAKE=gate", "cwd": rig.repo});
+    let tasks = json!([{"task": "a"}, {"task": "b"}, {"task": "c", "after": [1]}]);
+    let started = c
+        .call("agent.batch", json!({"request": request, "tasks": tasks}))
+        .unwrap();
+    let id = started["group"]["id"].clone();
+    eventually("both started", || {
+        let now = c.call("agent.group", json!({"id": id})).unwrap();
+        now["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["status"] == "running")
+            .count()
+            == 2
+    });
+    c.call("agent.group", json!({"id": id, "cancel": true}))
+        .unwrap();
+    let done = c
+        .call("agent.group", json!({"id": id, "wait": true}))
+        .unwrap();
+    assert_eq!(done["group"]["status"], "cancelled");
+    let states: Vec<_> = done["group"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| &p["state"])
+        .collect();
+    assert_eq!(states, ["cancelled"; 3], "{done}");
+    assert_eq!(done["group"]["combined"], Value::Null);
+    // A group whose core ended is not shown as still at work.
+    let ask = json!({"action": "ask", "task": "FAKE=gate", "cwd": rig.repo});
+    let started = c
+        .call(
+            "agent.independent",
+            json!({"request": ask, "accounts": ["codex", "claude"]}),
+        )
+        .unwrap();
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let mut next = rig.serve();
+    let id = json!({"id": started["group"]["id"]});
+    let seen = next.call("agent.group", id).unwrap();
+    assert_eq!(seen["group"]["status"], "interrupted", "{seen}");
+    let states: Vec<_> = seen["group"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| &p["state"])
+        .collect();
+    assert_eq!(states, ["interrupted"; 2], "{seen}");
+    // What a batch finished before its core ended still goes in together.
+    let request = json!({"action": "delegate", "task": "", "cwd": rig.repo});
+    let tasks = json!([{"task": "FAKE=put PUT=e"}, {"task": "FAKE=gate"}]);
+    let started = next
+        .call("agent.batch", json!({"request": request, "tasks": tasks}))
+        .unwrap();
+    let id = json!({"id": started["group"]["id"]});
+    eventually("part 1 done and part 2 running", || {
+        let now = next.call("agent.group", id.clone()).unwrap();
+        let parts = &now["group"]["parts"];
+        parts[0]["state"] == "succeeded" && parts[1]["state"] == "running"
+    });
+    next.child.kill().unwrap();
+    next.child.wait().unwrap();
+    let mut last = rig.serve();
+    let seen = last.call("agent.group", id).unwrap();
+    let group = &seen["group"];
+    assert_eq!(
+        (&group["status"], &group["parts"][1]["state"]),
+        (&json!("interrupted"), &json!("interrupted")),
+        "{seen}"
+    );
+    assert_eq!(group["combined"]["parts"], json!(["1"]), "{seen}");
+    assert_eq!(group["combined"]["omitted"][0]["why"], "interrupted");
+    assert!(group["combined"]["patch"].is_string(), "{seen}");
+    // One answer stopped on its own leaves the group to end, and be told, as done.
+    let ask = json!({"action": "ask", "task": "FAKE=gate", "cwd": rig.repo});
+    let started = last
+        .call(
+            "agent.independent",
+            json!({"request": ask, "accounts": ["codex", "claude"]}),
+        )
+        .unwrap();
+    let first = started["runs"][0]["id"].as_str().unwrap().to_string();
+    last.until(|n| n["params"]["id"] == first.as_str() && n["params"]["status"] == "running");
+    last.call("agent.cancel", json!({"id": first})).unwrap();
+    last.wait(&first);
+    fs::write(rig.home.join("open"), "").unwrap();
+    let finished = last.until(|n| n["method"] == "agent.group_finished");
+    let group = &finished["params"]["group"];
+    assert_eq!(group["id"], started["group"]["id"]);
+    let states: Vec<_> = group["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        (&group["status"], states),
+        (&json!("done"), vec!["cancelled", "succeeded"]),
+        "{finished}"
     );
 }
 

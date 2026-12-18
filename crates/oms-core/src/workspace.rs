@@ -1027,17 +1027,105 @@ fn made(at: &Path) -> SystemTime {
     std::fs::metadata(at.join(".git")).map_or(UNIX_EPOCH, |meta| touched(&meta))
 }
 
-impl Checkout {
-    /// Commits the working files, tracked and untracked, to an unreferenced
-    /// object through a private index. The caller's index and refs stay as is.
-    pub async fn create(cwd: &Path, at: &Path) -> Result<Self> {
+/// Files of a repository to start copies from: an unreferenced commit, and the
+/// untracked paths it left out.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Base {
+    pub commit: String,
+    pub skipped: Vec<String>,
+}
+
+impl Base {
+    /// Commits the working files of the repository of `cwd`, tracked and
+    /// untracked, through the private `index`. The caller's index and refs stay as is.
+    pub async fn take(cwd: &Path, index: &Path) -> Result<(PathBuf, Self)> {
         let repo = root(cwd).await.ok_or_else(|| {
             Failure::invalid("write and verify runs need a git repository to isolate changes in")
         })?;
+        let snapshot = frozen(&repo, index).await;
+        let _ = std::fs::remove_file(index);
+        let (commit, skipped) = snapshot?;
+        Ok((repo, Self { commit, skipped }))
+    }
+
+    /// This base with `patches` put on it one after another, as far as each
+    /// fits, through the private `index`: the new base, and for each patch why it
+    /// did not fit. Writes what they change together to `out`, if anything.
+    pub async fn stack(
+        &self,
+        repo: &Path,
+        patches: &[&Path],
+        index: &Path,
+        out: &Path,
+    ) -> Result<(Self, Vec<Option<String>>)> {
+        let env = [("GIT_INDEX_FILE", index)];
+        let stacked = async {
+            git(repo, &["read-tree", &self.commit], &env).await?;
+            let mut misfits = Vec::new();
+            for patch in patches {
+                let patch = patch.display().to_string();
+                let apply = [
+                    "apply",
+                    "--cached",
+                    "--whitespace=nowarn",
+                    "--no-ignore-whitespace",
+                ];
+                let check = [&apply[..], &["--check", &patch]].concat();
+                misfits.push(match git(repo, &check, &env).await {
+                    Ok(_) => {
+                        git(repo, &[&apply[..], &[&patch]].concat(), &env).await?;
+                        None
+                    }
+                    Err(e) => Some(e.message),
+                });
+            }
+            let tree = git(repo, &["write-tree"], &env).await?;
+            Ok::<_, Failure>((tree.trim().to_string(), misfits))
+        };
+        let stacked = stacked.await;
+        let _ = std::fs::remove_file(index);
+        let (tree, misfits) = stacked?;
+        let before = self::tree(repo, &self.commit).await?;
+        if tree == before {
+            let _ = std::fs::remove_file(out);
+            return Ok((self.clone(), misfits));
+        }
+        let output = format!("--output={}", out.display());
+        let args = [
+            &["diff", "--binary", &output][..],
+            &PATCH[..],
+            &[&before, &tree],
+        ]
+        .concat();
+        git(repo, &args, &[]).await?;
+        let date = git(repo, &["log", "-1", "--format=%ct", &self.commit], &[]).await?;
+        let commit = commit_tree(repo, &tree, &self.commit, date.trim()).await?;
+        let skipped = self.skipped.clone();
+        Ok((Self { commit, skipped }, misfits))
+    }
+}
+
+impl Checkout {
+    /// Commits the working files, tracked and untracked, to an unreferenced
+    /// object through a private index. The caller's index and refs stay as is.
+    /// `from` starts the copy from those files instead, taken earlier.
+    pub async fn create(cwd: &Path, at: &Path, from: Option<&Base>) -> Result<Self> {
         let index = at.with_extension("index");
-        let snapshot = frozen(&repo, &index).await;
-        let _ = std::fs::remove_file(&index);
-        let (base, skipped) = snapshot?;
+        let (
+            repo,
+            Base {
+                commit: base,
+                skipped,
+            },
+        ) = match from {
+            None => Base::take(cwd, &index).await?,
+            Some(from) => {
+                let repo = root(cwd).await.ok_or_else(|| {
+                    Failure::invalid("write runs need a git repository to isolate changes in")
+                })?;
+                (repo, from.clone())
+            }
+        };
         let at_text = at.display().to_string();
         git(
             &repo,
@@ -1336,7 +1424,7 @@ mod tests {
             "git status --porcelain; git stash list; git for-each-ref",
         );
 
-        let copy = Checkout::create(&repo.join("sub"), &own(&tmp))
+        let copy = Checkout::create(&repo.join("sub"), &own(&tmp), None)
             .await
             .unwrap();
         assert!(copy.cwd.ends_with("sub"));
@@ -1502,7 +1590,7 @@ mod tests {
         );
         let big = std::fs::File::create(repo.join("big")).unwrap();
         big.set_len(MAX_FILE + 1).unwrap();
-        let mut copy = Checkout::create(&repo, &own(&tmp)).await.unwrap();
+        let mut copy = Checkout::create(&repo, &own(&tmp), None).await.unwrap();
         copy.skipped.sort();
         assert_eq!(copy.skipped, ["big", "nested/"]);
         for name in ["한글 *?.txt", "a\tb", "link"] {
@@ -1538,7 +1626,7 @@ mod tests {
             for f in big big2 big3 file kept edit.bat mode.bat run.bat seen.bat tree win win2 win3 win4; do
                 echo 1 > $f; done; git add .; git commit -qm i; git config filter.big.smudge false",
         );
-        let copy = Checkout::create(&repo, &own(&tmp)).await.unwrap();
+        let copy = Checkout::create(&repo, &own(&tmp), None).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         // Git converted these itself.
         let change = copy.change(&tmp.join("p")).await.unwrap();
@@ -1632,7 +1720,7 @@ mod tests {
                 git -C {name} -c user.name=t -c user.email=t@example.invalid commit -qm q"
             )
         };
-        let copy = Checkout::create(&repo, &own(&tmp)).await.unwrap();
+        let copy = Checkout::create(&repo, &own(&tmp), None).await.unwrap();
         for (script, files, left) in [
             (
                 "rm both; mkdir both; echo x > both/a".into(),
@@ -1675,7 +1763,9 @@ mod tests {
             &repo,
             &format!("{merge}; rm both; mkdir both; echo x > both/a"),
         );
-        let other = Checkout::create(&repo, &tmp.join("other")).await.unwrap();
+        let other = Checkout::create(&repo, &tmp.join("other"), None)
+            .await
+            .unwrap();
         assert!(other.path.join("both/a").exists());
         other.remove().await;
         copy.remove().await;
@@ -1687,7 +1777,7 @@ mod tests {
             at 'sub su\\b' 1; git commit -qm 4; git switch -qc left; at 'sub su\\b' 2; echo 4 > x; git add x
             git commit -qm 5; git switch -q ours; at sub 3; git update-index --force-remove 'su\\b'; git commit -qm 6",
         );
-        let copy = Checkout::create(&repo, &own(&tmp)).await.unwrap();
+        let copy = Checkout::create(&repo, &own(&tmp), None).await.unwrap();
         sh(
             &copy.path,
             "git merge left > /dev/null 2>&1 || true; git status --short | grep -q 'UU sub'",
