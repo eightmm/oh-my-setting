@@ -49,7 +49,7 @@ pub fn build() -> (&'static str, &'static str) {
     (words.next().unwrap_or(VERSION), revision)
 }
 /// Bumped only when an existing method or field changes meaning.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Seconds since the Unix epoch.
 pub fn now() -> i64 {

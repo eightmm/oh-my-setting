@@ -1,6 +1,6 @@
 // The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_VERSION = 3;
 
 export const RUN_STATUSES = [
 	"queued",
@@ -80,8 +80,8 @@ export interface Run {
 		before: { tree: string; omitted: number } | null;
 		after: { tree: string; omitted: number } | null;
 	};
-	/** What the caller added while it was queued or at work, and how far each got. */
-	instructions: { key: string; text: string; delivery: Delivery; at: number }[];
+	/** What the caller added while it was queued or at work, and how far each got; absent from a core of protocol 2. */
+	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
 }
 
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
@@ -122,8 +122,8 @@ export interface Provider {
 		observed_at: number;
 		source: string;
 	} | null;
-	/** What OMS can do with it, by capability: see `Support`. */
-	capabilities: Record<string, Support>;
+	/** What OMS can do with it, by capability: see `Support`. Absent from a core of protocol 2. */
+	capabilities?: Record<string, Support>;
 	notes: string[];
 	checked_at: number;
 }
@@ -338,7 +338,7 @@ export interface Methods {
 
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
-	| { method: "agent.progress"; params: { id: string; activity: string; status: RunStatus } }
+	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus } }
 	| { method: "agent.finished"; params: { run: Run } };
 
 export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);

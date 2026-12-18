@@ -446,7 +446,7 @@ pub enum Delivery {
     Queued,
     /// Written to the worker's input; it has not shown that it read it.
     Sent,
-    /// The worker said it received it.
+    /// The worker said it took it in for a turn; not that the turn used it.
     Acknowledged,
     /// This run cannot take it now; `why` says what to do instead.
     Rejected,

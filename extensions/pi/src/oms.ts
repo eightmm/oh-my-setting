@@ -171,7 +171,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (notice.method === "agent.progress") {
 			const { id, activity, status } = notice.params;
 			const run = live.get(id);
-			if (run) Object.assign(run, { activity, status });
+			if (run) Object.assign(run, { activity }, status && { status });
 			progress.get(id)?.(format.clean(activity));
 			// The hub has its own clock while something runs.
 			if (hud.shown) hud.paint();
@@ -242,12 +242,13 @@ export default function oms(pi: ExtensionAPI): void {
 		{ continue_run: id, task, provider, model, effort, profile, base, session }: Partial<RunRequest>,
 		key: string,
 	): Promise<string | undefined> {
-		if (!id || !task || !live.has(id) || provider || model || effort || profile || base) return undefined;
+		// A core of an older protocol does not know these fields; the run starts as a follow-up, or is refused.
+		if (stale || !id || !task || !live.has(id) || provider || model || effort || profile || base) return undefined;
 		const { run, delivery } = await core.call("agent.steer", { id, text: task, key, session });
 		return {
 			queued: `Queued for ${run.id}, which has not started: its prompt will carry it.`,
 			sent: `Sent to ${run.id}, which has not confirmed reading it yet. It reads it after its current step; whether it did shows in its result.`,
-			acknowledged: `${run.id} confirmed that it read this; its result should cover it.`,
+			acknowledged: `${run.id} acknowledged it: its CLI took it in for a turn. Whether the work used it shows in its result.`,
 		}[delivery as string];
 	}
 

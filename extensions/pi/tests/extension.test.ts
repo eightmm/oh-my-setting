@@ -233,7 +233,7 @@ run("a core of another revision is told once and goes on; one of another protoco
 	// A core built before cores said their commit.
 	told.length = 0;
 	const older = join(r.home, "older");
-	const hello = '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":2}}';
+	const hello = '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":3}}';
 	writeFileSync(older, `#!/bin/sh\nread -r _\necho '${hello}'\ncat >/dev/null\n`, { mode: 0o755 });
 	const before = new Core({ ...options, command: older, revision: "000000000000" });
 	assert.equal(await before.policy().then(() => before.revision), undefined);
@@ -684,7 +684,7 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	const claude = await start("FAKE=steer", "claude");
 	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
 	const told = await r.tool("oms_delegate", { ...ask, task: "and b.txt", continue_run: claude });
-	assert.match(body(told), new RegExp(`^${claude} confirmed that it read this`));
+	assert.match(body(told), new RegExp(`^${claude} acknowledged it: its CLI took it in`));
 	await until("one result", () => r.messages.length === 1);
 	assert.match(r.messages[0]?.message.content, /heard it/);
 	assert.match(readFileSync(join(r.home, "more.claude"), "utf8"), /and b\.txt/);

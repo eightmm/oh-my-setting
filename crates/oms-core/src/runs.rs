@@ -203,8 +203,12 @@ impl Manager {
         let (orphans, manager) = (self.store.orphans()?, self.clone());
         // All of them before the first is collected, which can take long.
         for run in &orphans {
-            let mut marked = run.clone();
-            if marked.enter(RunStatus::Orphaned) {
+            // Read again: its owner may have finished it before it died.
+            if let Ok(mut marked) = self.store.load(&run.id)
+                && marked.status.is_live()
+                && marked.status != RunStatus::Orphaned
+                && marked.enter(RunStatus::Orphaned)
+            {
                 let _ = self.store.save(&marked);
             }
             process::stop_orphan(run.child.as_ref(), &run.id);
@@ -1007,7 +1011,10 @@ impl Manager {
                 let run = snapshot();
                 let seen = match failure.as_ref().map(|f| f.kind) {
                     None if !mismatch => seen(&run, req.mode(), resume.is_some()),
-                    Some(FailureKind::Cancelled) => vec![Capability::Cancellation],
+                    // Only a worker that had begun was stopped by the cancel.
+                    Some(FailureKind::Cancelled) if run.provider_session.is_some() => {
+                        vec![Capability::Cancellation]
+                    }
                     _ => vec![],
                 };
                 for capability in seen {
@@ -2032,24 +2039,18 @@ fn withdrawn_text(account: &str) -> String {
     )
 }
 
-/// What a run that succeeded showed of its provider.
+/// What a run that succeeded showed of its provider. A receipt for an
+/// instruction does not show that the turn used it, so steering is not among them.
 fn seen(run: &RunRecord, mode: Mode, resumed: bool) -> Vec<Capability> {
-    let mut seen = vec![
-        Capability::Streaming,
-        match mode {
-            Mode::ReadOnly => Capability::ReadOnly,
-            Mode::Write => Capability::Write,
-        },
-    ];
+    let mut seen = vec![Capability::Streaming];
     let checks = [
+        (mode == Mode::ReadOnly, Capability::ReadOnly),
+        (
+            mode == Mode::Write && !run.changed_files.is_empty(),
+            Capability::Write,
+        ),
         (resumed, Capability::SessionResume),
         (run.usage.is_some(), Capability::UsageReporting),
-        (
-            run.instructions
-                .iter()
-                .any(|t| t.delivery == Delivery::Acknowledged),
-            Capability::LiveSteering,
-        ),
     ];
     seen.extend(checks.into_iter().filter(|(yes, _)| *yes).map(|(_, c)| c));
     seen

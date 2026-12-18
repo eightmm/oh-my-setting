@@ -56,7 +56,7 @@ pub fn command(job: &Job<'_>) -> Command {
 
 /// It reads one that arrives during a turn with the next tool result, and
 /// otherwise answers it in a turn of its own. It ends when its input does. A
-/// message with a `uuid` is confirmed as soon as it is read; see `events`.
+/// message with a `uuid` is acknowledged once taken in; see `events`.
 pub fn message(text: &str, uuid: Option<&str>) -> Vec<u8> {
     let mut row = json!({"type": "user", "message": {"role": "user", "content": text}});
     if let Some(uuid) = uuid {
@@ -93,7 +93,8 @@ pub fn events(row: &Value) -> Vec<Event> {
             }
             out
         }
-        // Claude 2.1.352 says so for a message it read, whatever the turn does.
+        // Claude 2.1.352 says so once it has taken the message in for a turn,
+        // also while that turn is still waiting for its API.
         "command_lifecycle" if text(row, "state") == "queued" => {
             vec![Event::Received(text(row, "command_uuid").into())]
         }

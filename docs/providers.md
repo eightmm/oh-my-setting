@@ -26,7 +26,8 @@ with it through its adapter, which can be less than its CLI offers. The table is
 with this provider), `experimental` (through an interface its CLI calls
 experimental), `unknown`, `unavailable` (the CLI or its login is missing, or a
 requirement on this machine is not met) or `verified`: supported and seen working
-in a run of the installed version. A new version starts over at `supported`.
+in a run of the installed version (live steering never is: a receipt does not
+show that the turn used it). A new version starts over at `supported`.
 `oms_status about=models` and `oms-v2 doctor` show them.
 
 **Kiro** is used only when you name it. Its
@@ -47,9 +48,10 @@ agy's stream input runs a turn per message, no more than a follow-up; its ACP
 server has no steering either. For Kiro it is unknown. For these the instruction
 is `unsupported`, and Pi's extension starts it as a follow-up that waits for the
 run, or it is refused for a write run, whose copy does not outlive it. Claude
-reports `command_lifecycle` `queued` for a message with a `uuid` as soon as it
-reads it (seen with 2.1.352 against an address that answers nothing, not with a
-live model); that is when an instruction counts as `acknowledged`.
+reports `command_lifecycle` `queued` for a message with a `uuid` once it has
+taken it in for a turn, even while that turn still waits for its API (seen with
+2.1.352); that is when an instruction counts as `acknowledged`, which does not
+say that the work used it. A live haiku run did use one.
 
 ## Billing
 

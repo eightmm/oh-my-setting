@@ -54,10 +54,11 @@ ended run stays ended. There is no paused state: no provider can pause.
 
 Each instruction (`agent.steer`) is kept on its run with how far it got:
 `queued` for a run that has not started, whose prompt then carries it; `sent` to
-a worker's input; `acknowledged` once the worker says it read it (Claude does at
-once for a message with a `uuid`); `rejected` with what to do instead; or
+a worker's input; `acknowledged` once the worker says it took it in (Claude does so
+once it takes in a message with a `uuid`, which is not proof that the turn used
+it); `rejected` with what to do instead; or
 `unsupported` where the provider reads no instruction during a run. Nothing is
-reported as read on a write alone. The same `key` is delivered once, and a
+reported as received on a write alone. The same `key` is delivered once, and a
 `session` that is not the run's own is refused.
 
 When a write run starts and ends, its route names files that another write run of
@@ -337,7 +338,7 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 2, since `agent.run` needs consent for paid accounts), which changes only when an existing
+and carries `protocol_version` (now 3, since a run has more states and `agent.steer` answers with a delivery instead of an error), which changes only when an existing
 field changes meaning.
 
 | Method | Parameters | Result |
