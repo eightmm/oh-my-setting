@@ -122,6 +122,8 @@ export class Core {
 	approval = (): Promise<number> => this.setting("approval", 0);
 
 	private async setting<K extends "policy" | "hud" | "notify" | "bash" | "approval">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
+		// A setting is no reason to start a core again once the session closed it.
+		if (this.closed) return unknown;
 		try {
 			this.connecting ??= this.connect();
 			return (await this.connecting)[key];
