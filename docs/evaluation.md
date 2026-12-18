@@ -147,9 +147,16 @@ itself, 1,339 characters or about 335 tokens, is declared only while a goal is s
 `oms_team` ([Groups](architecture.md#groups-of-runs)) then came as a deferred tool too:
 its name in that rule adds 65 characters, about 16 tokens (characters/4), to every
 request; loaded, its declaration adds 2,269 characters. The limit became 3,863, v2's
-3,798 plus these 65, with 3,862 used. Naming the run a `verify` checks with its `id`
-(`result, cancel, verify: the run`) added 5, so it is 3,868 with 3,867 used
-(`node tests/context.ts`: 4,221 characters, 1,055 tokens).
+3,798 plus these 65, with 3,862 used.
+Saying that `oms_memory` keeps what the user asks to keep (`keep what the user asks to;
+recall before asking again`) cost 7 characters, paid for by shorter wording of the
+`oms_changes` and `oms_handoff` rules and of `recap`: 3,861 under the same limit
+(`node tests/context.ts`: 4,215). The lines it adds to `oms_memory`'s own description
+(no note for one task's instruction; propose keeping a correction made twice), 111
+characters, are read only once `tool_search` loads it.
+Naming the run a `verify` checks with its `id` (`result, cancel, verify: the run`) added
+5, so the limit is 3,866 with 3,866 used (`node tests/context.ts`: 4,220 characters,
+1,055 tokens).
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
