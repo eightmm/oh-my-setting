@@ -7,7 +7,7 @@ import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionCont
 import { Type } from "typebox";
 import type { Look } from "./advisor.ts";
 import type { Core } from "./core.ts";
-import { clean, rough, who } from "./format.ts";
+import { clean, holds, rough, who } from "./format.ts";
 import type { Change, Changes, Methods, Run } from "./protocol.ts";
 
 /** Longer than this a look may not hold up the agent. */
@@ -21,6 +21,12 @@ const HARMLESS =
 	/^(read|grep|find|ls|tool_search|oms_(agents|status|changes|handoff|machines|goal)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
 
 export function changes(pi: ExtensionAPI, core: Core) {
+	/** For a batch, which parts its patch holds and which it leaves out: it is never silently partial. */
+	async function partial(id: string): Promise<string | undefined> {
+		if (!id.startsWith("g")) return undefined;
+		const { group } = await core.call("agent.group", { id });
+		return group.combined?.patch ? `${holds(group)} are in this patch.` : undefined;
+	}
 	/** The state before the part of the turn that is not recorded yet; null when there is no repository. */
 	let before: string | null | undefined;
 	/** The end of the last turn, for the advisor, which asks for the same. */
@@ -124,7 +130,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 		label: "OMS changes",
 		description:
 			"What earlier turns changed in files, and agents' patches; find them here, not in Git. No id: the list, newest first. id: its diff and whether undo fits. " +
-			"undo takes one change out and keeps later work (undo again redoes); apply puts a change or an agent's patch (r… id) in. All or nothing; commits and index stay. " +
+			"undo takes one change out and keeps later work (undo again redoes); apply puts a change or an agent's patch (r… id, g… for a batch) in. All or nothing; commits and index stay. " +
 			"Undo or apply only when the user asked; if the change meant is unclear or files may hold the user's own edits, show the diff and ask first.",
 		parameters: Type.Object({
 			id: Type.Optional(Type.String({ description: "From the list" })),
@@ -145,12 +151,13 @@ export function changes(pi: ExtensionAPI, core: Core) {
 				const session = ctx.sessionManager.getSessionId();
 				const forward = action === "apply";
 				const done = await core.call("history.undo", { ...which, session, forward });
-				return text(outcome(done, id, forward), done.entry ? (forward ? "applied" : "undone") : "unchanged", id, done.entry?.id);
+				return text([await partial(id), outcome(done, id, forward)].filter(Boolean).join("\n"), done.entry ? (forward ? "applied" : "undone") : "unchanged", id, done.entry?.id);
 			}
-			const forward = id.startsWith("r");
+			const forward = /^[rg]/.test(id);
 			const shown = await core.call("history.show", which);
 			const trial = shown.total ? await core.call("history.undo", { ...which, forward, dry_run: true }) : undefined;
-			return text([...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"), "shown", id);
+			const note = await partial(id);
+			return text([...(note ? [note] : []), ...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"), "shown", id);
 		},
 	});
 	pi.registerTool({ ...tool, exposure: "deferred" });
@@ -220,7 +227,7 @@ const patch = (run: Run) =>
 	clean(`${run.id} ${who(run)} "${run.task.replace(/\s+/g, " ").slice(0, 100)}": ${run.changed_files.length} files`);
 
 function about(of: Pick<Methods["history.show"][1], "files" | "total" | "left_out">, id: string): string[] {
-	const others = id.startsWith("r") ? [] : of.files.filter((file) => !file.by_tool);
+	const others = /^[rg]/.test(id) ? [] : of.files.filter((file) => !file.by_tool);
 	return [
 		`Files of ${id}: ${of.total ? names(of.files, of.total, MANY) : "none"}`,
 		...(others.length ? [`Changed by a command, or by the user meanwhile: ${names(others, others.length, MANY)}`] : []),

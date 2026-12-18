@@ -181,6 +181,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		let met = false;
 		let said = "";
 		let checked: Run | undefined;
+		let why = "";
 		if (g.check) {
 			show(g, "checking");
 			// A check that hangs ends by its limit, or with the goal's time.
@@ -193,6 +194,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			met = run.status === "succeeded";
 			said = `${g.check}: ${run.exit_code === null ? run.status : `exit ${run.exit_code}`}`;
 			if (!met && run.summary) checked = run;
+			why = likely(run);
 		} else if (g.ci) {
 			const { reading, again_secs } = await core.call("github.status", { cwd: ctx.cwd, refresh: true });
 			const hosted = reading?.value;
@@ -221,7 +223,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		const last = next.checks.at(-1)?.said;
 		if (what === "continue") {
 			const tail = checked ? `\n${format.quote(checked.summary, checked)}` : "";
-			say(`goal: ${last ? `not met yet (${last})` : "not met yet"}; ${toward(next)}${tail}`, true);
+			say(`goal: ${last ? `not met yet (${last})` : "not met yet"}; ${toward(next)}${why}${tail}`, true);
 		} else if (what === "met") {
 			say(`goal met: ${next.objective}${last ? ` (${last})` : ""}. Tell the user what was done and how it was verified.`, true);
 		} else if (what === "capped") {
@@ -229,7 +231,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			const only = claimed.length ? ` Only claimed, not verified: ${claimed.join("; ")}.` : "";
 			say(`goal stopped after ${next.reason}, not met${last ? ` (${last})` : ""}.${only} Tell the user in a few lines what was done and what is left, then stop.`, true);
 		} else if (what === "stopped") {
-			say(`goal stopped: ${next.reason}. Tell the user what was tried and what is left, then stop.`, true);
+			say(`goal stopped: ${next.reason}.${why} Tell the user what was tried and what is left, then stop.`, true);
 		}
 	}
 
@@ -446,4 +448,22 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			void judge(ctx, turn).catch((error: Error) => ctx.ui.notify(`goal: ${error.message}`, "warning"));
 		},
 	};
+}
+
+/** What to do about a failed check, by its cause; the code's own failures need no word. */
+const ADVICE: Record<string, string> = {
+	flaky: "Rerun the check before changing code.",
+	pre_existing: "Compare with that run's log before changing code for it.",
+	environment: "Fix the machine or tell the user.",
+	dependency: "Fix the machine or tell the user.",
+	network: "Fix the machine or tell the user.",
+	resources: "Fix the machine or tell the user.",
+};
+
+/** The cause the core recorded for a failed check job, said as a hint; nothing when it is unknown. */
+export function likely(run: Run): string {
+	const found = run.failure_cause;
+	if (!found || found.cause === "unknown") return "";
+	const advice = ADVICE[found.cause];
+	return ` Likely ${found.cause.replace("_", "-")}${found.evidence ? `: ${found.evidence}` : ""}.${advice ? ` ${advice}` : ""}`;
 }

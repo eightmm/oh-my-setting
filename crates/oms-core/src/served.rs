@@ -15,7 +15,7 @@ pub enum Served {
 
 /// `provider/` prefix, effort suffix (agy reports `slug-low`), `[1m]`-style tag
 /// and date stamp are no part of a model's identity.
-fn normalize(id: &str) -> String {
+pub(crate) fn normalize(id: &str) -> String {
     let id = id.to_ascii_lowercase();
     let id = id.rsplit('/').next().unwrap_or(&id);
     let id = id.split('[').next().unwrap_or(id).trim();

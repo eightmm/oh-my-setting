@@ -321,7 +321,8 @@ export const later = (machines: boolean): string =>
 	`tool_search finds oms_changes by "undo" (earlier turns' changes, agents' patches: look there, not in Git), ` +
 	`oms_goal by "persistent" (work until checked), ` +
 	`oms_handoff by "handoff" (go on in a new session/model; propose it when context is nearly full), ` +
-	`oms_memory by "memory" (keep what the user asks to; recall before asking again)${
+	`oms_memory by "memory" (keep what the user asks to; recall before asking again), ` +
+	`oms_team by "parallel" (several agents at once, for hard cases)${
 		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
 	}.`;
 

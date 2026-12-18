@@ -143,10 +143,15 @@ shorter wording of `oms_agents` (review, base, result, workers, verify, id, prov
 check_workspace), of `revoke_paid` and of the `oms_goal` and `oms_handoff` rules
 brought it to 3,797; the limit, 3,798, is v2's 3,780 plus this 18 (`node tests/context.ts`: 4,149). `oms_goal`
 itself, 1,339 characters or about 335 tokens, is declared only while a goal is set.
+
+`oms_team` ([Groups](architecture.md#groups-of-runs)) then came as a deferred tool too:
+its name in that rule adds 65 characters, about 16 tokens (characters/4), to every
+request; loaded, its declaration adds 2,269 characters. The limit became 3,863, v2's
+3,798 plus these 65, with 3,862 used.
 Saying that `oms_memory` keeps what the user asks to keep (`keep what the user asks to;
 recall before asking again`) cost 7 characters, paid for by shorter wording of the
-`oms_changes` and `oms_handoff` rules and of `recap`: 3,796 under the same limit
-(`node tests/context.ts`: 4,148). The lines it adds to `oms_memory`'s own description
+`oms_changes` and `oms_handoff` rules and of `recap`: 3,861 under the same limit
+(`node tests/context.ts`: 4,215). The lines it adds to `oms_memory`'s own description
 (no note for one task's instruction; propose keeping a correction made twice), 111
 characters, are read only once `tool_search` loads it.
 
