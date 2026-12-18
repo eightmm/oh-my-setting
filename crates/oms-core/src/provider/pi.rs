@@ -195,7 +195,8 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     .into_iter()
     .find(|b| has(*b)) else {
         s.auth = Auth::Required;
-        if s.notes.iter().all(|n| !n.starts_with("no login for")) {
+        let told = |n: &String| n.starts_with("no login for") || n.starts_with("Pi's Anthropic");
+        if !s.notes.iter().any(told) {
             s.notes.push("no login in Pi".into());
         }
         return;
