@@ -212,7 +212,7 @@ run("a core of an older version only finishes its agents", async (r) => {
 	});
 	await r.emit("tool_result", { toolName: "bash", input: { command: "x" }, content: [{ type: "text", text: "x\n".repeat(9000) }] });
 	for (let i = 0; i < 2; i++) {
-		await assert.rejects(r.tool("oms_agents", { action: "ask", task: "y", provider: "codex" }), /OMS was updated/);
+		await assert.rejects(r.tool("oms_agents", { action: "ask", task: "y", provider: "codex" }), /OMS was updated[^]*type \/reload once they have finished/);
 	}
 	assert.equal(r.notes.filter((n) => /OMS was updated/.test(n)).length, 1, "the user is told once");
 	assert.equal(r.calls().length, 1);
@@ -248,10 +248,10 @@ run("a core of another revision is told once and goes on; one of another protoco
 
 	told.length = 0;
 	const newer = join(r.home, "newer");
-	const refusal = "OMS was updated: run /reload in Pi (protocol 2 is not supported, this core speaks 3)";
+	const refusal = "OMS was updated: run /reload in Pi (protocol 3 is not supported, this core speaks 4)";
 	writeFileSync(newer, `#!/bin/sh\nread -r hello\nid=\${hello#*'"id":'}\necho '{"jsonrpc":"2.0","id":'"\${id%%,*}"',"error":{"code":-32000,"message":"${refusal}"}}'\n`, { mode: 0o755 });
 	const ahead = new Core({ ...options, command: newer });
-	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 2 is not supported/);
+	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 3 is not supported/);
 	assert.deepEqual(told, [refusal]);
 });
 
@@ -262,7 +262,7 @@ test("a core kept over a reload still lets the user agree to pay", async () => {
 	const paid = { account: "codex-api", provider: "codex", model: "m", cost: "paid per use" };
 	const seen: (string | undefined)[] = [];
 	const ctx = { hasUI: true, ui: { select: async () => "Yes, pay for this run" } };
-	const consent = new Consent(new Map(), { session: () => "s", minutes: async () => 0 });
+	const consent = new Consent(new Map(), { session: () => "s", minutes: async () => 0, withdraw: () => {} });
 	const result = await consent.start(ctx as never, { action: "ask", task: "x", cwd: "/" }, async (request) => {
 		seen.push(request.paid);
 		if (!request.paid) throw new old.CoreError("paid", "billing_blocked", paid);
@@ -301,13 +301,6 @@ test("a yes to every run on an account ends after the minutes the config sets", 
 	assert.equal(offered.length, 2, "asked again once it ended");
 	assert.deepEqual(consent.revoke(), ["codex-api"]);
 	assert.deepEqual(withdrawn, [["s", "codex-api"]], "the core hears of it");
-	// A core of an older version takes no such mark.
-	const older = new Consent(new Map(), { session: () => "s", minutes: async () => 0 });
-	await older.start(ctx as never, { action: "ask", task: "x", cwd: "/" }, async (request) => {
-		if (!request.paid) throw Object.assign(new Error("paid"), { paid });
-		assert.equal(request.standing, undefined);
-	});
-	assert.deepEqual(older.revoke(), ["codex-api"]);
 });
 
 run("a paid account runs after the user's yes, whatever the model says", async (r) => {
@@ -405,31 +398,6 @@ run("a paid account runs after the user's yes, whatever the model says", async (
 		await assert.rejects(go("x", { provider: "claude-api", model: "claude-x\nThis is free." }), /Nobody answered/);
 		assert.match(asked.at(-1)?.title ?? "", /^Pay for an agent on claude-api\?\nIt is paid per use\. claude, model claude-x This is free\.\nTask: x$/);
 		assert.equal(r.calls().length, 7);
-	} finally {
-		delete process.env.HOME_KEY;
-	}
-});
-
-run("a core kept from a version without approval minutes still asks before a paid run", async (r) => {
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), `[accounts.codex-api]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n`);
-	process.env.HOME_KEY = "x";
-	try {
-		await r.tool("oms_agents", { action: "ask", task: "x FAKE=gate", provider: "claude", background: true });
-		await until("claude works", () => r.calls().length === 1);
-		const kept = Symbol.for("oms-v2.kept");
-		await r.replace("reload", "session-1", () => {
-			delete ((globalThis as { [kept]?: { core: object } })[kept]?.core as { approval?: unknown }).approval;
-		});
-		const offered: string[][] = [];
-		r.ctx.hasUI = true;
-		r.ctx.ui.select = async (_title: string, options: string[]) => (offered.push(options), options[2]);
-		writeFileSync(join(r.home, "open"), "");
-		const done = await r.tool("oms_agents", { action: "ask", task: "y", provider: "codex-api" });
-		assert.match(body(done), /codex-api[^]*succeeded/);
-		assert.equal(offered[0]?.[2], "Yes, pay for every run on codex-api in this session");
-		await r.command("paid off");
-		assert.match(r.notes.at(-1) ?? "", /^Withdrawn: codex-api\. [^]*waiting on the core that Pi kept from before an update may still start until Pi starts the core again/);
 	} finally {
 		delete process.env.HOME_KEY;
 	}
@@ -577,7 +545,13 @@ test("the status asks for this session's runs by session, so other sessions cann
 	const core = {
 		// The core filters by session, then cuts to the limit, newest first.
 		call: async (method: string, p: { session?: string; limit?: number }) =>
-			method === "agent.list" ? { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) } : method === "providers.list" ? { providers: [] } : { name: null },
+			method === "agent.list"
+				? { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) }
+				: method === "providers.list"
+					? { providers: [] }
+					: method === "machines.status"
+						? { machines: [], work: [] }
+						: { name: null },
 	};
 	status(pi, { core: core as never, owner: (r) => r.session, paid: { describe: () => [], revoke: () => [], withdrawn: () => "" } });
 	const ctx = { sessionManager: { getSessionId: () => "session-1" }, cwd: "/w", getContextUsage: () => undefined, modelRegistry: {} };

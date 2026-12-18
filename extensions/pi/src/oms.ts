@@ -46,7 +46,7 @@ const KEPT = Symbol.for("oms-v2.kept");
 const CHOSEN = Symbol.for("oms-v2.chosen");
 const shelf = globalThis as {
 	[KEPT]?: Kept;
-	[CHOSEN]?: { advisor: Mode; hud?: HudMode; accounts?: Record<string, string>; approvals?: Map<string, Approval>; paid?: unknown };
+	[CHOSEN]?: { advisor: Mode; hud?: HudMode; accounts?: Record<string, string>; approvals?: Map<string, Approval> };
 };
 
 const ADVISOR: Record<Mode, string> = {
@@ -90,8 +90,6 @@ export default function oms(pi: ExtensionAPI): void {
 	const chosen = (shelf[CHOSEN] ??= { advisor: "off" });
 	/** The account to use instead of a provider's own login. */
 	const accounts = (chosen.accounts ??= {});
-	// What an older version kept counts for nothing: it would ask again.
-	delete chosen.paid;
 	const advisor = new Advisor();
 	advisor.set(chosen.advisor);
 
@@ -107,14 +105,12 @@ export default function oms(pi: ExtensionAPI): void {
 	};
 	const core = kept?.core ?? new Core(listener);
 	let told = false;
-	// An older core does not know that a paid run needs consent, nor jobs: it only finishes what it has.
+	// A core of another protocol, kept over /reload, only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
-	// A core kept over /reload can come from an older version, which knows neither.
-	const current = typeof core.approval === "function";
 	const consent = new Consent((chosen.approvals ??= new Map()), {
 		session: () => context?.sessionManager.getSessionId(),
-		minutes: async () => (current ? core.approval() : 0),
-		...(current ? { withdraw: (session: string, account: string) => void core.call("agent.withdraw", { session, account }).catch(() => {}) } : {}),
+		minutes: () => core.approval(),
+		withdraw: (session, account) => void core.call("agent.withdraw", { session, account }).catch(() => {}),
 	});
 	pi.on("input", (event) => {
 		if (event.source !== "extension") consent.heard();
@@ -203,7 +199,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	function fresh(): void {
 		if (!stale) return;
-		const why = "OMS was updated. What still works finishes on the old version; start new agents and background commands once it has ended and /reload.";
+		const why = "OMS was updated. Agents and background commands that still run finish on the old version; type /reload once they have finished, then start new ones.";
 		if (!told) context?.ui.notify(why, "warning");
 		told = true;
 		throw new Error(why);

@@ -142,9 +142,11 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 		core.call("agent.list", { session: here, limit: 200 }),
 		core.call("agent.list", { limit: 200 }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
-		// A core of an older version does not know this.
-		core.call("github.status", { cwd: ctx.cwd, refresh: true }).then(({ reading }) => hosted(reading), () => []),
-		core.call("machines.status", { cwd: ctx.cwd, refresh: true }).then(({ machines, work }) => elsewhere(machines, work)).catch(() => []),
+		core.call("github.status", { cwd: ctx.cwd, refresh: true }).then(({ reading }) => hosted(reading), (error: Error) => [`GitHub: ${orUnknown(error)}`]),
+		core.call("machines.status", { cwd: ctx.cwd, refresh: true }).then(
+			({ machines, work }) => elsewhere(machines, work),
+			(error: Error) => [`Other computers: ${orUnknown(error)}`],
+		),
 		core.call("providers.list", {}).then(
 			({ providers }) => providers.filter((p) => p.program).map((p) => `  ${plan(p)}`).join("\n") || "  no provider is installed",
 			(error: Error) => `  ${orUnknown(error)}`,
@@ -186,8 +188,7 @@ async function clusters(
 	const reply = gpus
 		? core.call("machines.fit", { gpus, gpu_type, hours, refresh: true })
 		: core.call("machines.jobs", { machine, failed, since_secs: since_hours && Math.round(since_hours * 3600), refresh: true });
-	// A core of an older version does not know these.
-	const { text } = await reply.catch((error: Error) => ({ text: orUnknown(error) }));
+	const { text } = await reply;
 	return text || "No machine has scheduler = \"slurm\" in the configuration.";
 }
 
