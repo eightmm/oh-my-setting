@@ -65,8 +65,27 @@ named. Data, environments and everything ignored stay where they are: use `$OMS_
 Submodules arrive empty and Git LFS files as pointers. The code goes over SSH to your machine only,
 never through a hosting service.
 
-Nothing there is ever deleted by itself, since your results may lie beside the code. Copies of
-a project are in `ROOT/.oms-v2/NAME-…/trees` and may be deleted by hand.
+Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
+not finished with, or that holds any file not in its commit, ignored ones too, is never given to
+another run. A copy of the same commit as it came is used again, and the code is sent only once;
+Git's objects are shared by all copies of a project, the files of each copy are not. Before a new
+copy is begun, OMS checks that the disk there has room for it.
+
+Nothing there is ever deleted by itself, since your results may lie beside the code:
+
+```bash
+oms-v2 storage [--machine lab] [--project P] [--size]   # each copy: commit, age, who used it, how that stands
+oms-v2 cleanup [--machine lab] [--project P] [--size]   # which copies may go, and why each other one stays
+oms-v2 cleanup --yes                                    # removes those, and says which it removed
+```
+
+A copy may go only if OMS made it, its files are exactly those of its commit, and every run that
+used it has ended and its output was read here (`on` or `attach` to its end). A run still running
+or waiting, one whose state nobody can tell, a run started from another computer, results,
+checkpoints, edits, whatever OMS did not make there, your own directories and a machine that
+cannot be reached are always kept. The machine checks all of it again when it removes a copy,
+under the lock that every start takes there, so a start and a removal never meet. Removing is
+Git's `worktree remove`; the commits stay in the repository there.
 
 **A broken connection is not a failure.** A command goes on there without the connection, and
 `on` and `attach` take up the output where it stopped. If nobody can tell how something stands, OMS says

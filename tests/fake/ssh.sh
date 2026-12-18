@@ -1,7 +1,8 @@
 #!/bin/sh
 # A stand-in for `ssh`: the "other machine" is the directory $HOME/far, with bash
 # and git of this one. far.fail holds what `ssh` would say when it gets nowhere;
-# far.cut, a number of bytes after which the connection breaks, once.
+# far.cut, a number of bytes after which the connection breaks, once. far.fail.HOST
+# holds it for that host only.
 printf 'ssh %s\n' "$*" | cut -c 1-400 >>"$HOME/ssh-calls"
 if [ -s "$HOME/far.fail" ]; then
 	cat "$HOME/far.fail" >&2
@@ -15,6 +16,10 @@ while [ $# -gt 0 ]; do
 	*) break ;;
 	esac
 done
+if [ -s "$HOME/far.fail.$1" ]; then
+	cat "$HOME/far.fail.$1" >&2
+	exit 255
+fi
 shift
 home=$HOME
 export HOME="$home/far" PATH="$home/far/bin:$PATH"

@@ -684,3 +684,268 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         "{look:?}"
     );
 }
+
+/// A program there that comes before the real one.
+fn tool(rig: &Rig, name: &str, text: &str) {
+    let path = format!("far/bin/{name}");
+    rig.put(&path, text);
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(rig.home.join(path), mode).unwrap();
+}
+fn id(o: &Output) -> String {
+    let text = err(o);
+    let id = text
+        .lines()
+        .find_map(|l| l.strip_prefix('[')?.split(' ').next());
+    id.unwrap().into()
+}
+fn copies(rig: &Rig, words: &[&str]) -> Vec<Value> {
+    let all = rig.json(&[words, &["--machine", "lab"]].concat());
+    all["machines"][0]["copies"].as_array().unwrap().clone()
+}
+/// The copy that a run used.
+fn used_by<'a>(copies: &'a [Value], id: &str) -> &'a Value {
+    let runs = |c: &&Value| c["runs"].as_array().unwrap().iter().any(|r| r["id"] == id);
+    copies
+        .iter()
+        .find(runs)
+        .unwrap_or_else(|| panic!("{id}: {copies:?}"))
+}
+fn there(copy: &Value) -> bool {
+    Path::new(copy["path"].as_str().unwrap()).exists()
+}
+
+#[test]
+fn only_copies_that_hold_nothing_of_value_go_and_only_when_asked() {
+    let rig = rig();
+    cluster(&rig);
+    let text = rig.read(".config/oms-v2/config.toml");
+    rig.config(&format!("{text}\n[machines.down]\nhost = \"down.invalid\""));
+    let timeout = "ssh: connect to host down.invalid port 22: Connection timed out";
+    rig.put("far.fail.down.invalid", timeout);
+    // Each on code of its own, so each in a copy of its own.
+    let code = |n: &str| fs::write(rig.repo.join("a.txt"), n).unwrap();
+    code("1\n");
+    let result = id(&rig.cli(&["on", "lab", "--", "mkdir out; echo 1 > out/r.json"]));
+    // This side went away, and the command ended later: nobody here read its output.
+    code("2\n");
+    let wait = |name: &str| format!("until [ -e ~/{name} ]; do sleep 0.1; done; echo {name}");
+    let mut left = rig.command();
+    left.args(["on", "lab", "--", &wait("go2")]);
+    let mut left = left.spawn().unwrap();
+    let live = || rig.json(&["machines"])["running"].clone();
+    eventually("it runs", || live()[0]["progress"]["state"] == "running");
+    let unread = live()[0]["id"].as_str().unwrap().to_string();
+    left.kill().unwrap();
+    left.wait().unwrap();
+    rig.put("far/go2", "");
+    code("3\n");
+    let mut runs = rig.command();
+    runs.args(["on", "lab", "--", &wait("go3")]);
+    runs.stdout(std::process::Stdio::piped());
+    let runs = runs.spawn().unwrap();
+    let running = |all: Value| {
+        let mut all = all.as_array().unwrap().clone();
+        all.retain(|r| r["id"] != unread.as_str() && r["slurm"].is_null());
+        all.first().and_then(|r| r["id"].as_str()).map(String::from)
+    };
+    eventually("it runs too", || running(live()).is_some());
+    let running = running(live()).unwrap();
+    code("4\n");
+    let job = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    assert!(job.status.success(), "{job:?}");
+    let job = rig.json(&["machines"])["running"].clone();
+    let job = job
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| !r["slurm"].is_null());
+    let job = job.unwrap()["id"].as_str().unwrap().to_string();
+    code("5\n");
+    let clean = id(&rig.cli(&["on", "lab", "--", "cat a.txt"]));
+    let all = copies(&rig, &["storage"]);
+    let place = Path::new(all[0]["path"].as_str().unwrap())
+        .parent()
+        .unwrap();
+    fs::create_dir_all(place.join("mine")).unwrap();
+    fs::write(place.join("mine/notes"), "mine").unwrap();
+
+    let seen = copies(&rig, &["storage", "--size"]);
+    assert_eq!(seen.len(), 6, "{seen:?}");
+    for (id, stage) in [
+        (&result, "read"),
+        (&unread, "unread"),
+        (&running, "running"),
+        (&job, "pending"),
+        (&clean, "read"),
+    ] {
+        let copy = used_by(&seen, id);
+        assert_eq!(copy["runs"][0]["stage"], stage, "{id}: {copy}");
+        assert!(copy["size_kb"].as_u64().is_some(), "{copy}");
+    }
+    assert_eq!(used_by(&seen, &result)["differs"], 1);
+    assert_eq!(used_by(&seen, &clean)["differs"], 0);
+    let shown = out(&rig.cli(&["storage", "--machine", "lab"]));
+    assert!(shown.contains("ended, output not read yet"), "{shown}");
+    assert!(shown.contains("not made by OMS"), "{shown}");
+    // A machine nobody reaches is no machine without copies.
+    let down = rig.json(&["storage", "--machine", "down"])["machines"][0].clone();
+    assert_eq!(
+        (&down["reached"], &down["copies"]),
+        (&json!(false), &json!([]))
+    );
+    assert!(
+        down["problem"].as_str().unwrap().contains("timed out"),
+        "{down}"
+    );
+    let said = out(&rig.cli(&["cleanup", "--machine", "down"]));
+    assert!(said.contains("down: not reached"), "{said}");
+
+    // Asked only, nothing goes.
+    let plan = copies(&rig, &["cleanup"]);
+    let keep = |id: &str| {
+        used_by(&plan, id)["keep"]
+            .as_str()
+            .unwrap_or("")
+            .to_string()
+    };
+    for (id, why) in [
+        (&result, "1 file differs from its commit"),
+        (&unread, "was not read yet"),
+        (&running, "runs there"),
+        (&job, "waits in the queue"),
+    ] {
+        assert!(keep(id).contains(why), "{id}: {}", keep(id));
+    }
+    assert_eq!(used_by(&plan, &clean)["keep"], Value::Null);
+    let mine = plan.iter().find(|c| c["made_by_oms"] == false).unwrap();
+    assert_eq!(mine["keep"], "OMS did not make it");
+    assert!(plan.iter().all(there));
+    assert!(out(&rig.cli(&["cleanup", "--machine", "lab"])).contains("1 copy may go"));
+
+    let gone = copies(&rig, &["cleanup", "--yes"]);
+    let removed: Vec<_> = gone.iter().filter(|c| c["removed"] == true).collect();
+    assert_eq!(removed, [used_by(&gone, &clean)]);
+    assert!(!there(removed[0]));
+    assert!(gone.iter().filter(|c| c["removed"] == false).all(there));
+    assert!(place.join("mine/notes").exists());
+    let result_file = Path::new(used_by(&gone, &result)["path"].as_str().unwrap());
+    assert!(result_file.join("out/r.json").exists());
+    // Once read, and once ended, they may go too.
+    let read = rig.cli(&["attach", &unread]);
+    // The login files of that cluster print a number first.
+    assert_eq!(out(&read), "101\ngo2\n", "{read:?}");
+    rig.put("far/go3", "");
+    let ran = runs.wait_with_output().unwrap();
+    assert!(out(&ran).ends_with("go3\n"), "{ran:?}");
+    let gone = copies(&rig, &["cleanup", "--yes"]);
+    let removed: Vec<_> = gone.iter().filter(|c| c["removed"] == true).collect();
+    assert_eq!(removed.len(), 2, "{gone:?}");
+    assert!(
+        [&unread, &running]
+            .iter()
+            .all(|id| !there(used_by(&gone, id)))
+    );
+    assert_eq!(gone.iter().filter(|c| there(c)).count(), 3);
+}
+
+#[test]
+fn a_start_and_a_cleanup_never_take_the_same_copy() {
+    let rig = rig();
+    let first = rig.cli(&["on", "lab", "--", "true"]);
+    assert!(first.status.success());
+    // The next start takes that copy and stops before its run says so.
+    tool(
+        &rig,
+        "mkdir",
+        "#!/bin/sh\ncase $* in */runs/*) [ ! -e ~/pause ] || { : >~/paused; until [ -e ~/go ]; do sleep 0.05; done; } ;; esac\nPATH=${PATH#*:} exec mkdir \"$@\"\n",
+    );
+    rig.put("far/pause", "");
+    let mut start = rig.command();
+    start.args(["on", "lab", "--", "git rev-parse HEAD; pwd -P"]);
+    start.stdout(std::process::Stdio::piped());
+    let start = start.spawn().unwrap();
+    eventually("the start holds its copy", || {
+        rig.home.join("far/paused").exists()
+    });
+    let mut cleanup = rig.command();
+    cleanup.args(["cleanup", "--yes", "--machine", "lab"]);
+    cleanup.stderr(std::process::Stdio::piped());
+    let mut cleanup = cleanup.spawn().unwrap();
+    let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let reader = {
+        let (said, from) = (said.clone(), cleanup.stderr.take().unwrap());
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(from).lines() {
+                *said.lock().unwrap() += &(line.unwrap() + "\n");
+            }
+        })
+    };
+    eventually("the cleanup waits", || {
+        said.lock().unwrap().contains("waits for a start")
+    });
+    rig.put("far/go", "");
+    let ran = start.wait_with_output().unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    assert!(cleanup.wait().unwrap().success());
+    reader.join().unwrap();
+    let lines: Vec<_> = out(&ran).lines().map(String::from).collect();
+    assert_eq!(lines[0], rig.git(&["rev-parse", "HEAD"]).trim());
+    let copy = copies(&rig, &["storage"]);
+    assert_eq!(copy.len(), 1);
+    assert_eq!(copy[0]["path"], lines[1]);
+    assert_eq!(copy[0]["runs"].as_array().unwrap().len(), 2);
+    let gone = copies(&rig, &["cleanup", "--yes"]);
+    assert!(gone[0]["removed"] == true && !there(&gone[0]), "{gone:?}");
+}
+
+#[test]
+fn a_full_disk_stops_a_start_before_it_leaves_anything_half_made() {
+    let rig = rig();
+    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    let trees = || {
+        let all = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+        let all = all.flat_map(|p| fs::read_dir(p.unwrap().path().join("trees")).unwrap());
+        let mut names: Vec<_> = all.map(|t| t.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let uses = || {
+        let all = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+        let all = all.flat_map(|p| fs::read_dir(p.unwrap().path().join("runs")).unwrap());
+        all.filter(|r| r.as_ref().unwrap().path().join("tree").exists())
+            .count()
+    };
+    let before = (trees(), uses());
+    fs::write(rig.repo.join("a.txt"), "new\n").unwrap();
+    let run = || rig.cli(&["on", "lab", "--", "echo ran >> ~/ran"]);
+    tool(
+        &rig,
+        "df",
+        "#!/bin/sh\nprintf 'Filesystem 1024-blocks Used Available Capacity Mounted on\\nfake 100 100 0 100%% /\\n'\n",
+    );
+    let full = run();
+    assert!(
+        !full.status.success() && err(&full).contains("the disk there is full"),
+        "{full:?}"
+    );
+    assert_eq!((trees(), uses()), before);
+    fs::remove_file(rig.home.join("far/bin/df")).unwrap();
+    // The disk fills up in the middle of a copy.
+    tool(
+        &rig,
+        "git",
+        "#!/bin/sh\ncase $* in *'worktree add'*) eval \"t=\\${$(($# - 1))}\"; mkdir -p \"$t\"; echo half >\"$t/half\"; echo 'fatal: No space left on device' >&2; exit 128 ;; esac\nPATH=${PATH#*:} exec git \"$@\"\n",
+    );
+    let broken = run();
+    assert!(
+        err(&broken).contains("No space left on device"),
+        "{broken:?}"
+    );
+    assert_eq!((trees(), uses()), before);
+    fs::remove_file(rig.home.join("far/bin/git")).unwrap();
+    assert_eq!(rig.read("far/ran"), "");
+    assert!(run().status.success());
+    assert_eq!((trees().len(), rig.read("far/ran")), (2, "ran\n".into()));
+}

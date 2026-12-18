@@ -1,0 +1,290 @@
+//! The copies of a project that runs leave on a machine, one or more per commit.
+//! Nothing deletes them by itself, since results may lie in them. `storage` shows
+//! them; `cleanup` names those that hold nothing of value and, only when asked,
+//! removes what the machine itself confirms at that moment, under the lock that
+//! every start takes there.
+use super::{Contact, Link, Progress, Record, place, records};
+use crate::{config::Config, machines, store::Store, types::Result};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub struct Asked<'a> {
+    pub machine: Option<&'a str>,
+    /// A repository's directory name.
+    pub project: Option<&'a str>,
+    /// Measure each copy, a minute at most per copy.
+    pub size: bool,
+    /// Remove what may go.
+    pub remove: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    Running,
+    Pending,
+    /// Ended, and its output reached the user here.
+    Read,
+    Unread,
+    Unknown,
+}
+
+/// A run that used a copy.
+#[derive(Clone, Debug, Serialize)]
+pub struct Use {
+    pub id: String,
+    pub stage: Stage,
+    /// When it was put there.
+    pub at: i64,
+    pub command: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Copy {
+    pub project: String,
+    pub path: String,
+    pub made_by_oms: bool,
+    pub commit: Option<String>,
+    pub created: Option<i64>,
+    pub last_used: Option<i64>,
+    /// Files that differ from the commit or are not in it, ignored ones too; none
+    /// when nobody could tell.
+    pub differs: Option<usize>,
+    pub size_kb: Option<u64>,
+    pub runs: Vec<Use>,
+    /// Why it stays; none when it may go.
+    pub keep: Option<String>,
+    pub removed: bool,
+    #[serde(skip)]
+    name: String,
+    #[serde(skip)]
+    place: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Place {
+    pub machine: String,
+    pub reached: bool,
+    /// Why nothing is known of it.
+    pub problem: Option<String>,
+    pub copies: Vec<Copy>,
+}
+
+/// One connection per machine; with `remove`, the machine decides again for every
+/// copy and removes only what still may go.
+pub async fn survey(
+    store: &Store,
+    cfg: &Config,
+    asked: &Asked<'_>,
+    note: &mut (dyn FnMut(&str) + Send),
+) -> Result<Vec<Place>> {
+    let names: Vec<String> = match asked.machine {
+        Some(name) => {
+            machines::known(cfg, name)?;
+            vec![name.into()]
+        }
+        None => cfg.machines.keys().cloned().collect(),
+    };
+    let want = asked.project.map(|p| {
+        let named = place(p, std::path::Path::new(""));
+        named[..named.len() - 9].to_string()
+    });
+    let mut all = Vec::new();
+    for name in names {
+        let machine = machines::known(cfg, &name)?;
+        let link = Link::new(store, &name, machine);
+        all.push(one(&link, store, want.as_deref(), asked, note).await);
+    }
+    Ok(all)
+}
+
+async fn one(
+    link: &Link<'_>,
+    store: &Store,
+    want: Option<&str>,
+    asked: &Asked<'_>,
+    note: &mut (dyn FnMut(&str) + Send),
+) -> Place {
+    let mine: BTreeMap<String, Record> = records(store)
+        .into_iter()
+        .filter(|r| r.machine == link.name)
+        .map(|r| (r.id.clone(), r))
+        .collect();
+    let read = |id: &str| store.remote().join(format!("{id}.read")).exists();
+    let done: Vec<&str> = mine
+        .values()
+        .filter(|r| local(r, read(&r.id)) == Stage::Read)
+        .map(|r| r.id.as_str())
+        .collect();
+    let done = done.join(" ");
+    let vars = [
+        ("DO", "storage"),
+        ("PROJECT", "-"),
+        ("ID", "-"),
+        ("WANT", want.unwrap_or_default()),
+        ("SIZE", if asked.size { "1" } else { "" }),
+        ("REMOVE", if asked.remove { "1" } else { "" }),
+        ("DONE", &done),
+    ];
+    let mut copies: Vec<Copy> = Vec::new();
+    let (mut removed, mut kept) = (BTreeSet::new(), BTreeMap::new());
+    let mut last = None;
+    let mut said = |line: &str| {
+        let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match what {
+            "copy" => copies.extend(copy(rest)),
+            "used" => {
+                let mut w = rest.split(' ');
+                let (p, n, id, there, at) = (w.next(), w.next(), w.next(), w.next(), w.next());
+                let (Some(p), Some(n), Some(id), Some(there)) = (p, n, id, there) else {
+                    return;
+                };
+                let Some(copy) = copies.iter_mut().rfind(|c| c.place == p && c.name == n) else {
+                    return;
+                };
+                let record = mine.get(id);
+                let at = at.and_then(|a| a.parse().ok()).unwrap_or(0);
+                copy.last_used = copy.last_used.max(Some(at));
+                copy.runs.push(Use {
+                    id: id.into(),
+                    stage: stage(record, there, read(id)),
+                    at,
+                    command: record.map(|r| r.command.clone()),
+                });
+            }
+            "removed" => {
+                removed.insert(rest.to_string());
+            }
+            "kept" => {
+                let mut w = rest.splitn(3, ' ');
+                let key = format!("{} {}", w.next().unwrap_or(""), w.next().unwrap_or(""));
+                kept.insert(key, w.next().unwrap_or("").to_string());
+            }
+            "end" | "no" => last = Some(line.to_string()),
+            "note" => note(rest),
+            _ => {}
+        }
+    };
+    let contact = link.contact(&vars, &[], &mut said, &mut |_| true).await;
+    let problem = match (contact, last) {
+        (Ok(Contact::Said), Some(last)) => last.strip_prefix("no ").map(String::from),
+        (Ok(Contact::Said), None) => Some("no clear answer".into()),
+        (Ok(Contact::Refused(_, why) | Contact::Broke(why, _)), _) => Some(why),
+        (Err(e), _) => Some(e.message),
+    };
+    // What became of a copy that was looked at before the connection broke is unknown.
+    let reached = problem.is_none();
+    for copy in &mut copies {
+        copy.keep = keep(copy);
+        let key = format!("{} {}", copy.place, copy.name);
+        if removed.contains(&key) {
+            copy.removed = true;
+        } else if let Some(why) = kept.get(&key).filter(|_| copy.keep.is_none()) {
+            copy.keep = Some(why.clone());
+        } else if asked.remove && copy.keep.is_none() {
+            copy.keep = Some("the machine did not confirm its removal".into());
+        }
+    }
+    Place {
+        machine: link.name.into(),
+        reached,
+        problem,
+        copies,
+    }
+}
+
+/// `place name own head made changed size path`, the path last as it may hold spaces.
+fn copy(rest: &str) -> Option<Copy> {
+    let mut w = rest.splitn(8, ' ');
+    let place = w.next()?.to_string();
+    let name = w.next()?.to_string();
+    let own = w.next()? == "1";
+    let head = w.next()?;
+    let made: i64 = w.next()?.parse().unwrap_or(0);
+    let differs = w.next()?.parse().ok();
+    let size_kb = w.next()?.parse().ok();
+    let path = w.next()?.to_string();
+    // The place is the project's name and a number for where it came from.
+    let project = match place.rsplit_once('-') {
+        Some((name, tag)) if tag.len() == 8 && tag.bytes().all(|b| b.is_ascii_hexdigit()) => name,
+        _ => &place,
+    };
+    let made = (made > 0).then_some(made);
+    Some(Copy {
+        project: project.into(),
+        path,
+        made_by_oms: own,
+        commit: (head != "-" && own).then(|| head.into()),
+        created: made,
+        last_used: made,
+        differs: differs.filter(|_| own),
+        size_kb,
+        runs: Vec::new(),
+        keep: None,
+        removed: false,
+        name,
+        place,
+    })
+}
+
+/// How a run stands as this side knows it.
+fn local(record: &Record, read: bool) -> Stage {
+    match record.progress {
+        Progress::Unknown => Stage::Unknown,
+        Progress::Running => match &record.slurm {
+            Some(s) if s.held || s.state.contains("PENDING") => Stage::Pending,
+            _ => Stage::Running,
+        },
+        // It never ran, so it has no output.
+        Progress::Never => Stage::Read,
+        Progress::Ended(_) | Progress::Lost if read => Stage::Read,
+        Progress::Ended(_) | Progress::Lost => Stage::Unread,
+    }
+}
+
+/// With what the machine says: a process it sees, or one it cannot settle.
+fn stage(record: Option<&Record>, there: &str, read: bool) -> Stage {
+    let ended = there.parse::<i32>().is_ok() || there == "gone";
+    let settled = ended || ["job", "refused"].contains(&there);
+    match record.map(|r| local(r, read)) {
+        _ if there == "run" => Stage::Running,
+        None => Stage::Unknown,
+        Some(Stage::Read) if !settled => Stage::Unknown,
+        // It ended there while nobody here followed it.
+        Some(Stage::Running | Stage::Unknown) if ended => Stage::Unread,
+        Some(stage) => stage,
+    }
+}
+
+/// The same rules as the machine's, which has the last word.
+fn keep(copy: &Copy) -> Option<String> {
+    if !copy.made_by_oms {
+        return Some("OMS did not make it".into());
+    }
+    let short = &copy.name[..copy.name.len().min(12)];
+    if !copy.commit.as_deref().is_some_and(|c| c.starts_with(short)) {
+        return Some("its checkout is at another commit".into());
+    }
+    match copy.differs {
+        None => return Some("nobody could tell whether its files differ from its commit".into()),
+        Some(0) => {}
+        Some(n) => {
+            let files = if n == 1 {
+                "file differs"
+            } else {
+                "files differ"
+            };
+            return Some(format!(
+                "{n} {files} from its commit or are new: results, checkpoints or edits"
+            ));
+        }
+    }
+    let run = copy.runs.iter().find(|u| u.stage != Stage::Read)?;
+    let id = &run.id;
+    Some(match run.stage {
+        Stage::Running => format!("{id} runs there"),
+        Stage::Pending => format!("{id} waits in the queue"),
+        Stage::Unread => format!("the output of {id} was not read yet: `oms-v2 attach {id}`"),
+        _ => format!("nobody here can tell how {id} stands"),
+    })
+}

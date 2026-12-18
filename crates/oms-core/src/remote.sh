@@ -27,6 +27,32 @@ clean() {
 		[ -z "$(git -C "$1" status --porcelain --untracked-files=no 2>&1)" ]
 }
 
+# A copy may take another run only as OMS made it: no file differs from the commit
+# or is new, also none that Git ignores, and every run that used it has ended.
+free() {
+	clean "$1" && [ -z "$(GIT_OPTIONAL_LOCKS=0 git -C "$1" status --porcelain --ignored 2>&1)" ] && ! busy "$1"
+}
+# The runs that name this copy, of every project: a run with --in may name one too.
+users() {
+	local phys
+	phys=$(cd "$1" 2>/dev/null && pwd -P) || phys=$1
+	grep -lFx -e "$1" -e "$phys" -- "$base"/*/runs/*/tree 2>/dev/null
+}
+busy() { ! users "$1" | while IFS= read -r one; do [ -e "${one%/tree}/exit" ] || exit 1; done; }
+# A full disk is said before a copy is begun, not in the middle of one.
+room() {
+	local need free
+	need=$(git -C "$1" ls-tree -r -l --full-tree "$COMMIT" 2>/dev/null | awk '$4 ~ /^[0-9]+$/ { n += $4 } END { print int(n / 1024) + 1 }')
+	free=$(df -Pk "$home/trees" 2>/dev/null | awk 'NR == 2 { print $4 }')
+	[[ ! $free =~ ^[0-9]+$ ]] || [ "${need:-0}" -le "$free" ] ||
+		no "the disk there is full: $home/trees has $((free >> 10)) MB free, and this commit needs $(((need >> 10) + 1)) MB; \`oms-v2 cleanup\` shows what may go"
+}
+# What a failed copy left: its directory was not there before.
+unmade() {
+	[ ! -e "$tree" ] || rm -rf -- "$tree"
+	git -C "$1" worktree prune 2>/dev/null
+}
+
 prepare() {
 	if [ -n "$IN" ]; then
 		tree=$(place "$IN")
@@ -57,14 +83,17 @@ prepare() {
 	fi
 	at=1
 	tree=$home/trees/${COMMIT:0:12}
-	while [ -e "$tree" ] && ! clean "$tree"; do
+	while [ -e "$tree" ] && ! free "$tree"; do
 		at=$((at + 1))
 		tree=$home/trees/${COMMIT:0:12}-$at
 	done
+	[ -e "$tree" ] || room "$repo"
 	# -f: whoever deleted a copy by hand did not tell Git.
 	[ -e "$tree" ] || words=$(GIT_LFS_SKIP_SMUDGE=1 git -C "$repo" worktree add -f -q --detach "$tree" "$COMMIT" 2>&1) ||
-		no "cannot make a working copy in $home/trees: $(printf '%s' "$words" | tail -n 3 | tr '\n' ' ')"
-	exec 9>&-
+		{
+			unmade "$repo"
+			no "cannot make a working copy in $home/trees: $(printf '%s' "$words" | tail -n 3 | tr '\n' ' ')"
+		}
 	rev=$COMMIT changed=0
 }
 
@@ -77,6 +106,8 @@ enter() {
 		printf '%s' "$tree" >"$run/tree" &&
 		printf '%s' "$rev $changed" >"$run/code" &&
 		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || no "cannot write to $run"
+	# Until here no cleanup can take the copy: its run says now that it uses it.
+	exec 9>&-
 	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || no "cannot enter $tree/$SUB"
 	export OMS_RUN=$ID
 	[ -z "$DATA" ] || export OMS_DATA=$(place "$DATA")
@@ -242,6 +273,64 @@ found() {
 	tree=$(cat "$run/tree" 2>/dev/null) || no "it is only just starting"
 }
 
+# How a run that used a copy stands: its exit code, or job, refused, run, gone,
+# elsewhere (on another computer of this cluster), or - while it starts.
+how() {
+	local run=$1
+	if [ -e "$run/exit" ]; then
+		cat "$run/exit"
+	elif [ -s "$run/slurm" ]; then
+		echo job
+	elif [ -s "$run/refused" ]; then
+		echo refused
+	elif [ ! -e "$run/pid" ]; then
+		echo -
+	elif elsewhere && ! anew; then
+		echo elsewhere
+	elif group && alive; then
+		echo run
+	else
+		echo gone
+	fi
+}
+# One copy of a project: what it is and who used it. With REMOVE it goes if nothing
+# speaks against it now: OMS made it, no file differs from its commit or is new, and
+# every run that used it has ended and was read on the workstation (DONE).
+copy() {
+	local t=$1 name=${1##*/} own=0 head=- changed=? size=- made=0 one state why= words phys
+	phys=$(cd "$t" 2>/dev/null && pwd -P) || phys=$t
+	if [ -d "$t" ] && [ ! -L "$t" ] && [[ $name =~ ^[0-9a-f]{12}(-[0-9]+)?$ ]] &&
+		printf '%s\n' "$listed" | grep -qFx -e "$t" -e "$phys"; then
+		own=1
+		head=$(git -C "$t" rev-parse HEAD 2>/dev/null) || head=-
+		made=$(stat -c %Y "$t/.git" 2>/dev/null) || made=0
+		# Ignored files too: results and checkpoints often are.
+		words=$(GIT_OPTIONAL_LOCKS=0 timeout 60 git -C "$t" status --porcelain --ignored 2>/dev/null) &&
+			changed=$(printf '%s' "$words" | grep -c '')
+		[ -z "$SIZE" ] || {
+			size=$(timeout 60 du -sk -- "$t" 2>/dev/null | cut -f1)
+			size=${size:-?}
+		}
+	fi
+	say copy "$place" "$name" "$own" "$head" "$made" "$changed" "$size" "$t"
+	[ $own = 1 ] || return 0
+	while IFS= read -r one; do
+		state=$(how "${one%/tree}")
+		say used "$place" "$name" "$(basename "${one%/tree}")" "$state" "$(stat -c %Y "$one" 2>/dev/null || echo 0)"
+		case $state in [0-9]* | job | refused | gone) ;; *) why=${why:-a run there has not ended} ;; esac
+		case " $DONE " in *" $(basename "${one%/tree}") "*) ;; *) why=${why:-a run there was not read on the workstation} ;; esac
+	done < <(users "$t")
+	[ -n "$REMOVE" ] || return 0
+	[ "${head:0:12}" = "${name:0:12}" ] || why="its checkout is at another commit"
+	[ "$changed" = 0 ] || why="files there differ from its commit or are new"
+	why=${why:-$nolock}
+	if [ -z "$why" ] && words=$(git -C "$home/repo.git" worktree remove "$t" 2>&1); then
+		say removed "$place" "$name"
+	else
+		say kept "$place" "$name" "${why:-git: $(printf '%s' "$words" | tail -n 1)}"
+	fi
+}
+
 # The login is over and this runs; what follows may take long.
 say hello
 case $DO in
@@ -387,6 +476,39 @@ get)
 	say files
 	tar -chf - -- "${kept[@]}"
 	say end $?
+	;;
+storage)
+	command -v git >/dev/null || no "git is not installed there"
+	# A removal that has begun ends as it should, also when nobody listens any more.
+	[ -z "$REMOVE" ] || finish
+	for home in "$base"/*/; do
+		home=${home%/} nolock=
+		place=${home##*/}
+		[ -d "$home/trees" ] || continue
+		[ -z "$WANT" ] || case $place in "$WANT"-????????) ;; *) continue ;; esac
+		if [ -n "$REMOVE" ]; then
+			# The lock of the starts: none takes a copy while this one looks and removes.
+			if ! command -v flock >/dev/null || ! exec 8>"$home/lock"; then
+				nolock="no lock can be taken there, so nothing is removed"
+			else
+				flock -n 8 2>/dev/null
+				case $? in
+				0) ;;
+				1)
+					say note "waits for a start of $place"
+					flock -w 60 8 2>/dev/null || nolock="a start held its lock for a minute"
+					;;
+				*) nolock="this file system has no locks, so nothing is removed" ;;
+				esac
+			fi
+		fi
+		listed=$(git -C "$home/repo.git" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+		for t in "$home"/trees/*; do
+			[ ! -e "$t" ] && [ ! -L "$t" ] || copy "$t"
+		done
+		exec 8>&-
+	done
+	say end 0
 	;;
 look)
 	mkdir -p "$base" 2>/dev/null && [ -w "$base" ] && room=$(df -Pk "$base" | awk 'NR == 2 { print $4 }')

@@ -29,6 +29,8 @@ use std::{
 };
 use tokio::{sync::watch, time::Instant};
 
+pub mod storage;
+
 const SCRIPT: &str = include_str!("remote.sh");
 /// Nothing may ask, forward, or join a connection that has other settings. `ssh`
 /// decides about host keys as the user has set it.
@@ -505,6 +507,7 @@ fn prune(store: &Store) {
 /// Drops the record. What runs there goes on, and nothing there is deleted.
 pub fn forget(store: &Store, id: &str) -> Result<()> {
     load(store, id)?;
+    let _ = std::fs::remove_file(store.remote().join(format!("{id}.read")));
     Ok(std::fs::remove_file(
         store.remote().join(format!("{id}.json")),
     )?)
@@ -954,6 +957,7 @@ async fn outlast(
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
     let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
+        seen(link.store, &record.id);
         return Ok(());
     };
     let vars = [
@@ -972,8 +976,16 @@ async fn outlast(
         on(Event::Output(b));
         true
     };
-    let _ = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await;
+    if let Ok(Contact::Said) = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await {
+        seen(link.store, &record.id);
+    }
     Ok(())
+}
+
+/// Its output, or the end of a job's, reached the user here: what it left there
+/// may go once its files are as they came.
+fn seen(store: &Store, id: &str) {
+    let _ = write_atomic(&store.remote().join(format!("{id}.read")), b"");
 }
 
 /// The record as it stands now: one look if it may still run.
@@ -1272,6 +1284,7 @@ async fn follow(
             }
             (Contact::Said, Some(Word::End(code))) => {
                 record.progress = Progress::Ended(code);
+                seen(link.store, &id);
                 return Ok(());
             }
             (Contact::Said, Some(Word::Job(job))) => {
@@ -1287,6 +1300,7 @@ async fn follow(
                     let hint = "see with squeue whether it is there before you submit it again";
                     return no(format!("sbatch gave no job number; {hint}"));
                 }
+                seen(link.store, &id);
                 return Ok(());
             }
             (Contact::Said, Some(Word::Never)) => {
