@@ -15,7 +15,10 @@ const OFFER = "oms-memory";
 const WAIT = 1500;
 const one = <T extends string>(values: readonly T[]) => Type.Optional(Type.Unsafe<T>({ type: "string", enum: values }));
 
-/** Whether any note was ever kept: the core's file, found as the core finds its state. Without one nothing is asked. */
+/**
+ * Whether any note was ever kept: the core's file, found by the rule of `Paths::from_env` in config.rs.
+ * Asking the core instead would start one in every session; without notes nothing is asked.
+ */
 function kept(): boolean {
 	const xdg = process.env.XDG_STATE_HOME;
 	const state = xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".local/state");
@@ -38,7 +41,7 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 			"Notes kept across sessions for the user, this computer or project (default). remember what the user asked to keep or agreed to; OMS asks the user " +
 			"before a correction, a preference, constraint or decision, or a note beyond this project. recall (text: words) before asking again. " +
 			"update id with text corrects it; update id alone marks it obsolete, when code or user now say otherwise (they win). forget deletes, once the user agrees. " +
-			"key: topic, e.g. package-manager. Credentials are refused.",
+			"key: topic, e.g. package-manager. Credentials are refused, as far as OMS can tell.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof ACTIONS)[number]>({ type: "string", enum: ACTIONS }),
 			text: Type.Optional(Type.String()),
@@ -47,39 +50,52 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 			kind: one(KINDS),
 			key: Type.Optional(Type.String()),
 		}),
-		async execute(_id, { action, text: words, id, scope: given, kind, key }, _signal, _onUpdate, ctx) {
-			const scope = given ?? (action === "remember" && !id ? "project" : undefined);
+		async execute(_id, { action, text: raw, id, scope: given, kind, key }, signal, _onUpdate, ctx) {
+			const words = raw === undefined ? undefined : format.clean(raw).trim();
 			const { cwd } = ctx;
 			if (action === "recall") {
 				const { text: notes } = await core.call("memory.recall", { cwd, ...(words ? { query: words } : {}), limit: 30 });
 				return text(notes ? quoted(FRAME, notes) : "No note fits.");
 			}
+			const find = async (id: string) => {
+				const { entries } = await core.call("memory.recall", { cwd, obsolete: true, limit: 1000 });
+				const note = entries.find((n) => n.id === id);
+				if (!note) throw new Error(`no note \`${id}\` here`);
+				return note;
+			};
+			// The dialog is where the user's yes comes from; without one nothing that needs it happens.
+			const yes = async (title: string, message: string) => {
+				if (!ctx.hasUI) throw new Error("This needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was changed.");
+				return ctx.ui.confirm(title, message, signal ? { signal } : undefined);
+			};
 			if (action === "update" && !id) throw new Error("update needs the id of a note.");
 			if (action === "remember" || (action === "update" && words)) {
 				if (!words || (action === "remember" && !id && !kind)) throw new Error("remember needs text and kind.");
-				// The model's word is no proof of the user's: what only the user decides, or what reaches
-				// beyond this project, is kept as theirs once they agree here. The rest is kept as inferred.
-				const ask = !!id || scope === "user" || scope === "machine" || RULES.has(kind ?? "");
-				if (ask && !ctx.hasUI) throw new Error("This note needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was saved.");
-				const what = `${words}\n(${[scope, kind?.replace("_", " "), key, id && `replaces ${id}`].filter(Boolean).join(", ")})`;
-				if (ask && !(await ctx.ui.confirm("Keep this note for later sessions?", what))) return text("The user said no; nothing was saved.");
+				if (words.length > 500) throw new Error("a note has 1 to 500 characters; keep longer text in a file of the project");
+				const old = id ? await find(id) : undefined;
+				const scope = given ?? old?.scope ?? "project";
+				const sort = kind ?? old?.kind;
+				// The model's word is no proof of the user's: what only the user decides, what reaches
+				// beyond this project, and every correction is kept as theirs once they agree here.
+				const ask = !!old || scope === "user" || scope === "machine" || RULES.has(sort ?? "");
+				const topic = key ?? old?.key;
+				const what = `${words}\n(${[scope, sort?.replace("_", " "), topic].filter(Boolean).join(", ")})${old ? `\ninstead of ${said(old)}` : ""}`;
+				if (ask && !(await yes("Keep this note for later sessions?", what))) return text("The user said no; nothing was saved.");
 				const source = ask ? "user_confirmed" : "inferred";
-				const keep = { ...(scope ? { scope } : {}), ...(kind ? { kind } : {}), ...(key ? { key } : {}) };
+				const keep = { ...(given ? { scope: given } : old ? {} : { scope }), ...(kind ? { kind } : {}), ...(key ? { key } : {}) };
 				const { entry, known } = await core.call("memory.save", { cwd, ...keep, source, content: words, ...(id ? { replace: id } : {}) });
 				if (!known) ctx.ui.notify(`OMS will remember ${said(entry)}. Ask to forget it, or remove it under memory in /oms.`, "info");
 				return text(known ? `Already kept as ${entry.id} (${entry.source.replace("_", " ")}).` : `Kept as ${entry.id} (${source.replace("_", " ")})${id ? `; ${id} is obsolete` : ""}.`);
 			}
 			if (!id) throw new Error(`${action} needs the id of a note.`);
-			// Only the user deletes: without a dialog the note becomes obsolete, and keeps its words.
-			const remove = action === "forget" && ctx.hasUI;
-			if (remove) {
-				const { entries } = await core.call("memory.recall", { cwd, obsolete: true, limit: 1000 });
-				const note = entries.find((n) => n.id === id);
-				if (!note) throw new Error(`no note \`${id}\` here`);
-				if (!(await ctx.ui.confirm("Delete this note?", said(note)))) return text("The user said no; nothing was deleted.");
-			}
+			// A guess may be set aside freely; the user's own notes change only with their yes.
+			const note = await find(id);
+			const theirs = note.source !== "inferred";
+			const remove = action === "forget" && (ctx.hasUI || theirs);
+			if (remove && !(await yes("Delete this note?", said(note)))) return text("The user said no; nothing was deleted.");
+			if (!remove && theirs && !(await yes("Mark this note obsolete?", said(note)))) return text("The user said no; nothing was changed.");
 			const { entry } = await core.call("memory.forget", { cwd, id, delete: remove });
-			ctx.ui.notify(`OMS ${remove ? "forgot" : "marked as obsolete"} ${said(entry)}.`, "info");
+			ctx.ui.notify(remove ? `OMS forgot ${said(entry)}.` : `OMS marked ${said(entry)} obsolete; its words stay under memory in /oms.`, "info");
 			const why = action === "forget" && !remove ? "; deleting needs the user's yes, which this mode cannot ask" : "";
 			return text(`${remove ? "Forgotten" : "Obsolete"}: ${entry.id}${why}.`);
 		},

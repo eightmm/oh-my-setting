@@ -352,24 +352,28 @@ note are kept only once the user says yes in Pi's dialog, and then as `user_conf
 without a dialog (print mode) they are refused. Other project notes are kept as `inferred`,
 and the core refuses `inferred` for the rest. The core also refuses, as a best effort, a note
 that looks like a credential: what `scrub::redact` would hide, a key's body without its BEGIN
-line, a long random value (24 or more characters with upper and lower case and digits),
-`Cookie:` headers and a user or token before the host of a web address.
+line, a long random value (24 or more characters with upper and lower case and digits), a
+value of 24 or more letters and digits after `NAME=` or `NAME:`, `Cookie:` headers and a user
+or token before the host of a web address. The dialog shows the note as it will be kept,
+without control characters, with the note a correction replaces.
 
 The same words, kind and key again only confirm the note (a yes makes an inferred one the
 user's). Two active notes of one `key` and scope that say different things are a conflict:
 the second is refused with the first, so that the model asks the user, then corrects one with
 `update` and its id, which makes the old note obsolete and keeps its scope, kind and key
 unless given. `update` with an id alone marks a note obsolete, when the code or the user now
-say otherwise; its words stay. `forget` deletes once the user agrees in a dialog; without one
-it marks the note obsolete. Each project keeps at most 300 notes, the user 200 and each
-machine 100: obsolete ones go first, then the oldest inferred ones. Each new note is shown
-to the user with how to take it back; the Agent Hub lists them under `memory`, where `o`
+say otherwise; its words stay. `forget` deletes once the user agrees in a dialog. An inferred
+note is set aside without asking (`forget` without a dialog marks it obsolete); the user's own
+notes are made obsolete or deleted only with their yes. Each project keeps at most 300 notes, the user 200 and each
+machine 100: obsolete ones go first, then the oldest inferred ones. In Pi's interactive and
+RPC modes each new note is shown to the user with how to take it back; the Agent Hub lists them under `memory`, where `o`
 marks one obsolete and `x` deletes it after `y`. Repository files such as `AGENTS.md` are
 never written.
 
 The file is rewritten whole under a lock, through a temporary file, a rename and a sync of
 the directory. A line it cannot read (cut short, not UTF-8, or of a newer version) is kept as
-it is; a file it cannot read at all is never overwritten, and the call fails.
+it is, and so are the fields of a newer version on a note it reads; a file it cannot read at
+all is never overwritten, and the call fails.
 
 Before the first request of a session the 20 closest active notes go along once, as a message
 that is not shown, within 4,000 characters. While no note was ever kept no core is asked, and

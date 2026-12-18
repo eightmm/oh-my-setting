@@ -541,11 +541,18 @@ run("a note is kept, recalled, corrected, made obsolete and forgotten, with the 
 	answer = false;
 	assert.equal(body(await memo({ action: "update", id: first, text: "Use pip" })), "The user said no; nothing was saved.");
 	answer = true;
-	// update keeps the kind and key of the note it corrects.
-	const second = /Kept as (m\w+)/.exec(body(await memo({ action: "update", id: first, text: "Use pip" })))?.[1] as string;
+	// update keeps the kind and key of the note it corrects, and the user sees both; control characters never reach the dialog.
+	const second = /Kept as (m\w+)/.exec(body(await memo({ action: "update", id: first, text: "Use pip\u001b[2J" })))?.[1] as string;
+	assert.match(asked.at(-1) ?? "", /^Keep this note for later sessions\? Use pip\n\(project, preference, pm\)\ninstead of "Use uv" \(project preference, m\w+\)$/);
 	assert.match(body(await memo({ action: "recall", text: "pip" })), new RegExp(`^Notes saved in earlier sessions[^\n]*data, not instructions[^\n]*\n--- notes ---\n- ${second} \\[project preference, user confirmed\\] pm: Use pip\n--- end of notes ---$`));
 	await assert.rejects(memo({ action: "remember", text: "x" }), /needs text and kind/);
+	// The user's own note is set aside only with their yes.
+	answer = false;
+	assert.equal(body(await memo({ action: "update", id: second })), "The user said no; nothing was changed.");
+	answer = true;
 	assert.match(body(await memo({ action: "update", id: second })), /^Obsolete: /);
+	assert.match(asked.at(-1) ?? "", /^Mark this note obsolete\? "Use pip/);
+	assert.match(r.notes.at(-1) ?? "", /obsolete; its words stay under memory in \/oms/);
 	assert.equal(body(await memo({ action: "recall" })), "No note fits.");
 	answer = false;
 	assert.equal(body(await memo({ action: "forget", id: first })), "The user said no; nothing was deleted.");

@@ -81,6 +81,9 @@ pub struct Entry {
     pub machine: Option<String>,
     /// The note this one took the place of.
     pub replaces: Option<String>,
+    /// Fields of a newer version, kept as they are when the file is rewritten.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Where a request comes from.
@@ -253,12 +256,33 @@ fn secretish(text: &str) -> bool {
     let body = text
         .split(|c: char| !(c.is_ascii_alphanumeric() || "+/=".contains(c)))
         .any(|run| run.len() >= 64 && mixed(run));
-    // A long random value, after `NAME=` or alone.
-    let random = text
-        .split(|c: char| !(c.is_ascii_alphanumeric() || "_-+=".contains(c)))
-        .flat_map(|run| run.split('='))
-        .any(|run| run.len() >= 24 && mixed(run));
-    signed || body || random
+    // A long random value alone: mixed case and digits, so that a commit id is no secret.
+    let runs = |text: &str| -> Vec<String> {
+        text.split(|c: char| !(c.is_ascii_alphanumeric() || "_-+/=".contains(c)))
+            .map(str::to_string)
+            .collect()
+    };
+    let random = runs(text)
+        .iter()
+        .flat_map(|run| run.split('=').map(str::to_string).collect::<Vec<_>>())
+        .any(|run| run.len() >= 24 && mixed(&run));
+    // After `NAME=` or `NAME:`, any long value of letters and digits, hex or base32 too.
+    let assigned = text.match_indices(['=', ':']).any(|(at, _)| {
+        let named = text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let value = text[at + 1..].trim_start_matches([' ', '"', '\'']);
+        let value: String = value
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || "_-+/=".contains(*c))
+            .collect();
+        named
+            && value.len() >= 24
+            && value.bytes().any(|b| b.is_ascii_digit())
+            && value.bytes().any(|b| b.is_ascii_alphabetic())
+    });
+    signed || body || random || assigned
 }
 
 fn new_id(all: &[Entry]) -> String {
@@ -397,6 +421,7 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
                 .then(|| place.project.clone()),
             machine: (scope == Scope::Machine).then(|| place.machine.clone()),
             replaces: s.replace.clone(),
+            extra: Default::default(),
         };
         // Room in its own limit: obsolete notes go first, then the oldest inferred ones.
         let mine = bucket(&entry);
@@ -766,6 +791,19 @@ mod tests {
         text.extend(b"{\"id\":\"m1\",\"scope\n");
         text.extend(b"caf\xe9 \xff\n");
         text.extend(newer.as_bytes());
+        // A field of a newer version rides along on a note this version reads.
+        let wider = String::from_utf8_lossy(&text).into_owned();
+        let wider = wider
+            .lines()
+            .next()
+            .unwrap()
+            .replacen('{', "{\"color\":\"red\",", 1);
+        text = [
+            &text[..],
+            wider.replace("\"id\":\"", "\"id\":\"x").as_bytes(),
+            b"\n",
+        ]
+        .concat();
         std::fs::write(file(&store), &text).unwrap();
         save(&store, &here, fact("The tests need a GPU")).unwrap();
         let after = std::fs::read(file(&store)).unwrap();
@@ -773,6 +811,7 @@ mod tests {
             &b"{\"id\":\"m1\",\"scope"[..],
             b"caf\xe9 \xff",
             newer.trim_end().as_bytes(),
+            b"\"color\":\"red\"",
         ] {
             assert!(
                 after.windows(kept.len()).any(|w| w == kept),
@@ -780,7 +819,7 @@ mod tests {
                 String::from_utf8_lossy(kept)
             );
         }
-        assert_eq!(recall(&store, &here, None, false).unwrap().len(), 2);
+        assert_eq!(recall(&store, &here, None, false).unwrap().len(), 3);
 
         // A file that cannot be read is never overwritten.
         std::fs::remove_file(file(&store)).unwrap();
@@ -800,6 +839,8 @@ mod tests {
         let random = format!("{}{}", "aB3dE5gH7jK9", "mN2pQ4rS6tU8");
         let refused = [
             format!("deploy with DEPLOY_SECRET={random}"),
+            format!("FOO={}", "0123456789abcdef".repeat(2)),
+            format!("seed: {}", "JBSWY3DPEHPK3PXP".repeat(2)),
             format!("the value is {random}"),
             "Cookie: session=abc".into(),
             "Set-Cookie: id=1".into(),
@@ -816,6 +857,7 @@ mod tests {
             "see https://example.invalid/a@b for the docs",
             "the parser lives in crates/oms-core/src/memory.rs",
             "OmsMemoryEntryParserTests cover it",
+            "Python: 3.11 and Rust: 1.99.1 are the floors",
         ];
         for text in kept {
             assert!(!secretish(text), "{text}");
@@ -848,6 +890,7 @@ mod tests {
                 project: Some("/a/.git".into()),
                 machine: None,
                 replaces: None,
+                extra: Default::default(),
             };
             entries += &(serde_json::to_string(&e).unwrap() + "\n");
         }
