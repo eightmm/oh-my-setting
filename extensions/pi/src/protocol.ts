@@ -1,6 +1,6 @@
 // The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 3;
+export const PROTOCOL_VERSION = 4;
 
 export const RUN_STATUSES = [
 	"queued",
@@ -25,6 +25,26 @@ export const VERDICTS = ["accepted", "partially_accepted", "rejected", "supersed
 export type Verdict = (typeof VERDICTS)[number];
 /** What `oms_agents` does: start one of `ACTIONS`, or read or stop a run. */
 export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
+
+export const SCOPES = ["user", "machine", "project", "task", "experiment"] as const;
+export const KINDS = ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"] as const;
+export const SOURCES = ["explicit_user_instruction", "user_confirmed", "inferred"] as const;
+
+/** A note the user asked to keep across sessions. */
+export interface Note {
+	id: string;
+	scope: (typeof SCOPES)[number];
+	kind: (typeof KINDS)[number];
+	key: string | null;
+	content: string;
+	source: (typeof SOURCES)[number];
+	status: "active" | "obsolete";
+	created_at: number;
+	last_verified: number;
+	project: string | null;
+	machine: string | null;
+	replaces: string | null;
+}
 
 export interface Failure {
 	kind: string;
@@ -341,6 +361,14 @@ export interface Methods {
 		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
+	/** The notes seen from `cwd`, closest first; `text` has a line for each that fits. */
+	"memory.recall": [{ cwd: string; query?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
+	/** `known`: the same note was kept already. A new note needs scope, kind and source; a correction (`replace`) keeps those it omits. */
+	"memory.save": [
+		{ cwd: string; scope?: Note["scope"]; kind?: Note["kind"]; content: string; source?: Note["source"]; key?: string; replace?: string },
+		{ entry: Note; known: boolean },
+	];
+	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
 }

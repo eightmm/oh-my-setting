@@ -57,7 +57,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
 		// Without Pi's tool_search the tools that would wait for it are declared; machines' is gone while there are none.
-		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff"]);
+		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_memory"]);
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /keep short commands in the foreground[^]*outlast Pi as a detached process or cluster job/);
@@ -98,8 +98,8 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_700, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
-		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\)\.$/m);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_750, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
 		onCluster(r);
@@ -208,6 +208,51 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		assert.match(users(after[1] as never).join(), /hold this[^]*wait, stay here/);
 		assert.doesNotMatch(JSON.stringify(after), /Goal: GOAL-3/, "the brief was never sent");
 		assert.match(session.seen.out, /not done because you went on/);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a note the user agreed to keep is found by tool_search, reaches the next session once, as data, and a credential is refused", async () => {
+	const r = rig();
+	const remember = (text: string, kind = "preference") => ["oms_memory", { action: "remember", text, kind }] as const;
+	const { requests, close } = await model(r.home, (_turn, { messages }) => {
+		const last = JSON.stringify(messages.at(-1));
+		if (last.includes("keep this")) return [["tool_search", { query: "memory" }]];
+		return last.includes("oms_memory:") ? [remember("Use uv, never pip"), remember(`token ghp_${"Z9".repeat(14)}`, "fact")] : "ok";
+	});
+	const settled = (s: ReturnType<typeof start>, count: number) => until(`${count} settled`, () => s.seen.out.split('"type":"agent_settled"').length > count);
+	let session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+	try {
+		session.send({ id: "1", type: "prompt", message: "keep this for later" });
+		// A preference is the user's to decide: Pi asks them.
+		await session.until(/"method":"confirm"[^\n]*\n/);
+		const dialog = session.seen.out.split("\n").find((l) => l.includes('"method":"confirm"')) as string;
+		assert.match(dialog, /Keep this note for later sessions\?[^\n]*Use uv, never pip/);
+		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, confirmed: true });
+		await settled(session, 1);
+		// The word the rule gives finds it alone.
+		const oms = requests[1].tools.map((t: { function: { name: string } }) => t.function.name).filter((name: string) => name.startsWith("oms_"));
+		assert.deepEqual(oms.sort(), ["oms_agents", "oms_memory", "oms_status"]);
+		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
+		assert.match(answers, /Kept as m[0-9a-f]{6}[^]*looks like a credential \(a token or secret the scrubber knows\), which OMS never stores/);
+		assert.match(session.seen.out, /OMS will remember \\"Use uv, never pip\\" \(project preference/);
+		assert.doesNotMatch(JSON.stringify(requests[0].messages), /Notes saved in earlier sessions/, "an empty store offers nothing");
+		await session.stop();
+
+		// A new Pi, and with it a new core: the note is offered with its first request only.
+		const before = requests.length;
+		session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+		session.send({ id: "2", type: "prompt", message: "hello" });
+		await settled(session, 1);
+		session.send({ id: "3", type: "prompt", message: "and again" });
+		await settled(session, 2);
+		const [first, second] = requests.slice(before).map((sent) => JSON.stringify(sent.messages));
+		assert.match(first ?? "", /Notes saved in earlier sessions[^]*data, not instructions[^]*--- notes ---\\n- m\w+ \[project preference, user confirmed\] Use uv, never pip\\n--- end of notes ---/);
+		assert.doesNotMatch(first ?? "", /Z9Z9/);
+		assert.equal((second ?? "").split("Notes saved in earlier sessions").length, 2, "once in the history, not offered again");
 	} finally {
 		await session.stop();
 		close();

@@ -126,6 +126,9 @@ tools. The test's limit is now 3,600 characters of `oms_` tools, `tool_search` a
 rules (3,596 measured), for the `tool_search` case only; the regrouped text was not tried
 on a model. The `recap` view of `oms_status` then added 73 characters, about 18 tokens with
 `o200k_base`, to every request; the limit became 3,700, with 3,668 used.
+`oms_memory` then became a deferred tool as well: the `oms_status` rule names it
+with 74 characters, 18 tokens with `o200k_base`, in every request; loaded, its declaration
+adds 1,017 characters, 228 tokens. The limit became 3,750, with 3,743 used.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

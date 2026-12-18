@@ -44,6 +44,25 @@ fn every_method_and_notification_keeps_its_contract() {
     assert_eq!(keys(&turn), names(&contract["methods"]["history.record"]));
     assert_eq!(keys(&turn["entry"]), names(&contract["change"]));
     let change = json!({"cwd": cwd, "id": turn["entry"]["id"]});
+    let note = json!({"cwd": cwd, "scope": "project", "kind": "fact", "content": "n", "source": "inferred"});
+    let note = c.call("memory.save", note).unwrap();
+    assert_eq!(keys(&note), names(&contract["methods"]["memory.save"]));
+    assert_eq!(keys(&note["entry"]), names(&contract["memory"]));
+    // A worktree of the repository sees the note; another directory does not.
+    rig.git(&["worktree", "add", "-q", "../wt"]);
+    let seen = |c: &mut Client, dir: &std::path::Path| {
+        let found = c.call("memory.recall", json!({"cwd": dir.display().to_string()}));
+        found.unwrap()["entries"].as_array().unwrap().len()
+    };
+    assert_eq!(
+        (seen(&mut c, &rig.home.join("wt")), seen(&mut c, &rig.home)),
+        (1, 0)
+    );
+    let secret = format!("password={}", "hunter2");
+    let secret = json!({"cwd": cwd, "scope": "user", "kind": "fact", "content": secret, "source": "inferred"});
+    let refused = c.call("memory.save", secret).unwrap_err();
+    assert!(refused["message"].as_str().unwrap().contains("credential"));
+    let note = json!({"cwd": cwd, "id": note["entry"]["id"]});
     let task = json!({"action": "ask", "task": "check", "cwd": cwd, "session": "s1"});
     let started = c.call("agent.run", task.clone()).unwrap();
     assert_eq!(keys(&started), names(&contract["methods"]["agent.run"]));
@@ -55,7 +74,7 @@ fn every_method_and_notification_keeps_its_contract() {
     for (method, params) in [
         (
             "initialize",
-            json!({"protocol_version": 3, "client": "test"}),
+            json!({"protocol_version": 4, "client": "test"}),
         ),
         ("providers.list", json!({})),
         ("route.resolve", task),
@@ -75,6 +94,8 @@ fn every_method_and_notification_keeps_its_contract() {
         ("history.list", json!({"cwd": cwd})),
         ("history.show", change.clone()),
         ("history.undo", change),
+        ("memory.recall", json!({"cwd": cwd})),
+        ("memory.forget", note),
         ("bench.recent", json!({"cwd": cwd})),
     ] {
         let reply = c.call(method, params).unwrap();
@@ -91,7 +112,7 @@ fn every_method_and_notification_keeps_its_contract() {
         }
     }
     let hello = c
-        .call("initialize", json!({"protocol_version": 3}))
+        .call("initialize", json!({"protocol_version": 4}))
         .unwrap();
     assert_eq!(names(&hello["methods"]), keys(&contract["methods"]));
     for (method, fields) in contract["notifications"].as_object().unwrap() {
@@ -160,7 +181,7 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
         .call("initialize", json!({"protocol_version": 1}))
         .unwrap_err();
     assert!(old["message"].as_str().unwrap().contains("/reload"));
-    c.call("initialize", json!({"protocol_version": 3}))
+    c.call("initialize", json!({"protocol_version": 4}))
         .unwrap();
     c.send_line("{not json");
     assert_eq!(c.reply(Value::Null)["error"]["code"], -32700);
@@ -1318,7 +1339,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     fs::write(rig.repo.join(format!(".git/worktrees/{id}/index.lock")), "").unwrap();
     let mut c = rig.serve_raw();
     let hello = c
-        .call("initialize", json!({"protocol_version": 3}))
+        .call("initialize", json!({"protocol_version": 4}))
         .unwrap();
     assert_eq!(hello["recovered"], 1);
     let get = |c: &mut Client| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
@@ -1336,7 +1357,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
 
     // The next one is told to end while it works, and finishes first.
     let mut c = rig.serve_raw();
-    c.call("initialize", json!({"protocol_version": 3}))
+    c.call("initialize", json!({"protocol_version": 4}))
         .unwrap();
     drop(c.stdin.take());
     std::thread::sleep(Duration::from_millis(500));

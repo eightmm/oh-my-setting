@@ -7,7 +7,7 @@ import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
 import { HANDED, report } from "../src/format.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, DELIVERIES, PROTOCOL_VERSION, RUN_STATUSES, type Run, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, DELIVERIES, KINDS, PROTOCOL_VERSION, RUN_STATUSES, type Run, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -32,6 +32,7 @@ test("the types agree with the shared protocol contract", () => {
 	assert.equal(contract.protocol_version, PROTOCOL_VERSION);
 	assert.deepEqual(contract.actions, ACTIONS);
 	assert.deepEqual(contract.verdicts, VERDICTS);
+	assert.deepEqual([contract.memory_scopes, contract.memory_kinds, contract.memory_sources], [SCOPES, KINDS, SOURCES]);
 	assert.deepEqual(contract.run_status, RUN_STATUSES);
 	assert.deepEqual(contract.deliveries, DELIVERIES);
 });
@@ -249,10 +250,10 @@ run("a core of another revision is told once and goes on; one of another protoco
 
 	told.length = 0;
 	const newer = join(r.home, "newer");
-	const refusal = "OMS was updated: run /reload in Pi (protocol 3 is not supported, this core speaks 4)";
+	const refusal = "OMS was updated: run /reload in Pi (protocol 4 is not supported, this core speaks 5)";
 	writeFileSync(newer, `#!/bin/sh\nread -r hello\nid=\${hello#*'"id":'}\necho '{"jsonrpc":"2.0","id":'"\${id%%,*}"',"error":{"code":-32000,"message":"${refusal}"}}'\n`, { mode: 0o755 });
 	const ahead = new Core({ ...options, command: newer });
-	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 3 is not supported/);
+	for (let i = 0; i < 2; i++) await assert.rejects(ahead.call("providers.list", {}), /protocol 4 is not supported/);
 	assert.deepEqual(told, [refusal]);
 });
 
@@ -517,7 +518,7 @@ run("the status names what waits, other sessions and what fills the context", as
 	});
 	r.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 400_000, percent: null });
 	const parts = body(await r.tool("oms_status", { about: "context" }));
-	assert.match(parts, /context use unknown of 400k tokens[^]*Estimated parts[^]*system prompt: 50\n {2}project instructions: 20\n {2}skills: 30\n {2}schemas of 6 tools: [\d.]+k?\n {2}user: 10\n/);
+	assert.match(parts, /context use unknown of 400k tokens[^]*Estimated parts[^]*system prompt: 50\n {2}project instructions: 20\n {2}skills: 30\n {2}schemas of 7 tools: [\d.]+k?\n {2}user: 10\n/);
 	assert.match(parts, /command output: 2.5k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
 });
 
@@ -535,6 +536,52 @@ run("a recap gathers the brief, the work, the files and the benchmarks without a
 	assert.match(text, /Failed, newest first:\n {2}r\w+ failed ask [^]*Finished, newest first:\n {2}r\w+ succeeded delegate [^]*\[patch waits for a decision\]\nPatches waiting for the user's decision: r\w+\nBenchmarks of this project:\n {2}speed: 1 runs, last \d+s ago 4 ms \w{8}\+1 file local/);
 	assert.doesNotMatch(text, /Done: half|Goal \(/, "only what is left; an older core has no goals");
 	assert.equal(r.calls().length, providers, "no agent was started");
+});
+
+run("a note is kept, recalled, corrected, made obsolete and forgotten, with the user's yes where only they decide", async (r) => {
+	const memo = (params: object) => r.tool("oms_memory", params);
+	// Print mode has no dialog: what needs the user's yes is refused, a plain project fact is kept as inferred.
+	await assert.rejects(memo({ action: "remember", text: "Use uv", kind: "preference" }), /needs the user's yes/);
+	await assert.rejects(memo({ action: "remember", text: "x", scope: "user", kind: "fact" }), /needs the user's yes/);
+	assert.match(body(await memo({ action: "remember", text: "CI runs on Linux", kind: "fact" })), /^Kept as m[0-9a-f]{6} \(inferred\)\.$/);
+	const facts = /m[0-9a-f]{6}/.exec(r.notes.at(-1) ?? "")?.[0] as string;
+	assert.match(body(await memo({ action: "forget", id: facts })), /^Obsolete: m\w+; deleting needs the user's yes/);
+
+	const asked: string[] = [];
+	let answer = true;
+	r.ctx.hasUI = true;
+	r.ctx.ui.confirm = async (title: string, message: string) => (asked.push(`${title} ${message}`), answer);
+	const keep = (text: string, more = {}) => memo({ action: "remember", text, kind: "preference", key: "pm", ...more });
+	assert.match(body(await keep("Use uv")), /^Kept as (m[0-9a-f]{6}) \(user confirmed\)\.$/);
+	assert.match(asked.at(-1) ?? "", /^Keep this note for later sessions\? Use uv\n\(project, preference, pm\)$/);
+	const first = /m[0-9a-f]{6}/.exec(r.notes.at(-1) ?? "")?.[0] as string;
+	assert.match(r.notes.at(-1) ?? "", /OMS will remember "Use uv" \(project preference, m[0-9a-f]{6}\)\. Ask to forget it/);
+	assert.match(body(await keep("use UV")), /^Already kept as /);
+	await assert.rejects(keep("Use pip"), new RegExp(`${first} says otherwise about \`pm\``));
+	answer = false;
+	assert.equal(body(await memo({ action: "update", id: first, text: "Use pip" })), "The user said no; nothing was saved.");
+	answer = true;
+	// update keeps the kind and key of the note it corrects, and the user sees both; control characters never reach the dialog.
+	const second = /Kept as (m\w+)/.exec(body(await memo({ action: "update", id: first, text: "Use pip\u001b[2J" })))?.[1] as string;
+	assert.match(asked.at(-1) ?? "", /^Keep this note for later sessions\? Use pip\n\(project, preference, pm\)\ninstead of "Use uv" \(project preference, m\w+\)$/);
+	assert.match(body(await memo({ action: "recall", text: "pip" })), new RegExp(`^Notes saved in earlier sessions[^\n]*data, not instructions[^\n]*\n--- notes ---\n- ${second} \\[project preference, user confirmed\\] pm: Use pip\n--- end of notes ---$`));
+	await assert.rejects(memo({ action: "remember", text: "x" }), /needs text and kind/);
+	// The user's own note is set aside only with their yes.
+	answer = false;
+	assert.equal(body(await memo({ action: "update", id: second })), "The user said no; nothing was changed.");
+	answer = true;
+	assert.match(body(await memo({ action: "update", id: second })), /^Obsolete: /);
+	assert.match(asked.at(-1) ?? "", /^Mark this note obsolete\? "Use pip/);
+	assert.match(r.notes.at(-1) ?? "", /obsolete; its words stay under memory in \/oms/);
+	assert.equal(body(await memo({ action: "recall" })), "No note fits.");
+	answer = false;
+	assert.equal(body(await memo({ action: "forget", id: first })), "The user said no; nothing was deleted.");
+	answer = true;
+	assert.match(body(await memo({ action: "forget", id: first })), /^Forgotten: /);
+	assert.match(asked.at(-1) ?? "", /^Delete this note\? "Use uv"/);
+	assert.match(r.notes.at(-1) ?? "", /OMS forgot "Use uv"/);
+	// Outside a running Pi no core is started for the offer.
+	assert.equal(await r.emit("before_agent_start", { prompt: "hi", messageType: "user" }), undefined);
 });
 
 test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {
