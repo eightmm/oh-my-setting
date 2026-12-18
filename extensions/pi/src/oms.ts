@@ -214,30 +214,28 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!live.has(run.id) && !ended.has(run.id)) live.set(run.id, run);
 	}
 
-	/** The files of a job's directory when it began, to say at its end what changed meanwhile. */
-	const trees = new Map<string, Promise<string | null>>();
+	/** The files of a job's repository when it began, to say at its end what changed meanwhile. */
+	const trees = new Map<string, string>();
 	/** What OMS adds to a result, by run. */
 	const notes = new Map<string, string>();
 	jobs(
 		pi,
 		stale ? undefined : core,
-		(run, wake) => {
-			trees.set(run.id, core.call("workspace.changes", { cwd: run.cwd }).then(({ tree }) => tree, () => null));
+		(run, wake, tree) => {
+			if (tree) trees.set(run.id, tree);
 			track(run);
 			announce(run.id, wake ? "result" : "quiet");
 		},
 		() => [...live.values()].filter((run) => run.action === "job" && isLive(run)),
 	);
 
-	/** Files under a job's directory that changed while it ran, by it or by other work. */
-	async function during(run: Run, tree: Promise<string | null>): Promise<string | undefined> {
-		const since = await tree;
-		if (!since) return undefined;
+	/** Files of a job's repository that changed while it ran, by it or by other work. */
+	async function during(run: Run, since: string): Promise<string | undefined> {
 		const { files } = await core.call("workspace.changes", { cwd: run.cwd, since });
 		if (!files.length) return undefined;
 		const named = files.slice(0, 8).map((f) => f.path).join(", ");
 		const more = files.length > 8 ? ` and ${files.length - 8} more` : "";
-		return `[While it ran, files in its directory changed, by it or by other work: ${format.clean(named)}${more}. Its result may not reflect them.]`;
+		return `[While it ran, files of its repository changed, by it or by other work: ${format.clean(named)}${more}. Its result may not reflect them.]`;
 	}
 
 	/** Hands a follow-up to its run if that still works and takes instructions; it starts as a run of its own otherwise. */
@@ -421,7 +419,7 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.registerTool({
 		name: "oms_result",
 		label: "OMS result",
-		description: "Report, transcript or patch of an agent or job; can record your verdict.",
+		description: "Full report, transcript or patch path of an agent or job; can record your verdict.",
 		parameters: Type.Object({
 			id: Type.String(),
 			transcript: Type.Optional(Type.Boolean({ description: "Its output so far, or from offset" })),

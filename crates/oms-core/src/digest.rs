@@ -119,7 +119,7 @@ static FAILED: LazyLock<Regex> = LazyLock::new(|| {
         r"|\w(Error|Exception)\b|^E {2,}|\bFAIL\b|^\s*[✖✗×] |^Traceback |^---- .+ ----$",
     ))
 });
-/// Up to the next blank line, what follows such a failure is what was expected and what came.
+/// A failed check comes first, with what was expected and what came up to the next blank line.
 static ASSERTED: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bassertion\b|AssertionError"));
 static WARNED: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bwarn(ing)?s?\b|Warning\b"));
 /// Totals that count no failure.
@@ -313,8 +313,8 @@ impl<'a> Output<'a> {
         Digest { text: out, dropped }
     }
 
-    /// At most `max` bytes: the end, what failed with the lines around it, then
-    /// warnings, then the beginning, as far as there is room.
+    /// At most `max` bytes: the end, failed checks, what failed with the lines around it,
+    /// then warnings, then the beginning, as far as there is room.
     pub fn summary(&self, max: usize) -> String {
         let mut short = self.reduced().text;
         if short.len() <= max {
@@ -350,7 +350,7 @@ impl<'a> Output<'a> {
         }
         room += end;
         let mut seen = HashSet::new();
-        for (pattern, before, after, sides) in [(&FAILED, 3, 5, 60), (&WARNED, 0, 2, 2)] {
+        for (pattern, before, after) in [(&ASSERTED, 3, 60), (&FAILED, 3, 5), (&WARNED, 0, 2)] {
             for at in 0..lines.len() {
                 let line = settled(lines[at]).0;
                 if noise[at]
@@ -362,11 +362,6 @@ impl<'a> Output<'a> {
                 if !take(at, &mut room, &mut chosen) {
                     break;
                 }
-                let after = if ASSERTED.is_match(line) {
-                    sides
-                } else {
-                    after
-                };
                 for near in at + 1..=at + after {
                     if lines.get(near).is_none_or(|l| l.trim().is_empty()) {
                         break;
@@ -670,12 +665,13 @@ mod tests {
         let said = |from: usize| -> String {
             (from..from + 120)
                 .map(|n| {
-                    let [a, b, c] = [
+                    let [a, b, c, d] = [
                         ["index", "about", "login", "search", "cart"][n % 5],
                         ["anna", "bert", "cara", "dirk", "emil", "fran", "gus"][n % 7],
                         ["get", "put", "head", "post"][n % 4],
+                        ["the cache", "the disk", "the origin"][n / 140 % 3],
                     ];
-                    format!("[server] {c} /{a} for {b} served from the cache\n")
+                    format!("[server] {c} /{a} for {b} served from {d}\n")
                 })
                 .collect()
         };
@@ -686,16 +682,21 @@ mod tests {
             + &side(" right", "99.0")
             + "\n"
             + &said(120);
-        let short = summary(&log, 2500);
-        has(
-            &short,
-            &[
-                "assertion `left == right` failed",
-                "    last: 1.0,",
-                " right: Pose {",
-                "    last: 99.0,",
-            ],
-        );
+        let sides = [
+            "assertion `left == right` failed",
+            "    last: 1.0,",
+            " right: Pose {",
+            "    last: 99.0,",
+        ];
+        has(&summary(&log, 2500), &sides);
+        // In a full report too, after errors that fill it: the last failure is the one that ended the run.
+        let log = (0..300)
+            .map(|n| format!("error[E0425]: cannot find value `v{n}` in this scope\n --> src/m{n}.rs:{n}:5\n  |\n{n} |     v{n} + 1\n  |     ^^ not found\n\n"))
+            .collect::<String>()
+            + &log
+            + &said(240)
+            + &said(360);
+        has(&summary(&log, 20_000), &sides);
     }
 
     #[test]

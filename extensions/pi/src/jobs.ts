@@ -5,7 +5,7 @@
 import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
 	type BashOperations,
 	type BashToolDetails,
@@ -59,16 +59,31 @@ function keep(text: string): string {
 	return path;
 }
 
+/** As the core names it; a file not written yet by its directory. */
+function real(path: string): string {
+	try {
+		return realpathSync(path);
+	} catch {
+		const up = dirname(path);
+		return up === path ? path : join(real(up), basename(path));
+	}
+}
 const inside = (dir: string, path: string): boolean => {
 	const rel = relative(dir, path);
 	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 };
 
 /**
- * Without a core Pi's `bash` stays as it is. `started` hears of each new job and
- * whether its success should go on by itself; `running` lists the jobs that still run.
+ * Without a core Pi's `bash` stays as it is. `started` hears of each new job, whether
+ * its success should go on by itself and the files of its directory just before it
+ * began; `running` lists the jobs that still run.
  */
-export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Run, wake: boolean) => void, running: () => Run[] = () => []): void {
+export function jobs(
+	pi: ExtensionAPI,
+	core: Core | undefined,
+	started: (run: Run, wake: boolean, tree: string | undefined) => void,
+	running: () => Run[] = () => [],
+): void {
 	pi.on("session_shutdown", (event) => {
 		if (event.reason !== "quit" || !shelf[OUTPUTS]) return;
 		rmSync(shelf[OUTPUTS].dir, { recursive: true, force: true });
@@ -86,14 +101,8 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 	function overlap(event: ToolResultEvent, ctx: ExtensionContext): string | undefined {
 		if (event.isError) return undefined;
 		const input = event.input as { path?: unknown; background?: unknown };
-		let here = ctx.cwd;
-		try {
-			here = realpathSync(here);
-		} catch {
-			// As Pi has it, then.
-		}
 		const edits = (event.toolName === "edit" || event.toolName === "write") && typeof input.path === "string";
-		const where = edits ? resolve(here, String(input.path).replace(/^@/, "").replace(/^~(?=\/)/, homedir())) : here;
+		const where = real(edits ? resolve(ctx.cwd, String(input.path).replace(/^@/, "").replace(/^~(?=\/)/, homedir())) : ctx.cwd);
 		if (!edits && !(event.toolName === "bash" && input.background === true)) return undefined;
 		const mine = own.get(event.toolCallId);
 		own.delete(event.toolCallId);
@@ -139,6 +148,11 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 				let text = "";
 				// Pi's own tool decides what runs, where and with which environment.
 				const exec: BashOperations["exec"] = async (command, cwd, { env = process.env }) => {
+					// Before it starts, so that what it writes counts too; a slow look is skipped.
+					const tree = await within(
+						HINT,
+						core.call("workspace.changes", { cwd }).then(({ tree }) => tree ?? undefined, () => undefined),
+					);
 					const { run } = await core.call("job.start", {
 						command,
 						cwd,
@@ -151,7 +165,7 @@ export function jobs(pi: ExtensionAPI, core: Core | undefined, started: (run: Ru
 						...(record_workspace ? { record_workspace: true } : {}),
 					});
 					own.set(id, run.id);
-					started(run, wake ?? false);
+					started(run, wake ?? false, tree);
 					const then = wake ? "you go on then" : "only a failure starts a new turn";
 					text = `Started in the background: ${run.id}. Do not poll; its end arrives as a message (${then}).`;
 					return { exitCode: 0 };
