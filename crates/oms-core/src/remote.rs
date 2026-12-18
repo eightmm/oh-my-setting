@@ -510,10 +510,7 @@ fn prune(store: &Store) {
     for file in std::fs::read_dir(store.remote()).into_iter().flatten() {
         let Ok(file) = file else { continue };
         let name = file.file_name().to_string_lossy().into_owned();
-        let old = file.metadata().and_then(|m| m.modified()).ok();
-        let old = old
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > day);
+        let old = crate::store::age(&file).is_some_and(|age| age > day);
         if old && (name.contains(".index") || name.ends_with(".tar")) {
             let _ = std::fs::remove_file(file.path());
         }
@@ -629,8 +626,10 @@ pub async fn start(
     let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());
     let done = storage::done(store, asked.machine, |place| place == record.place);
+    let read = storage::read_ago(store, &done);
     let vars = [
         ("DONE", done.as_str()),
+        ("READ", read.as_str()),
         ("COMMIT", code.as_ref().map_or("", |c| &c.commit)),
         ("IN", asked.within.unwrap_or_default()),
         ("SUB", inside.as_deref().unwrap_or_default()),
@@ -952,6 +951,8 @@ async fn outlast(
     link: &Link<'_>,
     record: &mut Record,
     every: i64,
+    // Whether what it shows is of the job's last run, so that it counts as read.
+    sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<()> {
     let (mut told, mut trouble) = (String::new(), None::<Instant>);
@@ -984,7 +985,9 @@ async fn outlast(
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
     let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
-        seen(link.store, record);
+        if sure {
+            seen(link.store, record);
+        }
         return Ok(());
     };
     let vars = [
@@ -1003,7 +1006,9 @@ async fn outlast(
         on(Event::Output(b));
         true
     };
-    if let Ok(Contact::Said) = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await {
+    if let Ok(Contact::Said) = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await
+        && sure
+    {
         seen(link.store, record);
     }
     Ok(())
@@ -1012,8 +1017,13 @@ async fn outlast(
 /// Its output, or the end of a job's, reached the user here: what it left there
 /// may go once its files are as they came.
 /// It names where the run was, as it outlives the record.
+/// Of a job, also when Slurm had last submitted it: a requeue submits it anew.
 fn seen(store: &Store, record: &Record) {
-    let what = format!("{} {}", record.machine, record.place);
+    let mut what = format!("{} {}", record.machine, record.place);
+    let rows = record.slurm.iter().flat_map(|s| &s.rows);
+    if let Some(at) = rows.filter_map(|r| r.submitted_at).max() {
+        what += &format!(" {at}");
+    }
     let _ = write_atomic(
         &store.remote().join(format!("{}.read", record.id)),
         what.as_bytes(),
@@ -1059,9 +1069,104 @@ pub async fn attach(
         vet(&link, &mut record, limits).await?;
     }
     if record.slurm.is_some() {
-        outlast(&link, &mut record, every, on).await?;
+        let sure = again(&link, &mut record, on).await?;
+        outlast(&link, &mut record, every, sure, on).await?;
     }
     Ok(record)
+}
+
+/// A job that ended may wait or run again, requeued, or have run again and ended:
+/// the queue, and the accounting for what it no longer lists, are asked once. The
+/// record changes only if they show the job waiting or running, or a later run of it.
+/// False when they could not tell: then what is read of it may be of an earlier run.
+async fn again(
+    link: &Link<'_>,
+    record: &mut Record,
+    on: &mut (dyn FnMut(Event) + Send),
+) -> Result<bool> {
+    let job = record.slurm.as_ref().and_then(|s| s.job.clone());
+    let Some(job) = job.filter(|_| !record.live()) else {
+        return Ok(true);
+    };
+    let vars = [
+        ("DO", "state"),
+        ("PROJECT", "-"),
+        ("ID", "-"),
+        ("RUNS", ""),
+        ("JOBS", &*job),
+        ("SLURM", "1"),
+    ];
+    let (texts, mut heard, mut blind) = (Mutex::new(vec![Vec::new()]), None, false);
+    let mut said = |line: &str| match word(line) {
+        Word::Other if line == "blind" => blind = true,
+        Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
+        Word::Other => {}
+        other => heard = Some(other),
+    };
+    let mut bytes = |more: &[u8]| {
+        let mut texts = texts.lock().unwrap();
+        let text = texts.last_mut().expect("the queue comes first");
+        text.extend(more);
+        text.len() < MOST_TEXT
+    };
+    let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
+    let asked = contact.ok().map(|c| settled(c, heard));
+    let texts = texts.into_inner().unwrap();
+    let queue = String::from_utf8_lossy(&texts[0]);
+    let (Some(Ok(Progress::Ended(0))), Ok((mut jobs, _)), false) =
+        (asked, slurm::queue(&queue), blind)
+    else {
+        on(Event::Note(format!(
+            "Slurm could not say whether it ran job {job} again: what follows may be of an earlier run"
+        )));
+        return Ok(false);
+    };
+    if let Some(history) = texts.get(1) {
+        jobs.extend(slurm::history(&String::from_utf8_lossy(history)));
+    }
+    let rows = record.slurm.iter().flat_map(|s| &s.rows);
+    let before = rows.filter_map(|r| r.submitted_at).max();
+    // Slurm gives a requeued job a new submit time.
+    let later = |j: &Job| j.submitted_at.zip(before).is_some_and(|(at, b)| at > b);
+    let owned = || jobs.iter().filter(|j| record.owns(j));
+    if !owned().any(|j| j.live() || later(j)) {
+        return Ok(true);
+    }
+    let mut now = record.clone();
+    learn(
+        &mut now,
+        &Found {
+            jobs: owned().cloned().collect(),
+            ..Found::default()
+        },
+    );
+    now.seen_at = crate::now();
+    save(link.store, &now)?;
+    unread(link.store, &now.id);
+    let state = now.slurm.as_ref().map_or("", |s| &s.state);
+    on(Event::Note(format!("Slurm ran this job again: {state}")));
+    *record = now;
+    Ok(true)
+}
+
+/// Slurm has a job again that was taken for ended, as after a requeue: it lives, and
+/// what was read of it before is not its end.
+pub fn reopen(store: &Store, id: &str, state: &str) -> Result<()> {
+    let mut record = load(store, id)?;
+    let live = record.live();
+    let Some(slurm) = record.slurm.as_mut().filter(|_| !live) else {
+        return Ok(());
+    };
+    slurm.state = state.into();
+    slurm.unsure = 0;
+    record.progress = Progress::Running;
+    record.seen_at = crate::now();
+    unread(store, id);
+    save(store, &record)
+}
+
+fn unread(store: &Store, id: &str) {
+    let _ = std::fs::remove_file(store.remote().join(format!("{id}.read")));
 }
 
 /// Ends a command there. The user asked for it.

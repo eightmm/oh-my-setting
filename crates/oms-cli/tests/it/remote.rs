@@ -1534,8 +1534,14 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
         let id = text.split("attach ").nth(1).unwrap().split('`').next();
         id.unwrap().to_string()
     };
+    // What sbatch refused never ran: its copy serves the next job of that code.
+    let refused = rig.cli(&["on", "lab", "--submit", "--", "--broken", "job.sh"]);
+    assert!(!refused.status.success(), "{refused:?}");
     let first = submit();
     let seen = |words: &[&str]| copies(&rig, words);
+    let all = seen(&["storage"]);
+    let runs = all[0]["runs"].as_array().unwrap();
+    assert!(all.len() == 1 && runs.len() == 2, "{all:?}");
     let stage = |all: &[Value], id: &str| {
         let runs = used_by(all, id)["runs"].as_array().unwrap().clone();
         runs.into_iter().find(|r| r["id"] == id).unwrap()["stage"].clone()
@@ -1580,6 +1586,121 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
         "{copy}"
     );
     fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    // It was requeued while somebody looked: what it did since was not read.
+    let kept = seen(&["cleanup", "--yes"]);
+    let unread = format!("the output of {first} was not read yet: `oms-v2 attach {first}`");
+    let copy = used_by(&kept, &first);
+    assert!(there(copy) && copy["keep"] == unread, "{copy}");
+    assert!(rig.cli(&["attach", &first]).status.success());
+    // Attached, a job that Slurm has again is followed anew.
+    set(&rig, "101", 1, "RUNNING");
+    let mut attach = rig.command();
+    attach.args(["attach", &first, "--every", "1"]);
+    attach.stdout(std::process::Stdio::null());
+    attach.stderr(std::process::Stdio::piped());
+    let attach = attach.spawn().unwrap();
+    let state = || rig.json(&["machines"])["running"][0]["slurm"]["state"].clone();
+    eventually("it lives again", || state() == "RUNNING");
+    set(&rig, "101", 1, "COMPLETED");
+    let attach = attach.wait_with_output().unwrap();
+    assert!(attach.status.success(), "{attach:?}");
+    assert!(
+        err(&attach).contains("Slurm ran this job again: RUNNING"),
+        "{attach:?}"
+    );
+    // So does the list of jobs, by a reading newer than the end it read.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    set(&rig, "101", 1, "RUNNING");
+    let all = rig.json(&["jobs", "--machine", "lab"]);
+    let row = &all["jobs"].as_array().unwrap()[0];
+    assert!(row["oms"] == *first && row["state"] == "RUNNING", "{all}");
+    assert_eq!(state(), "RUNNING");
+    set(&rig, "101", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &first]).status.success());
+    // Requeued, run and ended while nobody looked: the accounting says it started after
+    // it was read, and nothing takes its copy until it is read again.
+    let mark = rig
+        .home
+        .join(format!(".local/state/oms-v2/remote/{first}.read"));
+    let read = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+    let file = fs::File::options().write(true).open(&mark).unwrap();
+    file.set_modified(read).unwrap();
+    let started = std::time::SystemTime::now() - std::time::Duration::from_secs(50);
+    let started = started.duration_since(std::time::UNIX_EPOCH).unwrap();
+    rig.put("far/slurm/101.start", &format!("{}\n", started.as_secs()));
+    let third = submit();
+    let all = seen(&["cleanup", "--yes"]);
+    assert_ne!(used_by(&all, &first)["path"], used_by(&all, &third)["path"]);
+    let copy = used_by(&all, &first);
+    assert!(there(copy) && copy["keep"] == unread, "{copy}");
+    // Nor while the accounting cannot say.
+    rig.put(
+        "far/slurm/fail.sacct",
+        "sacct: error: Problem talking to the database\n",
+    );
+    let copy = used_by(&seen(&["cleanup", "--yes"]), &first).clone();
+    assert!(
+        there(&copy)
+            && copy["keep"]
+                .as_str()
+                .unwrap()
+                .starts_with("nobody here can tell"),
+        "{copy}"
+    );
+    // Where it is switched off, nothing can tell, and the read counts.
+    rig.put(
+        "far/slurm/fail.sacct",
+        "Slurm accounting storage is disabled\n",
+    );
+    assert_eq!(used_by(&seen(&["storage"]), &first)["keep"], Value::Null);
+    fs::remove_file(rig.home.join("far/slurm/fail.sacct")).unwrap();
+    // Attached while Slurm cannot say whether it ran the job again, nothing is read.
+    let squeue = "far/slurm/fail.squeue";
+    rig.put(
+        squeue,
+        "slurm_load_jobs error: Unable to contact slurm controller\n",
+    );
+    let attach = rig.cli(&["attach", &first]);
+    assert!(
+        err(&attach).contains("may be of an earlier run"),
+        "{attach:?}"
+    );
+    fs::remove_file(rig.home.join(squeue)).unwrap();
+    assert_eq!(used_by(&seen(&["storage"]), &first)["keep"], unread);
+    // Attached, it shows how its last run ended, as only the accounting knows.
+    let job = rig.read("far/slurm/101");
+    let submitted: i64 = job.lines().nth(7).unwrap().parse().unwrap();
+    set(&rig, "101", 1, "FAILED");
+    set(&rig, "101", 5, "3:0");
+    set(&rig, "101", 8, &(submitted + 100).to_string());
+    rig.put("far/slurm/101.gone", "");
+    let attach = rig.cli(&["attach", &first]);
+    assert!(
+        err(&attach).contains("Slurm ran this job again: FAILED"),
+        "{attach:?}"
+    );
+    // Requeued within the second it was read: the accounting names another submit.
+    let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).unwrap();
+    let read = fs::metadata(&mark).unwrap().modified().unwrap();
+    rig.put(
+        "far/slurm/101.start",
+        &format!("{}\n", secs(read).as_secs() - 1),
+    );
+    set(&rig, "101", 8, &(submitted + 200).to_string());
+    let copy = used_by(&seen(&["storage"]), &first).clone();
+    assert_eq!(copy["keep"], unread, "{copy}");
+    // A read that names no submit, as before: the clock, with two seconds to spare.
+    let text = rig.read(&format!(".local/state/oms-v2/remote/{first}.read"));
+    let words: Vec<_> = text.split(' ').take(2).collect();
+    rig.put(
+        &format!(".local/state/oms-v2/remote/{first}.read"),
+        &words.join(" "),
+    );
+    let file = fs::File::options().write(true).open(&mark).unwrap();
+    file.set_modified(read).unwrap();
+    let copy = used_by(&seen(&["storage"]), &first).clone();
+    assert_eq!(copy["keep"], unread, "{copy}");
+    rig.cli(&["attach", &first]);
     let gone = seen(&["cleanup", "--yes"]);
     assert!(!there(used_by(&gone, &first)), "{gone:?}");
 }

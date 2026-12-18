@@ -54,7 +54,12 @@ busy() {
 	while IFS= read -r one; do
 		one=${one%/tree}
 		case " $DONE " in *" ${one##*/} "*) ;; *) return 0 ;; esac
+		[ ! -s "$one/slurm" ] || started
+		reran "$one"
+		[ $? = 1 ] || return 0
 		[ ! -e "$one/exit" ] || continue
+		# What Slurm did not take never ran.
+		[ -s "$one/slurm" ] || [ ! -s "$one/refused" ] || continue
 		# A job ends with no exit code there: it has ended when Slurm no longer has it.
 		[ -s "$one/slurm" ] && slurmed && [ "$(how "$one")" = job ] || return 0
 	done < <(users "$1")
@@ -349,7 +354,63 @@ held() {
 		return
 		;;
 	esac
-	case " $DONE " in *" $2 "*) ;; *) echo "a run there was not read on the workstation" ;; esac
+	case " $DONE " in *" $2 "*) ;; *)
+		echo "a run there was not read on the workstation"
+		return
+		;;
+	esac
+	[ -z "$3" ] || {
+		reran "$3"
+		case $? in
+		0) echo "Slurm started a job there again after it was read on the workstation" ;;
+		2) echo "nobody could ask the accounting whether Slurm started a job there again" ;;
+		esac
+	}
+}
+# When Slurm last started each job that ended and was read on the workstation, asked
+# of the accounting once. Without one, nothing ever tells.
+started() {
+	[ -z "$starts_asked" ] || return 0
+	starts_asked=1
+	local one ids=
+	for one in $READ; do
+		one=$(cat "$base"/*/runs/"${one%%@*}"/slurm 2>/dev/null | head -n 1)
+		[[ $one =~ ^[0-9]+$ ]] && ids=$ids,$one
+	done
+	[ -n "$ids" ] || return 0
+	if starts_now=$(quiet sacct -X -n -P -j "${ids#,}" -o JobID,Start,Submit); then
+		starts_known=1
+	else
+		case $starts_now in *"storage is disabled"*) starts_known=off ;; esac
+	fi
+}
+# Whether Slurm started the job of run $1 again after it was read on the workstation,
+# as when it was requeued: then what it did since was not read. 1 for no, 2 when the
+# accounting cannot say. READ names, for each run read there, how many seconds ago and
+# when Slurm had last submitted its job then; a requeue submits it anew. Of a read
+# that names no submit time only the clock tells, with two seconds to spare.
+reran() {
+	local id=${1##*/} ago job seen
+	[ -s "$1/slurm" ] || return 1
+	ago=" $READ "
+	case $ago in *" $id@"*) ;; *) return 1 ;; esac
+	ago=${ago#*" $id@"}
+	ago=${ago%% *}
+	case $ago in *@*) seen=${ago#*@} ago=${ago%%@*} ;; esac
+	[ "$starts_known" != off ] || return 1
+	job=$(cat "$1/slurm")
+	[ -n "$starts_known" ] && [[ $ago =~ ^[0-9]+$ ]] && [[ $job =~ ^[0-9]+$ ]] || return 2
+	# The latest start and submit time of any part of it.
+	set -- $(printf '%s\n' "$starts_now" | awk -F '|' -v id="$job" '$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 {
+		if ($2 ~ /^[0-9]+$/ && $2 + 0 > m) m = $2 + 0
+		if ($3 ~ /^[0-9]+$/ && $3 + 0 > s) s = $3 + 0
+	} END { print m + 0, s + 0 }')
+	: "${clock:=$(date +%s)}"
+	if [[ $seen =~ ^[0-9]+$ ]]; then
+		[ "$2" != 0 ] && [ "$2" != "$seen" ] || [ "$1" -gt $((clock - ago)) ]
+	else
+		[ "$1" != 0 ] && [ "$1" -ge $((clock - ago - 2)) ]
+	fi
 }
 # One copy of a project: what it is and who used it. Unless something speaks against
 # it, OMS made it, no file differs from its commit or is new, and every run that used
@@ -378,8 +439,12 @@ copy() {
 		one=${one%/tree}
 		[ ! -s "$one/slurm" ] || slurmed
 		state=$(how "$one")
-		say used "$place" "$name" "${one##*/}" "$state" "$(stat -c %Y "$one/tree" 2>/dev/null || echo 0)"
-		why=${why:-$(held "$state" "${one##*/}")}
+		[ ! -s "$one/slurm" ] || started
+		say used "$place" "$name" "${one##*/}" "$state" "$(stat -c %Y "$one/tree" 2>/dev/null || echo 0)" "$(
+			reran "$one"
+			case $? in 0) echo again ;; 2) echo unknown ;; esac
+		)"
+		why=${why:-$(held "$state" "${one##*/}" "$one")}
 	done < <(users "$t")
 	[ "${head:0:12}" = "${name:0:12}" ] || why="its checkout is at another commit"
 	[ "$changed" = 0 ] && [ "$ignored" = 0 ] || why="files there differ from its commit or are new"
@@ -397,7 +462,8 @@ remove() {
 	while IFS= read -r one; do
 		one=${one%/tree}
 		[ ! -s "$one/slurm" ] || slurmed
-		why=${why:-$(held "$(how "$one")" "${one##*/}")}
+		[ ! -s "$one/slurm" ] || started
+		why=${why:-$(held "$(how "$one")" "${one##*/}" "$one")}
 	done < <(users "$t")
 	if [ -z "$why" ]; then
 		words=$(changes "$t" --ignored 2>&1) && [ -z "$words" ] ||

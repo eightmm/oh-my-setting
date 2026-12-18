@@ -134,7 +134,9 @@ oms-v2 bench NAME --metric M -- make bench          # records M with the code, c
 ```
 
 A write run works in a disposable copy and returns a patch. Nothing is applied
-for you.
+for you. A review is handed `git status --short` and the diff, cut after 60 kB with
+every changed file still named. Files that look like secrets (`.env`, keys) are named
+but left out.
 
 ## Costs
 

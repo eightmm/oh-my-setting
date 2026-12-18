@@ -12,6 +12,16 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
+/// How long ago a file was last written; none when nobody can tell.
+pub(crate) fn age(entry: &fs::DirEntry) -> Option<std::time::Duration> {
+    entry
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()?
+        .elapsed()
+        .ok()
+}
+
 const MAX_TRANSCRIPT: u64 = 4 * 1024 * 1024;
 /// A command says what matters at its end, so its log keeps the first part and
 /// then two files that take turns as the last part.
