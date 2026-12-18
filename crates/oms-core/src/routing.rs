@@ -59,9 +59,11 @@ impl Plan {
             let (outcome, reasons, kind) = match i.cmp(&at) {
                 std::cmp::Ordering::Less => (
                     Outcome::Tried,
-                    failed
-                        .map(|a| vec![a.error.message.clone()])
-                        .unwrap_or_default(),
+                    // A worker's error can quote anything; it is kept short and scrubbed.
+                    vec![failed.map_or("not run".into(), |a| {
+                        let text = crate::scrub::redact(&a.error.message);
+                        crate::scrub::head(&text, 160).to_string()
+                    })],
                     failed.map(|a| a.error.kind),
                 ),
                 std::cmp::Ordering::Equal => (Outcome::Chosen, c.reasons.clone(), None),
@@ -831,11 +833,18 @@ mod tests {
             model: None,
             error: Failure::new(FailureKind::RateLimited, "busy"),
         };
-        let moved = p.candidates(1, &[failed]);
+        let moved = p.candidates(1, std::slice::from_ref(&failed));
         assert_eq!(
             (moved[0].outcome, moved[0].kind),
             (Outcome::Tried, Some(FailureKind::RateLimited))
         );
+        assert_eq!(moved[0].reasons, ["busy"]);
+        let long = Attempt {
+            error: Failure::new(FailureKind::RateLimited, "x".repeat(500)),
+            ..failed
+        };
+        assert_eq!(p.candidates(1, &[long])[0].reasons[0].len(), 160);
+        assert_eq!(p.candidates(1, &[])[0].reasons, ["not run"]);
         assert_eq!(
             (moved[1].outcome, &moved[1].reasons[..]),
             (

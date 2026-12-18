@@ -344,14 +344,15 @@ async function models(host: StatusHost, ctx: ExtensionContext): Promise<string> 
 			.then(({ candidates }) => candidates, (e: Error) => e.message);
 	const [{ providers }, read, write] = await Promise.all([host.core.call("providers.list", {}), route("read_only"), route("write")]);
 	const out = providers.map((p) => `${format.provider(p)}\n${format.models(p)}`);
+	const capped = (lines: string[], most = 20) => (lines.length > most ? [...lines.slice(0, most), `+${lines.length - most} more`] : lines).map((l) => `  ${l}`);
 	out.push("Routing now, a dry run:", "read-only asks:");
 	if (typeof read === "string") out.push(`  ${read}`);
-	else out.push(...format.why(read).map((l) => `  ${l}`));
+	else out.push(...capped(format.why(read)));
 	const same = (c: Candidate) => typeof read !== "string" && read.some((r) => r.provider === c.provider && r.outcome === c.outcome && r.model === c.model);
 	if (typeof write === "string") out.push(`write delegates: ${write}`);
 	else {
 		const changed = write.filter((c) => !same(c));
-		out.push(changed.length ? "write delegates, where they differ:" : "write delegates: the same.", ...format.why(changed).map((l) => `  ${l}`));
+		out.push(changed.length ? "write delegates, where they differ:" : "write delegates: the same.", ...capped(format.why(changed)));
 	}
 	return out.join("\n");
 }

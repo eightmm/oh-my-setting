@@ -562,13 +562,13 @@ fn doctor_says_per_provider_what_worked_what_failed_and_where_a_failure_goes() {
         codex.contains("version codex 9.9.9: no run seen working on it yet"),
         "{text}"
     );
-    // A busy machine can make it a second or two.
+    // However long ago, in whatever unit the span uses.
     assert!(
         codex.contains("no success recorded; last failure "),
         "{codex}"
     );
     assert!(
-        codex.contains(" s ago: auth_required: Not logged in"),
+        codex.contains(" ago: auth_required: Not logged in"),
         "{codex}"
     );
     assert!(codex.contains("a read-only ask goes here; if it fails: claude, then agy"));
@@ -578,7 +578,7 @@ fn doctor_says_per_provider_what_worked_what_failed_and_where_a_failure_goes() {
         "{text}"
     );
     assert!(claude.contains("3 models; limits readable"));
-    assert!(claude.contains("last success ") && claude.contains(" s ago; no failure recorded"));
+    assert!(claude.contains("last success ") && claude.contains(" ago; no failure recorded"));
     assert!(claude.contains("a read-only ask comes here as a fallback; if it fails: agy"));
     let kiro = "a read-only ask skips it: kiro is not in `order`, so it runs only when named";
     assert!(said("kiro").contains(kiro), "{text}");
