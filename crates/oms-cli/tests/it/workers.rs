@@ -1,7 +1,6 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
 use crate::rig::{Client, Rig, alive, eventually};
 use serde_json::{Value, json};
-use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::BTreeSet,
     fs,
@@ -998,9 +997,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     // This core dies too: before it, git with its lock; then while it cleans up.
     let gates = "#!/bin/sh\ncase \"$*\" in *\"worktree remove\"*) gate=remove;; *) gate=collect;; esac\n\
                  while [ ! -e ~/$gate ]; do sleep 0.05; done\nexec /usr/bin/git \"$@\"\n";
-    let git = rig.home.join("bin/git");
-    rig.put("bin/git", gates);
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o755)).unwrap();
+    let git = rig.program("bin/git", gates);
     fs::write(rig.repo.join(format!(".git/worktrees/{id}/index.lock")), "").unwrap();
     let mut c = rig.serve_raw();
     let hello = c
@@ -1120,8 +1117,7 @@ fn cancelling_while_the_copy_is_made_leaves_nothing_behind() {
     let rig = Rig::new();
     let slow = "#!/bin/sh\n/usr/bin/git \"$@\" || exit\ncase \"$*\" in *'worktree add'*) \
                 echo x >\"$HOME/copied\"; sleep 60 ;; esac\n";
-    rig.put("bin/git", slow);
-    fs::set_permissions(rig.home.join("bin/git"), fs::Permissions::from_mode(0o755)).unwrap();
+    rig.program("bin/git", slow);
     let mut c = rig.serve();
     let id = c.run("x", json!({"provider": "codex", "mode": "write"}));
     eventually("the copy exists", || !rig.read("copied").is_empty());

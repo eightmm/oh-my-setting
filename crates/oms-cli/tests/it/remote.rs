@@ -264,10 +264,7 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
     other.wait().unwrap();
 
     // A file system without locks, and a login file that eats the start of the script.
-    let flock = rig.home.join("far/bin/flock");
-    rig.put("far/bin/flock", "#!/bin/sh\nexit 69\n");
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-    fs::set_permissions(&flock, mode).unwrap();
+    rig.program("far/bin/flock", "#!/bin/sh\nexit 69\n");
     assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
     rig.put("far.eats", "30");
     let eaten = rig.cli(&["on", "lab", "--", "echo x >> ~/eaten"]);
@@ -708,10 +705,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
 
 /// A program there that comes before the real one.
 fn tool(rig: &Rig, name: &str, text: &str) {
-    let path = format!("far/bin/{name}");
-    rig.put(&path, text);
-    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
-    fs::set_permissions(rig.home.join(path), mode).unwrap();
+    rig.program(&format!("far/bin/{name}"), text);
 }
 fn id(o: &Output) -> String {
     let text = err(o);

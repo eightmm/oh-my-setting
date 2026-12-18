@@ -868,9 +868,7 @@ fn a_providers_own_cli_opens_as_an_account() {
     let shim = "#!/bin/sh\necho \"$0 $*\"\nenv\n";
     for name in ["codex", "claude"] {
         rig.uninstall(name);
-        rig.put(&format!("bin/{name}"), shim);
-        let path = rig.home.join("bin").join(name);
-        fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        rig.program(&format!("bin/{name}"), shim);
     }
     let shown = |rig: &Rig, args: &[&str]| {
         let out = rig.cli(args);

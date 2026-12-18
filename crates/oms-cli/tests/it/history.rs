@@ -353,11 +353,10 @@ fn a_file_saved_during_an_undo_is_kept() {
     let mut r = Repo::new("echo 1 > a; echo 1 > b; echo 1 > gone; git add .; git commit -qm c");
     let turn = r.turn("x", &[], "echo 2 > a; echo 2 > b; rm gone");
     // The last command of Git before the files are written.
-    r.rig.put(
+    r.rig.program(
         "bin/git",
         "#!/bin/sh\n/usr/bin/git \"$@\" || exit\ncase \"$*\" in *write-tree) [ ! -e \"$HOME/race\" ] || . \"$HOME/race\" ;; esac\n",
     );
-    r.sh("chmod +x ../bin/git");
     for (race, kept, hit) in [
         ("echo user > b", "2\nuser\n", "b"),
         ("echo user > gone", "2\n2\nuser\n", "gone"),
@@ -393,11 +392,11 @@ fn files_outside_a_sparse_checkout_and_vanishing_ones_are_no_trouble() {
     r.undo(&turn["id"], json!({}));
     assert_eq!(r.sh("cat out/f"), "3\n");
     // Listed as untracked, and gone before Git reads it.
-    r.rig.put(
+    r.rig.program(
         "bin/git",
         "#!/bin/sh\n/usr/bin/git \"$@\" || exit\ncase \"$*\" in *--others*) rm -f *.swp ;; esac\n",
     );
-    r.sh("chmod +x ../bin/git; echo s > tmp.swp");
+    r.sh("echo s > tmp.swp");
     assert!(r.call("workspace.changes", json!({})).unwrap()["tree"].is_string());
     assert!(!r.rig.repo.join("tmp.swp").exists());
 }

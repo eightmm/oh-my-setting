@@ -67,6 +67,35 @@ impl Rig {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
+    /// Puts a program in the private HOME. Another process writes it: while a file is
+    /// open for writing, here or in a child forked by a test running beside this one,
+    /// every start of it fails with "Text file busy". It replaces the file rather than
+    /// writing into one that may be running.
+    pub fn program(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.home.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let script = r#"cat >"$1.new" && chmod 755 "$1.new" && mv -f "$1.new" "$1""#;
+        let mut sh = Command::new("sh")
+            .args(["-c", script, "sh"])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sh.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(sh.wait().unwrap().success(), "{name}");
+        path
+    }
+    /// The same for a copy of the real binary.
+    pub fn copy_of_oms(&self, name: &str) -> PathBuf {
+        let path = self.home.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let cp = Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_oms-v2"))
+            .arg(&path)
+            .status();
+        assert!(cp.unwrap().success());
+        path
+    }
     pub fn read(&self, name: &str) -> String {
         fs::read_to_string(self.home.join(name)).unwrap_or_default()
     }
