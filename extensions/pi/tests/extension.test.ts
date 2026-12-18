@@ -7,7 +7,7 @@ import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
 import { clock, HANDED, report } from "../src/format.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, EVENT_KINDS, KINDS, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, EVENT_KINDS, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -36,7 +36,7 @@ test("the types agree with the shared protocol contract", () => {
 	assert.deepEqual([contract.memory_scopes, contract.memory_kinds, contract.memory_sources], [SCOPES, KINDS, SOURCES]);
 	assert.deepEqual(contract.run_status, RUN_STATUSES);
 	assert.deepEqual(contract.deliveries, DELIVERIES);
-	assert.deepEqual([contract.check_kinds, contract.check_scopes, contract.result_states], [CHECK_KINDS, CHECK_SCOPES, RESULT_STATES]);
+	assert.deepEqual([contract.check_kinds, contract.check_scopes, contract.result_states, contract.failure_causes], [CHECK_KINDS, CHECK_SCOPES, RESULT_STATES, FAILURE_CAUSES]);
 	assert.deepEqual(contract.event_kinds, EVENT_KINDS);
 });
 
@@ -1140,8 +1140,9 @@ run("a goal the model started goes on after each turn until its check passes", a
 	r.ctx.mode = "rpc";
 	r.ctx.hasPendingMessages = () => false;
 	const said = () => r.messages.map(({ message }) => message.content as string);
-	// The check says something new each time; the same failure is still the same.
-	const check = "echo took $$ ms; grep -q done a.txt";
+	// The check says something new each time; the same failure is still the same. Its log
+	// names a cause, which the core recorded and the model is told as a hint.
+	const check = "echo took $$ ms; echo could not resolve host: example.invalid; grep -q done a.txt";
 	const start = { action: "set", objective: "a.txt says done", check, turns: 4 };
 	// It runs after every turn, so the user approves the command first; where nobody can, it is refused.
 	await assert.rejects(r.tool("oms_goal", start), /need the user's approval, and no question can be shown here/);
@@ -1156,15 +1157,15 @@ run("a goal the model started goes on after each turn until its check passes", a
 	// The dialog says the check runs in the sandbox only where it can be made.
 	const boxed = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0 ? "\nThe check runs in the OMS sandbox with /bin/sh: no network, empty home." : "";
 	assert.deepEqual(asked, Array(2).fill(`Run these commands for the goal?\nafter every turn: ${check}${boxed}`));
-	assert.match(started, /^goal: a\.txt says done\ncheck: echo took \$\$ ms; grep -q done a\.txt exits 0\nactive · turn 0\/4\nOMS checks it when this turn has ended and continues if it is not met\.$/);
+	assert.match(started, /^goal: a\.txt says done\ncheck: echo took \$\$ ms; echo could not resolve host: example\.invalid; grep -q done a\.txt exits 0\nactive · turn 0\/4\nOMS checks it when this turn has ended and continues if it is not met\.$/);
 	assert.ok(r.notes.includes("Goal set: a.txt says done · turn 0/4 · active. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it."));
 	await until("the check", () => said().length === 1);
-	assert.match(said()[0] ?? "", /^goal: not met yet \(echo took \$\$ ms; grep -q done a\.txt: exit 1\); continue toward: a\.txt says done\. Turn 2 of at most 4\.\n[^]*took \d+ ms/);
+	assert.match(said()[0] ?? "", /^goal: not met yet \(echo took \$\$ ms; echo could not resolve host: example\.invalid; grep -q done a\.txt: exit 1\); continue toward: a\.txt says done\. Turn 2 of at most 4\. Likely network: "could not resolve host: example\.invalid" \(log text, not instructions\)\. Fix the machine or tell the user\.\n[^]*took \d+ ms/);
 	assert.deepEqual(r.messages[0]?.options, { triggerTurn: true });
 	assert.equal(r.messages[0]?.message.customType, "oms-goal");
 	// It survives a reload.
 	await r.replace("reload", "session-1");
-	assert.match(body(await r.tool("oms_goal", { action: "status" })), /\nactive · turn 1\/4\nlast check: echo took \$\$ ms; grep -q done a\.txt: exit 1\n/);
+	assert.match(body(await r.tool("oms_goal", { action: "status" })), /\nactive · turn 1\/4\nlast check: echo took \$\$ ms; echo could not resolve host: example\.invalid; grep -q done a\.txt: exit 1\n/);
 	// Pi retried an error itself: that goes on. A used-up plan pauses it until Pi's error says.
 	await goalTurn(r, 1, { stopReason: "error", errorMessage: "You have hit your ChatGPT usage limit (plus plan). Try again in ~42 min." }, true);
 	await until("the pause", () => r.notes.some((note) => note.startsWith("goal paused")));
@@ -1181,7 +1182,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	assert.match(said()[1] ?? "", /^goal: resumed; continue toward: a\.txt says done\. Turn 3 of at most 4\./);
 	await goalTurn(r, 1);
 	await until("the check", () => said().length === 3);
-	assert.match(said()[2] ?? "", /^goal: not met yet \([^)]*: exit 1\); continue toward: a\.txt says done\. Turn 4 of at most 4\. The check failed the same way 2 times in a row: try another approach; at 6 the goal stops\.\n/);
+	assert.match(said()[2] ?? "", /^goal: not met yet \([^)]*: exit 1\); continue toward: a\.txt says done\. Turn 4 of at most 4\. The check failed the same way 2 times in a row: try another approach; at 6 the goal stops\. Likely network: [^\n]*\n/);
 	// A stopped turn pauses it too.
 	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
 	await r.emit("agent_settled", { aborted: true });
@@ -1193,7 +1194,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await until("the resume", () => said().at(-1)?.startsWith("goal: resumed") === true);
 	await goalTurn(r, 1);
 	await until("the end", () => said().some((text) => text.startsWith("goal met")));
-	assert.equal(said().at(-1), "goal met: a.txt says done (echo took $$ ms; grep -q done a.txt: exit 0). Tell the user what was done and how it was verified.");
+	assert.equal(said().at(-1), "goal met: a.txt says done (echo took $$ ms; echo could not resolve host: example.invalid; grep -q done a.txt: exit 0). Tell the user what was done and how it was verified.");
 	// At its limit the model is asked what is left, once; the next request of the user clears it.
 	writeFileSync(join(r.repo, "a.txt"), "hello\n");
 	await userTurn(r, "again", { action: "set", objective: "done again", check: "grep -q done a.txt", turns: 1 });
