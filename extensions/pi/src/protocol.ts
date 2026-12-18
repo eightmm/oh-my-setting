@@ -230,7 +230,7 @@ export interface Work {
 		held: boolean;
 		/** Slurm's words, such as `RUNNING` or, for an array, `2 RUNNING, 1 PENDING`. */
 		state: string;
-		rows: { reason: string | null; gpus: number | null; output: string | null }[];
+		rows: { reason: string | null; gpus: number | null; gpu_type?: string | null; output: string | null }[];
 	} | null;
 }
 
@@ -276,6 +276,13 @@ export interface Methods {
 	"github.status": [{ cwd: string; refresh?: boolean }, { reading: Reading<Hosted> | null; again_secs: number | null }];
 	/** What OMS started elsewhere for this project; empty without registered machines. */
 	"machines.status": [{ cwd: string; refresh?: boolean }, { machines: Machine[]; work: Work[]; again_secs: number | null }];
+	/** The user's own Slurm jobs on every cluster, also those OMS did not submit; only read. */
+	"machines.jobs": [
+		{ machine?: string; failed?: boolean; since_secs?: number; refresh?: boolean },
+		{ clusters: { name: string; status: string; detail: string | null }[]; jobs: unknown[]; text: string },
+	];
+	/** Where a job of so many GPUs could go, as observations. */
+	"machines.fit": [{ gpus: number; gpu_type?: string; hours?: number; refresh?: boolean }, { machines: unknown[]; text: string }];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
 	"history.record": [
 		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },

@@ -125,6 +125,22 @@ impl Record {
     pub fn live(&self) -> bool {
         matches!(self.progress, Progress::Running | Progress::Unknown)
     }
+    /// Whether a job that Slurm shows under this record's number is the one it
+    /// submitted: numbers come round again, and a cluster set up anew starts over. It
+    /// was not submitted before this record began (5 minutes for clocks that differ),
+    /// and it is in the directory Slurm named for it before. Not by a later submit
+    /// time: Slurm gives a requeued job a new one.
+    pub fn owns(&self, job: &Job) -> bool {
+        let Some(slurm) = &self.slurm else {
+            return false;
+        };
+        let older = job
+            .submitted_at
+            .is_some_and(|at| at < self.started_at - 300);
+        let rows = &slurm.rows;
+        let elsewhere = !rows.is_empty() && !rows.iter().any(|r| r.directory == job.directory);
+        slurm.job.as_deref() == Some(&*job.id) && !older && !elsewhere
+    }
 }
 
 pub struct Asked<'a> {
@@ -229,7 +245,7 @@ const EATEN: &str = "a login file there reads what is meant for OMS";
 
 /// How one connection ended.
 #[derive(Debug, PartialEq)]
-enum Contact {
+pub(crate) enum Contact {
     /// The script said its last word.
     Said,
     /// `ssh` never got in, so nothing can have run there.
@@ -275,7 +291,7 @@ impl<'a> Link<'a> {
     }
 
     /// Runs the script there. `said` gets its words, `bytes` what comes between.
-    async fn contact(
+    pub(crate) async fn contact(
         &self,
         vars: &[(&str, &str)],
         paths: &[String],
@@ -819,6 +835,8 @@ async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading<Found>> {
 
 /// Takes over what a look found; false when it says nothing about this one.
 fn learn(record: &mut Record, found: &Found) -> bool {
+    // Its number alone may be another job's by now.
+    let owned: Vec<_> = found.jobs.iter().filter(|j| record.owns(j)).collect();
     let Some(slurm) = &mut record.slurm else {
         let mine = found.runs.iter().find(|(id, _)| *id == record.id);
         if let Some((_, code)) = mine {
@@ -826,8 +844,10 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         }
         return mine.is_some();
     };
-    let Some(job) = &slurm.job else { return false };
-    let rows: Vec<_> = found.jobs.iter().filter(|j| j.id == *job).collect();
+    if slurm.job.is_none() {
+        return false;
+    }
+    let rows = owned;
     if rows.is_empty() && found.blind {
         slurm.state = "out of the queue; the accounting does not answer".into();
         return true;
@@ -873,9 +893,15 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     slurm.rows = rows
         .map(|row| Job {
             output: row.output.clone().or_else(|| named(row)),
+            gpu_type: (row.gpu_type.clone())
+                .or_else(|| before.iter().find(|b| b.task == row.task)?.gpu_type.clone()),
             ..row.clone()
         })
         .collect();
+    // What Slurm last said of it tells its job from another of the same number later.
+    if slurm.rows.is_empty() {
+        slurm.rows = before;
+    }
     true
 }
 
@@ -1025,9 +1051,19 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     let mut record = load(store, id)?;
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
-    if record.slurm.is_some() {
+    if let Some(job) = record.slurm.as_ref().and_then(|s| s.job.clone()) {
+        mine(&link, &record, &job).await?;
         control(&link, &record, "scancel").await?;
-        // What became of it is seen at the next look.
+        // Said as Slurm shows it after the cancel, not as it was before.
+        let seen = look(&link, true, 0).await;
+        let mut record = load(store, id)?;
+        let live = record.live();
+        if let Some(slurm) = record.slurm.as_mut().filter(|_| live) {
+            slurm.state = match seen.ok().filter(|s| s.error.is_none()) {
+                Some(_) => format!("cancel requested; Slurm still shows {}", slurm.state),
+                None => "cancel requested; nobody could check yet".into(),
+            };
+        }
         return Ok(record);
     }
     let mut heard = None;
@@ -1045,6 +1081,41 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     record.seen_at = crate::now();
     save(store, &record)?;
     Ok(record)
+}
+
+/// Nothing is cancelled unless Slurm's job of that number is still the one this record
+/// submitted: Slurm gives a number again once its job is gone.
+async fn mine(link: &Link<'_>, record: &Record, job: &str) -> Result<()> {
+    let no = |why: String| Err(Failure::invalid(format!("{why}; nothing was cancelled")));
+    if !record.live() {
+        return no(format!(
+            "{} has ended, and job {job} may be another job by now",
+            record.id
+        ));
+    }
+    let seen = look(link, true, 0).await?;
+    let Some(found) = seen.value.filter(|_| seen.error.is_none()) else {
+        let why = seen
+            .error
+            .map_or(String::new(), |e| format!(": {}", e.message));
+        return Err(Failure::new(
+            FailureKind::TransportError,
+            format!(
+                "nobody could check that job {job} is still this one{why}; nothing was cancelled"
+            ),
+        ));
+    };
+    let rows: Vec<_> = found.jobs.iter().filter(|j| j.id == job).collect();
+    match rows.iter().find(|j| !record.owns(j)) {
+        Some(other) if !rows.iter().any(|j| record.owns(j)) => no(format!(
+            "job {job} on {} was submitted at {}, and {} began at {}: it is another job",
+            record.machine,
+            other.submitted_at.unwrap_or_default(),
+            record.id,
+            record.started_at
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Brings files of a command's directory here, into a new directory of its own.

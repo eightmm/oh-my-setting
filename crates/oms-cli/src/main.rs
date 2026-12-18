@@ -28,6 +28,7 @@ macro_rules! say {
 
 mod bench;
 mod ci;
+mod clusters;
 mod doctor;
 mod on;
 mod pane;
@@ -155,6 +156,11 @@ enum Command {
         /// Connect to this one now and say what it has, also of GPUs.
         name: Option<String>,
     },
+    /// Your Slurm jobs on every registered cluster, also those OMS did not submit; only read.
+    ///
+    /// What runs and waits, from squeue, and what ended within --since, from the
+    /// accounting. With --gpus it says instead where such a job could go.
+    Jobs(clusters::Jobs),
     /// The sessions that go on here, the last used first.
     Sessions,
     /// Open a provider's own CLI as one of your accounts, for example to log in.
@@ -316,6 +322,12 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             () = stop_signal() => Ok(ExitCode::from(130)),
         };
     }
+    if let Command::Jobs(args) = command {
+        return tokio::select! {
+            done = clusters::run(args, json) => done,
+            () = stop_signal() => Ok(ExitCode::from(130)),
+        };
+    }
     if let Command::Sessions = command {
         sessions(json);
         return Ok(ExitCode::SUCCESS);
@@ -340,6 +352,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         | Command::On { .. }
         | Command::Attach { .. }
         | Command::Machines { .. }
+        | Command::Jobs(_)
         | Command::Sessions => {
             unreachable!("handled above")
         }

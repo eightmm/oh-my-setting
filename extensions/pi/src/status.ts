@@ -172,6 +172,20 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 	].join("\n");
 }
 
+/** Only read: OMS never touches a job it did not submit. */
+async function clusters(
+	{ core }: StatusHost,
+	asked: { machine?: string; failed?: boolean; since_hours?: number; gpus?: number; gpu_type?: string; hours?: number },
+): Promise<string> {
+	const { machine, failed, since_hours, gpus, gpu_type, hours } = asked;
+	const reply = gpus
+		? core.call("machines.fit", { gpus, gpu_type, hours, refresh: true })
+		: core.call("machines.jobs", { machine, failed, since_secs: since_hours && Math.round(since_hours * 3600), refresh: true });
+	// A core of an older version does not know these.
+	const { text } = await reply.catch((error: Error) => ({ text: orUnknown(error) }));
+	return text || "No machine has scheduler = \"slurm\" in the configuration.";
+}
+
 const WORKERS = new Set(["oms_delegate", "oms_result"]);
 
 /** The parts add up to what Pi would send, but only Pi's total is counted. */
@@ -228,21 +242,28 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 }
 
 export function status(pi: ExtensionAPI, host: StatusHost): void {
-	const abouts = ["work", "models", "context"] as const;
+	const abouts = ["work", "models", "context", "clusters"] as const;
 	pi.registerTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
 			"The whole state in one call: Git, CI and pull request, agents and jobs with failures, other computers and how to use them, what is left of each plan, paid approvals, context use. " +
-			"models: providers, models, efforts. context: what fills the context window.",
+			"models: providers, models, efforts. context: what fills the context window. " +
+			"clusters: every Slurm job of the user, OMS's or not (machine, failed, since_hours filter); with gpus (gpu_type, hours), where such a job could go.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
 		],
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
 			revoke_paid: Type.Optional(Type.Boolean({ description: "Withdraw the user's approvals of paid runs" })),
+			machine: Type.Optional(Type.String()),
+			failed: Type.Optional(Type.Boolean()),
+			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
+			gpus: Type.Optional(Type.Integer({ minimum: 1 })),
+			gpu_type: Type.Optional(Type.String()),
+			hours: Type.Optional(Type.Integer({ minimum: 1 })),
 		}),
-		async execute(_id, { about, revoke_paid }, _signal, _onUpdate, ctx) {
+		async execute(_id, { about, revoke_paid, ...asked }, _signal, _onUpdate, ctx) {
 			if (revoke_paid) {
 				const gone = host.paid.revoke();
 				const text = gone.length ? `Withdrawn: ${gone.join(", ")}. OMS asks again before a paid run; runs still waiting do not start, runs already started go on.` : "No paid account was approved.";
@@ -253,7 +274,9 @@ export function status(pi: ExtensionAPI, host: StatusHost): void {
 					? context(pi, ctx)
 					: about === "models"
 						? (await host.core.call("providers.list", {})).providers.map((p) => `${format.provider(p)}\n${format.models(p)}`).join("\n")
-						: await work(host, ctx);
+						: about === "clusters"
+							? await clusters(host, asked)
+							: await work(host, ctx);
 			return { content: [{ type: "text", text }], details: {} };
 		},
 	});

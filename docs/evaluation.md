@@ -95,7 +95,8 @@ one thing twice, and shortened descriptions. These stayed: the paid-use, undo/ap
 handoff consent rules, the warnings not to poll background commands, every parameter,
 and the parameters of the handoff brief, which shape what the next session gets. The
 tool text was not tried on a model after the cut. A test now fails if it grows past
-4,900 characters.
+5,300 characters: 4,896 after the cut, then 5,274 with the cluster view of `oms_status`
+(about 95 tokens more by estimate).
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
