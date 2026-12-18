@@ -270,7 +270,8 @@ export interface Methods {
 	];
 	/** The text without routine lines, and how many of those there were. */
 	"output.digest": [{ text: string }, { text: string; dropped: number }];
-	"workspace.changes": [{ cwd: string; since?: string }, Changes];
+	/** `job`: a look before a background command, which starts no turn. */
+	"workspace.changes": [{ cwd: string; since?: string; job?: boolean }, Changes];
 	"workspace.status": [{ cwd: string }, GitState];
 	/** `reading` is null where GitHub has no part; `again_secs` tells when something is due. */
 	"github.status": [{ cwd: string; refresh?: boolean }, { reading: Reading<Hosted> | null; again_secs: number | null }];

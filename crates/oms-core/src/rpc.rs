@@ -98,6 +98,9 @@ struct Providers {
 struct Since {
     cwd: String,
     since: Option<String>,
+    /// A look for a background command, which starts no turn.
+    #[serde(default)]
+    job: bool,
 }
 
 #[derive(Deserialize)]
@@ -463,7 +466,7 @@ impl Server {
             }
             "workspace.changes" => {
                 let p: Since = parse(params)?;
-                json!(manager.changes(&p.cwd, p.since.as_deref()).await?)
+                json!(manager.changes(&p.cwd, p.since.as_deref(), !p.job).await?)
             }
             "workspace.status" => {
                 let p: Place = parse(params)?;

@@ -151,7 +151,7 @@ export function jobs(
 					// Before it starts, so that what it writes counts too; a slow look is skipped.
 					const tree = await within(
 						HINT,
-						core.call("workspace.changes", { cwd }).then(({ tree }) => tree ?? undefined, () => undefined),
+						core.call("workspace.changes", { cwd, job: true }).then(({ tree }) => tree ?? undefined, () => undefined),
 					);
 					const { run } = await core.call("job.start", {
 						command,

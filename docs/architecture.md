@@ -317,7 +317,7 @@ field changes meaning.
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell` | `run`; returns at once |
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
-| `workspace.changes` | `cwd`, `since` | `tree` of the files now, `files` that differ from `since` |
+| `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `github.status` | `cwd`, `refresh` | the `reading` for the commit here, in how many seconds it is worth asking again |
 | `machines.status` | `cwd`, `refresh` | `machines`, the `work` of this project there, `again_secs` |
