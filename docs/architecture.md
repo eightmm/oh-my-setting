@@ -623,6 +623,28 @@ its own with `OOMPolicy=continue`: a build or training that takes too much ends 
 the agent sees it fail. Nothing changes outside tmux (`tmux = false`), without systemd, or
 where a limit of your own ends Pi itself.
 
+## Projects
+
+All projects of the user share one state directory, so one look at its files shows what
+goes on in each: the `projects` tab of the Agent Hub (`/oms projects`), `oms-v2 projects`
+for a phone over SSH, and a line in the HUD when a patch, or a goal paused within two days,
+waits in another project. `projects.overview` reads only run records of the last seven days (by the time in
+a run's id, or a record written since), the goal files, the times in the change history
+and the sessions the caller passes; no Git, no SSH and no model, and off the core's async
+workers. A project is a main worktree: a linked worktree is found by the `gitdir:` line in
+the first 4 KB of its `.git` file, when that names a `worktrees/<name>` directory that is
+there, and counted under it; a submodule, a directory outside Git and a checkout whose
+worktree entry is gone are projects of their own. The answer for a directory is kept a
+minute, so a new repository or worktree shows within one. A remote job joins the project
+here of its name if exactly one has it, and is a row of its own otherwise. For each it
+gives counts (running, waiting, failed and done within a day, patches that wait), goals
+active or paused, the sessions there, the last change, and
+up to three ids of live and of failed runs; a goal paused and untouched for two days no
+longer waits for the user;
+never a task, a goal's text or what a run said, so nothing of another project reaches the
+conversation. Enter in the tab lists that project's runs (`agent.list` with `cwd`). The HUD
+asks once a minute, as it reads Git.
+
 ## GitHub
 
 `github.rs` asks one question through your own `gh`, which keeps the login to itself:
@@ -848,7 +870,8 @@ type `/reload` once they have finished.
 | `agent.run` | `action`, `task`, `cwd`, options | `run`, `duplicate`; returns at once |
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
-| `agent.list` | `session`, `limit` | `runs`, newest first |
+| `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit` | `runs`, newest first |
+| `projects.overview` | `cwd`, `sessions` (as `oms-v2 sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
 | `agent.result` | `id` | `run`, full `text` |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |

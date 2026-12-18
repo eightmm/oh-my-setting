@@ -14,6 +14,7 @@ pub mod machines;
 pub mod memory;
 pub mod patches;
 pub mod process;
+pub mod projects;
 pub mod provider;
 pub mod quota;
 pub mod remote;
