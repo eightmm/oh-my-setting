@@ -42,6 +42,8 @@ const MAX_SUMMARY: usize = 6000;
 const UNREAD: usize = 8;
 /// Instructions for one run; more than that is another task.
 const MAX_ADDED: usize = 32;
+/// Turn starts the core remembers: one per session, and a few turns more.
+const LOOKS: usize = 16;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -89,8 +91,10 @@ pub struct Manager {
     withdrawals: Mutex<HashMap<(String, Option<String>), i64>>,
     notices: Option<mpsc::Sender<Notice>>,
     closing: AtomicBool,
-    /// What the latest snapshots did not hold, by tree.
+    /// What the latest snapshots that may start a turn did not hold, by tree.
     looks: Mutex<VecDeque<(String, history::Start)>>,
+    /// Whether an older one had to make room.
+    forgot: AtomicBool,
     writing: tokio::sync::Mutex<()>,
     /// Held while the work of a dead core is collected.
     recovering: Arc<tokio::sync::Mutex<()>>,
@@ -158,6 +162,7 @@ impl Manager {
             notices,
             closing: AtomicBool::new(false),
             looks: Mutex::default(),
+            forgot: AtomicBool::new(false),
             writing: Default::default(),
             recovering: Default::default(),
         }))
@@ -1186,14 +1191,24 @@ impl Manager {
         Ok(())
     }
 
-    pub async fn changes(&self, cwd: &str, since: Option<&str>) -> Result<workspace::Changes> {
+    /// Only a look that may start a turn (`turn`) is kept for `record_turn`;
+    /// others, like that before a background command, would push turns out.
+    pub async fn changes(
+        &self,
+        cwd: &str,
+        since: Option<&str>,
+        turn: bool,
+    ) -> Result<workspace::Changes> {
         let at = SystemTime::now();
         let mut seen = history::look(&self.store, Path::new(cwd), since).await?;
-        if let (None, Some(tree)) = (since, &seen.tree) {
+        if let (None, true, Some(tree)) = (since, turn, &seen.tree) {
             let mut looks = lock(&self.looks);
             let unseen = std::mem::take(&mut seen.left_out);
             looks.push_front((tree.clone(), history::Start { at, unseen }));
-            looks.truncate(16);
+            if looks.len() > LOOKS {
+                looks.truncate(LOOKS);
+                self.forgot.store(true, Ordering::Relaxed);
+            }
         }
         Ok(seen)
     }
@@ -1214,8 +1229,13 @@ impl Manager {
         let looks = lock(&self.looks).clone();
         let start = looks.into_iter().find(|(tree, _)| *tree == turn.since);
         // Without it a file that was only ignored would pass for a new one.
-        let (_, start) =
-            start.ok_or_else(|| Failure::invalid("the OMS core was restarted during this turn"))?;
+        let (_, start) = start.ok_or_else(|| {
+            Failure::invalid(if self.forgot.load(Ordering::Relaxed) {
+                format!("the OMS core no longer knows the start of this turn: {LOOKS} turns began since, or it was restarted")
+            } else {
+                "the OMS core was restarted during this turn".into()
+            })
+        })?;
         self.history(&turn.cwd).await?.record(turn, &start).await
     }
 

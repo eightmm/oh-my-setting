@@ -1694,6 +1694,47 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     file.set_modified(read).unwrap();
     let copy = used_by(&seen(&["storage"]), &first).clone();
     assert_eq!(copy["keep"], unread, "{copy}");
+    // Requeued, run and ended again a moment ago: the controller names the new submit
+    // while the accounting still names the run that was requeued. The copy is neither
+    // taken by a start nor removed.
+    rig.cli(&["attach", &first]);
+    assert_eq!(used_by(&seen(&["storage"]), &first)["keep"], Value::Null);
+    fs::remove_file(rig.home.join("far/slurm/101.gone")).unwrap();
+    set(&rig, "101", 1, "COMPLETED");
+    set(&rig, "101", 8, &(submitted + 300).to_string());
+    let lag = format!("{}\nREQUEUED\n", submitted + 200);
+    rig.put("far/slurm/101.lag", &lag);
+    let again = [
+        "on",
+        "lab",
+        "--submit",
+        "--again",
+        "--",
+        "--time=1:00:00",
+        "job.sh",
+    ];
+    let sent = rig.cli(&again);
+    assert!(sent.status.success(), "{sent:?}");
+    let text = out(&sent);
+    let fourth = text.split("attach ").nth(1).unwrap().split('`').next();
+    let fourth = fourth.unwrap().to_string();
+    let all = seen(&["cleanup", "--yes"]);
+    assert_ne!(
+        used_by(&all, &first)["path"],
+        used_by(&all, &fourth)["path"]
+    );
+    let copy = used_by(&all, &first);
+    assert!(there(copy) && copy["keep"] == unread, "{copy}");
+    // The controller alone tells, whatever the accounting's old row says.
+    rig.put("far/slurm/101.lag", &lag.replace("REQUEUED", "COMPLETED"));
+    let copy = used_by(&seen(&["storage"]), &first).clone();
+    assert_eq!(copy["keep"], unread, "{copy}");
+    rig.put("far/slurm/101.lag", &lag);
+    // Gone from the controller as well: the accounting's requeued row tells.
+    rig.put("far/slurm/101.gone", "");
+    let copy = used_by(&seen(&["storage"]), &first).clone();
+    assert_eq!(copy["keep"], unread, "{copy}");
+    fs::remove_file(rig.home.join("far/slurm/101.lag")).unwrap();
     rig.cli(&["attach", &first]);
     let gone = seen(&["cleanup", "--yes"]);
     assert!(!there(used_by(&gone, &first)), "{gone:?}");

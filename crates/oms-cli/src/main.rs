@@ -309,6 +309,7 @@ fn fail(e: &Failure) -> ExitCode {
 }
 
 async fn stop_signal() {
+    let _listening = Listening::new();
     let (Ok(mut term), Ok(mut int), Ok(mut hup)) = (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
@@ -321,13 +322,44 @@ async fn stop_signal() {
         _ = int.recv() => {}
         _ = hup.recv() => {}
     }
+    STOPPING.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Commands waiting in [`stop_signal`] now, and whether one of them got its signal.
+/// Such a command ends its own way, stopping its run first; set before the count
+/// goes down, so one of the two always shows it.
+static LISTENING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How long a command that ends its own way gets before helpers are ended for it.
+const OWN_WAY: Duration = Duration::from_secs(20);
+
+struct Listening;
+
+impl Listening {
+    fn new() -> Self {
+        LISTENING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        LISTENING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whether a command handles the stop signal itself.
+fn own_way() -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    STOPPING.load(SeqCst) || LISTENING.load(SeqCst) > 0
 }
 
 /// A command that is not the core: a stop signal first ends the probes and helpers
-/// it started, which run in groups of their own and would outlive it. The command
-/// itself is not dropped, so runs and jobs it supervises are left as they were. The
-/// signals are awaited on a thread of their own, which a command that blocks its
-/// thread does not hold up. The core stops on
+/// it started, which run in groups of their own and would outlive it. A command that
+/// waits for the signal itself (`run`, `bench`, `on` ...) ends its own way and is
+/// only helped along by a second signal or after [`OWN_WAY`]. The signals are awaited
+/// on a thread of their own, which a command that blocks its thread does not hold up. The core stops on
 /// these signals, and the runtime drops what it was still asking, groups and all.
 async fn guarded(command: Command, json: bool) -> Result<ExitCode> {
     if !matches!(command, Command::Serve | Command::Pane { .. }) {
@@ -349,6 +381,14 @@ async fn guarded(command: Command, json: bool) -> Result<ExitCode> {
                     _ = int.recv() => 2,
                     _ = hup.recv() => 1,
                 };
+                if own_way() {
+                    tokio::select! {
+                        _ = term.recv() => {}
+                        _ = int.recv() => {}
+                        _ = hup.recv() => {}
+                        () = tokio::time::sleep(OWN_WAY) => {}
+                    }
+                }
                 oms_core::process::end_helpers();
                 std::process::exit(128 + number);
             };

@@ -455,6 +455,33 @@ fn lost_hidden_and_marked_files_are_named() {
     );
     assert_eq!(r.entries().len(), 5);
 
+    // The looks before background commands start no turn, so a turn with many is still recorded.
+    let since = r.call("workspace.changes", json!({})).unwrap();
+    for n in 0..20 {
+        r.sh(&format!("echo {n} > jobs.txt"));
+        r.call("workspace.changes", json!({"job": true})).unwrap();
+    }
+    let turn = json!({"since": since["tree"], "label": "many jobs"});
+    let entry = r.call("history.record", turn).unwrap()["entry"].take();
+    assert_eq!(names(&entry["files"]), ["jobs.txt"], "{entry}");
+    // Turn starts are kept up to a number; one pushed out is not blamed on a restart.
+    let since = r.call("workspace.changes", json!({})).unwrap();
+    for n in 0..16 {
+        r.sh(&format!("echo {n} > turns.txt"));
+        r.call("workspace.changes", json!({})).unwrap();
+    }
+    let error = r
+        .call("history.record", json!({"since": since["tree"]}))
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("no longer knows the start of this turn: 16 turns began since"),
+        "{error}"
+    );
+    let entries = r.entries().len();
+
     // A core that did not see the start cannot tell hidden files from new ones.
     let since = r.call("workspace.changes", json!({})).unwrap();
     r.core = r.rig.serve();
@@ -467,7 +494,7 @@ fn lost_hidden_and_marked_files_are_named() {
             .unwrap()
             .contains("restarted during this turn")
     );
-    assert_eq!(r.entries().len(), 5);
+    assert_eq!(r.entries().len(), entries);
 }
 
 #[test]

@@ -17,6 +17,8 @@ pub struct Rig {
     pub home: PathBuf,
     pub repo: PathBuf,
     pub env: Vec<(String, String)>,
+    /// Held while the rig lives: a sweep leaves alone a rig whose lock it cannot take.
+    _lock: fs::File,
 }
 
 impl Rig {
@@ -25,11 +27,16 @@ impl Rig {
         static SWEPT: std::sync::Once = std::sync::Once::new();
         SWEPT.call_once(sweep_stale);
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let home = std::env::temp_dir().join(format!("{PREFIX}{}-{serial}", std::process::id()));
+        let (pid, ns) = (std::process::id(), namespace());
+        let home = std::env::temp_dir().join(format!("{PREFIX}{pid}-{ns}-{serial}"));
         let _ = fs::remove_dir_all(&home);
         let repo = home.join("repo");
         fs::create_dir_all(home.join("bin")).unwrap();
         fs::create_dir_all(&repo).unwrap();
+        // Locked before it has its name: a sweep never sees it free.
+        let lock = fs::File::create(home.join("lock.new")).unwrap();
+        lock.lock().unwrap();
+        fs::rename(home.join("lock.new"), home.join(LOCK)).unwrap();
         let home = fs::canonicalize(home).unwrap();
         let repo = fs::canonicalize(repo).unwrap();
         let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/provider.sh");
@@ -45,6 +52,7 @@ impl Rig {
             home,
             repo,
             env: Vec::new(),
+            _lock: lock,
         };
         rig.git(&["init", "-q"]);
         rig.git(&["add", "."]);
@@ -215,18 +223,39 @@ fn remove(home: &Path) {
     }
 }
 
+const LOCK: &str = ".rig.lock";
+
+/// Which PID namespace this process is in: the same PID in another one is another
+/// process, and `kill` there finds nothing of ours.
+fn namespace() -> u64 {
+    use std::os::unix::fs::MetadataExt;
+    fs::metadata("/proc/self/ns/pid").map_or(0, |m| m.ino())
+}
+
 /// The rig a test process made, if that process is gone: it was killed, or exited
-/// before its rigs were dropped.
+/// before its rigs were dropped. A rig with its lock is judged by that alone; one
+/// without (a rig already removed, where something still runs) by its maker's PID,
+/// but only in this namespace.
 fn stale(home: &Path) -> bool {
     let tmp = std::env::temp_dir();
     let real = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+    let parent = home.parent();
+    if parent != Some(tmp.as_path()) && parent != Some(real.as_path()) {
+        return false;
+    }
     let name = home
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or_default();
-    let maker = name
-        .strip_prefix(PREFIX)
-        .and_then(|rest| rest.split('-').next());
+    let Some(rest) = name.strip_prefix(PREFIX) else {
+        return false;
+    };
+    if let Ok(lock) = fs::File::open(home.join(LOCK)) {
+        return lock.try_lock().is_ok();
+    }
+    let mut parts = rest.split('-');
+    let (maker, ns) = (parts.next(), parts.next());
+    let here = ns.and_then(|ns| ns.parse::<u64>().ok()) == Some(namespace());
     let maker = maker
         .and_then(|pid| pid.parse().ok())
         .and_then(rustix::process::Pid::from_raw);
@@ -234,8 +263,7 @@ fn stale(home: &Path) -> bool {
         pid.as_raw_nonzero().get() != std::process::id() as i32
             && rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
     });
-    let parent = home.parent();
-    (parent == Some(tmp.as_path()) || parent == Some(real.as_path())) && gone
+    here && parts.next().is_some() && gone
 }
 
 /// Rigs, and what still runs in them, of this user's test processes that are gone.
@@ -427,16 +455,30 @@ fn a_failed_test_leaves_no_rig_and_nothing_running_in_it() {
 }
 
 #[test]
-fn the_rigs_of_a_test_process_that_is_gone_are_removed() {
+fn a_sweep_removes_only_rigs_nobody_holds() {
     let mut gone = Command::new("true").spawn().unwrap();
     gone.wait().unwrap();
     let tmp = std::env::temp_dir();
-    let theirs = tmp.join(format!("{PREFIX}{}-0", gone.id()));
-    let ours = tmp.join(format!("{PREFIX}{}-999999", std::process::id()));
-    for dir in [&theirs, &ours] {
+    let ns = namespace();
+    let dir = |name: String| {
+        let dir = tmp.join(format!("{PREFIX}{name}"));
         fs::create_dir_all(dir.join("repo")).unwrap();
-    }
+        dir
+    };
+    // Its maker is gone, or so it looks from here: as from another PID namespace.
+    let held = dir(format!("{}-{ns}-0", gone.id()));
+    let lock = fs::File::create(held.join(LOCK)).unwrap();
+    lock.lock().unwrap();
+    let free = dir(format!("{}-{ns}-1", gone.id()));
+    fs::File::create(free.join(LOCK)).unwrap();
+    // Without a lock: of another namespace, or of this one.
+    let elsewhere = dir(format!("{}-{}-2", gone.id(), ns + 1));
+    let here = dir(format!("{}-{ns}-3", gone.id()));
     sweep_stale();
-    assert!(!theirs.exists() && ours.exists());
-    fs::remove_dir_all(&ours).unwrap();
+    assert!(held.exists() && elsewhere.exists());
+    assert!(!free.exists() && !here.exists());
+    drop(lock);
+    sweep_stale();
+    assert!(!held.exists());
+    fs::remove_dir_all(&elsewhere).unwrap();
 }

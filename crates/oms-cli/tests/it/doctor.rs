@@ -465,3 +465,60 @@ fn a_cli_that_stops_answering_is_shown_unknown_and_its_last_reading_stays() {
     assert!(kept["checked_at"].as_i64() > Some(0), "{kept}");
     assert_eq!(kept["checked_at"], claude(&first)["checked_at"], "{kept}");
 }
+
+fn send(signal: &str, pid: u32) {
+    let sent = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status();
+    assert!(sent.unwrap().success());
+}
+
+/// The one run's record, once it has a worker.
+fn the_run(rig: &Rig) -> Option<Value> {
+    let runs = rig.home.join(".local/state/oms-v2/runs");
+    let one = fs::read_dir(runs).ok()?.flatten().next()?;
+    serde_json::from_slice(&fs::read(one.path().join("run.json")).ok()?).ok()
+}
+
+#[test]
+fn a_command_that_waits_for_the_stop_signal_ends_its_own_way() {
+    for signal in ["-INT", "-TERM"] {
+        let rig = Rig::new();
+        let mut run = rig.command();
+        run.args(["run", "--provider", "codex", "FAKE=gate hello"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let run = run.spawn().unwrap();
+        let worker = || the_run(&rig)?["child"]["pid"].as_i64();
+        eventually("the worker runs", || worker().is_some());
+        let worker = worker().unwrap().to_string();
+        send(signal, run.id());
+        let out = run.wait_with_output().unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(130), "{signal}: {shown}");
+        assert!(shown.contains("cancelled"), "{signal}: {shown}");
+        assert!(!alive(&worker), "{signal}: the worker is left");
+        assert_eq!(the_run(&rig).unwrap()["status"], "cancelled", "{signal}");
+    }
+    // What `bench` measures goes with it.
+    let rig = Rig::new();
+    let mut bench = rig.command();
+    bench
+        .args([
+            "bench",
+            "speed",
+            "--metric",
+            "rate",
+            "--",
+            "echo $$ >pid; exec sleep 77",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let bench = bench.spawn().unwrap();
+    let measured = || fs::read_to_string(rig.repo.join("pid")).unwrap_or_default();
+    eventually("the command runs", || !measured().is_empty());
+    send("-TERM", bench.id());
+    let out = bench.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    eventually("the command is gone", || !alive(&measured()));
+}
