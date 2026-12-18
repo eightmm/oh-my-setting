@@ -90,6 +90,9 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Run the benchmark on the lab server", "submit this with 2 GPUs where I need not wait long",
   "how is my job?": on [computers you registered](docs/machines.md), within limits you set.
 - "Where were we?": goal, agents, files, checks, benchmarks and what waits, without a model call.
+- "Remember that this project uses uv", "forget that": a short note for later sessions of this
+  project, this machine or every project. It asks you first for a preference or decision, for a
+  note beyond this project and before deleting one; the code wins over a note.
 - "Continue in a new session", "continue with another model": it writes a short
   brief and takes its running agents along. What it only proposed waits for your yes
   there too. `/resume` goes back.
