@@ -8,6 +8,7 @@ import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
+import type { Event } from "./notify.ts";
 import type { Goal, GoalOp, Methods, Run } from "./protocol.ts";
 
 export interface GoalHost {
@@ -20,6 +21,8 @@ export interface GoalHost {
 	leaving(): boolean;
 	/** The goal or what it does changed. */
 	changed(): void;
+	/** Tells the user, also away from Pi, that the goal ended or waits for them. */
+	tell(event: Event): void;
 }
 
 /** What Pi's model says when a limit that resets, not the request, is the trouble. */
@@ -112,6 +115,14 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		show(reply.goal);
 		return reply;
 	}
+	/** An end or a pause the user did not ask for: Pi shows it, but the user may not look. */
+	const tell = (g: Goal | null | undefined) => {
+		if (!g || g.state === "active") return;
+		const why = g.state === "met" ? (g.checks.at(-1)?.said ?? "") : `${g.reason ?? ""}${g.until ? `; it goes on at ${format.clock(g.until)}` : ""}`;
+		const text = `${format.flat(g.objective).slice(0, 100)}${why ? ` (${why})` : ""}`;
+		host.tell({ key: `goal:${session()}:${g.started_at}:${g.state}:${g.turns}:${g.reason}`, title: `OMS: goal ${g.state}`, text });
+	};
+	let questions = 0;
 	const say = (content: string, turn: boolean) =>
 		pi.sendMessage({ customType: "oms-goal", content: format.clean(content), display: true, details: { goal } }, { triggerTurn: turn });
 	const toward = (g: Goal) => {
@@ -147,7 +158,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		if (g && context?.isIdle() && !context.hasPendingMessages()) say(`goal: its plan has reset; ${toward(g)}`, true);
 	}
 
-	async function pause(reason: string, limit = false): Promise<void> {
+	async function pause(reason: string, limit = false): Promise<Goal | null> {
 		const minutes = Number(AGAIN.exec(failure ?? "")?.[1]);
 		const until = limit && minutes >= 0 ? Math.round(Date.now() / 1000 + minutes * 60) : undefined;
 		const main = context?.model ? `${context.model.provider}/${context.model.id}` : undefined;
@@ -156,6 +167,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		arm();
 		if (g?.state === "paused") context?.ui.notify(`goal paused: ${g.reason}${g.until ? `; it goes on at ${format.clock(g.until)}` : ""}.`, "warning");
 		else if (g) context?.ui.notify(`Goal stopped: ${g.reason}.`, "warning");
+		return g;
 	}
 
 	/** Runs the check of the goal and applies the rules, unless a turn began meanwhile. */
@@ -218,6 +230,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		const signature = `${said}\n${checked?.summary.slice(-500) ?? ""}`.replace(/\d+/g, "#");
 		const { goal: next, next: what } = await update({ op: "settle", tools: turnTools, tokens: turnTokens, continued, met, said, signature });
 		if (!next) return;
+		if (what !== "continue") tell(next);
 		const last = next.checks.at(-1)?.said;
 		if (what === "continue") {
 			const tail = checked ? `\n${format.quote(checked.summary, checked)}` : "";
@@ -311,6 +324,11 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					const boxed = check && !ci && (await core.sandbox()) ? ["The check runs in the OMS sandbox with /bin/sh: no network, empty home."] : [];
 					const shown = [...commands, ...boxed].join("\n");
 					if (format.clean(shown) !== shown) throw new Error(`A command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
+					host.tell({
+						key: `goal:${session()}:ask:${Date.now()}:${++questions}`,
+						title: "OMS: a goal waits for your approval",
+						text: `Run its commands for "${format.flat(objective).slice(0, 100)}"? Answer in Pi; this notice answers nothing.`,
+					});
 					if (!(await ctx.ui.confirm("Run these commands for the goal?", shown, { signal }))) {
 						throw new Error(`The user did not approve the goal's commands: ${nobody}. Do not ask for them again on your own.`);
 					}
@@ -423,14 +441,14 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			if (goal?.state !== "active") return;
 			const mine = turn;
 			try {
-				if (aborted) return await pause("the turn was stopped");
+				if (aborted) return void (await pause("the turn was stopped"));
 				const why = failure && format.clean(failure).replace(/\s+/g, " ").slice(0, 200);
 				// What says when to try again is a limit, whatever else it names.
 				if (why && HARD.test(why) && !AGAIN.test(why)) {
-					await update({ op: "stop", reason: why });
+					tell((await update({ op: "stop", reason: why })).goal);
 					return ctx.ui.notify(`Goal stopped: ${why}.`, "warning");
 				}
-				if (why) return await pause(why, LIMIT.test(why));
+				if (why) return tell(await pause(why, LIMIT.test(why)));
 				if (ctx.hasPendingMessages() || host.waiting() || host.leaving()) return;
 				await judge(ctx, mine);
 			} catch (error) {

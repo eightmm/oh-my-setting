@@ -64,6 +64,13 @@ test("a long run's end is told once, a batch together, and never while the user 
 	await settled();
 	assert.equal(said.ran.length, 2);
 	assert.deepEqual(said.pi, []);
+	// A session that ends sends what is due at once, while it still can.
+	state.focused = false;
+	notifier.ended({ ...run, id: "r8" });
+	await notifier.flush();
+	assert.equal(said.ran.length, 3);
+	await settled();
+	assert.equal(said.ran.length, 3);
 });
 
 test("in the terminal a notice is an escape with nothing of the worker's that a terminal would act on", async () => {

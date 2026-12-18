@@ -557,6 +557,7 @@ export default function oms(pi: ExtensionAPI): void {
 			}),
 		leaving: () => passing.waiting,
 		changed: () => hud.paint(),
+		tell: (event) => notifier.notify(event),
 	});
 
 	/** Uses an account for its provider until Pi quits; the provider's name goes back. */
@@ -767,6 +768,8 @@ export default function oms(pi: ExtensionAPI): void {
 		void goal.settled(ctx, aborted);
 	});
 	pi.on("session_shutdown", async (event) => {
+		// Who quits is at Pi; after /new or /reload a notice still due goes out now.
+		if (event.reason !== "quit") await notifier.flush();
 		context = undefined;
 		goal.leave();
 		hud.stop(event.reason !== "quit");

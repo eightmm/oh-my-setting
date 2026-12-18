@@ -1102,6 +1102,17 @@ run("a goal the model started goes on after each turn until its check passes", a
 	r.ctx.mode = "rpc";
 	r.ctx.hasPendingMessages = () => false;
 	const said = () => r.messages.map(({ message }) => message.content as string);
+	// Away from Pi the user hears of each end, pause and question that is not their own doing.
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), '[notify]\ndesktop = true\nvia = "notify-send"\n');
+	const log = join(r.home, "notices");
+	writeFileSync(join(r.home, "bin/notify-send"), `#!/bin/sh\nprintf '%s|%s\\n' "$3" "$4" >>'${log}'\n`, { mode: 0o755 });
+	/** Each notice by its title; a batch says the titles of its notices. */
+	const told = () =>
+		(existsSync(log) ? readFileSync(log, "utf8") : "").split("\n").filter(Boolean).flatMap((line) => {
+			const [title = "", text = ""] = line.split("|");
+			return /^OMS: \d+ updates$/.test(title) ? text.split("; ") : [title.replace(/^OMS: /, "")];
+		});
 	// The check says something new each time; the same failure is still the same.
 	const check = "echo took $$ ms; grep -q done a.txt";
 	const start = { action: "set", objective: "a.txt says done", check, turns: 4 };
@@ -1197,6 +1208,11 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await userTurn(r, "for a few seconds", { action: "set", objective: "never", check: "sleep 30; touch late", hours: 0.001 });
 	await until("the time limit", () => said().length > seen);
 	assert.match(said().at(-1) ?? "", /^goal stopped after [^(]*\(sleep 30; touch late: timed_out\)/);
+	// Escape and the Agent Hub are the user's own: no notice for those pauses.
+	const count = (title: string) => told().filter((t) => t === title).length;
+	await until("the last notice", () => count("goal stopped") === 3);
+	assert.deepEqual([count("goal met"), count("goal paused"), count("a goal waits for your approval")], [1, 3, asked.length]);
+	assert.equal(told().length, 7 + asked.length);
 });
 
 run("a goal with criteria is met only by runs of the commands the user approved for them, and the model clears it while it runs", async (r) => {

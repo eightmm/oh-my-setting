@@ -380,7 +380,9 @@ code, and a height an earlier version gave it is not taken for the user's. Closi
 
 Pi tells the user when work of this session ends or waits for them: a run or command
 that took 30 s or more ended (a cancel and the advisor's reviews excepted), a run needs a
-login, a patch waits for a decision, or a paid run waits for an answer. A login and a patch
+login, a patch waits for a decision, a paid run or a goal's commands wait for an answer, or
+a goal was met, stopped or paused by a limit or an error (a pause by Escape or in the Hub is
+the user's own and is not told). A login and a patch
 are also told in Pi, which shows them nowhere else; the rest already reach Pi through the
 model or a dialog. With `[notify] desktop = true` the same goes to the desktop: by
 `notify-send` where the computer has a display of its own and no SSH between, otherwise as a
@@ -388,7 +390,8 @@ terminal escape (OSC 777 for foot, rxvt and VTE terminals, OSC 9 for the others)
 only in Pi's interactive mode. Inside tmux the escape is wrapped, and tmux lets it through only
 where `allow-passthrough` is on: OMS turns that on for Pi's pane in its own server, and leaves
 the user's own tmux as it is. Each event is told once, also when a run's end comes again to
-the next session; ends within 1.5 s are one notice. Nothing is told about a run the Hub shows,
+the next session; ends within 1.5 s are one notice, and one still due when the session ends
+by /new or /reload goes out then. Nothing is told about a run the Hub shows,
 and nothing goes to the desktop while tmux knows the user looks at Pi: Pi's pane is the one
 shown and a client of its session has the terminal's focus, which tmux learns only with
 `focus-events` on. Pi takes the terminal's own focus reports for itself, so outside tmux

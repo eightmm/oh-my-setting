@@ -90,11 +90,18 @@ export class Notifier {
 		this.notify({ key: `${run.id}:end`, title: `OMS: ${what} ${who} ${run.status.replace("_", " ")}`, text: first, run: run.id });
 	}
 
+	/** Sends what waits now, while the session that sends it is still there. */
+	flush(): Promise<void> {
+		clearTimeout(this.timer);
+		return this.send();
+	}
+
 	private async send(): Promise<void> {
 		this.timer = undefined;
 		const all = this.queued.splice(0);
+		if (!all.length) return;
 		const settings = await this.host.settings();
-		if (!all.length || !settings.desktop || (await this.host.focused())) return;
+		if (!settings.desktop || (await this.host.focused())) return;
 		const [one] = all;
 		const title = all.length === 1 && one ? one.title : `OMS: ${all.length} updates`;
 		const text = all.length === 1 && one ? one.text : all.map((e) => e.title.replace(/^OMS: /, "")).join("; ");
