@@ -86,7 +86,11 @@ A copy may go only if OMS made it, its files are exactly those of its commit, an
 used it has ended and its output was read here (`on` or `attach` to its end; `attach --stop` shows
 no output, so `attach` it once more). One that holds only ignored files is kept and shown as such,
 with its size under `--size`, for you to decide. A job has ended when Slurm no longer lists it, so
-a requeued job keeps its copy; while the queue cannot be read, every copy with a job is kept. A run
+a requeued job keeps its copy; while the queue cannot be read, every copy with a job is kept. A job
+that Slurm started again after its output was read, as when it was requeued, counts as unread
+until you `attach` it again: `attach` and `jobs` follow it anew while it waits or runs, and once it
+has ended the accounting (`sacct`) says when it last started. While the accounting does not answer,
+such a copy is kept; where it is switched off, nothing can tell, and the read counts. A run
 still running or waiting, one whose state nobody can tell, a copy whose files Git cannot list
 within a minute, a run started from another computer, results, checkpoints, edits, whatever OMS
 did not make there, your own directories and a machine that cannot be reached are always kept,

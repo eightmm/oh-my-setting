@@ -329,8 +329,7 @@ impl History {
     fn forget(&self) {
         for entry in fs::read_dir(&self.dir).into_iter().flatten().flatten() {
             let path = entry.path();
-            let old = entry.metadata().and_then(|m| m.modified()).ok();
-            let old = old.and_then(|at| at.elapsed().ok()) > Some(FORGET);
+            let old = crate::store::age(&entry) > Some(FORGET);
             let in_use =
                 path.extension() == Some("lock".as_ref()) && path.with_extension("json").exists();
             if old && !in_use {

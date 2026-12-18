@@ -412,6 +412,21 @@ pub async fn jobs(store: &Store, cfg: &Config, ask: &Ask<'_>) -> Result<Overview
             jobs.extend(rows(&cluster.name, seen, &ours));
         }
     }
+    // A job of OMS that was taken for ended and waits or runs again, requeued: so says
+    // only a reading newer than what its record last learned.
+    for row in jobs
+        .iter()
+        .filter(|r| matches!(r.phase, "running" | "waiting"))
+    {
+        let cluster = looked.iter().find(|(c, _)| c.name == row.machine);
+        let at = cluster.and_then(|(c, _)| c.observed_at);
+        let ended = |r: &&remote::Record| {
+            row.oms.as_ref() == Some(&r.id) && !r.live() && at.is_some_and(|at| at > r.seen_at)
+        };
+        if let Some(record) = ours.values().find(ended) {
+            let _ = remote::reopen(store, &record.id, &row.state);
+        }
+    }
     let order = |r: &Row| match r.phase {
         "running" => 0,
         "waiting" => 1,
