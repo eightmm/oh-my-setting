@@ -332,7 +332,9 @@ async function models(host: StatusHost, ctx: ExtensionContext): Promise<string> 
 		host.core
 			.call("route.resolve", { ...host.base(ctx), action: mode === "write" ? "delegate" : "ask", task: "", mode })
 			.then(({ candidates }) => candidates, (e: Error) => e.message);
-	const [{ providers }, read, write] = await Promise.all([host.core.call("providers.list", {}), route("read_only"), route("write")]);
+	// Both routes should use the login and quota readings shown in this view.
+	const { providers } = await host.core.call("providers.list", { refresh: true });
+	const [read, write] = await Promise.all([route("read_only"), route("write")]);
 	const out = providers.map((p) => `${format.provider(p)}\n${format.models(p)}`);
 	const capped = (lines: string[], most = 20) => (lines.length > most ? [...lines.slice(0, most), `+${lines.length - most} more`] : lines).map((l) => `  ${l}`);
 	out.push("Routing now, a dry run:", "read-only asks:");
