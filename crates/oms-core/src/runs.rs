@@ -1626,15 +1626,7 @@ impl Manager {
         // What a verifier writes is a by-product, but work must not vanish.
         if run.action == Action::Verify || change.left_out.is_empty() {
             // A core that dies while it removes the copy leaves half of it.
-            let (files, patch) = (run.changed_files.clone(), run.patch.clone());
-            let found = self.update(&run.id, |live| {
-                (live.changed_files, live.patch) = (files, patch)
-            });
-            match found {
-                Some(_) => self.save_live(&run.id)?,
-                None => self.store.save(run)?,
-            }
-            self.store.collected(&run.id)?;
+            self.collected(run)?;
             copy.remove().await;
             return Ok(());
         }
@@ -1647,11 +1639,27 @@ impl Manager {
         match copy.shelve(&run.left_out, &shelf).await {
             Ok(()) => {
                 run.kept = Some(shelf.display().to_string());
-                self.store.collected(run)?;
+                self.collected(run)?;
             }
             Err(_) => run.kept = Some(path.display().to_string()),
         }
         Ok(())
+    }
+
+    /// Saves what was taken from a run's copy, through the live copy while there
+    /// is one, then notes that nothing more is to be taken from it.
+    fn collected(&self, run: &RunRecord) -> Result<()> {
+        let found = self.update(&run.id, |live| {
+            live.changed_files = run.changed_files.clone();
+            live.patch = run.patch.clone();
+            live.left_out = run.left_out.clone();
+            live.kept = run.kept.clone();
+        });
+        match found {
+            Some(_) => self.save_live(&run.id)?,
+            None => self.store.save(run)?,
+        }
+        self.store.collected(&run.id)
     }
 
     /// Only a look that may start a turn (`turn`) is kept for `record_turn`;
