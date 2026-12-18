@@ -90,8 +90,7 @@ export type When =
 	| { kind: "every"; minutes: number; from: number }
 	| { kind: "daily"; at: string; days: (typeof DAYS)[number][] }
 	| { kind: "after_run"; run: string }
-	| { kind: "ci"; on: "done" | "failed"; commit: string }
-	| { kind: "quota_reset"; provider: string; at: number };
+	| { kind: "ci"; on: "done" | "failed"; commit: string };
 
 export interface Fire {
 	due: number;
@@ -101,6 +100,8 @@ export interface Fire {
 	run: string | null;
 	status: RunStatus | null;
 	note: string | null;
+	/** Skips in a row are kept as one. */
+	count: number;
 }
 
 /** Work the user asked for later, as the core keeps it. */
@@ -109,11 +110,9 @@ export interface Schedule {
 	id: string;
 	session: string | null;
 	cwd: string;
-	text: string;
 	when: When;
 	do: { kind: "remind"; text: string } | { kind: "agent"; action: (typeof ACTIONS)[number]; task: string; provider?: string; model?: string };
 	until: number | null;
-	max_fires: number | null;
 	approved: boolean;
 	state: (typeof SCHEDULE_STATES)[number];
 	why: string | null;
@@ -130,7 +129,6 @@ export interface Schedule {
 export interface ScheduleRequest {
 	session?: string;
 	cwd: string;
-	text?: string;
 	at?: string;
 	in_minutes?: number;
 	every_minutes?: number;
@@ -138,16 +136,15 @@ export interface ScheduleRequest {
 	days?: (typeof DAYS)[number][];
 	after_run?: string;
 	ci?: "done" | "failed";
-	quota_reset?: string;
 	until?: string | number;
-	max_fires?: number;
 	remind?: string;
 	action?: (typeof ACTIONS)[number];
 	task?: string;
 	provider?: string;
 	model?: string;
-	/** The user's yes in a dialog, never a model's word. */
+	/** The user's yes in a dialog, never a model's word, with the `digest` of what it showed. */
 	approved?: boolean;
+	digest?: string;
 	dry_run?: boolean;
 }
 
@@ -627,17 +624,16 @@ export interface Methods {
 	"bench.recent": [{ cwd: string }, { text: string }];
 	/** The checks the project's files name, none run; `text` frames them for the model. */
 	"verify.discover": [{ cwd: string }, { checks: Check[]; skipped: string[]; text: string }];
-	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored. */
+	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
 	"schedule.set": [
-		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean; session?: string; cwd?: string },
-		{ schedule: Schedule; needs_approval: boolean },
+		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean },
+		{ schedule: Schedule; needs_approval: boolean; digest: string | null },
 	];
-	/** With `session` and `cwd`, the core tells that session of fires from now on. */
+	/** With `session` and `cwd`, the core tells that session of fires from now on; with `id`, that one with all its fires. */
 	"schedule.list": [
-		{ session?: string; cwd?: string; all?: boolean },
-		{ schedules: Schedule[]; timer: { unit: string; armed: boolean; at: number; boot: string | null; note: string | null } | null },
+		{ session?: string; cwd?: string; all?: boolean; id?: string },
+		{ schedules: Schedule[]; timer: { unit: string; armed: boolean; note: string | null } },
 	];
-	"schedule.history": [{ id: string }, { fires: Fire[] }];
 }
 
 export type Notice =

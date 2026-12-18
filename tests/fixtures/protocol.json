@@ -40,9 +40,8 @@
     "memory.forget": ["entry"],
     "bench.recent": ["text"],
     "verify.discover": ["checks", "skipped", "text"],
-    "schedule.set": ["needs_approval", "schedule"],
+    "schedule.set": ["digest", "needs_approval", "schedule"],
     "schedule.list": ["schedules", "timer"],
-    "schedule.history": ["fires"],
     "shutdown": []
   },
   "notifications": {
@@ -118,10 +117,10 @@
   "failure_cause": ["cause", "evidence"],
   "failure_causes": ["code", "environment", "dependency", "network", "resources", "timeout", "flaky", "pre_existing", "unknown"],
   "schedule": [
-    "approved", "created_at", "cwd", "do", "ended_at", "fires", "history", "id", "max_fires", "next_due",
-    "pending", "schema", "session", "state", "text", "until", "when", "why"
+    "approved", "created_at", "cwd", "do", "ended_at", "fires", "history", "id", "next_due",
+    "pending", "schema", "session", "state", "until", "when", "why"
   ],
-  "schedule_fire": ["at", "due", "late_secs", "note", "outcome", "run", "status"],
+  "schedule_fire": ["at", "count", "due", "late_secs", "note", "outcome", "run", "status"],
   "schedule_states": ["active", "paused", "done", "cancelled", "expired", "failed"],
   "schedule_outcomes": ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"]
 }

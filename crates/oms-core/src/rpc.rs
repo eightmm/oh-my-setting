@@ -58,7 +58,6 @@ pub const METHODS: &[&str] = &[
     "verify.discover",
     "schedule.set",
     "schedule.list",
-    "schedule.history",
     "shutdown",
 ];
 
@@ -251,6 +250,8 @@ struct Schedules {
     cwd: Option<String>,
     /// Ended ones too.
     all: bool,
+    /// This one alone, with all its fires.
+    id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -773,32 +774,30 @@ impl Server {
             "schedule.set" => self.schedule_set(manager, params).await?,
             "schedule.list" => {
                 let p: Schedules = parse(params)?;
+                // The only place a core learns which session it serves.
                 if let (Some(session), Some(cwd)) = (&p.session, &p.cwd) {
                     self.client.arrive(&manager.store, session, cwd);
                 }
                 let mut all = schedule::load(&manager.store)?;
-                all.retain(|s| {
-                    p.all
-                        || matches!(s.state, schedule::State::Active | schedule::State::Paused)
-                        || !s.pending.is_empty()
-                });
-                for s in &mut all {
-                    let over = s.history.len().saturating_sub(5);
-                    s.history.drain(..over);
+                if let Some(id) = &p.id {
+                    all.retain(|s| &s.id == id);
+                    if all.is_empty() {
+                        return Err(Failure::invalid(format!("no schedule `{id}`")).into());
+                    }
+                } else {
+                    all.retain(|s| {
+                        p.all
+                            || matches!(s.state, schedule::State::Active | schedule::State::Paused)
+                            || !s.pending.is_empty()
+                    });
+                    for s in &mut all {
+                        let over = s.history.len().saturating_sub(5);
+                        s.history.drain(..over);
+                    }
                 }
-                let mut timer = schedule::timer(&manager.store);
-                if let Some(t) = &mut timer {
-                    t.armed = schedule::armed(&manager.store);
-                }
+                let store = manager.store.clone();
+                let timer = blocking(move || Ok(schedule::timer(&store))).await?;
                 json!({"schedules": all, "timer": timer})
-            }
-            "schedule.history" => {
-                let p: Id = parse(params)?;
-                let all = schedule::load(&manager.store)?;
-                let found = all.into_iter().find(|s| s.id == p.id);
-                let found =
-                    found.ok_or_else(|| Failure::invalid(format!("no schedule `{}`", p.id)))?;
-                json!({"fires": found.history})
             }
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
@@ -818,9 +817,6 @@ impl Server {
         let now = crate::now();
         if params.get("id").is_some() {
             let ch: schedule::Change = parse(params)?;
-            if let (Some(session), Some(cwd)) = (&ch.session, &ch.cwd) {
-                self.client.arrive(&store, session, cwd);
-            }
             let kept = store.clone();
             let s = blocking(move || schedule::update(&kept, &ch, now, &schedule::local_offset))
                 .await?;
@@ -831,12 +827,10 @@ impl Server {
                 })
                 .await?;
             }
-            return Ok(json!({"schedule": s, "needs_approval": false}));
+            return Ok(json!({"schedule": s, "needs_approval": false, "digest": null}));
         }
         let add: schedule::Add = parse(params)?;
-        if let Some(session) = &add.session {
-            self.client.arrive(&store, session, &add.cwd);
-        }
+        let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
         let mut facts = schedule::Facts::default();
         if let Some(run) = &add.after_run {
             store
@@ -849,43 +843,28 @@ impl Server {
                 .ok_or_else(|| Failure::invalid("no commit here that Git would push to GitHub"))?;
             facts.commit = Some(here.commit);
         }
-        if let Some(id) = &add.quota_reset {
-            let status = manager
-                .kept_status(id)
-                .ok_or_else(|| Failure::invalid(format!("no login `{id}`")))?;
-            let window = status
-                .quota
-                .as_ref()
-                .and_then(|q| q.fullest(None, now).cloned());
-            facts.reset = match window {
-                Some(w) if w.used_percent >= 100.0 => w.resets_at.filter(|r| *r > now),
-                Some(_) => {
-                    return Err(Failure::invalid(format!(
-                        "{id} has room now; there is no reset to wait for"
-                    ))
-                    .into());
-                }
-                None => None,
-            };
-            if facts.reset.is_none() {
-                return Err(
-                    Failure::invalid(format!("when {id}'s plan resets is not known")).into(),
-                );
-            }
-        }
-        let (approved, dry_run) = (add.approved, add.dry_run);
+        let (approved, dry_run, given) = (add.approved, add.dry_run, add.digest.clone());
+        let commit = facts.commit.clone();
         let planned =
             blocking(move || schedule::plan(add, facts, now, &schedule::local_offset)).await?;
         let needs = planned.needs_approval();
+        let digest = schedule::digest(&request, planned.until, commit.as_deref());
         if dry_run {
-            return Ok(json!({"schedule": planned, "needs_approval": needs}));
+            return Ok(json!({"schedule": planned, "needs_approval": needs, "digest": digest}));
+        }
+        // A yes counts for what the dialog showed, nothing else.
+        if approved && given.as_deref() != Some(digest.as_str()) {
+            return Err(Failure::invalid(
+                "the user's yes was to another schedule; show them this one first",
+            )
+            .into());
         }
         let kept = store.clone();
         let s = blocking(move || schedule::add(&kept, planned, approved)).await?;
         if matches!(s.action, schedule::Do::Agent { .. }) {
             blocking(move || Ok(schedule::arm(&store))).await?;
         }
-        Ok(json!({"schedule": s, "needs_approval": needs}))
+        Ok(json!({"schedule": s, "needs_approval": needs, "digest": digest}))
     }
 }
 

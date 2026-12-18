@@ -226,6 +226,7 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`Group ${group.id} of another session ended. oms_team result shows it.`, "info");
 			return;
 		}
+		scheduling.begin(false);
 		pi.sendMessage({ customType: "oms-result", content: format.group(report), display: true, details: { group } }, { deliverAs: "steer", triggerTurn: true });
 	}
 
@@ -342,6 +343,7 @@ export default function oms(pi: ExtensionAPI): void {
 		ready.clear();
 		if (!all.length) return;
 		const wakes = !leaving && all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
+		if (wakes) scheduling.begin(false);
 		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
 		for (const { run } of all) forget(run.id);
 		if (wakes) return;
@@ -840,9 +842,10 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	const troubled = (ctx: ExtensionContext) => (error: Error) => ctx.ui.notify(`Advisor: ${error.message}`, "warning");
-	pi.on("before_agent_start", (event, ctx) =>
-		advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx)),
-	);
+	pi.on("before_agent_start", (event, ctx) => {
+		scheduling.begin(event.messageType === "user");
+		return advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx));
+	});
 	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError));
 	pi.on("agent_settled", async ({ aborted }, ctx) => {
 		try {

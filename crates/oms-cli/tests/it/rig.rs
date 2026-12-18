@@ -439,6 +439,16 @@ impl Client {
         }
         self.call("agent.run", params)
     }
+    /// A schedule as Pi stores it after the user's yes: with the preview's digest.
+    pub fn approved(&mut self, ask: &Value) -> Value {
+        let mut preview = ask.clone();
+        preview["dry_run"] = json!(true);
+        let digest = self.call("schedule.set", preview).unwrap()["digest"].clone();
+        let mut yes = ask.clone();
+        (yes["approved"], yes["digest"]) = (json!(true), digest);
+        self.call("schedule.set", yes).unwrap()["schedule"].clone()
+    }
+
     pub fn wait(&mut self, id: &str) -> Value {
         self.call("agent.wait", json!({"id": id})).unwrap()["run"].take()
     }

@@ -374,7 +374,9 @@ fn admit_at(
     let state = state_for(cfg, status, model, now);
     match state {
         State::Metered if !cfg.may_pay(id) => {
-            let how = if cfg.accounts.contains_key(id) {
+            let how = if cfg.billing.never_pay {
+                ", and nothing may be paid here"
+            } else if cfg.accounts.contains_key(id) {
                 "; to allow that, set `metered = true` for it"
             } else {
                 ""

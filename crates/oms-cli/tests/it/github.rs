@@ -628,9 +628,8 @@ fn a_schedule_on_failed_checks_starts_only_its_own_task_whatever_the_checks_say(
     let mut c = rig.serve();
     let cwd = rig.repo.display().to_string();
     let ask = json!({"session": "s1", "cwd": cwd, "ci": "failed", "task": "look into the failing check",
-        "provider": "codex", "approved": true});
-    let set = c.call("schedule.set", ask).unwrap();
-    assert_eq!(set["schedule"]["when"]["commit"], head);
+        "provider": "codex"});
+    assert_eq!(c.approved(&ask)["when"]["commit"], head);
     assert!(rig.cli(&["schedule", "tick"]).status.success());
     assert_eq!(rig.model_calls().len(), 1);
     let s = &rig.schedules()[0];

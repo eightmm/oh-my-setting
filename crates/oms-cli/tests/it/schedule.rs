@@ -1,6 +1,6 @@
 //! Work asked for later, through `schedule.*`, the timer's tick and the CLI.
 use crate::rig::{Rig, eventually};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Instant;
 
 fn cwd(rig: &Rig) -> String {
@@ -53,13 +53,8 @@ fn a_reminder_fires_once_in_its_session_and_one_of_a_session_that_left_goes_to_t
         (Some("done"), Some(1))
     );
     assert_eq!(s["pending"], json!([]));
-    assert_eq!(
-        c.call("schedule.history", json!({"id": id})).unwrap()["fires"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1
-    );
+    let one = c.call("schedule.list", json!({"id": id})).unwrap();
+    assert_eq!(one["schedules"][0]["history"].as_array().unwrap().len(), 1);
 
     // Set in a session whose Pi has quit: the next session here hears of it, as data.
     let again = json!({"session": "s1", "cwd": cwd(&rig), "in_minutes": 30, "remind": "rerun it"});
@@ -119,9 +114,18 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
         "recurring agent work ends in a week by default"
     );
     assert!(rig.schedules().is_empty(), "a preview stores nothing");
+    // A yes counts only for what its dialog showed.
     let mut yes = ask;
-    yes["approved"] = json!(true);
-    yes["until"] = json!(until);
+    (yes["approved"], yes["until"]) = (json!(true), json!(until));
+    yes["digest"] = json!("0000000000000000");
+    let other = c.call("schedule.set", yes.clone()).unwrap_err();
+    assert!(
+        other["message"]
+            .as_str()
+            .unwrap()
+            .contains("another schedule")
+    );
+    yes["digest"] = shown["digest"].clone();
     let id = c.call("schedule.set", yes).unwrap()["schedule"]["id"]
         .as_str()
         .unwrap()
@@ -138,18 +142,33 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
     ] {
         assert!(armed[0].contains(word), "{word} in {}", armed[0]);
     }
+    // Names only: no value is on the command line.
+    for set in armed[0]
+        .split(' ')
+        .filter_map(|w| w.strip_prefix("--setenv="))
+    {
+        assert!(!set.contains('='), "{set}");
+    }
     let env = rig.read("timer.env");
     assert!(env.contains("HOME=") && env.contains("PATH="));
     assert!(
         !env.contains("BASH_ENV") && !env.contains("OPENAI_API_KEY"),
         "{env}"
     );
-    let doctor = String::from_utf8(rig.cli(&["doctor"]).stdout).unwrap();
+    let listed: Value = serde_json::from_slice(&rig.cli(&["schedule"]).stdout).unwrap();
+    assert_eq!(listed["timer"]["armed"], true, "{listed}");
+    // Paused, it starts again only with the user's yes, whoever asks.
+    c.call("schedule.set", json!({"id": id, "op": "pause"}))
+        .unwrap();
+    let resume = json!({"id": id, "op": "resume"});
+    let refused = c.call("schedule.set", resume.clone()).unwrap_err();
     assert!(
-        doctor.contains("schedules: 1 active; timer oms-v2-schedule-"),
-        "{doctor}"
+        refused["message"].as_str().unwrap().contains("yes"),
+        "{refused}"
     );
-    assert!(doctor.contains(" armed"), "{doctor}");
+    let mut resume = resume;
+    resume["approved"] = json!(true);
+    c.call("schedule.set", resume).unwrap();
     // A core leaves the work to the tick.
     rig.due(300);
     c.call("schedule.list", json!({"session": "s1", "cwd": cwd(&rig)}))
@@ -208,8 +227,8 @@ fn without_systemd_the_core_hands_due_agent_work_to_a_tick_that_outlives_it() {
     let rig = Rig::new();
     rig.put("no-systemd", "");
     let mut c = rig.serve();
-    let ask = json!({"session": "s1", "cwd": cwd(&rig), "in_minutes": 30, "task": "summarise the log", "provider": "codex", "approved": true});
-    c.call("schedule.set", ask).unwrap();
+    let ask = json!({"session": "s1", "cwd": cwd(&rig), "in_minutes": 30, "task": "summarise the log", "provider": "codex"});
+    c.approved(&ask);
     let listed = c.call("schedule.list", json!({})).unwrap();
     assert_eq!(listed["timer"]["armed"], false);
     assert!(
@@ -244,13 +263,14 @@ fn a_used_up_plan_holds_scheduled_work_until_its_reset_and_nothing_is_paid() {
     rig.config(
         "[billing]\nsubscription_only = false\nallow_metered_api = true\nallow_paid_fallback = true\n\
          require_paid_confirmation = false\nallow_credit_overage = true\n\
-         [accounts.codex-api]\nprovider = \"codex\"\nkey_env = \"MY_KEY\"\nmetered = true\n",
+         [accounts.codex-api]\nprovider = \"codex\"\nkey_env = \"MY_KEY\"\nmetered = true\n\
+         [accounts.codex-paid]\nprovider = \"codex\"\nmetered = true\n",
     );
     rig.env
         .push(("MY_KEY".into(), format!("{}{}", "not-a-real-", "key-1234")));
     let mut c = rig.serve();
-    let ask = json!({"session": "s1", "cwd": cwd(&rig), "every_minutes": 60, "task": "go on with it", "provider": "codex", "approved": true});
-    let id = c.call("schedule.set", ask).unwrap()["schedule"]["id"].clone();
+    let ask = json!({"session": "s1", "cwd": cwd(&rig), "every_minutes": 60, "task": "go on with it", "provider": "codex"});
+    let id = c.approved(&ask)["id"].clone();
     let clock = || {
         let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         at.unwrap().as_secs()
@@ -295,5 +315,21 @@ fn a_used_up_plan_holds_scheduled_work_until_its_reset_and_nothing_is_paid() {
     assert!(tick.wait_with_output().unwrap().status.success());
     let gone = c.call("agent.get", json!({"id": second})).unwrap()["run"].clone();
     assert_eq!(gone["status"], "cancelled", "{gone}");
+    // A login the user marked paid is not used by a tick, though this config lets
+    // it through elsewhere.
+    std::fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    let ask = json!({"session": "s1", "cwd": cwd(&rig), "in_minutes": 30, "task": "go on", "provider": "codex-paid"});
+    c.approved(&ask);
+    rig.due(5);
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    let fire = &rig.schedules()[1]["history"][0];
+    assert_eq!(fire["outcome"], "refused", "{fire}");
+    assert!(
+        fire["note"]
+            .as_str()
+            .unwrap()
+            .contains("nothing may be paid"),
+        "{fire}"
+    );
     assert!(rig.model_calls().is_empty(), "{:?}", rig.model_calls());
 }

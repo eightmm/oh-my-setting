@@ -143,7 +143,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ("memory.forget", note),
         ("bench.recent", json!({"cwd": cwd})),
         ("schedule.list", json!({"session": "s1", "cwd": cwd})),
-        ("schedule.history", scheduled),
+        ("schedule.list", scheduled),
     ] {
         let reply = c.call(method, params).unwrap();
         assert_eq!(

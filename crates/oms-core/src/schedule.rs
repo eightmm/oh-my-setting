@@ -34,6 +34,8 @@ const SCHEMA: u32 = 1;
 /// Schedules that have not ended, at most.
 const MOST: usize = 50;
 const HISTORY: usize = 50;
+/// Ended schedules kept, at most.
+const ENDED: usize = 100;
 const PENDING: usize = 20;
 /// How long an ended schedule stays for its history.
 const KEEP: i64 = 30 * 86_400;
@@ -100,11 +102,6 @@ pub enum When {
         on: CiOn,
         commit: String,
     },
-    /// When this login's plan resets, as its last reading said.
-    QuotaReset {
-        provider: String,
-        at: i64,
-    },
 }
 
 /// Seconds east of UTC that the local clock shows at a moment.
@@ -121,7 +118,7 @@ impl When {
     /// when none is left.
     fn after(&self, t: i64, offset: Offset) -> Result<Option<i64>> {
         Ok(match self {
-            Self::At { at } | Self::QuotaReset { at, .. } => (*at > t).then_some(*at),
+            Self::At { at } => (*at > t).then_some(*at),
             Self::Every { minutes, from } => {
                 let step = *minutes as i64 * 60;
                 Some(if t < *from {
@@ -233,19 +230,6 @@ pub fn local_offset(t: i64) -> Result<i64> {
     ))
 }
 
-/// A moment as the local clock shows it, `MM-DD HH:MM`.
-pub fn local_clock(t: i64) -> String {
-    let wall = OffsetDateTime::from_unix_timestamp(t + local_offset(t).unwrap_or(0));
-    let wall = wall.unwrap_or(OffsetDateTime::UNIX_EPOCH);
-    format!(
-        "{:02}-{:02} {:02}:{:02}",
-        u8::from(wall.month()),
-        wall.day(),
-        wall.hour(),
-        wall.minute()
-    )
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Do {
@@ -299,11 +283,13 @@ pub struct Fire {
     pub run: Option<String>,
     pub status: Option<RunStatus>,
     pub note: Option<String>,
+    /// How many fires in a row this one stands for: skips are kept as one.
+    pub count: u32,
 }
 
 impl Fire {
     fn new(due: i64, at: i64, outcome: Outcome, note: Option<String>) -> Self {
-        let (late_secs, run, status) = (0, None, None);
+        let (late_secs, run, status, count) = (0, None, None, 1);
         Self {
             due,
             at,
@@ -312,7 +298,11 @@ impl Fire {
             run,
             status,
             note,
+            count,
         }
+    }
+    fn open(&self) -> bool {
+        matches!(self.outcome, Outcome::Starting | Outcome::Started)
     }
 }
 
@@ -323,13 +313,10 @@ pub struct Schedule {
     /// The session that set it, which hears of its fires.
     pub session: Option<String>,
     pub cwd: String,
-    /// The user's words for it.
-    pub text: String,
     pub when: When,
     #[serde(rename = "do")]
     pub action: Do,
     pub until: Option<i64>,
-    pub max_fires: Option<u32>,
     /// The user said yes to it in a dialog.
     pub approved: bool,
     pub state: State,
@@ -361,12 +348,25 @@ impl Schedule {
         let over = self.pending.len().saturating_sub(PENDING);
         self.pending.drain(..over);
     }
+    /// Skips in a row are kept as one; the oldest fires go first, but never one
+    /// whose run may still go on or that its session has not been told of.
     fn record(&mut self, fire: Fire) {
-        self.history.push(fire);
-        let over = self.history.len().saturating_sub(HISTORY);
-        self.history.drain(..over);
-        self.pending
-            .retain(|due| self.history.iter().any(|f| f.due == *due));
+        match self.history.last_mut() {
+            Some(last) if last.outcome == Outcome::Skipped && fire.outcome == Outcome::Skipped => {
+                (last.due, last.at, last.note, last.count) =
+                    (fire.due, fire.at, fire.note, last.count + 1);
+            }
+            _ => self.history.push(fire),
+        }
+        while self.history.len() > HISTORY {
+            let pending = &self.pending;
+            let Some(old) =
+                (self.history.iter()).position(|f| !f.open() && !pending.contains(&f.due))
+            else {
+                break;
+            };
+            self.history.remove(old);
+        }
     }
     fn advance(&mut self, now: i64, offset: Offset) {
         match self.when.after(now, offset) {
@@ -375,9 +375,7 @@ impl Schedule {
         }
     }
     fn open(&self) -> bool {
-        self.history
-            .iter()
-            .any(|f| matches!(f.outcome, Outcome::Starting | Outcome::Started))
+        self.history.iter().any(Fire::open)
     }
 }
 
@@ -439,12 +437,11 @@ pub enum Moment {
 
 /// A new schedule as a client asks for it: exactly one of the times or events, and
 /// either `remind` or `task`.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Add {
     pub session: Option<String>,
     pub cwd: String,
-    pub text: Option<String>,
     pub at: Option<String>,
     pub in_minutes: Option<u64>,
     pub every_minutes: Option<u64>,
@@ -453,27 +450,39 @@ pub struct Add {
     pub days: Vec<Day>,
     pub after_run: Option<String>,
     pub ci: Option<CiOn>,
-    pub quota_reset: Option<String>,
+    #[serde(skip_serializing)]
     pub until: Option<Moment>,
-    pub max_fires: Option<u32>,
     pub remind: Option<String>,
     pub action: Option<Action>,
     pub task: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
-    /// Set by the client only from the user's yes in a dialog.
-    #[serde(default)]
+    /// Set by the client only from the user's yes in a dialog, with the `digest`
+    /// of what that dialog showed.
+    #[serde(default, skip_serializing)]
     pub approved: bool,
-    /// Returns the schedule as it would be stored, which the dialog shows.
-    #[serde(default)]
+    #[serde(skip_serializing)]
+    pub digest: Option<String>,
+    /// Returns the schedule as it would be stored, which the dialog shows, and its digest.
+    #[serde(default, skip_serializing)]
     pub dry_run: bool,
 }
 
-/// What only the caller can find out: the commit checked out, and a plan's reset.
+/// What a yes is to: the request as sent (without what only marks it), the end it
+/// resolves to and the commit it follows.
+pub fn digest(request: &serde_json::Value, until: Option<i64>, commit: Option<&str>) -> String {
+    let text = serde_json::to_string(&(request, until, commit)).unwrap_or_default();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.bytes() {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// What only the caller can find out: the commit checked out.
 #[derive(Default)]
 pub struct Facts {
     pub commit: Option<String>,
-    pub reset: Option<i64>,
 }
 
 fn words(what: &str, text: &str, most: usize) -> Result<String> {
@@ -510,11 +519,10 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
         add.daily.is_some(),
         add.after_run.is_some(),
         add.ci.is_some(),
-        add.quota_reset.is_some(),
     ];
     if given.iter().filter(|g| **g).count() != 1 {
         return Err(Failure::invalid(
-            "say when with exactly one of at, in_minutes, every_minutes, daily, after_run, ci or quota_reset",
+            "say when with exactly one of at, in_minutes, every_minutes, daily, after_run or ci",
         ));
     }
     if !add.days.is_empty() && add.daily.is_none() {
@@ -555,17 +563,12 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
         }
     } else if let Some(run) = &add.after_run {
         When::AfterRun { run: run.clone() }
-    } else if let Some(on) = add.ci {
+    } else {
+        let on = add.ci.unwrap_or(CiOn::Done);
         let commit = facts
             .commit
             .ok_or_else(|| Failure::invalid("no commit to follow"))?;
         When::Ci { on, commit }
-    } else {
-        let provider = add.quota_reset.clone().unwrap_or_default();
-        let at = facts
-            .reset
-            .ok_or_else(|| Failure::invalid("no reset to wait for"))?;
-        When::QuotaReset { provider, at }
     };
     let action = match (&add.remind, &add.task) {
         (Some(text), None)
@@ -596,14 +599,6 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
             ));
         }
     };
-    let text = match &add.text {
-        Some(text) => words("text", text, 300)?,
-        None => match &action {
-            Do::Remind { text } | Do::Agent { task: text, .. } => {
-                scrub::head(text, 120).to_string()
-            }
-        },
-    };
     let until = match &add.until {
         None => None,
         Some(Moment::Epoch(t)) => Some(*t),
@@ -616,11 +611,8 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
     // Nothing spends or polls for ever by default.
     let until =
         until.or(((agent && when.recurring()) || when.event()).then_some(now + DEFAULT_END));
-    if add.max_fires == Some(0) {
-        return Err(Failure::invalid("max_fires is at least 1"));
-    }
     let next_due = match &when {
-        When::At { at } | When::QuotaReset { at, .. } => Some(*at),
+        When::At { at } => Some(*at),
         when => when.after(now, offset)?,
     };
     Ok(Schedule {
@@ -628,11 +620,9 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
         id: new_id(),
         session: add.session,
         cwd: cwd.display().to_string(),
-        text,
         when,
         action,
         until,
-        max_fires: add.max_fires,
         approved: false,
         state: State::Active,
         why: None,
@@ -689,8 +679,6 @@ pub struct Change {
     pub due: Option<i64>,
     #[serde(default)]
     pub approved: bool,
-    pub session: Option<String>,
-    pub cwd: Option<String>,
 }
 
 pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Schedule> {
@@ -748,25 +736,30 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
 }
 
 /// How a run looks to a pass.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Going {
     pub status: RunStatus,
     pub live: bool,
+    /// Why it ended so, as its record says.
+    pub why: Option<String>,
 }
 
 /// A run's status, and whether it still goes on: one whose owner died does not,
 /// though no core has settled it yet.
 fn going(store: &Store, id: &str) -> Option<Going> {
     let run: RunRecord = store.load(id).ok()?;
+    let why = run.error.as_ref().map(|e| e.message.clone());
     let dead = run.owner.as_ref().is_some_and(|o| !process::is_alive(o));
     Some(match run.status.is_live() && dead {
         true => Going {
             status: RunStatus::Interrupted,
             live: false,
+            why: Some("the process that held it ended".into()),
         },
         false => Going {
             status: run.status,
             live: run.status.is_live(),
+            why,
         },
     })
 }
@@ -795,7 +788,12 @@ fn settle(s: &mut Schedule, seen: &Seen) {
         match (f.outcome, &f.run) {
             (Outcome::Started, Some(run)) => match (seen.run)(run) {
                 Some(g) if g.live => f.status = Some(g.status),
-                Some(g) => (f.outcome, f.status) = (Outcome::Ended, Some(g.status)),
+                Some(g) => {
+                    (f.outcome, f.status) = (Outcome::Ended, Some(g.status));
+                    f.note = g
+                        .why
+                        .map(|w| scrub::head(&scrub::redact(&w), 300).to_string());
+                }
                 None => {
                     (f.outcome, f.note) = (Outcome::Lost, Some("its run's record is gone".into()))
                 }
@@ -849,11 +847,30 @@ fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
     }
 }
 
+/// Ended schedules stay a while for their history, unless their directory is gone;
+/// the newest [`ENDED`] of them at most. One whose run may still go on stays.
+fn prune(all: &mut Vec<Schedule>, now: i64) {
+    all.retain(|s| {
+        let kept = s
+            .ended_at
+            .is_none_or(|t| now - t < KEEP && Path::new(&s.cwd).is_dir());
+        kept || s.open()
+    });
+    let mut ended: Vec<_> = all
+        .iter()
+        .filter_map(|s| s.ended_at.filter(|_| !s.open()))
+        .collect();
+    ended.sort_unstable_by(|a, b| b.cmp(a));
+    if let Some(oldest) = ended.get(ENDED).copied() {
+        all.retain(|s| s.ended_at.is_none_or(|t| t > oldest) || s.open());
+    }
+}
+
 /// One look at every schedule: settles earlier fires, ends what expired and fires
 /// what is due, each due time once. Agent work goes back to the caller to start.
 pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
     let now = seen.now;
-    all.retain(|s| s.ended_at.is_none_or(|t| now - t < KEEP) || !s.pending.is_empty() || s.open());
+    prune(all, now);
     let mut starts = Vec::new();
     for s in all.iter_mut() {
         settle(s, seen);
@@ -867,12 +884,12 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
         if s.agent() && !seen.agents {
             continue;
         }
+        if s.needs_approval() && !s.approved {
+            s.end(State::Failed, "it was stored without the user's yes", now);
+            continue;
+        }
         let Some(due) = due(s, seen) else { continue };
-        let busy = s
-            .history
-            .iter()
-            .rev()
-            .find(|f| matches!(f.outcome, Outcome::Starting | Outcome::Started));
+        let busy = s.history.iter().rev().find(|f| f.open());
         if let Some(busy) = busy {
             let note = Some(format!(
                 "{} still went on",
@@ -921,12 +938,8 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
         }
         s.record(fire);
         s.advance(now, seen.offset);
-        if s.state == State::Active {
-            if s.max_fires.is_some_and(|most| s.fires >= most) {
-                s.end(State::Done, "it fired as often as asked", now);
-            } else if !s.when.recurring() {
-                s.end(State::Done, "it fired", now);
-            }
+        if s.state == State::Active && !s.when.recurring() {
+            s.end(State::Done, "it fired", now);
         }
     }
     starts
@@ -942,14 +955,16 @@ pub fn started(store: &Store, id: &str, due: i64, outcome: Result<RunRecord>) ->
         let Some(at) = s
             .history
             .iter()
-            .rposition(|f| f.due == due && f.outcome == Outcome::Starting)
+            // One taken for lost while it started gets its run back.
+            .rposition(|f| f.due == due && matches!(f.outcome, Outcome::Starting | Outcome::Lost))
         else {
             return Ok(());
         };
         let f = &mut s.history[at];
         match outcome {
             Ok(run) => {
-                (f.outcome, f.run, f.status) = (Outcome::Started, Some(run.id), Some(run.status))
+                (f.outcome, f.run, f.status, f.note) =
+                    (Outcome::Started, Some(run.id), Some(run.status), None)
             }
             Err(e) => {
                 let why = scrub::redact(&e.message);
@@ -973,10 +988,11 @@ pub fn quiet(all: &[Schedule], now: i64) -> bool {
 }
 
 /// When a look is next worth it, in seconds from now: at most `PASS`.
-fn next_look(all: &[Schedule], now: i64) -> u64 {
+/// Agent work counts only where this process starts it.
+fn next_look(all: &[Schedule], now: i64, agents: bool) -> u64 {
     let soonest = all
         .iter()
-        .filter(|s| s.state == State::Active)
+        .filter(|s| s.state == State::Active && (agents || !s.agent()))
         .filter_map(|s| s.next_due)
         .min();
     soonest.map_or(PASS, |d| (d - now).clamp(1, PASS as i64) as u64)
@@ -1061,13 +1077,6 @@ pub async fn tick(manager: Arc<Manager>) -> Result<()> {
     Ok(())
 }
 
-/// Stops the timer once no agent work is scheduled.
-pub fn settled(store: &Store) {
-    if load(store).is_ok_and(|all| !all.iter().any(|s| s.state == State::Active && s.agent())) {
-        disarm(store);
-    }
-}
-
 /// Whether agent work is due that this process should hand to a tick.
 fn agent_due(all: &[Schedule], now: i64) -> bool {
     all.iter().any(|s| {
@@ -1080,7 +1089,7 @@ fn agent_due(all: &[Schedule], now: i64) -> bool {
 /// Starts `oms-v2 schedule tick` apart from this process, where no timer does:
 /// in a process group of its own, which Pi's end does not reach.
 fn hand_over() {
-    let Ok(exe) = std::env::current_exe() else {
+    let Some(exe) = program() else {
         return;
     };
     let mut tick = tokio::process::Command::new(exe);
@@ -1181,6 +1190,19 @@ pub fn fired(
     out
 }
 
+/// Takes a fire off what its session has not been told, if it still is: true for
+/// the one who took it.
+fn take(store: &Store, id: &str, due: i64) -> Result<bool> {
+    change(store, |all| {
+        let Some(s) = all.iter_mut().find(|s| s.id == id) else {
+            return Ok(false);
+        };
+        let had = s.pending.contains(&due);
+        s.pending.retain(|d| *d != due);
+        Ok(had)
+    })
+}
+
 /// The core's own look while it serves: reminders and outcomes for its session,
 /// agent work for a tick. It ends with the core.
 pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<Notice>) {
@@ -1196,19 +1218,28 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
         if let Some((session, cwd)) = place {
             let open = open_sessions(&store);
             for (schedule, fire, earlier) in fired(&all, &session, &cwd, &open) {
-                if lock(&client.told).insert((schedule.id.clone(), fire.due)) {
-                    let schedule = Box::new(schedule);
-                    let _ = tx
-                        .send(Notice::Fired {
-                            schedule,
-                            fire,
-                            earlier,
-                        })
-                        .await;
+                if !lock(&client.told).insert((schedule.id.clone(), fire.due)) {
+                    continue;
                 }
+                // Another core in this directory may tell it too: whoever takes it first.
+                let (kept, id, due) = (store.clone(), schedule.id.clone(), fire.due);
+                if earlier
+                    && !blocking(move || take(&kept, &id, due))
+                        .await
+                        .unwrap_or(false)
+                {
+                    continue;
+                }
+                let schedule = Box::new(schedule);
+                let notice = Notice::Fired {
+                    schedule,
+                    fire,
+                    earlier,
+                };
+                let _ = tx.send(notice).await;
             }
         }
-        let wait = Duration::from_secs(next_look(&all, now));
+        let wait = Duration::from_secs(next_look(&all, now, false));
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             () = client.wake.notified() => {}
@@ -1216,33 +1247,13 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
     }
 }
 
-/// The transient systemd timer of this state directory, as last armed.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// The transient systemd timer of this state directory, as systemd says now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Timer {
     pub unit: String,
     pub armed: bool,
-    pub at: i64,
-    /// The boot it was armed in: a reboot removes it.
-    pub boot: Option<String>,
+    /// Why agent work waits for an open Pi, when it does.
     pub note: Option<String>,
-}
-
-fn timer_file(store: &Store) -> PathBuf {
-    store.schedules().join("timer.json")
-}
-
-pub fn timer(store: &Store) -> Option<Timer> {
-    serde_json::from_slice(&fs::read(timer_file(store)).ok()?).ok()
-}
-
-fn boot() -> Option<String> {
-    let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    Some(id.trim().to_string())
-}
-
-/// Whether the timer runs now, as far as its record tells.
-pub fn armed(store: &Store) -> bool {
-    timer(store).is_some_and(|t| t.armed && t.boot == boot())
 }
 
 /// A name for the timer of this state directory, the same with every build.
@@ -1264,96 +1275,94 @@ fn systemctl(args: &[&str]) -> bool {
     cmd.status().is_ok_and(|s| s.success())
 }
 
-fn save_timer(store: &Store, timer: &Timer) {
-    if let Ok(bytes) = serde_json::to_vec_pretty(timer) {
-        let _ = write_atomic(&timer_file(store), &bytes);
-    }
+/// Whether the timer runs now. A logout, a reboot or a stop by hand ends it.
+pub fn armed(store: &Store) -> bool {
+    systemctl(&["is-active", "--quiet", &format!("{}.timer", unit(store))])
+}
+
+pub fn timer(store: &Store) -> Timer {
+    let (unit, armed) = (unit(store), armed(store));
+    let note = (!armed)
+        .then(|| "no systemd user timer runs; agent schedules fire only while a Pi is open".into());
+    Timer { unit, armed, note }
+}
+
+/// This program, as installed: one replaced since it started is named anew.
+fn program() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.to_string_lossy();
+    Some(
+        name.strip_suffix(" (deleted)")
+            .map_or(exe.clone(), PathBuf::from),
+    )
 }
 
 /// Makes sure the timer that runs `oms-v2 schedule tick` runs, while agent work is
 /// scheduled. It is no installed unit: systemd forgets it at a reboot, and at logout
 /// unless the user lingers; the next core arms it again. Blocks for a moment.
-pub fn arm(store: &Store) -> Timer {
+/// Returns why it could not.
+pub fn arm(store: &Store) -> Option<String> {
     let unit = unit(store);
-    let mut timer = Timer {
-        unit: unit.clone(),
-        armed: false,
-        at: crate::now(),
-        boot: boot(),
-        note: None,
+    if armed(store) {
+        return None;
+    }
+    let exe = program()?;
+    let env = billing::unit_env(process::own_env().into_iter());
+    let start = || {
+        let mut run = Command::new("systemd-run");
+        run.env_clear().envs(env.iter().cloned());
+        run.args(["--user", &format!("--unit={unit}"), "--collect", "--quiet"]);
+        run.args([
+            "--on-active=30s",
+            "--on-unit-inactive=30s",
+            "--timer-property=AccuracySec=5s",
+        ]);
+        // The values stay in this process's environment, not on a command line.
+        for (name, _) in &env {
+            run.arg(format!("--setenv={name}"));
+        }
+        run.arg("--").arg(&exe).args(["schedule", "tick"]);
+        run.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
     };
-    if systemctl(&["is-active", "--quiet", &format!("{unit}.timer")]) {
-        timer.armed = true;
-    } else if let Ok(exe) = std::env::current_exe() {
-        let env = billing::unit_env(process::own_env().into_iter());
-        let start = || {
-            let mut run = Command::new("systemd-run");
-            run.env_clear().envs(env.iter().cloned());
-            run.args(["--user", &format!("--unit={unit}"), "--collect", "--quiet"]);
-            run.args([
-                "--on-active=30s",
-                "--on-unit-inactive=30s",
-                "--timer-property=AccuracySec=5s",
-            ]);
-            // The values stay in this process's environment, not on a command line.
-            for (name, _) in &env {
-                run.arg(format!("--setenv={name}"));
-            }
-            run.arg("--").arg(&exe).args(["schedule", "tick"]);
-            run.stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-        };
-        let mut out = start();
-        if !out.as_ref().is_ok_and(|o| o.status.success()) {
-            // What an earlier one left behind holds the name.
-            systemctl(&[
-                "reset-failed",
-                &format!("{unit}.timer"),
-                &format!("{unit}.service"),
-            ]);
-            out = start();
-        }
-        match out {
-            Ok(o) if o.status.success() => timer.armed = true,
-            Ok(o) => {
-                timer.note =
-                    Some(scrub::head(String::from_utf8_lossy(&o.stderr).trim(), 300).to_string())
-            }
-            Err(e) => timer.note = Some(format!("systemd-run: {e}")),
-        }
+    let mut out = start();
+    if !out.as_ref().is_ok_and(|o| o.status.success()) {
+        // What an earlier one left behind holds the name.
+        systemctl(&[
+            "reset-failed",
+            &format!("{unit}.timer"),
+            &format!("{unit}.service"),
+        ]);
+        out = start();
     }
-    if !timer.armed {
-        let why = timer.note.take().unwrap_or_default();
-        timer.note = Some(format!(
-            "no systemd user timer ({why}); agent schedules fire only while a Pi is open, and go on after it"
-        ));
+    match out {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => {
+            let said = String::from_utf8_lossy(&o.stderr);
+            Some(scrub::head(&scrub::redact(said.trim()), 300).to_string())
+        }
+        Err(e) => Some(format!("systemd-run: {e}")),
     }
-    save_timer(store, &timer);
-    timer
 }
 
-/// Stops the timer, once no agent work is scheduled.
-pub fn disarm(store: &Store) {
-    let Some(mut timer) = timer(store).filter(|t| t.armed) else {
-        return;
-    };
-    systemctl(&["stop", &format!("{}.timer", timer.unit)]);
-    (timer.armed, timer.at, timer.note) = (
-        false,
-        crate::now(),
-        Some("no agent work is scheduled".into()),
-    );
-    save_timer(store, &timer);
+fn agent_work(store: &Store) -> bool {
+    load(store).is_ok_and(|all| all.iter().any(|s| s.state == State::Active && s.agent()))
 }
 
-/// Arms the timer if agent work is scheduled and the record does not say it runs,
-/// as after a reboot.
+/// Stops the timer once no agent work is scheduled; arms it again if some came
+/// meanwhile.
+pub fn settled(store: &Store) {
+    if !agent_work(store) && armed(store) {
+        systemctl(&["stop", &format!("{}.timer", unit(store))]);
+        rearm(store);
+    }
+}
+
+/// Arms the timer while agent work is scheduled.
 pub fn rearm(store: &Store) {
-    let wanted =
-        load(store).is_ok_and(|all| all.iter().any(|s| s.state == State::Active && s.agent()));
-    if wanted && !armed(store) {
+    if agent_work(store) {
         arm(store);
     }
 }
@@ -1382,7 +1391,9 @@ mod tests {
             cwd: std::env::temp_dir().display().to_string(),
             ..add
         };
-        plan(add, Facts::default(), now, &new_york).unwrap()
+        let mut s = plan(add, Facts::default(), now, &new_york).unwrap();
+        s.approved = true;
+        s
     }
 
     fn look(all: &mut Vec<Schedule>, now: i64, run: &dyn Fn(&str) -> Option<Going>) -> Vec<Start> {
@@ -1477,12 +1488,11 @@ mod tests {
     }
 
     #[test]
-    fn agent_work_is_claimed_once_skipped_while_its_run_goes_and_ends_with_its_limits() {
+    fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
         let now = utc("2026-07-01T12:00Z");
         let add = Add {
             every_minutes: Some(10),
             task: Some("check CI".into()),
-            max_fires: Some(2),
             ..Add::default()
         };
         let mut all = vec![schedule(add, now)];
@@ -1517,24 +1527,36 @@ mod tests {
             Some(Going {
                 status: RunStatus::Running,
                 live: true,
+                why: None,
             })
         };
-        assert!(look(&mut all, now + 1200, &going).is_empty());
-        assert_eq!(all[0].history[1].outcome, Outcome::Skipped);
+        // However long it goes, no second one starts, and the skips are one entry.
+        for n in 2..60 {
+            assert!(look(&mut all, now + n * 600, &going).is_empty(), "look {n}");
+        }
+        let skips = &all[0].history[1];
+        assert_eq!(
+            (all[0].history.len(), skips.outcome, skips.count),
+            (2, Outcome::Skipped, 58)
+        );
         let ended = |_: &str| {
             Some(Going {
                 status: RunStatus::Succeeded,
                 live: false,
+                why: None,
             })
         };
-        assert_eq!(look(&mut all, now + 1800, &ended).len(), 1);
+        assert_eq!(look(&mut all, now + 60 * 600, &ended).len(), 1);
         let s = &all[0];
         assert_eq!(
             (s.history[0].outcome, s.history[0].status),
             (Outcome::Ended, Some(RunStatus::Succeeded))
         );
         assert_eq!(s.pending, vec![now + 600]);
-        assert_eq!(s.state, State::Done, "two fires were asked for");
+        // Stored without the user's yes, it never starts.
+        all[0].approved = false;
+        assert!(look(&mut all, now + 70 * 600, &ended).is_empty());
+        assert_eq!(all[0].state, State::Failed);
     }
 
     #[test]
@@ -1574,6 +1596,7 @@ mod tests {
             Some(Going {
                 status: RunStatus::Running,
                 live: true,
+                why: None,
             })
         };
         look(&mut all, now + 60, &going);
@@ -1582,6 +1605,7 @@ mod tests {
             Some(Going {
                 status: RunStatus::Failed,
                 live: false,
+                why: None,
             })
         };
         look(&mut all, now + 120, &ended);

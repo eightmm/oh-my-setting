@@ -7,8 +7,7 @@ use oms_core::{
     quota::Overage,
     rpc,
     runs::Manager,
-    schedule::{self, Schedule},
-    scrub,
+    schedule, scrub,
     store::{PAGE, PART, Store},
     types::{
         Action, Failure, FailureKind, Mode, Profile, Result, RunRecord, RunRequest, RunStatus,
@@ -536,7 +535,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Command::Schedule { what } = command {
-        return later(what, json).await;
+        return later(what).await;
     }
     if let Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } = command {
         // Dropped, it closes the connection. What runs there goes on.
@@ -641,9 +640,6 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             }
             say!("\n{} running", live.len());
             live.iter().for_each(|r| say!("{}", run_line(r)));
-            if let Some(line) = timer_line(&manager.store) {
-                say!("{line}");
-            }
             if full {
                 let file = paths.config_file();
                 let state = if file.exists() {
@@ -1098,67 +1094,8 @@ fn report(run: &RunRecord, text: &str) {
     }
 }
 
-fn schedule_line(s: &Schedule) -> String {
-    let when = match &s.when {
-        schedule::When::At { .. } => "once".into(),
-        schedule::When::Every { minutes, .. } => format!("every {minutes} min"),
-        schedule::When::Daily { at, days } if days.is_empty() => format!("daily {at}"),
-        schedule::When::Daily { at, days } => {
-            format!("{at} on {}", json!(days).to_string().replace('"', ""))
-        }
-        schedule::When::AfterRun { run } => format!("after {run}"),
-        schedule::When::Ci { on, commit } => format!(
-            "when CI of {} {}",
-            &commit[..commit.len().min(8)],
-            json!(on).as_str().unwrap_or("")
-        ),
-        schedule::When::QuotaReset { provider, .. } => format!("at {provider}'s reset"),
-    };
-    let next = s.next_due.filter(|_| s.state == schedule::State::Active);
-    let next = next
-        .map(|t| format!(" · next {}", schedule::local_clock(t)))
-        .unwrap_or_default();
-    let what = match &s.action {
-        schedule::Do::Remind { .. } => "remind".to_string(),
-        schedule::Do::Agent { action, .. } => json!(action).as_str().unwrap_or("agent").to_string(),
-    };
-    let state = json!(s.state);
-    let text = scrub::head(&s.text, 80).replace('\n', " ");
-    format!(
-        "{}  {}  {when}{next}  {what}: {}",
-        s.id,
-        state.as_str().unwrap_or(""),
-        text.escape_debug()
-    )
-}
-
-/// Whether agent work is scheduled, and whether its timer runs.
-fn timer_line(store: &Store) -> Option<String> {
-    let all = schedule::load(store).ok()?;
-    let active = all
-        .iter()
-        .filter(|s| s.state == schedule::State::Active)
-        .count();
-    let timer = schedule::timer(store);
-    let line = match &timer {
-        _ if active == 0 => {
-            return timer
-                .filter(|t| t.armed)
-                .map(|t| format!("schedules: none active; timer {} was left", t.unit));
-        }
-        Some(t) if schedule::armed(store) => format!("timer {} armed", t.unit),
-        Some(t) if t.armed => format!(
-            "timer {} was armed before a reboot; the next Pi arms it again",
-            t.unit
-        ),
-        Some(t) => t.note.clone().unwrap_or_else(|| "timer not armed".into()),
-        None => "no timer: none of them starts agents".into(),
-    };
-    Some(format!("schedules: {active} active; {line}"))
-}
-
 /// `schedule`: the list, a cancel, or the look the timer runs.
-async fn later(what: Option<Later>, json: bool) -> Result<ExitCode> {
+async fn later(what: Option<Later>) -> Result<ExitCode> {
     let paths = Paths::from_env()?;
     let store = Store::open(&paths.state)?;
     let now = oms_core::now();
@@ -1177,38 +1114,25 @@ async fn later(what: Option<Later>, json: bool) -> Result<ExitCode> {
                 () = stop_signal() => manager.shutdown().await,
             }
         }
+        // The way to stop one from outside Pi.
         Some(Later::Cancel { id }) => {
+            let (op, due, approved) = (schedule::Op::Cancel, None, false);
             let ch = schedule::Change {
                 id,
-                op: schedule::Op::Cancel,
-                due: None,
-                approved: false,
-                session: None,
-                cwd: None,
+                op,
+                due,
+                approved,
             };
             let s = schedule::update(&store, &ch, now, &schedule::local_offset)?;
-            if json {
-                say!("{:#}", json!({"schedule": s}));
-            } else {
-                say!("{}", schedule_line(&s));
-            }
+            schedule::settled(&store);
+            say!("{:#}", json!({"schedule": s}));
         }
         None => {
             let all = schedule::load(&store)?;
-            if json {
-                say!(
-                    "{:#}",
-                    json!({"schedules": all, "timer": schedule::timer(&store)})
-                );
-                return Ok(ExitCode::SUCCESS);
-            }
-            if all.is_empty() {
-                say!("nothing scheduled; ask for it in Pi, such as \"check CI every morning\"");
-            }
-            all.iter().for_each(|s| say!("{}", schedule_line(s)));
-            if let Some(line) = timer_line(&store) {
-                say!("{line}");
-            }
+            say!(
+                "{:#}",
+                json!({"schedules": all, "timer": schedule::timer(&store)})
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
