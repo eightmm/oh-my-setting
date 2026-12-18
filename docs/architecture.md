@@ -147,7 +147,8 @@ A session belongs to a directory, and inside a Git worktree to its top
 (`git rev-parse --show-toplevel`): `oms-v2` in any subdirectory joins it and says where it
 runs, and a new one starts where it was asked for but is named after the top. Another
 worktree, or a submodule, is a place of its own; one an earlier version made for a
-subdirectory alone is still found there.
+subdirectory alone is still found there. A repository whose top is the home directory, as
+one of dotfiles, does not count.
 tmux itself stores what it belongs to, as options of the session: the device and inode of
 that directory, the account, and the pane of the program. A renamed session or directory is
 therefore still found, and a directory that was deleted and made again is a new place. The

@@ -360,6 +360,24 @@ fn no_second_pi_starts_unseen() {
     assert_eq!(count(), 5, "{}", opened());
     close(again);
     tmux(&["kill-server"]);
+    // A repository of the home directory leaves its directories one session each.
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&rig.home)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let dotfiles = ["a", "b"].map(|dir| {
+        let dir = rig.home.join(dir);
+        fs::create_dir(&dir).unwrap();
+        let mut terminal = desk.shell("dotfiles", "exec $oms");
+        terminal.current_dir(dir).spawn().unwrap()
+    });
+    eventually("each has its own", || shown() == "a 1\nb 1\n");
+    dotfiles.into_iter().for_each(close);
+    tmux(&["kill-server"]);
 
     // Two directories of one name, and two that both want a new one, at the same moment.
     // More variables than tmux takes in one command are no reason to fail either.

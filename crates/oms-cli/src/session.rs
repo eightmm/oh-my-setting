@@ -320,7 +320,10 @@ impl Here {
             Some(format!("{}:{}:{label}", at.dev(), at.ino()))
         };
         let own = key(&cwd)?;
+        // A repository of the home directory, such as one of dotfiles, is no project.
+        let home = std::env::var_os("HOME").and_then(|h| key(Path::new(&h)));
         let top = worktree(&cwd).and_then(|top| Some((key(&top)?, name(&top, label))));
+        let top = top.filter(|(place, _)| Some(place) != home.as_ref());
         let (place, top_name) = top.unwrap_or_else(|| (own.clone(), name(&cwd, label)));
         Some(Self {
             place,
