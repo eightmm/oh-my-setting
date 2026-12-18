@@ -111,6 +111,7 @@ tmux pane; Pi goes on.
 | `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, diffs; apply, judge or cancel |
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
+| `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
 | `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
 

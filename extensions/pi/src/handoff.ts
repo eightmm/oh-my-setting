@@ -102,20 +102,20 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 		name: "oms_handoff",
 		label: "OMS handoff",
 		description:
-			"Continue in a new session that starts from a short brief you write, on this or another model; fresh=false only switches the model and keeps the conversation. " +
-			"Use it only when the user asked for it or agreed; propose it when the context is nearly full. " +
-			"The brief must stand alone. OMS adds repository, changed files and running agents. Call it last and alone. The old session is kept.",
+			"Go on in a new session from a brief you write, on this or another model; fresh=false only switches the model and keeps the conversation. " +
+			"Only when the user asked or agreed; propose it when the context is nearly full. " +
+			"The brief must stand alone; OMS adds Git state and running agents. Call it last and alone.",
 		parameters: Type.Object({
 			goal: Type.String(),
 			constraints: Type.Optional(Type.String({ description: "What the user asked to keep or avoid" })),
 			done: Type.Optional(Type.String()),
-			verified: Type.Optional(Type.String({ description: "What was checked, how, and what failed" })),
+			verified: Type.Optional(Type.String({ description: "What was checked, how, what failed" })),
 			remaining: Type.Optional(Type.String()),
 			decisions: Type.Optional(Type.String()),
-			rejected: Type.Optional(Type.String({ description: "Approaches not to try again, and why" })),
+			rejected: Type.Optional(Type.String({ description: "Approaches not to retry, and why" })),
 			files: Type.Optional(Type.String()),
 			next: Type.String({ description: "The next useful step" }),
-			model: Type.Optional(Type.String({ description: "provider/id or a unique part of it" })),
+			model: Type.Optional(Type.String({ description: "provider/id or a unique part" })),
 			fresh: Type.Optional(Type.Boolean()),
 		}),
 		async execute(_id, params, _signal, _onUpdate, ctx) {

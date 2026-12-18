@@ -54,6 +54,7 @@ impl Manager {
                 accounts: Vec::new(),
                 main_provider: None,
                 paid: None,
+                standing: None,
                 session: job.session.clone(),
             })?;
             let name = job.name.as_deref().and_then(|n| n.trim().lines().next());
@@ -71,6 +72,8 @@ impl Manager {
                     done,
                     input: None,
                     added: Vec::new(),
+                    standing: None,
+                    withdrawn: None,
                 },
             );
             run
