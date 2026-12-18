@@ -73,8 +73,11 @@ for the worker.
   tool forever. So no login of Pi, Codex, Claude or `gh`, no `~/.ssh`, and no
   file the copy left out can be read. Pi's own file for a long command's whole
   output is in a folder of the worker's own.
-- `sandbox_read` leaves out `/`, the home directory and its parents, and
-  folders under `/run`, `/proc`, `/sys` and `/dev`; Pi's status names each.
+- `sandbox_read` leaves out `/`, the home directory and its parents, `/tmp`,
+  folders under `/run`, `/proc`, `/sys` and `/dev`, and any folder that holds
+  or lies in a login (`~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.aws`,
+  `~/.config/gh`, `~/.pi`, `~/.codex`, `~/.claude`), even one named outright
+  or reached through a link; Pi's status names each.
 - `edit_file` and `write_file` refuse a target whose real path is outside the
   copy or in its `.git`, then write under bwrap, so a link swapped in after
   that check meets a read-only view. Where the copy is reached through a link,
@@ -85,16 +88,22 @@ for the worker.
   repository only what `git status`, `diff` and `log` read (`HEAD`, `objects`,
   `refs`, `packed-refs`, `shallow`, `info` and the copy's own entry), with its
   settings (`config`, `config.worktree`) cut to `[core]` and `[extensions]`,
-  an empty home, `/tmp` and `/run`, a fresh `/dev`, no network, and only
+  an empty home, `/tmp`, `/run` and `/etc/ssl/private`, a fresh `/dev`, no network, and only
   `PATH` (without folders named by where a program starts), `HOME`, `TMPDIR`,
   the locale, `TERM`, `TZ` and the toolchains' own variables; keys, even those
-  `pass_env` gives Pi, stay out. A seccomp filter refuses Unix sockets, so no
-  socket of the host is reachable, even one in a folder that is shown, and the
-  kernel's key store, which holds the session's keys; it also refuses io_uring,
-  which would go around the filter, and kills 32-bit programs. Files a parent
-  process leaked are closed before bwrap starts. A program that
-  needs a Unix socket of its own, as Python's `multiprocessing` can, fails
-  there. It runs alone, never beside another tool, and what it starts ends
+  `pass_env` gives Pi, stay out. A seccomp filter refuses every socket but
+  the network's (`AF_INET`, `AF_INET6`, `AF_NETLINK`), which bwrap leaves
+  empty, so no Unix socket of the host is reachable, even one in a folder that
+  is shown, nor a vsock service of a virtual machine's host; pairs of
+  connected sockets still work. It refuses new user namespaces, which would
+  lift the rest (`clone3` reports itself missing, so C libraries use `clone`,
+  which is checked), the kernel's key store, which holds the session's keys,
+  io_uring, which would go around the filter, BPF programs, performance
+  counters and `userfaultfd`, and kills 32-bit programs. The shell that starts
+  bwrap has an empty environment and closes files a parent process leaked; Pi
+  itself gets no `BASH_ENV`, `ENV` or exported Bash function, which its shell
+  would run before the boundary. A program that needs a Unix socket of its
+  own, as Python's `multiprocessing` can, fails there. It runs alone, never beside another tool, and what it starts ends
   with it.
 - The probe runs the real boundary once: the copy must be writable, a folder
   outside it not, `/run` empty, only the loopback device there, and the filter
@@ -107,12 +116,13 @@ for the worker.
   without empty or relative folders, which would find a program in the copy.
 - What a write run leaves out of its patch (files Git ignores, refuses or
   converts, and repositories) moves next to the patch, in the run's
-  `left-out` folder, and the copy is removed: a repository the worker made in
+  `left-out` folder, readable only by the user, and the copy is removed: a repository the worker made in
   it would apply its own settings, and run their programs, when the user ran
   `git` there. In that folder each `.git` becomes `.git.left-out`, as does the
-  `HEAD` of a folder laid out as a bare repository, and a `.git` at the top
-  leads nowhere, so Git there stops instead. If a move fails, the copy stays
-  and is named instead.
+  `HEAD` of a folder laid out as a bare repository (names compared without
+  case); one that cannot take that name, because the worker made it a folder
+  already, is deleted. A `.git` at the top leads nowhere, so Git there stops
+  instead. If a move or either step fails, the copy stays and is named instead.
 
 **Instructions during a run.** Only Claude's headless input takes one that the
 running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has

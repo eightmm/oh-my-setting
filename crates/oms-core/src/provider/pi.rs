@@ -60,7 +60,7 @@ pub fn worker_env(
         let shown = crate::sandbox::env();
         let wrap = crate::sandbox::wrap(bwrap, &filter, named, home, &readable, &shown);
         env.push(("OMS_V2_COPY".into(), dir.display().to_string()));
-        env.push(("OMS_V2_SANDBOX".into(), json(&wrap)));
+        env.push((crate::sandbox::SANDBOX_ENV.into(), json(&wrap)));
     }
     env
 }
@@ -89,7 +89,10 @@ pub fn command(job: &Job<'_>) -> Command {
         bwrap,
     );
     // What the extension registers follows what it was given.
-    let tools = if env.iter().any(|(name, _)| name == "OMS_V2_SANDBOX") {
+    let tools = if env
+        .iter()
+        .any(|(name, _)| name == crate::sandbox::SANDBOX_ENV)
+    {
         WRITE_TOOLS
     } else {
         READ_TOOLS

@@ -181,6 +181,9 @@ ignored) begin; mkdir -p config; echo made >config/settings
     # A repository whose settings run a program when Git looks at it.
     printf '#!/bin/sh\necho fired >"%s/fired"\n' "$HOME" >"$HOME/hook"; chmod +x "$HOME/hook"
     git init -q sub && git -C sub config core.fsmonitor "$HOME/hook"
+    # Another, whose .git cannot take the name OMS gives it.
+    git init -q taken && git -C taken config core.fsmonitor "$HOME/hook"
+    mkdir -p taken/.git.left-out/full && echo x >taken/.git.left-out/full/x
     say "made it"; end "made it" ;;
 editgate) begin; echo changed >a.txt; echo "$me" >>"$HOME/edited"; sleep 60; end "too late" ;;
 editquota) begin; echo changed >a.txt; fail "You have hit your usage limit." ;;

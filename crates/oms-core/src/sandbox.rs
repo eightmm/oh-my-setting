@@ -2,8 +2,9 @@
 //! is not named here does not exist for it. Its commands run under bwrap, on
 //! Linux: the system folders and the toolchains of the home directory
 //! read-only, the copy writable but not its `.git`, an empty home, `/tmp` and
-//! `/run`, no network, a filter that refuses Unix sockets and the kernel's key
-//! store, and only the environment named here. Its own file tools read only the
+//! `/run`, no network, a filter that refuses sockets other than the network's,
+//! new user namespaces and the kernel's key store, and only the environment
+//! named here. Its own file tools read only the
 //! same folders. Needs bwrap 0.5 or later, for `--clearenv`.
 use crate::process::{self, Spec};
 use std::{
@@ -65,9 +66,22 @@ pub fn readable(home: Option<&Path>, extra: &[String]) -> Vec<PathBuf> {
     all
 }
 
+/// Logins in the home directory, which no `sandbox_read` entry shows, even one
+/// that names them.
+const LOGINS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".netrc",
+    ".aws",
+    ".config/gh",
+    ".pi",
+    ".codex",
+    ".claude",
+];
+
 /// Where a `sandbox_read` entry is: None if it names nothing; why not, if it
-/// would show the home directory whole, or the host's live state.
-fn shared(entry: &str, home: Option<&Path>) -> Result<Option<PathBuf>, &'static str> {
+/// would show the home directory whole, a login, or the host's live state.
+fn shared(entry: &str, home: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let path = match entry.strip_prefix("~/").or((entry == "~").then_some("")) {
         Some(rest) => home.map(|home| home.join(rest)),
         None => Some(PathBuf::from(entry)).filter(|p| p.is_absolute()),
@@ -78,14 +92,24 @@ fn shared(entry: &str, home: Option<&Path>) -> Result<Option<PathBuf>, &'static 
         return Ok(None);
     };
     let home = home.and_then(|h| std::fs::canonicalize(h).ok());
-    if home.is_some_and(|home| home.starts_with(&path)) {
-        return Err("it holds the whole home directory");
+    if let Some(home) = &home {
+        if home.starts_with(&path) {
+            return Err("it holds the whole home directory".into());
+        }
+        for login in LOGINS {
+            let at = home.join(login);
+            let real = std::fs::canonicalize(&at).unwrap_or_else(|_| at.clone());
+            let near = |p: &Path| path.starts_with(p) || p.starts_with(&path);
+            if near(&at) || near(&real) {
+                return Err(format!("it holds or is in ~/{login}, a login"));
+            }
+        }
     }
     let live = ["/run", "/proc", "/sys", "/dev"]
         .iter()
         .any(|p| path.starts_with(p));
     if live || path == Path::new("/tmp") {
-        return Err("it holds the live state of this computer");
+        return Err("it holds the live state of this computer".into());
     }
     Ok(Some(named))
 }
@@ -174,6 +198,15 @@ fn reading_settings(config: &str) -> String {
     out
 }
 
+/// The variable that gives a worker the command from `wrap`.
+pub const SANDBOX_ENV: &str = "OMS_V2_SANDBOX";
+
+/// Whether a shell runs code that the variable `name` gives at its start: a
+/// shell that starts a command for the boundary does so outside it.
+pub fn starts_code(name: &str) -> bool {
+    name == "BASH_ENV" || name == "ENV" || name.starts_with("BASH_FUNC_")
+}
+
 /// The environment commands keep, from this process's.
 pub fn env() -> Vec<(String, String)> {
     let env = std::env::vars()
@@ -181,10 +214,11 @@ pub fn env() -> Vec<(String, String)> {
     env.map(process::absolute_path).collect()
 }
 
-/// What runs before bwrap: closes every file it was handed beyond the standard
-/// three, as a parent can leak them, then gives bwrap the filter as file 3. Bash,
-/// because dash cannot name a file above 9; no redirection, whose saved copy of
-/// stderr the loop would close.
+/// What runs before bwrap, with an empty environment, so no file or function
+/// that one names runs at the start: closes every file it was handed beyond the
+/// standard three, as a parent can leak them, then gives bwrap the filter as
+/// file 3. Bash, because dash cannot name a file above 9; no redirection, whose
+/// saved copy of stderr the loop would close.
 const HAND_OVER: &str = r#"for f in /proc/self/fd/*; do n=${f##*/}; [ "$n" -gt 2 ] && [ -L "$f" ] && eval "exec $n<&-"; done
 exec 3<"$0" && exec "$@""#;
 
@@ -239,6 +273,11 @@ pub fn wrap(
     for (from, to) in git_view(&real).unwrap_or_default() {
         mount(&to, vec!["--ro-bind".into(), at(&from), at(&to)]);
     }
+    // The host's TLS keys, where /etc is shown.
+    let keys = Path::new("/etc/ssl/private");
+    if readable.iter().any(|p| keys.starts_with(p)) && keys.exists() {
+        mount(keys, vec!["--tmpfs".into(), at(keys)]);
+    }
     for file in hidden(Some(home)) {
         mount(
             &file,
@@ -246,7 +285,7 @@ pub fn wrap(
         );
     }
     mounts.sort_by_key(|(dest, _)| dest.components().count());
-    let mut args = words(&["/bin/bash", "-c", HAND_OVER]);
+    let mut args = words(&["/usr/bin/env", "-i", "/bin/bash", "-c", HAND_OVER]);
     args.extend([at(filter), at(bwrap)]);
     args.extend(mounts.into_iter().flat_map(|(_, words)| words));
     args.extend(words(&[
@@ -277,44 +316,89 @@ if [ "$(grep -c : /proc/net/dev)" != 1 ]; then echo "the network is shown"; exit
 if ! grep -q "^Seccomp:[[:space:]]*2" /proc/self/status; then echo "no filter is set"; exit 1; fi
 echo sealed"#;
 
-/// A seccomp program, as bwrap reads it: refuses Unix sockets (whose paths a
-/// read-only folder does not guard), the kernel's key store (a session's keys)
-/// and io_uring (which would go around this filter), and kills a program of
-/// another architecture, whose calls have other numbers. None where it is not
-/// written for this architecture.
+/// A seccomp program, as bwrap reads it. It refuses sockets other than the
+/// network's (which bwrap empties): a Unix socket's path is not guarded by a
+/// read-only folder, and vsock reaches the host past any namespace. It refuses
+/// new user namespaces (which would lift the rest), the kernel's key store (a
+/// session's keys), io_uring (which would go around this filter), BPF programs,
+/// performance counters and userfaultfd, and kills a program of another
+/// architecture, whose calls have other numbers. None where it is not written
+/// for this architecture.
 fn filter() -> Option<Vec<u8>> {
-    // (audit architecture, socket, keyctl, add_key, request_key, io_uring_setup)
-    let (arch, socket, keyctl, add_key, request_key, uring): (u32, u32, u32, u32, u32, u32) =
-        match std::env::consts::ARCH {
-            "x86_64" => (0xc000_003e, 41, 250, 248, 249, 425),
-            "aarch64" => (0xc000_00b7, 198, 219, 217, 218, 425),
-            _ => return None,
-        };
+    struct Calls {
+        arch: u32,
+        socket: u32,
+        unshare: u32,
+        clone: u32,
+        clone3: u32,
+        refused: [u32; 7],
+    }
+    let calls = match std::env::consts::ARCH {
+        // keyctl, add_key, request_key, io_uring_setup, bpf, perf_event_open, userfaultfd
+        "x86_64" => Calls {
+            arch: 0xc000_003e,
+            socket: 41,
+            unshare: 272,
+            clone: 56,
+            clone3: 435,
+            refused: [250, 248, 249, 425, 321, 298, 323],
+        },
+        "aarch64" => Calls {
+            arch: 0xc000_00b7,
+            socket: 198,
+            unshare: 97,
+            clone: 220,
+            clone3: 435,
+            refused: [219, 217, 218, 425, 280, 241, 282],
+        },
+        _ => return None,
+    };
     const LOAD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
     const JEQ: u16 = 0x15;
     const JGE: u16 = 0x35;
+    const JSET: u16 = 0x45;
     const RET: u16 = 0x06;
     const ALLOW: u32 = 0x7fff_0000;
     const DENY: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM
+    // ENOSYS, on which C libraries fall back to `clone`, which is checked.
+    const MISSING: u32 = 0x0005_0026;
     const KILL: u32 = 0x8000_0000;
+    const NEW_USER: u32 = 0x1000_0000; // CLONE_NEWUSER
+    const ARG0: u32 = 16; // the low half of the first argument
     // (code, jump if true, jump if false, value); jumps count the steps skipped.
-    let program: [(u16, u8, u8, u32); 15] = [
-        (LOAD, 0, 0, 4), // the architecture
-        (JEQ, 0, 12, arch),
-        (LOAD, 0, 0, 0),           // the call
-        (JGE, 10, 0, 0x4000_0000), // x32
-        (JEQ, 5, 0, socket),
-        (JEQ, 7, 0, keyctl),
-        (JEQ, 6, 0, add_key),
-        (JEQ, 5, 0, request_key),
-        (JEQ, 4, 0, uring),
-        (RET, 0, 0, ALLOW),
-        (LOAD, 0, 0, 16), // socket's first argument, its family
-        (JEQ, 1, 0, 1),   // AF_UNIX
-        (RET, 0, 0, ALLOW),
+    // Each rule ends in a return, so none jumps past another.
+    let mut rules: Vec<(u16, u8, u8, u32)> = Vec::new();
+    for nr in calls.refused {
+        rules.extend([(JEQ, 0, 1, nr), (RET, 0, 0, DENY)]);
+    }
+    rules.extend([(JEQ, 0, 1, calls.clone3), (RET, 0, 0, MISSING)]);
+    for nr in [calls.unshare, calls.clone] {
+        rules.extend([
+            (JEQ, 0, 4, nr),
+            (LOAD, 0, 0, ARG0),
+            (JSET, 0, 1, NEW_USER),
+            (RET, 0, 0, DENY),
+            (RET, 0, 0, ALLOW),
+        ]);
+    }
+    rules.extend([
+        (JEQ, 0, 6, calls.socket),
+        (LOAD, 0, 0, ARG0),
+        (JEQ, 3, 0, 2),  // AF_INET
+        (JEQ, 2, 0, 10), // AF_INET6
+        (JEQ, 1, 0, 16), // AF_NETLINK
         (RET, 0, 0, DENY),
-        (RET, 0, 0, KILL),
+        (RET, 0, 0, ALLOW),
+    ]);
+    let n = u8::try_from(rules.len()).ok()?;
+    let mut program = vec![
+        (LOAD, 0, 0, 4), // the architecture
+        (JEQ, 0, n + 3, calls.arch),
+        (LOAD, 0, 0, 0),              // the call
+        (JGE, n + 1, 0, 0x4000_0000), // x32
     ];
+    program.extend(rules);
+    program.extend([(RET, 0, 0, ALLOW), (RET, 0, 0, KILL)]);
     let mut bytes = Vec::new();
     for (code, yes, no, value) in program {
         bytes.extend(code.to_ne_bytes());
@@ -475,17 +559,33 @@ mod tests {
             python3 -c "$4" "$2/.venv/shown.sock"
             ls /proc/self/fd | tr '\n' ' '
             echo
-            env | cut -d= -f1 | sort | tr '\n' ' '"#;
-        // A socket and the session's keys, as a program asks for them.
-        let ask = r#"import ctypes, platform, socket, sys
+            env | cut -d= -f1 | sort | tr '\n' ' '
+            echo
+            [ -d /etc/ssl/private ] && stat -f -c "tls %T" /etc/ssl/private"#;
+        // A socket, the session's keys and what the filter refuses besides, as
+        // a program asks for them; what it allows still works.
+        let ask = r#"import ctypes, platform, socket, subprocess, sys
 try:
     socket.socket(socket.AF_UNIX).connect(sys.argv[1])
     print("connected")
 except OSError as e:
     print("socket", e.errno)
 libc = ctypes.CDLL(None, use_errno=True)
-keyctl = {"x86_64": 250, "aarch64": 219}[platform.machine()]
-print("keys", libc.syscall(keyctl, 0, -3, 0), ctypes.get_errno())"#;
+nr = {"x86_64": (250, 321, 298, 323), "aarch64": (219, 280, 241, 282)}[platform.machine()]
+def call(n, *args):
+    return f"{libc.syscall(n, *args)} {ctypes.get_errno()}"
+print("keys", call(nr[0], 0, -3, 0))
+def family(f, kind=socket.SOCK_STREAM):
+    try:
+        socket.socket(f, kind).close()
+        return "ok"
+    except OSError as e:
+        return str(e.errno)
+socket.socketpair()
+print("families", family(socket.AF_INET), family(socket.AF_NETLINK, socket.SOCK_RAW), family(40))
+print("users", libc.unshare(0x10000000), ctypes.get_errno(), call(435, 0, 0))
+print("others", call(nr[1], 0, 0, 0), call(nr[2], 0, 0, 0, 0, 0), call(nr[3], 0))
+print("spawn", subprocess.run(["true"]).returncode)"#;
         // A folder from `sandbox_read`; a relative one means nothing.
         let extra = ["~/.venv".to_string(), "relative".to_string()];
         let readable = readable(Some(&home), &extra);
@@ -493,7 +593,11 @@ print("keys", libc.syscall(keyctl, 0, -3, 0), ctypes.get_errno())"#;
         let filter = filter_file(&base).unwrap();
         let args = wrap(&bwrap, &filter, &copy, &home, &readable, &env);
         // Started by a parent that leaks files to its children, as a Git hook can.
-        let leaky = ["-c", "exec 7</dev/null 12</dev/null; exec \"$@\"", "leaky"];
+        // It also names a file for Bash to run at its start.
+        let startup = base.join("startup");
+        std::fs::write(&startup, format!("echo ran >{}/started\n", base.display())).unwrap();
+        let leaky = "exec 7</dev/null 12</dev/null; export BASH_ENV=\"$0\"; exec \"$@\"";
+        let leaky = ["-c", leaky, &startup.display().to_string()];
         let out = std::process::Command::new("/bin/bash")
             .args(leaky)
             .args(args)
@@ -515,6 +619,10 @@ print("keys", libc.syscall(keyctl, 0, -3, 0), ctypes.get_errno())"#;
         // No socket of the host can be reached, no key is there, and no file
         // is inherited beyond the three standard ones (`ls` opens the fourth).
         let lines = text.lines().collect::<Vec<_>>();
+        // The host's TLS keys, where it has a folder for them, are an empty one.
+        let tls = Path::new("/etc/ssl/private")
+            .is_dir()
+            .then_some("tls tmpfs");
         assert_eq!(
             lines,
             [
@@ -524,11 +632,19 @@ print("keys", libc.syscall(keyctl, 0, -3, 0), ctypes.get_errno())"#;
                 "venv",
                 "socket 1",
                 "keys -1 1",
+                "families ok ok 1",
+                "users -1 1 -1 38",
+                "others -1 1 -1 1 -1 1",
+                "spawn 0",
                 "0 1 2 3 ",
-                "HOME PATH PWD TMPDIR "
-            ],
+                "HOME PATH PWD TMPDIR ",
+            ]
+            .into_iter()
+            .chain(tls)
+            .collect::<Vec<_>>(),
             "{text}"
         );
+        assert!(!base.join("started").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -624,18 +740,36 @@ print("keys", libc.syscall(keyctl, 0, -3, 0), ctypes.get_errno())"#;
     }
 
     #[test]
-    fn sandbox_read_never_shows_the_home_directory_or_live_state() {
+    fn sandbox_read_never_shows_the_home_directory_logins_or_live_state() {
         let base = scratch("sandbox-read");
         let home = base.join("home");
-        std::fs::create_dir_all(home.join("data")).unwrap();
+        for dir in ["data", ".config/gh", ".aws/sso"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        // A login reached through a link is one too.
+        std::os::unix::fs::symlink(home.join(".aws"), home.join("data/aws")).unwrap();
         let home = Some(home.as_path());
         let base_text = base.display().to_string();
         let entries = [
-            "/", "~", "~/", "~/data", "/run", "/tmp", "relative", &base_text,
+            "/",
+            "~",
+            "~/",
+            "~/data",
+            "/run",
+            "/tmp",
+            "relative",
+            &base_text,
+            "~/.config",
+            "~/.aws/sso",
+            "~/data/aws",
         ];
         let entries = entries.map(String::from);
         let left_out = refused(&entries, home);
-        assert_eq!(left_out.len(), 6, "{left_out:?}");
+        assert_eq!(left_out.len(), 9, "{left_out:?}");
+        assert!(
+            left_out[6].ends_with("~/.config/gh, a login"),
+            "{left_out:?}"
+        );
         assert_eq!(
             readable(home, &entries).last(),
             Some(&base.join("home/data"))

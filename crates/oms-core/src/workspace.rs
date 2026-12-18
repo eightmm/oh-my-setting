@@ -595,28 +595,44 @@ pub(crate) fn unquote(name: &str) -> PathBuf {
 
 /// Makes what a worker left in `dir` no repository for Git: their settings
 /// could run a program when the user runs `git` there. Each `.git` is renamed,
-/// and so is the `HEAD` of a folder laid out as a bare repository; a `.git` at
-/// the top that leads nowhere stops Git from looking further up.
-fn inert(dir: &Path) {
+/// and so is the `HEAD` of a folder laid out as a bare repository; one that
+/// cannot be renamed, as where the worker made the new name a full folder, is
+/// deleted, being the worker's. A `.git` at the top that leads nowhere stops Git
+/// from looking further up. Names compare without case, as some file systems do.
+fn inert(dir: &Path) -> std::io::Result<()> {
+    let named = |name: &std::ffi::OsStr, as_: &str| {
+        name.to_str().is_some_and(|n| n.eq_ignore_ascii_case(as_))
+    };
     let mut todo = vec![dir.to_path_buf()];
     while let Some(at) = todo.pop() {
-        let Ok(entries) = std::fs::read_dir(&at) else {
-            continue;
-        };
-        let bare = at.join("HEAD").is_file() && at.join("objects").is_dir();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            if name == ".git" || (bare && name == "HEAD") {
+        let entries: Vec<_> = std::fs::read_dir(&at)?.collect::<std::io::Result<_>>()?;
+        let bare = entries.iter().any(|e| named(&e.file_name(), "HEAD"))
+            && entries.iter().any(|e| named(&e.file_name(), "objects"));
+        for entry in entries {
+            let (path, name) = (entry.path(), entry.file_name());
+            if named(&name, ".git") || (bare && named(&name, "HEAD")) {
                 let mut renamed = name.clone();
                 renamed.push(".left-out");
-                let _ = std::fs::rename(&path, at.join(renamed));
-            } else if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if std::fs::rename(&path, at.join(renamed)).is_err() {
+                    if entry.file_type()?.is_dir() {
+                        std::fs::remove_dir_all(&path)?;
+                    } else {
+                        std::fs::remove_file(&path)?;
+                    }
+                }
+            } else if entry.file_type()?.is_dir() {
                 todo.push(path);
             }
         }
     }
-    let _ = std::fs::write(dir.join(".git"), "gitdir: /nonexistent/left-out\n");
+    std::fs::write(dir.join(".git"), "gitdir: /nonexistent/left-out\n")
+}
+
+/// Moves back what `shelve` moved, last first.
+fn back(moved: &[(PathBuf, PathBuf)]) {
+    for (from, dest) in moved.iter().rev() {
+        let _ = std::fs::rename(dest, from);
+    }
 }
 
 /// A name for a reader: quoted only where special characters make it necessary.
@@ -1196,9 +1212,19 @@ impl Checkout {
     }
 
     /// Moves `names`, as a change names what it left out, into `to` at the same
-    /// places, then drops the copy. If one cannot move, those that did go back
-    /// and the copy stays as it was.
+    /// places, then drops the copy. If one cannot move, or cannot be made inert,
+    /// those that did go back and the copy stays.
     pub async fn shelve(self, names: &[String], to: &Path) -> std::result::Result<(), Box<Self>> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let private = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(to);
+        let private = private
+            .and_then(|()| std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o700)));
+        if private.is_err() {
+            return Err(Box::new(self));
+        }
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
         for name in names {
             let place = unquote(name);
@@ -1211,14 +1237,15 @@ impl Checkout {
                 .parent()
                 .is_some_and(|p| std::fs::create_dir_all(p).is_ok());
             if !made || std::fs::rename(&from, &dest).is_err() {
-                for (from, dest) in moved.iter().rev() {
-                    let _ = std::fs::rename(dest, from);
-                }
+                back(&moved);
                 return Err(Box::new(self));
             }
             moved.push((from, dest));
         }
-        inert(to);
+        if inert(to).is_err() {
+            back(&moved);
+            return Err(Box::new(self));
+        }
         self.remove().await;
         Ok(())
     }

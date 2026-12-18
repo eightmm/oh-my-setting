@@ -432,6 +432,15 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
     // the repository, or of a worker's copy, outside any boundary.
     let path = format!("bin::{}:/usr/bin:/bin", rig.home.join("bin").display());
     rig.env.push(("PATH".into(), path));
+    // What a shell runs at its start, which the user's settings hand on.
+    rig.config("pass_env = [\"BASH_ENV\", \"ENV\", \"BASH_FUNC_*\"]\n");
+    for (name, value) in [
+        ("BASH_ENV", "startup"),
+        ("ENV", "startup"),
+        ("BASH_FUNC_ls%%", "() { :; }"),
+    ] {
+        rig.env.push((name.into(), value.into()));
+    }
     for program in ["git", "rg", "pi"] {
         let planted = rig.repo.join("bin").join(program);
         fs::create_dir_all(planted.parent().unwrap()).unwrap();
@@ -532,7 +541,7 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         let objects = format!("{}/.git/objects\"", rig.repo.display());
         for part in [
             "OMS_V2_COPY=",
-            "OMS_V2_SANDBOX=[\"/bin/bash\"",
+            "OMS_V2_SANDBOX=[\"/usr/bin/env\",\"-i\",\"/bin/bash\"",
             "sandbox-filter.bpf\",\"/usr/bin/bwrap\"",
             "\"--seccomp\",\"3\"",
             "\"--tmpfs\",\"/run\"",
@@ -548,6 +557,9 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         assert!(!env.contains("\"--ro-bind\",\"/\",\"/\""), "{env}");
         let git = format!("{}/.git\",", rig.repo.display());
         assert!(!env.contains(&git), "{env}");
+        // Its shell starts commands for the boundary from outside it.
+        let start = ["BASH_ENV=", "\nENV=", "BASH_FUNC_"];
+        assert!(start.iter().all(|s| !env.contains(s)), "{env}");
     }
     // Where that boundary cannot be made, a write run is refused and says why;
     // without the extension, Pi does not run at all.
@@ -1415,7 +1427,9 @@ fn files_git_ignores_are_named_and_kept_until_the_run_is_pruned() {
     // They wait beside the patch; the copy itself is gone, and a repository the
     // worker made there runs nothing when the user runs Git in it.
     assert!(kept.ends_with("left-out"), "{kept:?}");
-    for at in [kept.clone(), kept.join("sub")] {
+    let mode = std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&kept).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o700);
+    for at in [kept.clone(), kept.join("sub"), kept.join("taken")] {
         let _ = Command::new("git")
             .arg("-C")
             .arg(&at)
@@ -1424,6 +1438,8 @@ fn files_git_ignores_are_named_and_kept_until_the_run_is_pruned() {
     }
     assert!(!rig.home.join("fired").exists());
     assert!(kept.join("sub/.git.left-out/config").exists());
+    assert!(kept.join("taken/.git.left-out/full/x").exists());
+    assert!(!kept.join("taken/.git").exists());
     let copies = fs::read_dir(rig.home.join(".local/state/oms-v2/worktrees"));
     assert_eq!(copies.unwrap().count(), 0);
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
