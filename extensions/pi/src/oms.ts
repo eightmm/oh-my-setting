@@ -101,7 +101,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
 	const theirs = kept?.core.revision;
 	if (!stale && differs(theirs, REVISION)) {
-		warn(`OMS: agents still run on the core of ${theirs}. Type /reload once they have finished to use ${REVISION}.`);
+		warn(`OMS: agents still run on the core of ${theirs ?? "an earlier version"}. Type /reload once they have finished to use ${REVISION}.`);
 	}
 
 	function hold(): void {

@@ -206,7 +206,7 @@ export class Core {
 			[this.protocol, this.revision] = [protocol_version, revision];
 			const ours = this.options.revision ?? REVISION;
 			if (differs(ours, revision)) {
-				this.skew(`OMS: this Pi has the extension of ${ours} and a core of ${revision}. Type /reload to use what is installed.`);
+				this.skew(`OMS: this Pi has the extension of ${ours} and a core of ${revision ?? "an earlier version"}. Type /reload to use what is installed.`);
 			}
 			connection.policy = main_policy ?? STRICT;
 			connection.hud = hud ?? "auto";
@@ -266,6 +266,6 @@ function readLines(child: ChildProcessWithoutNullStreams, onLine: (line: string)
 	});
 }
 
-/** Two commits that are both known and not the same. */
-export const differs = (a: string | undefined, b: string | undefined): boolean =>
-	!!a && !!b && a !== "unknown" && b !== "unknown" && a !== b;
+/** Whether a core is of another commit than this extension. One that does not say is older; "unknown" is no news. */
+export const differs = (ours: string | undefined, theirs: string | undefined): boolean =>
+	!!ours && ours !== "unknown" && theirs !== "unknown" && ours !== theirs;

@@ -209,7 +209,7 @@ fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
 
     rig.put(".pi/agent/settings.json", "{ // mine\n}");
     rig.put("pi.version", "1.9.12");
-    let all = lines(&rig);
+    let all = deep(&rig);
     assert!(line(&all, "Pi settings").contains("cannot read settings.json"));
     assert!(line(&all, "Pi ").contains("unsupported version"));
     assert!(!all.iter().any(|l| l.contains("install it: scripts")));
@@ -220,7 +220,7 @@ fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
     );
     rig.env
         .push(("PI_CODING_AGENT_DIR".into(), "~/else".into()));
-    assert!(line(&lines(&rig), "Pi mobile").contains("its files are missing"));
+    assert!(line(&deep(&rig), "Pi mobile").contains("its files are missing"));
 }
 
 #[test]
@@ -262,8 +262,8 @@ fn doctor_compares_the_installed_revisions_with_every_running_core() {
     rig.put(".local/share/oms-v2/pi/revision", "0123456789ab\n");
     // A core of the build under test, which is not the installed file.
     let core = rig.serve();
-    let name = format!("core {}", core.child.id());
-    let all = lines(&rig);
+    let name = format!("core {} ", core.child.id());
+    let all = deep(&rig);
     let this = oms_core::REVISION;
     let oms = line(&all, "oms-v2 ");
     assert!(
@@ -285,7 +285,7 @@ fn doctor_compares_the_installed_revisions_with_every_running_core() {
     );
 
     rig.put(".local/share/oms-v2/pi/revision", "fedcba987654\n");
-    let extension = lines(&rig);
+    let extension = deep(&rig);
     let extension = line(&extension, "OMS extension");
     assert!(extension.contains("mismatch"), "{extension}");
     assert!(
@@ -294,7 +294,7 @@ fn doctor_compares_the_installed_revisions_with_every_running_core() {
     );
     if this != "unknown" {
         installed(this);
-        let current = lines(&rig);
+        let current = deep(&rig);
         let current = line(&current, &name);
         assert!(
             current.contains("ready") && !current.contains("/reload"),

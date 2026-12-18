@@ -222,6 +222,16 @@ run("a core of another revision is told once and goes on; one of another protoco
 	assert.deepEqual(told.length, theirs === "unknown" ? 0 : 1, told.join("\n"));
 	if (theirs !== "unknown") assert.match(told[0] ?? "", new RegExp(`000000000000 and a core of ${theirs}\\. Type /reload`));
 
+	// A core built before cores said their commit.
+	told.length = 0;
+	const older = join(r.home, "older");
+	const hello = '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":2}}';
+	writeFileSync(older, `#!/bin/sh\nread -r _\necho '${hello}'\ncat >/dev/null\n`, { mode: 0o755 });
+	const before = new Core({ ...options, command: older, revision: "000000000000" });
+	assert.equal(await before.policy().then(() => before.revision), undefined);
+	await before.close();
+	assert.deepEqual(told, ["OMS: this Pi has the extension of 000000000000 and a core of an earlier version. Type /reload to use what is installed."]);
+
 	told.length = 0;
 	const newer = join(r.home, "newer");
 	const refusal = "OMS was updated: run /reload in Pi (protocol 2 is not supported, this core speaks 3)";
