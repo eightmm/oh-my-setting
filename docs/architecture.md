@@ -521,7 +521,9 @@ Escape pauses it too. The model may resume only a goal its plan's limit paused, 
 only once that plan has reset; every other pause is the user's to end. The model
 neither clears a paused or stopped goal nor sets a new one over it (which would
 reset its limits), unless the user began this turn: a new message of theirs allows
-one such `set`. A check command runs after every turn outside the guards of a tool
+one such `set`. It clears an active goal only in a turn the user's message began
+(`asked`), never in a continuation of its own nor in the turn it set that goal. A goal
+has a check command or CI, not both. A check command runs after every turn outside the guards of a tool
 call, in the OMS sandbox around its repository when `[goal] check_sandbox` (on by
 default) asks for it and it can be made, which `initialize` says (`goal_check_sandbox`),
 and else with the session's shell and environment, so once the core would take the
@@ -551,7 +553,17 @@ Agents' answers, other commands and words alone count as claimed, and a criterio
 without a command can only be claimed, so criteria without commands never meet a
 goal by themselves. Criteria alone meet the goal only when all are verified; one
 that is only claimed keeps it going to its limit, and the last message names it. With
-a check, only the check meets the goal. Only an active goal takes ticks. These rules
+a check, only the check meets the goal, and the core decides that itself: the
+extension names the run of the check command, which meets it only as a tick's run
+would verify a criterion (that command, this session, where the goal works, since it
+was set, exit 0); for CI the core reads the commit's checks as it last fetched them
+(the extension refreshed them just before), and they must have passed on GitHub, on
+another commit than the one checked out when the goal was set: checks that were green
+already are no new work. A check run behind another shell prefix than the goal was set
+with (a changed setting, a `/reload`) could never meet it, so the goal pauses for the
+user with that reason, and no turn is spent. The
+extension's own reading only words its message. Only an active goal takes ticks and
+progress. These rules
 stop an overeager model, not a hostile one that can write to the state folder. A goal
 file that cannot be read is an error, not no goal: `set` and the model's clear refuse
 over it, the session says so at its start and in the Agent Hub, where `e e` clears it.
@@ -576,7 +588,7 @@ settled once even when it is asked for twice, and pausing, clearing, stopping or
 leaving the session cancels a check command that runs. The core then applies the
 rules in `goal.rs`: count the turn and its tokens; met; 3 continuations in a row
 without a tool call; the same failed check (its result and the end of its output,
-numbers aside) 6 times in a row; the turn, token or time limit. The extension goes on with a message
+numbers aside, kept only as a digest) 6 times in a row; the turn, token or time limit. The extension goes on with a message
 the user sees (`goal: not met yet (cargo test: exit 1); continue toward: …`), which
 names the criteria not verified, each with its command, and warns of a coming stop. When the goal ends the
 model is asked once to report. A turn that ended in an error pauses the goal; for a
@@ -894,7 +906,7 @@ type `/reload` once they have finished.
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
 | `goal.get` | `session` | its `goal` or null |
-| `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear`, `move`, `settle`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
+| `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear` with `model` and `asked` when the user began the turn, `move`, `settle` with the check's `run`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
 | `memory.recall` | `cwd`, `query` (only the notes it matches) or `prefer` (those it matches first, then the rest; an older core ignores it), `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, and a `text` line for each that fits |
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |

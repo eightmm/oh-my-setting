@@ -284,11 +284,13 @@ export type GoalOp =
 	  }
 	| { op: "pause"; reason: string; limit?: boolean; until?: number; main_provider?: string }
 	| { op: "resume"; model?: boolean }
-	| { op: "clear"; model?: boolean }
+	/** `asked`: the user began this turn, so the model may end an active goal. */
+	| { op: "clear"; model?: boolean; asked?: boolean }
 	| { op: "stop"; reason: string }
 	| { op: "move"; to: string }
 	| { op: "update"; progress?: string; item?: number; evidence?: string; run?: string }
-	| { op: "settle"; tools: number; tokens: number; continued: boolean; met: boolean; said: string; signature: string };
+	/** `run`: the check's run, which the core verifies; CI it reads itself. */
+	| { op: "settle"; tools: number; tokens: number; continued: boolean; run?: string; said: string; signature: string };
 
 export const EVENT_KINDS = ["status", "activity", "instruction", "recovered", "truncated"] as const;
 
