@@ -142,6 +142,8 @@ export interface Run {
 		machine?: string;
 		environment?: string[];
 	};
+	/** Why a job that failed or timed out did so, as its record tells. */
+	failure_cause?: { cause: (typeof FAILURE_CAUSES)[number]; evidence: string | null };
 	/** A queued run that waits until then for its plan to reset. */
 	resume_at?: number | null;
 	/** How the `verify` command of a write run ended in its copy. */

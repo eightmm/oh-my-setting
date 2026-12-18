@@ -10,7 +10,7 @@ use crate::{
     types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus, WorkspacePoint},
     workspace,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
     os::unix::fs::PermissionsExt,
@@ -126,8 +126,16 @@ pub struct Outcome {
     pub evidence: Option<String>,
 }
 
+/// Why a job did not pass, worked out when it ended and kept in its record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FailureCause {
+    pub cause: Cause,
+    /// The run or log line it was read from; a log line is the command's own text.
+    pub evidence: Option<String>,
+}
+
 /// Why a check did not pass. Only `code` is fixed by changing the code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cause {
     /// A test or the compiler reported a failure of the code or its tests.
@@ -928,17 +936,22 @@ async fn files(cwd: &Path) -> (PathBuf, Vec<String>, bool) {
 /// successful one ended and how long it took.
 #[derive(Default)]
 struct Ran {
-    /// Newest first, at most [`MOST_EARLIER`] + 1.
-    all: Vec<RunRecord>,
+    last: Option<RunRecord>,
     took: Option<(i64, i64)>,
 }
 
-/// What a check's last result is read from: the job, the jobs of the same command
-/// before it and the end of its log.
+/// What a failed job's cause is read from: the job, the jobs of the same command in
+/// the same place before it and the end of its log.
 struct Evidence {
     last: RunRecord,
     earlier: Vec<RunRecord>,
     tail: String,
+}
+
+/// The order runs began in: ids start with the nanosecond they were made, so they tell
+/// apart runs of the same second.
+fn order(run: &RunRecord) -> (i64, &str) {
+    (run.created_at, &run.id)
 }
 
 /// Earlier jobs of the same command that a failure is compared with.
@@ -966,7 +979,7 @@ fn find(
     top: &Path,
     files: &[String],
     benchmarks: &[bench::Record],
-) -> (Found, Vec<Option<Evidence>>) {
+) -> (Found, Vec<Option<RunRecord>>) {
     let mut f = Finder {
         root: top,
         files,
@@ -1124,11 +1137,13 @@ fn find(
         {
             entry.took = Some((end, end - start));
         }
-        entry.all.push(run);
-    }
-    for entry in runs.values_mut() {
-        entry.all.sort_by_key(|r| std::cmp::Reverse(r.created_at));
-        entry.all.truncate(MOST_EARLIER + 1);
+        if entry
+            .last
+            .as_ref()
+            .is_none_or(|known| order(known) <= order(&run))
+        {
+            entry.last = Some(run);
+        }
     }
     if f.refused > 0 {
         let refused = f.refused;
@@ -1155,16 +1170,7 @@ fn find(
             .get(&(place, check.command.clone()))
             .or_else(|| runs.get(&(top.to_path_buf(), moved)));
         check.last_seconds = found.and_then(|r| r.took).map(|(_, took)| took);
-        ran.push(found.and_then(|r| {
-            let (last, earlier) = r.all.split_first()?;
-            let failed = last.status != RunStatus::Succeeded;
-            let log = last.log.as_deref().filter(|_| failed);
-            Some(Evidence {
-                last: last.clone(),
-                earlier: earlier.to_vec(),
-                tail: log.map(tail).unwrap_or_default(),
-            })
-        }));
+        ran.push(found.and_then(|r| r.last.clone()));
     }
     let found = Found {
         checks: f.checks,
@@ -1310,9 +1316,49 @@ fn cause(e: &Evidence) -> Option<(Cause, Option<String>)> {
     })
 }
 
-fn outcome(e: &Evidence, now: Option<&(String, usize)>) -> Outcome {
-    let run = &e.last;
-    let (cause, evidence) = cause(e).unzip();
+/// The cause of a job that failed or timed out, from the jobs of the same command in the
+/// same place before it and the end of its log. It reads every run record: call it off
+/// the async workers.
+pub fn judge(store: &Store, run: &RunRecord, status: RunStatus) -> Option<FailureCause> {
+    if !matches!(status, RunStatus::Failed | RunStatus::TimedOut) {
+        return None;
+    }
+    let ended = |s| {
+        matches!(
+            s,
+            RunStatus::Succeeded | RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled
+        )
+    };
+    let mut earlier: Vec<RunRecord> = store
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| {
+            r.action == Action::Job
+                && ended(r.status)
+                && r.cwd == run.cwd
+                && r.task.trim() == run.task.trim()
+                && order(r) < order(run)
+        })
+        .collect();
+    earlier.sort_by(|a, b| order(b).cmp(&order(a)));
+    earlier.truncate(MOST_EARLIER);
+    let tail = run.log.as_deref().map(tail).unwrap_or_default();
+    let last = RunRecord {
+        status,
+        ..run.clone()
+    };
+    let (cause, evidence) = cause(&Evidence {
+        last,
+        earlier,
+        tail,
+    })?;
+    Some(FailureCause { cause, evidence })
+}
+
+fn outcome(run: &RunRecord, now: Option<&(String, usize)>) -> Outcome {
+    let failure = run.failure_cause.clone();
+    let (cause, evidence) = failure.map(|f| (f.cause, f.evidence)).unzip();
     let observation = run.workspace_observation.as_ref();
     let before = observation.and_then(|o| o.before.as_ref());
     let after = observation.and_then(|o| o.after.as_ref());
@@ -1370,9 +1416,8 @@ pub async fn discover(store: &Store, cwd: &Path) -> Result<Found> {
     }
     // The files as they are now, once for each place a job ran in.
     let mut now: HashMap<String, Option<(String, usize)>> = HashMap::new();
-    for (check, evidence) in found.checks.iter_mut().zip(ran) {
-        let Some(evidence) = evidence else { continue };
-        let run = &evidence.last;
+    for (check, run) in found.checks.iter_mut().zip(ran) {
+        let Some(run) = run else { continue };
         if !now.contains_key(&run.cwd) {
             let seen = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -1385,7 +1430,7 @@ pub async fn discover(store: &Store, cwd: &Path) -> Result<Found> {
                 .and_then(|s| Some((s.tree?, s.left_out.len())));
             now.insert(run.cwd.clone(), seen);
         }
-        check.last = Some(outcome(&evidence, now[&run.cwd].as_ref()));
+        check.last = Some(outcome(&run, now[&run.cwd].as_ref()));
     }
     Ok(found)
 }

@@ -99,5 +99,6 @@
   "check_kinds": ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"],
   "check_scopes": ["affected", "full"],
   "result_states": ["passed", "failed", "blocked", "inconclusive", "stale"],
+  "failure_cause": ["cause", "evidence"],
   "failure_causes": ["code", "environment", "dependency", "network", "resources", "timeout", "flaky", "pre_existing", "unknown"]
 }

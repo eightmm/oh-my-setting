@@ -121,19 +121,21 @@ impl Manager {
             if let Some(observation) = &mut run.workspace_observation {
                 observation.after = me.observe_workspace(&cwd).await;
             }
-            // A long log takes a moment to read; others are served meanwhile.
-            let (core, before) = (me.clone(), run.clone());
-            let work = move || {
-                core.conclude(&mut run);
-                run
-            };
-            let run = tokio::task::spawn_blocking(work).await.unwrap_or(before);
             let status = match failure.as_ref().map(|f| f.kind) {
                 None => RunStatus::Succeeded,
                 Some(FailureKind::Cancelled) => RunStatus::Cancelled,
                 Some(FailureKind::Timeout) => RunStatus::TimedOut,
                 Some(_) => RunStatus::Failed,
             };
+            // A long log, and the earlier runs a failure is compared with, take a moment
+            // to read; others are served meanwhile.
+            let (core, before) = (me.clone(), run.clone());
+            let work = move || {
+                core.conclude(&mut run);
+                run.failure_cause = crate::verify::judge(&core.store, &run, status);
+                run
+            };
+            let run = tokio::task::spawn_blocking(work).await.unwrap_or(before);
             let run = me.ended(run, status, failure);
             me.settle(run, finished).await;
         });

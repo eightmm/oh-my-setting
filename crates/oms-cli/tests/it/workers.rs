@@ -246,6 +246,13 @@ fn a_failed_check_names_the_commit_or_an_earlier_pass_before_the_code() {
         text.contains("; cause unknown: read its log]") && !text.contains("A failure whose"),
         "{text}"
     );
+    // The cause is the run's own, kept when it ended.
+    let run = c.call("agent.get", json!({"id": first["run"]})).unwrap();
+    assert_eq!(
+        keys(&run["run"]["failure_cause"]),
+        names(&contract()["failure_cause"]),
+        "{run}"
+    );
     edit("# changed\n");
     assert_eq!(check(&mut c).0["cause"], "unknown");
     fs::remove_file(rig.repo.join("new_test.txt")).unwrap();
