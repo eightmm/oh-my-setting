@@ -256,7 +256,8 @@ test("a pane above shrinks once its content has needed fewer rows for a while, a
 		let rows = 6;
 		const pane = new Pane(() => Array.from({ length: rows }, (_, at) => `row ${at}`), () => {});
 		pane.need = () => rows;
-		pane.shrink = 1500;
+		// Long enough that a slow machine's late timers cannot make the flapping below look settled.
+		pane.shrink = 2500;
 		await pane.open({ at: "above", size: 6 });
 		const found = await area(pane.id);
 		Object.assign(pane, { window: found?.height, area: `${found?.width} ${found?.height}` });
@@ -269,20 +270,21 @@ test("a pane above shrinks once its content has needed fewer rows for a while, a
 			await wait(300);
 		}
 		assert.equal(side(), "6");
+		const since = Date.now();
 		rows = 2;
 		pane.paint();
-		const since = Date.now();
-		await wait(800);
-		assert.equal(side(), "6", "not yet");
 		await until("lower once its content has needed less for a while", () => side() === "4");
-		assert.ok(Date.now() - since >= 1400);
+		assert.ok(Date.now() - since >= 2400, "not before its content needed less for that long");
+		// At once, also while tmux has not yet answered the shrink.
 		rows = 30;
 		pane.paint();
 		await until("as high as Pi's 40 lines leave room for", () => side() === "9");
 		await until("tmux has answered", () => !Reflect.get(pane, "busy"));
 		tmux("resize-window", "-t", "s", "-y", "8");
 		await until("a size the window gave it", () => side() !== "9");
-		await wait(1500);
+		// Past the pause after which a height not OMS's would count as the user's, and its look.
+		const resized = Date.now();
+		await until("looked at the new size", () => Date.now() - resized > 1500 && !Reflect.get(pane, "checking"));
 		assert.equal(pane.pinned, undefined, "a new window size is not the user's");
 		pane.close();
 	});

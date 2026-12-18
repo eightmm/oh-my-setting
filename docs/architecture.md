@@ -527,7 +527,6 @@ type `/reload` once they have finished.
 | Method | Parameters | Result |
 |---|---|---|
 | `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities` |
-| `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons |
 | `agent.run` | `action`, `task`, `cwd`, options | `run`, `duplicate`; returns at once |
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |

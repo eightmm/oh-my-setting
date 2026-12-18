@@ -379,6 +379,8 @@ export class Pane {
 		this.busy = true;
 		await this.moveTo("above", { at: "above", size: rows }).catch(() => {});
 		this.busy = false;
+		// Content that changed while tmux answered was passed over; its size may not come again.
+		this.follow();
 	}
 
 	/**
