@@ -144,9 +144,13 @@ check_workspace), of `revoke_paid` and of the `oms_goal` and `oms_handoff` rules
 brought it to 3,797; the limit, 3,798, is v2's 3,780 plus this 18 (`node tests/context.ts`: 4,149). `oms_goal`
 itself, 1,339 characters or about 335 tokens, is declared only while a goal is set.
 
-`oms_schedule` followed: its name in that rule adds 63 characters, about 16 tokens by
+`oms_team` ([Groups](architecture.md#groups-of-runs)) then came as a deferred tool too:
+its name in that rule adds 65 characters, about 16 tokens (characters/4), to every
+request; loaded, its declaration adds 2,269 characters. The limit became 3,863, v2's
+3,798 plus these 65, with 3,862 used.
+`oms_schedule` followed: its name in that rule adds 62 characters, about 16 tokens by
 characters/4, to every request; loaded, its declaration adds 1,598 characters, about 400
-tokens by characters/4 (not counted with `o200k_base`). The limit became 3,810, with 3,805 used.
+tokens by characters/4 (not counted with `o200k_base`). The limit became 3,925, v2's 3,863 plus these 62, with 3,924 used.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

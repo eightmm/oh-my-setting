@@ -16,6 +16,9 @@
     "agent.cancel": ["run"],
     "agent.withdraw": ["runs"],
     "agent.verdict": ["run"],
+    "agent.independent": ["comparison", "group", "runs"],
+    "agent.batch": ["comparison", "group", "runs"],
+    "agent.group": ["comparison", "group", "runs"],
     "job.start": ["run"],
     "output.digest": ["dropped", "text"],
     "workspace.changes": ["files", "tree"],
@@ -46,14 +49,23 @@
     "agent.started": ["run"],
     "agent.progress": ["activity", "id", "resume_at", "seq", "status"],
     "agent.finished": ["run"],
+    "agent.group_finished": ["comparison", "group", "runs"],
     "schedule.fired": ["earlier", "fire", "schedule"]
   },
   "run": [
     "action", "activity", "attempts", "candidates", "changed_files", "created_at", "cwd", "effort", "error",
-    "evidence", "exit_code", "findings", "finished_at", "id", "instructions", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
+    "evidence", "exit_code", "findings", "finished_at", "group", "id", "instructions", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
     "provider_session", "root", "route", "served_mismatch", "served_model", "served_note", "seq", "session", "started_at", "status", "summary",
     "task", "tools", "usage", "verdict"
   ],
+  "group": [
+    "base", "combined", "created_at", "cwd", "finished_at", "id", "kind", "main_provider", "notes", "parts", "root",
+    "session", "status", "task"
+  ],
+  "group_part": ["after", "error", "label", "outside", "runs", "scope", "state", "task"],
+  "group_combined": ["conflicts", "notes", "omitted", "parts", "patch", "unchanged"],
+  "group_comparison": ["answers", "differences", "notes"],
+  "group_answer": ["evidence", "label", "model", "run", "same_model_as", "same_vendor_as_caller", "tools"],
   "provider": [
     "account", "auth", "auth_method", "billing", "capabilities", "checked_at", "id", "models", "models_source", "notes",
     "plan", "program", "provider", "quota", "sandbox", "state", "transport", "vendor", "version"

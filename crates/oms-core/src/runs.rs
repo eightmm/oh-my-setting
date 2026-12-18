@@ -33,7 +33,9 @@ use tokio::{
     task::JoinHandle,
 };
 
+mod group;
 mod job;
+pub use group::{Group, Report, Task};
 
 pub const DEPTH_ENV: &str = "OMS_V2_DEPTH";
 const STATUS_TTL: i64 = 300;
@@ -76,6 +78,9 @@ pub enum Notice {
     Finished {
         run: Box<RunRecord>,
     },
+    GroupFinished {
+        report: Box<Report>,
+    },
     /// A schedule fired, or the run it started ended; `earlier`: it is of a session
     /// that has gone, in the same directory.
     Fired {
@@ -99,9 +104,20 @@ struct Live {
     standing: Option<String>,
     /// Why it stopped before it started, when that yes was withdrawn.
     withdrawn: Option<String>,
+    /// The files its copy starts from, if not those of the moment it starts.
+    from: Option<workspace::Base>,
     /// When its activity last went into the event log.
     logged: Option<Instant>,
     writer: Arc<Writer>,
+}
+
+/// What a run of a group brings besides its request.
+pub(crate) struct Member {
+    pub group: String,
+    /// Tells it apart from a run of the same request in the group, which is
+    /// meant to run as well.
+    pub salt: String,
+    pub from: Option<workspace::Base>,
 }
 
 /// Writes a live run's log and record in the order its changes were made, so that
@@ -171,6 +187,8 @@ pub struct Manager {
     writing: tokio::sync::Mutex<()>,
     /// Held while the work of a dead core is collected.
     recovering: Arc<tokio::sync::Mutex<()>>,
+    /// Groups this core drives, each with what stops it.
+    groups: Mutex<HashMap<String, watch::Sender<bool>>>,
 }
 
 /// How far an instruction got; see [`Manager::steer`].
@@ -260,6 +278,7 @@ impl Manager {
             forgot: AtomicBool::new(false),
             writing: Default::default(),
             recovering: Default::default(),
+            groups: Mutex::default(),
         }))
     }
 
@@ -463,7 +482,7 @@ impl Manager {
         } = serde_json::from_str(&text).ok()?;
         (request.paid, request.standing) = (None, None);
         Some(
-            self.launch(request, Some((since, parks)))
+            self.launch(request, None, Some((since, parks)))
                 .await
                 .ok()?
                 .run
@@ -924,13 +943,22 @@ impl Manager {
     }
 
     pub async fn start(self: &Arc<Self>, req: RunRequest) -> Result<Started> {
-        self.launch(req, None).await
+        self.launch(req, None, None).await
+    }
+
+    pub(crate) async fn start_in(
+        self: &Arc<Self>,
+        req: RunRequest,
+        member: Option<Member>,
+    ) -> Result<Started> {
+        self.launch(req, member, None).await
     }
 
     /// `parked`: since when, and how often, it waited for a reset before a restart.
     async fn launch(
         self: &Arc<Self>,
         mut req: RunRequest,
+        member: Option<Member>,
         parked: Option<(i64, u32)>,
     ) -> Result<Started> {
         if self.depth >= self.cfg.limits.max_nested_depth {
@@ -996,7 +1024,8 @@ impl Manager {
             asked.continue_run,
             asked.base,
             asked.verify,
-            asked.accounts
+            asked.accounts,
+            member.as_ref().map(|m| (&m.group, &m.salt))
         ])
         .to_string();
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
@@ -1052,6 +1081,7 @@ impl Manager {
                 }
             }
             let mut run = self.record(&req)?;
+            run.group = member.as_ref().map(|m| m.group.clone());
             if let (Some(id), Some(_)) = (&req.continue_run, &after) {
                 run.enter(RunStatus::Waiting);
                 run.activity = Some(format!("waiting for {id}"));
@@ -1067,6 +1097,7 @@ impl Manager {
                     added: Vec::new(),
                     standing: req.standing.and(req.paid.clone()),
                     withdrawn: None,
+                    from: member.and_then(|m| m.from),
                     logged: None,
                     writer: Writer::opened(&run),
                 },
@@ -1705,8 +1736,9 @@ impl Manager {
                 let at = self.store.worktree(call.id);
                 let mut stop = cancelled.clone();
                 let from = Path::new(&call.req.cwd);
+                let base = lock(&self.live).get(call.id).and_then(|l| l.from.clone());
                 let made = tokio::select! {
-                    copy = Checkout::create(from, &at) => Some(copy?),
+                    copy = Checkout::create(from, &at, base.as_ref()) => Some(copy?),
                     _ = stop.wait_for(|stop| *stop) => None,
                 };
                 let Some(copy) = made else {
@@ -2073,6 +2105,10 @@ impl Manager {
     async fn step(&self, history: &History, id: &str) -> Result<history::Step> {
         if id.starts_with('c') {
             return history.step(id);
+        }
+        if id.starts_with('g') {
+            let (task, base, patch) = self.combined(id)?;
+            return history.patched(history::label(&task), &base, &patch).await;
         }
         let run = self.get(id)?;
         let base = self.store.base(id);

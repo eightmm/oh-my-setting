@@ -1,6 +1,6 @@
 // Pi tools, commands and status for the OMS V2 core. Nothing runs until a tool
 // or command needs it, and no policy is decided here.
-import type { AgentToolResult, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
@@ -11,7 +11,7 @@ import * as format from "./format.ts";
 import { Hub, TABS, type Tab } from "./hub.ts";
 import { goals } from "./goal.ts";
 import { command, jobs, type Told, within } from "./jobs.ts";
-import { AGENT_ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
+import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
 import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
@@ -38,6 +38,8 @@ interface Kept {
 	protocol: number | undefined;
 	live: Map<string, Run>;
 	background: Map<string, Told>;
+	/** Groups whose end is reported by a message. */
+	groups: Set<string>;
 	/** The sessions that took over runs of another one. */
 	owners: Map<string, string>;
 	/** What happened between the two, for the next listener. */
@@ -85,6 +87,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */
 	const background = kept?.background ?? new Map<string, Told>();
+	const groups = kept?.groups ?? new Set<string>();
 	/** Ended runs that wait for others to share their message. */
 	const ready = new Map<string, { run: Run; kind: Told }>();
 	let soon: NodeJS.Timeout | undefined;
@@ -200,6 +203,7 @@ export default function oms(pi: ExtensionAPI): void {
 			else context?.ui.setStatus("oms", format.footer([...live.values()]));
 			return;
 		}
+		if (notice.method === "agent.group_finished") return gone(notice.params);
 		const { run } = notice.params;
 		if (isLive(run)) live.set(run.id, run);
 		else {
@@ -212,6 +216,17 @@ export default function oms(pi: ExtensionAPI): void {
 			hud.touched();
 		}
 		refresh();
+	}
+
+	/** A group whose end a message reports, once. */
+	function gone(report: GroupReport): void {
+		const { group } = report;
+		if (!groups.delete(group.id) || group.status === "cancelled") return;
+		if (group.session !== context?.sessionManager.getSessionId()) {
+			context?.ui.notify(`Group ${group.id} of another session ended. oms_team result shows it.`, "info");
+			return;
+		}
+		pi.sendMessage({ customType: "oms-result", content: format.group(report), display: true, details: { group } }, { deliverAs: "steer", triggerTurn: true });
 	}
 
 	function fresh(): void {
@@ -357,6 +372,8 @@ export default function oms(pi: ExtensionAPI): void {
 		context?.ui.notify(`${reason}. Its running agents and commands are stopped; the next call starts a new core.`, "warning");
 		// Workers outlive a killed core until the next one finds and stops them.
 		if (live.size) core.call("agent.list", { limit: 1 }).catch(() => {});
+		if (groups.size) context?.ui.notify(`Groups ${[...groups].join(", ")} end without a message; oms_team result shows what they did.`, "warning");
+		groups.clear();
 		for (const run of live.values()) {
 			const error = { kind: "interrupted", message: "the OMS core stopped" };
 			deliver({ ...run, status: "interrupted", error, finished_at: Date.now() / 1000 });
@@ -481,6 +498,100 @@ export default function oms(pi: ExtensionAPI): void {
 			return new Text(shown.join("\n") + (lines.length > shown.length ? "\n…" : ""), 0, 0);
 		},
 	});
+
+	const teamActions = ["independent", "batch", "result", "cancel"] as const;
+	const teamTool = defineTool({
+		name: "oms_team",
+		label: "OMS team",
+		description:
+			"Several agents at once, for the occasional hard case; one oms_agents run is the default. " +
+			"independent: the same question to 2-5 accounts from oms_status, each alone (review: their review of the diff). " +
+			"The result labels each answer by account and model, says which answers share a model, and lists where their findings differ by place; it never votes. " +
+			"batch: a large change split into parts that write in parallel, each in its own copy; how many run at once follows free places and limits. " +
+			"A part that fails for a reason outside its task runs once more. Patches that fit together become one patch for oms_changes, naming any part left out; conflicts are named and nothing is applied. " +
+			"result, cancel: a group by its g… id. With background the result arrives as one message; never poll.",
+		parameters: Type.Object({
+			action: choice(teamActions),
+			task: Type.Optional(Type.String({ description: "independent: the question. batch: the whole change, which every part sees" })),
+			accounts: Type.Optional(Type.Array(Type.String(), { description: "independent: 2-5 accounts" })),
+			review: Type.Optional(Type.Boolean({ description: "independent: review the uncommitted diff, or changes since base" })),
+			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B" })),
+			parts: Type.Optional(
+				Type.Array(
+					Type.Object({
+						task: Type.String({ description: "Goal, paths, constraints, what to report" }),
+						scope: Type.Optional(Type.Array(Type.String(), { description: "Paths it may change; files changed outside keep it out of the combined patch" })),
+						after: Type.Optional(Type.Array(Type.Number(), { description: "Numbers, from 1, of parts whose changes it builds on: it starts from them once they succeed" })),
+					}),
+					{ description: "batch: 2-12 independent parts" },
+				),
+			),
+			provider: Type.Optional(Type.String({ description: "batch: one account for all parts; omit to let OMS choose" })),
+			profile: Type.Optional(choice(PROFILES)),
+			effort: Type.Optional(Type.String()),
+			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
+			background: Type.Optional(Type.Boolean({ description: "Return now" })),
+			id: Type.Optional(Type.String({ description: "result, cancel: the group" })),
+		}),
+		executionMode: "parallel",
+		async execute(_call, params, signal, _onUpdate, ctx) {
+			const { action, id } = params;
+			if (action === "independent" || action === "batch") return together(ctx, { ...params, action }, signal);
+			if (!id?.startsWith("g")) throw new Error(`${action} needs id, a group's g… id; single runs go through oms_agents.`);
+			return gathered(id, action === "cancel" ? { cancel: true } : {});
+		},
+	});
+
+	/** Several runs from one call: independent answers, or the parts of a batch. */
+	async function together(
+		ctx: ExtensionContext,
+		{ action, task, accounts: named, review, parts, provider, profile, effort, base: since, timeout_minutes, background: detached }: { action: "independent" | "batch"; task?: string; accounts?: string[]; review?: boolean; parts?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; profile?: RunRequest["profile"]; effort?: string; base?: string; timeout_minutes?: number; background?: boolean },
+		signal?: AbortSignal,
+	) {
+		fresh();
+		const request = {
+			...base(ctx),
+			task: task ?? "",
+			effort,
+			profile,
+			...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
+		};
+		if (action === "independent" && !task && !review) throw new Error("independent needs task: the question each account answers.");
+		const given = { accounts: named, review, base: since, parts, provider };
+		const other = action === "independent" ? ["parts", "provider"] : ["accounts", "review", "base"];
+		const stray = other.filter((key) => {
+			const value = given[key as keyof typeof given];
+			return value !== undefined && value !== false && !(Array.isArray(value) && !value.length);
+		});
+		if (stray.length) throw new Error(`${action} takes no ${stray.join(", ")}.`);
+		const started =
+			action === "independent"
+				? await core.call("agent.independent", { request: { ...request, action: review ? "review" : "ask", base: since }, accounts: named ?? [] })
+				: await core.call("agent.batch", { request: { ...request, action: "delegate", mode: "write", provider }, tasks: parts ?? [] });
+		const { id } = started.group;
+		for (const run of started.runs) track(run);
+		if (detached) {
+			groups.add(id);
+			// All of it may have been refused at once, before its end could be heard.
+			if (started.group.status !== "running") gone(await core.call("agent.group", { id }));
+			return text(`Started ${id} with ${started.group.parts.length} runs. Go on with other work; all their results arrive as one message.`);
+		}
+		const stop = () => void core.call("agent.group", { id, cancel: true }).catch(() => {});
+		signal?.addEventListener("abort", stop, { once: true });
+		if (signal?.aborted) stop();
+		try {
+			return await gathered(id, { wait: true });
+		} finally {
+			signal?.removeEventListener("abort", stop);
+		}
+	}
+
+	async function gathered(id: string, how: { wait?: boolean; cancel?: boolean }) {
+		const report: GroupReport = await core.call("agent.group", { id, ...how });
+		if (report.group.status !== "running") groups.delete(id);
+		const steps = report.group.combined?.patch ? [{ tool: "oms_changes", args: { id, action: "apply" }, why: "adopt the parts it holds" }] : [];
+		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
+	}
 
 	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base });
 
@@ -686,6 +797,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	// Its hooks come before the advisor's below, which then shares its looks.
 	const { look, tool: changesTool } = changes(pi, core);
+	pi.registerTool({ ...teamTool, exposure: "deferred" });
 	const { tool: memoryTool } = memory(pi, core);
 	const scheduling = schedules(pi, core, () => stale);
 
@@ -702,6 +814,7 @@ export default function oms(pi: ExtensionAPI): void {
 		pi.registerTool({ ...passing.tool, exposure });
 		pi.registerTool({ ...goal.tool, exposure });
 		pi.registerTool({ ...memoryTool, exposure });
+		pi.registerTool({ ...teamTool, exposure });
 		pi.registerTool({ ...scheduling.tool, exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
 		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere === true)] : [])] });
@@ -757,6 +870,6 @@ export default function oms(pi: ExtensionAPI): void {
 		if (event.reason !== "reload") flush(true);
 		hold();
 		if (event.reason === "quit" || !live.size) return core.close();
-		shelf[KEPT] = { core, protocol: core.protocol, live, background, owners, missed };
+		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, missed };
 	});
 }
