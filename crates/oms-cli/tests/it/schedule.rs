@@ -29,6 +29,15 @@ fn a_reminder_fires_once_in_its_session_and_one_of_a_session_that_left_goes_to_t
     rig.due(200);
     c.call("schedule.list", json!({"session": "s1", "cwd": cwd(&rig)}))
         .unwrap();
+    // Only `schedule.list` says which session a core serves.
+    let other = json!({"session": "s9", "cwd": cwd(&rig), "in_minutes": 90, "remind": "x", "dry_run": true});
+    c.call("schedule.set", other).unwrap();
+    let open = rig.home.join(".local/state/oms-v2/schedules/open");
+    for entry in std::fs::read_dir(open).unwrap() {
+        let served: Value =
+            serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap();
+        assert_eq!(served["session"], "s1");
+    }
     let fired = c.until(|n| n["method"] == "schedule.fired");
     let (schedule, fire) = (&fired["params"]["schedule"], &fired["params"]["fire"]);
     assert_eq!(
@@ -201,11 +210,16 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
     assert_eq!(told["params"]["fire"]["run"], run);
 
     // Nothing due: no config, login or provider is read, and it ends at once.
-    let before = rig.read("calls");
+    let others = || {
+        let all = rig.read("calls");
+        let lines = all.lines().filter(|l| !l.starts_with("systemctl"));
+        lines.map(String::from).collect::<Vec<_>>()
+    };
+    let before = others();
     let started = Instant::now();
     assert!(rig.cli(&["schedule", "tick"]).status.success());
     assert!(started.elapsed().as_millis() < 2000);
-    assert_eq!(rig.read("calls"), before);
+    assert_eq!(others(), before);
 
     let cancel = rig.cli(&["schedule", "cancel", &id]);
     assert!(
@@ -308,6 +322,13 @@ fn a_used_up_plan_holds_scheduled_work_until_its_reset_and_nothing_is_paid() {
     assert_eq!(left["status"], "interrupted", "{left}");
     let runs = c.call("agent.list", json!({})).unwrap()["runs"].clone();
     assert_eq!(runs.as_array().unwrap().len(), 1, "{runs}");
+    // Its session hears why.
+    c.call("schedule.list", json!({"session": "s1", "cwd": cwd(&rig)}))
+        .unwrap();
+    let told =
+        c.until(|n| n["method"] == "schedule.fired" && n["params"]["fire"]["outcome"] == "ended");
+    let note = told["params"]["fire"]["note"].as_str().unwrap_or("");
+    assert!(note.contains("nothing can be paid"), "{told}");
     // Cancelling the schedule takes a run of it that still waits along.
     let (tick, second) = parked(&mut c, 1);
     c.call("schedule.set", json!({"id": id, "op": "cancel"}))

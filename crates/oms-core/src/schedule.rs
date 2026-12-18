@@ -742,6 +742,8 @@ pub struct Going {
     pub live: bool,
     /// Why it ended so, as its record says.
     pub why: Option<String>,
+    /// Its owner died and no core has recorded its end yet.
+    pub orphan: bool,
 }
 
 /// A run's status, and whether it still goes on: one whose owner died does not,
@@ -754,12 +756,14 @@ fn going(store: &Store, id: &str) -> Option<Going> {
         true => Going {
             status: RunStatus::Interrupted,
             live: false,
-            why: Some("the process that held it ended".into()),
+            why,
+            orphan: true,
         },
         false => Going {
             status: run.status,
             live: run.status.is_live(),
             why,
+            orphan: false,
         },
     })
 }
@@ -788,6 +792,8 @@ fn settle(s: &mut Schedule, seen: &Seen) {
         match (f.outcome, &f.run) {
             (Outcome::Started, Some(run)) => match (seen.run)(run) {
                 Some(g) if g.live => f.status = Some(g.status),
+                // The core that recovers it records how it ended, and why.
+                Some(g) if g.orphan => {}
                 Some(g) => {
                     (f.outcome, f.status) = (Outcome::Ended, Some(g.status));
                     f.note = g
@@ -889,7 +895,12 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
             continue;
         }
         let Some(due) = due(s, seen) else { continue };
-        let busy = s.history.iter().rev().find(|f| f.open());
+        let live = |f: &&Fire| match (f.outcome, &f.run) {
+            (Outcome::Starting, _) => true,
+            (Outcome::Started, Some(run)) => (seen.run)(run).is_some_and(|g| g.live),
+            _ => false,
+        };
+        let busy = s.history.iter().rev().find(live);
         if let Some(busy) = busy {
             let note = Some(format!(
                 "{} still went on",
@@ -1211,7 +1222,18 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
         let _ = pass(&manager, false).await;
         let all = load(&store).unwrap_or_default();
         let now = crate::now();
-        if agent_due(&all, now) && !armed(&store) {
+        // Arms the timer again after a logout, a stop by hand, or a tick that stopped
+        // it as work came; where it cannot, hands what is due to a tick.
+        let work = all.iter().any(|s| s.state == State::Active && s.agent());
+        let kept = store.clone();
+        if work
+            && blocking(move || Ok(arm(&kept)))
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+            && agent_due(&all, now)
+        {
             hand_over();
         }
         let place = lock(&client.place).clone();
@@ -1351,12 +1373,14 @@ fn agent_work(store: &Store) -> bool {
     load(store).is_ok_and(|all| all.iter().any(|s| s.state == State::Active && s.agent()))
 }
 
-/// Stops the timer once no agent work is scheduled; arms it again if some came
-/// meanwhile.
+/// Stops the timer once no agent work is scheduled, under the book's lock, so that
+/// none is added meanwhile; a core arms it again for work added after.
 pub fn settled(store: &Store) {
+    let Ok(_held) = store.hold("schedules/lock", "the schedules are busy") else {
+        return;
+    };
     if !agent_work(store) && armed(store) {
         systemctl(&["stop", &format!("{}.timer", unit(store))]);
-        rearm(store);
     }
 }
 
@@ -1528,6 +1552,7 @@ mod tests {
                 status: RunStatus::Running,
                 live: true,
                 why: None,
+                orphan: false,
             })
         };
         // However long it goes, no second one starts, and the skips are one entry.
@@ -1544,6 +1569,7 @@ mod tests {
                 status: RunStatus::Succeeded,
                 live: false,
                 why: None,
+                orphan: false,
             })
         };
         assert_eq!(look(&mut all, now + 60 * 600, &ended).len(), 1);
@@ -1597,6 +1623,7 @@ mod tests {
                 status: RunStatus::Running,
                 live: true,
                 why: None,
+                orphan: false,
             })
         };
         look(&mut all, now + 60, &going);
@@ -1606,6 +1633,7 @@ mod tests {
                 status: RunStatus::Failed,
                 live: false,
                 why: None,
+                orphan: false,
             })
         };
         look(&mut all, now + 120, &ended);

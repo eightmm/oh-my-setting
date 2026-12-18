@@ -157,7 +157,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			// A reminder set in a turn the user did not start could start the next turn itself.
 			const ask = needs_approval || !asked;
 			if (ask && !(await yes(question(shown)))) return text("The user said no; nothing was scheduled.");
-			const { schedule } = await core.call("schedule.set", { ...request, ...(ask ? { approved: true, digest: digest ?? undefined } : {}) });
+			const { schedule } = await core.call("schedule.set", { ...request, ...(ask ? { approved: true, digest: digest ?? undefined, until: shown.until ?? undefined } : {}) });
 			ctx.ui.notify(`Scheduled ${schedule.id}: ${when(schedule)}. The Agent Hub (/oms) lists, pauses and cancels it.`, "info");
 			return text(`Scheduled: ${line(schedule)}`);
 		},

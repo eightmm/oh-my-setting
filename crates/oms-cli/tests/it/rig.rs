@@ -443,9 +443,11 @@ impl Client {
     pub fn approved(&mut self, ask: &Value) -> Value {
         let mut preview = ask.clone();
         preview["dry_run"] = json!(true);
-        let digest = self.call("schedule.set", preview).unwrap()["digest"].clone();
+        let shown = self.call("schedule.set", preview).unwrap();
+        // The end as it was shown, which a later call would put a moment later.
         let mut yes = ask.clone();
-        (yes["approved"], yes["digest"]) = (json!(true), digest);
+        yes["until"] = shown["schedule"]["until"].clone();
+        (yes["approved"], yes["digest"]) = (json!(true), shown["digest"].clone());
         self.call("schedule.set", yes).unwrap()["schedule"].clone()
     }
 

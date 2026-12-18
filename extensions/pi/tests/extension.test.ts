@@ -668,13 +668,20 @@ run("work for later is set from the user's words, agents and repeats only with t
 	assert.deepEqual([stored.session, stored.cwd, stored.approved], [r.ctx.sessionManager.getSessionId(), r.ctx.cwd, false]);
 	const asked: string[] = [];
 	let answer = false;
+	let slow = false;
 	r.ctx.hasUI = true;
-	r.ctx.ui.confirm = async (title: string, message: string) => (asked.push(`${title}\n${message}`), answer);
+	r.ctx.ui.confirm = async (title: string, message: string) => {
+		asked.push(`${title}\n${message}`);
+		if (slow) await new Promise((next) => setTimeout(next, 1100));
+		return answer;
+	};
 	const daily = { action: "add", daily: "09:00", task: "check CI", agent: "review", provider: "codex", model: "gpt-9-sol" };
 	assert.equal(body(await plan(daily)), "The user said no; nothing was scheduled.");
 	assert.match(asked[0] ?? "", /^Run this agent daily 09:00\?\nreview on codex, gpt-9-sol: check CI\nWhen: daily 09:00\nFirst: [^\n]+\nUntil: [^\n]+, unless cancelled earlier\nreview in [^\n]+, on your subscriptions only; it waits rather than pays\.$/);
-	answer = true;
+	// A yes that takes a while still counts: the end stays the one shown.
+	[answer, slow] = [true, true];
 	const id = /s[0-9a-f]+/.exec(body(await plan(daily)))?.[0] as string;
+	slow = false;
 	assert.match(r.notes.at(-1) ?? "", /^Scheduled s[0-9a-f]+: daily 09:00\. The Agent Hub \(\/oms\) lists, pauses and cancels it\.$/);
 	const listed = body(await plan({ action: "list" })).split("\n");
 	assert.equal(listed.length, 2);
@@ -702,10 +709,12 @@ run("work for later is set from the user's words, agents and repeats only with t
 	// One of a session that has gone comes along with this one's next prompt, quoted as data.
 	// The turn the reminder started is not the user's: a reminder set in it needs their yes.
 	answer = true;
+	const shown = asked.length;
 	const ids = r.ctx.sessionManager.getSessionId;
 	r.ctx.sessionManager.getSessionId = () => "session-0";
 	await plan({ action: "add", in_minutes: 30, remind: "from before" });
 	r.ctx.sessionManager.getSessionId = ids;
+	assert.match(asked[shown] ?? "", /^Remind once at [^\n]+\nremind: from before/);
 	const later = JSON.parse(readFileSync(file, "utf8"));
 	for (const s of later.schedules) if (s.session === "session-0") s.next_due = Math.floor(Date.now() / 1000) - 5;
 	writeFileSync(file, JSON.stringify(later));

@@ -852,9 +852,10 @@ Who looks:
   worker gets (`billing::unit_env`): no `pass_env`, login, metered key or `BASH_ENV`. The tick
   runs one at a time, stays while the runs it started go on, looking again meanwhile, and
   stops the timer once no agent work is scheduled. With nothing due it ends before it reads a
-  config, a login or GitHub. Whether the timer runs is asked of `systemctl --user is-active`
-  each time, so a logout or a stop by hand shows. The program it runs is the installed one,
-  also after an update replaced it.
+  config, a login or GitHub; it stops the timer under the book's lock. Whether the timer runs
+  is asked of `systemctl --user is-active` each time, and an open Pi's core arms it again
+  while agent work is scheduled, after a logout, a stop by hand or a tick that stopped it as
+  work came. The program it runs is the installed one, also after an update replaced it.
 - Without systemd (macOS, WSL without it) the core starts the tick itself, in a process group
   of its own, so that the run goes on after Pi quits. Agent schedules then fire only while
   some Pi is open, as `list` says.
