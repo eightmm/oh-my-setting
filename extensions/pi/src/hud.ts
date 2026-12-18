@@ -7,7 +7,7 @@ import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
 import { area, inTmux, Pane, place } from "./pane.ts";
 import { HUDS, isLive, type Machine, type Run, type Work } from "./protocol.ts";
-import { band, compact, lives, type View } from "./view.ts";
+import { band, compact, lives, needed, type View } from "./view.ts";
 
 export type HudMode = (typeof HUDS)[number];
 
@@ -153,6 +153,7 @@ export class Hud {
 		if (this.pane && !this.pane.moveTo) this.drop();
 		if (this.pane) {
 			this.pane.draw = this.side;
+			this.pane.need = this.need;
 			this.pane.ended = this.closed;
 		}
 		this.paint();
@@ -166,12 +167,13 @@ export class Hud {
 		if (this.pane && !this.pane.id) return;
 		const found = await area(this.pane?.id).catch(() => undefined);
 		if (!found || turn !== this.turn || !this.ctx || this.shut) return;
-		const to = place(found.width, found.height, asked);
+		const to = place(found.width, found.height, asked, this.need(found.width));
 		const now = `${found.width} ${found.height}`;
 		const { pane } = this;
 		if (!to) this.drop();
 		else if (!pane) {
 			const opening = new Pane(this.side, this.closed);
+			opening.need = this.need;
 			opening.area = now;
 			this.pane = opening;
 			opening.open(to).then(this.resized, () => opening.close(false));
@@ -197,6 +199,8 @@ export class Hud {
 
 	private readonly side = (width: number, height: number): string[] =>
 		this.theme ? band(this.now(), this.theme, width, height, Date.now() / 1000) : [];
+
+	private readonly need = (width: number): number => (this.theme ? needed(this.now(), this.theme, width, Date.now() / 1000) : 8);
 
 	private lines(width: number): string[] {
 		if (!this.theme) return [];

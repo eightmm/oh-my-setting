@@ -14,19 +14,25 @@ export interface Place {
 	size: number;
 }
 
+/** The height above Pi for content of `rows` rows: no more than it needs, and never a tall strip. */
+export const above = (rows: number): number => Math.min(8, Math.max(4, rows));
+/** A pane above follows its content at most this often, and after this pause. */
+const FOLLOW_MS = 3000;
+const SETTLE_MS = 1000;
+
 /**
  * The place in an area of this size. A wide window has
  * columns to spare, a tall one lines. Pi keeps at least 100 columns or 40 lines;
  * `asked` is for a user who wants the pane rather than that. Above, not below: the
- * input stays at the end of the window.
+ * input stays at the end of the window, and the pane is as high as its `rows`.
  */
-export function place(width: number, height: number, asked = false): Place | undefined {
+export function place(width: number, height: number, asked = false, rows = 8): Place | undefined {
 	const part = (total: number, least: number, most: number) => Math.min(most, Math.max(least, Math.floor(total)));
 	const beside: Place = { at: "beside", size: part(width / 5, 38, 60) };
 	const roomy = width >= (asked ? 100 : 140) && height >= 20;
 	// A cell is about twice as high as it is wide.
 	if (roomy && width >= 1.4 * height) return beside;
-	if (width >= 80 && height >= 50) return { at: "above", size: part(height / 10, 9, 12) };
+	if (width >= 80 && height >= 50) return { at: "above", size: above(rows) };
 	return roomy ? beside : undefined;
 }
 
@@ -71,6 +77,8 @@ const quoted = (word: string) => `'${word.replaceAll("'", "'\\''")}'`;
 export class Pane {
 	/** Draws the pane for this size. */
 	draw: (width: number, height: number) => string[];
+	/** The rows its content needs at this width; above Pi the pane follows it. */
+	need: ((width: number) => number) | undefined;
 	/** The area it was last placed in. */
 	area = "";
 	id = "";
@@ -82,6 +90,10 @@ export class Pane {
 	private socket: Socket | undefined;
 	private size: [number, number] = [0, 0];
 	private last = "";
+	/** Where it was put last; a height the pane does not have there is the user's. */
+	private placed: Place | undefined;
+	private following: NodeJS.Timeout | undefined;
+	private followed = 0;
 
 	constructor(draw: Pane["draw"], ended: Pane["ended"]) {
 		this.draw = draw;
@@ -102,6 +114,8 @@ export class Pane {
 		await new Promise<void>((resolve, reject) => server.once("error", reject).once("close", resolve).listen(path, resolve));
 		if (this.gone) return;
 		const split = ["split-window", "-d", ...SPLIT[at], "-l", String(size), "-t", process.env.TMUX_PANE ?? ""];
+		// Before tmux answers: the program in the pane may tell its size sooner.
+		this.placed = { at, size };
 		this.id = await tmux(...split, "-P", "-F", "#{pane_id}", `exec ${quoted(findCore())} pane ${quoted(path)}`);
 		// Keys typed there by mistake go nowhere.
 		await tmux("select-pane", "-d", "-t", this.id);
@@ -132,16 +146,41 @@ export class Pane {
 
 	/** Moves the running pane, or gives it another size where it is. */
 	async moveTo(from: Place["at"], { at, size }: Place): Promise<void> {
-		if (at === from) {
-			await tmux("resize-pane", "-t", this.id, at === "beside" ? "-x" : "-y", String(size));
-			return;
+		const was = this.placed;
+		this.placed = { at, size };
+		try {
+			if (at === from) await tmux("resize-pane", "-t", this.id, at === "beside" ? "-x" : "-y", String(size));
+			else await tmux("move-pane", "-d", ...SPLIT[at], "-l", String(size), "-s", this.id, "-t", process.env.TMUX_PANE ?? "");
+		} catch (error) {
+			this.placed = was;
+			throw error;
 		}
-		await tmux("move-pane", "-d", ...SPLIT[at], "-l", String(size), "-s", this.id, "-t", process.env.TMUX_PANE ?? "");
+	}
+
+	/** Above Pi the pane grows and shrinks with its content, but not once the user gave it a height. */
+	private follow(): void {
+		const { placed, need, size } = this;
+		if (!need || this.following || placed?.at !== "above" || size[1] !== placed.size || above(need(size[0])) === placed.size) return;
+		const wait = Math.max(SETTLE_MS, this.followed + FOLLOW_MS - Date.now());
+		this.following = setTimeout(() => void this.grow(), wait).unref();
+	}
+
+	private async grow(): Promise<void> {
+		this.following = undefined;
+		// Still above Pi, at the height it was given: the user moved or dragged neither.
+		const found = await area(this.id).catch(() => undefined);
+		const { placed, need, size } = this;
+		if (this.gone || !need || found?.at !== "above" || placed?.at !== "above" || size[1] !== placed.size) return;
+		const rows = above(need(size[0]));
+		if (rows === placed.size) return;
+		this.followed = Date.now();
+		await this.moveTo("above", { at: "above", size: rows }).catch(() => {});
 	}
 
 	paint(): void {
 		const [width, height] = this.size;
 		if (!this.socket || !height) return;
+		this.follow();
 		const lines = this.draw(width, height).map((line) => `${line}\x1b[0m\x1b[K`);
 		const frame = `\x1b[H${lines.join("\r\n")}\x1b[J`;
 		if (frame === this.last) return;
@@ -154,6 +193,7 @@ export class Pane {
 	close(byUser?: boolean): void {
 		if (this.gone) return;
 		this.gone = true;
+		clearTimeout(this.following);
 		this.socket?.destroy();
 		this.server?.close();
 		if (byUser !== undefined) this.ended(byUser);

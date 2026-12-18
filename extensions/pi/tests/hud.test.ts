@@ -3,8 +3,9 @@ import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
 import { goesOn } from "../src/hud.ts";
+import { above } from "../src/pane.ts";
 import { elsewhere } from "../src/status.ts";
-import { activity, band, column, command, compact, goal, hosted, label, middle, NARROW, type Paint, quota, span, type View, work } from "../src/view.ts";
+import { activity, band, column, command, compact, goal, hosted, label, middle, NARROW, needed, type Paint, quota, span, type View, work } from "../src/view.ts";
 
 const now = 1_800_000_000;
 const theme: Paint = { fg: (_c, t) => t, bold: (t) => t };
@@ -328,14 +329,18 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 	const paid = { ...view, paid: ["codex-api for 25m"] };
 	assert.match(compact(paid, theme, 120, now).join("\n"), /\$ codex-api for 25m/);
 	assert.match(column(paid, theme, 60, 200, now).join("\n"), /pays for codex-api for 25m; \/oms paid off/);
-	// A low pane keeps it, ahead of what needs the user.
+	// A low pane keeps it, ahead of what needs the user, also at the height the pane above takes for it.
 	const short = { ...paid, attention: ["CI failed on main"] };
-	for (const height of [9, 10, 12]) {
-		for (const width of [60, 80, 120]) {
+	for (const width of [60, 80, 120, 160]) {
+		for (const height of [above(needed(short, theme, width, now)), 5, 6, 8, 12]) {
 			const text = band(short, theme, width, height, now).join("\n");
 			assert.match(text, /pays for codex-api[^]*needs you/, `${width}x${height}: ${text}`);
 		}
 	}
+	// The rows it needs show it all.
+	const all = needed(short, theme, 140, now);
+	assert.deepEqual(band(short, theme, 140, all, now), band(short, theme, 140, 99, now));
+	assert.doesNotMatch(band(short, theme, 140, all, now).join("\n"), /shows the rest/);
 	// Above the editor on a wide screen: the goal and what happens now on one line.
 	assert.match(compact(view, theme, 120, now).join("\n"), /▸ 현재 전체 프로젝트[^\n]* · cargo · test/);
 	assert.ok(compact(view, theme, 120, now).length <= 4);

@@ -426,3 +426,6 @@ export function band(view: View, theme: Paint, width: number, height: number, no
 		columns.map((lines, at) => ` ${truncateToWidth(lines[row] ?? "", (widths[at] ?? 2) - 2, "…", true)} `).join("").trimEnd(),
 	);
 }
+
+/** The rows the pane above Pi needs to show it all at this width. */
+export const needed = (view: View, theme: Paint, width: number, now: number): number => band(view, theme, width, Number.MAX_SAFE_INTEGER, now).length;

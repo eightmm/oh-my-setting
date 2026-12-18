@@ -95,14 +95,16 @@ test("the pane moves with the shape of the window without a new program", { skip
 });
 
 test("a wide window gets the pane beside Pi, a tall one above, a small one none", () => {
-	const at = (width: number, height: number, asked?: boolean) => {
-		const to = place(width, height, asked);
+	const at = (width: number, height: number, asked?: boolean, rows?: number) => {
+		const to = place(width, height, asked, rows);
 		return to && `${to.at} ${to.size}`;
 	};
 	assert.deepEqual([at(140, 40), at(204, 46), at(240, 60), at(400, 100)], ["beside 38", "beside 40", "beside 48", "beside 60"]);
-	assert.deepEqual([at(140, 130), at(110, 60), at(80, 50), at(200, 200)], ["above 12", "above 9", "above 9", "above 12"]);
+	assert.deepEqual([at(140, 130), at(110, 60), at(80, 50), at(200, 200)], ["above 8", "above 8", "above 8", "above 8"]);
+	// Above, it is as high as its content, from a header and three rows to a header and seven.
+	assert.deepEqual([at(140, 130, false, 2), at(110, 60, false, 6), at(80, 50, false, 30)], ["above 4", "above 6", "above 8"]);
 	assert.deepEqual([at(139, 49), at(79, 200), at(200, 19), at(0, 0)], [undefined, undefined, undefined, undefined]);
-	assert.deepEqual([at(100, 40, true), at(99, 40, true), at(100, 90, true)], ["beside 38", undefined, "above 9"]);
+	assert.deepEqual([at(100, 40, true), at(99, 40, true), at(100, 90, true)], ["beside 38", undefined, "above 8"]);
 	for (let width = 0; width < 420; width += 7) {
 		for (let height = 0; height < 220; height += 3) {
 			const to = place(width, height);
@@ -110,6 +112,30 @@ test("a wide window gets the pane beside Pi, a tall one above, a small one none"
 			if (to?.at === "above") assert.ok(height - to.size - 1 >= 40, `${width}x${height}`);
 		}
 	}
+});
+
+test("a pane above follows its content, but not once the user gave it a height", { skip: !hasTmux && "no tmux here" }, async () => {
+	await inside(async (tmux) => {
+		let rows = 2;
+		const pane = new Pane(() => Array.from({ length: rows }, (_, at) => `row ${at}`), () => {});
+		pane.need = () => rows;
+		await pane.open({ at: "above", size: 8 });
+		const side = () => tmux("display", "-p", "-t", pane.id, "#{pane_height}");
+		await until("the height of a header and three rows", () => side() === "4");
+		const shrunk = Date.now();
+		rows = 6;
+		pane.paint();
+		await until("a higher one", () => side() === "6");
+		assert.ok(Date.now() - shrunk >= 2500, "not more often than every few seconds");
+		tmux("resize-pane", "-t", pane.id, "-y", "11");
+		rows = 2;
+		const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+		await wait(500);
+		pane.paint();
+		await wait(3500);
+		assert.equal(side(), "11", "the user's height stays");
+		pane.close();
+	});
 });
 
 test("a size that arrives in pieces counts", { skip: !hasTmux && "no tmux here" }, async () => {

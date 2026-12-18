@@ -106,7 +106,7 @@ delegated automatically.
 What you need to know stays in view: uncommitted work, the checks of your commit, what is **left** of each
 plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
 it in a pane that follows the shape of the window: beside Pi in a wide one (from 140
-columns), above it in a tall one (from 80 by 50). A smaller window gets one to four
+columns), above it, as high as its content, in a tall one (from 80 by 50). A smaller window gets one to four
 lines above the input. Drag the pane's border for another size, or close it like any
 tmux pane; Pi goes on.
 
