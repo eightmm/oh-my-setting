@@ -22,8 +22,10 @@ pub struct Rig {
 impl Rig {
     pub fn new() -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(sweep_stale);
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
-        let home = std::env::temp_dir().join(format!("oms-v2-it-{}-{serial}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("{PREFIX}{}-{serial}", std::process::id()));
         let _ = fs::remove_dir_all(&home);
         let repo = home.join("repo");
         fs::create_dir_all(home.join("bin")).unwrap();
@@ -155,11 +157,106 @@ impl Rig {
 }
 
 impl Drop for Rig {
+    /// Also after a failed test: a kept rig was never looked at, and they piled up.
     fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.home);
+        remove(&self.home);
+    }
+}
+
+const PREFIX: &str = "oms-v2-it-";
+
+/// Ends what still runs in a rig, a worker or a stub that hangs, then removes the rig.
+/// What still runs may write into it while it goes.
+fn remove(home: &Path) {
+    for _ in 0..50 {
+        let left = leftovers(|at| at == home);
+        if left.is_empty() {
+            break;
+        }
+        for pid in left {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..3 {
+        if fs::remove_dir_all(home).is_ok() || !home.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The rig a test process made, if that process is gone: it was killed, or exited
+/// before its rigs were dropped.
+fn stale(home: &Path) -> bool {
+    let tmp = std::env::temp_dir();
+    let real = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
+    let name = home
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let maker = name
+        .strip_prefix(PREFIX)
+        .and_then(|rest| rest.split('-').next());
+    let maker = maker
+        .and_then(|pid| pid.parse().ok())
+        .and_then(rustix::process::Pid::from_raw);
+    let gone = maker.is_some_and(|pid| {
+        pid.as_raw_nonzero().get() != std::process::id() as i32
+            && rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH)
+    });
+    let parent = home.parent();
+    (parent == Some(tmp.as_path()) || parent == Some(real.as_path())) && gone
+}
+
+/// Rigs, and what still runs in them, of this user's test processes that are gone.
+pub fn sweep_stale() {
+    for pid in leftovers(stale) {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+    }
+    let me = rustix::process::getuid().as_raw();
+    let all = fs::read_dir(std::env::temp_dir())
+        .into_iter()
+        .flatten()
+        .flatten();
+    for entry in all {
+        let path = entry.path();
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(PREFIX));
+        let mine = fs::symlink_metadata(&path).is_ok_and(|m| {
+            use std::os::unix::fs::MetadataExt;
+            m.is_dir() && m.uid() == me
+        });
+        if named && mine && stale(&path) {
+            remove(&path);
         }
     }
+}
+
+/// This user's processes whose HOME passes, other than this one. Every command of a
+/// rig gets its HOME, and so does whatever that starts.
+#[cfg(target_os = "linux")]
+fn leftovers(home: impl Fn(&Path) -> bool) -> Vec<rustix::process::Pid> {
+    let me = std::process::id().to_string();
+    let all = fs::read_dir("/proc").into_iter().flatten().flatten();
+    let pids = all.filter_map(|e| e.file_name().into_string().ok());
+    let pids = pids.filter(|p| *p != me && p.bytes().all(|b| b.is_ascii_digit()));
+    let ours = pids.filter(|pid| {
+        let env = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+        let at = env
+            .split(|b| *b == 0)
+            .find_map(|v| v.strip_prefix(b"HOME="));
+        at.is_some_and(|at| home(Path::new(&*String::from_utf8_lossy(at))))
+    });
+    ours.filter_map(|pid| rustix::process::Pid::from_raw(pid.parse().ok()?))
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn leftovers(_: impl Fn(&Path) -> bool) -> Vec<rustix::process::Pid> {
+    Vec::new()
 }
 
 pub struct Client {
@@ -278,4 +375,39 @@ pub fn alive(pid: &str) -> bool {
         .unwrap();
     let stat = String::from_utf8_lossy(&out.stdout);
     !stat.trim().is_empty() && !stat.starts_with('Z')
+}
+
+#[test]
+fn a_failed_test_leaves_no_rig_and_nothing_running_in_it() {
+    let (tell, told) = channel();
+    let failed = std::thread::spawn(move || {
+        let rig = Rig::new();
+        let mut sleep = Command::new("sleep");
+        let hung = sleep.arg("300").env_clear().env("HOME", &rig.home);
+        tell.send((rig.home.clone(), hung.spawn().unwrap()))
+            .unwrap();
+        panic!("a test that fails");
+    });
+    assert!(failed.join().is_err());
+    let (home, mut hung) = told.recv().unwrap();
+    assert!(!home.exists(), "{}", home.display());
+    #[cfg(target_os = "linux")]
+    assert!(hung.try_wait().unwrap().is_some(), "still running");
+    let _ = hung.kill();
+    let _ = hung.wait();
+}
+
+#[test]
+fn the_rigs_of_a_test_process_that_is_gone_are_removed() {
+    let mut gone = Command::new("true").spawn().unwrap();
+    gone.wait().unwrap();
+    let tmp = std::env::temp_dir();
+    let theirs = tmp.join(format!("{PREFIX}{}-0", gone.id()));
+    let ours = tmp.join(format!("{PREFIX}{}-999999", std::process::id()));
+    for dir in [&theirs, &ours] {
+        fs::create_dir_all(dir.join("repo")).unwrap();
+    }
+    sweep_stale();
+    assert!(!theirs.exists() && ours.exists());
+    fs::remove_dir_all(&ours).unwrap();
 }
