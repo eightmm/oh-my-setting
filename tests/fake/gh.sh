@@ -16,6 +16,7 @@ while [ -e "$HOME/gh.hold-$oid" ]; do sleep 0.05; done
 case "$*" in
 *"run view"*) cat "$HOME/gh.log" ;;
 *'pullRequest(number:$pr){headRefOid}'*) cat "$HOME/gh-pr.json" ;;
+*'{nameWithOwner'*) printf '%s\n' "$reply" ;;
 *pullRequest\(number*) cat "$HOME/gh-reviews.json" ;;
 *graphql*) printf '%s\n' "$reply" ;;
 *) echo "unexpected: $*" >&2; exit 1 ;;

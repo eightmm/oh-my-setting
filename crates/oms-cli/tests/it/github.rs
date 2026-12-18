@@ -57,7 +57,9 @@ fn answer(rig: &Rig, mut object: Value, pulls: &[Value]) {
         object["associatedPullRequests"] = json!({"nodes": pulls});
     }
     let linked = json!({"associatedPullRequests": {"nodes": open}});
-    let repo = json!({"nameWithOwner": "someone/thing", "ref": linked, "object": object});
+    // Asked by number, a pull request is itself; that of a fork no commit names.
+    let asked = open.first().cloned().unwrap_or_default();
+    let repo = json!({"nameWithOwner": "someone/thing", "ref": linked, "object": object, "pullRequest": asked});
     let reply = json!({"data": {"viewer": {"login": "me"}, "repository": repo}});
     rig.put("gh.json.new", &reply.to_string());
     fs::rename(rig.home.join("gh.json.new"), rig.home.join("gh.json")).unwrap();
@@ -456,6 +458,22 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         asked.contains("-F pr=5") && asked.contains("owner=someone"),
         "{asked}"
     );
+    // From a fork: no commit or branch here names it, but asked by number it is found.
+    let mut fork: Value = serde_json::from_str(&rig.read("gh.json")).unwrap();
+    fork["data"]["repository"]["object"]["associatedPullRequests"]["nodes"] = json!([]);
+    fork["data"]["repository"]["ref"] = Value::Null;
+    rig.put("gh.json", &fork.to_string());
+    let look = said(&rig.cli(&["ci", "--now", "--pr", "5"]));
+    assert!(
+        look.contains("2 unresolved and 1 resolved threads"),
+        "{look}"
+    );
+    let look = rig.cli(&["ci", "--now"]);
+    assert!(
+        look.status.success() && !said(&look).contains("threads"),
+        "{look:?}"
+    );
+    reviewed(1);
     let seen = calls(&rig);
     for wrong in [
         "https://example.invalid/someone/thing/pull/5",

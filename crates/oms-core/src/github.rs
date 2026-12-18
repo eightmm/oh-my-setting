@@ -318,7 +318,19 @@ pub async fn status(store: &Store, here: &Here, refresh: bool) -> Result<Reading
             format!("oid={}", here.commit),
         );
         let repo = [&*here.owner, &*here.name];
-        let reply = graphql(here, QUERY, repo, &["-f", &branch, "-f", &oid]).await?;
+        let (mut query, mut more) = (QUERY.to_string(), vec!["-f", &branch, "-f", &oid]);
+        let pr = here.number.map(|n| format!("pr={n}"));
+        if let Some(pr) = &pr {
+            query = query
+                .replacen("$oid:GitObjectID!)", "$oid:GitObjectID!,$pr:Int!)", 1)
+                .replacen(
+                    "{nameWithOwner\n",
+                    "{nameWithOwner pullRequest(number:$pr){...pull}\n",
+                    1,
+                );
+            more.extend(["-F", pr]);
+        }
+        let reply = graphql(here, &query, repo, &more).await?;
         parse(&reply, here, before).ok_or_else(|| {
             let text = "gh answered without a repository";
             Failure::new(FailureKind::MalformedOutput, text)
@@ -402,15 +414,20 @@ fn parse(reply: &Value, here: &Here, before: Option<Hosted>) -> Option<Hosted> {
     let me = words(reply, "/data/viewer/login");
     let linked = "associatedPullRequests/nodes";
     // Other pull requests may contain this commit as well.
-    let this = |p: &&Value| match here.number {
-        // Also when it has moved on: the watch of its old head ends then.
-        Some(n) => p.get("number").and_then(Value::as_u64) == Some(n),
-        None => words(p, "/headRefOid") == Some(&here.commit),
+    let this = |p: &&Value| words(p, "/headRefOid") == Some(&here.commit);
+    // One asked for by number is that one, also when it has moved on or comes from a
+    // fork, whose commits GitHub links to no pull request.
+    let mut pulls: Vec<_> = match here.number {
+        Some(_) => repo
+            .get("pullRequest")
+            .filter(|p| p.is_object())
+            .into_iter()
+            .collect(),
+        None => rows(repo, &format!("/object/{linked}"))
+            .filter(this)
+            .chain(rows(repo, &format!("/ref/{linked}")))
+            .collect(),
     };
-    let mut pulls: Vec<_> = rows(repo, &format!("/object/{linked}"))
-        .filter(this)
-        .chain(rows(repo, &format!("/ref/{linked}")))
-        .collect();
     pulls.sort_by_key(|p| words(p, "/state") != Some("OPEN"));
     let name = words(repo, "/nameWithOwner")?;
     let theirs = |p| head(p).map(checks).unwrap_or_default();
