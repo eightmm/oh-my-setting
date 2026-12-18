@@ -34,8 +34,19 @@ export const who = (run: Run): string => {
 	return [run.provider ?? "unassigned", run.model, run.effort, paid].filter(Boolean).join(" ");
 };
 
+/** A time of day as `14:05`, with the day when it is not within the next 20 hours. */
+export function clock(at: number, now = Date.now() / 1000): string {
+	const when = new Date(at * 1000);
+	const time = `${String(when.getHours()).padStart(2, "0")}:${String(when.getMinutes()).padStart(2, "0")}`;
+	return at - now < 20 * 3600 ? time : `${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][when.getDay()]} ${time}`;
+}
+
+/** What a live run does now; a parked one says until when it waits. */
+export const activity = (run: Run): string | null =>
+	run.resume_at && isLive(run) ? `waiting for reset ${clock(run.resume_at)}` : run.activity;
+
 export function line(run: Run): string {
-	const note = run.error ? `${run.error.kind}: ${run.error.message}` : isLive(run) ? run.activity : run.summary;
+	const note = run.error ? `${run.error.kind}: ${run.error.message}` : isLive(run) ? activity(run) : run.summary;
 	const first = clean(note ?? "").split("\n", 1)[0] ?? "";
 	return `${run.id} ${run.status} ${run.action} ${who(run)} ${seconds(run)}s ${first.slice(0, 160)}`.trimEnd();
 }
@@ -83,12 +94,19 @@ export function facts(run: Run): string {
 			out.push(run.served_mismatch ? `WARNING: ${run.served_note}. It does not count as a success of the requested model.` : `Note: ${run.served_note}.`);
 		}
 	}
+	const checked = run.verified;
+	if (checked) {
+		const how = checked.passed ? "passed" : checked.exit_code === null ? "did not finish" : `failed with exit code ${checked.exit_code}`;
+		out.push(`Its verify command ${how} in its copy: ${checked.command.replace(/\s+/g, " ").slice(0, 200)}`);
+		if (!checked.passed && checked.tail) out.push(quote(checked.tail, run));
+	}
 	if (run.patch) {
 		out.push(
 			`Changed in an isolated copy: ${run.changed_files.join(", ").replaceAll("\t", " ")}`,
 			`Nothing is applied yet. Patch: ${run.patch}`,
 		);
-		if (run.root) {
+		if (checked && !checked.passed) out.push("So it is not offered for applying; the user can still apply it in the Agent Hub (/oms).");
+		else if (run.root) {
 			out.push(
 				`To adopt it: oms_changes with id ${run.id} and action apply, from ${run.root}.`,
 				"If it does not fit, nothing is changed; merge by hand from the patch.",
@@ -119,7 +137,7 @@ export function facts(run: Run): string {
 	const told = run.instructions ?? [];
 	const unread = told.filter((t) => t.delivery !== "acknowledged" && t.delivery !== "in_prompt").map((t) => t.delivery);
 	if (unread.length) out.push(`Instructions given while it ran: ${told.length}; not acknowledged by its CLI: ${unread.length} (${[...new Set(unread)].join(", ")}).`);
-	for (const note of run.route.filter((r) => /^(no diff|overlap: )/.test(r))) out.push(note);
+	for (const note of run.route.filter((r) => /^(no diff|overlap: |verify did not run)/.test(r))) out.push(note);
 	return clean(out.join("\n"));
 }
 
@@ -223,8 +241,8 @@ function capabilities(p: Provider): string[] {
 export function footer(live: Run[]): string | undefined {
 	const [run] = live;
 	if (!run) return undefined;
-	const activity = clean(run.activity ?? run.status).slice(0, 48);
-	if (live.length === 1) return `oms ${run.action === "job" ? who(run).slice(0, 24) : (run.provider ?? "…")}: ${activity}`;
+	const doing = clean(activity(run) ?? run.status).slice(0, 48);
+	if (live.length === 1) return `oms ${run.action === "job" ? who(run).slice(0, 24) : (run.provider ?? "…")}: ${doing}`;
 	const jobs = live.filter((r) => r.action === "job").length;
 	const count = (n: number, what: string) => (n ? [`${n} ${what}${n > 1 ? "s" : ""}`] : []);
 	return `oms ${[...count(live.length - jobs, "agent"), ...count(jobs, "job")].join(", ")}`;

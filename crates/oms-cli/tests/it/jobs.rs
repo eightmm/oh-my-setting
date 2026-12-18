@@ -1,5 +1,5 @@
 //! Background shell commands through the real binary.
-use crate::rig::{Client, Rig, alive, eventually};
+use crate::rig::{Client, Rig, alive, boundary, eventually};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -136,6 +136,257 @@ fn a_job_can_record_the_git_tree_at_both_ends() {
     assert_eq!(failed["exit_code"], 3);
     assert!(failed["workspace_observation"]["before"]["tree"].is_string());
     assert_eq!(rig.git(&["count-objects"]), original_objects);
+}
+
+#[test]
+fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let cwd = rig.repo.display().to_string();
+    let get = |c: &mut Client, session: &str| {
+        c.call("goal.get", json!({"session": session})).unwrap()["goal"].take()
+    };
+    let message = |e: Value| e["message"].as_str().unwrap().to_string();
+    assert_eq!(get(&mut c, "s1"), Value::Null);
+    let tick = |item: u32, run: &Value| json!({"session": "s1", "op": "update", "item": item, "evidence": "ran it", "run": run["id"]});
+    let refused = c.call("goal.update", tick(1, &Value::Null)).unwrap_err();
+    assert!(message(refused).contains("has no goal"));
+    // Nothing to check it by: no goal.
+    let vague = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "better"});
+    let refused = c.call("goal.update", vague).unwrap_err();
+    assert!(message(refused).contains("a goal needs a check"));
+    // A criterion's command verifies it, so the user approves it, exactly as it runs.
+    let criteria = json!([{"text": "port it", "command": "test -f a.txt"}, {"text": "tests pass", "command": "true"}]);
+    // Times count in seconds: one from the second before the goal is older.
+    let early = finish(&mut c, &rig, "true", json!({"session": "s1"}));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // The user's shell prefix, which may hold a secret, is kept as runs keep it.
+    let prefix = concat!("export GOAL_", "TOKEN=", "abc123def456ghi789");
+    let mut start = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "port it", "criteria": criteria, "turns": 5, "workers": 1, "prefix": prefix});
+    let unasked = c.call("goal.update", start.clone()).unwrap_err();
+    assert!(message(unasked).contains("once the user approved it"));
+    start["approved"] = json!(true);
+    let mut padded = start.clone();
+    padded["criteria"][1]["command"] = json!(" true");
+    let refused = c.call("goal.update", padded).unwrap_err();
+    assert!(message(refused).contains("exactly as it runs"));
+    // Shown as one line, it hides nothing: no second line, no reordered or unseen text.
+    for hidden in ["true\nrm -rf x", "true \u{202e}x", "true\u{200b}"] {
+        let mut sly = start.clone();
+        sly["criteria"][1]["command"] = json!(hidden);
+        let refused = c.call("goal.update", sly).unwrap_err();
+        assert!(message(refused).contains("one line, without invisible or direction"));
+    }
+    let started = c.call("goal.update", start.clone()).unwrap();
+    assert!(!started.to_string().contains("abc123def456ghi789"));
+    assert_eq!(
+        (
+            started["goal"]["items"].as_array().unwrap().len(),
+            &started["goal"]["max_turns"]
+        ),
+        (2, &json!(5))
+    );
+    let again = c.call("goal.update", start).unwrap_err();
+    assert!(message(again).contains("a goal is active already"));
+    // Only a run of its own command where the goal works, in this session, since the
+    // start, that exited 0 verifies it: not another command that passed, nor one of
+    // another session, elsewhere, from before, or one that failed.
+    let s1 = json!({"session": "s1"});
+    let elsewhere = json!({"session": "s1", "cwd": "/"});
+    for (item, run) in [
+        (1, finish(&mut c, &rig, "true", s1.clone())),
+        (
+            1,
+            finish(&mut c, &rig, "test -f a.txt", json!({"session": "other"})),
+        ),
+        (1, finish(&mut c, &rig, "test -f a.txt", elsewhere.clone())),
+        (2, finish(&mut c, &rig, "true", elsewhere)),
+        (2, early),
+    ] {
+        let refused = c.call("goal.update", tick(item, &run)).unwrap_err();
+        assert!(message(refused).contains("where the goal works, in this session"));
+    }
+    // Behind the user's shell prefix it is still that command.
+    let passed = finish(
+        &mut c,
+        &rig,
+        &format!("{prefix}\ntest -f a.txt"),
+        s1.clone(),
+    );
+    let ticked = c.call("goal.update", tick(1, &passed)).unwrap();
+    assert_eq!(ticked["goal"]["items"][0]["verified"], true);
+    let progress = json!({"session": "s1", "op": "update", "progress": "ported; tests left"});
+    let noted = c.call("goal.update", progress).unwrap();
+    assert_eq!(noted["goal"]["progress"], "ported; tests left");
+    let settle =
+        json!({"session": "s1", "op": "settle", "tools": 2, "tokens": 100, "continued": true});
+    let after = c.call("goal.update", settle).unwrap();
+    assert_eq!(
+        (&after["next"], &after["goal"]["turns"]),
+        (&json!("continue"), &json!(1))
+    );
+    // The goal lets one agent of its session run at once.
+    let busy = c.run("look FAKE=gate", json!({"session": "s1"}));
+    let error = c.try_run("and more", json!({"session": "s1"})).unwrap_err();
+    assert_eq!(error["data"]["kind"], "limit_reached", "{error}");
+    assert!(message(error).contains("lets 1 agents run at once"));
+    rig.put("open", "");
+    c.wait(&busy);
+    // A criterion without a command can only be claimed, so such a goal is never
+    // met by ticks.
+    let taken = json!({"session": "taken", "op": "start", "cwd": cwd, "objective": "x", "criteria": [{"text": "y"}]});
+    c.call("goal.update", taken).unwrap();
+    let mut proof = tick(1, &passed);
+    proof["session"] = json!("taken");
+    let refused = c.call("goal.update", proof.clone()).unwrap_err();
+    assert!(message(refused).contains("has no command to verify it"));
+    let claim = json!({"session": "taken", "op": "update", "item": 1, "evidence": "done"});
+    c.call("goal.update", claim.clone()).unwrap();
+    let settle = json!({"session": "taken", "op": "settle", "tools": 1, "tokens": 0});
+    assert_eq!(c.call("goal.update", settle).unwrap()["next"], "continue");
+    // A handoff takes a goal along, but not over a goal of the session it goes to,
+    // and not one that is paused or stopped, which stays the user's; nor does that
+    // take ticks.
+    let onto = c.call(
+        "goal.update",
+        json!({"session": "s1", "op": "move", "to": "taken"}),
+    );
+    assert!(message(onto.unwrap_err()).contains("has a goal already"));
+    let pause = json!({"session": "taken", "op": "pause", "reason": "Escape"});
+    c.call("goal.update", pause).unwrap();
+    let away = c.call(
+        "goal.update",
+        json!({"session": "taken", "op": "move", "to": "t2"}),
+    );
+    assert!(message(away.unwrap_err()).contains("stays until the user resumes or ends it"));
+    // The session it was handed to sets no goal of its own until the user asks.
+    let fresh = json!({"session": "t2", "op": "start", "cwd": cwd, "objective": "y", "criteria": [{"text": "z"}]});
+    let refused = c.call("goal.update", fresh.clone()).unwrap_err();
+    assert!(message(refused).contains("stays there, the user's to resume or end"));
+    let mut asked = fresh;
+    asked["replace"] = json!(true);
+    c.call("goal.update", asked).unwrap();
+    c.call("goal.update", json!({"session": "t2", "op": "clear"}))
+        .unwrap();
+    let refused = c.call("goal.update", claim).unwrap_err();
+    assert!(message(refused).contains("only an active goal takes ticks"));
+    c.call(
+        "goal.update",
+        json!({"session": "s1", "op": "move", "to": "s2"}),
+    )
+    .unwrap();
+    assert_eq!(get(&mut c, "s1"), Value::Null);
+    // A tick without a run is only claimed, even for a criterion with a command, and
+    // a claim meets nothing.
+    let claim = json!({"session": "s2", "op": "update", "item": 2, "evidence": "the tests pass"});
+    assert_eq!(
+        c.call("goal.update", claim).unwrap()["goal"]["items"][1]["verified"],
+        false
+    );
+    let settle = json!({"session": "s2", "op": "settle", "tools": 1, "tokens": 0});
+    let after = c.call("goal.update", settle).unwrap();
+    assert_eq!(after["next"], "continue");
+    let passed = finish(&mut c, &rig, "true", json!({"session": "s2"}));
+    let mut proof = tick(2, &passed);
+    proof["session"] = json!("s2");
+    c.call("goal.update", proof).unwrap();
+    let met = c
+        .call(
+            "goal.update",
+            json!({"session": "s2", "op": "settle", "tools": 1, "tokens": 0}),
+        )
+        .unwrap();
+    assert_eq!(
+        (&met["next"], &met["goal"]["state"]),
+        (&json!("met"), &json!("met"))
+    );
+    // A new core still knows it: /reload with nothing running starts one.
+    drop(c);
+    let mut c = rig.serve();
+    assert_eq!(get(&mut c, "s2")["state"], "met");
+    let resumed = c
+        .call("goal.update", json!({"session": "s2", "op": "resume"}))
+        .unwrap_err();
+    assert!(message(resumed).contains("start a new one"));
+    // A check command runs only as the user approved it.
+    let mut start = json!({"session": "s2", "op": "start", "cwd": cwd, "objective": "green", "check": "cargo test", "turns": 99});
+    let unasked = c.call("goal.update", start.clone()).unwrap_err();
+    assert!(message(unasked).contains("once the user approved it"));
+    start["approved"] = json!(true);
+    // A check that fails the same way again and again is counted.
+    let started = c.call("goal.update", start.clone()).unwrap();
+    assert_eq!(started["goal"]["max_turns"], 50);
+    for same in 0..3 {
+        let settle = json!({"session": "s2", "op": "settle", "tools": 1, "tokens": 0, "said": "cargo test: exit 101", "signature": "a"});
+        let after = c.call("goal.update", settle).unwrap();
+        assert_eq!(after["goal"]["same"], same);
+    }
+    let checks = get(&mut c, "s2")["checks"].take();
+    assert_eq!(
+        checks[2]["said"], "cargo test: exit 101",
+        "the runtime keeps what each check said"
+    );
+    let stop = json!({"session": "s2", "op": "stop", "reason": "the user asked"});
+    let stopped = c.call("goal.update", stop).unwrap()["goal"].take();
+    assert_eq!(
+        (&stopped["state"], &stopped["reason"]),
+        (&json!("stopped"), &json!("the user asked"))
+    );
+    // What the user or a rule ended, only the user resumes or ends; the model
+    // replaces it only when the user asked in a new message.
+    let resume = json!({"session": "s2", "op": "resume", "model": true});
+    let refused = c.call("goal.update", resume).unwrap_err();
+    assert!(message(refused).contains("only the user resumes"));
+    let clear = json!({"session": "s2", "op": "clear", "model": true});
+    let refused = c.call("goal.update", clear).unwrap_err();
+    assert!(message(refused).contains("only the user ends a paused or stopped goal"));
+    let refused = c.call("goal.update", start.clone()).unwrap_err();
+    assert!(message(refused).contains("only when they ask in a new message"));
+    start["replace"] = json!(true);
+    let fresh = c.call("goal.update", start).unwrap()["goal"].take();
+    assert_eq!(
+        (&fresh["state"], &fresh["same"]),
+        (&json!("active"), &json!(0))
+    );
+    c.call("goal.update", json!({"session": "s2", "op": "clear"}))
+        .unwrap();
+    assert_eq!(get(&mut c, "s2"), Value::Null);
+    // A goal file that cannot be read is said so, not taken for none; the user can
+    // still clear it.
+    let cache = rig.home.join(".local/state/oms-v2/cache");
+    let file = cache.join(oms_core::cache::name("goal", &["s2"]));
+    fs::write(&file, "{").unwrap();
+    let broken = c.call("goal.get", json!({"session": "s2"})).unwrap_err();
+    assert!(message(broken).contains("cannot be read"));
+    let model = json!({"session": "s2", "op": "clear", "model": true});
+    let refused = c.call("goal.update", model).unwrap_err();
+    assert!(message(refused).contains("cannot be read"));
+    let set = json!({"session": "s2", "op": "start", "cwd": cwd, "objective": "x", "criteria": [{"text": "y"}]});
+    assert!(c.call("goal.update", set).is_err());
+    c.call("goal.update", json!({"session": "s2", "op": "clear"}))
+        .unwrap();
+    assert_eq!(get(&mut c, "s2"), Value::Null);
+    // A check command asked for the OMS sandbox runs in it around its repository: the
+    // repository is writable, the home directory around it is not. Where it cannot be
+    // made, the command does not run, and `initialize` says it is not there.
+    let env = json!({"PATH": "/usr/bin:/bin", "HOME": rig.home});
+    let boxed = json!({"sandbox": true, "env": env});
+    let there = |c: &mut Client| {
+        let hello = c.call("initialize", json!({"protocol_version": 5}));
+        hello.unwrap()["goal_check_sandbox"].as_bool().unwrap()
+    };
+    if boundary() {
+        assert!(there(&mut c));
+        let run = finish(&mut c, &rig, "touch made \"$HOME/out\"", boxed.clone());
+        assert!(rig.repo.join("made").exists(), "{run}");
+        assert!(!rig.home.join("out").exists(), "{run}");
+        rig.break_bwrap();
+    }
+    assert!(!there(&mut c));
+    let run = finish(&mut c, &rig, "touch never", boxed);
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(message(run["error"].clone()).contains("the OMS sandbox is unavailable: "));
+    assert!(!rig.repo.join("never").exists());
 }
 
 #[test]

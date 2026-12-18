@@ -315,6 +315,12 @@ impl Store {
     pub fn recall(&self, kind: &str, about: &[&str]) -> Option<String> {
         fs::read_to_string(self.cache().join(crate::cache::name(kind, about))).ok()
     }
+    pub fn forget(&self, kind: &str, about: &[&str]) -> Result<()> {
+        match fs::remove_file(self.cache().join(crate::cache::name(kind, about))) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
 
     /// What was last seen of each machine.
     pub(crate) fn machines(&self) -> PathBuf {
