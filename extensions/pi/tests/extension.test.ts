@@ -7,7 +7,7 @@ import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
 import { HANDED, report } from "../src/format.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, DELIVERIES, PROTOCOL_VERSION, RUN_STATUSES, type Run, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, DELIVERIES, EVENT_KINDS, PROTOCOL_VERSION, RUN_STATUSES, type Run, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -34,6 +34,7 @@ test("the types agree with the shared protocol contract", () => {
 	assert.deepEqual(contract.verdicts, VERDICTS);
 	assert.deepEqual(contract.run_status, RUN_STATUSES);
 	assert.deepEqual(contract.deliveries, DELIVERIES);
+	assert.deepEqual(contract.event_kinds, EVENT_KINDS);
 });
 
 run("loading starts no process and says nothing", async (r) => {

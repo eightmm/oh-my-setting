@@ -74,11 +74,13 @@ impl Manager {
                     added: Vec::new(),
                     standing: None,
                     withdrawn: None,
+                    logged: None,
                 },
             );
             run
         };
-        if let Err(e) = self.store.save(&run) {
+        let mut run = run;
+        if let Err(e) = self.open_log(&mut run) {
             lock(&self.live).remove(&run.id);
             return Err(e);
         }
@@ -337,14 +339,15 @@ impl Output<'_> {
             return;
         }
         self.told = Some(Instant::now());
-        self.manager
+        let run = self
+            .manager
             .update(self.id, |run| run.activity = Some(activity.clone()));
-        if let Some(tx) = &self.manager.notices {
-            let (id, status) = (self.id.into(), RunStatus::Running);
+        if let (Some(tx), Some(run)) = (&self.manager.notices, run) {
             let _ = tx.try_send(Notice::Progress {
-                id,
+                id: self.id.into(),
                 activity,
-                status,
+                status: run.status,
+                seq: run.seq,
             });
         }
     }

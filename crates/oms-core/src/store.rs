@@ -1,8 +1,8 @@
-//! One directory per run: `run.json` (atomic), `result.md`, `transcript.txt`
-//! and `change.patch`. Files are private to the user.
+//! One directory per run: `run.json` (atomic), `events.jsonl` (appended),
+//! `result.md`, `transcript.txt` and `change.patch`. Files are private to the user.
 use crate::{
     process,
-    types::{Failure, FailureKind, Result, RunRecord},
+    types::{Failure, FailureKind, Happened, Result, RunRecord, TaskEvent},
 };
 use std::{
     fs,
@@ -32,6 +32,10 @@ pub const PAGE: u64 = 64 * 1024;
 /// As much as a model gets at once.
 pub const PART: u64 = 24_000;
 const CUT: &str = "[… the middle of this output was not kept …]\n";
+/// Size of an event log beyond which activity and instructions are left out;
+/// status and recovery have this much more, as a stuck loop may not starve them.
+const EVENTS: u64 = 256 * 1024;
+const EVENTS_RESERVE: u64 = 64 * 1024;
 
 #[derive(Clone)]
 pub struct Store {
@@ -149,6 +153,71 @@ impl Store {
             .collect();
         ids.sort_unstable_by(|a, b| b.cmp(a));
         Ok(ids.iter().filter_map(|id| self.load(id).ok()).collect())
+    }
+
+    /// Appends to a run's event log and advances `seq` past what it wrote. Only
+    /// the process that owns the run appends, or the one that recovers it.
+    pub fn log(&self, id: &str, seq: &mut u64, what: Vec<Happened>) -> Result<()> {
+        if what.is_empty() {
+            return Ok(());
+        }
+        let dir = self.dir(id);
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(dir.join("events.jsonl"))?;
+        let mut size = file.metadata()?.len();
+        let mut text = String::new();
+        // A line that a crash cut short ends here, so the next one stays whole.
+        let mut last = [0];
+        if size > 0 {
+            let mut end = fs::File::open(dir.join("events.jsonl"))?;
+            end.seek(SeekFrom::Start(size - 1))?;
+            end.read_exact(&mut last)?;
+        }
+        if size > 0 && last[0] != b'\n' {
+            text.push('\n');
+        }
+        for what in what {
+            let kept = matches!(what, Happened::Status { .. } | Happened::Recovered { .. });
+            let what = if kept || size < EVENTS {
+                what
+            } else if fs::File::create_new(dir.join("events.truncated")).is_ok() {
+                Happened::Truncated
+            } else {
+                continue;
+            };
+            if size >= EVENTS + EVENTS_RESERVE {
+                break;
+            }
+            *seq += 1;
+            let event = TaskEvent {
+                seq: *seq,
+                at: crate::now(),
+                what,
+            };
+            let line = serde_json::to_string(&event)
+                .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
+            size += line.len() as u64 + 1;
+            text.push_str(&line);
+            text.push('\n');
+        }
+        file.write_all(text.as_bytes())?;
+        Ok(())
+    }
+
+    /// Entries after `after`, oldest first, at most `limit`. A line that cannot be
+    /// read, such as one cut by a crash, is skipped.
+    pub fn events(&self, id: &str, after: u64, limit: usize) -> Result<Vec<TaskEvent>> {
+        let text = match fs::read_to_string(self.checked(id)?.join("events.jsonl")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            other => other?,
+        };
+        let all = text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<TaskEvent>(l).ok());
+        Ok(all.filter(|e| e.seq > after).take(limit).collect())
     }
 
     /// A cancel request that also reaches a run owned by another process.
@@ -601,5 +670,59 @@ mod tests {
         assert_eq!(fs::read_to_string(store.seal(&id).unwrap()).unwrap(), text);
         assert_eq!(text.matches(CUT).count(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_full_event_log_keeps_room_for_status_and_says_where_it_cut() {
+        let root = std::env::temp_dir().join(format!("oms-v2-events-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let id = store.new_id().unwrap();
+        let mut seq = 0;
+        let activity = || Happened::Activity {
+            text: "x".repeat(1000),
+        };
+        let status = |to| Happened::Status {
+            from: None,
+            to,
+            error: None,
+            exit_code: None,
+        };
+        store
+            .log(
+                &id,
+                &mut seq,
+                vec![status(crate::types::RunStatus::Running)],
+            )
+            .unwrap();
+        // A crash cut this line; the next one starts on its own.
+        let file = store.dir(&id).join("events.jsonl");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b"{\"seq\":2,")
+            .unwrap();
+        for _ in 0..300 {
+            store.log(&id, &mut seq, vec![activity()]).unwrap();
+        }
+        store
+            .log(
+                &id,
+                &mut seq,
+                vec![status(crate::types::RunStatus::Succeeded)],
+            )
+            .unwrap();
+        let all = store.events(&id, 0, usize::MAX).unwrap();
+        let truncated = all.iter().filter(|e| e.what == Happened::Truncated).count();
+        assert_eq!(truncated, 1);
+        assert!(fs::metadata(&file).unwrap().len() < EVENTS + EVENTS_RESERVE);
+        let last = all.last().unwrap();
+        assert_eq!(
+            (last.seq, &last.what),
+            (seq, &status(crate::types::RunStatus::Succeeded))
+        );
+        assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
+        assert_eq!(store.events(&id, seq - 1, 10).unwrap().len(), 1);
+        let _ = fs::remove_dir_all(root);
     }
 }

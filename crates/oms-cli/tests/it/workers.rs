@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     fs,
+    io::Write,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -49,7 +50,41 @@ fn every_method_and_notification_keeps_its_contract() {
     assert_eq!(keys(&started), names(&contract["methods"]["agent.run"]));
     assert_eq!(keys(&started["run"]), names(&contract["run"]));
     let id = json!({"id": started["run"]["id"]});
-    c.wait(id["id"].as_str().unwrap());
+    let done = c.wait(id["id"].as_str().unwrap());
+    // Its log holds each status in order, the last one as it ended.
+    let log = c.call("agent.events", id.clone()).unwrap();
+    let events = log["events"].as_array().unwrap();
+    let kinds = names(&contract["event_kinds"]);
+    assert!(
+        events
+            .iter()
+            .all(|e| kinds.contains(e["kind"].as_str().unwrap()))
+    );
+    assert!(
+        events
+            .windows(2)
+            .all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64())
+    );
+    let moves: Vec<_> = events.iter().filter(|e| e["kind"] == "status").collect();
+    assert_eq!(
+        (moves[0]["from"].clone(), moves[0]["to"].clone()),
+        (Value::Null, json!("queued"))
+    );
+    let statuses: Vec<_> = moves.iter().map(|e| e["to"].as_str().unwrap()).collect();
+    assert_eq!(statuses, ["queued", "starting", "running", "succeeded"]);
+    assert_eq!(
+        (&log["seq"], &done["seq"]),
+        (&events.last().unwrap()["seq"], &done["seq"])
+    );
+    let later = json!({"id": id["id"], "after": moves[2]["seq"]});
+    let later = c.call("agent.events", later).unwrap();
+    let later = later["events"].as_array().unwrap();
+    assert!(
+        later
+            .iter()
+            .all(|e| e["seq"].as_u64() > moves[2]["seq"].as_u64())
+    );
+    assert_eq!(later.last().unwrap()["to"], "succeeded");
     let mut judged = id.clone();
     judged["verdict"] = json!("accepted");
     for (method, params) in [
@@ -64,6 +99,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ("agent.get", id.clone()),
         ("agent.result", id.clone()),
         ("agent.output", id.clone()),
+        ("agent.events", id.clone()),
         ("agent.cancel", id.clone()),
         ("agent.verdict", judged),
         ("workspace.status", json!({"cwd": cwd})),
@@ -1164,6 +1200,29 @@ fn a_killed_core_keeps_the_work_of_a_second_attempt() {
     let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
     assert_eq!(run["status"], "interrupted");
     assert_eq!(run["changed_files"], json!(["M\ta.txt"]));
+    // Its log says what the core that took over found.
+    let log = c.call("agent.events", json!({"id": id})).unwrap();
+    let events = log["events"].as_array().unwrap();
+    let last: Vec<_> = events[events.len() - 3..]
+        .iter()
+        .map(|e| e["kind"].clone())
+        .collect();
+    assert_eq!(last, ["status", "recovered", "status"]);
+    let tail = &events[events.len() - 3..];
+    assert_eq!(
+        (&tail[0]["to"], &tail[2]["to"]),
+        (&json!("orphaned"), &json!("interrupted"))
+    );
+    let facts = tail[1]["facts"].to_string();
+    for fact in [
+        "had ended",
+        "worker still ran and was stopped",
+        "change, which was kept",
+        "no end",
+    ] {
+        assert!(facts.contains(fact), "{fact}: {facts}");
+    }
+    assert_eq!(log["seq"], tail[2]["seq"]);
 }
 
 #[test]
@@ -1378,8 +1437,16 @@ fn a_bad_transcript_does_not_block_run_recovery() {
     c.child.kill().unwrap();
     c.child.wait().unwrap();
 
+    // A run whose owner logged its end, and died before it saved the record.
+    let runs = rig.home.join(".local/state/oms-v2/runs");
+    let ended = r#"{"seq":99,"at":1,"kind":"status","from":"running","to":"failed","error":{"kind":"quota_exhausted","message":"limit"}}"#;
+    let mut log = fs::OpenOptions::new()
+        .append(true)
+        .open(runs.join(&good).join("events.jsonl"))
+        .unwrap();
+    writeln!(log, "{ended}").unwrap();
     // A transcript can be unreadable even though its run record is intact.
-    let path = rig.home.join(".local/state/oms-v2/runs").join(&bad);
+    let path = runs.join(&bad);
     fs::create_dir(path.join("transcript.txt")).unwrap();
     let mut c = rig.serve();
     let get =
@@ -1390,7 +1457,11 @@ fn a_bad_transcript_does_not_block_run_recovery() {
         step.as_str()
             .is_some_and(|text| text.contains("could not read the recovery transcript"))
     }));
-    assert_eq!(get(&mut c, &good)["status"], "interrupted");
+    let good = get(&mut c, &good);
+    assert_eq!(
+        (kind(&good), &good["status"]),
+        ("quota_exhausted", &json!("failed"))
+    );
 }
 
 #[test]

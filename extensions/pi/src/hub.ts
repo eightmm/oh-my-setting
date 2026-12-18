@@ -158,11 +158,13 @@ export class Hub implements Component {
 		else {
 			const reader = this.reader;
 			const check = run.action === "job" && !isLive(run) && run.workspace_observation != null;
-			const { run: full, text, workspace_comparison } = await this.host.core.call("agent.result", {
-				id: run.id, ...(check ? { check_workspace: true } : {}),
-			});
+			const [{ run: full, text, workspace_comparison }, events] = await Promise.all([
+				this.host.core.call("agent.result", { id: run.id, ...(check ? { check_workspace: true } : {}) }),
+				// Read once, when the report opens; nothing polls the log.
+				this.host.core.call("agent.events", { id: run.id }).then(({ events }) => events, () => []),
+			]);
 			if (this.closed || this.reader !== reader) return;
-			const head = format.facts(full);
+			const head = [format.facts(full), format.timeline(events)].filter(Boolean).join("\n");
 			const comparison = format.workspaceComparison(workspace_comparison);
 			const route = format.clean(full.route.join("; "));
 			const body = format.clean(text || full.summary);

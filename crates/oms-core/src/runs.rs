@@ -46,6 +46,8 @@ const MAX_ADDED: usize = 32;
 const MAX_KEY: usize = 128;
 /// How long an instruction's receipt is awaited before it is reported as sent.
 const ACK_WAIT: Duration = Duration::from_secs(1);
+/// Activity goes into the event log, and with it the record, at most this often.
+const ACTIVITY_GAP: Duration = Duration::from_secs(2);
 /// Turn starts the core remembers: one per session, and a few turns more.
 const LOOKS: usize = 16;
 
@@ -59,6 +61,8 @@ pub enum Notice {
         id: String,
         activity: String,
         status: RunStatus,
+        /// The run's `seq` after this change.
+        seq: u64,
     },
     Finished {
         run: Box<RunRecord>,
@@ -79,6 +83,8 @@ struct Live {
     standing: Option<String>,
     /// Why it stopped before it started, when that yes was withdrawn.
     withdrawn: Option<String>,
+    /// When its activity last went into the event log.
+    logged: Option<Instant>,
 }
 
 /// The last reading of a login.
@@ -197,35 +203,64 @@ impl Manager {
     /// Settles runs whose owner died: stops a worker that outlived it and keeps
     /// the text and file changes it had produced so far. One process at a time
     /// does this; the others go on without waiting. Returns how many there are
-    /// and the work, which goes on without its caller.
+    /// and the work, which goes on without its caller. What it found and
+    /// concluded goes into each run's event log.
     pub fn recover(self: &Arc<Self>) -> Result<(usize, JoinHandle<Result<()>>)> {
         let Some(claim) = self.store.claim_recovery()? else {
             return Ok((0, tokio::spawn(async { Ok(()) })));
         };
-        let (orphans, manager) = (self.store.orphans()?, self.clone());
+        let manager = self.clone();
+        let mut orphans = Vec::new();
         // All of them before the first is collected, which can take long.
-        for run in &orphans {
+        for run in self.store.orphans()? {
+            let worker = run.child.as_ref().is_some_and(process::is_alive);
+            let mut facts = vec!["the process that ran it had ended".to_string()];
+            facts.push(if worker {
+                "its worker still ran and was stopped".into()
+            } else {
+                "its worker had ended".into()
+            });
             // Read again: its owner may have finished it before it died.
             if let Ok(mut marked) = self.store.load(&run.id)
                 && marked.status.is_live()
                 && marked.status != RunStatus::Orphaned
-                && marked.enter(RunStatus::Orphaned)
+                && self.ended_in_log(&run.id).is_none()
             {
-                let _ = self.store.save(&marked);
+                let before = Seen::of(&marked);
+                if marked.enter(RunStatus::Orphaned) {
+                    let what = happened(Some(&before), &marked, false);
+                    self.keep(&mut marked, what);
+                }
             }
             process::stop_orphan(run.child.as_ref(), &run.id);
+            orphans.push((run, facts));
         }
         let count = orphans.len();
         let busy = self.recovering.clone().try_lock_owned();
         let work = async move {
             let (_claim, _busy) = (claim, busy);
-            manager.settle_orphans(&orphans).await
+            manager.settle_orphans(orphans).await
         };
         Ok((count, tokio::spawn(work)))
     }
 
-    async fn settle_orphans(&self, orphans: &[RunRecord]) -> Result<()> {
-        for stale in orphans {
+    /// How a run ended by its log, when its owner logged that and died before the
+    /// record was saved.
+    fn ended_in_log(&self, id: &str) -> Option<(RunStatus, Option<Failure>, Option<i32>, i64)> {
+        let events = self.store.events(id, 0, usize::MAX).ok()?;
+        events.into_iter().rev().find_map(|e| match e.what {
+            Happened::Status {
+                to,
+                error,
+                exit_code,
+                ..
+            } if !to.is_live() => Some((to, error, exit_code, e.at)),
+            _ => None,
+        })
+    }
+
+    async fn settle_orphans(&self, orphans: Vec<(RunRecord, Vec<String>)>) -> Result<()> {
+        for (stale, mut facts) in orphans {
             // Its owner may have finished it between the listing and its exit.
             let Ok(mut run) = self.store.load(&stale.id) else {
                 continue;
@@ -233,16 +268,19 @@ impl Manager {
             if !run.status.is_live() {
                 continue;
             }
+            let before = Seen::of(&run);
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
                 let base = self.store.base(&run.id);
                 let kept = match base.filter(|_| !self.store.is_collected(&run.id)) {
                     Some(base) => {
+                        facts.push("its copy held a change, which was kept".into());
                         self.keep_change(&mut run, Checkout::reopen(&copy, base))
                             .await
                     }
                     // No worker ran in it yet, or its change is already kept.
                     None => {
+                        facts.push("its copy was discarded".into());
                         Checkout::discard(Path::new(&run.cwd), &copy).await;
                         Ok(())
                     }
@@ -251,12 +289,30 @@ impl Manager {
                     run.route.push(e.to_string());
                 }
             }
-            run.enter(RunStatus::Interrupted);
-            run.finished_at = Some(crate::now());
-            run.error = Some(Failure::new(
-                FailureKind::Interrupted,
-                "the process that ran this worker ended before it finished",
-            ));
+            match self.ended_in_log(&run.id) {
+                // Only an end that its owner logged; files that are there prove nothing.
+                Some((status, error, exit_code, at)) => {
+                    let name = serde_json::to_value(status).unwrap_or_default();
+                    facts.push(format!(
+                        "its log says it ended {}",
+                        name.as_str().unwrap_or("")
+                    ));
+                    run.enter(status);
+                    run.finished_at = Some(at);
+                    run.error = error;
+                    run.exit_code = exit_code.or(run.exit_code);
+                }
+                None => {
+                    facts.push("its log has no end, so it counts as interrupted".into());
+                    run.enter(RunStatus::Interrupted);
+                    run.finished_at = Some(crate::now());
+                    run.error = Some(Failure::new(
+                        FailureKind::Interrupted,
+                        "the process that ran this worker ended before it finished",
+                    ));
+                }
+            }
+            run.activity = None;
             if run.action == Action::Job {
                 self.conclude(&mut run);
             } else if run.summary.is_empty() {
@@ -267,6 +323,9 @@ impl Manager {
                         .push(format!("could not read the recovery transcript: {e}")),
                 }
             }
+            let mut what = vec![Happened::Recovered { facts }];
+            what.extend(happened(Some(&before), &run, false));
+            self.store.log(&run.id, &mut run.seq, what)?;
             self.store.save(&run)?;
         }
         self.store.prune(self.cfg.limits.keep_runs);
@@ -647,11 +706,13 @@ impl Manager {
                     added: Vec::new(),
                     standing: req.standing.and(req.paid.clone()),
                     withdrawn: None,
+                    logged: None,
                 },
             );
             run
         };
-        if let Err(e) = self.store.save(&run) {
+        let mut run = run;
+        if let Err(e) = self.open_log(&mut run) {
             lock(&self.live).remove(&run.id);
             return Err(e);
         }
@@ -683,12 +744,21 @@ impl Manager {
     }
 
     /// Makes an ended run known, first to the store, then to who waits for it.
-    async fn settle(&self, run: RunRecord, finished: watch::Sender<bool>) {
-        if let Err(e) = self.store.save(&run) {
-            eprintln!("oms-v2: cannot save run {}: {e}", run.id);
+    /// Saved and taken out of the live ones under one lock, so that nothing saves
+    /// its live copy over the ended record.
+    async fn settle(&self, mut run: RunRecord, finished: watch::Sender<bool>) {
+        {
+            let mut live = lock(&self.live);
+            let last = live.remove(&run.id).map(|l| l.run);
+            // The copy that ended may predate entries logged since.
+            run.seq = run.seq.max(last.as_ref().map_or(0, |l| l.seq));
+            let what = happened(last.as_ref().map(Seen::of).as_ref(), &run, false);
+            if what.is_empty() {
+                let _ = self.store.save(&run);
+            }
+            self.keep(&mut run, what);
         }
         // Waiters read the store, so it is written before they wake.
-        lock(&self.live).remove(&run.id);
         let _ = finished.send(true);
         self.store.prune(self.cfg.limits.keep_runs);
         if let Some(tx) = &self.notices {
@@ -796,15 +866,54 @@ impl Manager {
             owner: self.me.clone(),
             child: None,
             instructions: vec![],
+            seq: 0,
         })
     }
 
-    /// Applies a change to the live copy and returns it.
+    /// Applies a change to the live copy and returns it. This is where a live run
+    /// changes: a new status or delivery, and activity now and then, go into its
+    /// event log and its record, under the same lock.
     fn update(&self, id: &str, change: impl FnOnce(&mut RunRecord)) -> Option<RunRecord> {
         let mut live = lock(&self.live);
-        let run = &mut live.get_mut(id)?.run;
-        change(run);
-        Some(run.clone())
+        let live = live.get_mut(id)?;
+        let before = Seen::of(&live.run);
+        change(&mut live.run);
+        let due = live.logged.is_none_or(|t| t.elapsed() >= ACTIVITY_GAP);
+        let what = happened(Some(&before), &live.run, due);
+        if what.iter().any(|w| matches!(w, Happened::Activity { .. })) {
+            live.logged = Some(Instant::now());
+        }
+        self.keep(&mut live.run, what);
+        Some(live.run.clone())
+    }
+
+    /// The first entry of a new run's log, and its first record.
+    fn open_log(&self, run: &mut RunRecord) -> Result<()> {
+        let what = happened(None, run, false);
+        self.store.log(&run.id, &mut run.seq, what)?;
+        if let Some(live) = lock(&self.live).get_mut(&run.id) {
+            live.run.seq = run.seq;
+        }
+        self.store.save(run)
+    }
+
+    /// Logs what happened to a run and saves it; nothing when nothing happened.
+    fn keep(&self, run: &mut RunRecord, what: Vec<Happened>) {
+        if what.is_empty() {
+            return;
+        }
+        if let Err(e) = self.store.log(&run.id, &mut run.seq, what) {
+            eprintln!("oms-v2: cannot log run {}: {e}", run.id);
+        }
+        if let Err(e) = self.store.save(run) {
+            eprintln!("oms-v2: cannot save run {}: {e}", run.id);
+        }
+    }
+
+    /// A run's event log after `after`, and its `seq` now.
+    pub fn events(&self, id: &str, after: u64, limit: usize) -> Result<(Vec<TaskEvent>, u64)> {
+        let seq = self.get(id)?.seq;
+        Ok((self.store.events(id, after, limit)?, seq))
     }
 
     async fn drive(
@@ -893,17 +1002,16 @@ impl Manager {
                 if !waited {
                     waited = true;
                     let text = format!("waiting: all places for {name} are taken");
-                    self.update(id, |run| {
+                    let run = self.update(id, |run| {
                         run.enter(RunStatus::Waiting);
                         run.activity = Some(text.clone());
                     });
-                    let _ = self.store.save(&snapshot());
-                    if let Some(tx) = &self.notices {
-                        let (id, status) = (id.into(), RunStatus::Waiting);
+                    if let (Some(tx), Some(run)) = (&self.notices, run) {
                         let progress = Notice::Progress {
-                            id,
+                            id: id.into(),
                             activity: text,
-                            status,
+                            status: run.status,
+                            seq: run.seq,
                         };
                         let _ = tx.send(progress).await;
                     }
@@ -977,7 +1085,6 @@ impl Manager {
                 }
                 Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
             };
-            let _ = self.store.save(&began);
             if let Some(tx) = &self.notices {
                 let _ = tx
                     .send(Notice::Started {
@@ -1565,6 +1672,7 @@ impl Manager {
                 }
             };
             live.added.push(told);
+            let before = Seen::of(&live.run);
             live.run.instructions.push(Instruction {
                 key: key.clone(),
                 text: scrub::head(&text, 200).into(),
@@ -1573,7 +1681,8 @@ impl Manager {
                 at: crate::now(),
             });
             // Other processes see it, and a retry after a restart finds the key.
-            let _ = self.store.save(&live.run);
+            let what = happened(Some(&before), &live.run, false);
+            self.keep(&mut live.run, what);
             (delivery, key)
         };
         if let Ok(mut log) = self.store.open_transcript(id) {
@@ -1659,7 +1768,10 @@ impl Manager {
                 ),
             ));
         }
+        let before = Seen::of(&live.run);
         change(&mut live.run);
+        let what = happened(Some(&before), &live.run, false);
+        self.keep(&mut live.run, what);
         Ok(live.run.clone())
     }
 
@@ -1769,14 +1881,11 @@ impl Collector<'_> {
         let (manager, id) = (self.manager, self.call.id);
         if self.events == 1 {
             // The first word of the worker: set up is over, also for other processes.
-            let run = manager.update(id, |run| {
+            manager.update(id, |run| {
                 if run.status == RunStatus::Starting {
                     run.enter(RunStatus::Running);
                 }
             });
-            if let Some(run) = run {
-                let _ = manager.store.save(&run);
-            }
             self.tell("working".into(), true);
         }
         let works = matches!(event, Event::Text(_) | Event::Delta(_) | Event::Tool { .. });
@@ -1865,7 +1974,7 @@ impl Collector<'_> {
         let run = self
             .manager
             .update(self.call.id, |run| run.activity = Some(activity.clone()));
-        let status = run.map_or(RunStatus::Running, |r| r.status);
+        let (status, seq) = run.map_or((RunStatus::Running, 0), |r| (r.status, r.seq));
         let due = self
             .told
             .is_none_or(|t| t.elapsed() > Duration::from_millis(250));
@@ -1877,6 +1986,7 @@ impl Collector<'_> {
                 id: self.call.id.into(),
                 activity,
                 status,
+                seq,
             });
         }
     }
@@ -2118,6 +2228,54 @@ fn unchanged(status: &Status) -> bool {
         .and_then(|p| std::fs::metadata(p).ok()?.modified().ok());
     let secs = modified.and_then(|m| m.duration_since(SystemTime::UNIX_EPOCH).ok());
     secs.is_some_and(|s| i64::try_from(s.as_secs()).is_ok_and(|s| s <= status.checked_at))
+}
+
+/// What the event log tells apart, to see what a change did.
+struct Seen {
+    status: RunStatus,
+    deliveries: Vec<(String, Delivery)>,
+    activity: Option<String>,
+}
+
+impl Seen {
+    fn of(run: &RunRecord) -> Self {
+        let told = run.instructions.iter();
+        Self {
+            status: run.status,
+            deliveries: told.map(|t| (t.key.clone(), t.delivery)).collect(),
+            activity: run.activity.clone(),
+        }
+    }
+}
+
+/// The log entries for what changed since `before`, or since nothing for a new run.
+fn happened(before: Option<&Seen>, run: &RunRecord, activity: bool) -> Vec<Happened> {
+    let mut what = Vec::new();
+    if before.is_none_or(|b| b.status != run.status) {
+        let ended = !run.status.is_live();
+        what.push(Happened::Status {
+            from: before.map(|b| b.status),
+            to: run.status,
+            error: run.error.clone().filter(|_| ended),
+            exit_code: run.exit_code.filter(|_| ended),
+        });
+    }
+    for told in &run.instructions {
+        let pair = (told.key.clone(), told.delivery);
+        if before.is_none_or(|b| !b.deliveries.contains(&pair)) {
+            what.push(Happened::Instruction {
+                key: told.key.clone(),
+                delivery: told.delivery,
+            });
+        }
+    }
+    if let Some(text) = run.activity.as_ref().filter(|_| activity)
+        && before.is_none_or(|b| b.activity.as_ref() != Some(text))
+    {
+        let text = scrub::redact(text).into_owned();
+        what.push(Happened::Activity { text });
+    }
+    what
 }
 
 /// A run on disk whose owner is gone, until a core settles it.
