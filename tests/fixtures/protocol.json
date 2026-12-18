@@ -3,6 +3,7 @@
   "methods": {
     "initialize": ["bash", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["providers"],
+    "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],
     "agent.wait": ["run"],
     "agent.list": ["runs"],
@@ -41,7 +42,7 @@
     "agent.finished": ["run"]
   },
   "run": [
-    "action", "activity", "attempts", "changed_files", "created_at", "cwd", "effort", "error",
+    "action", "activity", "attempts", "candidates", "changed_files", "created_at", "cwd", "effort", "error",
     "evidence", "exit_code", "findings", "finished_at", "id", "instructions", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
     "provider_session", "root", "route", "served_mismatch", "served_model", "served_note", "seq", "session", "started_at", "status", "summary",
     "task", "tools", "usage", "verdict"
