@@ -10,6 +10,7 @@ pub mod digest;
 pub mod github;
 pub mod history;
 pub mod machines;
+pub mod memory;
 pub mod patches;
 pub mod process;
 pub mod provider;

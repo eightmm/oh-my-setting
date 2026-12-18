@@ -14,6 +14,7 @@ import { ACTIONS, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Ru
 import { Hud, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
+import { memory } from "./memory.ts";
 import { status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
@@ -494,9 +495,11 @@ export default function oms(pi: ExtensionAPI): void {
 			const body =
 				tab === "agents"
 					? (await core.call("agent.list", { limit: 30 })).runs.map(format.line)
-					: (await core.call("providers.list", {})).providers.map((p) =>
-							tab === "models" ? format.models(p) : format.provider(p, true),
-						);
+					: tab === "memory"
+						? [(await core.call("memory.recall", { cwd: ctx.cwd, obsolete: true })).text || "No notes."]
+						: (await core.call("providers.list", {})).providers.map((p) =>
+								tab === "models" ? format.models(p) : format.provider(p, true),
+							);
 			const main = tab === "providers" ? await mainLine(ctx) : undefined;
 			if (main) body.unshift(main.text);
 			ctx.ui.notify(body.join("\n") || "No agents yet.", "info");
@@ -608,6 +611,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	// Its hooks come before the advisor's below, which then shares its looks.
 	const { look } = changes(pi, core);
+	memory(pi, core);
 
 	/** Asks for a review whose result waits for the next prompt. It starts no turn, so it cannot repeat itself. */
 	async function advise(ctx: ExtensionContext, range?: string): Promise<void> {

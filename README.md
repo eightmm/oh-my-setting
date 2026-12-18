@@ -89,6 +89,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
   everything done since stays.
 - "Run the benchmark on the lab server", "submit this with 2 GPUs where I need not wait long",
   "how is my job?": on [computers you registered](docs/machines.md), within limits you set.
+- "Remember that this project uses uv", "forget that": a short note for later sessions of this
+  project, this machine or every project; it shows you each one it keeps, and the code wins over it.
 - "Continue in a new session", "continue with another model": it writes a short
   brief and takes its running agents along. What it only proposed waits for your yes
   there too. `/resume` goes back.

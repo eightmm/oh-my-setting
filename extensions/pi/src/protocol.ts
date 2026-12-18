@@ -14,6 +14,26 @@ export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
 export const PROFILES = ["fast", "balanced", "deep"] as const;
 export const VERDICTS = ["accepted", "partially_accepted", "rejected", "superseded"] as const;
 
+export const SCOPES = ["user", "machine", "project", "task", "experiment"] as const;
+export const KINDS = ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"] as const;
+export const SOURCES = ["explicit_user_instruction", "user_confirmed", "inferred"] as const;
+
+/** A note the user asked to keep across sessions. */
+export interface Note {
+	id: string;
+	scope: (typeof SCOPES)[number];
+	kind: (typeof KINDS)[number];
+	key: string | null;
+	content: string;
+	source: (typeof SOURCES)[number];
+	status: "active" | "obsolete";
+	created_at: number;
+	last_verified: number;
+	project: string | null;
+	machine: string | null;
+	replaces: string | null;
+}
+
 export interface Failure {
 	kind: string;
 	message: string;
@@ -299,6 +319,14 @@ export interface Methods {
 		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
+	/** The notes seen from `cwd`, closest first; `text` has a line for each that fits. */
+	"memory.recall": [{ cwd: string; query?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
+	/** `known`: the same note was kept already. */
+	"memory.save": [
+		{ cwd: string; scope: Note["scope"]; kind: Note["kind"]; content: string; source: Note["source"]; key?: string; replace?: string },
+		{ entry: Note; known: boolean },
+	];
+	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
 }
 
 export type Notice =

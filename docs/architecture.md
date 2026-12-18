@@ -260,6 +260,8 @@ connection to each went, `bench/` one file per project with the last 1000 measur
 and the code each came from. There is no database and no other copy of this data; V1
 files are never read.
 
+`memory/entries.jsonl` holds the notes the user asked to keep ([Memory](#memory)).
+
 `history/` lists the last 50 changes per repository: what each turn, undo or
 applied patch did to the files, as two unreferenced Git trees. Taking one back
 merges it out of the working files, three ways, so later edits elsewhere stay.
@@ -285,6 +287,32 @@ A change holds what Git would store, not every byte on disk:
 Pi takes the first snapshot before the first tool call that could change a file.
 One that fails costs that turn; one that takes over 1.5 seconds ends recording
 for the session.
+
+## Memory
+
+`oms_memory` keeps short notes across sessions: what the user prefers, decided or corrected,
+how this machine or project works. The model decides what to keep and when to look; the core
+stores and refuses. A note has a scope (`user`, `machine`, `project`, `task`, `experiment`), a
+kind, the text (at most 500 characters), its source (`explicit_user_instruction`,
+`user_confirmed` or `inferred`), whether it is still active, and when it was made and last
+confirmed. Project, task and experiment notes belong to the Git common directory, so every
+worktree of a repository shares them, or to the directory itself outside Git; machine notes
+to the host name, since a home directory can be shared. Nothing else sees them.
+
+The core refuses a note that looks like a credential (what `scrub::redact` would hide), and a
+preference, constraint, decision or correction that is only `inferred`: those the user makes,
+or agrees to when the model proposes them. The same words again only confirm the note. Two
+active notes of one `key` and scope that say different things are a conflict: the second is
+refused with the first, so that the model asks the user, then saves with `replace`, which
+makes the old one obsolete. At most 1000 notes are kept; obsolete ones go first. Each new
+note is shown to the user with how to take it back; the Agent Hub lists them under `memory`,
+where `o` marks one obsolete and `x` deletes it. Repository files such as `AGENTS.md` are
+never written.
+
+Before the first request of a session the 20 closest active notes go along once, as a message
+that is not shown, within 4,000 characters. While no note was ever kept no core is asked, and the request
+waits for them 1.5 s at most. A resumed or reloaded session has them already. `oms_memory` recalls the rest by words. Notes are older than the code: its
+description and the message say that the code, the config and the user's words win.
 
 ## Tools and packages
 
@@ -350,6 +378,9 @@ field changes meaning.
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
+| `memory.recall` | `cwd`, `query`, `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, and a `text` line for each that fits |
+| `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` | the `entry`; `known` when the same note was kept already |
+| `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `shutdown` | | cancels what runs, then exits |
 
 An error carries `kind`. If only the user's consent to pay is missing it also has

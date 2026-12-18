@@ -97,7 +97,9 @@ and the parameters of the handoff brief, which shape what the next session gets.
 tool text was not tried on a model after the cut. A test now fails if it grows past
 5,300 characters: 4,896 after the cut, then 5,274 with the cluster view of `oms_status`
 (about 95 tokens more by estimate), and 5,273 with its `machines` view and the handoff's
-`proposed` part.
+`proposed` part. `oms_memory` added 925 characters, 208 tokens counted with
+tiktoken `o200k_base` as sent (73 of them its description); the limit became 6,250, with
+6,199 used.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

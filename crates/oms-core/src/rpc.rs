@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, cluster, digest, github, machines,
+    PROTOCOL_VERSION, VERSION, cluster, digest, github, machines, memory,
     process::Lines,
     remote,
     runs::{Manager, Notice},
@@ -44,6 +44,9 @@ pub const METHODS: &[&str] = &[
     "history.record",
     "history.show",
     "history.undo",
+    "memory.recall",
+    "memory.save",
+    "memory.forget",
     "shutdown",
 ];
 
@@ -172,6 +175,28 @@ struct Judge {
     id: String,
     verdict: Verdict,
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recall {
+    cwd: String,
+    query: Option<String>,
+    #[serde(default)]
+    obsolete: bool,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Forget {
+    cwd: String,
+    id: String,
+    #[serde(default)]
+    delete: bool,
+}
+
+/// Characters of the notes in one answer.
+const NOTES: usize = 4000;
 
 enum Fault {
     Params(String),
@@ -537,6 +562,29 @@ impl Server {
             "history.record" => json!(manager.record_turn(&parse(params)?).await?),
             "history.show" => json!(manager.show_change(&parse(params)?).await?),
             "history.undo" => json!(manager.revert(&parse(params)?).await?),
+            "memory.recall" => {
+                let p: Recall = parse(params)?;
+                let place = memory::Place::of(Path::new(&p.cwd)).await;
+                let mut found =
+                    memory::recall(&manager.store, &place, p.query.as_deref(), p.obsolete);
+                let most = p.limit.unwrap_or(200);
+                let text = memory::lines(&found, most, NOTES);
+                found.truncate(most);
+                json!({"entries": found, "text": text})
+            }
+            "memory.save" => {
+                let mut params = params;
+                let cwd = params.as_object_mut().and_then(|p| p.remove("cwd"));
+                let cwd: String = parse(cwd.unwrap_or_default())?;
+                let place = memory::Place::of(Path::new(&cwd)).await;
+                let (entry, known) = memory::save(&manager.store, &place, parse(params)?)?;
+                json!({"entry": entry, "known": known})
+            }
+            "memory.forget" => {
+                let p: Forget = parse(params)?;
+                let place = memory::Place::of(Path::new(&p.cwd)).await;
+                json!({"entry": memory::forget(&manager.store, &place, &p.id, p.delete)?})
+            }
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
     }

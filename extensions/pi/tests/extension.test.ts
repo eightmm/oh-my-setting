@@ -7,7 +7,7 @@ import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
 import { report } from "../src/format.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, PROTOCOL_VERSION, type Run, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, KINDS, PROTOCOL_VERSION, type Run, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -32,6 +32,7 @@ test("the types agree with the shared protocol contract", () => {
 	assert.equal(contract.protocol_version, PROTOCOL_VERSION);
 	assert.deepEqual(contract.actions, ACTIONS);
 	assert.deepEqual(contract.verdicts, VERDICTS);
+	assert.deepEqual([contract.memory_scopes, contract.memory_kinds, contract.memory_sources], [SCOPES, KINDS, SOURCES]);
 });
 
 run("loading starts no process and says nothing", async (r) => {
@@ -538,8 +539,26 @@ run("the status names what waits, other sessions and what fills the context", as
 	});
 	r.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 400_000, percent: null });
 	const parts = body(await r.tool("oms_status", { about: "context" }));
-	assert.match(parts, /context use unknown of 400k tokens[^]*Estimate[^]*system prompt: 100\n {2}schemas of 7 tools: [\d.]+k?\n {2}user: 10\n/);
+	assert.match(parts, /context use unknown of 400k tokens[^]*Estimate[^]*system prompt: 100\n {2}schemas of 8 tools: [\d.]+k?\n {2}user: 10\n/);
 	assert.match(parts, /tool results: 2k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
+});
+
+run("a note is kept, recalled, corrected, made obsolete and forgotten, and the user is told each time", async (r) => {
+	const keep = (text: string, more = {}) => r.tool("oms_memory", { action: "remember", text, kind: "preference", source: "explicit_user_instruction", key: "pm", ...more });
+	assert.match(body(await keep("Use uv")), /^Kept as (m[0-9a-f]{6})\.$/);
+	const first = /m[0-9a-f]{6}/.exec(r.notes.at(-1) ?? "")?.[0] as string;
+	assert.match(r.notes.at(-1) ?? "", /OMS will remember "Use uv" \(project preference, m[0-9a-f]{6}\)\. Ask to forget it/);
+	assert.match(body(await keep("use UV")), /^Already kept as /);
+	await assert.rejects(keep("Use pip"), new RegExp(`${first} says otherwise about \`pm\``));
+	const second = /Kept as (m\w+)/.exec(body(await keep("Use pip", { id: first })))?.[1] as string;
+	assert.match(body(await r.tool("oms_memory", { action: "recall", text: "pip" })), new RegExp(`^Notes; the code, config[^\n]*\n- ${second} \\[project preference, user said\\] pm: Use pip$`));
+	await assert.rejects(r.tool("oms_memory", { action: "remember", text: "x" }), /needs text, kind and source/);
+	assert.match(body(await r.tool("oms_memory", { action: "obsolete", id: second })), /^Obsolete: /);
+	assert.equal(body(await r.tool("oms_memory", { action: "recall" })), "No note fits.");
+	assert.match(body(await r.tool("oms_memory", { action: "forget", id: first })), /^Forgotten: /);
+	assert.match(r.notes.at(-1) ?? "", /OMS forgot "Use uv"/);
+	// Outside a running Pi no core is started for the offer.
+	assert.equal(await r.emit("before_agent_start", { prompt: "hi", messageType: "user" }), undefined);
 });
 
 test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {

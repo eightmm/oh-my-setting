@@ -29,6 +29,9 @@
     "history.record": ["entry", "files", "tree"],
     "history.show": ["files", "left_out", "text", "total"],
     "history.undo": ["already", "conflicts", "entry", "files", "left_out", "new_modes", "total"],
+    "memory.recall": ["entries", "text"],
+    "memory.save": ["entry", "known"],
+    "memory.forget": ["entry"],
     "shutdown": []
   },
   "notifications": {
@@ -69,9 +72,15 @@
     "elapsed", "exit", "gpu_type", "gpus", "id", "left", "machine", "name", "oms", "output", "part", "partition", "phase",
     "reason", "state", "submitted_at", "task"
   ],
+  "memory": [
+    "content", "created_at", "id", "key", "kind", "last_verified", "machine", "project", "replaces", "scope", "source", "status"
+  ],
   "fit": ["eligible", "free", "name", "unknown", "why"],
   "error": ["code", "data", "message"],
   "run_status": ["queued", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"],
   "actions": ["ask", "delegate", "review", "verify"],
-  "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"]
+  "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"],
+  "memory_scopes": ["user", "machine", "project", "task", "experiment"],
+  "memory_kinds": ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"],
+  "memory_sources": ["explicit_user_instruction", "user_confirmed", "inferred"]
 }
