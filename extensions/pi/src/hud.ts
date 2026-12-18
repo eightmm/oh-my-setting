@@ -5,7 +5,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
 import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
-import { area, inTmux, Pane, place } from "./pane.ts";
+import { area, inTmux, type Look, Pane, place, tmuxColour } from "./pane.ts";
 import { HUDS, isLive, type Machine, type Run, type Work } from "./protocol.ts";
 import { band, compact, lives, needed, type View } from "./view.ts";
 
@@ -158,6 +158,9 @@ export class Hud {
 			this.pane.draw = this.side;
 			this.pane.need = this.need;
 			this.pane.ended = this.closed;
+			// One from an older version gets this version's look.
+			this.pane.look = this.colours();
+			void this.pane.mark();
 		}
 		this.paint();
 		const turn = ++this.turn;
@@ -178,6 +181,7 @@ export class Hud {
 		else if (!pane) {
 			const opening = new Pane(this.side, this.closed);
 			opening.need = this.need;
+			opening.look = this.colours();
 			opening.area = now;
 			this.pane = opening;
 			opening.open(to).then(this.resized, () => opening.close(false));
@@ -187,6 +191,12 @@ export class Hud {
 			await pane.moveTo(found.at, to).catch(() => {});
 		}
 		this.paint();
+	}
+
+	/** The pane's border in the colour Pi gives borders, its background in that of a pending tool. */
+	private colours(): Look {
+		const theme = this.theme;
+		return { border: tmuxColour(theme?.getFgAnsi?.("borderAccent")), tint: tmuxColour(theme?.getBgAnsi?.("toolPendingBg")) };
 	}
 
 	private drop(): void {
@@ -211,7 +221,7 @@ export class Hud {
 		const view = this.now();
 		// The pane has it all, except what must not be missed.
 		const shown = this.pane
-			? { ...view, providers: [], runs: [], git: undefined, hosted: undefined, elsewhere: undefined, objective: undefined, doing: undefined, main: undefined, paid: [], billing: undefined }
+			? { ...view, providers: [], runs: [], git: undefined, hosted: undefined, elsewhere: undefined, objective: undefined, doing: undefined, paid: [], billing: undefined }
 			: view;
 		const minimal = this.mode === "minimal" || (this.mode !== "compact" && (width < 50 || (process.stdout.rows ?? 24) < 16));
 		return compact(shown, this.theme, width, Date.now() / 1000, minimal);
@@ -251,7 +261,6 @@ export class Hud {
 		const ok = !main || allowed(main, await this.host.core.policy());
 		// Pi's footer has the model; who pays for it is news only when that is not a known plan.
 		const said = main && BILLING[main.billing];
-		this.view.main = ctx.model ? { model: ctx.model.id, effort: ctx.model.reasoning ? ctx.thinkingLevel : undefined } : undefined;
 		this.view.billing = said ? { text: `Pi's model: ${said}`, ok } : undefined;
 		const blocked = `OMS does not send to ${main && describe(main)}`;
 		this.view.attention = [...this.view.attention.filter((t) => !t.startsWith("OMS does")), ...(ok ? [] : [blocked])];
@@ -410,6 +419,5 @@ export class Hud {
 			login();
 			void this.main();
 		});
-		pi.on("thinking_level_select", () => void this.main());
 	}
 }

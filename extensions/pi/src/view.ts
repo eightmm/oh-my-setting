@@ -21,8 +21,6 @@ export interface View {
 	objective?: string;
 	/** What the main agent does now (a tool and its first argument), and since when. */
 	doing?: { text: string; at: number };
-	/** Pi's own model and thinking level, as Pi has them now. */
-	main?: { model: string; effort?: string };
 	/** Accounts the user agreed to pay every run on, with how long. */
 	paid?: string[];
 	providers?: Provider[];
@@ -353,16 +351,12 @@ function urgent(view: View, theme: Paint, inner: number): string[] {
 	return out;
 }
 
-/** Pi's own model and effort, dim; nothing while Pi has not said. */
-const pilot = (view: View, theme: Paint): string =>
-	view.main ? theme.fg("dim", `${middle(flat(view.main.model), 28)}${view.main.effort ? ` ${flat(view.main.effort)}` : ""}`) : "";
-
-/** Pi's own agent: its model, and what it does now or when it last did something. */
+/** Pi's own agent: what it does now and for how long, or how long it has been idle. Pi's footer shows its model. */
 function mainRow(view: View, theme: Paint, now: number): string {
 	const doing = view.doing
 		? `${activity(view.doing.text)}${theme.fg("muted", `${SEP}${span(now - view.doing.at)}`)}`
-		: theme.fg("muted", `idle${view.settled ? `${SEP}last turn ${span(now - view.settled)} ago` : ""}`);
-	return [pilot(view, theme), doing].filter(Boolean).join(SEP);
+		: theme.fg("muted", `idle${view.settled ? `${SEP}${span(now - view.settled)}` : ""}`);
+	return `${theme.fg("dim", "main")}${SEP}${doing}`;
 }
 
 /** Runs here and on other computers, by how they stand: running, done, failed. */
@@ -437,9 +431,10 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 		lines = minimal ? flow([...first, ...shares], width, 1) : [...flow(first, width, 1), ...flow(shares, width, 1)];
 	} else {
 		const most = alerts.length ? 1 : 2;
-		// The goal, Pi's model and what it does now, one line, while there is a request.
-		const doing = view.doing && theme.fg("muted", activity(view.doing.text));
-		const aim = view.objective ? [[`${theme.fg("accent", "▸")} ${goal(view.objective)}`, pilot(view, theme), doing].filter(Boolean).join(SEP)] : [];
+		// The goal and what happens now, one line, while there is a request.
+		const aim = view.objective
+			? [`${theme.fg("accent", "▸")} ${goal(view.objective)}${view.doing ? theme.fg("muted", `${SEP}${activity(view.doing.text)}`) : ""}`]
+			: [];
 		const room = 4 - most - alerts.slice(0, 1).length - aim.length;
 		lines = [...alerts.slice(0, 1), ...aim, ...flow([paid, changes, ...running], width, most), ...flow(shares, width, room)];
 	}

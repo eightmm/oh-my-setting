@@ -63,7 +63,7 @@ test("a job shows its command, and its exit code when it failed", () => {
 	// Above the editor they are counted; the pane lists them.
 	assert.equal(compact(view, theme, 120, now).join("\n"), "● agents 2 running   ✗ 1 failed");
 	const side = column(view, theme, 40, 50, now);
-	assert.match(side.join("\n"), /^ now\n idle\n agents · 2 running · 1 failed\n ● job npm test · 12s\n ✗ job npm test · 12s exit 2\n ● job 한글 [^\n]*…[^\n]* · 12s\n/);
+	assert.match(side.join("\n"), /^ now\n main · idle\n agents · 2 running · 1 failed\n ● job npm test · 12s\n ✗ job npm test · 12s exit 2\n ● job 한글 [^\n]*…[^\n]* · 12s\n/);
 	assert.ok(side.every((line) => visibleWidth(line) <= 40));
 });
 
@@ -214,7 +214,6 @@ test("text of workers and the model cannot reach the terminal as a sequence", ()
 		attention: [dirty],
 		problem: dirty,
 		providers: undefined,
-		main: { model: dirty, effort: dirty },
 		runs: [
 			run(1, { activity: dirty, provider: dirty, task: dirty, served_model: dirty }),
 			run(2, { status: "failed", finished_at: now - 1, error: { kind: dirty, message: dirty } }),
@@ -235,7 +234,6 @@ test("a line holds no line break, however many lines the text has", () => {
 		["error", { runs: [run(1, { status: "failed", finished_at: now - 1, error: { kind: many, message: many } })] }],
 		["provider", { runs: [run(1, { provider: many })] }],
 		["task and model", { runs: [run(1, { task: many, model: many }), run(2, { status: "succeeded", finished_at: now - 1, served_model: many })] }],
-		["main", { main: { model: many, effort: many } }],
 		["objective", { objective: many }],
 		["doing", { doing: { text: many, at: now } }],
 	];
@@ -274,21 +272,21 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.match(low.join("\n"), /needs you/, "what needs the user comes before the plans");
 	const tall = column(view, theme, 38, 200, now).join("\n");
 	assert.doesNotMatch(tall, /shows the rest/);
-	assert.match(tall, /^ now\n needs you · [^]*\n 한글 · 명령어 · 12s\n goal [^]*\n agents · 6 running · 4 failed\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n limits\n /);
+	assert.match(tall, /^ now\n needs you · [^]*\n main · 한글 · 명령어 · 12s\n goal [^]*\n agents · 6 running · 4 failed\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n limits\n /);
 	// Not more than eight agents, the rest counted; without a request or runs "now" says only that nothing runs.
 	const twelve = column({ ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) }, theme, 38, 200, now).join("\n");
 	assert.equal(twelve.match(/● /g)?.length, 8);
 	assert.match(twelve, /\n \+4 more\n/);
-	// Pi's own model leads; an agent shows the model that answered, else the one chosen.
+	// Pi's own agent leads, without its model, which Pi's footer shows; an agent shows the model that answered, else the one chosen.
 	const runs = [
 		run(1, { provider: "claude", model: "opus", served_model: "claude-opus-5-5", action: "review" }),
 		run(2, { provider: "pi", model: "openai-codex/gpt-6-luna", task: "조사 그리고 정리" }),
 		run(3, { status: "succeeded", finished_at: now - 30, provider: "codex", model: "gpt-6", action: "ask" }),
 	];
-	const named = { ...view, attention: [], elsewhere: undefined, main: { model: "gpt-6.3-astra", effort: "high" }, doing: { text: "thinking", at: now - 2 }, runs };
+	const named = { ...view, attention: [], elsewhere: undefined, doing: { text: "thinking", at: now - 2 }, runs };
 	assert.match(
 		column(named, theme, 60, 200, now).join("\n"),
-		/^ now\n gpt-6\.3-astra high · thinking · 2s\n goal [^\n]*\n agents · 2 running · 1 done\n ● claude claude-opus-5-5 · review · 1m\n ● pi openai-codex\/gpt-6-luna · 조사 그리고 정리 · 1m\n ✓ codex gpt-6 · ask · 1m\n \n/,
+		/^ now\n main · thinking · 2s\n goal [^\n]*\n agents · 2 running · 1 done\n ● claude claude-opus-5-5 · review · 1m\n ● pi openai-codex\/gpt-6-luna · 조사 그리고 정리 · 1m\n ✓ codex gpt-6 · ask · 1m\n \n/,
 	);
 	// However narrow, a row keeps its time and exit code; a dim row is dim to its end.
 	for (const width of [24, 30, 40]) {
@@ -299,10 +297,10 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.match(column(named, marked, 60, 200, now).join("\n"), /\n <success>✓<\/> <dim>codex gpt-6 · ask<\/> · <muted>1m<\/>\n/);
 	// A low pane above Pi keeps Pi's own line and counts the agents it has no row for.
 	const crowded = band({ ...named, runs: Array.from({ length: 8 }, (_, i) => run(i)) }, theme, 140, 6, now).join("\n");
-	assert.match(crowded, /gpt-6\.3-astra high · thinking[^]*agents · 8 running[^]*● agent0[^]*\+\d+ more$/);
+	assert.match(crowded, /main · thinking[^]*agents · 8 running[^]*● agent0[^]*\+\d+ more$/);
 	assert.doesNotMatch(crowded, /shows the rest\s*$/);
 	const calm = column({ ...view, elsewhere: undefined, attention: [], runs: [], objective: undefined, doing: undefined, settled: now - 1320 }, theme, 38, 200, now).join("\n");
-	assert.match(calm, /^ now\n idle · last turn 22m ago\n \n work\n/);
+	assert.match(calm, /^ now\n main · idle · 22m\n \n work\n/);
 	assert.doesNotMatch(calm.split("\n \n")[0] ?? "", /[●○✓✗]/);
 });
 
@@ -353,7 +351,7 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 			assert.ok(visibleWidth(line) <= width, `${width}: ${JSON.stringify(line)}`);
 		}
 		const text = side.join("\n");
-		assert.match(text, /\n cargo · test · 4s\n goal 현재 전체 프로젝트[^\n]*\n agents · 4 running\n ● agent1 모델\/긴이름 · 조사 한글 작업 · 1m\n ○ agent2 모델\/긴이름 · 조사 한글 작업 · 1m\n/);
+		assert.match(text, /\n main · cargo · test · 4s\n goal 현재 전체 프로젝트[^\n]*\n agents · 4 running\n ● agent1 모델\/긴이름 · 조사 한글 작업 · 1m\n ○ agent2 모델\/긴이름 · 조사 한글 작업 · 1m\n/);
 		assert.doesNotMatch(text, /자세한 내용은/, "only the first sentence");
 		assert.doesNotMatch(text, /%[^ ]* done|progress/i);
 	}
