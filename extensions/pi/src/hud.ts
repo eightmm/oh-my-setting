@@ -211,7 +211,7 @@ export class Hud {
 		const view = this.now();
 		// The pane has it all, except what must not be missed.
 		const shown = this.pane
-			? { ...view, providers: [], runs: [], git: undefined, hosted: undefined, elsewhere: undefined, objective: undefined, doing: undefined, paid: [], billing: undefined }
+			? { ...view, providers: [], runs: [], git: undefined, hosted: undefined, elsewhere: undefined, objective: undefined, doing: undefined, main: undefined, paid: [], billing: undefined }
 			: view;
 		const minimal = this.mode === "minimal" || (this.mode !== "compact" && (width < 50 || (process.stdout.rows ?? 24) < 16));
 		return compact(shown, this.theme, width, Date.now() / 1000, minimal);

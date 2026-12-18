@@ -762,20 +762,23 @@ run("the HUD shows a live run, keeps a failure until the next prompt and never s
 	await r.emit("ui_prompt_start", { kind: "confirm" });
 	await r.emit("ui_prompt_end", {});
 	await r.emit("model_select", {});
+	await until("Pi's model beside the goal", () => /▸ 한글로 된 목표 🚀 · gpt-9-sol · /.test(text()));
+	// The effort shows for a model that thinks, and follows its changes.
+	Object.assign(r.ctx, { model: { ...r.ctx.model, reasoning: true }, thinkingLevel: "xhigh" });
 	await r.emit("thinking_level_select", {});
+	await until("its effort", () => /▸ 한글로 된 목표 🚀 · gpt-9-sol xhigh · /.test(text()));
 	await r.emit("agent_settled", {});
 	await r.emit("user_bash", {});
-	assert.match(text(), /▸ 한글로 된 목표 🚀/);
 	await r.emit("before_agent_start", { prompt: `# 상태 정리\n\n${"긴 명세입니다. ".repeat(200)}`, messageType: "user" });
 	for (const reply of ["계속", "응", "go on.", "OK", "네 계속해줘", "yes, go ahead"]) {
 		await r.emit("before_agent_start", { prompt: reply, messageType: "user" });
-		assert.match(text(), /▸ 상태 정리 · thinking/, `${reply} keeps the goal`);
+		assert.match(text(), /▸ 상태 정리 · gpt-9-sol xhigh · thinking/, `${reply} keeps the goal`);
 	}
 	assert.doesNotMatch(text(), /긴 명세/);
 	// A short request is a new goal all the same.
 	for (const request of ["fix the tests", "배포해줘"]) {
 		await r.emit("before_agent_start", { prompt: request, messageType: "user" });
-		assert.match(text(), new RegExp(`▸ ${request} · thinking`));
+		assert.match(text(), new RegExp(`▸ ${request} · gpt-9-sol xhigh · thinking`));
 	}
 	assert.equal(r.messages.length, before, "no HUD event sends a message or a prompt");
 	assert.ok(!r.notes.some((note) => note.startsWith("sent ")));

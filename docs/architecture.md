@@ -153,9 +153,9 @@ that ended in the last five minutes (dim when they went well). Each shows its pr
 model that answered (else the one chosen), its kind and its time; work on other computers
 follows. Rows that find no room are counted (`+3 more`). Above Pi the parts stand side by
 side in fixed shares of the width, beside Pi below each other. The lines above the input
-use the same rows but count the agents (`● agents 2 running`, `✓ 1 done`), and they leave
-out what Pi's footer just below shows (model, effort, context, directory). Who pays for
-Pi's model is shown only when it is not a known plan. Colour stands for state only, and a
+put the goal, Pi's model and what it does on one line and count the agents (`● agents 2
+running`, `✓ 1 done`, `✗ 1 failed`). Who pays for Pi's model is shown only when it is not
+a known plan. Colour stands for state only, and a
 word goes with it: `low` at a tenth left, `used up` at none.
 
 Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
