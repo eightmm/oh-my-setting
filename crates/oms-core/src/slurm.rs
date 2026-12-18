@@ -423,13 +423,22 @@ pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
     Ok((all, odd))
 }
 
-/// The rows of `sacct` as [`history`] reads them, each with what [`Listed`] adds.
+/// The rows of `sacct` as [`history`] reads them, each with what [`Listed`] adds:
+/// only jobs that ended. What waits and runs is the queue's to say; a requeued task
+/// of an array waits in both, and only `squeue` knows the range it belongs to.
 pub fn accounted(text: &str) -> Vec<Listed> {
     let mut all = BTreeMap::new();
     for line in text.lines() {
         let Some(job) = history(line).pop() else {
             continue;
         };
+        let ended = matches!(
+            job.phase(),
+            Phase::Done | Phase::Failed | Phase::Broken | Phase::Cancelled
+        );
+        if !ended {
+            continue;
+        }
         let parts: Vec<_> = line.split(SEPARATOR).collect();
         // `7+1` is a part of a heterogeneous job, `7_1` a task of an array.
         let (task, part) = match parts[0].contains('+') {
@@ -573,6 +582,45 @@ mod tests {
         assert!(long.contains("time limit"), "{long}");
     }
 
+    /// As 23.11 shows an array whose tasks 0 and 1 were requeued: `sacct -X` lists them
+    /// as waiting, without anything given to them, and `squeue` as part of its range.
+    /// Each waiting task is shown once, by the queue.
+    #[test]
+    fn requeued_tasks_of_an_array_wait_in_the_queue_only() {
+        let queue = "147015~0-1,4-6~147015~0~PENDING~gpu~1~0~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1~gres/gpu:6000ada:1~N/A~N/A~0:00~1-00:00:00~1797000000~0:0~acct~JobArrayTaskLimit~/w~/w/slurm-%A_%a.out~sweep~";
+        let (rows, odd) = listed(&queue.replace('~', "\u{1f}")).unwrap();
+        assert_eq!(odd, 0);
+        let row = &rows[0].job;
+        let seen = (
+            row.task.as_deref(),
+            row.gpus,
+            row.gpu_type.as_deref(),
+            row.tasks(),
+        );
+        assert_eq!(seen, (Some("0-1,4-6"), Some(1), Some("6000ada"), 5));
+        assert_eq!(row.reason.as_deref(), Some("JobArrayTaskLimit"));
+        let accounts = [
+            "147015_0~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
+            "147015_1~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
+            "147015_2~RUNNING~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~02:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
+            "147015_3~COMPLETED~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~03:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
+            "147015_[4-6]~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
+            "147016~PREEMPTED~gpu~1~4~cpu=4,gres/gpu=1,gres/gpu:6000ada=1~00:10:00~1-00:00:00~1797000000~0:0~/w~other",
+        ];
+        let ended = accounted(&accounts.join("\n").replace('~', "\u{1f}"));
+        let ended: Vec<_> = ended
+            .iter()
+            .map(|l| (&*l.job.id, l.job.task.as_deref(), l.job.gpu_type.as_deref()))
+            .collect();
+        assert_eq!(
+            ended,
+            [
+                ("147015", Some("3"), Some("6000ada")),
+                ("147016", None, Some("6000ada"))
+            ]
+        );
+    }
+
     /// As 23.11 and 24.11 write the GPUs given to a job; a bare count names no kind.
     #[test]
     fn the_kind_of_gpu_is_kept_where_slurm_names_it() {
@@ -651,13 +699,12 @@ mod tests {
                 ("40", None, Some("0"), Phase::Done),
                 ("40", None, Some("1"), Phase::Failed),
                 ("41", Some("5"), None, Phase::Failed),
-                ("41", Some("6-10"), None, Phase::Waiting),
                 ("42", None, None, Phase::Failed),
             ]
         );
         assert_eq!(all[0].job.gpu_type.as_deref(), Some("a100"));
         let counts: Vec<_> = all.iter().map(|l| l.job.gpus).collect();
-        assert_eq!(counts, [Some(1), Some(0), Some(1), None, Some(0)]);
+        assert_eq!(counts, [Some(1), Some(0), Some(1), Some(0)]);
 
         // As 23.11 prints `sinfo -N`: a node drained, one without GPUs, a partition of two kinds.
         let nodes = [
