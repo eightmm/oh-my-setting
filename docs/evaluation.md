@@ -132,8 +132,8 @@ adds 1,017 characters, 228 tokens. The limit became 3,750, with 3,743 used.
 `oms_goal`'s place in that rule (`oms_goal by "persistent" (work until a check passes)`)
 and `verify` of `oms_agents`, which runs in the OMS sandbox, made it 3,884; shorter
 wording of `oms_agents` and of the `oms_goal` and `oms_handoff` rules brought it back to
-3,810, now the limit (`node tests/context.ts`: 4,162). `oms_goal` itself, 1,258
-characters or about 315 tokens, is declared only while a goal is set.
+3,810, now the limit (`node tests/context.ts`: 4,162). `oms_goal` itself, 1,339
+characters or about 335 tokens, is declared only while a goal is set.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Consent } from "../src/consent.ts";
@@ -662,7 +662,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	writeFileSync(join(r.repo, "a.txt"), "edited while the handoff was queued\n");
 	await r.emit("agent_settled", { aborted: false });
 	// A goal goes along too.
-	await r.tool("oms_goal", { action: "set", objective: "ship it", criteria: ["shipped"] });
+	await r.tool("oms_goal", { action: "set", objective: "ship it", criteria: [{ text: "shipped" }] });
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-2");
 		const sendUserMessage = async (text: string) => {
@@ -686,6 +686,13 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await new Promise((next) => setTimeout(next, 600));
 	assert.equal(r.messages.length, 3, "told once");
 	assert.match(body(await r.tool("oms_goal", { action: "status" })), /^goal: ship it\ncriteria:\n {2}\[ \] 1\. shipped\n[^]*active/);
+	// The brief's turn is not the user's: in it the model does not replace the goal once that has paused.
+	await r.emit("before_agent_start", { prompt: sent.join(), messageType: "user" });
+	await inHub(r, "g");
+	const other = { action: "set", objective: "other", criteria: [{ text: "x" }] };
+	await assert.rejects(r.tool("oms_goal", other), /only when they ask in a new message/);
+	await r.emit("before_agent_start", { prompt: "do the other thing", messageType: "user" });
+	await r.tool("oms_goal", other);
 	await r.tool("oms_goal", { action: "clear" });
 
 	// The new session has another model than the one that was chosen: nothing is sent.
@@ -1060,16 +1067,16 @@ run("a goal the model started goes on after each turn until its check passes", a
 	const check = "echo took $$ ms; grep -q done a.txt";
 	const start = { action: "set", objective: "a.txt says done", check, turns: 4 };
 	// It runs after every turn, so the user approves the command first; where nobody can, it is refused.
-	await assert.rejects(r.tool("oms_goal", start), /needs the user's approval, and no question can be shown here/);
+	await assert.rejects(r.tool("oms_goal", start), /need the user's approval, and no question can be shown here/);
 	const asked: string[] = [];
 	let yes = false;
 	r.ctx.hasUI = true;
 	r.ctx.ui.confirm = async (title: string, text: string) => (asked.push(`${title}\n${text}`), yes);
-	await assert.rejects(r.tool("oms_goal", start), /The user did not approve the check command/);
-	await assert.rejects(r.tool("oms_goal", { ...start, check: "true\u001b[2J" }), /control characters, which cannot be shown as they are/);
+	await assert.rejects(r.tool("oms_goal", start), /The user did not approve the goal's commands/);
+	await assert.rejects(r.tool("oms_goal", { ...start, check: "true\tx" }), /tabs or control characters, which cannot be shown as they are/);
 	yes = true;
 	const started = await userTurn(r, "fix it until a.txt says done", start);
-	assert.deepEqual(asked, Array(2).fill(`Run this command after every turn of the goal?\n${check}`));
+	assert.deepEqual(asked, Array(2).fill(`Run these commands for the goal?\nafter every turn: ${check}`));
 	assert.match(started, /^goal: a\.txt says done\ncheck: echo took \$\$ ms; grep -q done a\.txt exits 0\nactive · turn 0\/4\nOMS checks it when this turn has ended and continues if it is not met\.$/);
 	assert.ok(r.notes.includes("Goal set: a.txt says done · turn 0/4 · active. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it."));
 	await until("the check", () => said().length === 1);
@@ -1143,56 +1150,84 @@ run("a goal the model started goes on after each turn until its check passes", a
 	assert.equal(existsSync(outside), spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status !== 0);
 });
 
-run("a goal with criteria is met only by ticks a command of the session verified, and the model clears it while it runs", async (r) => {
+run("a goal with criteria is met only by runs of the commands the user approved for them, and the model clears it while it runs", async (r) => {
 	r.ctx.hasPendingMessages = () => false;
 	const said = () => r.messages.filter(({ message }) => message.customType === "oms-goal").map(({ message }) => message.content as string);
-	// Without OMS's background bash, as in print mode, no check command can run; without any check there is no goal.
-	await assert.rejects(r.tool("oms_goal", { action: "set", objective: "x", check: "true" }), /A check command needs OMS's background bash/);
+	// Without OMS's background bash, as in print mode, no command of a goal can run; without any check there is no goal.
+	for (const set of [{ check: "true" }, { criteria: [{ text: "y", command: "true" }] }]) {
+		await assert.rejects(r.tool("oms_goal", { action: "set", objective: "x", ...set }), /A goal's commands need OMS's background bash/);
+	}
 	await assert.rejects(r.tool("oms_goal", { action: "set", objective: "better" }), /a goal needs a check: a command, ci, or criteria/);
-	await r.tool("oms_goal", { action: "set", objective: "notes and a review", criteria: ["write the notes", "get a review"] });
-	assert.match(body(await r.tool("oms_goal", { action: "tick", item: 1, evidence: "notes.md" })), /\[~\] 1\. write the notes \(claimed: notes\.md\)\n {2}\[ \] 2\. get a review\n/);
-	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 2 }), /Give item and the evidence/);
-	// An agent's answer is no command that passed; a background command of this session that exited 0 is.
 	const { details } = await r.tool("oms_agents", { action: "review", task: "look" });
-	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 2, evidence: "reviewed", run: details.run.id }), /no command of this session that exited 0/);
 	r.ctx.mode = "rpc";
 	await r.emit("resources_discover", {});
-	const started = body(await r.tool("bash", { command: "touch ../reviewed", background: true }));
-	const id = /Started in the background: (r\w+)/.exec(started)?.[1] ?? "";
-	await until("the command", () => existsSync(join(r.home, "reviewed")));
-	let ticked = "";
-	for (let n = 0; !ticked; n++) {
-		ticked = await r.tool("oms_goal", { action: "tick", item: 2, evidence: "reviewed", run: id, note: "both done" }).then(body, (e: Error) => {
-			if (n > 100) throw e;
-			return new Promise<string>((done) => setTimeout(() => done(""), 50));
-		});
-	}
-	assert.match(ticked, new RegExp(`\\[x\\] 2\\. get a review \\(verified: reviewed \\(run ${id}\\)\\)[^]*\\nprogress: both done\\n`));
-	// What is only claimed meets nothing.
+	// The user approves the commands that verify the criteria.
+	const asked: string[] = [];
+	r.ctx.hasUI = true;
+	r.ctx.ui.confirm = async (title: string, text: string) => (asked.push(`${title}\n${text}`), true);
+	const criteria = [
+		{ text: "write the notes", command: "test -f notes.md" },
+		{ text: "get a review", command: "test -f reviewed" },
+	];
+	await r.tool("oms_goal", { action: "set", objective: "notes and a review", criteria });
+	assert.deepEqual(asked, ['Run these commands for the goal?\nfor "write the notes": test -f notes.md\nfor "get a review": test -f reviewed']);
+	const claimed = body(await r.tool("oms_goal", { action: "tick", item: 1, evidence: "notes.md" }));
+	assert.match(claimed, /\[~\] 1\. write the notes \(run: test -f notes\.md\) \(claimed: notes\.md\)\n {2}\[ \] 2\. get a review \(run: test -f reviewed\)\n/);
+	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 2 }), /Give item and the evidence/);
+	// An agent's answer is no run of the command; a background run of it that exited 0 is.
+	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 2, evidence: "reviewed", run: details.run.id }), /is no run of `test -f reviewed`/);
+	const background = async (command: string) => /Started in the background: (r\w+)/.exec(body(await r.tool("bash", { command, background: true })))?.[1] ?? "";
+	const tick = async (item: number, run: string, note?: string) => {
+		for (let n = 0; ; n++) {
+			const ticked = await r.tool("oms_goal", { action: "tick", item, evidence: "it passed", run, ...(note ? { note } : {}) }).then(body, (e: Error) => {
+				if (n > 100 || !/exited 0/.test(e.message)) throw e;
+			});
+			if (ticked) return ticked;
+			await new Promise((done) => setTimeout(done, 50));
+		}
+	};
+	writeFileSync(join(r.repo, "reviewed"), "");
+	const id = await background("test -f reviewed");
+	assert.match(await tick(2, id, "both done"), new RegExp(`\\[x\\] 2\\. get a review \\(run: test -f reviewed\\) \\(verified: it passed \\(run ${id}\\)\\)[^]*\\nprogress: both done\\n`));
+	// What is only claimed meets nothing; the model is told the command to run.
 	r.ctx.isIdle = () => true;
 	await goalTurn(r, 1);
 	await until("the next turn", () => said().length === 1);
-	assert.match(said()[0] ?? "", /^goal: not met yet; continue toward: notes and a review\. Turn 2 of at most 20\. Criteria not verified: write the notes; tick each with oms_goal and the id of a command that shows it\.$/);
-	await r.tool("oms_goal", { action: "tick", item: 1, evidence: "notes.md exists", run: id });
+	assert.match(said()[0] ?? "", /^goal: not met yet; continue toward: notes and a review\. Turn 2 of at most 20\. Criteria not verified: write the notes \(test -f notes\.md\); run each command in the background and tick it with oms_goal and the run's id\.$/);
+	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 1, evidence: "notes.md exists", run: id }), /is no run of `test -f notes\.md`/);
+	writeFileSync(join(r.repo, "notes.md"), "");
+	await tick(1, await background("test -f notes.md"));
 	await goalTurn(r, 1);
 	await until("the end", () => said().length === 2);
 	assert.equal(said()[1], "goal met: notes and a review. Tell the user what was done and how it was verified.");
-	// At its limit the report names what was only claimed.
-	await r.tool("oms_goal", { action: "set", objective: "more", criteria: ["a"], turns: 1 });
+	// A criterion without a command is only claimed, so such a goal runs to its limit, whose report names the claims.
+	await r.tool("oms_goal", { action: "set", objective: "more", criteria: [{ text: "a" }], turns: 1 });
 	await r.tool("oms_goal", { action: "tick", item: 1, evidence: "done, trust me" });
 	await goalTurn(r, 1);
 	await until("the limit", () => said().length === 3);
 	assert.match(said()[2] ?? "", /^goal stopped after 1 turns, not met\. Only claimed, not verified: a\. Tell the user/);
 	// What has ended is the user's: the model neither clears nor replaces it on its own.
 	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /only the user ends a paused or stopped goal/);
-	await assert.rejects(r.tool("oms_goal", { action: "set", objective: "x", criteria: ["y"] }), /only when they ask in a new message/);
+	await assert.rejects(r.tool("oms_goal", { action: "set", objective: "x", criteria: [{ text: "y" }] }), /only when they ask in a new message/);
 	// The user's new message may.
 	await r.emit("before_agent_start", { prompt: "something else", messageType: "user" });
-	await r.tool("oms_goal", { action: "set", objective: "other", criteria: ["b"] });
+	await r.tool("oms_goal", { action: "set", objective: "other", criteria: [{ text: "b" }] });
 	assert.equal(body(await r.tool("oms_goal", { action: "clear" })), "The goal is cleared.");
 	await goalTurn(r, 1);
 	await new Promise((resolve) => setTimeout(resolve, 200));
 	assert.equal(said().length, 3);
+	// A goal that cannot be read is said so, in a note and in the Agent Hub; the model cannot clear it, the user ends it there.
+	await r.tool("oms_goal", { action: "set", objective: "again", criteria: [{ text: "b" }] });
+	const cache = join(r.home, ".local/state/oms-v2/cache");
+	for (const name of readdirSync(cache).filter((name) => name.startsWith("goal-"))) writeFileSync(join(cache, name), "{");
+	// Pi's own screen reads it at the start.
+	r.ctx.mode = "tui";
+	r.ctx.ui.setWidget = () => {};
+	await r.replace("reload", "session-1");
+	await until("the note", () => r.notes.some((note) => note.startsWith("goal: the goal of this session cannot be read")));
+	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /cannot be read/);
+	await inHub(r, "e", "e");
+	await assert.rejects(r.tool("oms_goal", { action: "status" }), /This session has no goal/);
 });
 
 run("a CI goal reads the checks of the commit here and waits on them without a turn", async (r) => {
@@ -1212,13 +1247,6 @@ run("a CI goal reads the checks of the commit here and waits on them without a t
 	await goalTurn(r, 1);
 	await until("the end", () => r.messages.length === 2);
 	assert.match(r.messages[1]?.message.content, /^goal met: green CI \(CI passed\)\./);
-	// CI verifies a criterion only for a commit first seen on GitHub after the goal was set.
-	await new Promise((resolve) => setTimeout(resolve, 1100));
-	await r.tool("oms_goal", { action: "set", objective: "docs", criteria: ["the docs build"] });
-	const byCI = { action: "tick", item: 1, evidence: "the docs job", run: "ci" };
-	await assert.rejects(r.tool("oms_goal", byCI), /CI does not verify it: this commit was on GitHub before the goal was set; nothing was ticked/);
-	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "docs", "--allow-empty"], { cwd: r.repo });
-	assert.match(body(await r.tool("oms_goal", byCI)), /\[x\] 1\. the docs build \(verified: the docs job \(CI passed on \w+\)\)/);
 });
 
 /** One turn as Pi reports it: the prompt, each tool call before it runs, the end. */

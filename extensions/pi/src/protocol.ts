@@ -118,7 +118,7 @@ export interface Goal {
 	objective: string;
 	check: string | null;
 	ci: boolean;
-	items: { text: string; done: boolean; evidence: string | null; verified: boolean }[];
+	items: { text: string; command: string | null; done: boolean; evidence: string | null; verified: boolean }[];
 	stop_when: string | null;
 	cwd: string;
 	state: "active" | "paused" | "met" | "stopped";
@@ -145,13 +145,14 @@ export type GoalOp =
 			objective: string;
 			check?: string;
 			ci?: boolean;
-			criteria?: string[];
+			/** A criterion with a command is verified by a run of it; without one it can only be claimed. */
+			criteria?: { text: string; command?: string }[];
 			stop_when?: string;
 			turns?: number;
 			tokens?: number;
 			hours?: number;
 			workers?: number;
-			/** The user approved `check`. */
+			/** The user approved `check` and the commands of the criteria. */
 			approved?: boolean;
 			/** The user asked in this turn, so a paused or stopped goal may be replaced. */
 			replace?: boolean;

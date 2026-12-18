@@ -122,7 +122,8 @@ test("in the real Pi a goal the model starts goes on by itself until a command v
 	const tick = (item: number, run: string): Call => goal({ action: "tick", item, evidence: `part ${item} done`, run });
 	const turns: Record<number, Call[]> = {
 		1: [["tool_search", { query: "persistent" }]],
-		2: [goal({ action: "set", objective: "two parts", criteria: ["part one", "part two"] })],
+		// One run verifies both, which share the command.
+		2: [goal({ action: "set", objective: "two parts", criteria: [{ text: "part one", command: "true" }, { text: "part two", command: "true" }] })],
 		4: [["bash", { command: "true", background: true }]],
 	};
 	const { requests, close } = await model(r.home, (turn, request) => {
@@ -133,13 +134,18 @@ test("in the real Pi a goal the model starts goes on by itself until a command v
 	const session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
 	try {
 		session.send({ id: "1", type: "prompt", message: "do both parts, keep going until they are done" });
+		// The user approves the commands that verify the criteria.
+		await session.until(/"method":"confirm"[^\n]*\n/);
+		const dialog = session.seen.out.split("\n").find((l) => l.includes('"method":"confirm"')) as string;
+		assert.match(dialog, /Run these commands for the goal\?[^\n]*for \\"part one\\": true\\nfor \\"part two\\": true/);
+		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, confirmed: true });
 		await until("the end of the goal", () => requests.some((request) => JSON.stringify(request.messages.at(-1)).includes("goal met")));
 		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
 		const last = (request: Request) => JSON.stringify(request.messages.at(-1));
 		// The goal is declared as long as it runs, and goes on with a message of its own.
-		assert.match(last(requests[3] as Request), /goal: not met yet; continue toward: two parts\. Turn 2 of at most 20\. Criteria not verified: part one; part two/);
+		assert.match(last(requests[3] as Request), /goal: not met yet; continue toward: two parts\. Turn 2 of at most 20\. Criteria not verified: part one \(true\); part two \(true\)/);
 		assert.ok(names(requests[3] as Request).includes("oms_goal"));
-		assert.match(JSON.stringify(requests[6]?.messages), /\[x\] 2\. part two \(verified: part 2 done \(run r\w+\)\)/);
+		assert.match(JSON.stringify(requests[6]?.messages), /\[x\] 2\. part two \(run: true\) \(verified: part 2 done \(run r\w+\)\)/);
 		assert.match(last(requests[6] as Request), /goal met: two parts\. Tell the user what was done/);
 		await new Promise((resolve) => setTimeout(resolve, 500));
 		assert.equal(requests.length, 7, "nothing goes on after it was met");

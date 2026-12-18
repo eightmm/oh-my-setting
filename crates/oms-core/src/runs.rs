@@ -293,10 +293,26 @@ impl Manager {
         if at - crate::now() > PARK_LIMIT {
             return None;
         }
+        #[derive(serde::Deserialize)]
+        struct Kept {
+            request: RunRequest,
+            since: i64,
+            parks: u32,
+        }
         let text = std::fs::read_to_string(self.store.dir(id).join("request.json")).ok()?;
-        let mut req: RunRequest = serde_json::from_str(&text).ok()?;
-        (req.paid, req.standing) = (None, None);
-        Some(self.start(req).await.ok()?.run.id)
+        let Kept {
+            mut request,
+            since,
+            parks,
+        } = serde_json::from_str(&text).ok()?;
+        (request.paid, request.standing) = (None, None);
+        Some(
+            self.launch(request, Some((since, parks)))
+                .await
+                .ok()?
+                .run
+                .id,
+        )
     }
 
     /// Every login by its id, the CLIs' own ones first.
@@ -632,10 +648,9 @@ impl Manager {
             return Ok(false);
         }
         *times += 1;
-        // A core that ends meanwhile starts it again from this.
-        if let Ok(text) = serde_json::to_string(req) {
-            let _ = self.store.put(id, "request.json", &text);
-        }
+        // A core that ends meanwhile starts it again from this, with the waits so far.
+        let kept = serde_json::json!({"request": req, "since": since, "parks": times});
+        let _ = self.store.put(id, "request.json", &kept.to_string());
         let activity = "waiting for reset".to_string();
         let parked = self.update(id, |run| {
             run.enter(RunStatus::Waiting);
@@ -701,7 +716,16 @@ impl Manager {
         Ok(id)
     }
 
-    pub async fn start(self: &Arc<Self>, mut req: RunRequest) -> Result<Started> {
+    pub async fn start(self: &Arc<Self>, req: RunRequest) -> Result<Started> {
+        self.launch(req, None).await
+    }
+
+    /// `parked`: since when, and how often, it waited for a reset before a restart.
+    async fn launch(
+        self: &Arc<Self>,
+        mut req: RunRequest,
+        parked: Option<(i64, u32)>,
+    ) -> Result<Started> {
         if self.depth >= self.cfg.limits.max_nested_depth {
             return Err(Failure::new(
                 FailureKind::LimitReached,
@@ -788,7 +812,11 @@ impl Manager {
         // Only plans that are used up keep it from starting: then it waits in the queue
         // for their reset, as a queued run would. A refusal that offers to pay is told.
         if let Err(mut e) = self.route(&req).await
-            && (e.paid.is_some() || self.resumes(&req, &mut e, crate::now()).await.is_none())
+            && (e.paid.is_some()
+                || self
+                    .resumes(&req, &mut e, parked.map_or_else(crate::now, |p| p.0))
+                    .await
+                    .is_none())
         {
             return Err(e);
         }
@@ -840,7 +868,7 @@ impl Manager {
         // The run it waits for can still end on another provider.
         let req = if after.is_some() { asked } else { req };
         tokio::spawn(async move {
-            let run = me.drive(&id, req, resume, after, cancelled).await;
+            let run = me.drive(&id, req, resume, after, cancelled, parked).await;
             {
                 use FailureKind::*;
                 let mut repeats = lock(&me.repeats);
@@ -997,6 +1025,7 @@ impl Manager {
         mut resume: Option<String>,
         after: Option<watch::Receiver<bool>>,
         mut cancelled: watch::Receiver<bool>,
+        mut parked: Option<(i64, u32)>,
     ) -> RunRecord {
         let snapshot = || {
             self.update(id, |_| {})
@@ -1032,7 +1061,6 @@ impl Manager {
             });
         }
         // Once more after a wait for a used-up plan to reset.
-        let mut parked = None;
         'admit: loop {
             let permit = tokio::select! {
                 permit = self.slots.acquire() => permit,

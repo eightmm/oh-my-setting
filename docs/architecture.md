@@ -98,9 +98,10 @@ account that wants a login is a refusal the user can mend, so it fails at once, 
 does any other refusal, or one that offers to pay. A reset that is past, or less than
 5 s away, did not help and is not waited for; a run waits at most 3 times. After the
 wait only the plans that refused are read again. The request of a waiting run is kept
-in its directory: a core that ends meanwhile leaves the run `interrupted`, and the next
-one starts it anew as a run of its own (its route says which), without the consent to
-pay, if the reset is still within 24 h.
+in its directory, with its waits so far: a core that ends meanwhile leaves the run
+`interrupted`, and the next one starts it anew as a run of its own (its route says
+which), without the consent to pay, if the reset is still within 24 h; the 3 waits
+count across these restarts.
 
 A write run may carry `verify` (`agent.run`, `oms-v2 run --verify`, `oms_agents`), a
 command to check its copy with once the worker has succeeded and its patch is taken. It
@@ -319,23 +320,31 @@ reset its limits), unless the user began this turn: a new message of theirs allo
 one such `set`. A check command runs after every turn outside the guards of a tool
 call, in the OMS sandbox around its repository where that can be made and else with the
 session's environment, so once the core would take the goal `set` shows
-the command, exactly as it runs, to the user, and the core takes it only as approved; a
-command with tabs or control characters, or one where no question can be shown, as in
-print mode, is refused, and CI or criteria are left. The core keeps
-one goal per Pi session (`goal.update`), so it survives
-`/reload`, and a handoff moves it to the new session. It holds the objective, the
+the command, and the command of each criterion, exactly as they run, to the user in one
+question, and the core takes them only as approved and only as given (a command that
+trimming or redaction would change is refused); a command with tabs, or one where no
+question can be shown, as in print mode, is refused, and CI or criteria without
+commands are left. The core keeps one goal per Pi session (`goal.update`), so it
+survives `/reload`, and a handoff moves an active goal to the new session; a paused or
+stopped one stays, for the user to resume or end, and the handoff's brief does not
+count as the user's message. It holds the objective, the
 check (a command, or CI) or criteria, one of which it needs, when to give up, the
 limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
 `agent.run` enforces for the session), the last 10 check results and the model's
 progress.
-A criterion ticked with a command of the same session (a background `bash`) that
-exited 0 after the start, or with `ci` while the checks pass of a commit OMS first saw
-on GitHub after the start, is `verified`;
-a tick that names a command still running waits for it. Agents' answers and words
-alone count as claimed. Criteria alone meet the goal only when all are verified; one
+A criterion is `{text, command}`, the command optional. A tick is `verified` by a run
+of exactly that command, started by the same session (a background `bash`) where the
+goal works, since the second the goal was set, that exited 0; one run verifies every
+criterion of the same command, and a tick that names a run still going waits for it.
+Agents' answers, other commands and words alone count as claimed, and a criterion
+without a command can only be claimed, so criteria without commands never meet a
+goal by themselves. Criteria alone meet the goal only when all are verified; one
 that is only claimed keeps it going to its limit, and the last message names it. With
-a check, only the check meets the goal. A goal file that cannot be read is an error,
-not no goal, and `set` refuses over it; the user can still clear it. Goal files left
+a check, only the check meets the goal. Only an active goal takes ticks. These rules
+stop an overeager model, not a hostile one that can write to the state folder. A goal
+file that cannot be read is an error, not no goal: `set` and the model's clear refuse
+over it, the session says so at its start and in the Agent Hub, where `e e` clears it.
+Goal files left
 untouched for 30 days are removed when a goal is set. Changes to goals are made one at
 a time, so a pause in the Agent Hub is not lost to a turn's settling, and a handoff
 does not move a goal over one the new session has.
@@ -343,7 +352,7 @@ does not move a goal over one the new session has.
 `oms_goal` is on demand: `tool_search` finds it by "persistent" ("goal" would load
 `oms_handoff` too, whose brief has a goal), and while a goal is
 set or paused OMS declares it itself, so that every continuation can tick and report.
-Loaded it adds about 315 tokens to a request, also where Pi has no `tool_search` and it is declared from the start. Its check command runs only where OMS's background `bash` does.
+Loaded it adds about 335 tokens to a request, also where Pi has no `tool_search` and it is declared from the start. Its check command runs only where OMS's background `bash` does.
 
 When a turn has settled, and nothing is queued, no background work of the
 session is out and no handoff waits, the extension checks the goal: it runs the
@@ -356,12 +365,13 @@ rules in `goal.rs`: count the turn and its tokens; met; 3 continuations in a row
 without a tool call; the same failed check (its result and the end of its output,
 numbers aside) 6 times in a row; the turn, token or time limit. The extension goes on with a message
 the user sees (`goal: not met yet (cargo test: exit 1); continue toward: …`), which
-names the criteria not verified and warns of a coming stop. When the goal ends the
+names the criteria not verified, each with its command, and warns of a coming stop. When the goal ends the
 model is asked once to report. A turn that ended in an error pauses the goal; for a
 usage or rate limit until Pi's "try again in" time, or else the reset of the one OMS
 account whose vendor matches Pi's model, if there is one, its reset is ahead and within
 24 h; never sooner than a minute, and longer for each limit in a row (1, 5, 15, 60
-minutes). An error of billing or credit that does not say when to try again ends the
+minutes). An error of billing or quota (`insufficient_quota`, "payment required") that
+does not say when to try again ends the
 goal with that error, since waiting does not mend it. That turn counts, so a plan
 that never resets as said cannot wake the goal forever; Pi's own retry that worked
 does not pause it. A timer resumes it while the session is open; a session that starts

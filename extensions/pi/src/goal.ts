@@ -25,7 +25,7 @@ export interface GoalHost {
 /** What Pi's model says when a limit that resets, not the request, is the trouble. */
 const LIMIT = /usage limit|rate.?limit|too many requests|(?<![0-9])429(?![0-9])/i;
 /** A plan or bill that waiting does not mend. */
-const HARD = /insufficient_quota|billing|credit|exceeded your current quota|payment/i;
+const HARD = /insufficient_quota|billing|exceeded your current quota|payment required/i;
 const AGAIN = /try again in ~?(\d+) ?min/i;
 const NAME = "oms_goal";
 const ACTIONS = ["set", "update", "tick", "clear", "status"] as const;
@@ -44,7 +44,7 @@ export function report(goal: Goal): string {
 	const items = goal.items.map((item, at) => {
 		const mark = item.done ? (item.verified ? "[x]" : "[~]") : "[ ]";
 		const by = item.evidence ? ` (${item.verified ? "verified" : "claimed"}: ${item.evidence})` : "";
-		return `  ${mark} ${at + 1}. ${item.text}${by}`;
+		return `  ${mark} ${at + 1}. ${item.text}${item.command ? ` (run: ${item.command})` : ""}${by}`;
 	});
 	const limits = [
 		`turn ${goal.turns}/${goal.max_turns}`,
@@ -88,6 +88,10 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	let job: string | undefined;
 	/** The user began this turn, so the model may set a goal over a paused or stopped one. */
 	let unlocked = false;
+	/** The next turn is a handoff's brief, which only seems to be the user's. */
+	let handed = false;
+	/** Why the goal of this session cannot be read: the Agent Hub shows it, and ends it. */
+	let unreadable: string | undefined;
 
 	const session = () => context?.sessionManager.getSessionId() ?? "";
 	/** Where `tool_search` finds it, it is declared only while a goal runs: its schema costs every request. */
@@ -111,10 +115,11 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	const say = (content: string, turn: boolean) =>
 		pi.sendMessage({ customType: "oms-goal", content: format.clean(content), display: true, details: { goal } }, { triggerTurn: turn });
 	const toward = (g: Goal) => {
-		const left = g.items.filter((item) => !item.verified).map((item) => item.text);
+		// One without a command can only be claimed.
+		const left = g.items.filter((item) => item.command && !item.verified).map((item) => `${item.text} (${item.command})`);
 		const parts = [
 			`continue toward: ${g.objective}. Turn ${g.turns + 1} of at most ${g.max_turns}.`,
-			left.length ? `Criteria not verified: ${left.join("; ")}; tick each with oms_goal and the id of a command that shows it.` : "",
+			left.length ? `Criteria not verified: ${left.join("; ")}; run each command in the background and tick it with oms_goal and the run's id.` : "",
 			g.stop_when ? `If ${g.stop_when}: tell the user what was done and what is left, and clear it with oms_goal.` : "",
 			g.idle > 0 ? `${g.idle} continuation${g.idle > 1 ? "s" : ""} in a row called no tool; at 3 the goal stops.` : "",
 			g.same > 0 ? `The check failed the same way ${g.same + 1} times in a row: try another approach; at 6 the goal stops.` : "",
@@ -231,7 +236,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		turnTools = turnTokens = 0;
 		failure = undefined;
 		continued = event.messageType === "custom" && event.message.customType === "oms-goal";
-		unlocked = event.messageType === "user";
+		unlocked = event.messageType === "user" && !handed;
+		handed = false;
 		if (note === "waiting for CI") {
 			clearTimeout(timer);
 			note = undefined;
@@ -253,13 +259,13 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		description:
 			"A persistent goal: OMS keeps you working on it across turns, checking it after each, until it is met or a limit stops it. " +
 			'Set one only when the user asks for many-turn work with a checkable end ("fix until the tests pass", "go on after the usage limit resets"), ' +
-			"never for an ordinary request. Met needs a passing check, or each criterion ticked with run: a background bash command that exited 0, or ci; else it is only claimed. " +
+			"never for an ordinary request. Met needs a passing check, or each criterion ticked with run: a background bash run of its command that exited 0; else it is only claimed. " +
 			"update: progress, or go on after its plan has reset. clear: when the user drops it. The user pauses or ends it in the Agent Hub.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof ACTIONS)[number]>({ type: "string", enum: ACTIONS }),
 			objective: Type.Optional(Type.String()),
 			check: Type.Optional(Type.String({ description: "Command that exits 0 when done, or ci" })),
-			criteria: Type.Optional(Type.Array(Type.String(), { description: "Else: parts to tick" })),
+			criteria: Type.Optional(Type.Array(Type.Object({ text: Type.String(), command: Type.Optional(Type.String()) }), { description: "Else: parts to tick" })),
 			stop_when: Type.Optional(Type.String()),
 			turns: Type.Optional(Type.Number()),
 			hours: Type.Optional(Type.Number()),
@@ -267,7 +273,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			workers: Type.Optional(Type.Number()),
 			item: Type.Optional(Type.Number()),
 			evidence: Type.Optional(Type.String()),
-			run: Type.Optional(Type.String({ description: "Id of a command that proves it, or ci" })),
+			run: Type.Optional(Type.String({ description: "Id of a run of its command" })),
 			note: Type.Optional(Type.String({ description: "Progress" })),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
@@ -278,10 +284,12 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 				// It runs after every turn as a background command would, so only where those run.
 				const bash = pi.getAllTools().find((tool) => tool.name === "bash");
 				const background = (bash?.parameters as { properties?: Record<string, unknown> } | undefined)?.properties?.background;
-				if (check && check.trim().toLowerCase() !== "ci" && !(background && pi.getActiveTools().includes("bash"))) {
-					throw new Error("A check command needs OMS's background bash, which is off here (another extension provides bash, or bash = false); give criteria, or check ci.");
-				}
 				const ci = check?.trim().toLowerCase() === "ci";
+				// The user approves each command as it will run.
+				const commands = [...(check && !ci ? [`after every turn: ${check}`] : []), ...(criteria ?? []).flatMap((c) => (c.command ? [`for "${c.text}": ${c.command}`] : []))];
+				if (commands.length && !(background && pi.getActiveTools().includes("bash"))) {
+					throw new Error("A goal's commands need OMS's background bash, which is off here (another extension provides bash, or bash = false); check ci, or give criteria without commands.");
+				}
 				const checked = ci ? { ci: true } : check ? { check } : {};
 				const limits = { ...(turns ? { turns } : {}), ...(hours ? { hours } : {}), ...(tokens ? { tokens } : {}), ...(workers ? { workers } : {}) };
 				const asked = { ...(criteria?.length ? { criteria } : {}), ...(stop_when ? { stop_when } : {}), ...(unlocked ? { replace: true } : {}) };
@@ -289,12 +297,13 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 				// The core says first whether it would take this goal; a check command then waits for the user,
 				// since it runs after every turn outside the guards of a tool call.
 				const { goal: g } = await start(false).catch(async (error: Error) => {
-					if (!check || ci || !/once the user approved it/.test(error.message)) throw error;
-					const nobody = "nothing was set; give criteria, or check ci";
-					if (!ctx.hasUI) throw new Error(`A check command needs the user's approval, and no question can be shown here: ${nobody}.`);
-					if (format.clean(check) !== check) throw new Error(`The check command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
-					if (!(await ctx.ui.confirm("Run this command after every turn of the goal?", check, { signal }))) {
-						throw new Error(`The user did not approve the check command: ${nobody}. Do not ask for it again on your own.`);
+					if (!commands.length || !/once the user approved it/.test(error.message)) throw error;
+					const nobody = "nothing was set; check ci, or give criteria without commands";
+					if (!ctx.hasUI) throw new Error(`A goal's commands need the user's approval, and no question can be shown here: ${nobody}.`);
+					const shown = commands.join("\n");
+					if (format.clean(shown) !== shown) throw new Error(`A command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
+					if (!(await ctx.ui.confirm("Run these commands for the goal?", shown, { signal }))) {
+						throw new Error(`The user did not approve the goal's commands: ${nobody}. Do not ask for them again on your own.`);
 					}
 					return start(true);
 				});
@@ -310,7 +319,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			} else if (action === "tick") {
 				if (item === undefined || !evidence) throw new Error("Give item and the evidence: what shows that it is done.");
 				// A command that still runs is waited for; Escape ends the wait.
-				if (run && run !== "ci") {
+				if (run) {
 					signal?.throwIfAborted();
 					const ended = core.call("agent.wait", { id: run }).catch(() => undefined);
 					await new Promise<void>((done, fail) => {
@@ -339,7 +348,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	return {
 		tool,
 		declare,
-		line: (): string | undefined => goal && describe(goal, note),
+		line: (): string | undefined => (goal ? describe(goal, note) : unreadable),
 
 		/** For the Agent Hub: pause or resume, and stop. */
 		async toggle(): Promise<void> {
@@ -353,20 +362,31 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		async stop(): Promise<void> {
 			halt();
 			if (goal) await update({ op: "stop", reason: "stopped in the Agent Hub" });
+			else if (unreadable) {
+				await update({ op: "clear" });
+				unreadable = undefined;
+				host.changed();
+			}
 			arm();
 		},
 
 		/** Loads this session's goal, taking it over from the session a handoff came from. */
 		async arrive(ctx: ExtensionContext, from: string | undefined): Promise<void> {
 			context = ctx;
+			handed = from !== undefined;
 			declare();
 			// Loading starts no core; in Pi's own screen it runs already.
 			if (ctx.mode !== "tui" && !core.started && !from) return;
 			try {
+				// A paused or stopped goal stays where it is, the user's to resume or end.
 				if (from) await core.call("goal.update", { session: from, op: "move", to: session() }).catch(() => undefined);
 				show((await core.call("goal.get", { session: session() })).goal);
-			} catch {
-				return;
+			} catch (error) {
+				const why = (error as Error).message;
+				if (!/cannot be read/.test(why)) return;
+				unreadable = format.clean(why).replace(/\s+/g, " ").slice(0, 200);
+				host.changed();
+				return ctx.ui.notify(`goal: ${unreadable}. End it in the Agent Hub (/oms) to start again.`, "warning");
 			}
 			if (goal?.state === "paused" && goal.until && goal.until * 1000 <= Date.now()) {
 				ctx.ui.notify("The plan behind the paused goal has reset; ask to resume it, or resume it in the Agent Hub (/oms).", "info");

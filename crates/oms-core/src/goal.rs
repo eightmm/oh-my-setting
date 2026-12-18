@@ -2,17 +2,18 @@
 //! main model starts one when the user asks for such work; the core keeps it, so
 //! that it outlives /reload and moves with a handoff, and holds it to fixed rules.
 //! It is met by the caller's check (a command's exit code, the commit's CI) or by
-//! criteria the model ticks, each backed by a command of the session or by CI that
-//! passed; a criterion it only claims does not count.
+//! criteria the model ticks, each verified by a run of the very command the user
+//! approved for it; a criterion it only claims does not count. These rules stop an
+//! overeager model, not one that can write to the state folder.
 use crate::{
-    billing, github,
+    billing,
     provider::{self, ModelInfo},
     runs::{Manager, PARK_LIMIT},
     scrub,
     types::{Action, Failure, Result, RunStatus},
 };
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Mutex, time::Duration};
+use std::{sync::Mutex, time::Duration};
 
 /// Turns when none are named, and the most a goal gets.
 pub const TURNS: u32 = 20;
@@ -42,10 +43,12 @@ pub enum State {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Item {
     pub text: String,
+    /// The command whose run verifies it; without one it can only be claimed.
+    pub command: Option<String>,
     pub done: bool,
     pub evidence: Option<String>,
-    /// The evidence is a command of the session that exited 0 after the start, or
-    /// passed CI; otherwise it is only claimed.
+    /// The evidence is a run of `command` in the session, begun after the goal was
+    /// set, that exited 0; otherwise it is only claimed.
     pub verified: bool,
 }
 
@@ -97,6 +100,13 @@ pub struct Goal {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Criterion {
+    pub text: String,
+    pub command: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Op {
     Start {
@@ -106,13 +116,14 @@ pub enum Op {
         #[serde(default)]
         ci: bool,
         #[serde(default)]
-        criteria: Vec<String>,
+        criteria: Vec<Criterion>,
         stop_when: Option<String>,
         turns: Option<u32>,
         tokens: Option<u64>,
         hours: Option<f64>,
         workers: Option<u32>,
-        /// The user approved `check`, which runs after every turn.
+        /// The user approved `check`, which runs after every turn, and the commands of
+        /// the criteria.
         #[serde(default)]
         approved: bool,
         /// The user asked in a new message, so a paused or stopped goal may go.
@@ -144,7 +155,7 @@ pub enum Op {
     /// A handoff: the goal goes on in the session `to`.
     Move { to: String },
     /// Progress in the model's words, and or a criterion, counted from 1, ticked
-    /// with evidence; `run` (a command's id, or `ci`) is evidence that is checked.
+    /// with evidence; `run`, the id of a run of its command, verifies it.
     Update {
         progress: Option<String>,
         item: Option<usize>,
@@ -241,46 +252,21 @@ fn text(what: &str, value: &str) -> Result<String> {
 }
 
 pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
-    // CI is read before the lock, which no wait may hold.
-    let ci = match &request.op {
-        Op::Update { run: Some(run), .. } if run == "ci" => {
-            Some(ci_passed(manager, &request.session).await)
-        }
-        _ => None,
-    };
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    apply(manager, request, ci)
+    apply(manager, request)
 }
 
-/// Whether the checks of the commit checked out where the goal works passed, for a
-/// commit OMS first saw on GitHub after the goal was set: an older one shows nothing
-/// of the work toward it.
-async fn ci_passed(manager: &Manager, session: &str) -> std::result::Result<String, String> {
-    let goal = get(manager, session)
-        .ok()
-        .flatten()
-        .ok_or("this session has no goal")?;
-    let here = github::here(Path::new(&goal.cwd)).await.ok().flatten();
-    let here = here.ok_or("no GitHub repository here")?;
-    let reading = github::status(&manager.store, &here, true)
-        .await
-        .map_err(|e| e.to_string())?;
-    let hosted = reading.value.ok_or("GitHub could not be read")?;
-    match (hosted.pushed_at, hosted.checks.state) {
-        (Some(at), _) if at < goal.started_at => {
-            Err("this commit was on GitHub before the goal was set".into())
-        }
-        (Some(_), github::CheckState::Passed) => Ok(hosted.commit.chars().take(12).collect()),
-        (None, _) => Err("this commit is not on GitHub yet".into()),
-        (_, state) => Err(format!("CI of this commit is {state:?}").to_lowercase()),
+/// A command as the user approved it: the core stores and runs it unchanged.
+fn exact(what: &str, value: &str) -> Result<String> {
+    if text(what, value)? != value {
+        return Err(Failure::invalid(format!(
+            "{what} must be given exactly as it runs, without spaces around it or secrets in it"
+        )));
     }
+    Ok(value.into())
 }
 
-fn apply(
-    manager: &Manager,
-    request: Request,
-    ci: Option<std::result::Result<String, String>>,
-) -> Result<(Option<Goal>, Next)> {
+fn apply(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
     let session = request.session.as_str();
     let found = get(manager, session);
     let none = || Failure::invalid("this session has no goal");
@@ -314,21 +300,25 @@ fn apply(
                 }
                 _ => {}
             }
-            let check = check.map(|c| text("check", &c)).transpose()?;
+            let check = check.map(|c| exact("check", &c)).transpose()?;
             if check.is_some() && ci {
                 return Err(Failure::invalid("give a check command or ci, not both"));
             }
-            let items = criteria.iter().take(20).map(|c| text("a criterion", c));
-            let items = items
-                .map(|t| {
-                    t.map(|text| Item {
-                        text,
-                        done: false,
-                        evidence: None,
-                        verified: false,
-                    })
+            let items = criteria.iter().take(20).map(|c| {
+                Ok(Item {
+                    text: text("a criterion", &c.text)?,
+                    command: c
+                        .command
+                        .as_deref()
+                        .map(|c| exact("a criterion's command", c))
+                        .transpose()?,
+                    done: false,
+                    evidence: None,
+                    verified: false,
                 })
-                .collect::<Result<Vec<_>>>()?;
+            });
+            let items = items.collect::<Result<Vec<_>>>()?;
+            let commands = check.is_some() || items.iter().any(|i| i.command.is_some());
             if check.is_none() && !ci && items.is_empty() {
                 return Err(Failure::invalid(
                     "a goal needs a check: a command, ci, or criteria to tick with evidence",
@@ -340,9 +330,14 @@ fn apply(
                 None => None,
             };
             let objective = text("objective", &objective)?;
+            // Runs record where they ran as such; a tick compares with it.
+            let cwd = std::fs::canonicalize(&cwd)
+                .map_err(|e| Failure::invalid(format!("{cwd}: {e}")))?
+                .display()
+                .to_string();
             let stop_when = stop_when.map(|s| text("stop_when", &s)).transpose()?;
             // Last, so that a goal the user approved is not refused for another reason.
-            if check.is_some() && !approved {
+            if commands && !approved {
                 return Err(Failure::invalid(
                     "a check command runs only once the user approved it",
                 ));
@@ -448,8 +443,12 @@ fn apply(
             Some(goal)
         }
         Op::Clear { model } => {
-            // The user can clear even a file that cannot be read.
-            let state = found.ok().flatten().map(|g| g.state);
+            // The user can clear even a file that cannot be read; the model cannot.
+            let state = match found {
+                Ok(goal) => goal.map(|g| g.state),
+                Err(e) if model => return Err(e),
+                Err(_) => None,
+            };
             if model && matches!(state, Some(State::Paused | State::Stopped)) {
                 return Err(Failure::invalid(
                     "only the user ends a paused or stopped goal, in the Agent Hub (/oms)",
@@ -459,6 +458,11 @@ fn apply(
         }
         Op::Move { to } => {
             let goal = found?.ok_or_else(none)?;
+            if matches!(goal.state, State::Paused | State::Stopped) {
+                return Err(Failure::invalid(
+                    "a paused or stopped goal stays until the user resumes or ends it",
+                ));
+            }
             if get(manager, &to)?.is_some() {
                 return Err(Failure::invalid(format!("session {to} has a goal already")));
             }
@@ -477,7 +481,10 @@ fn apply(
                 goal.progress = Some(text("progress", &progress)?);
             }
             if let Some(item) = item {
-                tick(manager, session, &mut goal, item, evidence, run, ci)?;
+                if goal.state != State::Active {
+                    return Err(Failure::invalid("only an active goal takes ticks"));
+                }
+                tick(manager, session, &mut goal, item, evidence, run)?;
             }
             Some(goal)
         }
@@ -518,8 +525,9 @@ fn apply(
     Ok((goal, next))
 }
 
-/// Ticks a criterion. Only a command of this session that exited 0 after the start
-/// (`run`), or CI that passed (`run` is `ci`), verifies it; words alone claim it.
+/// Ticks a criterion. Only a run (`run`) of this session of the command the user
+/// approved for it, where the goal works, begun after the goal was set, that exited 0
+/// verifies it; one run verifies every criterion of that command. Words alone claim it.
 fn tick(
     manager: &Manager,
     session: &str,
@@ -527,10 +535,8 @@ fn tick(
     item: usize,
     evidence: Option<String>,
     run: Option<String>,
-    ci: Option<std::result::Result<String, String>>,
 ) -> Result<()> {
-    let count = goal.items.len();
-    let started = goal.started_at;
+    let (count, started, goal_cwd) = (goal.items.len(), goal.started_at, goal.cwd.clone());
     let Some(entry) = item.checked_sub(1).and_then(|at| goal.items.get_mut(at)) else {
         return Err(Failure::invalid(match count {
             0 => "this goal has no criteria; its check decides".to_string(),
@@ -538,29 +544,27 @@ fn tick(
         }));
     };
     let mut evidence = text("evidence", evidence.as_deref().unwrap_or_default())?;
-    match (run.as_deref(), ci) {
-        (None, _) => {}
-        (Some(_), Some(passed)) => {
-            let commit = passed.map_err(|why| {
-                Failure::invalid(format!("CI does not verify it: {why}; nothing was ticked"))
-            })?;
-            evidence = format!("{evidence} (CI passed on {commit})");
+    if let Some(id) = run.as_deref() {
+        let Some(command) = &entry.command else {
+            return Err(Failure::invalid(
+                "this criterion has no command to verify it; tick it without run, as claimed",
+            ));
+        };
+        let r = manager.get(id)?;
+        let good = r.action == Action::Job
+            && r.task == *command
+            && r.cwd == goal_cwd
+            && r.session.as_deref() == Some(session)
+            && r.created_at >= started
+            && r.status == RunStatus::Succeeded
+            && r.exit_code == Some(0);
+        if !good {
+            return Err(Failure::invalid(format!(
+                "run {id} is no run of `{command}` where the goal works, in this session, \
+                 begun after the goal was set, that exited 0; nothing was ticked"
+            )));
         }
-        (Some(id), None) => {
-            let r = manager.get(id)?;
-            let good = r.action == Action::Job
-                && r.session.as_deref() == Some(session)
-                && r.status == RunStatus::Succeeded
-                && r.exit_code == Some(0)
-                && r.finished_at.is_some_and(|at| at >= started);
-            if !good {
-                return Err(Failure::invalid(format!(
-                    "run {id} is no command of this session that exited 0 after the goal was set; \
-                     nothing was ticked"
-                )));
-            }
-            evidence = format!("{evidence} (run {id})");
-        }
+        evidence = format!("{evidence} (run {id})");
     }
     (entry.done, entry.evidence, entry.verified) = (true, Some(evidence), run.is_some());
     Ok(())
@@ -628,6 +632,7 @@ mod tests {
     fn goal(items: usize) -> Goal {
         let item = |n| Item {
             text: format!("part {n}"),
+            command: None,
             done: false,
             evidence: None,
             verified: false,

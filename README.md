@@ -99,7 +99,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
 "- "Fix it until the tests pass", "keep at it until CI is green": Pi sets itself a goal, tells you, shows it in the HUD and works on it
   turn after turn. It needs something to check it by. After each turn OMS
   checks it, by a command's exit code (you approve the command first), the checks of
-  your commit on GitHub, or criteria each backed by a command that passed, and goes on
+  your commit on GitHub, or criteria each verified by a run of the command you approved
+  for it, and goes on
   with a message you see. A criterion the model only claims does not count as done. It stops at its limits (20 turns unless you say otherwise, at most 50; a
   time, tokens, how many agents at once), after 3 turns without a tool call, or when the
   check keeps failing the same way, and then says what is left. Escape pauses it; `g`

@@ -155,8 +155,19 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let vague = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "better"});
     let refused = c.call("goal.update", vague).unwrap_err();
     assert!(message(refused).contains("a goal needs a check"));
-    let criteria = json!(["port it", "tests pass"]);
-    let start = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "port it", "criteria": criteria, "turns": 5, "workers": 1});
+    // A criterion's command verifies it, so the user approves it, exactly as it runs.
+    let criteria = json!([{"text": "port it", "command": "test -f a.txt"}, {"text": "tests pass", "command": "true"}]);
+    // Times count in seconds: one from the second before the goal is older.
+    let early = finish(&mut c, &rig, "true", json!({"session": "s1"}));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let mut start = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "port it", "criteria": criteria, "turns": 5, "workers": 1});
+    let unasked = c.call("goal.update", start.clone()).unwrap_err();
+    assert!(message(unasked).contains("once the user approved it"));
+    start["approved"] = json!(true);
+    let mut padded = start.clone();
+    padded["criteria"][1]["command"] = json!(" true");
+    let refused = c.call("goal.update", padded).unwrap_err();
+    assert!(message(refused).contains("exactly as it runs"));
     let started = c.call("goal.update", start.clone()).unwrap();
     assert_eq!(
         (
@@ -167,17 +178,25 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     );
     let again = c.call("goal.update", start).unwrap_err();
     assert!(message(again).contains("a goal is active already"));
-    // A command that failed, or one of another session, is no evidence; one of this
-    // session that exited 0 since the start is.
+    // Only a run of its own command where the goal works, in this session, since the
+    // start, that exited 0 verifies it: not another command that passed, nor one of
+    // another session, elsewhere, from before, or one that failed.
     let s1 = json!({"session": "s1"});
-    for run in [
-        finish(&mut c, &rig, "exit 1", s1.clone()),
-        finish(&mut c, &rig, "true", json!({"session": "other"})),
+    let elsewhere = json!({"session": "s1", "cwd": "/"});
+    for (item, run) in [
+        (1, finish(&mut c, &rig, "true", s1.clone())),
+        (
+            1,
+            finish(&mut c, &rig, "test -f a.txt", json!({"session": "other"})),
+        ),
+        (1, finish(&mut c, &rig, "test -f a.txt", elsewhere.clone())),
+        (2, finish(&mut c, &rig, "true", elsewhere)),
+        (2, early),
     ] {
-        let refused = c.call("goal.update", tick(1, &run)).unwrap_err();
-        assert!(message(refused).contains("no command of this session that exited 0"));
+        let refused = c.call("goal.update", tick(item, &run)).unwrap_err();
+        assert!(message(refused).contains("where the goal works, in this session"));
     }
-    let passed = finish(&mut c, &rig, "true", s1.clone());
+    let passed = finish(&mut c, &rig, "test -f a.txt", s1.clone());
     let ticked = c.call("goal.update", tick(1, &passed)).unwrap();
     assert_eq!(ticked["goal"]["items"][0]["verified"], true);
     let progress = json!({"session": "s1", "op": "update", "progress": "ported; tests left"});
@@ -197,22 +216,43 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     assert!(message(error).contains("lets 1 agents run at once"));
     rig.put("open", "");
     c.wait(&busy);
-    // A handoff takes it along, but not over a goal of the session it goes to.
-    let taken =
-        json!({"session": "taken", "op": "start", "cwd": cwd, "objective": "x", "criteria": ["y"]});
+    // A criterion without a command can only be claimed, so such a goal is never
+    // met by ticks.
+    let taken = json!({"session": "taken", "op": "start", "cwd": cwd, "objective": "x", "criteria": [{"text": "y"}]});
     c.call("goal.update", taken).unwrap();
+    let mut proof = tick(1, &passed);
+    proof["session"] = json!("taken");
+    let refused = c.call("goal.update", proof.clone()).unwrap_err();
+    assert!(message(refused).contains("has no command to verify it"));
+    let claim = json!({"session": "taken", "op": "update", "item": 1, "evidence": "done"});
+    c.call("goal.update", claim.clone()).unwrap();
+    let settle = json!({"session": "taken", "op": "settle", "tools": 1, "tokens": 0});
+    assert_eq!(c.call("goal.update", settle).unwrap()["next"], "continue");
+    // A handoff takes a goal along, but not over a goal of the session it goes to,
+    // and not one that is paused or stopped, which stays the user's; nor does that
+    // take ticks.
     let onto = c.call(
         "goal.update",
         json!({"session": "s1", "op": "move", "to": "taken"}),
     );
     assert!(message(onto.unwrap_err()).contains("has a goal already"));
+    let pause = json!({"session": "taken", "op": "pause", "reason": "Escape"});
+    c.call("goal.update", pause).unwrap();
+    let away = c.call(
+        "goal.update",
+        json!({"session": "taken", "op": "move", "to": "t2"}),
+    );
+    assert!(message(away.unwrap_err()).contains("stays until the user resumes or ends it"));
+    let refused = c.call("goal.update", claim).unwrap_err();
+    assert!(message(refused).contains("only an active goal takes ticks"));
     c.call(
         "goal.update",
         json!({"session": "s1", "op": "move", "to": "s2"}),
     )
     .unwrap();
     assert_eq!(get(&mut c, "s1"), Value::Null);
-    // A tick without a run is only claimed, and a claim meets nothing.
+    // A tick without a run is only claimed, even for a criterion with a command, and
+    // a claim meets nothing.
     let claim = json!({"session": "s2", "op": "update", "item": 2, "evidence": "the tests pass"});
     assert_eq!(
         c.call("goal.update", claim).unwrap()["goal"]["items"][1]["verified"],
@@ -293,8 +333,10 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     fs::write(&file, "{").unwrap();
     let broken = c.call("goal.get", json!({"session": "s2"})).unwrap_err();
     assert!(message(broken).contains("cannot be read"));
-    let set =
-        json!({"session": "s2", "op": "start", "cwd": cwd, "objective": "x", "criteria": ["y"]});
+    let model = json!({"session": "s2", "op": "clear", "model": true});
+    let refused = c.call("goal.update", model).unwrap_err();
+    assert!(message(refused).contains("cannot be read"));
+    let set = json!({"session": "s2", "op": "start", "cwd": cwd, "objective": "x", "criteria": [{"text": "y"}]});
     assert!(c.call("goal.update", set).is_err());
     c.call("goal.update", json!({"session": "s2", "op": "clear"}))
         .unwrap();
