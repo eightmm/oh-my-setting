@@ -360,6 +360,10 @@ pub struct Config {
     pub order: Vec<String>,
     /// Extra environment variables workers may see, with an optional `*` suffix.
     pub pass_env: Vec<String>,
+    /// Folders a worker without a sandbox of its own (Pi) may read besides its
+    /// own, the system and the usual toolchains, such as a Python environment.
+    /// Absolute, or under `~/`.
+    pub sandbox_read: Vec<String>,
     /// Open Pi inside tmux, so that it outlives its terminal.
     pub tmux: bool,
     /// How Pi shows the workspace when it starts.
@@ -382,6 +386,7 @@ impl Default for Config {
             limits: Limits::default(),
             order: ["codex", "claude", "agy"].map(String::from).to_vec(),
             pass_env: Vec::new(),
+            sandbox_read: Vec::new(),
             tmux: true,
             hud: HudSettings::default(),
             bash: true,

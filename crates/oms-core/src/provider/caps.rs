@@ -67,8 +67,9 @@ use Support::{Supported as S, Unsupported as N};
 const TABLE: [(Capability, [Support; 5]); 16] = [
     //                  codex claude agy kiro pi
     (ReadOnly, [S, S, S, S, S]),
-    // A trusted Kiro write tool also writes outside the workspace.
-    (Write, [S, S, S, N, N]),
+    // A trusted Kiro write tool also writes outside the workspace. Pi's writes
+    // need the boundary OMS makes, which its probe checks.
+    (Write, [S, S, S, N, S]),
     (Streaming, [S, S, S, S, S]),
     (StructuredOutput, [N, N, N, N, N]),
     // Pi runs without a session.
@@ -85,7 +86,7 @@ const TABLE: [(Capability, [Support; 5]); 16] = [
     (EffortSelection, [S, S, S, N, S]),
     // Every worker runs without approval prompts.
     (ApprovalEvents, [N, N, N, N, N]),
-    (Sandbox, [S, S, S, N, N]),
+    (Sandbox, [S, S, S, N, S]),
     (PersistentSession, [N, N, N, N, N]),
 ];
 
