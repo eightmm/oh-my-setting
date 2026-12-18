@@ -13,19 +13,14 @@ export interface View {
 	/** null when Git gave no answer. */
 	git?: GitState | null;
 	hosted?: Hosted | null;
-	model?: string;
-	effort?: string;
-	/** Who pays for Pi's own model. */
+	/** Who pays for Pi's own model, only when that is news: not a known plan or a local model. */
 	billing?: { text: string; ok: boolean };
-	context?: { percent: number | null; window: number };
-	/** Seconds since the epoch. */
-	since: number;
+	/** When the main agent last ended a turn, in seconds since the epoch. */
+	settled?: number;
 	/** The user's request; the HUD shows its first line. */
 	objective?: string;
-	/** What the main agent does now, and since when. */
+	/** What the main agent does now (a tool and its first argument), and since when. */
 	doing?: { text: string; at: number };
-	/** The last tool call or run that succeeded, and when it ended. */
-	done?: { text: string; at: number };
 	/** Accounts the user agreed to pay every run on, with how long. */
 	paid?: string[];
 	providers?: Provider[];
@@ -41,6 +36,7 @@ export interface View {
 
 const BAR = 5;
 const GAP = "   ";
+const SEP = " · ";
 /** Older readings say how old they are, in seconds. */
 export const OLD = 1800;
 /** Below this width every line costs more than it tells. */
@@ -76,53 +72,109 @@ export function span(total: number): string {
 	return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
 }
 
-/** All windows of a plan, or the fullest one of each model group. */
-function shown(windows: Window[]): Window[] {
-	const groups = new Map<string, Window>();
-	for (const w of windows) {
-		const key = w.group ?? w.id;
-		const seen = groups.get(key);
-		if (!seen || w.used_percent > seen.used_percent) groups.set(key, w);
-	}
-	return [...groups.values()];
+type Level = "success" | "warning" | "error";
+/** Green while plenty is left, yellow at a quarter, red at a tenth: colour only for state. */
+const level = (rest: number): Level => (rest <= 10 ? "error" : rest <= 25 ? "warning" : "success");
+
+const SPANS: Record<string, string> = { weekly: "week", monthly: "month", daily: "day" };
+const GROUPS: Record<string, string> = { "3p": "other models", gemini: "Gemini" };
+
+/** A limit's name in plain words: `fable-weekly` is "Fable · week", `3p-weekly` "other models · week". */
+export function label(w: Window): string {
+	const id = flat(w.id);
+	const group = w.group && id.startsWith(`${flat(w.group)}-`) ? flat(w.group) : null;
+	const span = group ? id.slice(group.length + 1) : id;
+	const said = SPANS[span] ?? span;
+	if (!group) return said;
+	// A one-word family reads as a name; a model slug stays as it is.
+	const named = GROUPS[group.toLowerCase()] ?? (/^[a-z]+$/.test(group) ? group[0]?.toUpperCase() + group.slice(1) : group);
+	return `${named} · ${said}`;
 }
 
-function meter(w: Window, theme: Paint, now: number, bar: boolean): string {
-	// After its reset a window says nothing until the next reading.
-	if (w.resets_at && w.resets_at <= now) return theme.fg("muted", `${flat(w.id)} was reset`);
-	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
-	const color = rest <= 10 ? "error" : rest <= 30 ? "warning" : "success";
-	const full = Math.min(BAR, Math.max(rest > 0 ? 1 : 0, Math.round((rest / 100) * BAR)));
-	const blocks = bar ? `${theme.fg(color, "█".repeat(full))}${theme.fg("dim", "░".repeat(BAR - full))} ` : "";
-	return `${blocks}${theme.fg(color, `${rest <= 10 ? "!" : ""}${left(w.used_percent)}`)} ${theme.fg("muted", `${flat(w.id)}${until(w.resets_at, now)}`)}`;
+/** One account in one row: the limit that binds first, or why there is none. */
+interface Limit {
+	name: string;
+	/** After the name. */
+	text: string;
+	/** Shorter, for a row of several accounts with nothing to tell. */
+	quiet?: string;
+	/** The share left of the binding limit; unknown sorts last. */
+	rest: number;
 }
 
-/** What is left of one account's plan, in parts that may go on lines of their own; `one` gives the tightest window. */
-export function quota(p: Provider, theme: Paint, now: number, bar = true, used = false, one = false): string[] {
-	const name = theme.bold(flat(p.id)) + (used ? theme.fg("accent", " in use") : "");
-	const only = (color: "warning" | "muted", text: string) => [name, theme.fg(color, text)];
+/** `table` right-aligns the share, for rows below each other. */
+function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boolean, table = false): Limit {
+	const name = middle(flat(p.id), 16);
+	const mark = used ? theme.fg("accent", " · in use") : "";
+	const only = (color: "warning" | "muted", text: string, quiet?: string): Limit => ({ name, text: theme.fg(color, text) + mark, rest: 101, ...(quiet && !used ? { quiet } : {}) });
 	if (p.auth === "required") return only("warning", "login required");
 	if (p.billing === "metered") return only("warning", "paid API");
-	if (!p.quota) return only("muted", p.provider === "pi" ? "reports no limits" : "limits unknown");
+	if (!p.quota?.windows.length) return p.provider === "pi" ? only("muted", "—", "—") : only("muted", "limits unknown");
 	const age = now - p.quota.observed_at;
-	const old = age > OLD ? [theme.fg("muted", `read ${age < 5400 ? `${Math.round(age / 60)}m` : `${Math.round(age / 3600)}h`} ago`)] : [];
-	let windows = shown(p.quota.windows);
-	if (one) windows = windows.sort((a, b) => b.used_percent - a.used_percent).slice(0, 1);
-	return [name, ...windows.map((w) => meter(w, theme, now, bar)), ...old];
+	const old = age > OLD ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.round(age / 60)}m` : `${Math.round(age / 3600)}h`} ago`) : "";
+	// After its reset a window says nothing until the next reading.
+	const open = p.quota.windows.filter((w) => !(w.resets_at && w.resets_at <= now));
+	const w = open.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
+	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark, rest: 101 };
+	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
+	const color = level(rest);
+	// Never empty for a little left, nor full for a little used.
+	const full = Math.min(BAR, Math.max(rest > 0 ? 1 : 0, Math.round((rest / 100) * BAR)));
+	const blocks = bar ? `${theme.fg(color, "█".repeat(full))}${theme.fg("dim", "░".repeat(BAR - full))} ` : "";
+	// A word too, for whoever does not see the colour.
+	const word = rest === 0 ? "used up" : rest <= 10 ? "low" : "";
+	const share = rest === 0 ? "" : theme.fg(color, left(w.used_percent).padStart(table ? 4 : 0));
+	const amount = [share, word && theme.fg("error", word)].filter(Boolean).join(" ");
+	const tail = theme.fg("muted", `${word ? SEP : " "}${[label(w), until(w.resets_at, now).trim()].filter(Boolean).join(SEP)}`);
+	const healthy = rest === 100 && !old ? left(w.used_percent) : undefined;
+	return { name, text: blocks + amount + tail + old + mark, rest, ...(healthy && !used ? { quiet: healthy } : {}) };
+}
+
+/** The accounts with a program, each with its binding limit. */
+function limits(view: View, theme: Paint, now: number, bar: boolean, table: boolean): Limit[] {
+	return (view.providers ?? []).filter((p) => p.program).map((p) => limit(p, theme, now, bar, view.using.includes(p.id), table));
+}
+
+/** One account's limit as a line of text, as `oms_status` and the tests read it. */
+export function quota(p: Provider, theme: Paint, now: number, bar = true, used = false): string {
+	const { name, text } = limit(p, theme, now, bar, used);
+	return `${theme.bold(name)} ${text}`;
+}
+
+/** Rows of the limits part: one per account, names in a column, in at most `room` rows. */
+function limitRows(view: View, theme: Paint, inner: number, now: number, room: number): string[] {
+	if (!view.providers) return [theme.fg("muted", truncateToWidth(flat(view.problem ?? "loading…"), inner, "…"))];
+	const billing = view.billing ? [theme.fg(view.billing.ok ? "warning" : "error", flat(view.billing.text))] : [];
+	let all = limits(view, theme, now, inner >= 40, true);
+	const pad = Math.max(0, ...all.map((a) => visibleWidth(a.name)));
+	const row = (a: Limit) => `${a.name}${" ".repeat(Math.max(1, pad + 1 - visibleWidth(a.name)))}${a.text}`;
+	const space = Math.max(1, room - billing.length);
+	let calm = "";
+	if (all.length > space) {
+		// Accounts with nothing to tell share one row.
+		const quiet = all.filter((a) => a.quiet);
+		if (quiet.length > 1) {
+			all = all.filter((a) => !a.quiet);
+			calm = theme.fg("muted", quiet.map((a) => `${a.name} ${a.quiet}`).join(" · "));
+		}
+	}
+	const rows = [...billing, ...all.map(row), ...(calm ? [calm] : [])];
+	if (rows.length > room) rows.splice(room - 1, Number.POSITIVE_INFINITY, theme.fg("muted", `+${rows.length - room + 1} more`));
+	return rows;
 }
 
 /** Uncommitted work and the distance to the upstream; nothing when all is even. */
 export function work(git: GitState | null | undefined, theme: Paint): string[] {
-	const out: string[] = [];
-	if (!git?.name) return out;
-	if (git.conflicts) out.push(theme.fg("error", `✗ ${git.conflicts} in conflict`));
-	if (git.changed) out.push(theme.fg("warning", `±${git.changed} ${git.changed === 1 ? "file" : "files"}`));
-	if (git.added || git.deleted) out.push(`${theme.fg("success", `+${git.added}`)} ${theme.fg("error", `−${git.deleted}`)}`);
-	if (git.untracked) out.push(theme.fg("muted", `${git.untracked} untracked`));
-	if (git.staged) out.push(theme.fg("muted", `${git.staged} staged`));
-	if (git.ahead) out.push(theme.fg("accent", `↑${git.ahead}`));
-	if (git.behind) out.push(theme.fg("warning", `↓${git.behind}`));
-	return out;
+	if (!git?.name) return [];
+	const files = git.changed ? `${git.changed} ${git.changed === 1 ? "file" : "files"}${git.added || git.deleted ? ` +${git.added} −${git.deleted}` : ""}` : "";
+	const parts = [
+		git.conflicts ? theme.fg("error", `✗ ${git.conflicts} in conflict`) : "",
+		files,
+		git.untracked ? `${git.untracked} new` : "",
+		git.staged ? `${git.staged} staged` : "",
+		[git.ahead ? `↑${git.ahead}` : "", git.behind ? theme.fg("warning", `↓${git.behind}`) : ""].filter(Boolean).join(" "),
+	];
+	return parts.filter(Boolean);
 }
 
 /** The checks of the commit here and its pull request; nothing while there is neither. */
@@ -133,13 +185,13 @@ export function hosted(on: Hosted | null | undefined, theme: Paint): string[] {
 	if (pull) {
 		// Its state is told when it is not simply open, its green light only for this very commit.
 		const state = pull.state === "open" ? (pull.here ? "" : ` at ${flat(pull.commit).slice(0, 8)}, not here`) : ` ${pull.state}`;
-		out.push(theme.fg(pull.state === "merged" ? "success" : "muted", `PR #${pull.number}${state}`));
+		out.push(`PR #${pull.number}${theme.fg(pull.state === "merged" ? "success" : "muted", state)}`);
 	}
 	const { state, passed, failed, pending, cancelled, skipped } = on.checks;
 	const all = passed + failed + pending + cancelled + skipped;
-	const late = pending ? theme.fg("muted", `, ${pending} pending`) : "";
-	if (state === "failed") out.push(theme.fg("error", `✗ CI ${failed} failed`) + late);
-	else if (state === "pending") out.push(theme.fg("accent", `● CI ${all - pending}/${all}`));
+	const late = pending ? theme.fg("muted", `, ${pending} running`) : "";
+	if (state === "failed") out.push(theme.fg("error", `✗ CI ${failed} of ${all} failed`) + late);
+	else if (state === "pending") out.push(theme.fg("accent", `● CI ${pending} of ${all} running`));
 	else if (state === "cancelled") out.push(theme.fg("warning", `■ CI ${cancelled} cancelled`));
 	else if (state === "passed") out.push(theme.fg("success", `✓ CI ${all}/${all}`));
 	else if (state === "skipped") out.push(theme.fg("muted", "CI skipped"));
@@ -152,12 +204,50 @@ export function hosted(on: Hosted | null | undefined, theme: Paint): string[] {
 	return out;
 }
 
-const branch = (git: GitState) => flat(git.branch ?? `detached ${git.commit ?? ""}`);
+/** Rows of the work part: where, what changed, what the checks say. */
+function workRows(view: View, theme: Paint, inner: number): string[] {
+	const { git } = view;
+	if (!git?.name) return [theme.fg("muted", git ? "not a Git repository" : git === null ? "Git state unknown" : "…")];
+	const where = git.branch ? `${flat(git.branch)} ${theme.fg("muted", flat(git.commit ?? "no commit"))}` : `detached ${flat(git.commit ?? "")}`.trim();
+	const name = middle(flat(git.name), Math.max(8, Math.floor(inner / 2)));
+	const head = `${theme.bold(name)}${theme.fg("muted", SEP)}${where}`;
+	return [truncateToWidth(head, inner, "…"), ...(git.linked ? [theme.fg("muted", "linked worktree")] : []), ...flow(work(git, theme), inner, Number.POSITIVE_INFINITY, SEP), ...flow(hosted(view.hosted, theme), inner, Number.POSITIVE_INFINITY, SEP)];
+}
 
-function context(view: View): string {
-	if (!view.context) return "";
-	const { percent, window } = view.context;
-	return `ctx ${percent === null ? "?" : `${Math.round(percent)}%`} used of ${Math.round(window / 1000)}k`;
+/** Steps before the command itself, and words in front of a program. */
+const SETUP = new Set(["cd", "set", "export", "source", ".", "true", "pushd", "popd", "ulimit", "umask"]);
+const BEFORE = new Set(["env", "sudo", "time", "nohup", "command", "exec", "nice", "timeout"]);
+
+/** A shell command as program and target, from its words alone: `ssh -o X=1 lab …` is "ssh · lab". */
+export function command(line: string): string {
+	for (const part of line.split(/&&|\|\||[;|&\n]/)) {
+		const words = part.trim().split(/\s+/).filter(Boolean);
+		// Its options too, as `sudo -n`.
+		let before = false;
+		while (words[0] && (/^\w+=/.test(words[0]) || BEFORE.has(words[0]) || /^\d+$/.test(words[0]) || (before && words[0].startsWith("-")))) {
+			before ||= BEFORE.has(words[0]);
+			words.shift();
+		}
+		const head = words[0];
+		if (!head || SETUP.has(head)) continue;
+		const program = head.split("/").pop() || head;
+		const target = words.slice(1).find((w) => !w.startsWith("-") && !/^[\w.-]+=/.test(w) && !/^[<>]/.test(w));
+		const plain = target?.replace(/^['"(]+/, "").split(/['"\s)]/)[0]?.split("/").filter(Boolean).pop();
+		return truncateToWidth(plain ? `${program}${SEP}${plain}` : program, 40, "…");
+	}
+	return "";
+}
+
+/** What the main agent does in a few words, never its whole call. */
+export function activity(text: string): string {
+	const [tool = "", ...rest] = flat(text).split(" ");
+	const about = rest.join(" ");
+	if (tool === "bash") return command(about) || "bash";
+	const name = tool.replace(/^oms_/, "");
+	if (!about) return name;
+	// A path by its file name; other text by its first words.
+	const what = /^[^\s]*[/.][^\s]*$/.test(about) ? (about.split("/").filter(Boolean).pop() ?? about) : about.split(" ").slice(0, 4).join(" ");
+	return truncateToWidth(`${name}${SEP}${what}`, 40, "…");
 }
 
 function agent(run: Run, theme: Paint, now: number): string {
@@ -207,13 +297,13 @@ export function goal(text: string): string {
 const note = (run: Run): string => clean((isLive(run) ? run.activity : run.exit_code ? "" : run.error?.kind) ?? "").split("\n", 1)[0] ?? "";
 
 /** Puts parts side by side as long as they fit, and counts those that found no line. */
-function flow(parts: string[], width: number, max = Number.POSITIVE_INFINITY): string[] {
+function flow(parts: string[], width: number, max = Number.POSITIVE_INFINITY, gap = GAP): string[] {
 	const lines: string[] = [];
 	const all = parts.filter(Boolean);
 	for (const [at, part] of all.entries()) {
 		const last = lines.at(-1);
-		if (last !== undefined && visibleWidth(last) + GAP.length + visibleWidth(part) <= width) {
-			lines[lines.length - 1] = last + GAP + part;
+		if (last !== undefined && visibleWidth(last) + visibleWidth(gap) + visibleWidth(part) <= width) {
+			lines[lines.length - 1] = last + gap + part;
 		} else if (lines.length < max) lines.push(part);
 		else {
 			const more = ` +${all.length - at} more`;
@@ -224,8 +314,33 @@ function flow(parts: string[], width: number, max = Number.POSITIVE_INFINITY): s
 	return lines;
 }
 
-/** A column of the pane above Pi needs this much. */
-const NARROWEST = 38;
+/** What spends money or waits for the user: first wherever "now" goes. */
+function urgent(view: View, theme: Paint, inner: number): string[] {
+	const out: string[] = [];
+	const wrap = (text: string, max: number) => {
+		const all = wrapTextWithAnsi(text, inner);
+		const some = all.slice(0, max);
+		if (all.length > max) some.push(`${truncateToWidth(some.pop() ?? "", inner - 1, "")}…`);
+		out.push(...some);
+	};
+	// Ahead of what needs the user: a low pane cuts what comes later, and this spends money without a question.
+	if (view.paid?.length) wrap(theme.fg("warning", `$ pays for ${flat(view.paid.join(", "))}; /oms paid off`), 2);
+	for (const text of view.attention.slice(0, 3)) wrap(theme.fg("error", `needs you${SEP}${flat(text)}`), 2);
+	return out;
+}
+
+/** Rows of the now part: the goal, what happens, what runs. */
+function nowRows(view: View, theme: Paint, inner: number, now: number): string[] {
+	const out = urgent(view, theme, inner);
+	const fit = (text: string) => truncateToWidth(text, inner, "…");
+	if (view.objective) out.push(fit(`${theme.fg("dim", "goal")} ${goal(view.objective)}`));
+	if (view.doing) out.push(fit(`${activity(view.doing.text)}${theme.fg("muted", `${SEP}${span(now - view.doing.at)}`)}`));
+	else out.push(theme.fg("muted", `idle${view.settled ? `${SEP}last turn ${span(now - view.settled)} ago` : ""}`));
+	for (const run of view.runs.slice(0, 8)) out.push(fit(agent(run, theme, now)));
+	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
+	for (const work of afar.slice(0, 8)) out.push(fit(away(work, machines, theme, now)));
+	return out;
+}
 
 /** The share left of an account's tightest window; unknown sorts last. */
 const tightest = (p: Provider) => 100 - Math.max(-1, ...(p.quota?.windows ?? []).map((w) => w.used_percent));
@@ -245,139 +360,69 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	running.push(...afar.map((work) => away(work, machines, theme, now)));
 	// Without limits or a problem there is nothing to say here.
 	const telling = (view.providers ?? []).filter((p) => p.program && (p.provider !== "pi" || p.quota || p.auth === "required"));
-	const name = (p: Provider) => quota(p, theme, now, !narrow, view.using.includes(p.id), narrow).join(" ");
 	const sorted = narrow ? [...telling].sort((a, b) => tightest(a) - tightest(b)) : telling;
-	let limits = sorted.map(name);
-	if (!view.providers) limits = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];
-	else if (limits.length) limits[0] = `${theme.fg("muted", "left")} ${limits[0]}`;
-	const changes = [work(view.git, theme).join(" "), hosted(view.hosted, theme).join(" ")].filter(Boolean).join(GAP);
+	let shares = sorted.map((p) => quota(p, theme, now, !narrow, view.using.includes(p.id)));
+	if (!view.providers) shares = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];
+	else if (shares.length) shares[0] = `${theme.fg("dim", "limits")} ${shares[0]}`;
+	if (view.billing) shares.unshift(theme.fg(view.billing.ok ? "warning" : "error", flat(view.billing.text)));
+	const changes = [...work(view.git, theme), ...hosted(view.hosted, theme)].join(SEP);
 	const paid = view.paid?.length ? theme.fg("warning", `$ ${flat(view.paid.join(", "))}`) : "";
 	let lines: string[];
 	if (minimal || narrow) {
 		const live = view.runs.filter(isLive).length + afar.filter(lives).length;
 		const busy = live > 2 || (minimal && live) ? [theme.fg("accent", `● ${live} running`)] : minimal ? [] : running;
 		const first = [...alerts, paid, ...busy, changes];
-		lines = minimal ? flow([...first, ...limits], width, 1) : [...flow(first, width, 1), ...flow(limits, width, 1)];
+		lines = minimal ? flow([...first, ...shares], width, 1) : [...flow(first, width, 1), ...flow(shares, width, 1)];
 	} else {
 		const most = alerts.length ? 1 : 2;
 		// The goal and what happens now, one line, while there is a request.
 		const aim = view.objective
-			? [`${theme.fg("accent", "▸")} ${goal(view.objective)}${view.doing ? theme.fg("muted", ` · ${flat(view.doing.text)}`) : ""}`]
+			? [`${theme.fg("accent", "▸")} ${goal(view.objective)}${view.doing ? theme.fg("muted", `${SEP}${activity(view.doing.text)}`) : ""}`]
 			: [];
 		const room = 4 - most - alerts.slice(0, 1).length - aim.length;
-		lines = [...alerts.slice(0, 1), ...aim, ...flow([paid, changes, ...running], width, most), ...flow(limits, width, room)];
+		lines = [...alerts.slice(0, 1), ...aim, ...flow([paid, changes, ...running], width, most), ...flow(shares, width, room)];
 	}
 	return lines.map((line) => truncateToWidth(line, width));
 }
 
-/** The parts of the pane, by name; one with nothing to say is empty. */
-function sections(view: View, theme: Paint, inner: number, now: number) {
-	const all = { where: [] as string[], needs: [] as string[], now: [] as string[], remote: [] as string[], main: [] as string[], plans: [] as string[], agents: [] as string[] };
-	let out = all.where;
-	const title = (text: string, extra = "") => out.push(`${theme.fg("accent", theme.bold(text))}${theme.fg("muted", extra)}`);
-	const wrap = (text: string, max: number) => {
-		const all = wrapTextWithAnsi(text, inner);
-		const some = all.slice(0, max);
-		if (all.length > max) some.push(`${truncateToWidth(some.pop() ?? "", inner - 1, "")}…`);
-		out.push(...some);
+/** A part under its dim one-word name; a part with nothing to say has none. */
+const titled = (name: string, rows: string[], theme: Paint): string[] => (rows.length ? [theme.fg("dim", name), ...rows] : []);
+
+/** The three parts, each a list of rows that fit `inner`. */
+function parts(view: View, theme: Paint, inner: number, now: number, height: number) {
+	return {
+		work: titled("work", workRows(view, theme, inner), theme),
+		limits: titled("limits", limitRows(view, theme, inner, now, Math.max(1, height - 1)), theme),
+		now: titled("now", nowRows(view, theme, inner, now), theme),
 	};
-
-	const { git } = view;
-	out.push(theme.bold(middle(flat(git?.name ?? (view.cwd.split("/").pop() || "/")), inner)));
-	if (git?.name) {
-		out.push(`${theme.fg("accent", middle(branch(git), inner - 11))} ${theme.fg("muted", git.branch ? (git.commit ?? "no commit") : "")}`);
-		if (git.linked) out.push(theme.fg("muted", "linked worktree"));
-		out.push(...flow(work(git, theme), inner));
-	} else out.push(theme.fg("muted", git ? "not a Git repository" : git === null ? "Git state unknown" : "…"));
-
-	out = all.needs;
-	// Ahead of what needs the user: a low pane cuts what comes later, and this spends money without a question.
-	if (view.paid?.length) wrap(theme.fg("warning", `pays for ${flat(view.paid.join(", "))}; /oms paid off`), 2);
-	if (view.attention.length) {
-		title("needs you");
-		for (const text of view.attention.slice(0, 3)) wrap(theme.fg("error", `! ${flat(text)}`), 3);
-	}
-
-	all.remote.push(...flow(hosted(view.hosted, theme), inner));
-
-	out = all.main;
-	title("main", ` ${span(now - view.since)}`);
-	if (view.model) out.push(`${middle(flat(view.model), inner - 8)}${view.effort ? theme.fg("muted", ` ${view.effort}`) : ""}`);
-	if (view.billing) wrap(theme.fg(view.billing.ok ? "muted" : "error", view.billing.text), 2);
-	if (view.context) out.push(context(view));
-
-	out = all.plans;
-	title("left of each plan");
-	if (!view.providers) wrap(theme.fg("muted", flat(view.problem ?? "loading…")), 2);
-	for (const p of view.providers ?? []) {
-		if (!p.program) continue;
-		const [name = "", ...rest] = quota(p, theme, now, true, view.using.includes(p.id));
-		const pad = " ".repeat(Math.max(1, 8 - visibleWidth(name)));
-		// The first limit stands beside the name, further ones below it.
-		rest.forEach((part, at) => {
-			const beside = at === 0 && visibleWidth(name + pad + part) <= inner;
-			if (at === 0 && !beside) out.push(name);
-			const indent = " ".repeat(visibleWidth(part) + 8 <= inner ? 8 : 2);
-			out.push(beside ? name + pad + part : indent + part);
-		});
-	}
-
-	out = all.now;
-	const alive = view.runs.filter(isLive);
-	const queued = alive.filter((run) => run.status === "queued").length;
-	const counts = [alive.length - queued && `${alive.length - queued} running`, queued && `${queued} waiting for a slot`].filter(Boolean).join(" · ");
-	if (view.objective || view.doing || view.done || counts) {
-		title("now", view.doing ? ` ${span(now - view.doing.at)}` : "");
-		const row = (label: string, text: string, color?: "muted" | "dim") =>
-			out.push(truncateToWidth(`${theme.fg("accent", label.padEnd(5))} ${color ? theme.fg(color, text) : text}`, inner, "…"));
-		if (view.objective) row("goal", goal(view.objective));
-		if (view.doing) row("doing", flat(view.doing.text), "muted");
-		if (view.done) row("done", `${flat(view.done.text)} ${span(now - view.done.at)} ago`, "dim");
-		if (counts) row("runs", counts);
-	}
-
-	out = all.agents;
-	if (view.runs.length) {
-		const live = view.runs.filter(isLive).length;
-		title(view.runs.some((r) => r.action === "job") ? "agents and jobs" : "agents", live ? ` ${live} running` : "");
-		for (const run of view.runs.slice(0, 8)) {
-			out.push(agent(run, theme, now));
-			const about = [run.model && who(run).split(" ").slice(1).join(" "), note(run)].filter(Boolean).join(" · ");
-			if (about) out.push(theme.fg("dim", `  ${flat(about)}`));
-		}
-	}
-	if (view.elsewhere?.work.length) {
-		if (out.length) out.push("");
-		title("on other computers");
-		for (const work of view.elsewhere.work.slice(0, 8)) out.push(away(work, view.elsewhere.machines, theme, now));
-	}
-	return all;
 }
 
 /** Parts below each other, cut where the pane ends. */
-function stack(parts: string[][], theme: Paint, height: number): string[] {
-	const out = parts.filter((part) => part.length).flatMap((part, at) => (at ? ["", ...part] : part));
+function stack(groups: string[][], theme: Paint, height: number): string[] {
+	const out = groups.filter((part) => part.length).flatMap((part, at) => (at ? ["", ...part] : part));
 	if (out.length > height) out.splice(height - 1, Number.POSITIVE_INFINITY, theme.fg("muted", "… /oms shows the rest"));
 	return out;
 }
 
-/** The pane beside Pi, most important first, because a low terminal cuts off its end. */
+/** The pane beside Pi: what happens first, because a low terminal cuts off its end. */
 export function column(view: View, theme: Paint, width: number, height: number, now: number): string[] {
 	const inner = width - 2;
-	const all = sections(view, theme, inner, now);
-	return stack(Object.values(all), theme, height).map((line) => ` ${truncateToWidth(line, inner)}`);
+	const { work, limits, now: doing } = parts(view, theme, inner, now, height);
+	return stack([doing, work, limits], theme, height).map((line) => ` ${truncateToWidth(line, inner)}`);
 }
 
-/** The pane above Pi: the same parts side by side. Each has its place, so that none jumps. */
+/** A share of the width for each column, so that none jumps when another grows or empties. */
+const SHARES: Record<2 | 3, number[]> = { 2: [0.5, 0.5], 3: [0.28, 0.36, 0.36] };
+
+/** The pane above Pi: the same parts side by side. */
 export function band(view: View, theme: Paint, width: number, height: number, now: number): string[] {
-	const count = Math.min(4, Math.floor(width / NARROWEST));
-	if (count < 2) return column(view, theme, width, height, now);
-	const inner = Math.floor(width / count) - 2;
-	const { where, needs, remote, main, plans, now: doing, agents } = sections(view, theme, inner, now);
-	const first = [where, needs, remote, main];
-	const groups = count === 2 ? [[...first, doing], [agents, plans]] : count === 3 ? [first, [plans], [doing, agents]] : [first, [plans], [doing], [agents]];
-	const columns = groups.map((parts) => stack(parts, theme, height));
+	const count = width >= 108 ? 3 : width >= 76 ? 2 : 1;
+	if (count === 1) return column(view, theme, width, height, now);
+	const widths = SHARES[count].map((share, at, all) => (at === all.length - 1 ? width - all.slice(0, -1).reduce((sum, s) => sum + Math.floor(width * s), 0) : Math.floor(width * share)));
+	const built = widths.map((w) => parts(view, theme, w - 2, now, height));
+	const groups = count === 3 ? [[built[0]?.work], [built[1]?.limits], [built[2]?.now]] : [[built[0]?.now, built[0]?.work], [built[1]?.limits]];
+	const columns = groups.map((group) => stack(group.map((g) => g ?? []), theme, height));
 	return Array.from({ length: Math.max(...columns.map((lines) => lines.length)) }, (_, row) =>
-		columns.map((lines) => ` ${truncateToWidth(lines[row] ?? "", inner, "…", true)} `).join("").trimEnd(),
+		columns.map((lines, at) => ` ${truncateToWidth(lines[row] ?? "", (widths[at] ?? 2) - 2, "…", true)} `).join("").trimEnd(),
 	);
 }

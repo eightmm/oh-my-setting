@@ -3,7 +3,7 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import type { Core } from "./core.ts";
-import { allowed, describe, inspect } from "./main.ts";
+import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
 import { area, inTmux, Pane, place } from "./pane.ts";
 import { HUDS, isLive, type Machine, type Run, type Work } from "./protocol.ts";
@@ -30,6 +30,9 @@ export function goesOn(prompt: string): boolean {
 	const text = prompt.trim();
 	return text.length <= 40 && GO_ON.test(text);
 }
+
+/** How Pi's own model is paid, where that is worth a line. */
+const BILLING: Partial<Record<Main["billing"], string>> = { verified_metered: "paid per use", unknown_billing: "billing unknown" };
 
 /** The pane outlives /new and /reload, for which Pi builds the extension anew. */
 const PANES = Symbol.for("oms-v2.pane");
@@ -74,7 +77,7 @@ export class Hud {
 	constructor(host: HudHost, mode: HudMode) {
 		this.host = host;
 		this.mode = mode;
-		this.view = { cwd: "", since: Date.now() / 1000, using: [], runs: [], attention: [] };
+		this.view = { cwd: "", using: [], runs: [], attention: [] };
 	}
 
 	get shown(): boolean {
@@ -200,7 +203,7 @@ export class Hud {
 		const view = this.now();
 		// The pane has it all, except what must not be missed.
 		const shown = this.pane
-			? { ...view, providers: [], runs: [], git: undefined, hosted: undefined, elsewhere: undefined, objective: undefined, doing: undefined, paid: [] }
+			? { ...view, providers: [], runs: [], git: undefined, hosted: undefined, elsewhere: undefined, objective: undefined, doing: undefined, paid: [], billing: undefined }
 			: view;
 		const minimal = this.mode === "minimal" || (this.mode !== "compact" && (width < 50 || (process.stdout.rows ?? 24) < 16));
 		return compact(shown, this.theme, width, Date.now() / 1000, minimal);
@@ -217,11 +220,6 @@ export class Hud {
 		this.view.elsewhere = { work: this.afar.work.filter(told), machines: this.afar.machines };
 		this.view.using = this.host.accounts();
 		this.view.paid = this.host.approvals();
-		// A run that succeeded after the last tool counts as the last thing done.
-		const won = this.view.runs.filter((run) => run.status === "succeeded" && (run.finished_at ?? 0) > (this.view.done?.at ?? 0)).at(0);
-		if (won?.finished_at) this.view.done = { text: `${won.action} ${won.provider ?? ""}`.trim(), at: won.finished_at };
-		const used = this.ctx?.getContextUsage();
-		this.view.context = used && { percent: used.percent, window: used.contextWindow };
 		return this.view;
 	}
 
@@ -241,11 +239,11 @@ export class Hud {
 	private async main(): Promise<void> {
 		const { ctx } = this;
 		if (!ctx) return;
-		this.view.model = ctx.model?.id;
-		this.view.effort = ctx.model?.reasoning ? ctx.thinkingLevel : undefined;
 		const main = inspect(ctx);
 		const ok = !main || allowed(main, await this.host.core.policy());
-		this.view.billing = main && { text: `billing: ${main.billing.replace("_", " ")}`, ok };
+		// Pi's footer has the model; who pays for it is news only when that is not a known plan.
+		const said = main && BILLING[main.billing];
+		this.view.billing = said ? { text: `Pi's model: ${said}`, ok } : undefined;
 		const blocked = `OMS does not send to ${main && describe(main)}`;
 		this.view.attention = [...this.view.attention.filter((t) => !t.startsWith("OMS does")), ...(ok ? [] : [blocked])];
 		this.paint();
@@ -361,8 +359,6 @@ export class Hud {
 			doing(tools.get(event.toolCallId));
 		});
 		pi.on("tool_execution_end", (event) => {
-			const what = tools.get(event.toolCallId);
-			if (what && !event.isError) this.view.done = { text: what, at: Date.now() / 1000 };
 			tools.delete(event.toolCallId);
 			doing([...tools.values()].at(-1) ?? "thinking");
 			if (!["read", "grep", "find", "ls"].includes(event.toolName)) this.touched();
@@ -370,6 +366,7 @@ export class Hud {
 			if (sent.delete(event.toolCallId)) void this.elsewhere();
 		});
 		pi.on("agent_settled", () => {
+			this.view.settled = Date.now() / 1000;
 			tools.clear();
 			doing();
 			void this.limits();
@@ -404,6 +401,5 @@ export class Hud {
 			login();
 			void this.main();
 		});
-		pi.on("thinking_level_select", () => void this.main());
 	}
 }

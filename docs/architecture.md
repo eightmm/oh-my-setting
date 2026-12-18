@@ -140,8 +140,18 @@ and once a minute, and only running work redraws each second. Nothing of it
 enters the conversation. The goal is the first sentence of the request (or its
 `Goal:` line, as a handoff brief has); a reply that only says to go on ("계속", "yes",
 "go on" and a few more) keeps the one before, and any other request, however short, is
-the new goal; beside it stand the tool that runs now and the last tool or run that
-succeeded. There is no progress figure, because nothing knows one.
+the new goal; beside it stands what runs now as a program and its target (`ssh · lab`,
+`edit · view.ts`), never the whole command. There is no progress figure, because nothing
+knows one.
+
+The pane has three parts under one-word names: work (repository, branch, changes, checks),
+limits (one row per account: the limit that binds first, in plain words such as
+`Fable · week`), and now (paid approvals and what needs you first, then the goal, what
+runs and on which computer). Above Pi they stand side by side in fixed shares of the
+width, beside Pi below each other; the lines above the input use the same rows. What Pi's
+footer shows already (model, effort, context, directory) is left out, and who pays for
+Pi's model is shown only when it is not a known plan. Colour stands for state only, and a
+word goes with it: `low` at a tenth left, `used up` at none.
 
 Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
 header scrolls away with it. So the pane is tmux's own. `oms-v2 pane` copies

@@ -717,7 +717,7 @@ run("the HUD is up from the start, can be switched and asks no model", async (r)
 	await r.emit("session_start");
 	await until("the widget", up);
 	await until("limits", () => /codex.*90%/.test(text()));
-	assert.match(text(), /left /);
+	assert.match(text(), /limits /);
 
 	await r.command("hud off");
 	assert.equal(up(), false);
@@ -811,7 +811,7 @@ run("Git counts go on after a change of mode while a reading was due", async (r)
 	await r.command("hud compact");
 	writeFileSync(join(r.repo, "a.txt"), "changed\n");
 	await r.emit("tool_execution_end", { toolCallId: "t", toolName: "bash" });
-	await until("the change", () => /±1 file/.test(text()));
+	await until("the change", () => /\b1 file\b/.test(text()));
 });
 
 run("a job on a cluster is seen without asking, and oms_status says how to send one", async (r) => {
@@ -852,7 +852,7 @@ run("the HUD follows the checks of the commit here, and hears of a push", async 
 	const { text, up } = tui(r);
 	await r.emit("session_start");
 	await until("the widget", up);
-	await until("the checks", () => /PR #5 ● CI 0\/1/.test(text()));
+	await until("the checks", () => /PR #5 · ● CI 1 of 1 running/.test(text()));
 	const asked = () => readFileSync(join(r.home, "gh-calls"), "utf8").split("\n").length - 1;
 	assert.equal(asked(), 1);
 	// What has nothing to do with GitHub asks nothing, and the core still has its answer.
@@ -870,7 +870,7 @@ run("the HUD follows the checks of the commit here, and hears of a push", async 
 	await r.emit("agent_settled", {});
 	await until("the question", () => asked() === 2);
 	rmSync(waiting);
-	await until("the failure", () => /PR #5 ✗ CI 1 failed changes requested/.test(text()));
+	await until("the failure", () => /PR #5 · ✗ CI 1 of 1 failed · changes requested/.test(text()));
 	assert.equal(asked(), 2);
 	const said = body(await r.tool("oms_status", {}));
 	assert.match(said, /\nGitHub someone\/thing, checks of \w{8}: 1 failed\n {2}failed: test https:\S+\n {2}PR #5 into main: open, changes requested; A change https:\S+\n/);
@@ -891,11 +891,11 @@ run("the HUD follows the checks of the commit here, and hears of a push", async 
 	answer(null);
 	const last = await commit();
 	rmSync(last);
-	await until("the newest commit", () => /● CI 0\/1/.test(text()));
+	await until("the newest commit", () => /● CI 1 of 1 running/.test(text()));
 	// The answer about the one before comes now, and green.
 	rmSync(slow);
 	await new Promise((resolve) => setTimeout(resolve, 500));
-	assert.match(text(), /● CI 0\/1/);
+	assert.match(text(), /● CI 1 of 1 running/);
 });
 
 for (const mode of ["print", "json"]) {
