@@ -1,7 +1,7 @@
 // Plain text for the model, the footer and non-TUI modes.
 import { randomBytes } from "node:crypto";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { type Candidate, type GroupReport, isLive, type Methods, type Provider, type Run, type TaskEvent } from "./protocol.ts";
+import { type Candidate, type GroupReport, isLive, type Methods, type Provider, type Run, type Shelf, type TaskEvent } from "./protocol.ts";
 
 /** Worker text is untrusted: no escape sequence of it may reach the terminal. */
 export const clean = (text: string): string =>
@@ -105,7 +105,8 @@ export function facts(run: Run): string {
 			`Changed in an isolated copy: ${run.changed_files.join(", ").replaceAll("\t", " ")}`,
 			`Nothing is applied yet. Patch: ${run.patch}`,
 		);
-		if (checked && !checked.passed) out.push("So it is not offered for applying; the user can still apply it in the Agent Hub (/oms).");
+		if (run.of) out.push(`It wrote this checking ${run.of}: a by-product of the check, not a change to adopt.`);
+		else if (checked && !checked.passed) out.push("So it is not offered for applying; the user can still apply it in the Agent Hub (/oms).");
 		else if (run.root) {
 			out.push(
 				`To adopt it: oms_changes with id ${run.id} and action apply, from ${run.root}.`,
@@ -137,7 +138,7 @@ export function facts(run: Run): string {
 	const told = run.instructions ?? [];
 	const unread = told.filter((t) => t.delivery !== "acknowledged" && t.delivery !== "in_prompt").map((t) => t.delivery);
 	if (unread.length) out.push(`Instructions given while it ran: ${told.length}; not acknowledged by its CLI: ${unread.length} (${[...new Set(unread)].join(", ")}).`);
-	for (const note of run.route.filter((r) => /^(no diff|overlap: |verify did not run)/.test(r))) out.push(note);
+	for (const note of run.route.filter((r) => /^(no diff|overlap: |verify did not run|independen|not independent)/.test(r))) out.push(note);
 	const counts = new Map<string, number>();
 	for (const { severity } of run.findings) counts.set(severity, (counts.get(severity) ?? 0) + 1);
 	if (counts.size) out.push(`Findings, worst first in its report: ${[...counts].map(([s, n]) => `${n} ${s}`).join(", ")}.`);
@@ -166,12 +167,17 @@ export function provider(p: Provider, notes = false): string {
 	const login = { ok: "logged in", required: "login required", unknown: "login unknown" }[p.auth];
 	const plan = p.plan ? ` (${p.plan})` : "";
 	const quota = p.quota
-		? `left ${p.quota.windows.map((w) => (REFUSALS[w.id] ? `none: ${REFUSALS[w.id]?.why}, ${REFUSALS[w.id]?.until}` : `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`)).join(", ")}`
+		? `left ${p.quota.windows
+				.map((w) => {
+					const refused = refusal(w.id);
+					return refused ? `none: ${refused.why}, ${refused.until}` : `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`;
+				})
+				.join(", ")}`
 		: p.provider === "pi"
 			? "Pi reports no plan limits"
 			: "quota unknown";
 	const credits = p.quota ? { disabled: ", credits off", enabled: ", account has credits", unknown: ", credits unknown" }[p.quota.overage] : "";
-	const refused = p.quota?.windows.some((w) => REFUSALS[w.id]);
+	const refused = p.quota?.windows.some((w) => refusal(w.id));
 	const state = { exhausted: refused ? "" : ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
 	const text = `${p.id}: ${login}, ${p.billing}${plan}, ${quota}${credits}${state}`;
 	return clean(notes ? [text, `  ${p.program} ${p.version ?? ""}${p.account ? ` account #${p.account}` : ""}`, ...p.notes.map((n) => `  ${n}`)].join("\n") : text);
@@ -182,16 +188,37 @@ function reset(at: number | null): string {
 	return left && ` (resets in${left})`;
 }
 
+interface Refusal {
+	short: string;
+	note: string;
+	why: string;
+	until: string;
+}
+
 /**
  * Windows by which the core reports that a provider refuses plan use (`Window::cause`):
- * no share of a plan, and no reset that is known.
+ * no share of a plan, and no reset that is known. `reached:` and `locked:` carry the
+ * provider's own words.
  */
-export const REFUSALS: Record<string, { short: string; note: string; why: string; until: string }> = {
+export function refusal(id: string): Refusal | undefined {
+	const [kind, said] = [id.slice(0, id.indexOf(":") + 1), id.slice(id.indexOf(":") + 1).replaceAll("_", " ")];
+	if (kind === "reached:") return { short: "limit reached", note: `Codex: ${said}`, why: `Codex reports ${said}`, until: "reset unknown" };
+	if (kind === "locked:") return { short: "plan locked", note: `Claude: ${said}`, why: `Claude reports the plan locked (${said})`, until: "reset unknown" };
+	return REFUSALS[id];
+}
+
+const REFUSALS: Record<string, Refusal> = {
 	spend_limit: {
 		short: "spend limit reached",
 		note: "the admin's setting, not 5h/weekly",
 		why: "workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply",
 		until: "until the admin raises it",
+	},
+	individual_unread: {
+		short: "member cap unread",
+		note: "a spend cap is set; what is left is not said",
+		why: "a member spend cap is set, but how much of it is left could not be read",
+		until: "reset unknown",
 	},
 	ordinary_usage_off: {
 		short: "plan usage off",
@@ -219,15 +246,29 @@ export function until(at: number | null, now: number): string {
 	return at ? ` ${rough(at - now)}` : "";
 }
 
-/** Models with the same efforts and context share a line; a catalog can be long. */
-export function models(p: Provider): string {
+/** An account's models as the core shows them, the newest of each family or `all`; from a core without that view, models with the same efforts and context share a line. */
+export function shelf(p: Provider, shelves: Shelf[] | undefined, all = false): string[] {
+	const view = shelves?.find((s) => s.id === p.id);
+	if (view) return all ? view.all : view.lines;
 	const groups = new Map<string, string[]>();
 	for (const m of p.models) {
 		const size = m.context_window ? ` ${Math.round(m.context_window / 1000)}k` : "";
 		const key = `${m.efforts.length ? `[${m.efforts.join(" ")}]` : "[no effort setting]"}${size}`;
 		groups.set(key, [...(groups.get(key) ?? []), m.id]);
 	}
-	return [`${p.id}:`, ...[...groups].map(([key, ids]) => `  ${key}: ${ids.join(", ")}`), ...capabilities(p)].join("\n");
+	return [...groups].map(([key, ids]) => `  ${key}: ${ids.join(", ")}`);
+}
+
+/** An account under its heading of login, plan and limits. */
+export function models(p: Provider, shelves?: Shelf[], all = false): string {
+	return [provider(p), ...shelf(p, shelves, all), ...capabilities(p)].join("\n");
+}
+
+/** The line after a view that shows fewer models than there are, with `how` to see them all. */
+export function hidden(shelves: Shelf[] | undefined, how: string): string[] {
+	const count = (shelves ?? []).reduce((sum, s) => sum + s.hidden, 0);
+	if (count) return [`+${count} older hidden: ${how} lists every model; a hidden one still runs when named.`];
+	return (shelves ?? []).some((s) => s.lines.length < s.all.length) ? [`${how} lists every model.`] : [];
 }
 
 /** What OMS can do with it, by level; unsupported is left out, never shown as more. */

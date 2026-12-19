@@ -405,7 +405,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		},
 
 		/** Loads this session's goal, taking it over from the session a handoff came from. */
-		async arrive(ctx: ExtensionContext, from: string | undefined): Promise<void> {
+		async arrive(ctx: ExtensionContext, from: string | undefined, reload = false): Promise<void> {
 			context = ctx;
 			handed = from !== undefined;
 			unreadable = undefined;
@@ -421,7 +421,10 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 						ctx.ui.notify("The paused goal stays in the earlier session; /resume goes back to it, where the Agent Hub resumes or ends it.", "info");
 					});
 				}
-				show((await core.call("goal.get", { session: session() })).goal);
+				// Without a handoff the goal stays where it was set; the user hears where it is.
+				const { goal: here, elsewhere } = await core.call("goal.get", { session: session(), ...(from || reload ? {} : { cwd: ctx.cwd }) });
+				show(here);
+				if (elsewhere && !here) ctx.ui.notify("An active goal is in another session: /resume to go back.", "info");
 			} catch (error) {
 				const why = (error as Error).message;
 				if (!/cannot be read/.test(why)) return;

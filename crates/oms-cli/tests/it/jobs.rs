@@ -195,6 +195,15 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
         ),
         (2, &json!(5))
     );
+    // A session hears about a different session's goal only in the same directory.
+    let mut elsewhere = |session: &str, dir: &str| {
+        c.call("goal.get", json!({"session": session, "cwd": dir}))
+            .unwrap()["elsewhere"]
+            == true
+    };
+    assert!(!elsewhere("s1", &cwd));
+    assert!(elsewhere("s2", &format!("{cwd}/.")));
+    assert!(!elsewhere("s2", &format!("{cwd}/..")));
     let again = c.call("goal.update", start).unwrap_err();
     assert!(message(again).contains("a goal is active already"));
     // Only a run of its own command where the goal works, in this session, since the

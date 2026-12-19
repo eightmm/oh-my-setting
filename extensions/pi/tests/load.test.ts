@@ -57,7 +57,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
 		// Without Pi's tool_search the tools that would wait for it are declared; machines' is gone while there are none.
-		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_goal", "oms_memory", "oms_team"]);
+		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_goal", "oms_memory", "oms_team", "oms_schedule"]);
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /keep short commands in the foreground[^]*outlast Pi as a detached process or cluster job/);
@@ -78,7 +78,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	const search = (query: string): Call => ["tool_search", { query }];
 	const turns: Record<number, Call[]> = {
 		1: [search("slurm cluster machines"), search("undo"), search("parallel")],
-		2: [["oms_changes", {}]],
+		2: [["oms_changes", {}], search("schedule")],
 		4: [search("machines"), search("persistent")],
 	};
 	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? "done");
@@ -93,13 +93,15 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status", "oms_team"]);
 		// No machine is configured, so its tool cannot be found.
 		assert.ok(!names(requests[2]).includes("oms_machines"));
+		// And "schedule" adds that one alone.
+		assert.deepEqual(names(requests[2]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_schedule", "oms_status", "oms_team"]);
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
 		assert.match(answers, /No matching tools found[^]*oms_changes[^]*No changes are recorded yet/);
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_876, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
-		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\), oms_team by "parallel" \([^\n]*\)\.$/m);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_938, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\), oms_team by "parallel" \([^\n]*\), oms_schedule by "schedule" \([^\n]*on an event\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
 		onCluster(r);

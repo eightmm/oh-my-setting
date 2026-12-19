@@ -9,6 +9,7 @@ use crate::{
     config::{Config, Machine, Project, Submit},
     machines::{self, State},
     process::{self, End, Spec},
+    runs::lock,
     scrub,
     slurm::{self, Job, Phase},
     store::{Store, write_atomic},
@@ -648,10 +649,6 @@ fn taken_over(store: &Store, id: &str) -> bool {
 /// Old records this process took over: removed by a later one, never in the same
 /// step.
 static ADOPTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 /// Ended ones make room; one that may still run is kept, whatever its age.
 fn prune(store: &Store) {

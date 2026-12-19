@@ -106,7 +106,7 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 	// Some plans count many model groups; the fullest windows are the ones that matter.
 	const windows = [...p.quota.windows].sort((a, b) => b.used_percent - a.used_percent);
 	const parts = windows.slice(0, 3).map((w) => {
-		const refused = format.REFUSALS[w.id];
+		const refused = format.refusal(w.id);
 		if (refused) return `nothing left: ${refused.why}, ${refused.until}`;
 		if (w.resets_at && w.resets_at <= now) return `${w.id} was reset`;
 		const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
@@ -322,18 +322,22 @@ export const later = (machines: boolean): string =>
 	`oms_goal by "persistent" (work until checked), ` +
 	`oms_handoff by "handoff" (go on in a new session/model; propose it when context is nearly full), ` +
 	`oms_memory by "memory" (keep what the user asks to; recall before asking again), ` +
-	`oms_team by "parallel" (several agents at once, for hard cases)${
+	`oms_team by "parallel" (several agents at once, for hard cases), ` +
+	`oms_schedule by "schedule" (later, repeated, or on an event)${
 		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
 	}.`;
 
 /** Providers and their models, then who a read-only ask and a write delegate would go to now, and why; no model is asked. */
-async function models(host: StatusHost, ctx: ExtensionContext): Promise<string> {
+async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Promise<string> {
 	const route = (mode: "read_only" | "write") =>
 		host.core
 			.call("route.resolve", { ...host.base(ctx), action: mode === "write" ? "delegate" : "ask", task: "", mode })
 			.then(({ candidates }) => candidates, (e: Error) => e.message);
-	const [{ providers }, read, write] = await Promise.all([host.core.call("providers.list", {}), route("read_only"), route("write")]);
-	const out = providers.map((p) => `${format.provider(p)}\n${format.models(p)}`);
+	// Both routes should use the login and quota readings shown in this view.
+	const { providers, models: shelves } = await host.core.call("providers.list", { refresh: true });
+	const [read, write] = await Promise.all([route("read_only"), route("write")]);
+	const out = providers.map((p) => (p.program ? format.models(p, shelves, all) : format.provider(p)));
+	if (!all) out.push(...format.hidden(shelves, "about=all_models"));
 	const capped = (lines: string[], most = 20) => (lines.length > most ? [...lines.slice(0, most), `+${lines.length - most} more`] : lines).map((l) => `  ${l}`);
 	out.push("Routing now, a dry run:", "read-only asks:");
 	if (typeof read === "string") out.push(`  ${read}`);
@@ -348,14 +352,14 @@ async function models(host: StatusHost, ctx: ExtensionContext): Promise<string> 
 }
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
-	const abouts = ["work", "recap", "checks", "models", "context"] as const;
+	const abouts = ["work", "recap", "checks", "models", "all_models", "usage", "context"] as const;
 	const status = defineTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Read only: Git, CI, pull request, agents, jobs, other computers, plan limits, paid approvals, context use. " +
+			"Read only: Git, CI, PR, agents, jobs, other computers, plan limits, paid approvals, context use. " +
 			"recap: where work stands after resume, handoff or compaction. checks: tests project files name, not run, with last results. " +
-			"models: providers, models, efforts. context: what fills the context window. revoke_paid: withdraw paid approvals if asked.",
+			"models: providers, efforts. usage: weekly runs and limits. context: token use. revoke_paid: revoke if asked.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
 		],
@@ -376,8 +380,10 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 						? await recap(host, ctx)
 					: about === "checks"
 						? (await host.core.call("verify.discover", { cwd: ctx.cwd })).text
-					: about === "models"
-						? await models(host, ctx)
+					: about === "models" || about === "all_models"
+						? await models(host, ctx, about === "all_models")
+					: about === "usage"
+						? (await host.core.call("usage.summary", { by: "model" })).text
 						: await work(host, ctx);
 			return { content: [{ type: "text", text }], details: { about: about ?? "work" } };
 		},

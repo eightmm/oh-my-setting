@@ -69,6 +69,15 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(said.contains("workspace spend limit is reached"), "{said}");
     assert!(!said.contains("resets in"), "{said}");
+    let status = rig.cli(&["status"]);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        text.contains("weekly 80%") && text.contains("spend_limit blocked"),
+        "{text}"
+    );
+    assert!(!text.contains("spend_limit 0%"));
+    let usage = rig.json(&["status", "--usage"]);
+    assert!(!usage["quota"].to_string().contains("spend_limit"));
 
     // With credits on the account the plan limit alone would not stop the CLI.
     rig.put("codex.limits", &limits(99, true));
@@ -87,20 +96,57 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
     let out = rig.cli(&["run", "w"]);
     assert!(!out.status.success());
     assert_eq!(rig.model_calls().len(), 3);
-    // Limits that cannot be read are no proof of a covered run.
-    rig.put("codex.limits", r#"{"id":3,"result":{}}"#);
-    let out = rig.cli(&["run", "--provider", "codex", "v"]);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("billing_blocked"));
-    // A failed read says why, as the server put it.
+    // A read that fails is tried once more; then the last good reading stands for 15
+    // minutes, saying so, and is judged as before: this one is spent.
+    rig.put("codex.limits", &limits(100, false));
+    rig.json(&["status", "--json"]);
+    let servers = || rig.read("calls").matches("codex app-server").count();
+    let before = servers();
     rig.put(
         "codex.limits",
         r#"{"id":3,"error":{"code":-32603,"message":"failed to fetch codex rate limits: error sending request"}}"#,
     );
     let codex = &rig.json(&["status", "--json"])["providers"][0];
-    assert_eq!(codex["billing"], "unknown");
+    assert_eq!(servers() - before, 2);
+    assert_eq!(
+        (&codex["billing"], &codex["state"]),
+        (&json!("subscription"), &json!("exhausted"))
+    );
     let notes = codex["notes"].to_string();
+    let said =
+        "this reading failed (plan limits could not be read: failed to fetch codex rate limits";
     assert!(
-        notes.contains("plan limits could not be read: failed to fetch codex rate limits"),
+        notes.contains(said) && notes.contains("ago stands"),
+        "{notes}"
+    );
+    let out = rig.cli(&["run", "--provider", "codex", "v"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("quota_exhausted"));
+    // Older, it is no proof of a covered run.
+    rig.age("codex", 901);
+    rig.put("codex.limits", r#"{"id":3,"result":{}}"#);
+    let out = rig.cli(&["run", "--provider", "codex", "v"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("billing_blocked"), "{said}");
+    let codex = &rig.json(&["status", "--json"])["providers"][0];
+    assert_eq!(
+        (&codex["billing"], &codex["quota"]),
+        (&json!("unknown"), &Value::Null)
+    );
+    assert!(
+        codex["notes"]
+            .to_string()
+            .contains("plan limits could not be read")
+    );
+    // Claude's extra usage at its own spend limit pays for nothing more.
+    rig.put(
+        "claude.usage",
+        r#"{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"extra_usage":{"is_enabled":true,"spend_limit_reached":true},"limits":[{"kind":"weekly_all","percent":20,"resets_at":"2099-01-01T00:00:00Z"}]}}}}"#,
+    );
+    let claude = &rig.json(&["status", "--json"])["providers"][1];
+    assert_eq!(claude["quota"]["overage"], "disabled");
+    let notes = claude["notes"].to_string();
+    assert!(
+        notes.contains("extra usage spend limit reached: credits can't pay"),
         "{notes}"
     );
     // The same holds when the limit is only met during the run.
@@ -322,6 +368,93 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
 }
 
 #[test]
+fn a_reading_that_stands_in_routes_only_where_credits_cannot_take_over() {
+    let rig = Rig::new();
+    let status = |id: &str| {
+        let all = rig.json(&["status", "--json"])["providers"].clone();
+        let all = all.as_array().unwrap().iter();
+        all.into_iter().find(|p| p["id"] == id).unwrap().clone()
+    };
+    let routes = |id: &str| {
+        let named = rig.cli(&["run", "--dry-run", "--provider", id, "u"]);
+        let plan = rig.json(&["run", "--dry-run", "--json", "u"]);
+        // Unnamed, one that does not route is passed over.
+        let listed = plan["choices"].as_array().unwrap().iter();
+        let listed = listed.into_iter().any(|c| c["provider"] == id);
+        let ok = named.status.success();
+        let blocked = String::from_utf8_lossy(&named.stderr).contains("billing_blocked");
+        assert!(ok || blocked && !listed, "{named:?} {plan}");
+        ok
+    };
+    let flag = |name: &str, on: bool| match on {
+        true => rig.put(name, ""),
+        false => fs::remove_file(rig.home.join(name)).unwrap_or_default(),
+    };
+    // Codex: only with credits known off. Its guard keeps billing unknown otherwise.
+    let failed =
+        r#"{"id":3,"error":{"code":-32603,"message":"failed to fetch codex rate limits"}}"#;
+    for (credits, ok, billing) in [
+        (r#","credits":{"hasCredits":true}"#, false, "unknown"),
+        ("", false, "unknown"),
+        (r#","credits":{"hasCredits":false}"#, true, "subscription"),
+    ] {
+        let limits = format!(
+            r#"{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":50,"resetsAt":4102444800}}{credits}}}}}}}"#
+        );
+        rig.put("codex.limits", &limits);
+        assert!(routes("codex"), "{limits}");
+        rig.put("codex.limits", failed);
+        let codex = status("codex");
+        assert_eq!(
+            (&codex["quota"]["kept"], &codex["billing"]),
+            (&json!(true), &json!(billing)),
+            "{limits}"
+        );
+        assert_eq!(routes("codex"), ok, "{limits}");
+    }
+    // Claude without a word on extra usage: shown, not routed.
+    rig.put(
+        "claude.usage",
+        r#"{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"limits":[{"kind":"weekly_all","percent":20,"resets_at":"2099-01-01T00:00:00Z"}]}}}}"#,
+    );
+    assert!(routes("claude"));
+    flag("claude.unread", true);
+    assert_eq!(status("claude")["quota"]["kept"], true);
+    assert!(!routes("claude"));
+    // Logged out meanwhile: a new reading, nothing kept.
+    rig.put("claude.auth", r#"{"loggedIn":false}"#);
+    let claude = status("claude");
+    assert_eq!(
+        (&claude["auth"], &claude["quota"]),
+        (&json!("required"), &Value::Null),
+        "{claude}"
+    );
+    assert!(
+        !claude["notes"].to_string().contains("ago stands"),
+        "{claude}"
+    );
+    // Kiro never says whether credits pay: up to 80% used it routes.
+    let kiro = |used: u32| {
+        format!(
+            r#"{{"type":"runFinished","data":{{"status":"success","finalText":"Estimated Usage | resets on 2099-01-01 | KIRO PRO\nCredits ({used}.00 of 100 covered in plan), {used}.0%"}}}}"#
+        )
+    };
+    for (used, ok) in [(50, true), (90, false)] {
+        flag("kiro.unread", false);
+        rig.put("kiro.usage", &kiro(used));
+        assert!(routes("kiro"), "{used}");
+        flag("kiro.unread", true);
+        let kept = status("kiro");
+        assert_eq!(
+            (&kept["quota"]["kept"], &kept["billing"]),
+            (&json!(true), &json!("subscription")),
+            "{kept}"
+        );
+        assert_eq!(routes("kiro"), ok, "{used}");
+    }
+}
+
+#[test]
 fn metered_and_unknown_billing_are_never_used_by_default() {
     let rig = Rig::new();
     rig.put(
@@ -458,20 +591,37 @@ fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
 #[test]
 fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     let rig = Rig::new();
+    // A server of the user's that lists its model, as `GET /v1/models` does, until it stops.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = stopped.clone();
+    std::thread::spawn(move || {
+        for mut stream in server.incoming().flatten() {
+            use std::io::{Read, Write};
+            let mut asked = [0; 1024];
+            let _ = stream.read(&mut asked);
+            let body = r#"{"object":"list","data":[{"id":"qwen-9-coder"}]}"#;
+            let _ = match stop.load(std::sync::atomic::Ordering::SeqCst) {
+                true => write!(stream, "HTTP/1.0 503 Service Unavailable\r\n\r\n"),
+                false => write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}"),
+            };
+        }
+    });
     // Fragments that match a route of each kind before the plan.
     let first = r#"["m-9", "opus", "any", "qwen", "sonnet"]"#;
     let fragments = format!("fast = {first}\nbalanced = {first}\ndeep = {first}");
     rig.config(&format!(
-        "[providers.pi]\nown_hosts = [\"gpu-box\"]\n{fragments}\n"
+        "[providers.pi]\nown_hosts = [\"gpu-box\"]\n{fragments}\n[local]\nworkers = 2\n"
     ));
-    let row = |provider: &str, id: &str, url: &str| json!({"provider": provider, "id": id, "baseUrl": url, "reasoning": true});
+    let row = |provider: &str, id: &str, url: &str| json!({"provider": provider, "id": id, "baseUrl": url, "reasoning": true, "contextWindow": 32768});
     let catalog = json!({"id": "1", "data": {"models": [
         row("openai-codex", "gpt-9-luna", "https://chatgpt.com/backend-api"),
         row("github-copilot", "claude-sonnet-9", "https://api.individual.githubcopilot.com"),
         row("minimax", "m-9", "https://api.minimax.test"),
         row("anthropic", "claude-opus-9", "https://api.anthropic.com"),
         row("deepinfra", "any/model", "https://api.deepinfra.test"),
-        row("ollama", "qwen-9-coder", "http://127.0.0.1:11434/v1"),
+        row("ollama", "qwen-9-coder", &format!("http://127.0.0.1:{port}/v1")),
         row("lab", "qwen-9-big", "http://gpu-box:8000/v1"),
         row("google-ai-ultra", "gemini-9-neon", "https://generativelanguage.googleapis.com"),
     ]}});
@@ -533,9 +683,7 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
         "{notes}"
     );
     assert!(
-        notes.contains(
-            "on computers of yours, not checked yet; they run only when named: ollama, lab"
-        ),
+        notes.contains("OMS also picks it for light work while its server answers: ollama, lab"),
         "{notes}"
     );
     let agy = &rig.json(&["status"])["providers"][2];
@@ -581,6 +729,119 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     };
     assert!(verified("ollama/qwen-9-coder").is_i64(), "{models}");
     assert_eq!(verified("minimax/m-9"), Value::Null);
+    // Having worked, and listed by its server, it takes fast work unnamed, and
+    // other light work when the plans cannot.
+    let fast = c.finish("look", json!({"profile": "fast"}));
+    assert_eq!(
+        (&fast["provider"], &fast["model"]),
+        (&json!("pi"), &json!("ollama/qwen-9-coder")),
+        "{fast}"
+    );
+    let route = fast["route"].to_string();
+    assert!(route.contains("local: up, verified"), "{route}");
+    // A local run whose failure lets another try passes the run on, and says why.
+    let failed = c.finish("FAKE=quota@pi", json!({"profile": "fast"}));
+    assert_eq!(failed["status"], "succeeded", "{failed}");
+    assert_ne!(failed["provider"], "pi", "{failed}");
+    let first = &failed["attempts"][0];
+    assert_eq!(
+        (&first["provider"], &first["model"]),
+        (&json!("pi"), &json!("ollama/qwen-9-coder")),
+        "{failed}"
+    );
+    // Its server takes two runs at once, named or not: it is usually one GPU.
+    let calls = || {
+        rig.model_calls()
+            .iter()
+            .filter(|c| c.contains("qwen-9-coder"))
+            .count()
+    };
+    let before = calls();
+    let named = json!({"provider": "pi", "model": "ollama/qwen-9-coder"});
+    let mut held: Vec<_> = (0..2)
+        .map(|i| c.run(&format!("FAKE=gate {i}"), named.clone()))
+        .collect();
+    crate::rig::eventually("two run on it", || calls() - before == 2);
+    // Picked by OMS, it does not wait while another can take the run.
+    let passed = c.finish("look past", json!({"profile": "fast"}));
+    assert_eq!(passed["provider"], "codex", "{passed}");
+    assert_eq!(
+        passed["attempts"][0]["error"]["kind"], "limit_reached",
+        "{passed}"
+    );
+    // Named, it waits.
+    held.push(c.run("FAKE=gate 2", named.clone()));
+    let third = c.until(|n| n.to_string().contains("2 runs use the server of"));
+    assert_eq!(calls() - before, 2, "{third}");
+    rig.put("open", "");
+    for id in &held {
+        assert_eq!(c.wait(id)["status"], "succeeded");
+    }
+    let plan = String::from_utf8(rig.cli(&["run", "--dry-run", "x"]).stdout).unwrap();
+    let last = plan
+        .lines()
+        .rfind(|l| l.contains(" chosen: ") || l.contains(" fallback: "))
+        .unwrap_or_default();
+    assert!(
+        last.starts_with("pi ollama/qwen-9-coder") && last.contains("fallback"),
+        "{plan}"
+    );
+    let review = rig.cli(&[
+        "run",
+        "--dry-run",
+        "--profile",
+        "deep",
+        "--action",
+        "review",
+        "x",
+    ]);
+    let review = String::from_utf8(review.stdout).unwrap();
+    assert!(
+        review.contains("pi skipped: local models: deep work stays"),
+        "{review}"
+    );
+    let fast = || {
+        String::from_utf8(
+            rig.cli(&["run", "--dry-run", "--profile", "fast", "x"])
+                .stdout,
+        )
+    };
+    // Off: as before.
+    let config = rig.read(".config/oms-v2/config.toml");
+    assert!(fast().unwrap().contains("local: up"));
+    rig.config(&config.replace("workers = 2", "workers = 2\nauto = false"));
+    assert!(!fast().unwrap().contains("local"));
+    let mut off = rig.serve();
+    let run = off.finish("look", json!({"profile": "fast"}));
+    assert_eq!(run["provider"], "codex", "{run}");
+    assert_eq!(run["attempts"], json!([]), "{run}");
+    rig.config(&config);
+    // A server that stopped after routing last asked it is passed over at the start.
+    assert!(fast().unwrap().starts_with("pi ollama/qwen-9-coder"));
+    stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+    let passed = c.finish("look", json!({"profile": "fast"}));
+    assert_eq!(passed["provider"], "codex", "{passed}");
+    let first = &passed["attempts"][0];
+    assert_eq!(first["provider"], "pi", "{passed}");
+    assert_eq!(first["error"]["kind"], "transport_error", "{passed}");
+    let said = first["error"]["message"].as_str().unwrap_or_default();
+    assert!(said.contains("ollama/qwen-9-coder is down"), "{passed}");
+    stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+    // The same model at another address has not worked there yet.
+    let moved = catalog
+        .to_string()
+        .replace(&format!("127.0.0.1:{port}"), &format!("localhost:{port}"));
+    rig.put("pi.models", &moved);
+    c.call("providers.list", json!({"refresh": true})).unwrap();
+    let models = rig.json(&["models", "pi"])[0]["models"].clone();
+    let at = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "ollama/qwen-9-coder");
+    assert_eq!(at.unwrap()["last_verified_at"], Value::Null, "{models}");
+    let plan = fast().unwrap();
+    assert!(plan.starts_with("codex"), "{plan}");
 }
 
 #[test]
@@ -1545,4 +1806,76 @@ fn a_group_keeps_the_billing_rules_of_each_run() {
     );
     assert_eq!(refused.unwrap_err()["data"]["kind"], "billing_blocked");
     assert_eq!(rig.model_calls().len(), 1, "only agy answered");
+}
+
+#[test]
+fn the_model_view_keeps_the_newest_of_each_family_and_a_hidden_model_still_runs() {
+    let rig = Rig::new();
+    let levels = r#"[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]"#;
+    let slugs = [
+        "gpt-9.2-sol",
+        "gpt-9.2-sol-healthcare",
+        "gpt-9.1-sol",
+        "gpt-9-luna",
+        "gpt-8-luna",
+        "gpt-9-astra",
+        "gpt-9-astra-2026-01-02",
+    ];
+    let models: Vec<String> = slugs
+        .iter()
+        .map(|s| {
+            format!(r#"{{"slug":"{s}","visibility":"list","supported_reasoning_levels":{levels}}}"#)
+        })
+        .collect();
+    rig.put(
+        "codex.models",
+        &format!(r#"{{"models":[{}]}}"#, models.join(",")),
+    );
+    let text = |args: &[&str]| String::from_utf8(rig.cli(args).stdout).unwrap();
+    let view = text(&["models", "codex"]);
+    let rows: Vec<_> = view.lines().skip(1).take(4).collect();
+    let words = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        rows.iter().map(|l| words(l)).collect::<Vec<_>>(),
+        [
+            "gpt-9.2-sol low…high default, +healthcare",
+            "gpt-9-luna low…high fast",
+            "gpt-9-astra low…high deep",
+            "+3 older hidden",
+        ],
+        "{view}"
+    );
+    assert!(
+        view.contains("+3 older hidden: `oms-v2 models --all`"),
+        "{view}"
+    );
+    let all = text(&["models", "codex", "--all"]);
+    assert_eq!(all.lines().count(), 1 + slugs.len(), "{all}");
+    assert!(!all.contains("hidden"), "{all}");
+    // The server sends the same view beside the catalog, which stays whole.
+    let mut c = rig.serve();
+    let listed = c.call("providers.list", json!({})).unwrap();
+    let codex = |v: &Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "codex")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(
+        codex(&listed["providers"])["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        slugs.len()
+    );
+    assert_eq!(codex(&listed["models"])["hidden"], 3);
+    // Hidden is only out of sight: named, it runs.
+    let run = c.finish("x", json!({"provider": "codex", "model": "gpt-9.1-sol"}));
+    assert_eq!(
+        (run["status"].as_str(), run["model"].as_str()),
+        (Some("succeeded"), Some("gpt-9.1-sol")),
+        "{run}"
+    );
 }

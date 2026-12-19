@@ -167,7 +167,8 @@ follow-up that waits for the run (`queued_followup`).
   only to the CLI it belongs to. So are `BASH_ENV`, `ENV` and exported Bash
   functions, which a worker's shell would run first. `oms-v2 doctor` lists what was kept back.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
-  `local`, a model on a computer of yours that Pi reaches, runs when it is named.
+  `local`, a model on a computer of yours that Pi reaches, runs when it is named,
+  and for light work also unnamed ([models on your computers](#models-on-your-computers)).
 - A plan login and its remaining quota are separate questions, and so are
   credits. Status shows each one, or says that it is not known.
 
@@ -184,14 +185,15 @@ call. Percentages in the pane and in status are the share *left* ("8% left · we
 
 | | Asked with | What comes back | What OMS makes of it | Not read |
 |---|---|---|---|---|
-| codex | `codex app-server`: `account/rateLimits/read` | `primary`/`secondary` windows (`usedPercent`, `windowDurationMins`, `resetsAt`), limits of single models in `rateLimitsByLimitId`, `credits.hasCredits`/`unlimited`, `spendControlReached`, `ordinaryUsageAllowed`, `planType` | one window per entry, named by its length (`5h`, `weekly`); credits on → refuse from 98%; the two refusals below | `individualLimit`, `rateLimitReachedType`, credit balance |
-| claude | `claude -p` control request `get_usage` | `rate_limits.limits[]` (`kind`, `percent_precise`, `resets_at`, model `scope`), `extra_usage.is_enabled`, `credits_can_pay` | `weekly`, `5h`, and `<model>-weekly` for a limit of one model; extra usage on → refuse from 98% | `locked_reason`, `extra_usage.spend_limit_reached`, `is_active` of a model's limit |
-| agy | `agy usage --json` | groups of models, each with buckets (`remaining_fraction`, `reset_time`) | `gemini-weekly`, `3p-5h` …, each for its own group of models; the pane shows the group that binds first | the group descriptions |
+| codex | `codex app-server`: `account/rateLimits/read` | `primary`/`secondary` windows (`usedPercent`, `windowDurationMins`, `resetsAt`), limits of single models in `rateLimitsByLimitId`, a member's own cap `individualLimit` (`remainingPercent`, `resetsAt`), `credits.hasCredits`/`unlimited`, `spendControlReached`, `ordinaryUsageAllowed`, `rateLimitReachedType`, `planType` | one window per entry, named by its length (`5h`, `weekly`), and `individual` for a capped member; credits on → refuse from 98%; the refusals below | credit balance |
+| claude | `claude -p` control request `get_usage` | `rate_limits.limits[]` (`kind`, `percent_precise`, `resets_at`, model `scope`, `is_active`), `locked_reason`, `extra_usage.is_enabled`, `credits_can_pay`, `spend_limit_reached` | `weekly`, `5h`, and `<model>-weekly` for a limit of one model; one that is not active is left out only while extra usage cannot pay (off, or at its spend limit, which also adds the note "extra usage spend limit reached: credits can't pay"); extra usage on → refuse from 98%; a locked plan is a refusal | |
+| agy | `agy usage --json` | groups of models, each with buckets (`remaining_fraction`, `reset_time`) | `gemini-weekly`, `3p-5h` …, each for its own group of models; the pane shows each group: `Gemini <1% left · 2d \| Claude/GPT 91% left · 5d` | the group descriptions |
 | kiro | `kiro-cli chat --no-interactive /usage` (text) | `resets on DATE \| PLAN` and `Credits (X of N covered in plan), P%` | one `monthly` window of P% used; credits beyond the plan unknown → refuse from 98% | — |
-| pi | — | Pi reads no plan limits | "Pi reports no limits"; its routes run only when named | — |
+| pi | — | Pi reads no plan limits | "Pi reports no limits"; its routes run only when named, a local one also for light work | — |
 
 A reading that fails says why in the provider's notes, such as Codex's own `failed to
-fetch codex rate limits`, and the account runs nothing until a reading succeeds.
+fetch codex rate limits`; how long the last good one stands in is under
+[How long a reading lives](#billing).
 
 **Refusals beside the limits.** Codex can refuse plan use while its 5-hour and weekly
 windows have room. OMS refuses then too, because it cannot tell whether a run would
@@ -201,6 +203,9 @@ spend the workspace's credits or fail, and names the cause instead of a window:
 |---|---|---|
 | `spendControlReached` | workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply | when the admin raises it; no reset time is known |
 | `ordinaryUsageAllowed: false` | plan usage not allowed now; only credits would run | unknown |
+| `rateLimitReachedType`, such as `workspace_member_credits_depleted` | limit reached, in Codex's words | unknown |
+| a member's `individualLimit` without its `remainingPercent` | member cap unread: the cap may be spent | unknown |
+| Claude's `locked_reason`, on any limit, of any kind | plan locked, with its reason where it is text | unknown |
 
 Neither borrows the reset of another window, and neither expires by itself: it holds
 until a later reading no longer reports it.
@@ -219,7 +224,8 @@ providers do not say it in their stream, so it is absent there.
 
 **How long a reading lives.** A login, its plan limits and its models are read by
 starting the provider's CLI. A session keeps a reading for 5 minutes (15 seconds when
-billing is unclear), forgets it when a run of that provider ends, and reads again at
+billing is unclear; while the limits keep failing to be read, 15 seconds, then 60, then
+5 minutes), forgets it when a run of that provider ends, and reads again at
 once for `refresh` (`oms-v2 status`; Pi's own panels do not send it) and before a run starts. The limits' reset time is
 checked against the clock at every look. Sessions of one user share the readings of a
 settled subscription login (`cache/`, private files): one of them starts the CLI, the
@@ -233,11 +239,21 @@ checks are as strict as without sharing; what sharing can show is the state of u
 5 minutes ago, also after a new login or logout in another terminal. Commands such as
 `oms-v2 status` always ask the CLIs themselves and keep what they read, for the sessions
 and for `oms-v2 doctor`, which only shows the last reading. The file holds what `providers.list` shows, without
-notes that contain an address. A reading takes at most 15 seconds, waiting for another
-session included. A CLI that has not answered by then is shown as unknown with the note
-"its CLI did not answer within 15 s"; the failure is kept, but the last reading is not
-replaced, so `oms-v2 doctor` still shows it. A run is judged as for any login whose
-billing is unknown, not on that last reading.
+notes that contain an address. A reading takes at most 15 seconds (Kiro, whose `/usage`
+opens a chat: 25), and one that fails, by time or because the limits could not be read,
+is tried once more, so at most twice that, waiting for another session included. After
+that the last good reading stands in for up to 15 minutes from when it was read: it is
+shown with its age ("read 4m ago") and the note "this reading failed (…); the one from
+4m ago stands", and runs are judged on it with the usual margins, but start only where
+use since then cannot have moved silently to credits: credits known to be off (agy's
+runs switch them off themselves); for Kiro, which never says, at most 80% used; with `allow_credit_overage`, always. Otherwise
+the reading is shown and no run starts on it, and a Codex account shows billing unknown, as
+for any Codex reading without limits. A login that now says
+it is logged out or metered is a new reading, not a failure. Older than 15 minutes, the
+account is shown as unknown with the note, such as "its CLI did not answer within 15 s",
+and a run is judged as for any login whose billing is unknown; `oms-v2 doctor` still
+shows the last reading, and `oms-v2 doctor --deep` waits for each login as long as its
+reading may take.
 
 ### Paid runs
 
@@ -348,7 +364,7 @@ its class, its maker (`vendor`) where the id tells it, and where it computes
 | `subscription` | a sign-in Pi documents as a plan, at that plan's own address | also picked by OMS, where `[providers.pi]` lists name fragments |
 | `unknown` | another sign-in, such as OpenAI's at api.openai.com (an API organization may pay for it per token, which OMS cannot tell), or a plan sign-in sent to another address | only when named, with `subscription_only = false`, as a paid run |
 | `metered` | an API key | only when named, as a [paid run](#paid-runs) |
-| `local` | an endpoint on this computer (`localhost`, `127.*`, `[::1]`) or on one listed in `own_hosts` | only when named; whether it answers is not checked yet |
+| `local` | an `http(s)` endpoint on this computer (`localhost` or a loopback address such as `127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`; `0.0.0.0` is not one) or on one listed in `own_hosts`, by exact name; an address with `\` or another sign a URL parser could read otherwise is `cloud` | when named, and for light work once it has worked ([below](#models-on-your-computers)) |
 
 ```toml
 [providers.pi]
@@ -361,7 +377,8 @@ alone; agy has its own. One model through several routes stays several routes, e
 with its own account and limits; `vendor` says that they are one model. Each model
 also carries `last_verified_at`, when a run of that account on it last succeeded,
 taken from the run records. In the pane each provider in Pi has a row, such as
-`github-copilot  available · Pi reports no limits` or `ollama  local · qwen… · not checked`.
+`github-copilot  available · Pi reports no limits` or `ollama  local · qwen… · up` (`down`,
+or `not checked` before routing has looked at its server).
 
 ### Pi's own model
 
@@ -399,10 +416,44 @@ The run's route records these reasons and why others were skipped. Its
 `tried` (ran first and failed) or `skipped`, with its reasons and, for a skip,
 the failure kind: little quota left with the share, a capability the adapter
 lacks (`write` for Kiro), a missing login, a paid account, or a login outside
-`order` (Kiro and Pi by default), which is never read for it. `oms-v2 run
+`order` (Kiro and Pi by default), which is never read for it; Pi is read when a
+model on your computers may take the run. `oms-v2 run
 --dry-run`, `route.resolve` and `oms_status about=models` show the same list
 without asking a model; the Hub's report shows it for a run. Small tasks need
 no worker at all; the tool text tells the main model so.
+
+### Models on your computers
+
+A model that Pi reaches on this computer or on one in `own_hosts` costs nothing and
+uses no plan, so OMS also picks it unnamed, through Pi's own login, when all of
+these hold:
+
+- its server lists it: `GET {baseUrl}/models` answers within 1 s in all, over plain
+  HTTP and without a key, in at most 256 KiB. This computer is reached without a name
+  lookup. The answer holds for 60 s for every session; only routing asks, never the
+  HUD, and OMS never starts or stops the server. The address OMS keeps and shows has
+  no user name, password, query or fragment.
+- a run on it at the same address has succeeded before (`last_verified_at`): name it
+  once to start, and again after its `baseUrl` changes.
+- the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless
+  it asks for `deep`, or a subtask or write run of the `fast` profile. `deep` work,
+  verification and larger reviews stay on the plans.
+- the task and diff, at about 4 characters a token, take at most half of its
+  context window; the rest is for its instructions, what it reads and its answer.
+
+For `fast` work it ranks first; for other light work it is the fallback after the
+plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands
+the run to it instead of a wait for a reset. A recent failure moves it last like any other, and
+`on_quota_exhausted = "stop"` still stops. The route says why, as `local: up,
+verified 2h ago, a read-only question`, or why not, as `local models:
+vllm/qwen4: down (connection refused)`. Before the run starts on it, OMS asks the
+server again, and one that is down by then is passed over with `transport_error`. A failed run falls back as usual and is
+recorded. Its server takes `[local] workers` runs at once (4 unless set), named or
+not, since it is usually one GPU; `localhost`, `127.0.0.1` and `[::1]` on one port
+are one server. These runs do not count against Pi's `max_provider_workers`. When
+all are taken, a run OMS picked it for moves on to its next choice (`limit_reached`
+in its attempts) and waits only when it is the last. `[local] auto = false` turns
+the unnamed choice off.
 
 agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
 exists, but Google ranks it beside Neon, not above it, both draw on the same
@@ -440,6 +491,35 @@ an error. Pi would lower it silently, so OMS asks Pi for its model map first.
 Places are file locks that the kernel frees when a session ends or dies, so a
 crash leaves none behind. A run that finds all of them taken waits and says so;
 nothing decides who is next.
+
+## How models are shown
+
+`oms-v2 models`, the Hub's models tab, `/oms models` and `oms_status about=models`
+show each account's models from the core's one view (`models` of
+`providers.list`). It reads the shape of names, never a list of them:
+
+- The family of a model is its name without version numbers and date:
+  `gpt-9.2-sol`, `gpt-9.1-sol` and `gpt-9-sol` are one family. Only the newest of
+  each family is shown.
+- A dated snapshot (`…-2026-01-02`, `…-20260102`) goes behind the same name
+  without the date. A variant `<name>-<word>` (`-healthcare`, `-mini`) goes behind
+  `<name>` and is named on its row as `+healthcare`.
+- What automatic routing picks on that account for each profile by its settings
+  stays, marked `default` (an ask's profile), `fast` or `deep`; a spent plan keeps
+  these marks. So does a model that a run of that account last succeeded on in the
+  past 30 days, as far as the kept run records go (`used 3d ago`). A model on this
+  computer is marked `local`, and `only when named` where routing runs it only then.
+- An account that needs a login, or is a metered API key, is one line with its
+  count. So is a group of Pi's models paid for otherwise than the account, such as
+  an API key Pi found: `openai (billing unknown): 45 models, run only when named`.
+- An account that shows the same models as an earlier one says `same as codex`,
+  or `same models as codex, but:` with the rows whose efforts differ.
+- Each account ends with `+N older hidden`, and the view with how to list them
+  all: `oms-v2 models --all`, `/oms models all`, the Hub's `a`, or
+  `oms_status about=all_models`.
+
+Nothing is taken out of routing: a hidden model still runs when a request names
+it, and `oms-v2 --json models` keeps the whole catalog.
 
 ## Settings
 
@@ -485,6 +565,10 @@ keep_runs = 200
 
 [goal]
 check_sandbox = true                # a goal's check: no network, an empty home
+
+[local]
+auto = true                         # models on your computers also for light work, unnamed
+workers = 4                         # runs at once on one server of yours
 
 [providers.agy]                     # name fragments, matched against the catalog
 fast = ["hydrogen"]

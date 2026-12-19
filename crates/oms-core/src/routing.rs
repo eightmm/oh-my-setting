@@ -18,10 +18,28 @@ pub struct Want<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub main_provider: Option<&'a str>,
+    /// Who made the result a verify checks.
+    pub author: Option<Author<'a>>,
     /// The run continues an earlier session.
     pub resume: bool,
     /// The account the user agreed to pay for.
     pub paid: Option<&'a str>,
+    /// The login whose models on computers of the user's this request may go to
+    /// although nobody named them; None when `[local] auto` is off.
+    pub local: Option<&'a str>,
+    /// The caller chose the profile: a review is deep only by default.
+    pub profile_named: bool,
+    /// Bytes of the task, and of the diff a review carries; None when not known.
+    pub task_bytes: usize,
+    pub diff_bytes: Option<usize>,
+}
+
+/// The account, model and vendor of a result under check.
+#[derive(Clone, Copy, Debug)]
+pub struct Author<'a> {
+    pub login: &'a str,
+    pub model: Option<&'a str>,
+    pub vendor: Option<&'static str>,
 }
 
 impl Want<'_> {
@@ -166,10 +184,32 @@ pub fn plan(
             .ok_or_else(|| Failure::invalid(format!("unknown provider `{id}`")))?;
         match candidate(want, status, cfg, project, order > 0) {
             Ok(mut choice) => {
-                // An independent view is worth more from another vendor.
+                let theirs = choice.model.vendor.as_deref().or(vendor(&status.vendor));
+                // A result is not checked by the model that made it.
+                let model = crate::served::normalize(&choice.model.id);
+                if let Some(a) = want.author
+                    && a.login == id
+                    && a.model.map(crate::served::normalize) == Some(model)
+                {
+                    let text = format!(
+                        "{id} with {} made the result under check; name another of its models, or let another account check it",
+                        choice.model.id
+                    );
+                    excluded.push(Excluded {
+                        provider: id.into(),
+                        reason: Failure::invalid(text),
+                    });
+                    continue;
+                }
+                // An independent view is worth more from another vendor, most of all
+                // than the author's.
                 let same = matches!(want.action, Action::Ask | Action::Review | Action::Verify)
                     && main.is_some()
-                    && main == choice.model.vendor.as_deref().or(vendor(&status.vendor));
+                    && main == theirs;
+                let author = want
+                    .author
+                    .and_then(|a| a.vendor)
+                    .is_some_and(|v| theirs == Some(v));
                 let now = crate::now();
                 let window = status
                     .quota
@@ -196,6 +236,10 @@ pub fn plan(
                 let shaky = shaky(id);
                 for (flag, text) in [
                     (shaky, "failed recently, so it ranks last"),
+                    (
+                        author,
+                        "same vendor as the result's author, so it ranks lower",
+                    ),
                     (same, "same vendor as the main model, so it ranks lower"),
                     (tight > 0, "little of its plan is left, so it ranks lower"),
                     (expiring, "what is left expires soon, so it ranks higher"),
@@ -204,7 +248,7 @@ pub fn plan(
                         choice.reasons.push(text.into());
                     }
                 }
-                ranked.push(((shaky, same, tight, !expiring, order), choice));
+                ranked.push(((shaky, 1, author, same, tight, !expiring, order), choice));
             }
             Err(reason) => {
                 if reason.kind == FailureKind::QuotaExhausted && spent.is_none() {
@@ -212,6 +256,44 @@ pub fn plan(
                 }
                 excluded.push(Excluded {
                     provider: id.into(),
+                    reason,
+                });
+            }
+        }
+    }
+    let mut aside = None;
+    let local_login = want.local.filter(|_| want.provider.is_none());
+    if let Some(status) = local_login.and_then(|id| statuses.iter().find(|s| s.id == id))
+        && !ranked.iter().any(|(_, c)| c.provider == status.id)
+        && status
+            .models
+            .iter()
+            .any(|m| m.billing == Some(Billing::Local))
+    {
+        match local(want, status, cfg, project) {
+            Ok(mut choice) => {
+                let first = want.profile == Profile::Fast;
+                choice.reasons.push(
+                    if first {
+                        "it costs nothing and uses no plan, so it ranks first for fast work"
+                    } else {
+                        "it costs nothing and uses no plan: the fallback when the plans are spent \
+                         or fail"
+                    }
+                    .into(),
+                );
+                let shaky = shaky(&status.id);
+                if shaky {
+                    choice
+                        .reasons
+                        .push("failed recently, so it ranks last".into());
+                }
+                let tier = if first { 0 } else { 2 };
+                ranked.push(((shaky, tier, false, false, 0, true, ids.len()), choice));
+            }
+            Err(reason) => {
+                aside = Some(Excluded {
+                    provider: status.id.clone(),
                     reason,
                 });
             }
@@ -265,8 +347,15 @@ pub fn plan(
         });
     }
     let keep = 1 + cfg.limits.max_fallbacks;
-    let others = choices.split_off(keep.min(choices.len())).into_iter();
-    let others = others.map(|c| Excluded {
+    let mut cut = choices.split_off(keep.min(choices.len()));
+    // It costs no plan anything, so it is the fallback past the others too, unless the
+    // user wants none at all.
+    if cfg.limits.max_fallbacks > 0
+        && let Some(at) = cut.iter().position(|c| is_local(want, c))
+    {
+        choices.push(cut.remove(at));
+    }
+    let others = cut.into_iter().map(|c| Excluded {
         reason: Failure::new(
             FailureKind::LimitReached,
             format!(
@@ -280,8 +369,140 @@ pub fn plan(
     Ok(Plan {
         choices,
         excluded,
-        others: others.collect(),
+        others: others.chain(aside).collect(),
     })
+}
+
+fn is_local(want: &Want<'_>, c: &Choice) -> bool {
+    want.local == Some(c.provider.as_str()) && c.model.billing == Some(Billing::Local)
+}
+
+/// Bytes of a review's diff from which it is no light work.
+const LIGHT_DIFF: usize = 20_000;
+
+/// The work a model on a computer of the user's takes unnamed: light and bounded.
+fn lane(want: &Want<'_>) -> std::result::Result<String, String> {
+    let fast = want.profile == Profile::Fast;
+    if want.resume {
+        return Err("a follow-up stays with its session".into());
+    }
+    if want.profile_named && want.profile == Profile::Deep {
+        return Err("deep work stays on the plans".into());
+    }
+    match want.action {
+        Action::Verify => Err("verification stays on the plans".into()),
+        _ if want.mode == Mode::Write && !fast => {
+            Err("it writes only for the fast profile, or when named".into())
+        }
+        Action::Delegate if !fast => {
+            Err("it takes subtasks only for the fast profile, or when named".into())
+        }
+        Action::Review => match want.diff_bytes {
+            None => Err("the size of the diff is not known".into()),
+            Some(n) if n >= LIGHT_DIFF => Err(format!(
+                "a diff of {} kB is no light review",
+                n.div_ceil(1000)
+            )),
+            Some(_) => Ok("a small review".into()),
+        },
+        Action::Ask if want.mode == Mode::ReadOnly => Ok("a read-only question".into()),
+        _ if fast => Ok("fast work".into()),
+        _ => Err("only light work goes to it unnamed".into()),
+    }
+}
+
+/// Why a model may take this request unnamed, or why it may not.
+fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Result<String, String> {
+    let now = crate::now();
+    let Some(verified) = model.last_verified_at else {
+        return Err("no run on it has succeeded yet; name it once".into());
+    };
+    let health = model.health.as_ref().ok_or("its server was not checked")?;
+    if !health.up {
+        return Err(format!(
+            "down ({})",
+            health.why.as_deref().unwrap_or("no answer")
+        ));
+    }
+    let window = model
+        .context_window
+        .ok_or("its context window is not known")?;
+    // A rough count: the other half is for its instructions, what it reads and its answer.
+    let tokens = (want.task_bytes + want.diff_bytes.unwrap_or(0)) / 4;
+    if tokens as u64 * 2 > window {
+        return Err(format!(
+            "the request, about {tokens} tokens, takes more than half of its {window}"
+        ));
+    }
+    // Doctor reads the last answer, however old; a run asks again if it is older.
+    let age = now - health.checked_at;
+    let when = if age >= crate::provider::pi::HEALTH_SECS {
+        format!(" {} ago", billing::span(age))
+    } else {
+        String::new()
+    };
+    Ok(format!(
+        "local: up{when}, verified {} ago, {lane}",
+        billing::span(now - verified)
+    ))
+}
+
+/// A model on a computer of the user's for a request that named none, or why none.
+fn local(want: &Want<'_>, status: &Status, cfg: &Config, project: &Project) -> Result<Choice> {
+    let skip = |kind, text: String| Failure::new(kind, format!("local models: {text}"));
+    let lane = lane(want).map_err(|e| skip(FailureKind::PermissionDenied, e))?;
+    let excluded = cfg.provider(&status.provider).exclude.unwrap_or_default();
+    let mut why = Vec::new();
+    let mut found = None;
+    let local = status
+        .models
+        .iter()
+        .filter(|m| m.billing == Some(Billing::Local));
+    // The one that last worked, of those that may take it.
+    for model in local {
+        let verdict = if excluded.iter().any(|x| model.id.contains(x.as_str())) {
+            Err("excluded in the config".into())
+        } else if project.denies(&status.provider, &model.id) {
+            Err("denied by this project".into())
+        } else {
+            eligible(want, model, &lane)
+        };
+        match verdict {
+            Ok(reason)
+                if found.as_ref().is_none_or(|(m, _): &(&ModelInfo, _)| {
+                    m.last_verified_at < model.last_verified_at
+                }) =>
+            {
+                found = Some((model, reason));
+            }
+            Ok(_) => {}
+            Err(e) => why.push(format!("{}: {e}", model.id)),
+        }
+    }
+    let Some((model, reason)) = found else {
+        let down = why
+            .iter()
+            .all(|w| w.contains(": down (") || w.contains("not checked"));
+        let kind = if down && !why.is_empty() {
+            FailureKind::TransportError
+        } else {
+            FailureKind::PermissionDenied
+        };
+        return Err(skip(kind, why.join("; ")));
+    };
+    let named = Want {
+        model: Some(&model.id),
+        provider: None,
+        ..want.clone()
+    };
+    let mut choice = candidate(&named, status, cfg, project, want.profile != Profile::Fast)
+        .map_err(|e| skip(e.kind, format!("{}: {}", model.id, e.message)))?;
+    for line in &mut choice.reasons {
+        if line == "model requested" {
+            line.clone_from(&reason);
+        }
+    }
+    Ok(choice)
 }
 
 /// Used up, when every account that is here is; a run waits for that. Otherwise the
@@ -380,7 +601,7 @@ fn candidate(
             format!("{id} keeps no session to continue; start a new run"),
         );
     }
-    let (model, why) = pick_model(want, status, &settings)?;
+    let (model, why) = pick_model(want, status, &settings, project)?;
     let by = match want.provider {
         Some(_) => "provider named by the caller",
         None => "provider chosen by OMS",
@@ -406,6 +627,7 @@ fn pick_model(
     want: &Want<'_>,
     status: &Status,
     settings: &crate::config::Provider,
+    project: &Project,
 ) -> Result<(ModelInfo, Vec<String>)> {
     let find = |name: &str| status.models.iter().find(|m| m.id == name);
     if let Some(name) = want.model {
@@ -439,7 +661,17 @@ fn pick_model(
             b == status.billing && matches!(b, Billing::Subscription | Billing::Metered)
         })
     };
-    let usable = |m: &&ModelInfo| own(m) && !excluded.iter().any(|x| m.id.contains(x.as_str()));
+    // A verify passes over the model that made the result under check.
+    let author = want
+        .author
+        .filter(|a| a.login == status.id)
+        .and_then(|a| a.model);
+    let author = author.map(crate::served::normalize);
+    let usable = |m: &&ModelInfo| {
+        own(m)
+            && !excluded.iter().any(|x| m.id.contains(x.as_str()))
+            && author.as_deref() != Some(crate::served::normalize(&m.id).as_str())
+    };
     for fragment in settings.fragments(want.profile) {
         let hit = status
             .models
@@ -463,6 +695,21 @@ fn pick_model(
                 why.push(format!("left out unless named: {}", out.join(", ")));
             }
             return Ok((model.clone(), why));
+        }
+    }
+    if author.is_some() {
+        for profile in [Profile::Balanced, Profile::Deep, Profile::Fast] {
+            for fragment in settings.fragments(profile) {
+                let mut hit = status.models.iter().filter(usable);
+                let fits = |m: &&ModelInfo| {
+                    m.id.contains(fragment.as_str()) && !project.denies(&status.provider, &m.id)
+                };
+                if let Some(model) = hit.find(fits) {
+                    let why =
+                        format!("`{fragment}`, as its profile's model made the result under check");
+                    return Ok((model.clone(), vec![why]));
+                }
+            }
         }
     }
     Err(Failure::new(
@@ -589,6 +836,7 @@ mod tests {
             overage: crate::quota::Overage::Disabled,
             observed_at: crate::now(),
             source: "test".into(),
+            kept: false,
         });
         s
     }
@@ -616,8 +864,13 @@ mod tests {
             model: None,
             effort: None,
             main_provider: None,
+            author: None,
             resume: false,
             paid: None,
+            local: None,
+            profile_named: false,
+            task_bytes: 100,
+            diff_bytes: Some(0),
         }
     }
     /// Like the manager: the named provider, or all in `order`.
@@ -655,6 +908,122 @@ mod tests {
             ..want(Action::Delegate)
         };
         assert_eq!(ids(&go(&w, &all()).unwrap())[0], "codex");
+    }
+
+    #[test]
+    fn a_verify_keeps_the_authors_model_out_and_its_vendor_after_the_main_models() {
+        let author = |login, model, vendor| {
+            Some(Author {
+                login,
+                model: Some(model),
+                vendor,
+            })
+        };
+        // A codex delegate's result, checked for a Claude main model: Claude is the
+        // main's vendor, so it ranks lower, but codex, the author's, ranks lowest.
+        let w = Want {
+            main_provider: Some("anthropic/claude-9"),
+            author: author("codex", "gpt-6.3-astra", Some("openai")),
+            ..want(Action::Verify)
+        };
+        let p = go(&w, &all()).unwrap();
+        assert_eq!(ids(&p), ["agy", "claude", "codex"]);
+        let reasons = &p.choices[2].reasons;
+        assert!(
+            reasons
+                .iter()
+                .any(|r| r == "same vendor as the result's author, so it ranks lower"),
+            "{reasons:?}"
+        );
+        // The author's own account and model never check it, also when named.
+        let w = Want {
+            provider: Some("codex"),
+            model: Some("gpt-6.3-astra"),
+            ..w
+        };
+        let refused = go(&w, &all()).unwrap_err();
+        assert!(
+            refused
+                .message
+                .contains("codex with gpt-6.3-astra made the result under check"),
+            "{refused:?}"
+        );
+        // Another model of the same account may: it runs, and its record says how independent it was.
+        let w = Want {
+            model: Some("gpt-6-sol"),
+            ..w
+        };
+        assert_eq!(go(&w, &all()).unwrap().choices[0].model.id, "gpt-6-sol");
+        // Where only the author's account is left, another of its models checks.
+        let w = Want {
+            main_provider: None,
+            author: author("codex", "gpt-6-sol", Some("openai")),
+            ..want(Action::Verify)
+        };
+        let p = go(
+            &Want {
+                provider: Some("codex"),
+                ..w
+            },
+            &all(),
+        )
+        .unwrap();
+        assert_eq!(p.choices[0].model.id, "gpt-6.3-astra", "{p:?}");
+        // Nor one left out by the config, paid otherwise than the account, or denied by
+        // the project.
+        let mut cfg = Config::default();
+        let codex = cfg.providers.entry("codex".into()).or_default();
+        codex.exclude = Some(vec!["astra".into()]);
+        let w = Want {
+            provider: Some("codex"),
+            ..w
+        };
+        let fell = |cfg: &Config, s: &[Status], project: &Project| {
+            let p = plan(&w, s, cfg, project, &|_| false).unwrap();
+            p.choices[0].model.id.clone()
+        };
+        assert_eq!(fell(&cfg, &all(), &Project::default()), "gpt-6-luna");
+        let mut paid = all();
+        paid[0].models[0].billing = Some(Billing::Metered);
+        assert_eq!(
+            fell(&Config::default(), &paid, &Project::default()),
+            "gpt-6-luna"
+        );
+        let mut pi = status(
+            "pi",
+            "openai",
+            &[
+                "openai-codex/gpt-6-sol",
+                "anthropic/claude-opus-9",
+                "openai-codex/gpt-6-luna",
+            ],
+        );
+        pi.capabilities.set(Capability::Write, Support::Supported);
+        let mut cfg = Config::default();
+        let words = |w: &str| Some(vec![w.to_string()]);
+        let settings = cfg.providers.entry("pi".into()).or_default();
+        (settings.balanced, settings.deep, settings.fast) =
+            (words("sol"), words("opus"), words("luna"));
+        let w = Want {
+            provider: Some("pi"),
+            author: author("pi", "openai-codex/gpt-6-sol", Some("openai")),
+            ..w
+        };
+        let deny = Project {
+            deny_providers: vec!["claude".into()],
+            ..Project::default()
+        };
+        let p = plan(&w, std::slice::from_ref(&pi), &cfg, &deny, &|_| false).unwrap();
+        assert_eq!(p.choices[0].model.id, "openai-codex/gpt-6-luna");
+        // An author of no known vendor ranks nobody lower.
+        let w = Want {
+            author: author("other", "grok-9", None),
+            ..want(Action::Verify)
+        };
+        assert_eq!(
+            ids(&go(&w, &all()).unwrap()),
+            ids(&go(&want(Action::Verify), &all()).unwrap())
+        );
     }
 
     #[test]
@@ -1011,6 +1380,7 @@ mod tests {
             overage: crate::quota::Overage::Unknown,
             observed_at: crate::now(),
             source: "test".into(),
+            kept: false,
         });
         s
     }
@@ -1050,6 +1420,171 @@ mod tests {
                 .id,
             "claude-opus-5-5"
         );
+    }
+
+    /// Pi with a plan model and a model on this computer that worked before and answers.
+    fn with_local() -> Vec<Status> {
+        let mut pi = status(
+            "pi",
+            "multiple",
+            &["openai-codex/gpt-9-luna", "vllm/qwen-9"],
+        );
+        pi.models[1] = ModelInfo {
+            billing: Some(Billing::Local),
+            context_window: Some(65_536),
+            last_verified_at: Some(crate::now() - 7200),
+            endpoint: Some("http://127.0.0.1:8000/v1".into()),
+            health: Some(crate::provider::Health {
+                up: true,
+                why: None,
+                checked_at: crate::now() - 5,
+            }),
+            ..pi.models[1].clone()
+        };
+        pi.capabilities.set(Capability::Write, Support::Supported);
+        let mut s = all();
+        s.push(pi);
+        s
+    }
+
+    #[test]
+    fn a_local_model_takes_light_work_unnamed_and_nothing_else() {
+        let s = with_local();
+        let light = |w: Want<'static>| Want {
+            local: Some("pi"),
+            ..w
+        };
+        let fast = |action| {
+            light(Want {
+                profile: Profile::Fast,
+                profile_named: true,
+                ..want(action)
+            })
+        };
+        // Fast work: first, and it says why.
+        let p = go(&fast(Action::Ask), &s).unwrap();
+        assert_eq!(ids(&p), ["pi", "codex", "claude"]);
+        assert_eq!(p.choices[0].model.id, "vllm/qwen-9");
+        let why = p.choices[0].reasons.join("; ");
+        assert!(
+            why.contains("local: up, verified 2h ago, a read-only question"),
+            "{why}"
+        );
+        assert!(why.contains("ranks first for fast work"), "{why}");
+        // Other light work: the fallback, past `max_fallbacks` too.
+        let p = go(&light(want(Action::Ask)), &s).unwrap();
+        assert_eq!(ids(&p), ["codex", "claude", "agy", "pi"]);
+        let small = light(Want {
+            diff_bytes: Some(19_000),
+            ..want(Action::Review)
+        });
+        assert_eq!(ids(&go(&small, &s).unwrap()).last(), Some(&"pi"));
+        // With every plan spent it is the one that runs, instead of a wait for a reset.
+        let mut spent = s.clone();
+        for st in &mut spent[..3] {
+            *st = used(st.clone(), 100.0);
+        }
+        assert_eq!(ids(&go(&light(want(Action::Ask)), &spent).unwrap()), ["pi"]);
+        // `stop` still stops.
+        let mut cfg = Config::default();
+        cfg.billing.on_quota_exhausted = OnExhausted::Stop;
+        let stop = plan(
+            &light(want(Action::Ask)),
+            &spent,
+            &cfg,
+            &Project::default(),
+            &|_| false,
+        );
+        assert_eq!(stop.unwrap_err().kind, FailureKind::QuotaExhausted);
+        // No fallbacks means none, this one included.
+        let mut cfg = Config::default();
+        cfg.limits.max_fallbacks = 0;
+        let one = plan(
+            &light(want(Action::Ask)),
+            &s,
+            &cfg,
+            &Project::default(),
+            &|_| false,
+        );
+        assert_eq!(ids(&one.unwrap()), ["codex"]);
+        // A failure lowers it like any other.
+        let p = plan(
+            &fast(Action::Ask),
+            &s,
+            &Config::default(),
+            &Project::default(),
+            &|id| id == "pi",
+        );
+        assert_eq!(ids(&p.unwrap()).last(), Some(&"pi"));
+
+        let skipped = |w: Want<'static>, s: &[Status]| {
+            let p = go(&w, s).unwrap();
+            assert!(!ids(&p).contains(&"pi"), "{:?}", ids(&p));
+            let last = p.candidates(0, &[]).pop().unwrap();
+            assert_eq!(last.provider, "pi");
+            last.reasons.join("; ")
+        };
+        let deep = light(Want {
+            profile: Profile::Deep,
+            profile_named: true,
+            diff_bytes: Some(10),
+            ..want(Action::Review)
+        });
+        assert!(skipped(deep, &s).contains("deep work stays on the plans"));
+        let large = light(Want {
+            diff_bytes: Some(20_000),
+            ..want(Action::Review)
+        });
+        assert!(skipped(large, &s).contains("a diff of 20 kB is no light review"));
+        let write = light(Want {
+            mode: Mode::Write,
+            ..want(Action::Delegate)
+        });
+        assert!(skipped(write, &s).contains("writes only for the fast profile"));
+        assert_eq!(
+            ids(&go(
+                &Want {
+                    mode: Mode::Write,
+                    ..fast(Action::Delegate)
+                },
+                &s
+            )
+            .unwrap())[0],
+            "pi"
+        );
+        assert!(skipped(light(want(Action::Verify)), &s).contains("verification stays"));
+        let huge = Want {
+            task_bytes: 200_000,
+            ..fast(Action::Ask)
+        };
+        assert!(
+            skipped(huge, &s).contains("about 50000 tokens, takes more than half of its 65536")
+        );
+        let mut down = s.clone();
+        down[3].models[1].health = Some(crate::provider::Health {
+            up: false,
+            why: Some("connection refused".into()),
+            checked_at: crate::now(),
+        });
+        let why = skipped(fast(Action::Ask), &down);
+        assert!(
+            why.contains("vllm/qwen-9: down (connection refused)"),
+            "{why}"
+        );
+        let mut new = s.clone();
+        new[3].models[1].last_verified_at = None;
+        assert!(skipped(fast(Action::Ask), &new).contains("name it once"));
+        // Off, or a provider named: as before.
+        let off = Want {
+            local: None,
+            ..fast(Action::Ask)
+        };
+        assert_eq!(ids(&go(&off, &s).unwrap()), ["codex", "claude", "agy"]);
+        let named = Want {
+            provider: Some("claude"),
+            ..fast(Action::Ask)
+        };
+        assert_eq!(ids(&go(&named, &s).unwrap()), ["claude"]);
     }
 
     #[test]

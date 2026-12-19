@@ -4,6 +4,7 @@
 pub mod bench;
 pub mod billing;
 pub mod cache;
+pub mod catalog;
 pub mod cluster;
 pub mod config;
 pub mod digest;
@@ -22,11 +23,13 @@ pub mod routing;
 pub mod rpc;
 pub mod runs;
 pub mod sandbox;
+pub mod schedule;
 pub mod scrub;
 pub mod served;
 pub mod slurm;
 pub mod store;
 pub mod types;
+pub mod usage;
 pub mod verify;
 pub mod workspace;
 
@@ -62,6 +65,15 @@ pub const PROTOCOL_VERSION: u32 = 5;
 pub fn millis() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Work that waits on files or locks, off the async workers.
+pub(crate) async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> types::Result<T> + Send + 'static,
+) -> types::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| types::Failure::new(types::FailureKind::Unknown, e.to_string()))?
 }
 
 /// Seconds since the Unix epoch.

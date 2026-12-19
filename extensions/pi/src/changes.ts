@@ -144,7 +144,9 @@ export function changes(pi: ExtensionAPI, core: Core) {
 			const { cwd } = ctx;
 			if (!id) return text(`${action ? "Nothing was changed: choose an id first.\n" : ""}${await list(ctx)}`, "listed");
 			const which = { cwd, id, ...(files?.length ? { files } : {}) };
-			if (action === "apply" && id.startsWith("r") && (await core.call("agent.get", { id })).run.verified?.passed === false) {
+			const run = id.startsWith("r") ? (await core.call("agent.get", { id })).run : undefined;
+			if (action && run?.of) throw new Error(`Nothing was changed: ${id} wrote this checking ${run.of}, a by-product of the check, not a change.`);
+			if (action === "apply" && run?.verified?.passed === false) {
 				throw new Error(`Nothing was changed: the verify command of ${id} failed, so it is not offered. The user can still apply it in the Agent Hub (/oms).`);
 			}
 			if (action) {
@@ -155,7 +157,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 			}
 			const forward = /^[rg]/.test(id);
 			const shown = await core.call("history.show", which);
-			const trial = shown.total ? await core.call("history.undo", { ...which, forward, dry_run: true }) : undefined;
+			const trial = shown.total && !run?.of ? await core.call("history.undo", { ...which, forward, dry_run: true }) : undefined;
 			const note = await partial(id);
 			return text([...(note ? [note] : []), ...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"), "shown", id);
 		},
@@ -166,7 +168,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 		const { root, entries } = await core.call("history.list", { cwd: ctx.cwd });
 		if (!root) return "Changes are kept only inside a Git repository.";
 		const { runs } = await core.call("agent.list", { limit: 50 });
-		const patches = runs.filter((run) => run.patch && run.root === root).slice(0, 10);
+		const patches = runs.filter((run) => run.patch && !run.of && run.root === root).slice(0, 10);
 		const here = ctx.sessionManager.getSessionId();
 		const lines = entries.map((entry) => line(entry, here));
 		if (off) lines.unshift("Changes of this session are not recorded.");

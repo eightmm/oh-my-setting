@@ -1,10 +1,11 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, bench, cluster, digest, github, goal, machines, memory,
+    PROTOCOL_VERSION, VERSION, bench, blocking, cluster, digest, github, goal, machines, memory,
     process::Lines,
     projects, remote,
     runs::{Manager, Notice, Report, Task},
+    schedule,
     store::{PAGE, PART},
     types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
     verify, workspace,
@@ -37,6 +38,7 @@ pub const METHODS: &[&str] = &[
     "agent.batch",
     "agent.group",
     "projects.overview",
+    "usage.summary",
     "job.start",
     "output.digest",
     "workspace.changes",
@@ -56,6 +58,8 @@ pub const METHODS: &[&str] = &[
     "memory.forget",
     "bench.recent",
     "verify.discover",
+    "schedule.set",
+    "schedule.list",
     "shutdown",
 ];
 
@@ -149,6 +153,19 @@ struct Overview {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct UsageAsk {
+    #[serde(default = "week")]
+    since_secs: i64,
+    #[serde(default)]
+    by: crate::usage::By,
+}
+
+fn week() -> i64 {
+    crate::usage::WEEK
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Id {
     id: String,
 }
@@ -216,8 +233,10 @@ struct Long {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Session {
+struct GoalGet {
     session: String,
+    /// Where the session works, to hear of an active goal another session has there.
+    cwd: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -249,6 +268,17 @@ struct Recall {
     /// and offers the closest, as before.
     prefer: Option<String>,
     limit: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Schedules {
+    session: Option<String>,
+    cwd: Option<String>,
+    /// Ended ones too.
+    all: bool,
+    /// This one alone, with all its fires.
+    id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -313,6 +343,14 @@ fn notification(notice: Notice) -> Value {
         ),
         Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
         Notice::GroupFinished { report: done } => ("agent.group_finished", report(&done)),
+        Notice::Fired {
+            schedule,
+            fire,
+            earlier,
+        } => (
+            "schedule.fired",
+            json!({"schedule": schedule, "fire": fire, "earlier": earlier}),
+        ),
     };
     json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
@@ -344,9 +382,12 @@ pub async fn serve(
     });
     let server = Arc::new(Server {
         // A broken config is reported to the client by `initialize`.
-        manager: Manager::open(Some(notify)),
+        manager: Manager::open(Some(notify.clone())),
         out,
         slots: Arc::new(Semaphore::new(CONCURRENT)),
+        client: Default::default(),
+        notify,
+        watching: std::sync::Mutex::default(),
     });
     let mut lines = Lines::default();
     let mut chunk = vec![0u8; 32 * 1024];
@@ -432,6 +473,9 @@ pub async fn serve(
         () = stop => {}
         () = server.out.closed() => {}
     }
+    if let Some(watch) = server.watching.lock().ok().and_then(|mut w| w.take()) {
+        watch.abort();
+    }
     if let Ok(manager) = &server.manager {
         manager.shutdown().await;
     }
@@ -445,6 +489,10 @@ struct Server {
     manager: Result<Arc<Manager>>,
     out: mpsc::Sender<Value>,
     slots: Arc<Semaphore>,
+    /// Where the client works, for the schedules' look.
+    client: Arc<schedule::Client>,
+    notify: mpsc::Sender<Notice>,
+    watching: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Server {
@@ -476,6 +524,18 @@ impl Server {
             done.map_err(std::io::Error::from)
                 .map_err(Failure::from)??;
         }
+        if let Ok(mut watching) = self.watching.lock()
+            && watching.is_none()
+        {
+            let (manager, client) = (manager.clone(), self.client.clone());
+            *watching = Some(tokio::spawn(schedule::watch(
+                manager.clone(),
+                client,
+                self.notify.clone(),
+            )));
+            // After a reboot the timer is gone; agent work that is due fires late, once.
+            tokio::task::spawn_blocking(move || schedule::rearm(&manager.store));
+        }
         Ok(json!({
             "protocol_version": PROTOCOL_VERSION,
             "version": VERSION,
@@ -505,7 +565,9 @@ impl Server {
         Ok(match method {
             "providers.list" => {
                 let p: Providers = parse(params)?;
-                json!({"providers": manager.statuses(&manager.ids(), p.refresh).await})
+                let providers = manager.statuses(&manager.ids(), p.refresh).await;
+                let models = crate::catalog::shelves(&providers, &manager.cfg, crate::now());
+                json!({"providers": providers, "models": models})
             }
             "route.resolve" => {
                 let req: RunRequest = parse(params)?;
@@ -538,6 +600,27 @@ impl Server {
                 let text = manager.store.result(&p.id)?;
                 let run = manager.get(&p.id)?;
                 let mut result = json!({"run": view(&run), "text": text});
+                // What the verifies that checked it found out of their records.
+                let checks: Vec<Value> = run
+                    .checked_by
+                    .iter()
+                    .filter_map(|id| manager.get(id).ok())
+                    .map(|r| {
+                        let said = |n: &&String| {
+                            n.starts_with("independen") || n.starts_with("not independent")
+                        };
+                        json!({
+                            "id": r.id,
+                            "provider": r.provider,
+                            "model": r.served_model.or(r.model),
+                            "status": r.status,
+                            "independence": r.route.iter().find(said),
+                        })
+                    })
+                    .collect();
+                if !checks.is_empty() {
+                    result["checked_by"] = json!(checks);
+                }
                 if p.check_workspace {
                     result["workspace_comparison"] =
                         json!(manager.compare_job_workspace(&run).await);
@@ -602,6 +685,16 @@ impl Server {
                 let store = manager.store.clone();
                 let work = move || Ok(projects::overview(&store, &p.cwd, p.sessions, crate::now()));
                 json!({"projects": blocking(work).await?})
+            }
+            "usage.summary" => {
+                let p: UsageAsk = parse(params)?;
+                let store = manager.store.clone();
+                let work = move || {
+                    let summary = crate::usage::summary(&store, p.since_secs, p.by);
+                    Ok((crate::usage::text(&summary), summary))
+                };
+                let (text, summary) = blocking(work).await?;
+                json!({"summary": summary, "text": text})
             }
             "job.start" => {
                 let p: JobRequest = parse(params)?;
@@ -688,8 +781,16 @@ impl Server {
             "history.show" => json!(manager.show_change(&parse(params)?).await?),
             "history.undo" => json!(manager.revert(&parse(params)?).await?),
             "goal.get" => {
-                let p: Session = parse(params)?;
-                json!({"goal": goal::get(manager, &p.session)?})
+                let p: GoalGet = parse(params)?;
+                let manager = Arc::clone(manager);
+                blocking(move || {
+                    let goal = goal::get(&manager, &p.session)?;
+                    let elsewhere = p
+                        .cwd
+                        .is_some_and(|cwd| goal::elsewhere(&manager, &p.session, &cwd));
+                    Ok(json!({"goal": goal, "elsewhere": elsewhere}))
+                })
+                .await?
             }
             "goal.update" => {
                 let (goal, next) = goal::update(manager, parse(params)?).await?;
@@ -749,8 +850,100 @@ impl Server {
                 let work = move || memory::forget(&store, &place, &p.id, p.delete);
                 json!({"entry": blocking(work).await?})
             }
+            "schedule.set" => self.schedule_set(manager, params).await?,
+            "schedule.list" => {
+                let p: Schedules = parse(params)?;
+                // The only place a core learns which session it serves.
+                if let (Some(session), Some(cwd)) = (&p.session, &p.cwd) {
+                    self.client.arrive(&manager.store, session, cwd);
+                }
+                let mut all = schedule::load(&manager.store)?;
+                if let Some(id) = &p.id {
+                    all.retain(|s| &s.id == id);
+                    if all.is_empty() {
+                        return Err(Failure::invalid(format!("no schedule `{id}`")).into());
+                    }
+                } else {
+                    all.retain(|s| {
+                        p.all
+                            || matches!(s.state, schedule::State::Active | schedule::State::Paused)
+                            || !s.pending.is_empty()
+                    });
+                    for s in &mut all {
+                        let over = s.history.len().saturating_sub(5);
+                        s.history.drain(..over);
+                    }
+                }
+                let store = manager.store.clone();
+                let timer = blocking(move || Ok(schedule::timer(&store))).await?;
+                json!({"schedules": all, "timer": timer})
+            }
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
+    }
+}
+
+impl Server {
+    /// A new schedule, or a change to one named by `id`. A schedule that starts
+    /// agents or repeats is stored only with `approved`, the user's yes to exactly
+    /// what `dry_run` returned.
+    async fn schedule_set(
+        &self,
+        manager: &Arc<Manager>,
+        params: Value,
+    ) -> std::result::Result<Value, Fault> {
+        let store = manager.store.clone();
+        let now = crate::now();
+        if params.get("id").is_some() {
+            let ch: schedule::Change = parse(params)?;
+            let kept = store.clone();
+            let s = blocking(move || schedule::update(&kept, &ch, now, &schedule::local_offset))
+                .await?;
+            if s.state == schedule::State::Active {
+                blocking(move || {
+                    schedule::rearm(&store);
+                    Ok(())
+                })
+                .await?;
+            }
+            return Ok(json!({"schedule": s, "needs_approval": false, "digest": null}));
+        }
+        let add: schedule::Add = parse(params)?;
+        let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
+        let mut facts = schedule::Facts::default();
+        if let Some(run) = &add.after_run {
+            store
+                .load(run)
+                .map_err(|_| Failure::invalid(format!("no run `{run}` to wait for")))?;
+        }
+        if add.ci.is_some() {
+            let here = github::here(Path::new(&add.cwd)).await?;
+            let here = here
+                .ok_or_else(|| Failure::invalid("no commit here that Git would push to GitHub"))?;
+            facts.commit = Some(here.commit);
+        }
+        let (approved, dry_run, given) = (add.approved, add.dry_run, add.digest.clone());
+        let commit = facts.commit.clone();
+        let planned =
+            blocking(move || schedule::plan(add, facts, now, &schedule::local_offset)).await?;
+        let needs = planned.needs_approval();
+        let digest = schedule::digest(&request, planned.until, commit.as_deref());
+        if dry_run {
+            return Ok(json!({"schedule": planned, "needs_approval": needs, "digest": digest}));
+        }
+        // A yes counts for what the dialog showed, nothing else.
+        if approved && given.as_deref() != Some(digest.as_str()) {
+            return Err(Failure::invalid(
+                "the user's yes was to another schedule; show them this one first",
+            )
+            .into());
+        }
+        let kept = store.clone();
+        let s = blocking(move || schedule::add(&kept, planned, approved)).await?;
+        if matches!(s.action, schedule::Do::Agent { .. }) {
+            blocking(move || Ok(schedule::arm(&store))).await?;
+        }
+        Ok(json!({"schedule": s, "needs_approval": needs, "digest": digest}))
     }
 }
 
@@ -779,13 +972,4 @@ fn error(code: i32, message: &str, data: Option<Value>) -> Value {
         body["data"] = data;
     }
     json!({"error": body})
-}
-
-/// Work that waits on files or locks, off the async workers.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?
 }

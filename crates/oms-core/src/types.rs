@@ -252,6 +252,10 @@ pub struct RunRequest {
     /// Provider id of the calling model, so a second opinion can differ from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_provider: Option<String>,
+    /// For a verify: the ended worker run whose result it checks. Routing keeps that
+    /// run's model out and its vendor last, and the copy holds that run's files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
     /// Opaque caller label that links a run to the session that asked for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
@@ -404,6 +408,10 @@ pub struct RunRecord {
     pub session: Option<String>,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// For a model on a computer of the user's: the address it was run at. A success
+    /// verifies the model only at that address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     /// What the provider says it served; it can differ from the request.
     pub served_model: Option<String>,
     /// The served model is of another vendor than the one asked for.
@@ -473,6 +481,12 @@ pub struct RunRecord {
     /// The group of runs it belongs to: answers to compare, or parts of a batch.
     #[serde(default)]
     pub group: Option<String>,
+    /// The run whose result this verify checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub of: Option<String>,
+    /// The verifies that named this run with `of`, in the order they started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked_by: Vec<String>,
     /// The `seq` of the last entry in its event log: it grows with each, so a
     /// reader asks for the events only when it changed.
     #[serde(default)]
@@ -494,6 +508,7 @@ impl RunRecord {
             session: None,
             provider: None,
             model: None,
+            endpoint: None,
             served_model: None,
             served_mismatch: false,
             served_note: None,
@@ -528,6 +543,8 @@ impl RunRecord {
             child: None,
             instructions: vec![],
             group: None,
+            of: None,
+            checked_by: Vec::new(),
             seq: 0,
             resume_at: None,
             verified: None,

@@ -111,6 +111,7 @@ pub fn visible(text: &str, lines: bool) -> String {
             || ('\u{200b}'..='\u{200f}').contains(&c)
             || ('\u{202a}'..='\u{202e}').contains(&c)
             || ('\u{2060}'..='\u{2069}').contains(&c)
+            || ('\u{e0000}'..='\u{e007f}').contains(&c)
     };
     let one = |c: char| match c {
         '\n' if lines => Some('\n'),

@@ -29,6 +29,8 @@ const MAX_TEXT: usize = 4000;
 const BACKOFF: [i64; 4] = [60, 300, 900, 3600];
 /// A goal file nobody touched for this long belongs to a session that is gone.
 const STALE: Duration = Duration::from_secs(30 * 86400);
+/// An active goal touched within this long is one a new session should hear of.
+const RECENT: Duration = Duration::from_secs(86400);
 /// The session a handoff came from left its paused or stopped goal behind.
 const BEHIND: &str = "goal-behind";
 /// Goal changes, one at a time: a user's pause must not be lost to a settle.
@@ -229,6 +231,37 @@ pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
 pub fn workers(manager: &Manager, session: &str) -> Option<u32> {
     let goal = get(manager, session).ok().flatten();
     goal.filter(|g| g.state == State::Active)?.max_workers
+}
+
+/// Whether another session has an active goal in `cwd`, touched within [`RECENT`].
+pub fn elsewhere(manager: &Manager, session: &str, cwd: &str) -> bool {
+    let (Ok(here), Ok(all)) = (
+        std::fs::canonicalize(cwd),
+        std::fs::read_dir(manager.store.cache()),
+    ) else {
+        return false;
+    };
+    let mine = crate::cache::name("goal", &[session]);
+    all.filter_map(|e| e.ok()).any(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("goal-") || name.len() != mine.len() || name == mine {
+            return false;
+        }
+        entry.metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.len() <= 1024 * 1024
+                && m.modified()
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|a| a < RECENT)
+        }) && std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Goal>(&text).ok())
+            .is_some_and(|g| {
+                g.state == State::Active
+                    && std::fs::canonicalize(&g.cwd).is_ok_and(|there| there == here)
+            })
+    })
 }
 
 fn put(manager: &Manager, session: &str, goal: Option<&Goal>) -> Result<()> {

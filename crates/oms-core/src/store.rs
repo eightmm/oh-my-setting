@@ -89,6 +89,7 @@ impl Store {
             "bench",
             "memory",
             "groups",
+            "schedules",
         ] {
             private_dir(&state.join(dir))?;
         }
@@ -355,6 +356,10 @@ impl Store {
         self.lock("recovery.lock")
     }
 
+    /// Where `usage` keeps what runs and plan readings were.
+    pub(crate) fn usage(&self) -> PathBuf {
+        self.root.join("usage")
+    }
     /// Where `history` keeps what it knows about repositories.
     pub fn history(&self) -> PathBuf {
         self.root.join("history")
@@ -401,9 +406,26 @@ impl Store {
         self.root.join("memory")
     }
 
+    /// What the user asked for later, and the timer that fires it.
+    pub(crate) fn schedules(&self) -> PathBuf {
+        self.root.join("schedules")
+    }
+
     /// Readings that all cores of this user share.
     pub(crate) fn cache(&self) -> PathBuf {
         self.root.join("cache")
+    }
+
+    /// [`Store::lock`], waiting up to two seconds for another process to let go. It
+    /// blocks; `busy` says what that other process does.
+    pub(crate) fn hold(&self, name: &str, busy: &str) -> Result<fs::File> {
+        for _ in 0..100 {
+            if let Some(turn) = self.lock(name)? {
+                return Ok(turn);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(Failure::invalid(format!("another process {busy}")))
     }
 
     pub(crate) fn lock(&self, name: &str) -> Result<Option<fs::File>> {
@@ -448,8 +470,16 @@ impl Store {
     /// that cannot be removed must not stop anything else.
     pub fn prune(&self, keep: usize) {
         let mut runs = self.list().unwrap_or_default();
+        // A run that a verify still at work checks stays, for that verify to read.
+        let checked: std::collections::HashSet<String> = runs
+            .iter()
+            .filter(|r| r.status.is_live())
+            .filter_map(|r| r.of.clone())
+            .collect();
         // Remote jobs keep to a count of their own.
-        runs.retain(|r| !r.status.is_live() && r.action != Action::Remote);
+        runs.retain(|r| {
+            !r.status.is_live() && r.action != Action::Remote && !checked.contains(&r.id)
+        });
         // The records count in seconds, in which many short runs can end.
         runs.sort_by_cached_key(|r| {
             let saved = fs::metadata(self.dir(&r.id).join("run.json"));
@@ -837,5 +867,53 @@ mod tests {
         assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
         assert_eq!(store.events(&id, seq - 1, 10).unwrap().len(), 1);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_run_that_a_live_verify_checks_is_not_pruned() {
+        use crate::types::{Action, Mode, RunRecord, RunStatus};
+        let root = std::env::temp_dir().join(format!("oms-v2-prune-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let mut ra = RunRecord::new(
+            "ra".into(),
+            Action::Delegate,
+            Mode::Write,
+            "t".into(),
+            "/p".into(),
+        );
+        ra.status = RunStatus::Succeeded;
+        let mut rb = RunRecord::new(
+            "rb".into(),
+            Action::Delegate,
+            Mode::Write,
+            "t".into(),
+            "/p".into(),
+        );
+        rb.status = RunStatus::Succeeded;
+        let mut rv = RunRecord::new(
+            "rv".into(),
+            Action::Verify,
+            Mode::Write,
+            "t".into(),
+            "/p".into(),
+        );
+        rv.status = RunStatus::Running;
+        rv.of = Some("ra".into());
+        for run in [&ra, &rb, &rv] {
+            store.make_dir(&run.id).unwrap();
+            store.save(run).unwrap();
+        }
+        // The verify still at work reads `ra`, so pruning keeps it; `rb` goes.
+        store.prune(0);
+        assert!(store.load("ra").is_ok());
+        assert!(store.load("rb").is_err());
+        assert!(store.load("rv").is_ok());
+        // Once the verify has ended, nothing holds `ra` back.
+        rv.status = RunStatus::Succeeded;
+        store.save(&rv).unwrap();
+        store.prune(0);
+        assert!(store.load("ra").is_err());
+        fs::remove_dir_all(root).unwrap();
     }
 }
