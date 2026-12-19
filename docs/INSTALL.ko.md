@@ -20,8 +20,12 @@ Codex 및 Pi 파일과 분리되며, 구버전은 이를 관리하거나 임의 
 않으며, 로그인·실제 제공 계정·OAuth 계정 격리는 여전히 확인되지 않았다.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh | bash -s -- --ref main
 ```
+
+`--ref main`을 지정하면 저장소 기본 브랜치가 V2여도 V1을 선택합니다.
+기존 V1 설치가 `edge`를 추적한다면 `oms update --check --ref main`으로
+V1 업데이트만 미리 확인할 수 있으며, 저장된 추적 설정은 바뀌지 않습니다.
 
 ## 호스트
 

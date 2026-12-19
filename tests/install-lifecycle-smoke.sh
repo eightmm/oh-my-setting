@@ -95,6 +95,60 @@ EOF
   [ -z "$(find "$plan_dir/home" -mindepth 1 -print)" ] || fail "warm plan wrote user state"
 )
 
+# The download URL alone pins only the bootstrap, not the checkout.
+check_v1_quick_start_with_v2_default() (
+  fixture="$TMP/v1-default"
+  source="$fixture/source"
+  remote="$fixture/remote.git"
+  mkdir -p "$source/scripts/lib" "$fixture/home"
+  oms_smoke_make_repo "$source"
+  git -C "$source" config user.name oms-test
+  git -C "$source" config user.email test@example.com
+  cat > "$source/scripts/lib/platform.sh" <<'EOF'
+oms_bash_enter() { :; }
+oms_native_route() {
+  [ "$1" = strict ] && [ "$3" = install ] && [ "$OH_MY_SETTING_REF" = main ] || return 99
+  printf 'reached V1 installer fixture\n'
+  exit 0
+}
+EOF
+  git -C "$source" add .
+  git -C "$source" commit -qm 'V1 fixture'
+  v1="$(git -C "$source" rev-parse HEAD)"
+  git -C "$source" checkout -qb v2
+  git -C "$source" rm -q scripts/lib/platform.sh
+  git -C "$source" commit -qm 'V2 fixture'
+  git clone -q --bare "$source" "$remote"
+  git -C "$remote" symbolic-ref HEAD refs/heads/v2
+
+  args=(-s -- --ref main)
+  installer_url=https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh
+  for doc in README.md README.ko.md docs/INSTALL.md docs/INSTALL.ko.md docs/wiki/Home.md; do
+    grep -Fxq "curl -fsSL $installer_url | bash ${args[*]}" "$ROOT/$doc" ||
+      fail "$doc must explicitly pin V1"
+  done
+
+  run_bootstrap() {
+    local dest="$1"
+    shift
+    env -i HOME="$fixture/home" PATH="$(dirname "$BASH"):/usr/bin:/bin" \
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file \
+      OMS_LOCK_DIR="$fixture/locks" OH_MY_SETTING_DIR="$dest" \
+      OH_MY_SETTING_REPO_URL="$remote" OH_MY_SETTING_AUTO_UPDATE=0 \
+      "$BASH" "$@" < "$ROOT/install.sh"
+  }
+
+  status=0
+  out="$(run_bootstrap "$fixture/edge" -s 2>&1)" || status=$?
+  [ "$status" -eq 2 ] && grep -Fq 'native installer unavailable' <<< "$out" ||
+    fail "unpinned bootstrap did not exercise the default V2 checkout: $out"
+
+  out="$(run_bootstrap "$fixture/pinned" "${args[@]}" 2>&1)" || fail "pinned bootstrap failed: $out"
+  grep -Fxq 'reached V1 installer fixture' <<< "$out" || fail "V1 payload was not selected: $out"
+  [ "$(git -C "$fixture/pinned" rev-parse HEAD)" = "$v1" ] || fail "installer checkout is not V1"
+)
+
+check_v1_quick_start_with_v2_default
 check_install_plan_without_staging
 if [ "$PLAN_ONLY" = 1 ]; then
   echo "install-lifecycle-smoke (--plan-only): ok"

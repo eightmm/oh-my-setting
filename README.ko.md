@@ -16,7 +16,7 @@
 Linux, macOS, WSL2에서 Bash 5 이상과 curl을 사용합니다. 설치 프로그램은 공통 지침과 사용 가능한 CLI 연동을 설정합니다. 환경별 준비 사항과 복원 방법은 [설치 안내](docs/INSTALL.ko.md)를 참고하세요.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh | bash -s -- --ref main
 ```
 
 프로젝트 폴더에서 `oms`를 실행하고 CLI를 고르세요. Plan이나 Room을 만들거나 다른 모델을 호출할 필요 없이 바로 작업할 수 있습니다.

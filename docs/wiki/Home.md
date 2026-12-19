@@ -15,7 +15,7 @@ Source of truth: this wiki summarizes the [repository docs](https://github.com/e
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh | bash -s -- --ref main
 ```
 
 After you install:

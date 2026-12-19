@@ -22,8 +22,13 @@ them, and login, the served identity and OAuth account isolation remain
 unverified (see [provider accounts](TERMINAL-PANEL.md#provider-accounts)).
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh | bash -s -- --ref main
 ```
+
+The explicit `--ref main` keeps the checkout on V1 even though the repository
+default is V2. For an existing V1 install tracked as `edge`, use
+`oms update --check --ref main` to preview the V1 candidate without changing
+the saved tracking.
 
 ## Hosts
 

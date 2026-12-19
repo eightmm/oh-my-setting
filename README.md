@@ -16,7 +16,7 @@
 Install on Linux, macOS or WSL2 with Bash 5+ and curl. The installer configures shared instructions and available provider integrations. See [installation and rollback](docs/INSTALL.md) for prerequisites and options.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/eightmm/oh-my-setting/main/install.sh | bash -s -- --ref main
 ```
 
 In your project directory, run `oms` and pick a CLI. You can start coding without a Plan, a Room or a peer call.
