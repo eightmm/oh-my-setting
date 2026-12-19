@@ -46,6 +46,16 @@ pub struct Record {
     pub started_at: i64,
     pub secs: i64,
     pub exit: i32,
+    /// A category, not untrusted command output or paths from the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// Optional references supplied by a local report, not comparison conditions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_experiment: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
     /// What decides which conditions must match. Records made before it have none.
     #[serde(default)]
     pub kind: Option<Kind>,
@@ -196,8 +206,10 @@ pub fn pair(text: &str) -> Result<(String, String)> {
     Ok((key, condition(value)))
 }
 
+const CONDITION_BYTES: usize = 200;
+
 fn condition(value: &str) -> String {
-    scrub::redact(scrub::head(value.trim(), 200)).into_owned()
+    scrub::redact(scrub::head(value.trim(), CONDITION_BYTES)).into_owned()
 }
 
 /// A field by its whole name, else by its dotted path.
@@ -228,7 +240,11 @@ pub fn read_meta(
     metric: &str,
     picks: &[(String, String)],
 ) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
-    let json = serde_json::from_str::<Value>(text).or_else(|e| {
+    read_fields(&parse_meta(text)?, metric, picks)
+}
+
+fn parse_meta(text: &str) -> std::result::Result<Value, String> {
+    serde_json::from_str::<Value>(text).or_else(|e| {
         // Python writes NaN where JSON has none; only the fields read must be finite.
         serde_json::from_str(&mark_not_finite(text))
             .ok()
@@ -237,7 +253,34 @@ pub fn read_meta(
                 () if e.is_eof() => "ends too early: the output is incomplete".to_string(),
                 () => format!("is no JSON ({e})"),
             })
-    })?;
+    })
+}
+
+fn read_fields(
+    json: &Value,
+    metric: &str,
+    picks: &[(String, String)],
+) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
+    // A producer can finish writing a valid JSON snapshot before the run ends.
+    let status = json["status"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if matches!(
+        status.as_str(),
+        "failed" | "error" | "cancelled" | "canceled" | "timeout" | "timed_out" | "out_of_memory"
+    ) {
+        return Err("is marked unsuccessful".into());
+    }
+    if json["final"] == false
+        || matches!(
+            status.as_str(),
+            "partial" | "incomplete" | "running" | "pending" | "interrupted"
+        )
+    {
+        return Err("is marked incomplete".into());
+    }
     let not_finite = |v: &Value| {
         v.as_str()
             .and_then(|s| s.strip_prefix(NOT_FINITE))
@@ -249,7 +292,7 @@ pub fn read_meta(
         .map(|(k, p)| (k.to_string(), p.to_string(), false));
     let picked = picks.iter().map(|(k, p)| (k.clone(), p.clone(), true));
     for (key, path, needed) in wanted.chain(picked) {
-        let v = field(&json, &path);
+        let v = field(json, &path);
         if let Some(word) = v.and_then(not_finite) {
             return Err(format!("has {path} = {word}, not a finite number"));
         }
@@ -259,7 +302,7 @@ pub fn read_meta(
             None => None,
         };
     }
-    let value = field(&json, metric).or(field(&json, &format!("metrics.{metric}")));
+    let value = field(json, metric).or(field(json, &format!("metrics.{metric}")));
     let number = |v: &Value| match v {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.strip_prefix(NOT_FINITE).unwrap_or(s).trim().parse().ok(),
@@ -299,16 +342,37 @@ fn mark_not_finite(text: &str) -> String {
     out
 }
 
-/// `read_meta` of a file.
+/// Extract the references and the metric from a single read of the same report.
 pub fn meta(
     path: &Path,
-    metric: &str,
+    record: &mut Record,
     picks: &[(String, String)],
 ) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
     let shown = path.display();
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("{shown} cannot be read ({e}): no value recorded"))?;
-    read_meta(&text, metric, picks).map_err(|why| format!("{shown} {why}: no value recorded"))
+    let invalid = |why: String| format!("{shown} {why}: no value recorded");
+    let json = parse_meta(&text).map_err(invalid)?;
+    let fields = read_fields(&json, &record.metric, picks).map_err(invalid)?;
+    // With --from, a local file is not proof of a remote run's identity.
+    if record.from.is_none() {
+        let id = |key: &str| {
+            json[key]
+                .as_str()
+                .filter(|s| {
+                    (1..=64).contains(&s.len())
+                        && s.as_bytes()[0].is_ascii_alphanumeric()
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                        && scrub::redact(s) == *s
+                })
+                .map(String::from)
+        };
+        record.experiment_id = id("experiment_id");
+        record.parent_experiment = id("parent_experiment");
+        record.artifact_id = id("artifact_id");
+    }
+    Ok(fields)
 }
 
 /// What tells a file that was written apart from one that was not: its time to the
@@ -360,6 +424,39 @@ pub fn load(store: &Store, key: &str) -> Vec<Record> {
         .collect()
 }
 
+/// An activity hint, not a measurement. Use the same key as `project` only
+/// where the main worktree's common directory is unambiguous without Git.
+pub(crate) fn activity(store: &Store, root: &Path, since: i64, now: i64) -> Option<i64> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL: u64 = 16 * 1024;
+    if !root.is_absolute() {
+        return None;
+    }
+    let git = root.join(".git");
+    if !git.is_dir() || git.canonicalize().ok()? != git {
+        return None;
+    }
+    let key = remote::place(root.file_name()?.to_str()?, &git);
+    let path = file(store, &key);
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut f = std::fs::File::open(path).ok()?;
+    // Include the preceding byte when the file is longer. Drop through its
+    // first newline so a cut line can never masquerade as a whole record.
+    let start = f.metadata().ok()?.len().saturating_sub(TAIL + 1);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    f.take(TAIL + 1).read_to_end(&mut bytes).ok()?;
+    bytes
+        .split(|&b| b == b'\n')
+        .skip(usize::from(start > 0))
+        .filter_map(|line| serde_json::from_slice::<Record>(line).ok())
+        .map(|row| row.started_at)
+        .filter(|at| (since..=now).contains(at))
+        .max()
+}
+
 /// Whether two records are one reading: the same benchmark and metric read from the
 /// same command elsewhere.
 pub fn same_reading(a: &Record, b: &Record) -> bool {
@@ -372,20 +469,26 @@ pub fn same_reading(a: &Record, b: &Record) -> bool {
 pub fn save(store: &Store, key: &str, record: &Record) -> Result<bool> {
     let _turn = store.hold(&format!("bench/{key}.lock"), "is writing the bench records")?;
     let line = serde_json::to_string(record).map_err(|e| Failure::invalid(e.to_string()))?;
-    let old = std::fs::read_to_string(file(store, key)).unwrap_or_default();
-    let again = |l: &&str| {
-        let earlier = serde_json::from_str::<Record>(l).ok();
-        earlier.filter(|r| same_reading(r, record))
+    let old = match std::fs::read_to_string(file(store, key)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
     };
-    if record.value.is_none()
-        && old
-            .lines()
-            .filter_map(|l| again(&l))
-            .any(|r| r.value.is_some())
-    {
-        return Ok(false);
+    let mut lines = Vec::new();
+    for raw in old.lines() {
+        // Local measurements have no remote reading to replace. Keep old
+        // lines verbatim, including fields this version doesn't understand.
+        if record.from.is_some()
+            && let Ok(earlier) = serde_json::from_str::<Record>(raw)
+            && same_reading(&earlier, record)
+        {
+            if record.value.is_none() && earlier.value.is_some() {
+                return Ok(false);
+            }
+        } else {
+            lines.push(raw);
+        }
     }
-    let mut lines: Vec<&str> = old.lines().filter(|l| again(l).is_none()).collect();
     lines.push(&line);
     let text = lines[lines.len().saturating_sub(MOST_RECORDS)..].join("\n") + "\n";
     write_atomic(&file(store, key), text.as_bytes())?;
@@ -579,10 +682,10 @@ fn describe(values: &[f64]) -> String {
     }
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
-    let mean = values.iter().sum::<f64>() / n as f64;
+    let mean = mean(values);
     let median = match n % 2 {
         1 => sorted[n / 2],
-        _ => (sorted[n / 2 - 1] + sorted[n / 2]) / 2.0,
+        _ => sorted[n / 2 - 1].midpoint(sorted[n / 2]),
     };
     let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
     // What rounding leaves of equal values is no spread.
@@ -601,7 +704,128 @@ fn describe(values: &[f64]) -> String {
 }
 
 fn mean(values: &[f64]) -> f64 {
-    values.iter().sum::<f64>() / values.len() as f64
+    let n = values.len() as f64;
+    let sum = values.iter().sum::<f64>();
+    if sum.is_finite() {
+        return sum / n;
+    }
+    // Even a mean of two identical finite values can overflow the sum.
+    let scale = values.iter().map(|v| v.abs()).fold(0.0, f64::max);
+    (values.iter().map(|v| v / scale).sum::<f64>() / n) * scale
+}
+
+fn known(value: &str) -> bool {
+    // A truncated condition can stop just before a four-byte character.
+    value.len() <= CONDITION_BYTES - 4
+        && !value.contains(scrub::MARK)
+        && !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "unknown" | "n/a" | "?"
+        )
+}
+
+fn by_seed<'a>(runs: &[(f64, &'a Record)]) -> BTreeMap<Option<&'a String>, Vec<f64>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for &(value, run) in runs {
+        groups
+            .entry(run.conditions.get("seed"))
+            .or_default()
+            .push(value);
+    }
+    groups
+}
+
+/// Compare the same seeds once each, even when their repetition counts differ.
+fn matched_seeds(
+    ours: &BTreeMap<Option<&String>, Vec<f64>>,
+    theirs: &BTreeMap<Option<&String>, Vec<f64>>,
+    better: impl Fn(f64, f64) -> bool,
+) -> String {
+    let mut wins = 0;
+    let mut losses = 0;
+    let (mut current, mut previous) = (Vec::new(), Vec::new());
+    for (seed, values) in ours {
+        let before = &theirs[seed];
+        let (a, b) = (mean(values), mean(before));
+        // Don't call (0.1 + 0.2) / 2 a win over 0.15. Bound roundoff
+        // relative to the values, not a fixed tolerance in metric units.
+        let tolerance = f64::EPSILON * (values.len() + before.len()) as f64;
+        if (a - b).abs() > a.abs().max(b.abs()) * tolerance {
+            wins += usize::from(better(a, b));
+            losses += usize::from(better(b, a));
+        }
+        current.push(a);
+        previous.push(b);
+    }
+    let n = current.len();
+    let noun = if n == 1 { "seed" } else { "seeds" };
+    let tied = n - wins - losses;
+    format!(
+        "\n{n} matched {noun}: {} vs {}, {wins} better, {losses} worse, {tied} tied (this code vs the last)",
+        num(mean(&current)),
+        num(mean(&previous)),
+    )
+}
+
+/// Quality may ignore a GPU change; a trade-off against elapsed time cannot.
+/// The caller supplies only successful, comparable runs of this measurement.
+fn frontier<'a>(
+    now: &'a Record,
+    value: f64,
+    earlier: impl Iterator<Item = (f64, &'a Record)>,
+) -> String {
+    if now.kind != Some(Kind::Quality) || now.secs <= 0 || !disagreements(now).is_empty() {
+        return String::new();
+    }
+    let same = conditions(now);
+    let Some(gpus) = same.get("gpu_count").and_then(|s| s.parse::<u64>().ok()) else {
+        return String::new();
+    };
+    let model = if gpus == 0 { "cpu_model" } else { "gpu_model" };
+    if [model, "precision", "seed"]
+        .iter()
+        .any(|k| !same.contains_key(*k))
+        || same.values().any(|s| !known(s))
+    {
+        return String::new();
+    }
+    // For equal seconds, put the best metric first. Each strict improvement
+    // then adds one distinct point, even if several runs measured it.
+    let score = |v: f64| if now.lower { -v } else { v };
+    let mut points: Vec<_> = earlier
+        .filter(|(_, r)| {
+            r.kind == now.kind && r.secs > 0 && conditions(r) == same && disagreements(r).is_empty()
+        })
+        .chain([(value, now)])
+        .map(|(v, r)| (r.secs, v))
+        .collect();
+    let runs = points.len();
+    if runs < 2 {
+        return String::new();
+    }
+    points
+        .sort_unstable_by(|(a, x), (b, y)| a.cmp(b).then_with(|| score(*y).total_cmp(&score(*x))));
+    let mut best = f64::NEG_INFINITY;
+    points.retain(|(_, v)| {
+        let better = score(*v) > best;
+        best = best.max(score(*v));
+        better
+    });
+    let n = points.len();
+    let mut shown: Vec<_> = points
+        .iter()
+        .take(5)
+        .map(|(s, v)| format!("{v} at {s}s"))
+        .collect();
+    if n > 5 {
+        shown.push(format!("+{} more", n - 5));
+    }
+    let direction = if now.lower { "lower" } else { "higher" };
+    let noun = if n == 1 { "point" } else { "points" };
+    format!(
+        "\nPareto ({direction} vs seconds): {} ({n} distinct {noun} from {runs} runs)",
+        shown.join(", ")
+    )
 }
 
 /// What `now` makes of the records before it, a line each. Its repeats are the runs
@@ -610,14 +834,25 @@ fn mean(values: &[f64]) -> f64 {
 /// said about chance.
 pub fn compare(earlier: &[Record], now: &Record) -> String {
     use Level::*;
-    let Some(value) = now.value else {
+    let valid = |r: &Record| {
+        r.value
+            .filter(|v| r.exit == 0 && r.failure.is_none() && v.is_finite())
+    };
+    let Some(value) = valid(now) else {
         return format!("{}: no value recorded, exit code {}", now.name, now.exit);
     };
     let head = format!("{} {value} at {}", now.name, at(now));
     let seen = earlier.iter().filter(|r| r.name == now.name);
     let seen: Vec<_> = seen
-        .filter_map(|r| Some((r.value?, r, judge(r, now))))
+        .filter_map(|r| Some((valid(r)?, r, judge(r, now))))
         .collect();
+    let tradeoff = frontier(
+        now,
+        value,
+        seen.iter()
+            .filter(|s| s.2.0 == Comparable)
+            .map(|s| (s.0, s.1)),
+    );
     let mine = code(now);
     let ours: Vec<_> = seen
         .iter()
@@ -652,26 +887,23 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
         if lines.is_empty() {
             lines.push(head);
         }
-        return lines.join("\n");
+        return lines.join("\n") + &tradeoff;
     };
     let theirs: Vec<_> = seen
         .iter()
         .filter(|(_, r, (l, _))| {
             std::ptr::eq(*r, *last)
-                || (usable(*l) && code(r).is_some() && code(r) == code(last) && {
+                || (*l >= *level && code(r).is_some() && code(r) == code(last) && {
                     judge(r, last).0 == Comparable
                 })
         })
         .map(|s| (s.0, s.1))
         .collect();
     let (mut level, mut why) = (*level, why.clone());
-    let seeds = |runs: &[(f64, &Record)]| -> BTreeSet<Option<String>> {
-        runs.iter()
-            .map(|(_, r)| r.conditions.get("seed").cloned())
-            .collect()
-    };
-    let (a, b) = (seeds(&ours), seeds(&theirs));
-    if a != b && (ours.len() == 1 || theirs.len() == 1) {
+    let mut shared = by_seed(&ours);
+    let baseline = by_seed(&theirs);
+    let single = ours.len() == 1 || theirs.len() == 1;
+    if single && shared.keys().ne(baseline.keys()) {
         level = level.min(PartiallyComparable);
         why.push("other seed, with one run on a side".into());
     }
@@ -679,6 +911,17 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
     let (va, vb) = (values(&ours), values(&theirs));
     let (ma, mb) = (mean(&va), mean(&vb));
     let better = |a: f64, b: f64| if now.lower { a < b } else { a > b };
+    let mut matched = String::new();
+    let seeded = shared.keys().chain(baseline.keys()).any(Option::is_some);
+    if level == Comparable && seeded {
+        shared.retain(|key, _| key.is_some_and(|s| known(s)) && baseline.contains_key(key));
+        if shared.is_empty() {
+            level = PartiallyComparable;
+            why.push("no matched seeds".into());
+        } else if !single {
+            matched = matched_seeds(&shared, &baseline, better);
+        }
+    }
     let how = match ma {
         v if v == mb => "the same as".to_string(),
         v => {
@@ -695,18 +938,28 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
     };
     let mine_side = match va.len() {
         1 => String::new(),
+        n if seeded => format!(", pooled mean {} of {n} runs of this code", num(ma)),
         n => format!(", mean {} of {n} runs of this code", num(ma)),
     };
-    let all = seen.iter().filter(|s| usable(s.2.0)).map(|s| (s.0, s.1));
-    let (top, best) = all
-        .reduce(|a, b| if better(b.0, a.0) { b } else { a })
-        .unwrap_or((*then, last));
-    let best = if better(value, top) {
-        ", the best so far".into()
-    } else if std::ptr::eq(best, *last) {
-        String::new()
-    } else {
-        format!(", best so far {top} at {}", which(best))
+    // A partial comparison can explain the latest difference, not a record.
+    // Rank individual observations on seeds shared by both versions.
+    let best = seen
+        .iter()
+        .filter(|(_, r, (l, _))| {
+            level == Comparable
+                && *l == Comparable
+                && shared.contains_key(&r.conditions.get("seed"))
+        })
+        .map(|s| (s.0, s.1))
+        .reduce(|a, b| if better(b.0, a.0) { b } else { a });
+    let best = match best {
+        Some((top, _))
+            if better(value, top) && shared.contains_key(&now.conditions.get("seed")) =>
+        {
+            ", the best so far".into()
+        }
+        Some((top, r)) if !std::ptr::eq(r, *last) => format!(", best so far {top} at {}", which(r)),
+        _ => String::new(),
     };
     let verdict = match why.is_empty() {
         true => level.words().to_string(),
@@ -726,7 +979,7 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
         ),
     };
     format!(
-        "{head}{mine_side}: {how} the last ({} at {}){best}\n{verdict}\n{spread}",
+        "{head}{mine_side}: {how} the last ({} at {}){best}\n{verdict}{matched}\n{spread}{tradeoff}",
         side(&vb, *then),
         which(last)
     )
@@ -746,7 +999,14 @@ pub fn ago(secs: i64) -> String {
 pub fn line(r: &Record, now: i64) -> String {
     let value = match r.value {
         Some(v) => format!("{v} {}", r.metric),
-        None => format!("no value (exit {})", r.exit),
+        None => format!(
+            "no value (exit {}){}",
+            r.exit,
+            r.failure
+                .as_ref()
+                .map(|s| format!(" {s}"))
+                .unwrap_or_default()
+        ),
     };
     let command = scrub::head(r.command.lines().next().unwrap_or_default(), 60);
     let place = format!("{} {}s", r.machine, r.secs);
@@ -861,6 +1121,10 @@ mod tests {
             started_at: 0,
             secs: 1,
             exit: 0,
+            failure: None,
+            experiment_id: None,
+            parent_experiment: None,
+            artifact_id: None,
             kind: None,
             conditions: BTreeMap::new(),
             repository: None,
@@ -934,6 +1198,65 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         r
+    }
+
+    #[test]
+    fn quality_against_seconds_needs_both_sets_of_conditions() {
+        let sample = |value, secs| {
+            let mut r = with(
+                Some(Kind::Quality),
+                value,
+                "tree",
+                &[
+                    ("dataset", "set"),
+                    ("dataset_version", "1"),
+                    ("split", "test"),
+                    ("evaluation_budget", "100"),
+                    ("seed", "5"),
+                    ("precision", "bf16"),
+                    ("gpu_count", "1"),
+                    ("gpu_model", "A100"),
+                ],
+            );
+            r.secs = secs;
+            r.lower = false;
+            r
+        };
+        let mut earlier = vec![
+            sample(3., 2),
+            sample(4., 3),
+            sample(2., 2),
+            sample(4., 4),
+            sample(7., 0),
+        ];
+        let mut now = sample(4., 3);
+        let mut foreign = sample(9., 1);
+        foreign
+            .conditions
+            .insert("gpu_model".into(), "other".into());
+        earlier.push(foreign);
+        earlier.push(Record {
+            exit: 3,
+            ..sample(8., 1)
+        });
+        let text = compare(&earlier, &now);
+        assert!(
+            text.ends_with(
+                "Pareto (higher vs seconds): 3 at 2s, 4 at 3s (2 distinct points from 5 runs)"
+            ),
+            "{text}"
+        );
+        now.lower = true;
+        earlier.iter_mut().for_each(|r| r.lower = true);
+        let text = compare(&earlier, &now);
+        assert!(
+            text.contains("Pareto (lower vs seconds): 2 at 2s (1 distinct point from 5 runs)"),
+            "{text}"
+        );
+        for r in earlier.iter_mut().chain([&mut now]) {
+            r.conditions.remove("seed");
+        }
+        assert!(!compare(&earlier, &now).contains("Pareto"));
     }
 
     #[test]
@@ -1069,11 +1392,12 @@ mod tests {
     }
 
     #[test]
-    fn repeats_are_summarized_and_a_seed_matters_for_single_runs_only() {
+    fn repeats_are_summarized_and_shared_seeds_count_once_each() {
         let at = |v, tree: &str, seed: &str| with(None, v, tree, &[("seed", seed)]);
         let text = compare(&[at(80.0, "aaaaaaaa1", "1")], &at(90.0, "bbbbbbbb1", "2"));
         assert!(
             text.contains("12.5% better than the last (80 at aaaaaaaa)")
+                && !text.contains("best so far")
                 && text.contains("\npartially_comparable: other seed, with one run on a side\n"),
             "{text}"
         );
@@ -1086,12 +1410,89 @@ mod tests {
         let text = compare(&before, &at(91.0, "bbbbbbbb1", "3"));
         assert_eq!(
             text,
-            "b 91 at bbbbbbbb, mean 90.333 of 3 runs of this code: 11.5% better than the last \
+            "b 91 at bbbbbbbb, pooled mean 90.333 of 3 runs of this code: 11.5% better than the last \
              (mean 81 of 2 runs at aaaaaaaa), best so far 92 at bbbbbbbb\ncomparable\n\
+             2 matched seeds: 90 vs 81, 2 better, 0 worse, 0 tied (this code vs the last)\n\
              this code: n=3, mean 90.333, median 91, min 88, max 92, sd 2.082; \
              aaaaaaaa: n=2, mean 81, median 81, min 80, max 82, sd 1.414; \
              no test of chance was made"
         );
+        let unpaired = compare(&before, &at(99.0, "bbbbbbbb1", "3"));
+        assert!(
+            first(&unpaired).ends_with("best so far 92 at bbbbbbbb"),
+            "{unpaired}"
+        );
+        let same = [
+            at(0.1, "old", "1"),
+            at(0.1, "old", "1"),
+            at(0.1, "old", "1"),
+            at(0.1, "new", "1"),
+        ];
+        assert!(compare(&same, &at(0.5, "new", "2")).contains("0 better, 0 worse, 1 tied"));
+        let decimal = [
+            at(0.15, "old", "1"),
+            at(1.0, "old", "2"),
+            at(0.1, "new", "1"),
+            at(0.2, "new", "1"),
+        ];
+        assert!(compare(&decimal, &at(1.0, "new", "2")).contains("0 better, 0 worse, 2 tied"));
+        let huge = [
+            at(f64::MAX, "old", "1"),
+            at(f64::MAX, "old", "2"),
+            at(f64::MAX, "new", "1"),
+        ];
+        let text = compare(&huge, &at(f64::MAX, "new", "2"));
+        assert!(
+            text.contains("2 tied") && !text.contains("inf") && !text.contains("NaN"),
+            "{text}"
+        );
+        // More repetitions of the easier seed can reverse the pooled result
+        // even when this code lost on every seed. Count each shared seed once.
+        let mut repeats = [
+            at(10.0, "old", "1"),
+            at(12.0, "old", "1"),
+            at(14.0, "old", "1"),
+            at(90.0, "old", "2"),
+            at(11.0, "new", "1"),
+            at(88.0, "new", "2"),
+            at(89.0, "new", "2"),
+            at(90.0, "new", "2"),
+        ];
+        let summary = |runs: &[Record]| compare(&runs[..7], &runs[7]);
+        let text = summary(&repeats);
+        assert!(
+            text.contains("mean 69.5") && text.contains("mean 31.5"),
+            "{text}"
+        );
+        assert!(
+            text.contains("2 matched seeds: 50 vs 51, 0 better, 2 worse"),
+            "{text}"
+        );
+        for r in &mut repeats {
+            r.lower = true;
+        }
+        assert!(summary(&repeats).contains("2 matched seeds: 50 vs 51, 2 better, 0 worse"));
+        repeats[4].value = Some(12.0);
+        assert!(summary(&repeats).contains("1 better, 0 worse, 1 tied"));
+        for r in &mut repeats[4..] {
+            r.conditions.remove("seed");
+        }
+        let text = summary(&repeats);
+        assert!(
+            text.contains("no matched seeds") && !text.contains("best so far"),
+            "{text}"
+        );
+        for r in &mut repeats[..4] {
+            r.conditions.remove("seed");
+        }
+        assert!(!summary(&repeats).contains("matched seeds"));
+        for label in ["unknown", "?", scrub::MARK] {
+            for r in &mut repeats {
+                r.conditions.insert("seed".into(), label.into());
+            }
+            assert!(summary(&repeats).contains("no matched seeds"));
+        }
+
         // Repeats without another code to compare with are only described.
         let text = compare(&before[2..3], &at(88.0, "bbbbbbbb1", "3"));
         assert_eq!(
@@ -1101,6 +1502,72 @@ mod tests {
         // What rounding leaves of equal values is no spread.
         let tenths = [at(0.1, "c1", "1"), at(0.1, "c1", "2")];
         assert!(compare(&tenths, &at(0.1, "c1", "3")).ends_with(", sd 0"));
+
+        // A partial match must not win an unqualified superlative in a later
+        // comparison, even when the most recent baseline is comparable.
+        let observation = |v, tree, seed, precision| {
+            with(
+                Some(Kind::Quality),
+                v,
+                tree,
+                &[
+                    ("dataset", "fixture"),
+                    ("dataset_version", "r1"),
+                    ("split", "test"),
+                    ("evaluation_budget", "100"),
+                    ("seed", seed),
+                    ("precision", precision),
+                ],
+            )
+        };
+        for mut other in [
+            observation(0.94, "t", "4", "bf16"),
+            observation(0.81, "z", "3", "fp32"),
+        ] {
+            let mut baseline = observation(0.72, "base", "4", "fp32");
+            let mut current = observation(0.76, "y", "4", "fp32");
+            let summary = compare(&[other.clone(), baseline.clone()], &current);
+            assert!(first(&summary).ends_with(", the best so far"), "{summary}");
+            for r in [&mut other, &mut baseline, &mut current] {
+                r.lower = true;
+                r.value = r.value.map(|v| 1.0 - v);
+            }
+            let summary = compare(&[other, baseline], &current);
+            assert!(first(&summary).ends_with(", the best so far"), "{summary}");
+        }
+        // At the retention limit, different budgets and failed runs cannot
+        // enter either mean, even when they share the code of a good run.
+        let quality = |tree, seed, budget| {
+            with(
+                Some(Kind::Quality),
+                0.5,
+                tree,
+                &[
+                    ("dataset", "sample"),
+                    ("dataset_version", "1"),
+                    ("split", "test"),
+                    ("evaluation_budget", budget),
+                    ("seed", seed),
+                ],
+            )
+        };
+        let many: Vec<_> = (0..MOST_RECORDS)
+            .map(|i| match i % 4 {
+                0 => quality("aaaaaaaa", "1", "100"),
+                1 => quality("bbbbbbbb", "2", "100"),
+                2 => quality("aaaaaaaa", "3", "200"),
+                _ => Record {
+                    value: None,
+                    exit: 3,
+                    ..quality("bbbbbbbb", "4", "100")
+                },
+            })
+            .collect();
+        let text = compare(&many, &quality("bbbbbbbb", "5", "100"));
+        assert!(
+            text.contains("this code: n=251") && text.contains("aaaaaaaa: n=250"),
+            "{text}"
+        );
     }
 
     #[test]

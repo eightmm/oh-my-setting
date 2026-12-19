@@ -1149,6 +1149,8 @@ run("the HUD says when another project waits for the user, and the projects comm
 	mkdirSync(cache, { recursive: true });
 	const elsewhere = join(r.home, "elsewhere");
 	mkdirSync(elsewhere);
+	execFileSync("git", ["init", "-q"], { cwd: elsewhere });
+	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "work"], { cwd: elsewhere });
 	writeFileSync(join(cache, "goal-1"), JSON.stringify({ cwd: elsewhere, state: "paused", until: null, objective: "SECRET" }));
 	const { text, up } = tui(r);
 	await r.emit("session_start");
@@ -1161,6 +1163,11 @@ run("the HUD says when another project waits for the user, and the projects comm
 	const overview = body(await r.tool("oms_status", { about: "projects" }));
 	assert.match(overview, /other project \d+: 1 goal paused/);
 	assert.doesNotMatch(overview, /SECRET|elsewhere|goal-1|\.local/);
+	// Other projects contribute activity, not benchmark labels, commands or values.
+	execFileSync(binary, ["bench", "private-bench", "--metric", "latency", "--", "echo latency: 123456"], { cwd: elsewhere, stdio: "ignore" });
+	const after = body(await r.tool("oms_status", { about: "projects" }));
+	assert.match(after, /other project \d+: 1 goal paused[^\n]*bench/i);
+	assert.doesNotMatch(after, /SECRET|elsewhere|goal-1|\.local|private-bench|echo|latency|123456/);
 	assert.deepEqual(r.calls(), [], "no model and no provider");
 });
 

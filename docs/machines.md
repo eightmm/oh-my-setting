@@ -238,10 +238,30 @@ budget. Map other settings, such as search method, scoring function, ligand
 count and exhaustiveness, with `--pick` or `--set`. Keep Top-1, Top-5, Top-10,
 RMSD, throughput, runtime and peak memory as separate metric keys, not conditions.
 Name one metric per reading; `--lower` reverses the direction for errors, time or
-memory. Keep a link to the original report outside the condition keys: a different
-artifact path does not make two evaluation budgets different. The same pattern
+memory. A local JSON report may include top-level `experiment_id`,
+`parent_experiment` and `artifact_id` strings. These are references, not
+conditions: the JSON history keeps them without changing the comparison.
+Use public labels of 1–64 ASCII letters, digits, dots, underscores or hyphens,
+starting with a letter or digit. Keep paths, URLs and credentials out. Unusable
+labels are dropped. A local report supplied with `--from` cannot establish
+remote lineage. OMS neither fetches artifacts nor verifies that two producers
+assigned unique IDs. The same pattern
 works for any project with a JSON export. OMS does not import a tracker database,
-interpret arbitrary CSV/Parquet or treat a partial result as a successful run.
+interpret arbitrary CSV/Parquet or infer completion from a metric alone. Mark
+intermediate snapshots with top-level `final: false` or `status: "partial"`.
+Running, pending, interrupted, incomplete, failed, cancelled, timeout and
+out-of-memory statuses are also rejected. Other formats need a producer that
+exits nonzero on failure. New failed records retain a category (`command failed`,
+`invalid report` or `missing metric`), not the original output.
+
+For a quality metric with positive whole elapsed seconds, the Pareto line shows
+trade-offs between the number and the time taken. It needs at least two successful
+comparable readings in retained history, with identical recorded conditions,
+including seed, precision, GPU count and GPU model (CPU model for zero GPUs).
+Conflicting Slurm allocations are excluded. Equal points appear once. Of the
+points not beaten on either dimension without losing on the other, it shows the
+first five by duration and counts the rest. These are individual readings, not
+confidence bounds or a claim about unrecorded hardware or runtime settings.
 
 Each earlier run is judged against the new one as `comparable`, `partially_comparable`,
 `incomparable` or `unknown`, and the reasons are listed:
@@ -262,8 +282,18 @@ Slurm chose, need a GPU model on both.
 
 The same files under the same conditions are repeats. For this code and for the latest other code
 that can be compared, OMS gives n, mean, median, min, max and standard deviation, and how much
-better or worse the mean is. One run on a side is called one observation. Different seeds are fine
-between means, but flagged when a side has one run. Nothing is said about chance.
+better or worse the mean is. This mean gives each **run** equal weight. Different seeds are
+flagged when a side has only one observation. A partial comparison never claims a record.
+With seed labels, “best so far” ranks individual observations only on known seeds shared by
+both versions. Without seed labels, the original comparison of individual observations remains.
+
+“Did the change help on the same seeds?” For comparable groups with repeats on both sides,
+OMS also averages runs within each known seed, then gives each **shared seed** equal weight.
+It shows this code versus the earlier code and counts better, worse and tied seeds using the
+metric's direction. Differences within floating-point roundoff count as ties. A missing,
+redacted or possibly truncated label cannot establish a pair. Running an easy seed
+more often can raise the overall mean even if every matched seed got worse. Neither comparison
+is a test of statistical significance.
 
 A run read with `--from` whose files are not the ones here now is flagged, and so is a run whose
 commit is unknown. Private files that `on` leaves here, such as `.env`, are no part of the code's

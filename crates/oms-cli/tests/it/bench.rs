@@ -182,6 +182,14 @@ fn records_are_private_redacted_bounded_and_survive_two_processes() {
     let text = fs::read_to_string(&file).unwrap();
     assert_eq!(text.lines().count(), 1000);
     assert!(text.lines().last().unwrap().contains("\"value\":2.0"));
+    // An interrupted import can have a partial UTF-8 character. Never
+    // replace the whole experiment history with one new observation.
+    let mut damaged = text.into_bytes();
+    damaged.push(0xc3);
+    fs::write(&file, &damaged).unwrap();
+    let attempt = bench(&rig, &["par", "--metric", "x", "--", "echo x: 3"]);
+    assert!(!attempt.status.success(), "{attempt:?}");
+    assert!(fs::read(&file).unwrap() == damaged);
     // Outside a repository there is no code to tie a number to.
     let bare = rig.home.join("bare");
     fs::create_dir(&bare).unwrap();
@@ -355,8 +363,16 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
     // Another GPU does not change what an accuracy means.
     let other_gpu = quality(
         &["--set", "gpu_model=H100"],
-        &format!("{{{data}, \"auc\": 0.9}}"),
+        &format!(
+            r#"{{{data}, "auc": 0.9, "experiment_id":"e2", "parent_experiment":"e1", "artifact_id":"summary.2"}}"#
+        ),
     );
+    let rows = records(&rig, "acc");
+    assert!(rows[0].get("experiment_id").is_none());
+    assert_eq!(rows[1]["experiment_id"], "e2");
+    assert_eq!(rows[1]["parent_experiment"], "e1");
+    assert_eq!(rows[1]["artifact_id"], "summary.2");
+    assert!(rows[1]["conditions"].get("experiment_id").is_none());
     assert!(
         err(&other_gpu).contains("12.5% better than the last (0.8 at "),
         "{other_gpu:?}"
@@ -378,6 +394,13 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
 
     // Incomplete or not finite: no value, exit 1, and why.
     for (json, why) in [
+        (r#"{"auc": 0.9, "status":"partial"}"#, "marked incomplete"),
+        (r#"{"auc": 0.9, "status":"RUNNING"}"#, "marked incomplete"),
+        (
+            r#"{"auc": 0.9, "final":false, "experiment_id":"snapshot"}"#,
+            "marked incomplete",
+        ),
+        (r#"{"auc": 0.9, "status":"failed"}"#, "marked unsuccessful"),
         (r#"{"auc": 0.9"#, "ends too early: the output is incomplete"),
         (r#"{"auc": NaN}"#, "has auc = NaN, not a finite number"),
         (r#"{"auc": "Infinity"}"#, "not a finite number"),
@@ -389,6 +412,21 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
             "{bad:?}"
         );
     }
+    for entry in records(&rig, "acc").iter().rev().take(7) {
+        assert_eq!(entry["exit"], 1);
+        assert!(entry["value"].is_null());
+        assert!(entry["failure"].is_string());
+        assert!(entry.get("experiment_id").is_none());
+    }
+    let unsafe_id = quality(
+        &[],
+        r#"{"auc":0.9,"experiment_id":"../private","artifact_id":"https://private/report"}"#,
+    );
+    assert!(unsafe_id.status.success());
+    assert!(!err(&unsafe_id).contains("private"));
+    let rows = records(&rig, "acc");
+    let last = rows.last().unwrap();
+    assert!(last.get("experiment_id").is_none() && last.get("artifact_id").is_none());
     // NaN elsewhere in the file is no matter, and a metric at the top named like a
     // condition is no condition.
     let fine = quality(

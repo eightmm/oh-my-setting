@@ -763,7 +763,7 @@ where a limit of your own ends Pi itself.
 All projects of the user share one state directory, so one look at its files shows what
 goes on in each: the `projects` tab of the Agent Hub (`/oms projects`), `oms-v2 projects`
 for a phone over SSH, and a line in the HUD when a patch, or a goal paused within two days,
-waits in another project. `projects.overview` reads only run records of the last seven days (by the time in
+waits in another project. `projects.overview` ranks projects from run records of the last seven days (by the time in
 a run's id, or a record written since), the goal files, the times in the change history
 and the sessions the caller passes; no Git, no SSH and no model, and off the core's async
 workers. A project is a main worktree: a linked worktree is found by the `gitdir:` line in
@@ -776,8 +776,15 @@ gives counts (running, waiting, failed and done within a day, patches that wait)
 active or paused, the sessions there, the last change, and
 up to three ids of live and of failed runs; a goal paused and untouched for two days no
 longer waits for the user;
-never a task, a goal's text or what a run said. On explicit request `oms_status`
-with `about: "projects"` gives the model anonymous activity counts for up to 50
+never a task, a goal's text or what a run said.
+
+For the first five rows only, `bench 2h ago` gives the age of the newest start
+found in the last 16 KiB of that project's benchmark file within the past week.
+It says nothing about success or performance. The lookup uses the main worktree's
+canonical `.git` directory, never just its name. Missing or ambiguous keys and
+unreadable records give no hint. This neither changes the order nor lists projects
+solely because they ran a benchmark. On explicit request `oms_status`
+with `about: "projects"` gives the model anonymous counts and activity ages for up to 50
 projects. Names, paths, run IDs and sessions stay in the Hub. Enter in the tab lists that project's runs (`agent.list` with `cwd`). The HUD
 asks once a minute, as it reads Git.
 
