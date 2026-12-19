@@ -74,19 +74,33 @@ impl Job {
     /// How many tasks one row stands for, as in `1-3,7%2`.
     pub fn tasks(&self) -> u64 {
         let Some(task) = &self.task else { return 1 };
-        let list = task.split('%').next().unwrap_or_default();
-        let count = |part: &str| {
-            let (range, step) = part.split_once(':').unwrap_or((part, "1"));
-            let (first, last) = range.split_once('-').unwrap_or((range, range));
-            let (first, last): (u64, u64) = (first.parse().ok()?, last.parse().ok()?);
-            Some(last.checked_sub(first)? / step.parse::<u64>().ok()?.max(1) + 1)
-        };
         // A list too long for one line is cut with `...`: more than can be counted.
-        list.split(',')
-            .map(count)
-            .sum::<Option<u64>>()
+        ranges(task)
+            .try_fold(0u64, |total, range| {
+                let (first, last, step) = range?;
+                total.checked_add(u64::from((last - first) / step) + 1)
+            })
             .unwrap_or(u64::MAX / 1_000_000)
     }
+}
+
+/// Slurm array indices are unsigned 32-bit numbers. Do not expand a range
+/// just to count its tasks for submission limits.
+fn ranges(task: &str) -> impl Iterator<Item = Option<(u32, u32, u32)>> + '_ {
+    let list = task.split('%').next().unwrap_or_default();
+    list.split(',').map(|part| {
+        let (range, step) = part.split_once(':').unwrap_or((part, "1"));
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let (first, last, step) = (first.parse().ok()?, last.parse().ok()?, step.parse().ok()?);
+        (first <= last && step > 0).then_some((first, last, step))
+    })
+}
+
+/// Only for observations already bounded by their total task count.
+pub(crate) fn indices(task: &str) -> impl Iterator<Item = u32> + '_ {
+    ranges(task)
+        .flatten()
+        .flat_map(|(first, last, step)| (first..=last).step_by(step as usize))
 }
 
 /// `1-02:03:04`, `02:03:04`, `03:04` and, as a limit, `UNLIMITED`.
@@ -542,6 +556,14 @@ mod tests {
         let file = wait.output.as_deref();
         assert_eq!(file, Some("/work/logs/name with|pipe-18.out"));
         assert_eq!((group.tasks(), &group.output), (4, &None));
+        let mut range = group.clone();
+        range.task = Some("1-7:3,9%2".into());
+        assert_eq!(range.tasks(), 4);
+        assert_eq!(indices("1-7:3,9%2").collect::<Vec<_>>(), [1, 4, 7, 9]);
+        for bad in ["1-7:0", "1-5,...", "0-18446744073709551615"] {
+            range.task = Some(bad.into());
+            assert!(range.tasks() > 16_384, "not a countable range: {bad}");
+        }
         assert_eq!((task.phase(), task.exit), (Phase::Failed, Some((3, 0))));
         assert_eq!(task.output.as_deref(), Some("/work/slurm-24_0.out"));
         assert_eq!((task.limit, &task.reason), (None, &None));

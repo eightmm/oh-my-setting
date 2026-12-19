@@ -127,6 +127,12 @@ somebody has released meanwhile is left alone. If nobody can check it, a job sta
 and `attach` checks again. The same command on the same code is not submitted twice while
 the first one waits or runs, unless you add `--again`.
 
+For a held job on this cluster or an explicit `attach --stop`, a saved number or an
+accounting row alone does not authorize release or cancellation. OMS checks the live
+queue for the job, a submit time and a working directory within the recorded remote
+worktree. Conflicting rows or a working directory outside it (including `--chdir`)
+can prevent control. The queue lookup and the action are not atomic.
+
 These limits stop mistakes. They are no wall: whoever may run commands as you can run
 `sbatch` as well. `on` without `--submit` refuses commands that name `sbatch`, `srun` or
 `salloc`, and Slurm's own limits for your account always count.
@@ -134,7 +140,18 @@ These limits stop mistakes. They are no wall: whoever may run commands as you ca
 OMS looks at its jobs with one connection and one `squeue` per cluster, at most every two minutes
 while any of them lives, once for all sessions, and not at all otherwise. A job `squeue`
 has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
-failed, and while the accounting is out of reach it stays open. Whether a waiting job starts soon is up to Slurm: OMS shows its reason and no guess.
+failed, and while the accounting is out of reach it stays open. For an array, OMS
+remembers observed task indices across restarts, even when the display retains only
+20 rows. A new or duplicate task cannot stand in for a missing one. Even a failed
+task cannot establish that its missing siblings ended. After three uncertain readings
+the result is `lost`, not success. If accounting catches up, `attach` can recover a
+definitive result for the same recorded submission time and working directory.
+Older attempts or missing timestamps don't qualify. This explicit check does not
+resubmit work or replay a scheduled follow-up. To bound memory, OMS cannot
+confirm success for an array above 16,384 tracked tasks or an unreadable range.
+It cannot identify tasks the scheduler never showed. Older records contribute only
+their saved count and whatever task indices they still contain. A nonzero exit or signal contradicts
+`COMPLETED` and counts as failure. OMS shows why a job is waiting, not a start-time guess.
 
 ### All your jobs
 

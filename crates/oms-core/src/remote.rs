@@ -18,6 +18,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     ffi::OsString,
     hash::Hasher,
     io::Write,
@@ -120,12 +121,49 @@ pub struct Submitted {
     pub state: String,
     /// The last rows of the queue about it, some of them.
     pub rows: Vec<Job>,
+    /// Lower bound on the number of tasks, before truncating rows for display.
+    /// The queue forgets tasks before accounting catches up.
+    #[serde(default)]
+    tasks_seen: u64,
+    /// IDs seen across observations, not just the rows kept for display.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    task_ids: BTreeSet<u32>,
     /// Looks in a row that found nothing certain.
     unsure: u32,
     /// When Slurm was last asked about it, by the cluster's own clock: what a read
     /// showed is of then, and only a start since then is news.
     #[serde(default)]
     pub asked_at: Option<i64>,
+}
+
+impl Submitted {
+    /// Can these rows account for every task ever observed? A different task
+    /// or an overlapping range must not stand in for a missing one.
+    fn covers<'a>(&mut self, rows: impl Iterator<Item = &'a Job>, count: u64) -> bool {
+        // Bound both the durable set and the work of expanding Slurm ranges.
+        const MOST_TASKS: u64 = 16_384;
+        if self.tasks_seen.max(count) > MOST_TASKS {
+            self.tasks_seen = self.tasks_seen.max(count);
+            return false;
+        }
+        let ids: BTreeSet<_> = rows
+            .filter_map(|r| r.task.as_deref())
+            .flat_map(slurm::indices)
+            .collect();
+        let distinct = ids.len() as u64;
+        self.task_ids.extend(ids);
+        // A duplicate is not another task. A subsequent complete reading
+        // can still resolve the job. Ordinary jobs have no array indices.
+        let known = self.task_ids.len() as u64;
+        self.tasks_seen = self
+            .tasks_seen
+            .max(if distinct == 0 { count } else { known });
+        if known > MOST_TASKS {
+            self.task_ids.clear();
+            return false;
+        }
+        count == self.tasks_seen && (known == 0 || distinct == count)
+    }
 }
 
 impl Record {
@@ -881,10 +919,18 @@ async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -> Result<()
             ),
         ));
     }
+    let tasks = rows.clone().map(Job::tasks).fold(0, u64::saturating_add);
+    slurm.covers(rows.clone(), tasks);
     // Somebody let it go, or the answer to that was lost: it may run, and is left alone.
     if rows.any(|row| !row.held()) {
         slurm.held = false;
         return save(link.store, record);
+    }
+    if !seen.confirms(record, &job) {
+        return Err(Failure::invalid(format!(
+            "cannot confirm that held job {job} belongs to {}; nothing was released or cancelled",
+            record.id
+        )));
     }
     let jobs = seen
         .jobs
@@ -938,12 +984,37 @@ struct Found {
     /// Commands that have ended, with the exit code if they left one.
     runs: Vec<(String, Option<i32>)>,
     jobs: Vec<Job>,
+    /// Only the prefix came from squeue. Accounting cannot authorize control.
+    #[serde(default)]
+    queued: usize,
     /// Lines of the queue that nobody can read.
     odd: usize,
     /// The accounting did not answer, so a job that is missing may well have ended.
     blind: bool,
     /// The cluster's clock before it asked Slurm.
     clock: Option<i64>,
+}
+
+impl Found {
+    /// A recorded number alone may now belong to someone else's job. Require
+    /// live queue evidence, and refuse conflicting rows of the same array.
+    fn confirms(&self, record: &Record, job: &str) -> bool {
+        let Some(root) = record.directory.as_deref().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let queue = self.jobs.get(..self.queued).unwrap_or_default();
+        let mut live = false;
+        for row in queue.iter().filter(|row| row.id == job) {
+            if !record.owns(row)
+                || row.submitted_at.is_none()
+                || !Path::new(&row.directory).starts_with(root)
+            {
+                return false;
+            }
+            live |= row.live();
+        }
+        live
+    }
 }
 
 /// One connection for all that lives on a machine, shared by every session. A
@@ -994,6 +1065,7 @@ async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading<Found>> {
         if code != Progress::Ended(0) {
             return Err(failed(format!("squeue: {}", scrub::tail(text.trim(), 300))));
         }
+        found.queued = jobs.len();
         found.jobs = jobs;
         found.odd = odd;
         found.jobs.extend(slurm::history(&String::from_utf8_lossy(
@@ -1037,10 +1109,19 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         slurm.state = "out of the queue; the accounting does not answer".into();
         return true;
     }
+    let count = |jobs: &[Job]| jobs.iter().map(Job::tasks).fold(0, u64::saturating_add);
     let mut states = std::collections::BTreeMap::new();
     for row in &rows {
-        *states.entry((row.phase(), &*row.state)).or_insert(0u64) += row.tasks();
+        let n = states.entry((row.phase(), &*row.state)).or_insert(0u64);
+        *n = n.saturating_add(row.tasks());
     }
+    let seen = states.values().copied().fold(0, u64::saturating_add);
+    let before = std::mem::take(&mut slurm.rows);
+    // Older records kept only a high-water count and some rows.
+    if slurm.task_ids.is_empty() && !before.is_empty() {
+        slurm.covers(before.iter(), count(&before));
+    }
+    let covered = slurm.covers(rows.iter().copied(), seen);
     slurm.state = match &states.iter().collect::<Vec<_>>()[..] {
         [] => "no longer known to Slurm".into(),
         [((_, state), 1)] => state.to_string(),
@@ -1052,10 +1133,27 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     record.progress = Progress::Running;
     let worst = states.keys().map(|(phase, _)| *phase);
     if !rows.iter().any(|r| r.live()) {
-        let worst = worst.min().unwrap_or(Phase::Unknown);
+        let mut worst = worst.min().unwrap_or(Phase::Unknown);
+        // Failure of one task does not tell us that all its siblings ended.
+        if !rows.is_empty()
+            && (!covered || states.keys().any(|(phase, _)| *phase == Phase::Unknown))
+        {
+            slurm.state.push_str("; incomplete accounting");
+            worst = Phase::Unknown;
+        } else if worst == Phase::Done
+            && rows
+                .iter()
+                .any(|r| r.exit.is_some_and(|exit| exit != (0, 0)))
+        {
+            worst = Phase::Failed;
+        }
         // The accounting may lag behind, and Slurm may start a job again.
-        slurm.unsure += 1;
         let sure = !matches!(worst, Phase::Unknown | Phase::Broken);
+        slurm.unsure = if sure {
+            0
+        } else {
+            slurm.unsure.saturating_add(1)
+        };
         if sure || slurm.unsure >= SURE {
             let code = rows
                 .iter()
@@ -1072,7 +1170,6 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         slurm.unsure = 0;
     }
     // Only the queue names the file of the output, and it forgets a job in minutes.
-    let before = std::mem::take(&mut slurm.rows);
     let named = |row: &Job| before.iter().find(|b| b.task == row.task)?.output.clone();
     let rows = rows.into_iter().take(MOST_ROWS);
     slurm.rows = rows
@@ -1261,7 +1358,8 @@ pub async fn attach(
 
 /// A job that ended may wait or run again, requeued, or have run again and ended:
 /// the queue, and the accounting for what it no longer lists, are asked once. The
-/// record changes only if they show the job waiting or running, or a later run of it.
+/// record changes only for a live job, a later run, or a lost result that
+/// accounting can now resolve for the same submission.
 /// False when they could not tell: then what is read of it may be of an earlier run.
 async fn again(
     link: &Link<'_>,
@@ -1315,7 +1413,14 @@ async fn again(
     // Slurm gives a requeued job a new submit time.
     let later = |j: &Job| j.submitted_at.zip(before).is_some_and(|(at, b)| at > b);
     let owned = || jobs.iter().filter(|j| record.owns(j));
-    if !owned().any(|j| j.live() || later(j)) {
+    let rerun = owned().any(|j| j.live() || later(j));
+    // Accounting may have caught up after the last uncertain reading. Do
+    // not adopt an older attempt, or assume missing submit times match.
+    let resolving = record.progress == Progress::Lost
+        && before.is_some()
+        && owned().next().is_some()
+        && owned().all(|j| j.submitted_at == before && !j.directory.is_empty());
+    if !rerun && !resolving {
         // What is read now is of this moment.
         if let Some(slurm) = record.slurm.as_mut().filter(|_| clock.is_some()) {
             slurm.asked_at = clock;
@@ -1324,6 +1429,11 @@ async fn again(
         return Ok(true);
     }
     let mut now = record.clone();
+    // A new observation must stand on its own, not inherit the previous
+    // attempt's uncertainty count.
+    if let Some(slurm) = &mut now.slurm {
+        slurm.unsure = 0;
+    }
     learn(
         &mut now,
         &Found {
@@ -1332,11 +1442,19 @@ async fn again(
             ..Found::default()
         },
     );
+    if !rerun && !matches!(now.progress, Progress::Ended(_)) {
+        return Ok(false);
+    }
     now.seen_at = crate::now();
     save(link.store, &now)?;
     unread(link.store, &now.id);
     let state = now.slurm.as_ref().map_or("", |s| &s.state);
-    on(Event::Note(format!("Slurm ran this job again: {state}")));
+    let what = if rerun {
+        "Slurm ran this job again"
+    } else {
+        "Slurm now reports the missing result"
+    };
+    on(Event::Note(format!("{what}: {state}")));
     *record = now;
     Ok(true)
 }
@@ -1420,16 +1538,16 @@ async fn mine(link: &Link<'_>, record: &Record, job: &str) -> Result<()> {
             ),
         ));
     };
-    let rows: Vec<_> = found.jobs.iter().filter(|j| j.id == job).collect();
-    match rows.iter().find(|j| !record.owns(j)) {
-        Some(other) if !rows.iter().any(|j| record.owns(j)) => no(format!(
+    match found.jobs.iter().find(|j| j.id == job && !record.owns(j)) {
+        Some(other) => no(format!(
             "job {job} on {} was submitted at {}, and {} began at {}: it is another job",
             record.machine,
             other.submitted_at.unwrap_or_default(),
             record.id,
             record.started_at
         )),
-        _ => Ok(()),
+        None if found.confirms(record, job) => Ok(()),
+        None => no(format!("cannot confirm a live job {job} for {}", record.id)),
     }
 }
 
@@ -1783,6 +1901,135 @@ mod tests {
             let (to, error) = outcome(said);
             assert_eq!((to, error.map(|e| e.kind)), (status, kind), "{said:?}");
         }
+    }
+
+    #[test]
+    fn partial_accounting_cannot_finish_an_array() {
+        let array = || {
+            let mut r = job("r1", Progress::Running);
+            r.slurm = Some(Submitted {
+                job: Some("101".into()),
+                ..Default::default()
+            });
+            r
+        };
+        let mut record = array();
+        let row = |task: &str, state: &str| Job {
+            id: "101".into(),
+            task: Some(task.into()),
+            state: state.into(),
+            ..Job::default()
+        };
+        let observe = |record: &mut Record, jobs| {
+            assert!(learn(
+                record,
+                &Found {
+                    jobs,
+                    ..Default::default()
+                }
+            ));
+        };
+        observe(&mut record, vec![row("0-2%2", "PENDING")]);
+        // Restart after squeue has already forgotten all but the last task.
+        observe(&mut record, vec![row("2", "RUNNING")]);
+        let mut record: Record =
+            serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+        let completed = |i| row(i, "COMPLETED");
+        observe(&mut record, vec![completed("0"), completed("1")]);
+        assert!(record.live(), "sacct omitted task 2");
+        observe(
+            &mut record,
+            vec![completed("0"), completed("1"), row("2", "UNRECOGNIZED")],
+        );
+        assert!(record.live(), "one unknown state");
+        observe(
+            &mut record,
+            vec![completed("0"), completed("1"), row("2", "REQUEUED")],
+        );
+        assert!(record.live());
+        observe(
+            &mut record,
+            vec![completed("0"), completed("1"), row("2", "FAILED")],
+        );
+        assert_eq!(record.progress, Progress::Ended(1));
+        let mut conflicting = completed("2");
+        conflicting.exit = Some((3, 0));
+        observe(
+            &mut record,
+            vec![completed("0"), completed("1"), conflicting],
+        );
+        assert_eq!(record.progress, Progress::Ended(3));
+        observe(
+            &mut record,
+            vec![completed("0"), completed("1"), completed("2")],
+        );
+        assert_eq!(record.progress, Progress::Ended(0));
+
+        // A repeated row, a new task or an overlapping range cannot stand
+        // in for an old one, even if the count matches after a restart.
+        let mut swapped = array();
+        observe(&mut swapped, vec![row("1", "RUNNING"), row("2", "RUNNING")]);
+        observe(&mut swapped, vec![completed("1"), completed("3")]);
+        assert!(swapped.live(), "task 2 never reached an end");
+        let mut swapped: Record =
+            serde_json::from_slice(&serde_json::to_vec(&swapped).unwrap()).unwrap();
+        observe(&mut swapped, vec![completed("1"), completed("3")]);
+        assert!(swapped.live(), "the previous rows now omit task 2 too");
+        observe(&mut swapped, vec![completed("1-3")]);
+        assert_eq!(swapped.progress, Progress::Ended(0));
+
+        let mut partial = array();
+        observe(&mut partial, vec![row("1-2", "RUNNING")]);
+        observe(&mut partial, vec![row("1", "FAILED")]);
+        assert!(
+            partial.live(),
+            "a failed task is not the end of a missing sibling"
+        );
+        observe(&mut partial, vec![row("1", "FAILED"), completed("2")]);
+        assert_eq!(partial.progress, Progress::Ended(1));
+
+        let mut repeated = array();
+        observe(&mut repeated, vec![row("1-2", "RUNNING")]);
+        observe(&mut repeated, vec![completed("1"), completed("1")]);
+        assert!(repeated.live(), "two rows of task 1 stand in for task 2");
+        observe(&mut repeated, vec![completed("1-2"), completed("2")]);
+        assert!(repeated.live());
+        let mut still_missing = repeated.clone();
+        observe(&mut still_missing, vec![completed("1-2"), completed("2")]);
+        assert_eq!(still_missing.progress, Progress::Lost);
+        observe(&mut repeated, vec![completed("1-2")]);
+        assert_eq!(repeated.progress, Progress::Ended(0));
+
+        let mut large = array();
+        // A task beyond the display cap still belongs to the array.
+        observe(
+            &mut large,
+            (0..30).map(|i| row(&i.to_string(), "RUNNING")).collect(),
+        );
+        assert_eq!(large.slurm.as_ref().unwrap().rows.len(), MOST_ROWS);
+        observe(&mut large, vec![completed("0-28,30")]);
+        assert!(large.live(), "missing task 29");
+        observe(&mut large, vec![completed("0-30")]);
+        assert_eq!(large.progress, Progress::Ended(0));
+        let mut legacy = array();
+        observe(&mut legacy, vec![row("0-30", "PENDING")]);
+        let mut saved = serde_json::to_value(legacy).unwrap();
+        saved["slurm"]
+            .as_object_mut()
+            .unwrap()
+            .remove("task_ids")
+            .unwrap();
+        let mut legacy = serde_json::from_value(saved).unwrap();
+        observe(&mut legacy, vec![completed("0-29,31")]);
+        assert!(
+            legacy.live(),
+            "use older records' rows when IDs were not saved"
+        );
+
+        let mut oversized = array();
+        observe(&mut oversized, vec![completed("0-4294967295")]);
+        assert!(oversized.live());
+        assert!(oversized.slurm.unwrap().task_ids.is_empty());
     }
 
     #[test]

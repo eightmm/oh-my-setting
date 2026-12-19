@@ -506,6 +506,18 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
     let record = records.find(|r| r["slurm"]["held"] == true).unwrap();
     let job = record["slurm"]["job"].as_str().unwrap();
     assert!(!calls.contains(&format!("release {job}")));
+    // A different held job with the same number must not be cancelled for
+    // exceeding our limits. Restore the original job for the release below.
+    let file = format!("far/slurm/{job}");
+    let original = rig.read(&file);
+    set(&rig, job, 8, "1700000000");
+    set(&rig, job, 4, "5:00:00");
+    let other = rig.cli(&["attach", record["id"].as_str().unwrap()]);
+    let after = rig.read("far/slurm/calls");
+    assert!(!after.contains(&format!("scancel {job}")), "{other:?}");
+    assert!(!after.contains(&format!("release {job}")));
+    assert!(err(&other).contains("cannot confirm"), "{other:?}");
+    rig.put(&file, &original);
     let mut wait = rig.command();
     let mut wait = wait
         .args(["attach", record["id"].as_str().unwrap()])
@@ -702,6 +714,58 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         rig.json(&["bench", "speed"])[0]["conditions"]["gpu_model"],
         "H100"
     );
+
+    // Accounting finally settles the same submission after three unknown
+    // readings. Attaching must not resubmit it or mistake it for a rerun.
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "c.sh"]);
+    let text = out(&sent);
+    let id = text
+        .split("attach ")
+        .nth(1)
+        .unwrap()
+        .split('`')
+        .next()
+        .unwrap();
+    let file = format!(".local/state/oms-v2/runs/{id}/run.json");
+    let kept = || serde_json::from_str::<Value>(&rig.read(&file)).unwrap();
+    let submissions = || rig.read("far/slurm/calls").matches("sbatch").count();
+    let before = submissions();
+    set(&rig, "103", 1, "UNRECOGNIZED");
+    rig.put("far/slurm/103.gone", "");
+    let lost = rig.cli(&["attach", id, "--every", "1"]);
+    assert!(!lost.status.success(), "{lost:?}");
+    assert_eq!(kept()["remote"]["progress"]["state"], "lost");
+    let job = rig.read("far/slurm/103");
+    let submitted = job.lines().nth(7).unwrap();
+    set(&rig, "103", 1, "FAILED");
+    set(&rig, "103", 5, "3:0");
+    set(
+        &rig,
+        "103",
+        8,
+        &(submitted.parse::<i64>().unwrap() - 1).to_string(),
+    );
+    let old = rig.cli(&["attach", id]);
+    assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{old:?}");
+    set(&rig, "103", 8, "Unknown");
+    let unknown = rig.cli(&["attach", id]);
+    assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{unknown:?}");
+    set(&rig, "103", 8, submitted);
+    set(&rig, "103", 6, "/another/job");
+    let other = rig.cli(&["attach", id]);
+    assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{other:?}");
+    set(&rig, "103", 6, job.lines().nth(5).unwrap());
+    let found = rig.cli(&["attach", id]);
+    assert_eq!(found.status.code(), Some(3), "{found:?}");
+    assert!(
+        out(&found).ends_with(&format!("[{id}: job 103 on lab: FAILED]\n")),
+        "{found:?}"
+    );
+    assert!(err(&found).contains("now reports the missing result"));
+    assert!(!err(&found).contains("ran this job again"));
+    assert_eq!(kept()["status"], "failed");
+    assert_eq!(kept()["exit_code"], 3);
+    assert_eq!(submissions(), before);
 
     let look = rig.cli(&["machines", "lab"]);
     assert!(
@@ -1496,6 +1560,21 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     let stop = rig.cli(&["attach", &oms, "--stop"]);
     assert!(err(&stop).contains("it is another job"), "{stop:?}");
     oms_job(&[(6, &dir)]);
+    // A stored job number is not permission to cancel when the queue has
+    // forgotten it and accounting is unavailable.
+    rig.put("far/slurm/101.gone", "");
+    rig.put("far/slurm/fail.sacct", "sacct: error: Connection refused\n");
+    let absent = rig.cli(&["attach", &oms, "--stop"]);
+    assert!(
+        !rig.read("far/slurm/calls").contains("scancel 101"),
+        "{absent:?}"
+    );
+    assert!(err(&absent).contains("nothing was cancelled"), "{absent:?}");
+    fs::remove_file(rig.home.join("far/slurm/fail.sacct")).unwrap();
+    // An accounting row still saying PENDING is not a live queue observation.
+    let stale = rig.cli(&["attach", &oms, "--stop"]);
+    assert!(err(&stale).contains("nothing was cancelled"), "{stale:?}");
+    fs::remove_file(rig.home.join("far/slurm/101.gone")).unwrap();
     // Its own job again: then it is ended, and said to be so only once Slurm shows it.
     rig.put("far/slurm/scancel.later", "");
     let stop = rig.cli(&["attach", &oms, "--stop"]);
