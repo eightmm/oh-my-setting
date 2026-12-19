@@ -10,7 +10,7 @@ use crate::{
     types::{Action, Mode, Profile},
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// A model run this recently stays in view.
 const RECENT: i64 = 30 * 86_400;
@@ -42,8 +42,6 @@ struct Name {
     date: Option<String>,
     /// The name without its date.
     undated: String,
-    /// The words of `undated`, version numbers included.
-    words: Vec<String>,
 }
 
 /// `5`, `6.2`, `k3`, `m2.5`; not `4o` or `qwen3`.
@@ -84,7 +82,7 @@ fn parse(id: &str) -> Name {
             at += 3;
             continue;
         }
-        kept.push(word.to_string());
+        kept.push(word);
         match version(word) {
             Some(v) => version_of.extend(v),
             None => family.push(word),
@@ -105,7 +103,6 @@ fn parse(id: &str) -> Name {
         version: version_of,
         date,
         undated: with(kept.join("-")),
-        words: kept,
     }
 }
 
@@ -220,32 +217,32 @@ fn columns(rows: &[(String, String, Vec<String>)]) -> Vec<String> {
 /// same as an earlier one's say so instead of repeating it.
 pub fn shelves(statuses: &[Status], cfg: &Config, now: i64) -> Vec<Shelf> {
     let mut out: Vec<Shelf> = Vec::new();
-    // Where in `out` the views stand that others are compared with.
-    let mut seen: Vec<usize> = Vec::new();
     for status in statuses.iter().filter(|s| s.installed()) {
         let mut shelf = shelf(status, cfg, now);
         let behind = shelf.hidden;
-        let ids = |s: &Shelf| s.rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>();
-        let same = seen
-            .iter()
-            .map(|at| &out[*at])
-            .find(|first| ids(first) == ids(&shelf) && first.groups == shelf.groups);
-        match same.filter(|_| !shelf.rows.is_empty()) {
-            Some(first) => {
-                // The same models; a row whose efforts differ is shown.
-                let differ: Vec<String> = (shelf.rows.iter().zip(&shelf.lines))
-                    .filter(|(row, _)| !first.rows.contains(row))
-                    .map(|(_, line)| line.clone())
-                    .collect();
-                shelf.lines = match differ.is_empty() {
-                    true => vec![format!("  same as {}", first.id)],
-                    false => {
-                        [vec![format!("  same models as {}, but:", first.id)], differ].concat()
-                    }
-                };
-            }
-            None if !shelf.rows.is_empty() => seen.push(out.len()),
-            None => {}
+        let same = out.iter().find(|first| {
+            first.groups == shelf.groups
+                && first
+                    .rows
+                    .iter()
+                    .map(|r| &r.0)
+                    .eq(shelf.rows.iter().map(|r| &r.0))
+        });
+        if let Some(first) = same.filter(|_| !shelf.rows.is_empty()) {
+            // Same models, but show any rows whose efforts differ.
+            let previous: HashSet<_> = first.rows.iter().collect();
+            shelf.lines = shelf
+                .rows
+                .iter()
+                .zip(shelf.lines)
+                .filter_map(|(row, line)| (!previous.contains(row)).then_some(line))
+                .collect();
+            let heading = if shelf.lines.is_empty() {
+                format!("  same as {}", first.id)
+            } else {
+                format!("  same models as {}, but:", first.id)
+            };
+            shelf.lines.insert(0, heading);
         }
         if behind > 0 {
             shelf.lines.push(format!("  +{behind} older hidden"));
@@ -269,14 +266,14 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
             .flatten()
             .map(|t| t.to_string())
             .collect();
-        let named = elsewhere(status, m).is_some();
+        let bill = elsewhere(status, m);
         match m.execution_location {
             Some(Location::Remote) => tags.push("on your host".into()),
             _ if local(m) => tags.push("local".into()),
             _ => {}
         }
-        match elsewhere(status, m) {
-            _ if local(m) && named => tags.push("only when named".into()),
+        match bill {
+            Some(_) if local(m) => tags.push("only when named".into()),
             Some(b) => tags.push(format!("{}, only when named", billed(b))),
             None => {}
         }
@@ -341,70 +338,60 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
         }
     }
     let names: Vec<Name> = open.iter().map(|m| parse(&m.id)).collect();
-    let keep = |at: usize| picked.contains_key(&open[at].id) || recent(open[at]).is_some();
-    let undated: HashSet<&str> = names
-        .iter()
-        .filter(|n| n.date.is_none())
-        .map(|n| n.undated.as_str())
-        .collect();
-    // A dated snapshot goes behind the name without its date.
-    let snapshot = |at: usize| {
-        names[at].date.is_some() && undated.contains(names[at].undated.as_str()) && !keep(at)
-    };
-    // `<base>-<word>` goes behind its base, as `+word` on its row.
-    let base_of = |at: usize| -> Option<usize> {
-        let words = &names[at].words;
-        let (last, base) = words.split_last()?;
-        if base.is_empty() || version(last).is_some() || keep(at) {
-            return None;
+    // Index the first undated row of each name, including its inner provider.
+    let mut undated = HashMap::new();
+    for (at, n) in names.iter().enumerate() {
+        if n.date.is_none() {
+            undated.entry(n.undated.as_str()).or_insert(at);
         }
-        let inner = |n: &Name| n.undated.rsplit_once('/').map(|(p, _)| p.to_string());
-        names
-            .iter()
-            .position(|n| n.date.is_none() && n.words == base && inner(n) == inner(&names[at]))
-    };
-    // The newest of each family; ties go to the later date.
-    let mut newest: BTreeMap<&str, usize> = BTreeMap::new();
-    for at in 0..open.len() {
-        if snapshot(at) || base_of(at).is_some() {
-            continue;
+    }
+    let mut variants = vec![Vec::new(); open.len()];
+    let mut shown = vec![false; open.len()];
+    let mut newest = BTreeMap::new();
+    for (at, n) in names.iter().enumerate() {
+        shown[at] = picked.contains_key(&open[at].id) || recent(open[at]).is_some();
+        if !shown[at] {
+            // A variant belongs to its base even if that row is itself hidden.
+            if let Some((base, word)) = n.undated.rsplit_once('-')
+                && !word.contains('/')
+                && version(word).is_none()
+                && let Some(&parent) = undated.get(base)
+            {
+                variants[parent].push(word);
+                continue;
+            }
+            if n.date.is_some() && undated.contains_key(n.undated.as_str()) {
+                continue;
+            }
         }
-        let n = &names[at];
+        // The newest of each family; ties go to the later date.
         let entry = newest.entry(n.family.as_str()).or_insert(at);
         let best = &names[*entry];
         if (&n.version, &n.date) > (&best.version, &best.date) {
             *entry = at;
         }
     }
-    let shown: Vec<bool> = (0..open.len())
-        .map(|at| {
-            !snapshot(at)
-                && base_of(at).is_none()
-                && (newest.get(names[at].family.as_str()) == Some(&at) || keep(at))
-        })
-        .collect();
+    for at in newest.into_values() {
+        shown[at] = true;
+    }
     let mut rows = Vec::new();
-    let mut hidden = 0;
-    for at in 0..open.len() {
+    let mut hidden = open.len();
+    for (at, variants) in variants.into_iter().enumerate() {
         if !shown[at] {
-            // A variant named on its base's row is not hidden.
-            if !base_of(at).is_some_and(|b| shown[b]) {
-                hidden += 1;
-            }
             continue;
         }
+        hidden -= 1 + variants.len();
         let mut marks = tags(open[at]);
-        let variants: Vec<&str> = (0..open.len())
-            .filter(|v| base_of(*v) == Some(at))
-            .filter_map(|v| names[v].words.last().map(String::as_str))
-            .collect();
         if !variants.is_empty() {
             marks.push(format!("+{}", variants.join(", ")));
         }
         rows.push((open[at].id.clone(), efforts(open[at]), marks));
     }
     shelf.lines = columns(&rows);
-    shelf.rows = rows.iter().map(|r| (r.0.clone(), r.1.clone())).collect();
+    shelf.rows = rows
+        .into_iter()
+        .map(|(id, efforts, _)| (id, efforts))
+        .collect();
     shelf.groups = groups.clone();
     shelf.lines.extend(groups);
     shelf.hidden = hidden;
@@ -509,6 +496,21 @@ mod tests {
         // Columns line up.
         let at = |l: &String| l.find("low").unwrap();
         assert_eq!(at(&shelf.lines[0]), at(&shelf.lines[2]));
+
+        // Variants can precede their base, but never join a different provider.
+        let models = [
+            "first-a/sol-mini",
+            "second/sol",
+            "first-a/sol",
+            "second/sol-max",
+            "first-a/sol-tiny",
+        ]
+        .map(|id| model(id, &[]));
+        let view = super::shelf(&account("pi", "pi", models.into()), &cfg, 0);
+        assert_eq!(ids(&view.lines), ["first-a/sol", "second/sol"]);
+        assert!(view.lines[0].ends_with("+mini, tiny"));
+        assert!(view.lines[1].ends_with("+max"));
+        assert_eq!(view.hidden, 0);
     }
 
     #[test]

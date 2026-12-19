@@ -102,19 +102,14 @@ fn append(file: &Path, row: &impl Serialize) -> bool {
 }
 
 /// The rows of both files, the older first; a line that does not parse is skipped.
-fn rows<T: for<'a> Deserialize<'a>>(file: &Path) -> Vec<T> {
-    let older = file.with_extension("jsonl.1");
-    [older.as_path(), file]
-        .iter()
-        .filter_map(|f| fs::read_to_string(f).ok())
-        .flat_map(|text| {
-            let rows: Vec<T> = text
-                .lines()
+fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
+    for path in [file.with_extension("jsonl.1").as_path(), file] {
+        if let Ok(text) = fs::read_to_string(path) {
+            text.lines()
                 .filter_map(|l| serde_json::from_str(l).ok())
-                .collect();
-            rows
-        })
-        .collect()
+                .for_each(&mut accept);
+        }
+    }
 }
 
 /// Keep identifiers only, never a path, an address, or free text from a provider.
@@ -195,12 +190,15 @@ pub fn read(store: &Store, login: &str, quota: &Quota) {
         .filter(|w| w.cause().is_none() && identifier(&w.id))
         .map(|w| (w.id.clone(), w.used_percent, w.resets_at))
         .collect();
+    if now.is_empty() {
+        return;
+    }
     let Ok(_guard) = store.hold("usage-quota.lock", "is recording a plan reading") else {
         return;
     };
     let said = store.recall("usage-quota", &[login]);
     let text = serde_json::to_string(&now).unwrap_or_default();
-    if now.is_empty() || said.as_deref() == Some(&*text) {
+    if said.as_deref() == Some(&*text) {
         return;
     }
     for (window, used, resets_at) in now {
@@ -287,39 +285,31 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
     let mut runs: HashMap<String, Ran> = HashMap::new();
     let mut verdicts: HashMap<String, Verdict> = HashMap::new();
     let mut applied: HashSet<String> = HashSet::new();
-    for row in rows::<Row>(&place(store, "runs.jsonl")) {
-        match row {
-            // A run settled twice, as after a recovery, counts once, as it was last.
-            Row::Run(r) if r.finished >= since => {
-                runs.insert(r.id.clone(), r);
-            }
-            Row::Run(_) => {}
-            Row::Verdict { id, verdict, .. } => {
-                verdicts.insert(id, verdict);
-            }
-            Row::Applied { id, .. } => {
-                applied.insert(id);
-            }
+    rows(&place(store, "runs.jsonl"), |row| match row {
+        // A run settled twice, as after a recovery, counts once, as it was last.
+        Row::Run(r) if r.finished >= since => {
+            runs.insert(r.id.clone(), r);
         }
-    }
-    let mut groups: BTreeMap<String, (Group, Vec<i64>, Vec<i64>)> = BTreeMap::new();
-    for r in runs.values() {
+        Row::Run(_) => {}
+        Row::Verdict { id, verdict, .. } => {
+            verdicts.insert(id, verdict);
+        }
+        Row::Applied { id, .. } => {
+            applied.insert(id);
+        }
+    });
+    let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
+    for r in runs.into_values() {
         let key = match by {
-            By::Provider => r.provider.clone(),
-            By::Login => r.login.clone(),
+            By::Provider => r.provider,
+            By::Login => r.login,
             By::Model => format!("{}/{}", r.provider, r.model.as_deref().unwrap_or("default")),
             By::Action => serde_json::to_value(r.action)
                 .ok()
                 .and_then(|v| v.as_str().map(String::from))
                 .unwrap_or_default(),
         };
-        let (g, took, waited) = groups.entry(key.clone()).or_insert_with(|| {
-            let g = Group {
-                key,
-                ..Group::default()
-            };
-            (g, Vec::new(), Vec::new())
-        });
+        let (g, took, waited) = groups.entry(key).or_default();
         g.runs += 1;
         match r.status {
             RunStatus::Succeeded => g.succeeded += 1,
@@ -329,7 +319,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
         g.fell_back += u32::from(r.fallbacks > 0);
         if let Some(started) = r.started {
             took.push(r.finished - started);
-            waited.push(started - r.created);
+            *waited += started - r.created;
         }
         if let Some(passed) = r.verified {
             g.verified.of += 1;
@@ -354,27 +344,28 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
     }
     let mean = |v: &[i64]| (!v.is_empty()).then(|| v.iter().sum::<i64>() / v.len() as i64);
     let groups = groups
-        .into_values()
-        .map(|(mut g, mut took, waited)| {
-            took.sort_unstable();
+        .into_iter()
+        .map(|(key, (mut g, mut took, waited))| {
+            g.key = key;
             if !took.is_empty() {
+                took.sort_unstable();
                 g.median_secs = mean(&took[(took.len() - 1) / 2..=took.len() / 2]);
+                g.mean_secs = mean(&took);
+                g.mean_wait_secs = Some(waited / took.len() as i64);
             }
-            g.mean_secs = mean(&took);
-            g.mean_wait_secs = mean(&waited);
             g
         })
         .collect();
     let mut trends: BTreeMap<(String, String), Trend> = BTreeMap::new();
-    for r in rows::<Reading>(&place(store, "quota.jsonl"))
-        .into_iter()
-        .filter(|r| r.at >= since)
-    {
+    rows(&place(store, "quota.jsonl"), |r: Reading| {
+        if r.at < since {
+            return;
+        }
         let t = trends
-            .entry((r.login.clone(), r.window.clone()))
-            .or_insert(Trend {
-                login: r.login,
-                window: r.window,
+            .entry((r.login, r.window))
+            .or_insert_with_key(|(login, window)| Trend {
+                login: login.clone(),
+                window: window.clone(),
                 readings: 0,
                 first_at: r.at,
                 first_used: r.used,
@@ -386,7 +377,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
         if r.at >= t.last_at {
             (t.last_at, t.last_used, t.resets_at) = (r.at, r.used, r.resets_at);
         }
-    }
+    });
     Summary {
         since,
         by,
@@ -531,14 +522,13 @@ mod tests {
         other.id = "r2".into();
         other.started_at = Some(now - 10);
         ran(&store, &other, "codex");
-        assert_eq!(
-            summary(&store, WEEK, By::Login).groups[0].median_secs,
-            Some(20)
-        );
+        let two = &summary(&store, WEEK, By::Login).groups[0];
+        assert_eq!((two.median_secs, two.mean_wait_secs), (Some(20), Some(10)));
         other.provider = Some("pi".into());
         other.started_at = None;
         ran(&store, &other, "pi");
-        assert_eq!(summary(&store, WEEK, By::Login).groups[1].median_secs, None);
+        let queued = &summary(&store, WEEK, By::Login).groups[1];
+        assert_eq!((queued.median_secs, queued.mean_wait_secs), (None, None));
         // Quota rows only on change.
         let mut q = crate::quota::Quota {
             windows: vec![crate::quota::Window {
@@ -573,7 +563,9 @@ mod tests {
         // At the cap the file is moved aside and a new one starts.
         run.id = "r3".into();
         let file = store.usage().join("runs.jsonl");
-        fs::write(&file, vec![b'\n'; MOST_BYTES as usize]).unwrap();
+        let mut first = fs::read(&file).unwrap();
+        first.resize(MOST_BYTES as usize, b' ');
+        fs::write(&file, first).unwrap();
         ran(&store, &run, "codex");
         let aside = file.with_extension("jsonl.1");
         assert!(aside.exists());
@@ -581,6 +573,12 @@ mod tests {
         let text = fs::read_to_string(&file).unwrap();
         assert!(text.contains("\"r3\""));
         assert!(text.len() < 1000);
+        // The older file is still counted, and a correction in the new file wins.
+        other.started_at = Some(now - 4);
+        ran(&store, &other, "pi");
+        let across = summary(&store, WEEK, By::Provider);
+        assert_eq!(across.groups[0].runs, 2);
+        assert_eq!(across.groups[1].median_secs, Some(4));
         let _ = fs::remove_dir_all(&top);
     }
 }

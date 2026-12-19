@@ -948,10 +948,12 @@ struct Evidence {
     why: Option<String>,
 }
 
-/// The order runs began in: ids start with the nanosecond they were made, so they tell
-/// apart runs of the same second.
-fn order(run: &RunRecord) -> (i64, &str) {
-    (run.created_at, &run.id)
+fn finished_job(run: &RunRecord) -> bool {
+    run.action == Action::Job
+        && matches!(
+            run.status,
+            RunStatus::Succeeded | RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled
+        )
 }
 
 /// Checks a verifying worker is shown.
@@ -1001,11 +1003,11 @@ fn find(
         "target/",
     ];
     let skill = |path: &str| {
-        let parts: Vec<&str> = path.split('/').collect();
-        parts.len() == 4
-            && [".pi", ".claude", ".agents"].contains(&parts[0])
-            && parts[1] == "skills"
-            && parts[3] == "SKILL.md"
+        let mut parts = path.split('/');
+        matches!(parts.next(), Some(".pi" | ".claude" | ".agents"))
+            && parts.next() == Some("skills")
+            && parts.nth(1) == Some("SKILL.md")
+            && parts.next().is_none()
     };
     let wanted: Vec<&String> = files
         .iter()
@@ -1014,15 +1016,16 @@ fn find(
             let manifest = MANIFESTS.contains(&name);
             let readme = dir.is_empty() && matches!(name, "README.md" | "README" | "readme.md");
             let place = dir.rsplit('/').next().unwrap_or(dir);
-            // Only what can run counts against the files read: a `tests` directory may hold many.
-            let script = (place == "scripts" || place == "tests")
-                && !MANIFESTS.contains(&name)
-                && executable(top, path);
             let workflow =
                 dir == ".github/workflows" && (name.ends_with(".yml") || name.ends_with(".yaml"));
-            let near =
-                path.matches('/').count() <= DEPTH && !ignored.iter().any(|i| path.contains(i));
-            ((manifest || script) && near) || readme || workflow || skill(path)
+            if readme || workflow || skill(path) {
+                return true;
+            }
+            // Skip ignored and deeply nested scripts before asking the filesystem.
+            (manifest || matches!(place, "scripts" | "tests"))
+                && path.matches('/').count() <= DEPTH
+                && !ignored.iter().any(|i| path.contains(i))
+                && (manifest || executable(top, path))
         })
         .collect();
     if wanted.len() > MOST_FILES {
@@ -1122,16 +1125,15 @@ fn find(
     // The jobs that ran each check where it runs: the latest of them, and the time the
     // latest successful one took.
     let mut runs: HashMap<(PathBuf, String), Ran> = HashMap::new();
-    for run in store.list().unwrap_or_default() {
-        let finished = matches!(
-            run.status,
-            RunStatus::Succeeded | RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled
-        );
-        // A job records the directory it ran in, already resolved: any session's job
-        // inside this project counts, nothing outside it.
-        if run.action != Action::Job || !finished || !Path::new(&run.cwd).starts_with(top) {
-            continue;
-        }
+    let history = if f.checks.is_empty() {
+        Vec::new()
+    } else {
+        // Jobs already record their resolved directory, across sessions.
+        store
+            .matching(|r| finished_job(r) && Path::new(&r.cwd).starts_with(top))
+            .unwrap_or_default()
+    };
+    for run in history {
         let place = PathBuf::from(&run.cwd);
         let entry = runs
             .entry((place, run.task.trim().to_string()))
@@ -1142,28 +1144,22 @@ fn find(
         {
             entry.took = Some((end, end - start));
         }
-        if entry
-            .last
-            .as_ref()
-            .is_none_or(|known| order(known) <= order(&run))
-        {
-            entry.last = Some(run);
-        }
+        // Store::list is newest first, including its id tie-breaker.
+        entry.last.get_or_insert(run);
     }
     if f.refused > 0 {
         let refused = f.refused;
         f.skip(format!("{refused} commands with shell syntax, inline code, a fetched package or a place outside the project were not taken"));
     }
+    f.checks.sort_by_key(|c| c.rank);
     if f.checks.len() > MOST_CHECKS {
-        f.checks.sort_by_key(|c| c.rank);
         let more = f.checks.len() - MOST_CHECKS;
         f.checks.truncate(MOST_CHECKS);
         f.skip(format!(
             "{more} more checks (at most {MOST_CHECKS} are listed)"
         ));
     }
-    f.checks.sort_by_key(|c| c.rank);
-    let mut ran = Vec::new();
+    let mut ran = Vec::with_capacity(f.checks.len());
     for check in &mut f.checks {
         let place = if check.dir == "." {
             top.to_path_buf()
@@ -1302,23 +1298,17 @@ fn cause(e: &Evidence) -> Option<(Cause, Option<String>)> {
     if matches!(run.status, RunStatus::Succeeded | RunStatus::Cancelled) {
         return None;
     }
-    let observed = |r: &RunRecord| r.workspace_observation.clone();
     // The same tracked files, machine and tools.
-    let same = |o: &WorkspaceObservation| {
+    fn key(o: &WorkspaceObservation) -> Option<(&str, usize, Option<&str>, &[String])> {
         let b = o.before.as_ref()?;
-        Some((
-            b.tree.clone(),
-            b.omitted,
-            o.machine.clone(),
-            o.environment.clone(),
-        ))
-    };
-    let here = observed(run);
-    let key = here.as_ref().and_then(same);
-    let passed = e.earlier.iter().find(|r| {
-        key.is_some()
-            && r.status == RunStatus::Succeeded
-            && observed(r).as_ref().and_then(same) == key
+        Some((&b.tree, b.omitted, o.machine.as_deref(), &o.environment))
+    }
+    let here = run.workspace_observation.as_ref();
+    let passed = here.and_then(key).and_then(|current| {
+        e.earlier.iter().find(|r| {
+            r.status == RunStatus::Succeeded
+                && r.workspace_observation.as_ref().and_then(key) == Some(current)
+        })
     });
     if let Some(r) = passed {
         let said = format!(
@@ -1329,8 +1319,8 @@ fn cause(e: &Evidence) -> Option<(Cause, Option<String>)> {
     }
     let text = format!("{}\n{}", e.tail, run.summary);
     // The newest result of the commit itself, when this one ran on changes to it.
-    let point = here.and_then(|o| o.before);
-    let commit = point.filter(|p| !p.clean).and_then(|p| p.head);
+    let point = here.and_then(|o| o.before.as_ref());
+    let commit = point.filter(|p| !p.clean).and_then(|p| p.head.as_deref());
     let ended = |r: &&RunRecord| matches!(r.status, RunStatus::Succeeded | RunStatus::Failed);
     let base = commit.and_then(|commit| {
         let on = |r: &&RunRecord| {
@@ -1338,7 +1328,7 @@ fn cause(e: &Evidence) -> Option<(Cause, Option<String>)> {
                 .workspace_observation
                 .as_ref()
                 .and_then(|o| o.before.as_ref());
-            b.is_some_and(|b| b.clean && b.head.as_deref() == Some(commit.as_str()))
+            b.is_some_and(|b| b.clean && b.head.as_deref() == Some(commit))
         };
         e.earlier.iter().filter(ended).find(on)
     });
@@ -1412,25 +1402,14 @@ pub fn judge(
     if !matches!(status, RunStatus::Failed | RunStatus::TimedOut) {
         return None;
     }
-    let ended = |s| {
-        matches!(
-            s,
-            RunStatus::Succeeded | RunStatus::Failed | RunStatus::TimedOut | RunStatus::Cancelled
-        )
-    };
-    let mut earlier: Vec<RunRecord> = store
-        .list()
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|r| {
-            r.action == Action::Job
-                && ended(r.status)
+    let mut earlier = store
+        .matching(|r| {
+            finished_job(r)
                 && r.cwd == run.cwd
                 && r.task.trim() == run.task.trim()
-                && order(r) < order(run)
+                && (r.created_at, &r.id) < (run.created_at, &run.id)
         })
-        .collect();
-    earlier.sort_by(|a, b| order(b).cmp(&order(a)));
+        .unwrap_or_default();
     earlier.truncate(MOST_EARLIER);
     let tail = run.log.as_deref().map(tail).unwrap_or_default();
     let last = RunRecord {

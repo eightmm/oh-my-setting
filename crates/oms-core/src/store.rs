@@ -218,26 +218,44 @@ impl Store {
         }
     }
 
+    fn run_ids(&self) -> Result<impl Iterator<Item = String>> {
+        Ok(fs::read_dir(self.root.join("runs"))?
+            .filter_map(|e| e.ok()?.file_name().into_string().ok()))
+    }
+
+    fn newest(
+        &self,
+        ids: impl Iterator<Item = String>,
+        keep: impl Fn(&RunRecord) -> bool,
+    ) -> Vec<RunRecord> {
+        let mut runs: Vec<_> = ids
+            .filter_map(|id| self.load(&id).ok())
+            .filter(keep)
+            .collect();
+        runs.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        runs
+    }
+
     /// Newest first. An unreadable record is skipped, not fatal. Ids of remote
     /// jobs are of another kind, so the order is by creation.
     pub fn list(&self) -> Result<Vec<RunRecord>> {
-        let ids = fs::read_dir(self.root.join("runs"))?
-            .filter_map(|e| e.ok()?.file_name().into_string().ok());
-        let mut runs: Vec<_> = ids.filter_map(|id| self.load(&id).ok()).collect();
-        runs.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
-        Ok(runs)
+        self.matching(|_| true)
+    }
+
+    /// As `list`, without keeping or sorting unrelated records.
+    pub(crate) fn matching(&self, keep: impl Fn(&RunRecord) -> bool) -> Result<Vec<RunRecord>> {
+        Ok(self.newest(self.run_ids()?, keep))
     }
 
     /// The runs with anything since `since`, the newest first; older ones are not read.
     pub fn recent(&self, since: i64) -> Vec<RunRecord> {
-        let Ok(ids) = fs::read_dir(self.root.join("runs")) else {
+        let Ok(ids) = self.run_ids() else {
             return Vec::new();
         };
-        let ids = ids.filter_map(|e| e.ok()?.file_name().into_string().ok());
-        let young = ids.filter(|id| crate::projects::young(&self.dir(id), id, since));
-        let mut runs: Vec<_> = young.filter_map(|id| self.load(&id).ok()).collect();
-        runs.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
-        runs
+        self.newest(
+            ids.filter(|id| crate::projects::young(&self.dir(id), id, since)),
+            |_| true,
+        )
     }
 
     /// Appends to a run's event log and advances `seq` past what it wrote. Only
@@ -333,10 +351,11 @@ impl Store {
 
     /// Live runs whose owner died. A remote job has no owner here: it runs there.
     pub fn orphans(&self) -> Result<Vec<RunRecord>> {
-        let mut runs = self.list()?;
-        runs.retain(|r| r.status.is_live() && r.action != Action::Remote);
-        runs.retain(|r| !r.owner.as_ref().is_some_and(process::is_alive));
-        Ok(runs)
+        self.matching(|r| {
+            r.status.is_live()
+                && r.action != Action::Remote
+                && !r.owner.as_ref().is_some_and(process::is_alive)
+        })
     }
 
     /// One of `count` places that all cores of this user share, or None while
@@ -469,7 +488,13 @@ impl Store {
     /// files. Best effort: two processes may do this at once, and an old record
     /// that cannot be removed must not stop anything else.
     pub fn prune(&self, keep: usize) {
-        let mut runs = self.list().unwrap_or_default();
+        // Even counting remote and live runs, there may be nothing to prune.
+        let Ok(ids) = self.run_ids() else { return };
+        let ids: Vec<_> = ids.collect();
+        if ids.len() <= keep {
+            return;
+        }
+        let mut runs = self.newest(ids.into_iter(), |_| true);
         // A run that a verify still at work checks stays, for that verify to read.
         let checked: std::collections::HashSet<String> = runs
             .iter()
@@ -480,6 +505,9 @@ impl Store {
         runs.retain(|r| {
             !r.status.is_live() && r.action != Action::Remote && !checked.contains(&r.id)
         });
+        if runs.len() <= keep {
+            return;
+        }
         // The records count in seconds, in which many short runs can end.
         runs.sort_by_cached_key(|r| {
             let saved = fs::metadata(self.dir(&r.id).join("run.json"));

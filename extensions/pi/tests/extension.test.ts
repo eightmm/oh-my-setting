@@ -767,26 +767,33 @@ test("the status asks for this session's runs by session, so other sessions cann
 	const all = [...Array.from({ length: 200 }, (_, i) => mk(`o${i}`, "other")), mk("mine", "session-1")];
 	let tool: { execute(...args: unknown[]): Promise<{ content: { text: string }[] }> } | undefined;
 	const pi = { registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;
+	const lists: (string | undefined)[] = [];
 	const core = {
 		// The core filters by session, then cuts to the limit, newest first.
-		call: async (method: string, p: { session?: string; limit?: number }) =>
-			method === "agent.list"
-				? { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) }
-				: method === "providers.list"
-					? { providers: [] }
-					: method === "machines.status"
-						? { machines: [], work: [] }
-						: method === "goal.get"
-							? { goal: { objective: "ship the parser", state: "active", turns: 3, max_turns: 20, checks: [{ at: 1, said: "two tests fail", passed: false }] } }
-							: method.startsWith("workspace.") || method === "bench.recent"
-								? Promise.reject(new Error("not here"))
-								: { name: null },
+		call: async (method: string, p: { session?: string; limit?: number }) => {
+			if (method === "agent.list") {
+				lists.push(p.session);
+				return { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) };
+			}
+			if (method === "providers.list") return { providers: [] };
+			if (method === "machines.status") return { machines: [], work: [] };
+			if (method === "goal.get") return { goal: { objective: "ship the parser", state: "active", turns: 3, max_turns: 20, checks: [{ at: 1, said: "two tests fail", passed: false }] } };
+			if (method.startsWith("workspace.") || method === "bench.recent") throw new Error("not here");
+			return { name: null };
+		},
 	};
 	status(pi, { core: core as never, base: () => ({ cwd: "/w" }), owner: (r) => r.session, paid: { describe: () => [], revoke: () => [], withdrawn: () => "" } });
 	const ctx = { sessionManager: { getSessionId: () => "session-1" }, cwd: "/w", getContextUsage: () => undefined, modelRegistry: {} };
 	const text = (await tool?.execute("c", {}, undefined, undefined, ctx))?.content[0]?.text ?? "";
 	assert.doesNotMatch(text, /Nothing was started/);
 	assert.match(text, /Finished, newest first:\n {2}mine /);
+	assert.deepEqual(lists, [undefined, "session-1"]);
+	// A short page already has every session, including the oldest entry.
+	lists.length = 0;
+	all.splice(0, 2);
+	const short = (await tool?.execute("c", {}, undefined, undefined, ctx))?.content[0]?.text ?? "";
+	assert.equal(short, text);
+	assert.deepEqual(lists, [undefined]);
 	// The goal as the core keeps it, in one line.
 	const projection = { buildSessionProjection: () => ({ messages: [] }) };
 	const recap = (await tool?.execute("c", { about: "recap" }, undefined, undefined, { ...ctx, sessionManager: { ...ctx.sessionManager, ...projection } }))?.content[0]?.text ?? "";

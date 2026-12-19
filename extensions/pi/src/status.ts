@@ -140,11 +140,19 @@ const orUnknown = (error: Error) => `unknown (${oneLine(error.message, 160)})`;
 
 async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
-	// This session's runs come by the session filter, so other sessions cannot push them out of the
-	// newest 200; the wide list is for runs handed over to this session and for the other sessions.
-	const [{ runs: ofHere }, { runs: wide }, repo, remote, afar, plans] = await Promise.all([
-		core.call("agent.list", { session: here, limit: 200 }),
-		core.call("agent.list", { limit: 200 }),
+	// Only a full page can hide this session's older runs. Keep its own runs first,
+	// followed by handed-over runs and work in other sessions.
+	const limit = 200;
+	const recent = core.call("agent.list", { limit }).then(async ({ runs }) => {
+		const local = runs.filter((r) => r.session === here);
+		if (local.length === runs.length) return runs;
+		if (runs.length < limit) return [...local, ...runs.filter((r) => r.session !== here)];
+		const { runs: mine } = await core.call("agent.list", { session: here, limit });
+		const seen = new Set(mine.map((r) => r.id));
+		return [...mine, ...runs.filter((r) => !seen.has(r.id))];
+	});
+	const [runs, repo, remote, afar, plans] = await Promise.all([
+		recent,
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		core.call("github.status", { cwd: ctx.cwd, refresh: true }).then(({ reading }) => hosted(reading), (error: Error) => [`GitHub: ${orUnknown(error)}`]),
 		core.call("machines.status", { cwd: ctx.cwd, refresh: true }).then(
@@ -156,8 +164,6 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 			(error: Error) => `  ${orUnknown(error)}`,
 		),
 	]);
-	const seen = new Set(ofHere.map((r) => r.id));
-	const runs = [...ofHere, ...wide.filter((r) => !seen.has(r.id))];
 	const mine = runs.filter((r) => owner(r) === here);
 	const others = runs.filter((r) => isLive(r) && r.cwd === ctx.cwd && owner(r) !== here);
 	const main = inspect(ctx);
