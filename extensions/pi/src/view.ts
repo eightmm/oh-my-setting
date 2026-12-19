@@ -76,13 +76,13 @@ export function span(total: number): string {
 
 type Level = "success" | "warning" | "error";
 /** Green while plenty is left, yellow at a quarter, red at a tenth: colour only for state. */
-const level = (rest: number): Level => (rest <= 10 ? "error" : rest <= 25 ? "warning" : "success");
+export const level = (rest: number): Level => (rest <= 10 ? "error" : rest <= 25 ? "warning" : "success");
 
 const SPANS: Record<string, string> = { weekly: "week", monthly: "month", daily: "day" };
 const GROUPS: Record<string, string> = { "3p": "Claude/GPT", gemini: "Gemini" };
 
 /** A group of models in plain words: a one-word family reads as a name; a model slug stays as it is. */
-const named = (group: string): string => GROUPS[group.toLowerCase()] ?? (/^[a-z]+$/.test(group) ? group[0]?.toUpperCase() + group.slice(1) : group);
+export const named = (group: string): string => GROUPS[group.toLowerCase()] ?? (/^[a-z]+$/.test(group) ? group[0]?.toUpperCase() + group.slice(1) : group);
 
 /** A limit's name in plain words: `fable-weekly` is "Fable · week", `3p-weekly` "Claude/GPT · week". */
 export function label(w: Window): string {
@@ -101,6 +101,8 @@ function share(w: Window, theme: Paint, pad = 0): { rest: number; text: string }
 	const amount = rest === 0 ? "" : theme.fg(level(rest), `${left(w.used_percent).padStart(pad)} left`);
 	return { rest, text: [amount, word && theme.fg("error", word)].filter(Boolean).join(SEP) };
 }
+
+export const fullest = (all: Window[]) => all.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
 
 /** One account in one row: the limit that binds first, or why there is none. */
 interface Limit {
@@ -131,7 +133,6 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 		const empty = bar ? `${theme.fg("dim", "░".repeat(BAR))} ` : "";
 		return { name, text: empty + theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark, rest: 0 };
 	}
-	const fullest = (all: Window[]) => all.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
 	const w = fullest(open);
 	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark, rest: 101 };
 	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
@@ -177,11 +178,15 @@ function routes(p: Provider, theme: Paint, used: boolean): Limit[] {
 		if (m.billing === "subscription") return row("success", "available · Pi reports no limits", "available");
 		if (m.billing === "metered") return row("warning", "paid API");
 		// The last look at its server, which only routing makes, at most once a minute; an old one says nothing.
-		const fresh = m.health && Date.now() / 1000 - m.health.checked_at < 600 ? m.health : undefined;
+		const fresh = recentHealth(m);
 		const answered = fresh ? (fresh.up ? "up" : "down") : "not checked";
 		if (m.billing === "local") return row("muted", `${m.execution_location === "remote" ? "remote" : "local"} · ${model} · ${answered}`);
 		return row("muted", "billing unknown · only by name");
 	});
+}
+
+export function recentHealth(m: Provider["models"][number], now = Date.now() / 1000) {
+	return m.health && now >= m.health.checked_at && now - m.health.checked_at < 600 ? m.health : undefined;
 }
 
 const routed = (p: Provider) => p.provider === "pi" && p.auth === "ok" && p.models.some((m) => m.billing);

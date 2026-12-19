@@ -272,7 +272,7 @@ export function hidden(shelves: Shelf[] | undefined, how: string): string[] {
 }
 
 /** What OMS can do with it, by level; unsupported is left out, never shown as more. */
-function capabilities(p: Provider): string[] {
+export function capabilities(p: Provider): string[] {
 	const by = new Map<string, string[]>();
 	for (const [name, level] of Object.entries(p.capabilities ?? {})) {
 		if (level !== "unsupported") by.set(level, [...(by.get(level) ?? []), name]);

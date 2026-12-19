@@ -630,7 +630,7 @@ export interface Candidate {
 
 export interface Methods {
 	/** `models`: each account's models as the core shows them; absent from a core built before it. */
-	"providers.list": [{ refresh?: boolean }, { providers: Provider[]; models?: Shelf[] }];
+	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[] }];
 	/** A dry run: who would run, and why, with no model asked. */
 	"route.resolve": [RunRequest, { candidates: Candidate[] }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];

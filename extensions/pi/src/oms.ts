@@ -834,6 +834,7 @@ export default function oms(pi: ExtensionAPI): void {
 						session: ctx.sessionManager.getSessionId(),
 						sessions: terminals,
 						main: async () => (await mainLine(ctx))?.text,
+						model: () => inspect(ctx)?.model,
 						goal: { line: () => goal.line(), toggle: () => change(goal.toggle), stop: () => change(goal.stop) },
 						rows: () => tui.terminal.rows,
 						redraw: () => tui.requestRender(),

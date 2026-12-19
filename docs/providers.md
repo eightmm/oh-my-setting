@@ -517,7 +517,21 @@ nothing decides who is next.
 
 ## How models are shown
 
-`oms-v2 models`, the Hub's models tab, `/oms models` and `oms_status about=models`
+In the Agent Hub, `/oms quota` opens **subscriptions**. Connected accounts appear
+automatically. Codex 개인 and 학교 label the default personal plan and education
+plans without changing login IDs. Each quota group shows its tightest window or
+an overriding restriction. `a` includes missing and signed-out logins.
+
+`/oms models` groups the catalog, marks the current Pi model with `★ Main` and
+shows a shared Codex ID once. Use ↑/↓ to select, Space to fold or expand, and `a`
+to include older models. In either tab, Enter shows details (including separate
+routes and prices), Esc goes back, and `r` refreshes both tabs. Browsing uses one
+snapshot. On open and refresh, the Hub also asks up to eight configured plain HTTP
+loopback endpoints for their model lists in parallel (one second, no key or
+inference). Online means the server listed that ID, not that a run succeeded.
+This check does not change routing's cache or contact other computers.
+
+`oms-v2 models`, account details and `oms_status about=models`
 show each account's models from the core's one view (`models` of
 `providers.list`). It reads the shape of names, never a list of them:
 

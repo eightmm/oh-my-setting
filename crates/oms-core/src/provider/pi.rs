@@ -536,6 +536,52 @@ fn health_of(model: &ModelInfo, listed: &Listed, at: i64) -> Health {
     }
 }
 
+async fn listing(endpoint: &str) -> Listed {
+    match served(endpoint).await {
+        Ok(models) => Listed {
+            models,
+            error: None,
+        },
+        Err(error) => Listed {
+            models: Vec::new(),
+            error: Some(error),
+        },
+    }
+}
+
+/// One bounded, keyless list per distinct loopback server for the Hub. Do not
+/// change routing's cache or treat a list as a successful model run.
+pub async fn panel_health(providers: &mut [Status]) {
+    let mut endpoints = Vec::new();
+    for model in providers.iter().flat_map(|p| &p.models) {
+        if let Some(url) = model.endpoint.as_deref()
+            && model.execution_location == Some(Location::Local)
+            && address(url).is_some_and(|a| a.loopback() && !a.tls)
+            && !endpoints.contains(&url)
+        {
+            endpoints.push(url);
+            if endpoints.len() == 8 {
+                break;
+            }
+        }
+    }
+    let answers = crate::runs::together(
+        endpoints
+            .into_iter()
+            .map(|url| async move { (url.to_owned(), listing(url).await) }),
+    )
+    .await;
+    let now = crate::now();
+    for model in providers.iter_mut().flat_map(|p| &mut p.models) {
+        if model.execution_location == Some(Location::Local) {
+            model.health = answers
+                .iter()
+                .find(|(url, _)| model.endpoint.as_ref() == Some(url))
+                .map(|(_, listed)| health_of(model, listed, now));
+        }
+    }
+}
+
 /// Whether the server of a model on a computer of the user's lists it now, from an
 /// answer of the last minute when one is kept and `anew` is false. None for any other
 /// model.
@@ -544,18 +590,7 @@ pub async fn health(store: &crate::store::Store, model: &ModelInfo, anew: bool) 
     let name = crate::cache::name("local", &[endpoint]);
     let fresh = |_: &Listed, age: i64| age < HEALTH_SECS;
     // Down is an answer too: an error would hold off the next look for minutes.
-    let read = async |_| {
-        Ok(match served(endpoint).await {
-            Ok(models) => Listed {
-                models,
-                error: None,
-            },
-            Err(error) => Listed {
-                models: Vec::new(),
-                error: Some(error),
-            },
-        })
-    };
+    let read = async |_| Ok(listing(endpoint).await);
     let reading = crate::cache::shared(store, &name, anew, fresh, read)
         .await
         .ok()?;

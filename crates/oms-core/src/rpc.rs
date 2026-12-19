@@ -107,6 +107,7 @@ struct Fit {
 #[serde(default, deny_unknown_fields)]
 struct Providers {
     refresh: bool,
+    local_health: bool,
 }
 
 #[derive(Deserialize)]
@@ -566,7 +567,10 @@ impl Server {
         Ok(match method {
             "providers.list" => {
                 let p: Providers = parse(params)?;
-                let providers = manager.statuses(&manager.ids(), p.refresh).await;
+                let mut providers = manager.statuses(&manager.ids(), p.refresh).await;
+                if p.local_health {
+                    crate::provider::pi::panel_health(&mut providers).await;
+                }
                 let models = crate::catalog::shelves(&providers, &manager.cfg, crate::now());
                 json!({"providers": providers, "models": models})
             }

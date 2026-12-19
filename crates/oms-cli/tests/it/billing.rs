@@ -793,6 +793,18 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     );
 
     let mut c = rig.serve();
+    // The Hub may ask loopback servers for their list, never remote ones.
+    // Listing a model is not evidence of a successful run.
+    let listed = |c: &mut crate::rig::Client, params| {
+        c.call("providers.list", params).unwrap()["providers"][4]["models"].clone()
+    };
+    let plain = listed(&mut c, json!({}));
+    assert!(plain[4]["health"].is_null());
+    let panel = listed(&mut c, json!({"local_health":true}));
+    assert_eq!(panel[4]["health"]["up"], true, "{panel}");
+    assert!(panel[4]["last_verified_at"].is_null());
+    assert!(panel[5]["health"].is_null());
+    assert!(rig.model_calls().is_empty());
     // Picked by OMS, Pi offers only its plans.
     let run = c.finish("look", json!({"provider": "pi"}));
     assert_eq!(run["model"], "github-copilot/claude-sonnet-9", "{run}");
@@ -952,7 +964,10 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     assert_eq!(first["error"]["kind"], "transport_error", "{passed}");
     let said = first["error"]["message"].as_str().unwrap_or_default();
     assert!(said.contains("ollama/qwen-9-coder is down"), "{passed}");
+    let refresh = json!({"local_health":true,"refresh":true});
+    assert_eq!(listed(&mut c, refresh.clone())[4]["health"]["up"], false);
     stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(listed(&mut c, refresh)[4]["health"]["up"], true);
     // The same model at another address has not worked there yet.
     let moved = catalog
         .to_string()
