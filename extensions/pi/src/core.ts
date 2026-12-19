@@ -49,6 +49,8 @@ interface Connection {
 	bash: boolean;
 	/** Minutes a yes to every paid run on an account holds; 0 is the whole session. */
 	approval: number;
+	/** Older cores only verified the individual patches. */
+	batchVerify: boolean;
 	/** A goal's check runs in the OMS sandbox. */
 	sandbox: boolean;
 }
@@ -124,7 +126,9 @@ export class Core {
 	approval = (): Promise<number> => this.setting("approval", 0);
 	sandbox = (): Promise<boolean> => this.setting("sandbox", true);
 
-	private async setting<K extends "policy" | "hud" | "notify" | "bash" | "approval" | "sandbox">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
+	batchVerify = (): Promise<boolean> => this.setting("batchVerify", false);
+
+	private async setting<K extends "policy" | "hud" | "notify" | "bash" | "approval" | "sandbox" | "batchVerify">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
 		// A setting is no reason to start a core again once the session closed it.
 		if (this.closed) return unknown;
 		try {
@@ -197,7 +201,7 @@ export class Core {
 		);
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
-		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, notify: NOTIFY, bash: false, approval: 0, sandbox: true };
+		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, notify: NOTIFY, bash: false, approval: 0, sandbox: true, batchVerify: false };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
 			client: "oms-v2-pi",
@@ -210,7 +214,8 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered, hud, hud_height, hud_mouse, notify, bash, goal_check_sandbox, protocol_version, paid_approval_minutes, revision } = reply as {
+			const { main_policy, recovered, hud, hud_height, hud_mouse, notify, bash, goal_check_sandbox, batch_verify, protocol_version, paid_approval_minutes, revision } = reply as {
+				batch_verify?: boolean;
 				main_policy?: MainPolicy;
 				goal_check_sandbox?: boolean;
 				paid_approval_minutes?: number;
@@ -234,6 +239,7 @@ export class Core {
 			connection.bash = bash ?? false;
 			connection.approval = paid_approval_minutes ?? 0;
 			connection.sandbox = goal_check_sandbox ?? true;
+			connection.batchVerify = batch_verify === true;
 			this.problem = undefined;
 			if (recovered) this.options.onRecovered(recovered);
 		} catch (error) {

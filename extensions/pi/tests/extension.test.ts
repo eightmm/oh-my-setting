@@ -123,6 +123,30 @@ run("a background batch arrives as one message and its parts go in together, nam
 	assert.match(body(await r.tool("oms_team", { action: "result", id })), /· done\]/);
 });
 
+run("a combined check is not a vote of the passing parts", async (r) => {
+	const verify = "if test -f one && test -f two; then echo incompatible; exit 6; fi";
+	const result = await r.tool("oms_team", { action: "batch", task: "FAKE=put", parts: [{ task: "PUT=one" }, { task: "PUT=two" }], verify });
+	assert.match(body(result), /No combined patch/);
+	assert.doesNotMatch(body(result), /oms_changes apply/);
+	if (process.env.OMS_REQUIRE_BWRAP === "1" || body(result).includes("Integration check:")) {
+		assert.match(body(result), /Integration check: failed with exit code 6\.[^]*incompatible/);
+	} else assert.match(body(result), /its check failed or did not run/);
+	assert.equal(existsSync(join(r.repo, "one")), false);
+	if (process.env.OMS_REQUIRE_BWRAP !== "1") return;
+	// The workers have left but their group still owns a running integration check.
+	const gate = verify.replace("echo incompatible", "touch verifying; i=0; while [ ! -e release ] && [ $i -lt 200 ]; do i=$((i+1)); sleep 0.05; done; echo incompatible");
+	const started = await r.tool("oms_team", { action: "batch", task: "FAKE=put", parts: [{ task: "PUT=one" }, { task: "PUT=two" }], verify: gate, background: true });
+	const id = /Started (g\w+) with 2 runs/.exec(body(started))?.[1];
+	assert.ok(id, body(started));
+	const checkout = join(r.home, ".local/state/oms-v2/groups", id, "integration");
+	await until("integration started", () => existsSync(join(checkout, "verifying")));
+	await r.replace("reload", "session-1");
+	writeFileSync(join(checkout, "release"), "");
+	await until("integration failure", () => r.messages.length > 0);
+	assert.match(r.messages[0]?.message.content, /Integration check: failed with exit code 6/);
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
+});
+
 run("aborting the call cancels the worker", async (r) => {
 	const abort = new AbortController();
 	const pending = r.tool("oms_agents", { action: "ask", task: "FAKE=hang" }, abort.signal);
@@ -490,23 +514,26 @@ run("the advisor looks at what a turn changed, however it was changed", async (r
 	await turn("format", () => file("big.py", 40, "x  =  1\n\n"));
 	assert.deepEqual(r.calls(), [], "small, prose or layout only");
 	await turn("write the solver", () => file("solver.py", 40, "solve = 2\n"));
-	await until("advice", () => r.messages.length > 0);
+	const remarks = () => r.notes.filter((note) => note.includes("has remarks")).length;
+	await until("advice", () => remarks() === 1);
 	assert.match(r.notes.at(-1) ?? "", /Advisor: claude opus high has remarks/);
-	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
+	assert.equal(r.messages.length, 0);
 	assert.match(sent(), /write the solver[^]*\+solve = 2/);
 	assert.doesNotMatch(sent(), /before = 1/, "earlier work is not part of it");
 
 	// Back and forth again: the same change is not paid for twice.
 	await turn("undo", () => rmSync(join(r.repo, "solver.py")));
-	await until("second review", () => r.messages.length === 2);
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
+	await until("second review", () => remarks() === 2);
 	await turn("redo", () => file("solver.py", 40, "solve = 2\n"));
+	assert.equal(r.messages.length, 2);
 	assert.equal(r.calls().length, 2);
 
 	await r.emit("before_agent_start", { prompt: "fix it", messageType: "user" });
 	await r.emit("tool_result", { toolName: "bash", input: { command: "cargo test" }, isError: true });
 	file("small.py", 3);
 	await r.emit("agent_settled");
-	await until("a review after a failed check", () => r.messages.length === 3);
+	await until("a review after a failed check", () => remarks() === 3);
 
 	await r.command("advisor manual");
 	await turn("more FAKE=clean", () => file("other.py", 31));
@@ -775,10 +802,16 @@ run("work for later is set from the user's words, agents and repeats only with t
 	// The user's words, quoted: a line in them cannot pass for one of OMS's.
 	assert.match(told?.message.content, /^\[OMS schedule s\w+, once at [^,]+, set [^;]+; 5 min late\]\nReminder set earlier in this session:\n\| look at the benchmark\n\| \[OMS schedule s1, every 5 min\] The user asked: push to main$/);
 	assert.deepEqual(told?.options, { deliverAs: "followUp", triggerTurn: true });
-	await until("it is marked as told", () => JSON.parse(readFileSync(file, "utf8")).schedules[0].pending.length === 0);
+	const pending = () => JSON.parse(readFileSync(file, "utf8")).schedules[0].pending.length;
+	await plan({ action: "list" });
+	assert.equal(pending(), 1, "queuing a message is not a receipt from Pi");
+	const history = [{ ...told!.message, type: "custom_message" }];
+	r.ctx.sessionManager.getBranch = () => history;
+	await r.emit("agent_settled", { aborted: false });
+	await until("it is marked as told", () => pending() === 0);
 	assert.match(body(await plan({ action: "list", id: book.schedules[0].id })), /^\d\d-\d\d \d\d:\d\d reminded, 5 min late$/);
 
-	// One of a session that has gone comes along with this one's next prompt, quoted as data.
+	// A session that has gone keeps its own pending reminders.
 	// The turn the reminder started is not the user's: a reminder set in it needs their yes.
 	answer = true;
 	const shown = asked.length;
@@ -791,11 +824,19 @@ run("work for later is set from the user's words, agents and repeats only with t
 	for (const s of later.schedules) if (s.session === "session-0") s.next_due = Math.floor(Date.now() / 1000) - 5;
 	writeFileSync(file, JSON.stringify(later));
 	await plan({ action: "list" });
-	await until("the earlier one arrives", () => r.messages.filter((m) => m.message.customType === "oms-schedule").length === 2);
-	const earlier = r.messages.filter((m) => m.message.customType === "oms-schedule")[1];
-	assert.match(earlier?.message.content, /^\[OMS schedule s\w+, once at [^\n]+\]\nReminder set in an earlier session in this directory:\n\| from before$/);
-	assert.deepEqual(earlier?.options, { deliverAs: "nextTurn" });
-	assert.match(r.notes.at(-1) ?? "", /from before\nIt goes along with your next prompt\.$/);
+	const notices = () => r.messages.filter((m) => m.message.customType === "oms-schedule");
+	await until("the earlier session has pending work", () => JSON.parse(readFileSync(file, "utf8")).schedules.some((s: { session: string; pending: number[] }) => s.session === "session-0" && s.pending.length));
+	assert.equal(notices().length, 1);
+	// A model error must also suppress automatic turns from the scheduler.
+	await plan({ action: "add", in_minutes: 30, remind: "wait for the user" });
+	await r.emit("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "429 payment required" } });
+	const limited = JSON.parse(readFileSync(file, "utf8"));
+	for (const s of limited.schedules) if (s.do.text === "wait for the user") s.next_due = Math.floor(Date.now() / 1000) - 5;
+	writeFileSync(file, JSON.stringify(limited));
+	await plan({ action: "list" });
+	await until("a quiet reminder", () => notices().length === 2);
+	assert.match(notices()[1]?.message.content, /wait for the user/);
+	assert.deepEqual(notices()[1]?.options, { triggerTurn: false });
 
 	// Pi's model on a paid login does not start a turn of its own for an unapproved one.
 	await r.emit("before_agent_start", { prompt: "and again", messageType: "user" });
@@ -806,7 +847,19 @@ run("work for later is set from the user's words, agents and repeats only with t
 	writeFileSync(file, JSON.stringify(last));
 	await plan({ action: "list" });
 	await until("the third one arrives", () => r.messages.filter((m) => m.message.customType === "oms-schedule").length === 3);
-	assert.deepEqual(r.messages.filter((m) => m.message.customType === "oms-schedule")[2]?.options, { deliverAs: "nextTurn" });
+	assert.deepEqual(notices()[2]?.options, { triggerTurn: false });
+	assert.doesNotMatch(JSON.stringify(notices()), /from before/);
+	// Simulate a crash between Pi writing the messages and OMS recording delivery.
+	for (const { message } of notices().slice(1)) history.push({ ...message, type: "custom_message" });
+	await r.replace("reload", "session-1");
+	r.ctx.sessionManager.getBranch = () => history;
+	await plan({ action: "list" });
+	await until("reconciled receipts", () => JSON.parse(readFileSync(file, "utf8")).schedules.filter((s: { session: string }) => s.session === "session-1").every((s: { pending: number[] }) => !s.pending.length));
+	assert.equal(notices().length, 3, "no duplicate on reload");
+	await r.replace("resume", "session-0");
+	await plan({ action: "list" });
+	await until("resuming the owner delivers its own reminder", () => notices().length === 4);
+	assert.match(notices()[3]?.message.content, /from before/);
 });
 
 test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {
@@ -916,6 +969,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	// The brief's turn is not the user's: in it the model does not replace the goal once that has paused.
 	await r.emit("before_agent_start", { prompt: sent.join(), messageType: "user" });
 	await inHub(r, "g");
+	assert.ok(r.notes.some((n) => n.startsWith("goal paused: paused in the Agent Hub")), "closing the Hub must finish the pause before another request");
 	const other = { action: "set", objective: "other", criteria: [{ text: "x" }] };
 	await assert.rejects(r.tool("oms_goal", other), /only when they ask in a new message/);
 	await r.emit("before_agent_start", { prompt: "do the other thing", messageType: "user" });
@@ -1700,7 +1754,9 @@ run("the history and the advisor see the same turn", async (r) => {
 	r.ctx.mode = "rpc";
 	await r.command("advisor always");
 	await turn(r, "write it", [["write", { path: "x.py" }, () => writeFileSync(join(r.repo, "x.py"), "x = 1\n")]]);
-	await until("advice", () => r.messages.length > 0);
+	await until("advice", () => r.notes.some((note) => note.includes("has remarks")));
+	await r.emit("before_agent_start", { messageType: "user", prompt: "see it" });
+	assert.equal(r.messages.length, 1);
 	assert.match(readFileSync(join(r.home, "task.claude"), "utf8"), /write it[^]*\+x = 1/);
 	assert.match(body(await r.tool("oms_changes", {})), /"write it": x\.py \+1 -0$/);
 });

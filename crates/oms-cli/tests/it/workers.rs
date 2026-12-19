@@ -2461,6 +2461,115 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
 }
 
 #[test]
+fn individually_green_parts_cannot_offer_a_failing_integration() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    fs::write(rig.repo.join("mine"), "unchanged").unwrap();
+    let check = |c: &mut Client, verify: &str| {
+        let request = json!({"action":"delegate","task":"FAKE=put","cwd":rig.repo,"verify":verify});
+        let tasks: Vec<_> = (1..=5)
+            .map(|i| json!({"task":format!("PUT=file{i}")}))
+            .collect();
+        group(
+            c,
+            "agent.batch",
+            json!({"request": request, "tasks": tasks}),
+        )
+        .unwrap()
+    };
+    let bad = check(
+        &mut c,
+        "touch artifact; if test -f file1 && test -f file5; then echo incompatible; exit 4; fi",
+    );
+    let combined = &bad["group"]["combined"];
+    assert!(combined["patch"].is_null(), "{combined}");
+    let id = &bad["group"]["id"];
+    let apply = json!({"id":id,"forward":true,"cwd":rig.repo});
+    assert!(c.call("history.undo", apply).is_err());
+    if boundary() {
+        let runs = bad["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 5);
+        assert!(
+            runs.iter()
+                .all(|r| r["verified"]["passed"] == true && r["patch"].is_string())
+        );
+        assert_eq!(combined["verified"]["exit_code"], 4);
+        assert_eq!(combined["verified"]["tail"], "incompatible");
+        let good = check(&mut c, "test -f mine && touch artifact");
+        let result = &good["group"]["combined"];
+        assert_eq!(result["verified"]["passed"], true, "{result}");
+        let patch = fs::read_to_string(result["patch"].as_str().unwrap()).unwrap();
+        assert!(!patch.contains("artifact"));
+        for i in 1..=5 {
+            assert!(patch.contains(&format!("file{i}")));
+        }
+    }
+    assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
+    assert_eq!(rig.git(&["status", "--porcelain"]), "?? mine\n");
+}
+
+#[test]
+fn cancellation_and_recovery_never_publish_an_unfinished_integration() {
+    if !boundary() {
+        return;
+    }
+    for crash in [false, true] {
+        let rig = Rig::new();
+        let mut c = rig.serve();
+        let cmd = "if test -f left && test -f right; then touch verifying; sleep 60; fi";
+        let request = json!({"action":"delegate", "cwd":rig.repo, "task":"FAKE=put", "verify":cmd});
+        let tasks = json!([{"task":"PUT=left"}, {"task":"PUT=right"}]);
+        let start = c
+            .call("agent.batch", json!({"request":request,"tasks":tasks}))
+            .unwrap();
+        let id = start["group"]["id"].as_str().unwrap();
+        let path = rig
+            .home
+            .join(".local/state/oms-v2/groups")
+            .join(id)
+            .join("integration");
+        eventually("the combined check started", || {
+            path.join("verifying").exists()
+        });
+        let mut observer = rig.serve();
+        if crash {
+            c.child.kill().unwrap();
+            c.child.wait().unwrap();
+        } else {
+            observer
+                .call("agent.group", json!({"id":id, "cancel":true}))
+                .unwrap();
+        }
+        let seen = observer
+            .call("agent.group", json!({"id":id, "wait":true}))
+            .unwrap();
+        let group = &seen["group"];
+        assert_eq!(
+            group["status"],
+            if crash { "interrupted" } else { "cancelled" },
+            "{seen}"
+        );
+        assert!(group["combined"]["patch"].is_null(), "{seen}");
+        assert!(
+            seen["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["patch"].is_string())
+        );
+        if crash {
+            assert!(
+                group["combined"]["conflicts"]
+                    .to_string()
+                    .contains("not repeated")
+            );
+        }
+        assert!(!path.exists());
+        assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
+    }
+}
+
+#[test]
 fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_two_collide() {
     let rig = Rig::new();
     let mut c = rig.serve();

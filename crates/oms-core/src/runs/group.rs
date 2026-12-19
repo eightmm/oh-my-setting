@@ -87,6 +87,9 @@ pub struct Omitted {
 /// The parts' patches put together, or why they cannot be.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Combined {
+    /// The result on the stacked changes, distinct from each part's check.
+    #[serde(default)]
+    pub verified: Option<Verified>,
     /// The patches of the parts it holds as one, only if all of them fit.
     pub patch: Option<String>,
     /// The parts whose patches it holds.
@@ -115,6 +118,9 @@ pub struct Group {
     pub root: Option<String>,
     pub base: Option<Base>,
     pub combined: Option<Combined>,
+    /// Recovery may rebuild a patch, but must not repeat or bypass a check.
+    #[serde(default)]
+    pub check_required: bool,
     pub notes: Vec<String>,
     /// The calling model, whose vendor an answer may share.
     pub main_provider: Option<String>,
@@ -440,6 +446,7 @@ impl Manager {
             root: None,
             base: None,
             combined: None,
+            check_required: req.verify.is_some(),
             notes: Vec::new(),
             main_provider: req.main_provider.clone(),
             owner: self.me.clone(),
@@ -780,7 +787,13 @@ impl Manager {
             };
         }
         if !cancelled {
-            group.combined = Some(self.combine(&group, &order).await);
+            let check = req.verify.as_deref().map(|cmd| (cmd, stopped.clone()));
+            group.combined = Some(self.combine(&group, &order, check).await);
+            cancelled =
+                *stopped.borrow() || self.store.group_dir(&group.id).join("cancel").exists();
+            if cancelled {
+                group.combined = None;
+            }
         }
         self.end_group(group, cancelled).await;
     }
@@ -883,7 +896,12 @@ impl Manager {
     /// order of their needs. A part that did not succeed, strayed out of its
     /// scope or builds on one left out is left out by name; a patch of the rest
     /// is there only if every one of them fits.
-    async fn combine(&self, group: &Group, order: &[usize]) -> Combined {
+    async fn combine(
+        &self,
+        group: &Group,
+        order: &[usize],
+        check: Option<(&str, watch::Receiver<bool>)>,
+    ) -> Combined {
         let mut out = Combined::default();
         let (Some(base), Some(root)) = (&group.base, &group.root) else {
             return out;
@@ -901,6 +919,12 @@ impl Manager {
                 Some("changed files outside its scope".into())
             } else {
                 match part.runs.last().map(|id| self.get(id)) {
+                    Some(Ok(run))
+                        if group.check_required
+                            && !run.verified.as_ref().is_some_and(|v| v.passed) =>
+                    {
+                        Some("its check failed or did not run".into())
+                    }
                     Some(Ok(run)) => {
                         match run.patch {
                             Some(patch) => {
@@ -942,8 +966,8 @@ impl Manager {
                 &temp,
             )
             .await;
-        let misfits = match stacked {
-            Ok((_, misfits)) => misfits,
+        let (integrated, misfits) = match stacked {
+            Ok(result) => result,
             Err(e) => {
                 let _ = std::fs::remove_file(&temp);
                 out.conflicts.push(format!(
@@ -985,12 +1009,76 @@ impl Manager {
                 }
             }
         }
-        if out.conflicts.is_empty() && temp.exists() && std::fs::rename(&temp, &file).is_ok() {
-            out.patch = Some(file.display().to_string());
-        } else {
+        if group.check_required && out.conflicts.is_empty() && temp.exists() {
+            match check {
+                None => out.conflicts.push(
+                    "interrupted before the integration check was recorded; it was not repeated"
+                        .into(),
+                ),
+                Some((command, stop)) => {
+                    match self.check_stack(group, &integrated, command, stop).await {
+                        Ok(result) => {
+                            if !result.passed {
+                                out.conflicts.push("integration check failed".into());
+                            }
+                            out.verified = Some(result);
+                        }
+                        Err(e) => out
+                            .conflicts
+                            .push(format!("integration check unavailable: {}", e.message)),
+                    }
+                }
+            }
+        }
+        if out.conflicts.is_empty() && temp.exists() {
+            match std::fs::rename(&temp, &file) {
+                Ok(()) => out.patch = Some(file.display().to_string()),
+                Err(e) => out
+                    .conflicts
+                    .push(format!("could not save the combined patch: {e}")),
+            }
+        }
+        if out.patch.is_none() {
             let _ = std::fs::remove_file(&temp);
         }
         out
+    }
+
+    /// Test the exact stack that produced the patch, never the user's tree.
+    async fn check_stack(
+        &self,
+        group: &Group,
+        base: &Base,
+        command: &str,
+        stop: watch::Receiver<bool>,
+    ) -> Result<Verified> {
+        let dir = self.store.group_dir(&group.id);
+        let at = dir.join("integration");
+        let cwd = Path::new(&group.cwd);
+        let cancelled = || *stop.borrow() || dir.join("cancel").exists();
+        if cancelled() {
+            return Err(Failure::invalid("cancelled"));
+        }
+        let checked = async {
+            let copy = workspace::Checkout::create(cwd, &at, Some(base)).await?;
+            let spec = self
+                .boundary(&copy.path, &copy.cwd, command)
+                .await
+                .map_err(Failure::invalid)?;
+            let watch_cancel = async {
+                while !cancelled() {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                () = watch_cancel => Err(Failure::invalid("cancelled")),
+                result = super::verified(spec, stop.clone()) => Ok(result),
+            }
+        }
+        .await;
+        workspace::Checkout::discard(cwd, &at).await;
+        checked
     }
 
     /// A group with its runs as they are now, and for answers their comparison
@@ -1015,7 +1103,11 @@ impl Manager {
                     })
                     .collect();
                 let order = order(&tasks)?;
-                group.combined = Some(self.combine(&group, &order).await);
+                let at = self.store.group_dir(id).join("integration");
+                if group.check_required && at.exists() {
+                    workspace::Checkout::discard(Path::new(&group.cwd), &at).await;
+                }
+                group.combined = Some(self.combine(&group, &order, None).await);
             }
             group.status = GroupStatus::Interrupted;
             group.finished_at = Some(crate::now());

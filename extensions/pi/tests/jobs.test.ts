@@ -59,6 +59,24 @@ run("ten actionable completions follow up together without steering a busy turn"
 	assert.deepEqual(new Set(r.messages[0]?.message.details.runs.map((run: { id: string }) => run.id)), new Set(ids));
 });
 
+run("a billing stop survives reload without a background result buying another turn", async (r) => {
+	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; exit 4", { wake: true });
+	await r.emit("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "429 payment required" } });
+	await r.replace("reload", "session-1");
+	writeFileSync(join(r.home, "open"), "");
+	await until("one deferred failure", () => r.notes.some((n) => n.includes("Held for the next turn")));
+	assert.ok(!r.notes.some((n) => n.includes("succeeded")));
+	await r.replace("reload", "session-1");
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "other" } });
+	assert.equal(r.messages.length, 0, "a custom event cannot consume the failure");
+	await r.emit("before_agent_start", { messageType: "user", prompt: "go on" });
+	assert.equal(r.messages[0]?.message.details.run.id, id);
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
+	await start(r, "true", { wake: true });
+	await until("a new user turn allows follow-ups", () => r.messages.length > 1);
+	assert.deepEqual(r.messages[1]?.options, { deliverAs: "followUp", triggerTurn: true });
+});
+
 run("a job of an abandoned Pi branch does not wake the new branch", async (r) => {
 	let leaf = "first";
 	r.ctx.sessionManager.getLeafId = () => leaf;

@@ -119,6 +119,49 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	}
 });
 
+test("Pi only receives deferred advice on the branch that requested it", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, () => "done");
+	// RPC exposes fork, but tree navigation in the same session is a command API.
+	const helper = join(r.home, "tree.ts");
+	writeFileSync(helper, `export default function (pi) {
+		pi.registerCommand("back", { handler: async (_, ctx) => {
+			const first = ctx.sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "assistant");
+			await ctx.navigateTree(first.id, { summarize: false });
+			ctx.ui.notify("back on the first turn", "info");
+		} });
+	}`);
+	const session = start(r.repo, "--model", "local/local", "-e", helper);
+	const prompt = async (message: string) => {
+		const count = session.seen.out.split('"type":"agent_settled"').length;
+		session.send({ type: "prompt", message });
+		await until(message, () => session.seen.out.split('"type":"agent_settled"').length > count);
+	};
+	const review = async () => {
+		const count = session.seen.out.split("has remarks").length;
+		session.send({ type: "prompt", message: "/oms advisor now" });
+		await until("the advisor", () => session.seen.out.split("has remarks").length > count);
+	};
+	try {
+		await prompt("common root");
+		await prompt("old branch");
+		await review();
+		session.send({ type: "prompt", message: "/back" });
+		await session.until(/back on the first turn/);
+		await prompt("new branch");
+		assert.equal(requests.length, 3);
+		assert.doesNotMatch(JSON.stringify(requests[2].messages), /old branch|wrong greeting/);
+		await review();
+		await prompt("same branch");
+		assert.equal(requests.length, 4);
+		assert.match(JSON.stringify(requests[3].messages), /wrong greeting/);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("the real Pi projects a compact worker checkpoint without writing it into the session", async () => {
 	const r = rig();
 	const { requests, close } = await model(r.home, (turn) => turn === 1
@@ -422,6 +465,48 @@ test("a background command goes through the same gate as any bash call and repor
 		await until("a request of the new session", () => JSON.stringify(requests.slice(before)).includes("once more"));
 		const shells = requests.at(-1).tools.filter((t: { function: { name: string } }) => t.function.name === "bash");
 		assert.deepEqual(shells.map((t: { function: { parameters: { properties: object } } }) => Object.keys(t.function.parameters.properties)), [["command", "timeout", "background", "wake", "record_workspace"]]);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a first reminder reaches real Pi without listing schedules and is acknowledged from the session", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, (turn) => {
+		if (turn !== 1) return `turn ${turn}`;
+		const result = execFileSync(binary, ["--json", "run", "--provider", "codex", "fixture"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 });
+		return [["oms_schedule", { action: "add", after_run: JSON.parse(result).run.id, remind: "check the measurement" }]];
+	});
+	const dir = join(r.home, "sessions");
+	const launch = (...more: string[]) => start(r.repo, "--model", "local/local", "--session-dir", dir, ...more);
+	let session = launch();
+	try {
+		session.send({ id: "1", type: "prompt", message: "remind me when the job ends" });
+		await session.until(/Scheduled s[0-9a-f]+/);
+		await session.until(/"customType":"oms-schedule"/);
+		const file = join(r.home, ".local/state/oms-v2/schedules/book.json");
+		await until("the session acknowledged the fire", () => {
+			const [s] = JSON.parse(readFileSync(file, "utf8")).schedules;
+			return s.fires === 1 && !s.pending.length;
+		});
+		const saved = join(dir, readdirSync(dir)[0]!);
+		const receipts = () => readFileSync(saved, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.type === "custom_message" && e.customType === "oms-schedule");
+		assert.equal(receipts().length, 1);
+		assert.match(JSON.stringify(requests.at(-1).messages), /Reminder set earlier in this session:/);
+
+		// Restore the exact persisted state just before the ack, then reopen
+		// the real session in a fresh Pi process. No model turn is needed.
+		await session.stop();
+		const count = requests.length;
+		const book = JSON.parse(readFileSync(file, "utf8"));
+		book.schedules[0].pending = [receipts()[0].details.fire.due];
+		writeFileSync(file, JSON.stringify(book));
+		session = launch("--session", saved);
+		await until("reopened Pi reconciles the receipt", () => !JSON.parse(readFileSync(file, "utf8")).schedules[0].pending.length);
+		assert.equal(receipts().length, 1);
+		assert.equal(requests.length, count, "a replay must not call the model");
 	} finally {
 		await session.stop();
 		close();

@@ -314,6 +314,12 @@ export function group({ group: g, runs, comparison }: GroupReport): string {
 	const combined = g.combined;
 	if (combined) {
 		out.push("", combined.patch ? `${holds(g)} fit together: oms_changes apply ${g.id} adopts them at once.` : "No combined patch.");
+		if (!combined.patch) out.push(...combined.omitted.map((o) => `Omitted part ${o.part}: ${o.why}`));
+		const check = combined.verified;
+		if (check) {
+			out.push(`Integration check: ${check.passed ? "passed" : check.exit_code === null ? "did not finish" : `failed with exit code ${check.exit_code}`}.`);
+			if (!check.passed && check.tail) out.push(quote(check.tail));
+		}
 		out.push(...combined.conflicts.map((c) => `Conflict: ${c}`), ...combined.notes);
 		if (!combined.patch && runs.some((run) => run.patch)) out.push("Single parts can be adopted by their run ids.");
 	}

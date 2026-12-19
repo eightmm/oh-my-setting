@@ -222,6 +222,33 @@ fn a_ci_goal_rejects_a_dirty_head_and_a_kept_green_after_a_lookup_error() {
 }
 
 #[test]
+fn a_ci_schedule_waits_through_a_failed_refresh_instead_of_firing_on_a_retained_failure() {
+    let rig = rig();
+    let mut c = rig.serve();
+    answer(&rig, on(&[done("test", "FAILURE")]), &[]);
+    assert_eq!(
+        ask(&mut c, &rig, true)["reading"]["value"]["checks"]["state"],
+        "failed"
+    );
+    rig.put("gh.fail", "1 error connecting to api.github.com");
+    let kept = ask(&mut c, &rig, true);
+    assert_eq!(kept["reading"]["error"]["kind"], "transport_error");
+    assert_eq!(kept["reading"]["value"]["checks"]["state"], "failed");
+    let plan = json!({"cwd":rig.repo,"session":"s","ci":"failed","remind":"look at the failure"});
+    c.call("schedule.set", plan).unwrap();
+    let tick = || {
+        let out = rig.cli(&["schedule", "tick"]);
+        assert!(out.status.success(), "{out:?}");
+        rig.schedules()[0].clone()
+    };
+    assert_eq!(tick()["fires"], 0, "a retained failure is not a new event");
+    fs::remove_file(rig.home.join("gh.fail")).unwrap();
+    assert_eq!(ask(&mut c, &rig, true)["reading"]["error"], Value::Null);
+    assert_eq!(tick()["fires"], 1);
+    assert_eq!(tick()["fires"], 1, "fire only once");
+}
+
+#[test]
 fn only_fresh_failed_ci_counts_toward_the_repeated_failure_limit() {
     let rig = rig();
     let mut c = rig.serve();

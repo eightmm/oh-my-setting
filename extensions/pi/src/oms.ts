@@ -16,7 +16,7 @@ import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
-import { detached, focused, Notifier } from "./notify.ts";
+import { type Deferred, detached, focused, nextPrompt, Notifier } from "./notify.ts";
 import { schedules } from "./schedule.ts";
 import { bridge, later, status } from "./status.ts";
 
@@ -61,7 +61,7 @@ const KEPT = Symbol.for("oms-v2.kept");
 const CHOSEN = Symbol.for("oms-v2.chosen");
 const shelf = globalThis as {
 	[KEPT]?: Kept;
-	[CHOSEN]?: { advisor: Mode; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
+	[CHOSEN]?: { advisor: Mode; deferred?: Deferred[]; limited?: boolean; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
 };
 
 const ADVISOR: Record<Mode, string> = {
@@ -124,6 +124,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const chosen = (shelf[CHOSEN] ??= { advisor: "off" });
 	/** The account to use instead of a provider's own login. */
 	const accounts = (chosen.accounts ??= {});
+	const defer = nextPrompt(pi, (chosen.deferred ??= []));
 	const advisor = new Advisor();
 	advisor.set(chosen.advisor);
 
@@ -273,9 +274,15 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`Group ${group.id} of another session ended. oms_team result shows it.`, "info");
 			return;
 		}
+		const result = { customType: "oms-result", content: format.group(report), display: true, details: { group } };
+		if (goal.limited()) {
+			defer(context, result);
+			context.ui.notify(`Group ${group.id} ended. Model limit: result held for the next turn.`, "warning");
+			return;
+		}
 		scheduling.begin(false);
-		const failed = group.parts.some((p) => p.state === "failed" || p.state === "blocked" || p.state === "interrupted");
-		pi.sendMessage({ customType: "oms-result", content: format.group(report), display: true, details: { group } }, { deliverAs: failed ? "steer" : "followUp", triggerTurn: true });
+		const failed = !!group.combined?.conflicts.length || !!group.combined?.omitted.length || group.parts.some((p) => p.state === "failed" || p.state === "blocked" || p.state === "interrupted");
+		pi.sendMessage(result, { deliverAs: failed ? "steer" : "followUp", triggerTurn: true });
 	}
 
 	function fresh(): void {
@@ -366,7 +373,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const matters = run.findings.some((f) => f.severity !== "low");
 			// A report in another form may still hold something.
 			if (!matters && (run.findings.length || /\bno findings\b/i.test(run.summary))) return;
-			pi.sendMessage(message([run]), { deliverAs: "nextTurn" });
+			defer(context, message([run]));
 			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
 		} else {
 			ready.set(run.id, { run, kind });
@@ -399,14 +406,20 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!all.length) return;
 		const critical = all.some(({ run }) => run.status !== "succeeded");
 		const wakes = !leaving && (critical || all.some(({ kind }) => kind === "result"));
+		const result = message(all.map(({ run }) => run));
+		for (const { run } of all) forget(run.id);
+		if (wakes && goal.limited()) {
+			defer(context, result);
+			context?.ui.notify(`Model limit: ${all.map(({ run }) => `${run.id} ${run.status}`).join(", ")}. Held for the next turn.`, "warning");
+			return;
+		}
 		if (wakes) scheduling.begin(false);
 		const deliverAs = critical ? "steer" : "followUp";
-		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs, triggerTurn: true } : { triggerTurn: false });
-		for (const { run } of all) forget(run.id);
-		if (wakes) return;
+		pi.sendMessage(result, wakes ? { deliverAs, triggerTurn: true } : { triggerTurn: false });
+		if (wakes || leaving) return;
 		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
 		context?.ui.notify(what.join("; "), "info");
-		if (!leaving) goal.idle();
+		if (!goal.limited()) goal.idle();
 	}
 
 	/** The model has read how this run ended, so no message needs to tell it. */
@@ -588,6 +601,7 @@ export default function oms(pi: ExtensionAPI): void {
 				),
 			),
 			provider: Type.Optional(Type.String({ description: "batch: one account for all parts; omit to let OMS choose" })),
+			verify: Type.Optional(Type.String({ description: "batch: sandboxed check on each part and again on the combined patch" })),
 			profile: Type.Optional(choice(PROFILES)),
 			effort: Type.Optional(Type.String()),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
@@ -606,7 +620,7 @@ export default function oms(pi: ExtensionAPI): void {
 	/** Several runs from one call: independent answers, or the parts of a batch. */
 	async function together(
 		ctx: ExtensionContext,
-		{ action, task, accounts: named, review, parts, provider, profile, effort, base: since, timeout_minutes, background: detached }: { action: "independent" | "batch"; task?: string; accounts?: string[]; review?: boolean; parts?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; profile?: RunRequest["profile"]; effort?: string; base?: string; timeout_minutes?: number; background?: boolean },
+		{ action, task, accounts: named, review, parts, provider, verify, profile, effort, base: since, timeout_minutes, background: detached }: { action: "independent" | "batch"; verify?: string; task?: string; accounts?: string[]; review?: boolean; parts?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; profile?: RunRequest["profile"]; effort?: string; base?: string; timeout_minutes?: number; background?: boolean },
 		signal?: AbortSignal,
 	) {
 		fresh();
@@ -618,17 +632,18 @@ export default function oms(pi: ExtensionAPI): void {
 			...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 		};
 		if (action === "independent" && !task && !review) throw new Error("independent needs task: the question each account answers.");
-		const given = { accounts: named, review, base: since, parts, provider };
-		const other = action === "independent" ? ["parts", "provider"] : ["accounts", "review", "base"];
+		const given = { accounts: named, review, base: since, parts, provider, verify };
+		const other = action === "independent" ? ["parts", "provider", "verify"] : ["accounts", "review", "base"];
 		const stray = other.filter((key) => {
 			const value = given[key as keyof typeof given];
 			return value !== undefined && value !== false && !(Array.isArray(value) && !value.length);
 		});
 		if (stray.length) throw new Error(`${action} takes no ${stray.join(", ")}.`);
+		if (verify !== undefined && !(await core.batchVerify?.())) throw new Error("The core cannot verify combined patches. Update OMS and reload before starting this batch.");
 		const started =
 			action === "independent"
 				? await core.call("agent.independent", { request: { ...request, action: review ? "review" : "ask", base: since }, accounts: named ?? [] })
-				: await core.call("agent.batch", { request: { ...request, action: "delegate", mode: "write", provider }, tasks: parts ?? [] });
+				: await core.call("agent.batch", { request: { ...request, action: "delegate", mode: "write", provider, verify }, tasks: parts ?? [] });
 		const { id } = started.group;
 		for (const run of started.runs) track(run);
 		if (detached) {
@@ -721,7 +736,7 @@ export default function oms(pi: ExtensionAPI): void {
 		leaving: () => passing.waiting,
 		changed: () => hud.paint(),
 		tell: (event) => notifier.notify(event),
-	});
+	}, chosen.limited);
 
 	/** Uses an account for its provider until Pi quits; the provider's name goes back. */
 	async function use(ctx: ExtensionContext, id: string): Promise<void> {
@@ -762,6 +777,13 @@ export default function oms(pi: ExtensionAPI): void {
 			ctx.ui.notify(body.join("\n") || (tab === "projects" ? "Nothing went on in any project this week." : "No agents yet."), "info");
 			return;
 		}
+		// Escape closes the overlay immediately, not the goal mutation it just
+		// sent. Do not let the next command overtake it on the multiplexed RPC.
+		let pending: Promise<void> | undefined;
+		const change = (op: () => Promise<void>) => {
+			pending = pending ? pending.then(op, op) : op();
+			return pending;
+		};
 		await ctx.ui.custom<void>(
 			(tui, theme, _keys, done) => {
 				hub = new Hub(
@@ -772,7 +794,7 @@ export default function oms(pi: ExtensionAPI): void {
 						session: ctx.sessionManager.getSessionId(),
 						sessions: terminals,
 						main: async () => (await mainLine(ctx))?.text,
-						goal: { line: () => goal.line(), toggle: () => goal.toggle(), stop: () => goal.stop() },
+						goal: { line: () => goal.line(), toggle: () => change(goal.toggle), stop: () => change(goal.stop) },
 						rows: () => tui.terminal.rows,
 						redraw: () => tui.requestRender(),
 						done: () => done(),
@@ -785,6 +807,7 @@ export default function oms(pi: ExtensionAPI): void {
 			{ overlay: true, overlayOptions: { width: "90%", maxHeight: "90%", anchor: "center" } },
 		);
 		hub = undefined;
+		await pending;
 	}
 
 	// Another extension may own a tool OMS relies on; the core cannot see that.
@@ -890,7 +913,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const { look, tool: changesTool } = changes(pi, core);
 	pi.registerTool({ ...teamTool, exposure: "deferred" });
 	const { tool: memoryTool } = memory(pi, core);
-	const scheduling = schedules(pi, core, () => stale);
+	const scheduling = schedules(pi, core, () => stale, goal.limited);
 
 	/** Whether the user has other computers; while that is unknown their tool stays findable. */
 	let machinesHere: boolean | undefined;
@@ -959,12 +982,14 @@ export default function oms(pi: ExtensionAPI): void {
 		context = undefined;
 		goal.leave();
 		hud.stop(event.reason !== "quit");
+		chosen.limited = event.reason === "reload" && goal.limited();
 		if (event.reason === "quit") delete shelf[CHOSEN];
 		// Without live agents a new core is as good, and it may be a newer one.
 		// After a reload the same session goes on and can be woken as usual.
 		if (event.reason !== "reload") flush(true);
 		hold();
-		if (event.reason === "quit" || !live.size) return core.close();
+		// A group can still be checking its integrated patch after its final worker left.
+		if (event.reason === "quit" || (!live.size && !groups.size)) return core.close();
 		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, anchors, missed };
 	});
 }

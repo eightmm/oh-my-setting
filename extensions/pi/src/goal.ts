@@ -71,7 +71,7 @@ export function report(goal: Goal): string {
 	return format.clean(lines.filter(Boolean).join("\n"));
 }
 
-export function goals(pi: ExtensionAPI, host: GoalHost) {
+export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	const { core } = host;
 	let goal: Goal | undefined;
 	let context: ExtensionContext | undefined;
@@ -257,6 +257,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	pi.on("before_agent_start", (event) => {
 		turn++;
 		turnTools = turnTokens = 0;
+		if (event.messageType === "user") limited = false;
 		failure = undefined;
 		continued = event.messageType === "custom" && event.message.customType === "oms-goal";
 		unlocked = theirs = event.messageType === "user" && !handed;
@@ -274,6 +275,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		turnTokens += (message.usage?.input ?? 0) + (message.usage?.output ?? 0);
 		// Pi retries some errors itself; only how the last reply ended counts.
 		failure = message.stopReason === "error" ? (message.errorMessage ?? "an error") : undefined;
+		limited = !!failure && (LIMIT.test(failure) || HARD.test(failure));
 	});
 
 	const tool = defineTool({
@@ -388,6 +390,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	return {
 		tool,
 		declare,
+		limited: () => limited,
 		line: (): string | undefined => (goal ? describe(goal, note) : unreadable),
 
 		/** For the Agent Hub: pause or resume, and stop. */

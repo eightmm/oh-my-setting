@@ -556,6 +556,7 @@ impl Server {
             "bash": manager.cfg.bash,
             "notify": manager.cfg.notify,
             "goal_check_sandbox": manager.check_sandbox().await,
+            "batch_verify": true,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
     }
@@ -886,7 +887,7 @@ impl Server {
                 let p: Schedules = parse(params)?;
                 // The only place a core learns which session it serves.
                 if let (Some(session), Some(cwd)) = (&p.session, &p.cwd) {
-                    self.client.arrive(&manager.store, session, cwd);
+                    self.client.arrive(session, cwd);
                 }
                 let mut all = schedule::load(&manager.store)?;
                 if let Some(id) = &p.id {
@@ -927,6 +928,7 @@ impl Server {
         let now = crate::now();
         if params.get("id").is_some() {
             let ch: schedule::Change = parse(params)?;
+            self.client.check_receipt(&ch)?;
             let kept = store.clone();
             let s = blocking(move || schedule::update(&kept, &ch, now, &schedule::local_offset))
                 .await?;

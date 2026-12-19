@@ -265,7 +265,8 @@ export interface Group {
 		outside: string[];
 	}[];
 	/** A batch's parts put together: `patch` when those that changed files fit, naming every part left out. */
-	combined: { patch: string | null; parts: string[]; omitted: { part: string; why: string }[]; unchanged: string[]; conflicts: string[]; notes: string[] } | null;
+	check_required?: boolean;
+	combined: { verified?: Run["verified"] | null; patch: string | null; parts: string[]; omitted: { part: string; why: string }[]; unchanged: string[]; conflicts: string[]; notes: string[] } | null;
 	notes: string[];
 }
 

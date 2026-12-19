@@ -285,10 +285,16 @@ combined patch. Otherwise the patch of the rest is there, never silently partial
 tool's text, `oms_changes` and the change's label all begin with what it holds and
 leaves out ("Parts 1, 3 of 3 (not 2: failed)"). `oms_changes` applies it under the
 group's id, all or nothing as any change; with conflicts it refuses and single parts
-can still be applied by their run ids. The core runs no tests on the combined patch;
-a `verify` run after applying it does. Cancel reaches every member. A group whose
-core ended while it ran is shown `interrupted`, its unfinished parts `interrupted`
-too, and the parts that finished still put together.
+can still be inspected by their run ids. Ask for a command with `verify` to check
+both each part and the exact combined change, in separate sandboxed copies. Parts
+whose check failed or could not run are omitted, as are their dependents. A failed
+or unavailable integration check withholds the combined patch without discarding
+individual changes. Without `verify`, fitting together does not mean tests passed.
+Cancel reaches every member and the integration check. A group whose core ended
+while it ran is shown `interrupted`, its unfinished parts `interrupted` too. Parts
+that finished can still be combined unless a required check was interrupted:
+reading a result never reruns a command. Older cores lack `batch_verify` in
+`initialize`; Pi refuses a checked batch on those cores.
 
 ## A background command
 
@@ -346,7 +352,17 @@ not alter the recorded command exit status or output.
 Ends that fall within 400 ms share one message. Failures steer the active turn;
 requested wakes on success use Pi's `followUp` instead of interrupting current
 work. A quiet success or cancellation starts no turn. An optional advisor's
-opinion waits for `nextTurn`. OMS tracks the Pi entry where a background run
+opinion waits for `nextTurn`. When Pi's last model reply failed on a rate or
+billing limit, even actionable results wait for the next user prompt with a UI warning.
+Pi's `nextTurn` queue follows tree navigation. OMS therefore holds up to 50
+such messages (including advice) until `before_agent_start`, then hands only
+those from the current session and branch to that queue. Older or off-branch
+reports remain available by ID. Reload preserves the queue; changing sessions
+or quitting clears it. A successful Pi retry or a new user turn clears the limit guard. Reload keeps it
+with the outstanding work, including a group's integration check after its last
+worker exits. This does not make the interactive core survive quitting Pi.
+
+OMS tracks the Pi entry where a background run
 was requested. Moving to a branch that lacks that entry suppresses automatic
 result delivery; the run ID still works for an explicit lookup. A reload of the
 live extension keeps the pending batch; quitting Pi is not a durable message queue.
@@ -996,6 +1012,9 @@ What the core enforces:
   of the user's turn is stored. Resuming such a schedule asks again; the Hub's key is the
   user's yes. A look ends an agent schedule stored without it.
 - Recurring agent work, and every condition, ends after 7 days unless `until` says otherwise.
+  If a core dies, `after_run` waits for recovery to record a terminal outcome.
+  A worker may still be running when its owner disappears. A recorded interruption
+  counts as an end, not as a success.
 - Words that a redaction would change, or control characters, are refused, not altered.
 - A fire starts its run only as `agent.run` would, with the session of the schedule and through
   a manager whose config may pay nothing (`never_paying`: subscriptions only, whatever
@@ -1003,20 +1022,22 @@ What the core enforces:
   is refused, not taken for a subscription). A run that a used-up plan
   refuses waits for the reset as every queued run does; it is never paid instead. If the
   process that holds such a run ends, a core whose config could pay does not start it again:
-  it ends as interrupted, and the next session in its directory is told why. A
+  it ends as interrupted, and the originating session is told why. A
   remote job is only read from its record, which the existing follows update: a fire opens no
   connection of its own.
 - The task is the stored words only. What an event said (check names, logs, comments) is never
-  part of it.
+  part of it. A CI event needs a pushed matching commit and a reading without a lookup error.
+  A previous result kept for display during an outage cannot start work.
 
 All schedules are in `schedules/book.json`, rewritten whole under a lock. A look claims each due
 time under that lock and moves the schedule's next time on in the same write, so every due
 time fires once, whoever looks. A look that comes late fires once and says how late; it never
-replays what was missed. While the run of a fire before still goes on (its process alive), the
-next one is skipped and recorded; skips in a row are one entry with a count. Each schedule
-keeps its last 50 fires, but never drops one whose run may go on or that its session has not
-been told. An ended schedule goes after 30 days, or when its directory is gone, and at most
-100 are kept.
+replays what was missed. While the preceding run is starting, running or awaiting
+recovery after losing its owner, the next one is skipped and recorded; skips in a
+row are one entry with a count. Each schedule
+keeps its last 50 fires, protecting live runs and the pending list (up to 20 due times
+per schedule). An ended schedule goes after 30 days, or when its directory is gone, and
+at most 100 are kept.
 
 Who looks:
 
@@ -1034,18 +1055,26 @@ Who looks:
   is asked of `systemctl --user is-active` each time, and an open Pi's core arms it again
   while agent work is scheduled, after a logout, a stop by hand or a tick that stopped it as
   work came. The program it runs is the installed one, also after an update replaced it.
-- Without systemd (macOS, WSL without it) the core starts the tick itself, in a process group
-  of its own, so that the run goes on after Pi quits. Agent schedules then fire only while
+- Without systemd (macOS, WSL without it) the core starts the tick itself only once an
+  event is ready or work is due, in a process group of its own, so that the run goes on
+  after Pi quits. Agent schedules then fire only while
   some Pi is open, as `list` says.
 
 A fire is told to the session that set it as "Reminder set earlier in this session:" with its
 words quoted, line by line, as data; a run's or check's note comes quoted the same way. It
-starts a turn only when Pi's model costs nothing (a plan or a local model) or the user said
-yes to the schedule; otherwise it goes with the next prompt. One of a session whose core has
-gone (each core records in `schedules/open/` the session it serves, learnt from
-`schedule.list` alone) goes to the next session opened in the same directory, with the next
-prompt; the first core to take it off the book tells it. The
-Agent Hub lists schedules under `schedules`, with their last fires and what was not told yet;
+starts a turn only on a verified subscription or local model, not after a quota or billing
+error or for a cancelled run. Otherwise Pi appends it without starting a turn. Approving a
+schedule is not permission to pay for a turn.
+
+Only the originating session in the original directory receives automatic notices. `/new`
+and `/fork` do not inherit them. `/resume` there can recover pending notices. One core at a
+time holds the session's delivery lock; a crash releases it without clearing the book. Pi
+acknowledges a fire by schedule ID and due time only after seeing its custom message on the
+current branch. Reopening that branch can repair an interrupted acknowledgement without
+sending the message again. This is not a transaction across Pi and OMS: an unsaved session
+or a branch without the entry cannot prove prior delivery. Use the Agent Hub to see fires
+without resuming their session. It lists schedules under `schedules`, with their last fires
+and what was not told yet;
 `p` pauses or resumes, `x` cancels after `y`. Cancelling also cancels a run of the schedule
 that has not begun, such as one waiting for a reset; a run at work goes on. `oms-v2 schedule`
 prints them as JSON; `oms-v2 schedule cancel ID` ends one.
@@ -1157,8 +1186,9 @@ Notifications: `agent.started` (one per attempt), `agent.progress` (with the
 run's `status` and `seq`, and `resume_at` while it waits for a reset) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
 core is only in the list), `agent.group_finished` with what `agent.group` returns, and
-`schedule.fired` with the `schedule`, the `fire` and whether it is of an `earlier` session,
-until the client answers `delivered`. At most 64 requests are open at once; more are
+`schedule.fired` with the `schedule`, the `fire` and `earlier` (now always false for
+compatibility). `schedule.list` with session and cwd subscribes the client. A fire stays
+pending until the client answers `delivered`, subject to the retention limits above. At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;
 replies and results are not. `tests/fixtures/protocol.json` is the contract that
 Rust and TypeScript tests both check.
