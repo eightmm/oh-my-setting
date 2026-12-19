@@ -1,10 +1,12 @@
 # From V1 to V2
 
-V2 does not read, import or change V1. Nothing needs migrating.
+New clones use `v2` by default. Existing checkouts stay on their current branch.
+Follow the [quick start](../README.md#quick-start) to install V2 alongside V1.
+V2 does not import or overwrite V1 settings or run history.
 
 | | V1 | V2 |
 |---|---|---|
-| Branch | `main` | `v2` |
+| Branch | `main` (legacy) | `v2` (default) |
 | Command | `oms` | `oms-v2` |
 | Settings | V1 paths | `~/.config/oms-v2/` |
 | Run records | `.oms/` in each project | `~/.local/state/oms-v2/` |
@@ -13,7 +15,8 @@ V2 does not read, import or change V1. Nothing needs migrating.
 The tag `archive/oms-v1-before-v2` marks the V1 commit V2 started from,
 `bd2a12c17` (version 0.8.6). It is a bookmark, not a final V1 release.
 
-To go back, run `scripts/install.sh --uninstall`; V1 keeps working throughout.
+If you kept V1 installed, `oms` still runs it. To remove V2, run
+`scripts/install.sh --uninstall` from the V2 checkout.
 
 ## What became of V1's features
 
@@ -28,10 +31,10 @@ To go back, run `scripts/install.sh --uninstall`; V1 keeps working throughout.
 | Sessions, compaction, model choice, login UI | Pi |
 | Codex gateway for other harnesses | Pi's native `openai-codex` login |
 | Plans, campaigns, autopilot, councils, leases | removed: the model decides |
-| Agent memory, journal, handoff, project graph | removed |
-| Hooks, skills and templates for three harnesses | removed |
-| Landing, CI waiting, self-update | removed: use Git, `gh` and Pi |
-| HPC and GPU queue helpers | deferred |
+| Agent memory and handoff | project, machine and user notes; handoff briefs in Pi |
+| Journal, project graph, hooks and templates for three harnesses | removed |
+| Landing, CI waiting, self-update | `oms-v2 ci` follows checks; use Git and `gh` to merge, and the [installer](../README.md#update-or-uninstall) to update |
+| HPC and GPU queue helpers | [remote commands, Slurm jobs and benchmarks](machines.md#slurm) |
 
 Ideas were compared with Pi 1.10.0 (b09d978d), oh-my-pi 19.7.0 (7f7ede0c),
 senpi (78fe9575) and pi-subagents 0.90.0 (b6a9b33c), all MIT, and with
