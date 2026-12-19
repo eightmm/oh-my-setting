@@ -37,7 +37,7 @@
     "history.undo": ["already", "conflicts", "entry", "files", "left_out", "new_modes", "total"],
     "goal.get": ["elsewhere", "goal"],
     "goal.update": ["goal", "next"],
-    "memory.recall": ["entries", "text"],
+    "memory.recall": ["assessments", "entries", "text"],
     "memory.save": ["entry", "known", "similar"],
     "memory.forget": ["entry"],
     "bench.recent": ["text"],
@@ -106,7 +106,7 @@
     "reason", "state", "submitted_at", "task"
   ],
   "memory": [
-    "content", "created_at", "id", "key", "kind", "last_verified", "machine", "project", "replaces", "scope", "source", "status"
+    "content", "created_at", "id", "key", "kind", "last_verified", "machine", "project", "replaces", "scope", "source", "status", "updated_at"
   ],
   "fit": ["eligible", "free", "name", "unknown", "why"],
   "error": ["code", "data", "message"],

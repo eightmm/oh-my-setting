@@ -4,7 +4,7 @@
 use crate::{
     scrub,
     store::{Store, write_atomic},
-    types::{Failure, Result},
+    types::{Action, Failure, Result, RunRecord},
     workspace,
 };
 use serde::{Deserialize, Serialize};
@@ -72,7 +72,14 @@ pub struct Entry {
     pub source: Source,
     pub status: Status,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<i64>,
     pub last_verified: i64,
+    /// A historical reference, not proof of the note. Never inherited on correction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_commit: Option<String>,
     /// The Git common directory, so that every worktree shares the notes, or the
     /// directory itself outside Git. Set for project, task and experiment notes.
     pub project: Option<String>,
@@ -80,6 +87,9 @@ pub struct Entry {
     pub machine: Option<String>,
     /// The note this one took the place of.
     pub replaces: Option<String>,
+    /// The note that took this one's place; set only within one scope and place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
     /// Fields of a newer version, kept as they are when the file is rewritten.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -93,13 +103,9 @@ pub struct Place {
 
 impl Place {
     pub async fn of(cwd: &Path) -> Self {
-        let machine = rustix::system::uname()
-            .nodename()
-            .to_string_lossy()
-            .into_owned();
         Self {
             project: project(cwd).await.display().to_string(),
-            machine,
+            machine: crate::verify::machine(),
         }
     }
 
@@ -377,6 +383,54 @@ fn bucket(e: &Entry) -> (u8, Option<&str>, usize) {
 
 /// Keeps a note, or says why not. `true` when it was already known.
 pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
+    save_with_run(store, place, s, None)
+}
+
+/// Resolve the citation before taking the notes lock. Do not disclose a run
+/// belonging to another session or directory, even by the error it returns.
+pub(crate) fn citation(store: &Store, cwd: &Path, session: &str, id: &str) -> Result<RunRecord> {
+    let absent = || Failure::invalid("no such finished run in this session and directory");
+    if session.trim().is_empty() || !run_id(id) {
+        return Err(absent());
+    }
+    let r = store.load(id).map_err(|_| absent())?;
+    if r.id != id
+        || r.session.as_deref() != Some(session)
+        || r.status.is_live()
+        || r.finished_at.is_none()
+        || cwd.canonicalize().map_err(|_| absent())? != Path::new(&r.cwd)
+    {
+        return Err(absent());
+    }
+    Ok(r)
+}
+
+fn run_id(id: &str) -> bool {
+    id.strip_prefix('r')
+        .is_some_and(|s| (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn recorded_commit(run: &RunRecord) -> Option<String> {
+    let o = run.workspace_observation.as_ref()?;
+    let (a, b) = (o.before.as_ref()?, o.after.as_ref()?);
+    let head = a.head.as_ref()?;
+    (run.action == Action::Job
+        && a.clean
+        && a.index.is_some()
+        && !a.changed(b)
+        && a.omitted == 0
+        && b.omitted == 0
+        && matches!(head.len(), 40 | 64)
+        && head.bytes().all(|b| b.is_ascii_hexdigit()))
+    .then(|| head.clone())
+}
+
+pub(crate) fn save_with_run(
+    store: &Store,
+    place: &Place,
+    s: Save,
+    run: Option<&RunRecord>,
+) -> Result<(Entry, bool)> {
     let content = s.content.trim();
     if content.is_empty() || content.chars().count() > MOST_CHARS {
         return Err(Failure::invalid(format!(
@@ -397,17 +451,16 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
     }
     let now = crate::now();
     change(store, |all, other| {
-        let old = match &s.replace {
-            Some(id) => {
-                let found = all.iter().find(|e| &e.id == id && place.sees(e));
-                Some(
-                    found
-                        .ok_or_else(|| Failure::invalid(format!("no note `{id}` here")))?
-                        .clone(),
-                )
-            }
-            None => None,
-        };
+        let prior = s
+            .replace
+            .as_ref()
+            .map(|id| {
+                all.iter()
+                    .position(|e| &e.id == id && place.sees(e))
+                    .ok_or_else(|| Failure::invalid(format!("no note `{id}` here")))
+            })
+            .transpose()?;
+        let old = prior.map(|i| &all[i]);
         let (scope, kind) = match (s.scope, s.kind, &old) {
             (Some(scope), Some(kind), _) => (scope, kind),
             (scope, kind, Some(old)) => (scope.unwrap_or(old.scope), kind.unwrap_or(old.kind)),
@@ -431,6 +484,11 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
             Kind::Preference | Kind::Constraint | Kind::Decision | Kind::Correction
         );
         let wide = matches!(scope, Scope::User | Scope::Machine);
+        if wide && run.is_some() {
+            return Err(Failure::invalid(
+                "a run may only be cited within its project",
+            ));
+        }
         if (rule || wide) && source == Source::Inferred {
             return Err(Failure::invalid(
                 "only the user makes a preference, constraint, decision or correction, or a note for every project or this machine: propose it, and OMS saves it once they agree",
@@ -454,18 +512,55 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
             ));
         }
         let seen = |e: &Entry| e.status == Status::Active && e.scope == scope && place.sees(e);
-        // A note that is known already changes nothing else; a yes makes it the user's.
-        let known = all.iter_mut().find(|e| {
+        // Reusing an existing note still retires the one being corrected. Both
+        // are visible here, but only the same scope gives the same readers.
+        let supersede = |entries: &mut [Entry], id: &str| {
+            let old = &mut entries[prior?];
+            if old.id == id {
+                return None;
+            }
+            if old.status != Status::Obsolete || old.superseded_by.is_none() && old.scope == scope {
+                old.updated_at = Some(now);
+            }
+            old.status = Status::Obsolete;
+            old.superseded_by = (old.scope == scope).then(|| id.to_owned());
+            old.superseded_by.as_ref().map(|_| old.id.clone())
+        };
+        let known = all.iter().position(|e| {
             seen(e) && e.kind == kind && (key.is_none() || e.key == key) && same(&e.content, &clean)
         });
-        if let Some(known) = known {
-            known.last_verified = now;
+        if let Some(next) = old.and_then(|e| e.superseded_by.as_ref())
+            && known.is_none_or(|at| &all[at].id != next)
+        {
+            return Err(Failure::invalid(
+                "that note has already been corrected; recall the current note before updating it",
+            ));
+        }
+        if let Some(at) = known {
+            if let Some(r) = run
+                && all[at].related_run.as_ref() != Some(&r.id)
+            {
+                return Err(Failure::invalid(
+                    "that note already exists; a duplicate cannot change its run reference",
+                ));
+            }
+            let id = all[at].id.clone();
+            let replaces = supersede(all, &id);
+            let known = &mut all[at];
+            if known.replaces.is_none() && replaces.is_some() {
+                known.replaces = replaces;
+                known.updated_at = Some(now);
+            }
+            if source != Source::Inferred {
+                known.last_verified = now;
+                known.updated_at = Some(now);
+            }
             if known.source == Source::Inferred {
                 known.source = source;
             }
             return Ok((known.clone(), true));
         }
-        let replaced = old.as_ref().map(|o| o.id.as_str());
+        let replaced = s.replace.as_deref();
         let rival = all
             .iter()
             .find(|e| seen(e) && key.is_some() && e.key == key && Some(e.id.as_str()) != replaced);
@@ -478,11 +573,10 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
                 rival.id
             )));
         }
-        if let Some(old) = all.iter_mut().find(|e| Some(e.id.as_str()) == replaced) {
-            old.status = Status::Obsolete;
-        }
+        let id = new_id(all);
+        let replaces = supersede(all, &id);
         let entry = Entry {
-            id: new_id(all),
+            id,
             scope,
             kind,
             key,
@@ -490,11 +584,15 @@ pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
             source,
             status: Status::Active,
             created_at: now,
+            updated_at: Some(now),
             last_verified: now,
+            related_run: run.map(|r| r.id.clone()),
+            related_commit: run.and_then(recorded_commit),
             project: matches!(scope, Scope::Project | Scope::Task | Scope::Experiment)
                 .then(|| place.project.clone()),
             machine: (scope == Scope::Machine).then(|| place.machine.clone()),
-            replaces: s.replace.clone(),
+            replaces,
+            superseded_by: None,
             extra: Default::default(),
         };
         // Room in its own limit: obsolete notes go first, then the oldest inferred ones.
@@ -556,6 +654,21 @@ pub fn recall(
     obsolete: bool,
     fill: bool,
 ) -> Result<Vec<Entry>> {
+    Ok(ranked(store, place, query, obsolete, fill)?
+        .into_iter()
+        .map(|(_, entry)| entry)
+        .collect())
+}
+
+/// Distinct matching words for this request only. No usable query means no score.
+pub(crate) fn ranked(
+    store: &Store,
+    place: &Place,
+    query: Option<&str>,
+    obsolete: bool,
+    fill: bool,
+) -> Result<Vec<(Option<usize>, Entry)>> {
+    let asked = query.is_some_and(|q| !q.trim().is_empty());
     let query = scrub::redact(query.unwrap_or_default()).replace(scrub::MARK, " ");
     let words = words(&query, if fill { 3 } else { 2 });
     let hits = |e: &Entry| {
@@ -573,23 +686,23 @@ pub fn recall(
         Scope::User => 3,
     };
     // Newest first among equals: a stable sort keeps this order.
-    let mut found: Vec<(usize, Entry)> = load(store)?
+    let mut found: Vec<_> = load(store)?
         .0
         .into_iter()
         .rev()
         .filter(|e| place.sees(e) && (obsolete || e.status == Status::Active))
-        .map(|e| (hits(&e), e))
-        .filter(|(n, _)| words.is_empty() || fill || *n > 0)
+        .map(|e| ((!words.is_empty()).then(|| hits(&e)), e))
+        .filter(|(n, _)| !asked || fill || n.is_some_and(|hits| hits > 0))
         .collect();
     found.sort_by_key(|(n, e)| {
         (
             std::cmp::Reverse(*n),
             e.status == Status::Obsolete,
             near(e),
-            -e.last_verified,
+            std::cmp::Reverse(e.last_verified),
         )
     });
-    Ok(found.into_iter().map(|(_, e)| e).collect())
+    Ok(found)
 }
 
 /// Up to three active notes of the same scope, seen from here, that share at least
@@ -622,17 +735,41 @@ pub fn forget(store: &Store, place: &Place, id: &str, delete: bool) -> Result<En
         if delete {
             return Ok(all.remove(at));
         }
-        all[at].status = Status::Obsolete;
+        if all[at].status != Status::Obsolete {
+            all[at].status = Status::Obsolete;
+            all[at].updated_at = Some(crate::now());
+        }
         Ok(all[at].clone())
     })
+}
+
+impl Entry {
+    /// Strength of the source, not a probability or a claim that the note is true.
+    pub(crate) fn confidence(&self, now: i64) -> &'static str {
+        if self.status == Status::Obsolete {
+            "obsolete"
+        } else if self.last_verified > now
+            || (self.kind == Kind::Environment
+                && now.saturating_sub(self.last_verified) > 30 * 86_400)
+        {
+            "recheck"
+        } else if self.source == Source::Inferred {
+            "inferred"
+        } else {
+            "user_backed"
+        }
+    }
 }
 
 /// One line each, at most `most` within `budget` characters; the rest are counted.
 /// A note not confirmed for over a month says how long ago that was.
 pub fn lines(entries: &[Entry], most: usize, budget: usize) -> String {
+    lines_at(entries, most, budget, crate::now())
+}
+
+pub(crate) fn lines_at(entries: &[Entry], most: usize, budget: usize, now: i64) -> String {
     let mut out = Vec::new();
     let mut used = 0;
-    let now = crate::now();
     for (i, e) in entries.iter().enumerate() {
         let source = match e.source {
             Source::ExplicitUserInstruction => "user said",
@@ -644,19 +781,29 @@ pub fn lines(entries: &[Entry], most: usize, budget: usize) -> String {
         } else {
             ""
         };
-        let age = match (now - e.last_verified) / 86_400 {
+        let mut age = match now.saturating_sub(e.last_verified) / 86_400 {
+            _ if e.last_verified > now => ", age unknown".into(),
             ..=30 => String::new(),
             days @ ..=59 => format!(", {days} days"),
             days @ ..=729 => format!(", {} months", days / 30),
             days => format!(", {} years", days / 365),
         };
+        if e.confidence(now) == "recheck" {
+            age.push_str(", recheck before use");
+        }
         let key = e
             .key
             .as_deref()
             .map(|k| format!(" {k}:"))
             .unwrap_or_default();
+        let cited = e
+            .related_run
+            .as_deref()
+            .filter(|id| run_id(id))
+            .map(|id| format!(", run {id}"))
+            .unwrap_or_default();
         let line = format!(
-            "- {} [{} {}, {source}{gone}{age}]{key} {}",
+            "- {} [{} {}, {source}{gone}{age}{cited}]{key} {}",
             e.id,
             word(&e.scope),
             word(&e.kind),
@@ -1055,10 +1202,14 @@ mod tests {
                 },
                 status: Status::Active,
                 created_at: n as i64,
+                updated_at: None,
+                related_run: None,
+                related_commit: None,
                 last_verified: n as i64,
                 project: Some("/a/.git".into()),
                 machine: None,
                 replaces: None,
+                superseded_by: None,
                 extra: Default::default(),
             };
             entries += &(serde_json::to_string(&e).unwrap() + "\n");
@@ -1138,6 +1289,92 @@ mod tests {
         let ask = format!("very ghp_{}", "tests_take_long_aaaaaaaaaaaa");
         let found = recall(&store, &here, Some(&ask), false, false).unwrap();
         assert!(found.len() == 3 && found.iter().all(|f| f.content.contains("very")));
+        // A query of only a scrubbed or too short word asks for something: it finds nothing.
+        let all = recall(&store, &here, None, false, false).unwrap().len();
+        assert!(all > 0);
+        let redacted = format!("ghp_{}", "tests_take_long_aaaaaaaaaaaa");
+        for only in [redacted.as_str(), "a", "?!"] {
+            let search = |fill| recall(&store, &here, Some(only), false, fill).unwrap();
+            assert!(search(false).is_empty());
+            assert_eq!(search(true).len(), all);
+        }
+        // Hearing an old environment assumption from another model does not
+        // re-verify it. A new confirmation from the user does.
+        let environment = |source| {
+            note(
+                Scope::Project,
+                Kind::Environment,
+                "toolchain is nightly",
+                source,
+            )
+        };
+        let (env, _) = save(&store, &here, environment(Source::UserConfirmed)).unwrap();
+        let past = crate::now() - 40 * 86_400;
+        change(&store, |entries, _| {
+            entries
+                .iter_mut()
+                .find(|n| n.id == env.id)
+                .unwrap()
+                .last_verified = past;
+            Ok(())
+        })
+        .unwrap();
+        let (again, known) = save(&store, &here, environment(Source::Inferred)).unwrap();
+        assert!(known && again.id == env.id);
+        assert_eq!(again.last_verified, past);
+        let boundary = past + 30 * 86_400;
+        assert_eq!(again.confidence(boundary), "user_backed");
+        for now in [past - 1, boundary + 1] {
+            assert_eq!(again.confidence(now), "recheck");
+            assert!(lines_at(std::slice::from_ref(&again), 1, 500, now).contains("recheck"));
+        }
+        assert!(lines(&[again], 1, 500).contains("recheck"));
+        let (fresh, _) = save(&store, &here, environment(Source::UserConfirmed)).unwrap();
+        assert!(fresh.last_verified > past);
+        assert!(!lines(&[fresh], 1, 500).contains("recheck"));
+        // Correct to an existing note, then a new one. Neither creates a
+        // second active copy, nor does correcting a note to itself retire it.
+        assert!(c.superseded_by.is_none() && c.replaces.is_none());
+        let fix = |id: &str, words: &str| Save {
+            replace: Some(id.into()),
+            source: Some(Source::UserConfirmed),
+            ..fact(words)
+        };
+        let (kept, known) = save(&store, &here, fix(&d.id, &a.content)).unwrap();
+        assert!(known && kept.id == a.id && kept.status == Status::Active);
+        assert_eq!(kept.replaces.as_ref(), Some(&d.id));
+        // A retry is harmless. Another session editing the same old ID must
+        // not silently fork the correction or rewrite the earlier link.
+        assert_eq!(
+            save(&store, &here, fix(&d.id, &a.content)).unwrap().0.id,
+            a.id
+        );
+        assert!(save(&store, &here, fix(&d.id, "a competing correction")).is_err());
+        assert!(save(&store, &here, fix(&d.id, &e.content)).is_err());
+        let (new, known) = save(&store, &here, fix(&a.id, "tests are fast")).unwrap();
+        assert!(!known && new.replaces.as_ref() == Some(&a.id));
+        let all = recall(&store, &here, None, true, false).unwrap();
+        for (old, next) in [(&d.id, &a.id), (&a.id, &new.id)] {
+            let prior = all.iter().find(|e| &e.id == old).unwrap();
+            assert_eq!(prior.status, Status::Obsolete);
+            assert_eq!(prior.superseded_by.as_ref(), Some(next));
+        }
+        // No private note ID on a user-wide correction, in either direction.
+        let wide = Save {
+            scope: Some(Scope::User),
+            ..fix(&new.id, "use the quick checks")
+        };
+        let (wide, _) = save(&store, &here, wide).unwrap();
+        assert!(wide.replaces.is_none());
+        save(&store, &here, fix(&wide.id, &e.content)).unwrap();
+        let elsewhere = recall(&store, &place("/b/.git"), None, true, false).unwrap();
+        assert_eq!(elsewhere.len(), 1);
+        assert_eq!(elsewhere[0].status, Status::Obsolete);
+        assert!(
+            !serde_json::to_string(&elsewhere)
+                .unwrap()
+                .contains("superseded_by")
+        );
         // A note not confirmed for months says so.
         let old = Entry {
             last_verified: crate::now() - 125 * 86_400,

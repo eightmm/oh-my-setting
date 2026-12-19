@@ -100,8 +100,9 @@ pub type Place = (PathBuf, Option<PathBuf>);
 type Known = HashMap<PathBuf, (Place, Instant)>;
 
 /// Where a directory belongs: the project's main worktree, and the linked worktree
-/// it is in, if it is in one. Read from `.git` alone, and kept a minute. A path that
-/// is not absolute, as a remote job's project name, is no directory here.
+/// it is in, if it is in one. Read from `.git` and the worktree entry's `gitdir`
+/// alone, and kept a minute. A path that is not absolute, as a remote job's project
+/// name, is no directory here.
 pub fn place(cwd: &Path) -> Place {
     if !cwd.is_absolute() {
         return (cwd.to_path_buf(), None);
@@ -141,15 +142,10 @@ fn find(cwd: &Path) -> Place {
             continue;
         }
         let own = (dir.to_path_buf(), None);
-        // Only the start of a plain file is read: a FIFO or a device is never opened.
-        if !meta.is_file() {
+        let Some(text) = marker(&git, &meta) else {
             return own;
-        }
-        let mut text = Vec::new();
-        let read = fs::File::open(&git).and_then(|f| f.take(GITFILE).read_to_end(&mut text));
-        let text = String::from_utf8_lossy(&text);
-        let line = text.lines().next().and_then(|l| l.strip_prefix("gitdir: "));
-        let (Ok(_), Some(line)) = (read, line) else {
+        };
+        let Some(line) = text.strip_prefix("gitdir: ") else {
             return own;
         };
         // A linked worktree says `gitdir: <common>/worktrees/<name>`, and that is there;
@@ -162,6 +158,18 @@ fn find(cwd: &Path) -> Place {
         let Some(common) = common.filter(|_| target.is_dir()) else {
             return own;
         };
+        // A copied or stale claim must not join a different project's history.
+        // Git's relative backlinks are relative to the administrative directory.
+        let back = target.join("gitdir");
+        let Some(line) = fs::metadata(&back).ok().and_then(|m| marker(&back, &m)) else {
+            return own;
+        };
+        let Ok(here) = fs::canonicalize(dir) else {
+            return own;
+        };
+        if fs::canonicalize(target.join(line)).ok() != Some(here.join(".git")) {
+            return own;
+        }
         let main = match common.file_name() {
             Some(name) if name == ".git" => common.parent().unwrap_or(common),
             _ => common,
@@ -169,6 +177,21 @@ fn find(cwd: &Path) -> Place {
         return (clean(main), Some(dir.to_path_buf()));
     }
     (cwd.to_path_buf(), None)
+}
+
+/// Never open a FIFO or mistake a truncated path for the whole marker.
+fn marker(path: &Path, meta: &fs::Metadata) -> Option<String> {
+    if !meta.is_file() || meta.len() > GITFILE {
+        return None;
+    }
+    let mut text = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(GITFILE + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= GITFILE && text.lines().count() == 1)
+        .then(|| text.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 /// `a/b/../c` as `a/c`, without asking the file system.
@@ -507,6 +530,14 @@ mod tests {
         let repo = top.join("repo");
         repo_at(&repo);
         fs::create_dir_all(repo.join("src")).unwrap();
+        // Git writes each worktree's `.git` back into the admin directory.
+        let back = |admin: &Path, worktree: &Path| {
+            fs::write(
+                admin.join("gitdir"),
+                format!("{}\n", s(&worktree.join(".git"))),
+            )
+            .unwrap();
+        };
         let tree = top.join("repo-fix");
         fs::create_dir_all(repo.join(".git/worktrees/repo-fix")).unwrap();
         fs::create_dir_all(&tree).unwrap();
@@ -515,11 +546,21 @@ mod tests {
             "gitdir: ../repo/.git/worktrees/repo-fix\n",
         )
         .unwrap();
+        fs::write(
+            repo.join(".git/worktrees/repo-fix/gitdir"),
+            "../../../../repo-fix/.git\n",
+        )
+        .unwrap();
         let other = top.join("repo-two");
         fs::create_dir_all(repo.join(".git/worktrees/two")).unwrap();
         fs::create_dir_all(&other).unwrap();
         let absolute = format!("gitdir: {}\n", s(&repo.join(".git/worktrees/two")));
         fs::write(other.join(".git"), absolute).unwrap();
+        back(&repo.join(".git/worktrees/two"), &other);
+        // A copy of a worktree marker does not transfer its project membership.
+        let stale = top.join("stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::copy(other.join(".git"), stale.join(".git")).unwrap();
         let gone = top.join("gone");
         fs::create_dir_all(&gone).unwrap();
         let missing = format!("gitdir: {}\n", s(&repo.join(".git/worktrees/gone")));
@@ -538,6 +579,7 @@ mod tests {
         assert_eq!(place(&gone), (gone.clone(), None));
         assert_eq!(place(&module), (module.clone(), None));
         assert_eq!(place(&near), (near.clone(), None));
+        assert_eq!(place(&stale), (stale.clone(), None));
         // A remote job's project name is not looked up below the core's own directory.
         assert_eq!(place(Path::new("repo")), (PathBuf::from("repo"), None));
         // A linked `.git` directory is a repository; a FIFO or a huge `.git` is read no

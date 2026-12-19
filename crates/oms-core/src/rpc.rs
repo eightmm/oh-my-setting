@@ -821,22 +821,49 @@ impl Server {
                 let fill = p.prefer.is_some();
                 let query = p.prefer.or(p.query);
                 let work =
-                    move || memory::recall(&store, &place, query.as_deref(), p.obsolete, fill);
-                let mut found = blocking(work).await?;
+                    move || memory::ranked(&store, &place, query.as_deref(), p.obsolete, fill);
+                let (scores, mut found): (Vec<_>, Vec<_>) =
+                    blocking(work).await?.into_iter().unzip();
                 let most = p.limit.unwrap_or(200);
-                let text = memory::lines(&found, most, NOTES);
+                let now = crate::now();
+                let text = memory::lines_at(&found, most, NOTES, now);
                 found.truncate(most);
-                json!({"entries": found, "text": text})
+                let mut assessments = serde_json::Map::new();
+                for (note, relevance) in found.iter().zip(scores) {
+                    let confidence = note.confidence(now);
+                    assessments.insert(
+                        note.id.clone(),
+                        json!({"confidence":confidence,"relevance":relevance}),
+                    );
+                }
+                json!({"entries": found, "text": text, "assessments": assessments})
             }
             "memory.save" => {
+                // Keep Save's strict unknown-field check: the caller cannot supply a commit.
                 let mut params = params;
-                let cwd = params.as_object_mut().and_then(|p| p.remove("cwd"));
-                let cwd: String = parse(cwd.unwrap_or_default())?;
+                let mut take = |key: &str| params.as_object_mut().and_then(|p| p.remove(key));
+                let cwd: String = parse(take("cwd").unwrap_or_default())?;
+                let citation = match (take("related_run"), take("session")) {
+                    (Some(id), Some(session)) => {
+                        Some((parse::<String>(id)?, parse::<String>(session)?))
+                    }
+                    (None, None) => None,
+                    _ => {
+                        return Err(Fault::Params(
+                            "a run reference needs both related_run and session".into(),
+                        ));
+                    }
+                };
                 let note: memory::Save = parse(params)?;
                 let place = memory::Place::of(Path::new(&cwd)).await;
                 let store = manager.store.clone();
                 let work = move || {
-                    let (entry, known) = memory::save(&store, &place, note)?;
+                    let run = citation
+                        .map(|(id, session)| {
+                            memory::citation(&store, Path::new(&cwd), &session, &id)
+                        })
+                        .transpose()?;
+                    let (entry, known) = memory::save_with_run(&store, &place, note, run.as_ref())?;
                     // Only a hint: a note that was kept is never reported as failed.
                     let similar = match known {
                         true => vec![],

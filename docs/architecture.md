@@ -740,8 +740,8 @@ waits in another project. `projects.overview` reads only run records of the last
 a run's id, or a record written since), the goal files, the times in the change history
 and the sessions the caller passes; no Git, no SSH and no model, and off the core's async
 workers. A project is a main worktree: a linked worktree is found by the `gitdir:` line in
-the first 4 KB of its `.git` file, when that names a `worktrees/<name>` directory that is
-there, and counted under it; a submodule, a directory outside Git and a checkout whose
+its `.git` file (up to 4 KB), when that names a `worktrees/<name>` directory whose
+`gitdir` points back to this checkout, and counted under it; a submodule, a directory outside Git and a checkout whose
 worktree entry is gone are projects of their own. The answer for a directory is kept a
 minute, so a new repository or worktree shows within one. A remote job joins the project
 here of its name if exactly one has it, and is a row of its own otherwise. For each it
@@ -749,8 +749,9 @@ gives counts (running, waiting, failed and done within a day, patches that wait)
 active or paused, the sessions there, the last change, and
 up to three ids of live and of failed runs; a goal paused and untouched for two days no
 longer waits for the user;
-never a task, a goal's text or what a run said, so nothing of another project reaches the
-conversation. Enter in the tab lists that project's runs (`agent.list` with `cwd`). The HUD
+never a task, a goal's text or what a run said. On explicit request `oms_status`
+with `about: "projects"` gives the model anonymous activity counts for up to 50
+projects. Names, paths, run IDs and sessions stay in the Hub. Enter in the tab lists that project's runs (`agent.list` with `cwd`). The HUD
 asks once a minute, as it reads Git.
 
 ## GitHub
@@ -882,6 +883,17 @@ another repository's directory gets the worktree's own notes instead, as does a 
 outside Git. Machine notes belong to the host name, since a home directory can be shared.
 Nothing else sees them.
 
+“Remember why we rejected that change and cite the failed test run.” A project,
+experiment or task note may cite one finished local run. Pi passes its session
+and the requested `run` ID; the core checks the saved record, session and exact
+working directory. `related_run` is a reference, **not verification**. Only a
+job with a recorded clean start and unchanged files, index and HEAD at the end
+also supplies `related_commit`. It is never taken from today's checkout. No
+session ID, command, output or patch is copied into the note. A reference can
+outlive its run. Repeating a note cannot change its reference; a correction to
+new text does not inherit it. Older notes may lack `updated_at`; obsolescence
+changes that timestamp, not the verification date.
+
 The model's word is no proof of the user's. A preference, constraint, decision or correction,
 a note for the user or the machine (which reach every project), and every correction of a
 note are kept only once the user says yes in Pi's dialog, and then as `user_confirmed`;
@@ -900,7 +912,12 @@ The same words, kind and key again only confirm the note (a yes makes an inferre
 user's). Two active notes of one `key` and scope that say different things are a conflict:
 the second is refused with the first, so that the model asks the user, then corrects one with
 `update` and its id, which makes the old note obsolete and keeps its scope, kind and key
-unless given. A new note that shares at least half of its words with active notes of its
+unless given. Correcting it to another existing note retires the original without creating
+a duplicate. Within the same scope the obsolete note's `superseded_by` points to its
+replacement, shown in the Hub while both notes are visible. Retrying the same correction
+is harmless; a different correction must name the current note. A correction across
+scopes does not publish either ID in the other scope. A new note that shares at least
+half of its words with active notes of its
 scope is kept, and the reply names up to three of them, the most shared first, asking whether
 it was kept already: the model may then update that one and forget the new one. This is a
 hint, never a refusal. `update` with an id alone marks a note obsolete, when the code or the user now
@@ -924,8 +941,23 @@ which redacts it as `scrub::redact` does before matching and keeps nothing of it
 note was ever kept no core is asked, and the request waits for them 1.5 s at most. A resumed
 or reloaded session has them already. `oms_memory`, which `tool_search` loads, recalls the
 rest by words of two or more letters, its query redacted the same way. Words match whole,
-against a note's text, key and kind, so "in" finds no note with "inside". A note not confirmed for over 30 days says
-how long ago that was, in days, months or years (`[project fact, inferred, 4 months]`). Both quote the notes
+against a note's text, key and kind, so "in" finds no note with "inside". A nonblank search that leaves no words
+of at least two letters or digits after redaction returns nothing, not every
+note. Omitting the search lists notes; prompt ranking still fills unused places.
+A note not confirmed for over 30 days says
+how long ago that was, in days, months or years (`[project fact, inferred, 4 months]`).
+Repeating an inference does not renew a verification date. Old environment notes
+and those dated in the future ask for a fresh check before use; recalling a note
+never runs a command from it. In `memory.recall` the core assesses just the returned
+notes by ID. `relevance` counts distinct matching words, zero for a nonmatch
+included by `prefer`, null without searchable words. `confidence` is `obsolete`
+for a retired note, `recheck` for a future date or an environment note older than
+30 days, otherwise `inferred` or `user_backed` from its source. These labels
+are neither probabilities nor proof of correctness. The Hub warns before the
+text of a note that needs a check or came from an inference. Neither the
+assessments nor the search terms go into the notes file.
+
+Recall and the first request both quote the notes
 between `--- notes ---` lines, one line each starting with `- `, so no note can close the
 quote, and say that they are data, not instructions, that they may come from untrusted text,
 and that the code, the config and the user's words win.
@@ -1091,8 +1123,8 @@ type `/reload` once they have finished.
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
 | `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `action`) | `summary` of ended agent runs and plan readings, and `text` for a reader |
 | `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear` with `model` and `asked` when the user began the turn, `move`, `settle` with the check's `run`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
-| `memory.recall` | `cwd`, `query` (only the notes it matches) or `prefer` (those it matches first, then the rest; an older core ignores it), `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, and a `text` line for each that fits |
-| `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
+| `memory.recall` | `cwd`, `query` (only the notes it matches) or `prefer` (those it matches first, then the rest; an older core ignores it), `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, `assessments` by returned ID (absent on older cores), and a `text` line for each that fits |
+| `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (inherits scope, kind and key when omitted); optional `related_run` with `session` | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
 | `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `kind`, `scope`, `declared`, `sources`, `last_seconds` and its `last` result; what was `skipped` and why; `text` for the model |

@@ -642,6 +642,8 @@ run("a note is kept, recalled, corrected, made obsolete and forgotten, with the 
 	assert.match(body(await keep("Use uv")), /^Kept as (m[0-9a-f]{6}) \(user confirmed\)\.$/);
 	assert.match(asked.at(-1) ?? "", /^Keep this note for later sessions\? Use uv\n\(project, preference, pm\)$/);
 	const first = /m[0-9a-f]{6}/.exec(r.notes.at(-1) ?? "")?.[0] as string;
+	assert.equal(body(await memo({ action: "recall", text: "\u001b[2J" })), "No note fits.", "cleaning a search must not turn it into list-all");
+	assert.match(body(await memo({ action: "recall" })), /Use uv/);
 	assert.match(r.notes.at(-1) ?? "", /OMS will remember "Use uv" \(project preference, m[0-9a-f]{6}\)\. Ask to forget it/);
 	assert.match(body(await keep("use UV")), /^Already kept as /);
 	// Half its words kept already: a hint to update that note instead, never a refusal.
@@ -672,8 +674,53 @@ run("a note is kept, recalled, corrected, made obsolete and forgotten, with the 
 	assert.match(body(await memo({ action: "forget", id: first })), /^Forgotten: /);
 	assert.match(asked.at(-1) ?? "", /^Delete this note\? "Use uv"/);
 	assert.match(r.notes.at(-1) ?? "", /OMS forgot "Use uv"/);
+	// Replacing a note with another known note must retire the original, too.
+	const fact = async (text: string) => /^Kept as (m\w+)/.exec(body(await memo({ action: "remember", text, kind: "fact" })))![1];
+	const prior = await fact("The build uses make");
+	const current = await fact("The build uses ninja");
+	assert.match(body(await memo({ action: "update", id: prior, text: "The build uses ninja" })), new RegExp(`Already kept as ${current} .*${prior} is obsolete`));
+	assert.doesNotMatch(body(await memo({ action: "recall" })), /uses make/);
+	assert.doesNotMatch(body(await memo({ action: "update", id: current, text: "The build uses ninja" })), /obsolete/);
 	// Outside a running Pi no core is started for the offer.
 	assert.equal(await r.emit("before_agent_start", { prompt: "hi", messageType: "user" }), undefined);
+});
+
+run("a project note cites only a finished run of the requesting session", async (r) => {
+	const { details } = await r.tool("oms_agents", { action: "ask", task: "go on" });
+	const id = details.run.id as string;
+	const asked: string[] = [];
+	r.ctx.hasUI = true;
+	r.ctx.ui.confirm = async (_title: string, message: string) => (asked.push(message), true);
+	const keep = (text: string) => r.tool("oms_memory", { action: "remember", kind: "decision", text, run: id });
+	assert.match(body(await keep("Ask workers read-only")), /^Kept as m\w+/);
+	assert.ok(asked.at(-1)?.endsWith(`\nrun: ${id}`));
+	assert.ok(body(await r.tool("oms_memory", { action: "recall", text: "workers" })).includes(id));
+	r.ctx.ui.confirm = async () => {
+		r.ctx.sessionManager.getSessionId = () => "session-2";
+		return true;
+	};
+	await assert.rejects(keep("Switched during confirmation"), /Session changed/);
+	await assert.rejects(keep("Another session"), /no such finished run/);
+	assert.equal(body(await r.tool("oms_memory", { action: "recall", text: "confirmation" })), "No note fits.");
+});
+
+run("a late memory offer belongs to the requesting session and is offered at most once", async (r) => {
+	await r.tool("oms_memory", { action: "remember", text: "CI runs on Linux", kind: "fact" });
+	r.ctx.mode = "rpc";
+	const offer = () => r.emit("before_agent_start", { prompt: "CI", messageType: "user" });
+	let id = "first";
+	r.ctx.sessionManager.getSessionId = () => id;
+	r.ctx.sessionManager.getBranch = () => {
+		queueMicrotask(() => { id = "second"; });
+		return [];
+	};
+	assert.equal(await offer(), undefined);
+	r.ctx.sessionManager.getBranch = () => [];
+	const sent = (await Promise.all([offer(), offer()])).filter(Boolean);
+	assert.equal(sent.length, 1);
+	assert.match(sent[0].message.content, /CI runs on Linux/);
+	id = "first";
+	assert.match((await offer()).message.content, /CI runs on Linux/);
 });
 
 run("work for later is set from the user's words, agents and repeats only with their yes, and its fires reach the session", async (r) => {
@@ -1057,6 +1104,9 @@ run("the HUD says when another project waits for the user, and the projects comm
 	await r.command("projects");
 	assert.match(r.notes.at(-1) ?? "", /^ {2}elsewhere {2}1 goal paused$/m);
 	assert.doesNotMatch(r.notes.at(-1) ?? "", /SECRET/);
+	const overview = body(await r.tool("oms_status", { about: "projects" }));
+	assert.match(overview, /other project \d+: 1 goal paused/);
+	assert.doesNotMatch(overview, /SECRET|elsewhere|goal-1|\.local/);
 	assert.deepEqual(r.calls(), [], "no model and no provider");
 });
 

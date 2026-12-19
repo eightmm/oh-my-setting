@@ -256,20 +256,36 @@ test("limits and models are fetched once, on demand", async () => {
 });
 
 test("the memory tab lists the notes, marks one obsolete and deletes one only after y", async () => {
-	const note = (id: string, content: string, status = "active") => ({
-		id, scope: "project", kind: "successful_procedure", key: null, content, source: "explicit_user_instruction", status,
+	const note = (id: string, content: string, status = "active", kind = "successful_procedure") => ({
+		id, scope: "project", kind, key: null, content, source: "explicit_user_instruction", status,
 		created_at: 1, last_verified: 1, project: "/w/.git", machine: null, replaces: null,
 	});
-	const h = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "projects.overview": { projects: [] }, "memory.recall": { entries: [note("m1", "Use uv\u001b[2J"), note("m2", "Old way", "obsolete")], text: "" }, "memory.forget": {} });
+	const entries = [note("m1", "Use uv\u001b[2J"), { ...note("m2", "Old way", "obsolete"), superseded_by: "m1" }, { ...note("m3", "Older", "obsolete"), superseded_by: "missing" }];
+	const replies: Record<string, unknown> = { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "projects.overview": { projects: [] }, "memory.recall": { entries, text: "" }, "memory.forget": {} };
+	const h = open([], replies);
+	// An older core sends no assessments: the list stands as it was.
 	await h.press(TAB as string, TAB as string, TAB as string, TAB as string);
-	assert.match(h.text(), /› m1 \[project successful procedure\] Use uv\n {3}m2 [^\n]*Old way \(obsolete\)[^]*o obsolete · x delete/);
-	assert.doesNotMatch(h.text(), /\u001b/);
+	assert.match(h.text(), /› m1 \[project successful procedure\] Use uv\n {3}m2 [^\n]*Old way \(obsolete, see m1\)[^]*Older \(obsolete\)[^]*o obsolete · x delete/);
+	assert.doesNotMatch(h.text(), /\u001b|missing/);
 	await h.press("o", DOWN as string, "x");
 	assert.match(h.text(), /Delete note m2\? y delete/);
 	await h.press("n", "x", "y");
 	const forgets = h.calls.filter(([m]) => m === "memory.forget").map(([, p]) => p);
 	assert.deepEqual(forgets, [{ cwd: "/w", id: "m1" }, { cwd: "/w", id: "m2", delete: true }]);
 	assert.deepEqual(h.calls.find(([m]) => m === "memory.recall")?.[1], { cwd: "/w", obsolete: true });
+	// A core that assesses: its doubt warns before the words, in our fixed text and never its numbers.
+	entries.push(
+		note("m4", "Python 3.11 is here", "active", "environment"),
+		{ ...note("m5", "Build uses make", "active", "fact"), source: "inferred" },
+		note("m6", "Ship on Friday", "active", "decision"),
+	);
+	replies["memory.recall"] = { entries, text: "", assessments: { m4: { confidence: "recheck", relevance: 2 }, m5: { confidence: "inferred", relevance: null }, m6: { confidence: "user_backed", relevance: 1 } } };
+	await h.hub.load();
+	const shown = h.text();
+	assert.match(shown, / m4 \[project environment\] needs recheck Python 3\.11 is here/);
+	assert.match(shown, / m5 \[project fact\] inferred Build uses make/);
+	assert.match(shown, / m6 \[project decision\] Ship on Friday/);
+	assert.doesNotMatch(shown, /relevance|user_backed/);
 	h.hub.dispose();
 });
 

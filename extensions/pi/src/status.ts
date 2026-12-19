@@ -358,12 +358,12 @@ async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Pr
 }
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
-	const abouts = ["work", "recap", "checks", "models", "all_models", "usage", "context"] as const;
+	const abouts = ["work", "projects", "recap", "checks", "models", "all_models", "usage", "context"] as const;
 	const status = defineTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Read only: Git, CI, PR, agents, jobs, other computers, plan limits, paid approvals, context use. " +
+			"Git, CI, PR, agents, jobs, machines, limits, approvals. projects: anonymous progress. " +
 			"recap: where work stands after resume, handoff or compaction. checks: tests project files name, not run, with last results. " +
 			"models: providers, efforts. usage: weekly runs and limits. context: token use. revoke_paid: revoke if asked.",
 		promptGuidelines: [
@@ -378,6 +378,13 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 				const gone = host.paid.revoke();
 				const text = gone.length ? host.paid.withdrawn(gone) : "No paid account was approved.";
 				return { content: [{ type: "text", text }], details: { about: "paid" } };
+			}
+			if (about === "projects") {
+				// Names, paths, IDs and session details stay in the user's Hub.
+				const { projects } = await host.core.call("projects.overview", { cwd: ctx.cwd });
+				const lines = projects.slice(0, 50).map((p, i) => `${p.current ? "here" : `other project ${i + 1}`}: ${p.summary}`);
+				if (projects.length > lines.length) lines.push(`+${projects.length - lines.length} more`);
+				return { content: [{ type: "text", text: lines.join("\n") || "No project activity this week." }], details: { about } };
 			}
 			const text =
 				about === "context"

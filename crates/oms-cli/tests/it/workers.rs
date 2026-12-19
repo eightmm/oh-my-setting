@@ -50,11 +50,34 @@ fn every_method_and_notification_keeps_its_contract() {
     let note = c.call("memory.save", note).unwrap();
     assert_eq!(keys(&note), names(&contract["methods"]["memory.save"]));
     assert_eq!(keys(&note["entry"]), names(&contract["memory"]));
+    // Match strength is specific to this request, never copied into a saved note.
+    let id = note["entry"]["id"].as_str().unwrap();
+    for (extra, relevance) in [
+        (json!({}), Value::Null),
+        (json!({"query":"fact FACT"}), json!(1)),
+        (json!({"prefer":"other"}), json!(0)),
+    ] {
+        let mut params = extra;
+        params["cwd"] = json!(cwd);
+        let found = c.call("memory.recall", params).unwrap();
+        assert_eq!(found["entries"][0], note["entry"]);
+        assert_eq!(
+            found["assessments"][id],
+            json!({"confidence":"inferred", "relevance":relevance})
+        );
+    }
+    let none = c
+        .call("memory.recall", json!({"cwd":cwd,"limit":0}))
+        .unwrap();
+    assert_eq!(none["assessments"], json!({}));
     // A worktree of the repository sees the note; another directory does not.
     rig.git(&["worktree", "add", "-q", "../wt"]);
     let seen = |c: &mut Client, dir: &std::path::Path| {
         let found = c.call("memory.recall", json!({"cwd": dir.display().to_string()}));
-        found.unwrap()["entries"].as_array().unwrap().len()
+        let found = found.unwrap();
+        let count = found["entries"].as_array().unwrap().len();
+        assert_eq!(found["assessments"].as_object().unwrap().len(), count);
+        count
     };
     assert_eq!(
         (seen(&mut c, &rig.home.join("wt")), seen(&mut c, &rig.home)),

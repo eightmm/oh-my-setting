@@ -7,6 +7,7 @@ import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
+import { within } from "./jobs.ts";
 import { KINDS, type Note, SCOPES } from "./protocol.ts";
 
 const ACTIONS = ["remember", "recall", "forget", "update"] as const;
@@ -42,7 +43,7 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 			"(an instruction for this task alone is no note); the user corrected you the same way twice: propose keeping it. OMS asks the user " +
 			"before a correction, a preference, constraint or decision, or a note beyond this project. recall (text: words) before asking again. " +
 			"update id with text corrects it; update id alone marks it obsolete, when code or user now say otherwise (they win). forget deletes, once the user agrees. " +
-			"key: topic, e.g. package-manager. Credentials are refused, as far as OMS can tell.",
+			"key: topic, e.g. package-manager. run: cite a finished run of this session and directory in a project note, not proof. Credentials are refused, as far as OMS can tell.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof ACTIONS)[number]>({ type: "string", enum: ACTIONS }),
 			text: Type.Optional(Type.String()),
@@ -50,11 +51,16 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 			scope: one(SCOPES),
 			kind: one(KINDS),
 			key: Type.Optional(Type.String()),
+			run: Type.Optional(Type.String()),
 		}),
-		async execute(_id, { action, text: raw, id, scope: given, kind, key }, signal, _onUpdate, ctx) {
+		async execute(_id, { action, text: raw, id, scope: given, kind, key, run }, signal, _onUpdate, ctx) {
 			const words = raw === undefined ? undefined : format.clean(raw).trim();
 			const { cwd } = ctx;
+			if (run !== undefined && (!words || (action !== "remember" && action !== "update") || !run || /\s/.test(run) || format.clean(run) !== run)) {
+				throw new Error("Cite a run id only with remember or update and text.");
+			}
 			if (action === "recall") {
+				if (raw?.trim() && !words) return text("No note fits.");
 				const { text: notes } = await core.call("memory.recall", { cwd, ...(words ? { query: words } : {}), limit: 30 });
 				return text(notes ? quoted(FRAME, notes) : "No note fits.");
 			}
@@ -73,6 +79,7 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 			if (action === "remember" || (action === "update" && words)) {
 				if (!words || (action === "remember" && !id && !kind)) throw new Error("remember needs text and kind.");
 				if (words.length > 500) throw new Error("a note has 1 to 500 characters; keep longer text in a file of the project");
+				const citation = run ? { related_run: run, session: ctx.sessionManager.getSessionId() } : undefined;
 				const old = id ? await find(id) : undefined;
 				const scope = given ?? old?.scope ?? "project";
 				const sort = kind ?? old?.kind;
@@ -80,13 +87,18 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 				// beyond this project, and every correction is kept as theirs once they agree here.
 				const ask = !!old || scope === "user" || scope === "machine" || RULES.has(sort ?? "");
 				const topic = key ?? old?.key;
-				const what = `${words}\n(${[scope, sort?.replace("_", " "), topic].filter(Boolean).join(", ")})${old ? `\ninstead of ${said(old)}` : ""}`;
+				const what = `${words}\n(${[scope, sort?.replace("_", " "), topic].filter(Boolean).join(", ")})${old ? `\ninstead of ${said(old)}` : ""}${run ? `\nrun: ${run}` : ""}`;
 				if (ask && !(await yes("Keep this note for later sessions?", what))) return text("The user said no; nothing was saved.");
+				if (citation && citation.session !== ctx.sessionManager.getSessionId()) throw new Error("Session changed; no note saved.");
 				const source = ask ? "user_confirmed" : "inferred";
 				const keep = { ...(given ? { scope: given } : old ? {} : { scope }), ...(kind ? { kind } : {}), ...(key ? { key } : {}) };
-				const { entry, known, similar = [] } = await core.call("memory.save", { cwd, ...keep, source, content: words, ...(id ? { replace: id } : {}) });
+				const { entry, known, similar = [] } = await core.call("memory.save", { cwd, ...keep, ...citation, source, content: words, ...(id ? { replace: id } : {}) });
 				if (!known) ctx.ui.notify(`OMS will remember ${said(entry)}. Ask to forget it, or remove it under memory in /oms.`, "info");
-				if (known) return text(`Already kept as ${entry.id} (${entry.source.replace("_", " ")}).`);
+				if (known) {
+					// Older cores return the duplicate without retiring the original.
+					const change = id && id === entry.replaces ? `; ${id} is obsolete` : "";
+					return text(`Already kept as ${entry.id} (${entry.source.replace("_", " ")})${change}.`);
+				}
 				// Only a hint: whether two notes say the same is the model's to judge.
 				const like = similar.length ? ` Already kept as ${similar.map(said).join(", ")}? Then update that one and forget ${entry.id}.` : "";
 				return text(`Kept as ${entry.id} (${source.replace("_", " ")})${id ? `; ${id} is obsolete` : ""}.${like}`);
@@ -111,6 +123,10 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 	// The prompt goes only to the local core, which redacts it, matches it and keeps nothing of it.
 	const offered = new Set<string>();
 	const tries = new Map<string, number>();
+	let generation = 0;
+	const invalidate = () => { generation++; };
+	pi.on("session_tree", invalidate);
+	pi.on("session_shutdown", invalidate);
 	pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
 		// Only where a core may be started, and not for a turn of OMS's own messages.
 		if (event.messageType === "custom" || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return;
@@ -120,15 +136,12 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">) {
 		if (ctx.sessionManager.getBranch().some((e) => e.type === "custom_message" && e.customType === OFFER)) return;
 		if (!kept()) return void offered.add(session);
 		// A core that is slow to start costs this offer, never the turn.
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const late = new Promise<undefined>((done) => {
-			timer = setTimeout(() => done(undefined), WAIT);
-		});
+		const mine = generation;
 		// Its start is enough to match: a pasted file would only slow the core. A cut surrogate pair would fail as JSON.
 		const prefer = ("prompt" in event ? event.prompt : "").slice(0, 2000).replace(/[\uD800-\uDBFF]$/, "");
 		const recall = core.call("memory.recall", { cwd: ctx.cwd, prefer, limit: 20 });
-		const found = await Promise.race([recall.catch(() => null), late]);
-		clearTimeout(timer);
+		const found = await within(WAIT, recall.catch(() => null));
+		if (mine !== generation || session !== ctx.sessionManager.getSessionId() || offered.has(session)) return;
 		// A core that was too slow gets two more chances with the next requests.
 		const tried = (tries.get(session) ?? 0) + 1;
 		tries.set(session, tried);

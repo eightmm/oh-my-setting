@@ -78,7 +78,14 @@ export interface Note {
 	project: string | null;
 	machine: string | null;
 	replaces: string | null;
+	superseded_by?: string;
+	updated_at?: number;
+	related_run?: string;
+	related_commit?: string;
 }
+
+/** What the core makes of a note now, by note id in a `memory.recall`; absent from a core built before it was added. */
+export type NoteAssessment = { confidence: "user_backed" | "inferred" | "recheck" | "obsolete"; relevance: number | null };
 
 export const SCHEDULE_STATES = ["active", "paused", "done", "cancelled", "expired", "failed"] as const;
 export const SCHEDULE_OUTCOMES = ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"] as const;
@@ -690,14 +697,14 @@ export interface Methods {
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
-	/** The notes seen from `cwd`, closest first: only those `query` matches, or those `prefer` matches first. `text` has a line for each that fits. */
-	"memory.recall": [{ cwd: string; query?: string; prefer?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
+	/** The notes seen from `cwd`, closest first: only those `query` matches, or those `prefer` matches first. `text` has a line for each that fits; `assessments` says what the core makes of each, by id. */
+	"memory.recall": [{ cwd: string; query?: string; prefer?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string; assessments?: Record<string, NoteAssessment> }];
 	/**
 	 * `known`: the same note was kept already. `similar`: up to three that share half its words, never a refusal; absent from older cores.
 	 * A new note needs scope, kind and source; a correction (`replace`) keeps those it omits.
 	 */
 	"memory.save": [
-		{ cwd: string; scope?: Note["scope"]; kind?: Note["kind"]; content: string; source?: Note["source"]; key?: string; replace?: string },
+		{ cwd: string; scope?: Note["scope"]; kind?: Note["kind"]; content: string; source?: Note["source"]; key?: string; replace?: string; related_run?: string; session?: string },
 		{ entry: Note; known: boolean; similar?: Note[] },
 	];
 	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];

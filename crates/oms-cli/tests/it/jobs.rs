@@ -105,8 +105,14 @@ fn a_job_can_record_the_git_tree_at_both_ends() {
     let original_objects = rig.git(&["count-objects"]);
     let ordinary = finish(&mut c, &rig, "true", json!({}));
     assert!(ordinary.get("workspace_observation").is_none());
-    let check =
-        |c: &mut Client, command| finish(c, &rig, command, json!({"record_workspace": true}));
+    let check = |c: &mut Client, command| {
+        finish(
+            c,
+            &rig,
+            command,
+            json!({"record_workspace": true, "session": "here"}),
+        )
+    };
     let same_run = check(&mut c, "true");
     let compare = |c: &mut Client, run: &Value| {
         c.call(
@@ -145,6 +151,70 @@ fn a_job_can_record_the_git_tree_at_both_ends() {
     assert_eq!(failed["exit_code"], 3);
     assert!(failed["workspace_observation"]["before"]["tree"].is_string());
     assert_eq!(rig.git(&["count-objects"]), original_objects);
+
+    // A note may cite a finished run, not claim today's HEAD as its evidence.
+    rig.git(&[
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "move HEAD after the observation",
+    ]);
+    let active = start(&mut c, &rig, "sleep 30", json!({"session":"here"})).unwrap();
+    let note = json!({"cwd":rig.repo, "session":"here", "scope":"experiment", "kind":"fact",
+        "content":"The baseline used ten samples", "source":"inferred", "related_run":same_run["id"]});
+    for (field, value) in [
+        ("session", json!("other")),
+        ("session", json!("")),
+        ("cwd", json!(rig.home)),
+        ("related_run", json!("r0000000000000000")),
+        ("related_run", active["id"].clone()),
+        ("related_commit", same["before"]["head"].clone()),
+        ("scope", json!("user")),
+        ("scope", json!("machine")),
+    ] {
+        let mut bad = note.clone();
+        bad["source"] = json!("user_confirmed");
+        bad[field] = value;
+        assert!(c.call("memory.save", bad).is_err(), "{field}");
+    }
+    c.call("agent.cancel", json!({"id":active["id"]})).unwrap();
+    assert_eq!(
+        c.wait(active["id"].as_str().unwrap())["status"],
+        "cancelled"
+    );
+    let keep = c.call("memory.save", note.clone()).unwrap();
+    let entry = &keep["entry"];
+    assert_eq!(entry["related_run"], same_run["id"]);
+    assert!(entry["related_commit"].is_string());
+    assert_eq!(entry["related_commit"], same["before"]["head"]);
+    assert_eq!(entry["updated_at"], entry["created_at"]);
+    assert_eq!(entry["source"], "inferred");
+    assert!(entry.get("session").is_none());
+    drop(c);
+    let mut c = rig.serve();
+    let again = c.call("memory.save", note.clone()).unwrap();
+    assert_eq!(again["known"], true);
+    assert_eq!(&again["entry"], entry);
+    let mut citation = note;
+    for run in [&changed_run, &failed, &active] {
+        citation["related_run"] = run["id"].clone();
+        assert!(
+            c.call("memory.save", citation.clone()).is_err(),
+            "no silent rebinding"
+        );
+        citation["content"] = json!(format!("Result number {}", run["exit_code"]));
+        let saved = c.call("memory.save", citation.clone()).unwrap();
+        assert_eq!(saved["entry"]["related_run"], run["id"]);
+        assert!(saved["entry"].get("related_commit").is_none());
+    }
+    let recalled = c.call("memory.recall", json!({"cwd":rig.repo})).unwrap();
+    assert_eq!(recalled["entries"].as_array().unwrap().len(), 4);
+    assert!(
+        recalled["text"]
+            .as_str()
+            .unwrap()
+            .contains(same_run["id"].as_str().unwrap())
+    );
 }
 
 #[test]

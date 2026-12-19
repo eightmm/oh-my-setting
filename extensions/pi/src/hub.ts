@@ -6,7 +6,7 @@ import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { type Core, findCore } from "./core.ts";
 import * as format from "./format.ts";
-import { isLive, type Note, type Patch, type Project, type Run, type Schedule, type TerminalSession } from "./protocol.ts";
+import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession } from "./protocol.ts";
 import { Diff, detail } from "./review.ts";
 import { fireLine, line } from "./schedule.ts";
 import { ICONS } from "./view.ts";
@@ -77,6 +77,8 @@ export class Hub implements Component {
 	/** Notes kept for this project, this machine and the user, obsolete ones too. */
 	private notes: Note[] = [];
 	private note = 0;
+	/** What the core makes of each note, by id; absent from an older core. */
+	private assessments: Record<string, NoteAssessment> = {};
 	/** The note the next key deletes or keeps. */
 	private deleting: Note | undefined;
 	/** Every schedule that has not ended, or has news for a session. */
@@ -135,7 +137,9 @@ export class Hub implements Component {
 				this.plan = Math.min(this.plan, Math.max(0, this.plans.length - 1));
 				this.message = 'Nothing is scheduled. Ask the agent, such as "check CI every morning".';
 			} else if (this.tab === "memory") {
-				({ entries: this.notes } = await this.host.core.call("memory.recall", { cwd: this.host.cwd, obsolete: true }));
+				const { entries, assessments } = await this.host.core.call("memory.recall", { cwd: this.host.cwd, obsolete: true });
+				this.notes = entries;
+				this.assessments = assessments ?? {};
 				this.note = Math.min(this.note, Math.max(0, this.notes.length - 1));
 				this.message = "No notes. Ask the agent to remember something for later sessions.";
 			} else if (!this.pages[this.tab]) {
@@ -560,8 +564,12 @@ export class Hub implements Component {
 		return this.notes.slice(start, start + size).map((n, i) => {
 			const mark = start + i === this.note ? theme.fg("accent", "›") : " ";
 			const where = `${n.scope} ${n.kind.replace("_", " ")}${n.key ? ` · ${format.clean(n.key)}` : ""}`;
-			const line = ` ${mark} ${n.id} ${theme.fg("muted", `[${where}]`)} ${format.clean(n.content).replace(/\n/g, " ")}`;
-			return n.status === "obsolete" ? theme.fg("dim", `${line} (obsolete)`) : line;
+			const confidence = this.assessments[n.id]?.confidence;
+			const doubt = confidence === "recheck" ? "needs recheck" : confidence === "inferred" ? "inferred" : "";
+			const line = ` ${mark} ${n.id} ${theme.fg("muted", `[${where}]`)}${doubt ? ` ${theme.fg("warning", doubt)}` : ""} ${format.clean(n.content).replace(/\n/g, " ")}`;
+			if (n.status !== "obsolete") return line;
+			const next = n.superseded_by && this.notes.find((entry) => entry.id === n.superseded_by);
+			return theme.fg("dim", `${line} (obsolete${next ? `, see ${format.clean(next.id)}` : ""})`);
 		});
 	}
 
