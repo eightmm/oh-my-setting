@@ -782,15 +782,19 @@ impl Server {
             "history.undo" => json!(manager.revert(&parse(params)?).await?),
             "goal.get" => {
                 let p: GoalGet = parse(params)?;
-                let manager = Arc::clone(manager);
-                blocking(move || {
-                    let goal = goal::get(&manager, &p.session)?;
+                let core = Arc::clone(manager);
+                let (mut goal, elsewhere) = blocking(move || {
+                    let goal = goal::get(&core, &p.session)?;
                     let elsewhere = p
                         .cwd
-                        .is_some_and(|cwd| goal::elsewhere(&manager, &p.session, &cwd));
-                    Ok(json!({"goal": goal, "elsewhere": elsewhere}))
+                        .is_some_and(|cwd| goal::elsewhere(&core, &p.session, &cwd));
+                    Ok((goal, elsewhere))
                 })
-                .await?
+                .await?;
+                if let Some(g) = &mut goal {
+                    goal::refresh(manager, g).await;
+                }
+                json!({"goal": goal, "elsewhere": elsewhere})
             }
             "goal.update" => {
                 let (goal, next) = goal::update(manager, parse(params)?).await?;

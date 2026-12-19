@@ -2,7 +2,7 @@
 //! the caller's current files; its result is a patch the caller may apply.
 use crate::{
     process::{self, Spec},
-    types::{Failure, FailureKind, Result},
+    types::{Failure, FailureKind, Result, WorkspacePoint},
 };
 use serde::Serialize;
 use std::{
@@ -46,6 +46,106 @@ pub(crate) const PATCH: [&str; 7] = [
     "--dst-prefix=b/",
     "-U3",
 ];
+
+impl WorkspacePoint {
+    pub(crate) fn changed(&self, other: &Self) -> bool {
+        self.tree != other.tree || self.head != other.head || self.index != other.index
+    }
+}
+
+/// No repository: the directory itself is the scope. No ignore rules to
+/// guess. Don't follow links or silently take a small subset of a large tree.
+pub(crate) async fn directory_point(cwd: &Path) -> Option<WorkspacePoint> {
+    let root = cwd.to_owned();
+    let (names, modes, count) = tokio::task::spawn_blocking(move || {
+        // A failed Git read is not permission to narrow a checkout to cwd.
+        // An empty directory called .git in a shared parent isn't a repository.
+        if root.ancestors().any(|d| {
+            let git = d.join(".git");
+            git.is_file()
+                || ["HEAD", "objects"]
+                    .iter()
+                    .any(|p| git.join(p).try_exists().unwrap_or(true))
+        }) {
+            return None;
+        }
+        let mut dirs = vec![root.clone()];
+        let mut files = Vec::new();
+        let mut total = 0;
+        let mut budget = 10_000_usize;
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).ok()? {
+                budget = budget.checked_sub(1)?;
+                let entry = entry.ok()?;
+                let meta = entry.metadata().ok()?;
+                if entry.file_name() == ".git" {
+                    return None;
+                }
+                let path = entry.path();
+                let name = path.strip_prefix(&root).ok()?.to_str()?;
+                if name.contains(['\n', '\r']) {
+                    return None;
+                }
+                if meta.is_dir() {
+                    files.push((format!("{name}/"), meta.mode() & 0o111));
+                    dirs.push(path);
+                    continue;
+                }
+                if !meta.is_file() || meta.len() > MAX_FILE {
+                    return None;
+                }
+                total += meta.len();
+                if total > MAX_UNTRACKED {
+                    return None;
+                }
+                files.push((name.to_owned(), meta.mode() & 0o111));
+            }
+        }
+        files.sort_unstable();
+        let mut names = String::new();
+        let mut modes = String::new();
+        let mut count = 0;
+        for (name, mode) in files {
+            if !name.ends_with('/') {
+                // A leading quote has special meaning to --stdin-paths.
+                names.push_str("./");
+                names.push_str(&name);
+                names.push('\n');
+                count += 1;
+            }
+            modes.push_str(&format!("{mode}:{name}\n"));
+        }
+        Some((names, modes, count))
+    })
+    .await
+    .ok()??;
+    let hashes = git_with(
+        cwd,
+        &["hash-object", "--no-filters", "--stdin-paths"],
+        &[],
+        names.into_bytes(),
+    )
+    .await
+    .ok()?;
+    if hashes.lines().count() != count {
+        return None;
+    }
+    let tree = git_with(
+        cwd,
+        &["hash-object", "--stdin"],
+        &[],
+        (modes + "\0" + &hashes).into_bytes(),
+    )
+    .await
+    .ok()?;
+    Some(WorkspacePoint {
+        tree: tree.trim().into(),
+        index: Some("directory".into()),
+        head: None,
+        omitted: 0,
+        clean: false,
+    })
+}
 
 /// For lists and diffs that are only read.
 pub(crate) const PLAIN_NAMES: [&str; 2] = ["-c", "core.quotePath=false"];
@@ -309,6 +409,9 @@ pub struct Changes {
     /// and the files Git was told not to look at.
     #[serde(skip)]
     pub left_out: Vec<String>,
+    /// A skipped or hidden input, as opposed to an ignored build product.
+    #[serde(skip)]
+    pub incomplete: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -471,9 +574,21 @@ async fn changes_with(
     }
     let look = async {
         let (now, mut left_out) = snapshot_in(&root, index, &env).await?;
+        let mut incomplete = !left_out.is_empty();
         if since.is_none() {
-            let args = ["status", "--porcelain", "--ignored=matching", "-uall"];
+            let args = [
+                "status",
+                "--porcelain",
+                "--ignore-submodules=none",
+                "--ignored=matching",
+                "-uall",
+            ];
             let all = git(&root, &args, &env).await?;
+            // Against the private, just-staged index, unstaged changes are
+            // inputs absent from the tree (e.g. a dirty nested worktree).
+            incomplete |= all
+                .lines()
+                .any(|line| !line.starts_with("!! ") && line.as_bytes().get(1) != Some(&b' '));
             left_out.extend(
                 all.lines()
                     .filter_map(|l| Some(l.strip_prefix("!! ")?.into())),
@@ -482,13 +597,15 @@ async fn changes_with(
             let marked = all.lines().filter(|l| !l.starts_with("H "));
             let marked = marked.filter_map(|l| Some(l.split_once(' ')?.1));
             let file = |name: &&str| found(&root, &unquote(name)).is_some_and(|m| !m.is_dir());
+            let ignored = left_out.len();
             left_out.extend(marked.filter(file).map(Into::into));
+            incomplete |= left_out.len() != ignored;
         }
-        Ok::<_, Failure>((now, left_out))
+        Ok::<_, Failure>((now, left_out, incomplete))
     }
     .await;
     let _ = std::fs::remove_file(index);
-    let (now, left_out) = look?;
+    let (now, left_out, incomplete) = look?;
     let files = match since {
         Some(since) => differ(&root, &tree(&root, since).await?, &now).await?,
         None => Vec::new(),
@@ -497,6 +614,7 @@ async fn changes_with(
         tree: Some(now),
         files,
         left_out,
+        incomplete,
     })
 }
 

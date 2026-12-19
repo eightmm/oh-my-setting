@@ -11,10 +11,13 @@ use crate::{
     provider::{self, ModelInfo},
     runs::{Manager, PARK_LIMIT},
     scrub,
-    types::{Action, Failure, Instruction, Result, RunRecord, RunStatus},
+    types::{
+        Action, Failure, Instruction, JobRequest, Result, RunRecord, RunStatus,
+        WorkspaceObservation, WorkspacePoint,
+    },
 };
 use serde::{Deserialize, Serialize};
-use std::{sync::Mutex, time::Duration};
+use std::time::Duration;
 
 /// Turns when none are named, and the most a goal gets.
 pub const TURNS: u32 = 20;
@@ -33,8 +36,6 @@ const STALE: Duration = Duration::from_secs(30 * 86400);
 const RECENT: Duration = Duration::from_secs(86400);
 /// The session a handoff came from left its paused or stopped goal behind.
 const BEHIND: &str = "goal-behind";
-/// Goal changes, one at a time: a user's pause must not be lost to a settle.
-static ONE: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,16 +46,55 @@ pub enum State {
     Stopped,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verification {
+    #[default]
+    Unverified,
+    Valid,
+    Stale,
+    Inconclusive,
+    Failed,
+}
+
+impl Verification {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Valid => "the checked workspace still matches",
+            Self::Stale => "workspace or HEAD differs from the checked revision",
+            Self::Inconclusive => "workspace changed during the check or was not fully observed",
+            Self::Failed => "the check did not succeed",
+            Self::Unverified => "no matching completed check",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Item {
     pub text: String,
     /// The command whose run verifies it; without one it can only be claimed.
     pub command: Option<String>,
+    /// An existing worker this command must check, not optional advice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<String>,
     pub done: bool,
     pub evidence: Option<String>,
     /// The evidence is a run of `command` in the session, begun after the goal was
     /// set, that exited 0; otherwise it is only claimed.
     pub verified: bool,
+    #[serde(default)]
+    pub run: Option<String>,
+    #[serde(default)]
+    pub verification: Verification,
+}
+
+impl Item {
+    // A temporary failure to observe the current tree cannot prove the tick,
+    // but the next observation can still check its accepted run. A known
+    // mismatch, on the other hand, needs a new tick.
+    fn recheckable(&self) -> bool {
+        self.verified || (self.verification == Verification::Inconclusive && self.run.is_some())
+    }
 }
 
 /// A check the caller ran after a turn.
@@ -63,10 +103,17 @@ pub struct Check {
     pub at: i64,
     pub said: String,
     pub passed: bool,
+    #[serde(default)]
+    pub verification: Verification,
+    #[serde(default)]
+    pub run: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Goal {
+    /// Survives an explicit move, but not a replacement in the same second.
+    #[serde(default)]
+    pub id: String,
     pub objective: String,
     /// A command whose exit code 0 meets it.
     pub check: Option<String>,
@@ -119,6 +166,7 @@ pub struct Goal {
 pub struct Criterion {
     pub text: String,
     pub command: Option<String>,
+    pub worker: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -185,6 +233,9 @@ pub enum Op {
     /// A turn has ended: what it cost and what the caller's check said. `run`: the run
     /// of the check command, which the core verifies; CI it reads itself.
     Settle {
+        /// The goal and turn the client checked. Older clients omit both.
+        goal_id: Option<String>,
+        turn: Option<u32>,
         tools: u32,
         tokens: u64,
         #[serde(default)]
@@ -219,11 +270,28 @@ pub enum Next {
 
 /// The goal of `session`; an error if its file cannot be read.
 pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
-    let Some(text) = manager.store.recall("goal", &[session]) else {
-        return Ok(None);
+    let path = manager
+        .store
+        .cache()
+        .join(crate::cache::name("goal", &[session]));
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(Failure::invalid(format!(
+                "the goal of this session cannot be read: {e}"
+            )));
+        }
     };
-    let goal = serde_json::from_str(&text)
+    let mut goal: Goal = serde_json::from_slice(&bytes)
         .map_err(|e| Failure::invalid(format!("the goal of this session cannot be read: {e}")))?;
+    if goal.id.is_empty() {
+        goal.id = format!(
+            "legacy-{}-{}",
+            goal.started_at,
+            Instruction::digest(session)
+        );
+    }
     Ok(Some(goal))
 }
 
@@ -305,45 +373,137 @@ fn text(what: &str, value: &str) -> Result<String> {
 /// What is read of Git and GitHub before the lock, which such a read must not hold.
 #[derive(Default)]
 struct Seen {
-    /// The commit checked out where a CI goal is set.
-    head: Option<String>,
-    /// For a settle of a CI goal: when that goal was set, and the commit here if it is
-    /// on GitHub and its checks passed.
-    ci: Option<(i64, Option<String>)>,
+    /// Report a lookup failure only after validating the start request.
+    head: Option<Result<String>>,
+    /// The goal and the fresh GitHub reading for its pushed commit.
+    ci: Option<(String, github::Hosted)>,
+    point: Option<WorkspacePoint>,
 }
 
-pub async fn update(manager: &Manager, request: Request) -> Result<(Option<Goal>, Next)> {
+fn outdated(goal: &Goal, id: Option<&str>, turn: Option<u32>) -> bool {
+    id.is_some_and(|id| id != goal.id) || turn.is_some_and(|n| n != goal.turns)
+}
+
+pub async fn update(
+    manager: &std::sync::Arc<Manager>,
+    request: Request,
+) -> Result<(Option<Goal>, Next)> {
     let mut seen = Seen::default();
     match &request.op {
-        Op::Start { ci: true, cwd, .. } => seen.head = head(cwd).await,
-        Op::Settle { .. } => {
-            if let Ok(Some(goal)) = get(manager, &request.session)
-                && goal.ci
+        Op::Start { ci: true, cwd, .. } => seen.head = Some(head(cwd).await),
+        Op::Settle { run, .. }
+        | Op::Update {
+            item: Some(_), run, ..
+        } => {
+            if let Some(goal) = get(manager, &request.session)?
+                && goal.state == State::Active
             {
-                seen.ci = Some((goal.started_at, passed_ci(manager, &goal.cwd).await));
+                if let Op::Settle { goal_id, turn, .. } = &request.op
+                    && outdated(&goal, goal_id.as_deref(), *turn)
+                {
+                    return Ok((Some(goal), Next::None));
+                }
+                // A preview can run Git, so do it before the goals lock. The
+                // command proof below binds this observation to the same goal.
+                if let Op::Update {
+                    item: Some(n),
+                    run: Some(id),
+                    ..
+                } = &request.op
+                    && let Some(item) = n.checked_sub(1).and_then(|i| goal.items.get(i))
+                    && let Some(worker) = &item.worker
+                {
+                    let job = manager.get(id)?;
+                    if job.action != Action::Job {
+                        return Err(Failure::invalid(format!(
+                            "run {id} is no run of `{}`",
+                            item.command.as_deref().unwrap_or_default()
+                        )));
+                    }
+                    let required = manager.get(worker)?;
+                    if !finished_before(&required, &job) {
+                        return Err(Failure::invalid(format!(
+                            "worker {worker} must succeed before its check"
+                        )));
+                    }
+                    if required.patch.is_some() && required.action != Action::Verify {
+                        let preview = manager
+                            .revert(&crate::history::Request {
+                                id: worker.clone(),
+                                cwd: goal.cwd.clone(),
+                                forward: true,
+                                dry_run: true,
+                                ..Default::default()
+                            })
+                            .await?;
+                        if !preview.already {
+                            return Err(Failure::invalid(format!(
+                                "worker {worker}'s patch is not fully present; check the integrated workspace"
+                            )));
+                        }
+                    }
+                }
+                let settling = matches!(request.op, Op::Settle { .. });
+                let ci = settling && goal.ci && goal.head.is_some();
+                if ci {
+                    seen.ci = current_ci(manager, &goal.cwd)
+                        .await
+                        .map(|h| (goal.id.clone(), h));
+                }
+                if run.is_some() || ci || (settling && goal.items.iter().any(Item::recheckable)) {
+                    seen.point = manager.observe_workspace(goal.cwd.as_ref(), ci).await;
+                }
             }
         }
         _ => {}
     }
-    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-    apply(manager, request, seen)
+    // Two Pi processes may have resumed one session. Serialize only the
+    // read/modify/write, including both ends of a handoff, never a Git/CI call.
+    let manager = manager.clone();
+    crate::blocking(move || {
+        let _one = manager.store.hold("goals.lock", "is updating a goal")?;
+        apply(&manager, request, seen)
+    })
+    .await
 }
 
-async fn head(cwd: &str) -> Option<String> {
-    let here = github::here(std::path::Path::new(cwd)).await.ok()??;
-    Some(here.commit)
+/// Record the local baseline even if the remote will be added later. Git
+/// explicitly reports `(initial)` before the first commit; no guess on errors.
+async fn head(cwd: &str) -> Result<String> {
+    let args = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "-uno",
+    ];
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::workspace::git(cwd.as_ref(), &args, &[]),
+    )
+    .await
+    .map_err(|_| Failure::invalid("timed out reading the starting commit for CI"))??;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("# branch.oid "))
+        .filter(|id| {
+            *id == "(initial)"
+                || matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map(String::from)
+        .ok_or_else(|| Failure::invalid("cannot establish the starting commit for CI"))
 }
 
-/// The commit checked out at `cwd`, if it is on GitHub and its checks passed, as the
-/// core last read them: the caller has just refreshed that reading.
-async fn passed_ci(manager: &Manager, cwd: &str) -> Option<String> {
+/// Re-read at the decision boundary. A failed refresh may retain a green
+/// value for display; that is never a passing check.
+async fn current_ci(manager: &Manager, cwd: &str) -> Option<github::Hosted> {
     let here = github::here(std::path::Path::new(cwd)).await.ok()??;
-    let hosted = github::status(&manager.store, &here, false)
-        .await
-        .ok()?
-        .value?;
-    let passed = hosted.pushed_at.is_some() && hosted.checks.state == github::CheckState::Passed;
-    passed.then_some(hosted.commit)
+    let reading = github::status(&manager.store, &here, true).await.ok()?;
+    if reading.error.is_some() {
+        return None;
+    }
+    let hosted = reading.value?;
+    (hosted.commit == here.commit && hosted.pushed_at.is_some()).then_some(hosted)
 }
 
 /// A command as the user approved it: the core stores and runs it unchanged.
@@ -415,9 +575,15 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             if check.is_some() && ci {
                 return Err(Failure::invalid("give a check command or ci, not both"));
             }
-            let items = criteria.iter().take(20).map(|c| {
+            if criteria.len() > 20 {
+                return Err(Failure::invalid(
+                    "a goal takes at most 20 criteria; none were saved",
+                ));
+            }
+            let items = criteria.iter().map(|c| {
                 Ok(Item {
                     text: text("a criterion", &c.text)?,
+                    worker: c.worker.clone(),
                     command: c
                         .command
                         .as_deref()
@@ -426,6 +592,8 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                     done: false,
                     evidence: None,
                     verified: false,
+                    run: None,
+                    verification: Verification::Unverified,
                 })
             });
             let items = items.collect::<Result<Vec<_>>>()?;
@@ -450,6 +618,20 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                 .map_err(|e| Failure::invalid(format!("{cwd}: {e}")))?
                 .display()
                 .to_string();
+            for item in &items {
+                if let Some(id) = &item.worker {
+                    let worker = manager.get(id)?;
+                    if item.command.is_none()
+                        || worker.cwd != cwd
+                        || worker.session.as_deref() != Some(session)
+                        || matches!(worker.action, Action::Job | Action::Remote)
+                    {
+                        return Err(Failure::invalid(
+                            "a worker criterion needs a command and a worker of this session and directory",
+                        ));
+                    }
+                }
+            }
             let stop_when = stop_when.map(|s| text("stop_when", &s)).transpose()?;
             // Last, so that a goal the user approved is not refused for another reason.
             if commands && !approved {
@@ -457,9 +639,18 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                     "a check command runs only once the user approved it",
                 ));
             }
+            let head = seen.head.transpose()?;
             prune(manager);
             manager.store.forget(BEHIND, &[session])?;
             Some(Goal {
+                id: format!(
+                    "{}-{}",
+                    std::process::id(),
+                    std::time::UNIX_EPOCH
+                        .elapsed()
+                        .unwrap_or_default()
+                        .as_nanos()
+                ),
                 objective,
                 check,
                 ci,
@@ -481,7 +672,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                 prefix,
                 check_secs: manager.cfg.limits.timeout_secs,
                 signature: String::new(),
-                head: seen.head,
+                head,
                 checks: Vec::new(),
                 progress: None,
                 started_at: crate::now(),
@@ -614,11 +805,21 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                 goal.progress = Some(text("progress", &progress)?);
             }
             if let Some(item) = item {
-                tick(manager, session, &mut goal, item, evidence, run)?;
+                tick(
+                    manager,
+                    session,
+                    &mut goal,
+                    item,
+                    evidence,
+                    run,
+                    seen.point.as_ref(),
+                )?;
             }
             Some(goal)
         }
         Op::Settle {
+            goal_id,
+            turn,
             tools,
             tokens,
             continued,
@@ -630,55 +831,115 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                 Some(goal) if goal.state == State::Active => goal,
                 other => return Ok((other, next)),
             };
+            if outdated(&goal, goal_id.as_deref(), turn) {
+                return Ok((Some(goal), Next::None));
+            }
             goal.limits = 0;
             let mut said = scrub::head(&scrub::redact(&said), 300).to_string();
             let found = run.as_deref().map(|id| manager.get(id));
-            // The check behind another shell prefix than the one the goal was set with
-            // could never meet it: the user is asked, and no turn is spent.
-            if let (Some(check), Some(Ok(r))) = (&goal.check, &found)
-                && r.session.as_deref() == Some(session)
-                && r.task.ends_with(&format!("\n{check}"))
-                && !takes(&goal, check, &r.task)
-            {
+            // No later turn can recover a missing baseline or the original
+            // shell prefix. Preserve the goal for the user without spending one.
+            let pause = match (&goal.check, &found) {
+                _ if goal.ci && goal.head.is_none() => Some(
+                    "this older CI goal has no starting commit; set a new goal before the next change",
+                ),
+                (Some(check), Some(Ok(r)))
+                    if r.session.as_deref() == Some(session)
+                        && r.task.ends_with(&format!("\n{check}"))
+                        && !takes(&goal, check, &r.task) =>
+                {
+                    Some("the check command changed since the goal was set (shell prefix?)")
+                }
+                _ => None,
+            };
+            if let Some(reason) = pause {
                 goal.state = State::Paused;
-                goal.reason =
-                    Some("the check command changed since the goal was set (shell prefix?)".into());
+                goal.reason = Some(reason.into());
                 put(manager, session, Some(&goal))?;
                 return Ok((Some(goal), next));
             }
-            // The core decides: the caller's word meets nothing.
-            let met = match (&goal.check, found) {
-                (Some(check), Some(Ok(r))) => {
-                    let proved = proves(&goal, session, check, &r);
-                    if !proved && r.status == RunStatus::Succeeded && r.exit_code == Some(0) {
-                        said.push_str("; not a run of the goal's check where it works");
-                    }
-                    proved
+            // One current observation for the entire set, including evidence from
+            // earlier turns. A lost record or an old boolean is not proof.
+            recheck(manager, &mut goal, seen.point.as_ref());
+            let verification = match (&goal.check, found) {
+                (Some(check), Some(Ok(r))) if proves(&goal, session, check, &r) => {
+                    validity(&goal.id, &r, seen.point.as_ref())
                 }
-                (Some(_), _) => false,
-                (None, _) => match &seen.ci {
-                    Some((at, Some(commit))) if goal.ci && *at == goal.started_at => {
-                        let fresh = goal.head.as_ref() != Some(commit);
-                        if !fresh {
-                            said.push_str("; on the commit the goal began with, so no new work");
-                        }
-                        fresh
+                (Some(_), Some(Ok(r))) if r.status.is_live() => {
+                    said.push_str("; check still in progress");
+                    Verification::Unverified
+                }
+                (Some(check), Some(Ok(r))) => {
+                    if r.status == RunStatus::Succeeded && r.exit_code == Some(0) {
+                        said.push_str("; not a run of the goal's check where it works");
+                        Verification::Unverified
+                    } else if matches_check(&goal, session, check, &r)
+                        && r.workspace_observation
+                            .as_ref()
+                            .and_then(|o| o.goal_id.as_ref())
+                            == Some(&goal.id)
+                    {
+                        Verification::Failed
+                    } else {
+                        Verification::Unverified
                     }
-                    _ => false,
+                }
+                (None, _) if goal.ci => match &seen.ci {
+                    Some((id, hosted)) if *id == goal.id => {
+                        let commit = &hosted.commit;
+                        if goal.head.as_ref() == Some(commit) {
+                            said.push_str("; on the commit the goal began with, so no new work");
+                            Verification::Unverified
+                        } else if seen.point.as_ref().is_none_or(|p| p.index.is_none()) {
+                            Verification::Inconclusive
+                        } else if seen
+                            .point
+                            .as_ref()
+                            .is_some_and(|p| p.clean && p.head.as_ref() == Some(commit))
+                        {
+                            match hosted.checks.state {
+                                github::CheckState::Passed => Verification::Valid,
+                                github::CheckState::Failed => Verification::Failed,
+                                _ => Verification::Unverified,
+                            }
+                        } else {
+                            Verification::Stale
+                        }
+                    }
+                    _ => Verification::Unverified,
                 },
+                _ => Verification::Unverified,
             };
+            let met = verification == Verification::Valid;
+            if matches!(
+                verification,
+                Verification::Stale | Verification::Inconclusive
+            ) {
+                said.push_str(&format!("; {verification:?}: {}", verification.reason()));
+            }
             if goal.check.is_some() || goal.ci {
                 // Kept as a digest: it holds the end of a check's output.
-                let signature = Instruction::digest(&signature);
-                goal.same = match !met && signature == goal.signature {
-                    true => goal.same + 1,
-                    false => 0,
+                // A live or unrelated run is not a repeated failure. Older
+                // clients can report command failures without a run id.
+                let counts = verification == Verification::Failed
+                    || (run.is_none() && !goal.ci && !signature.is_empty());
+                let signature = if counts {
+                    Instruction::digest(&signature)
+                } else {
+                    String::new()
+                };
+                goal.same = if counts && signature == goal.signature {
+                    goal.same.saturating_add(1)
+                } else {
+                    0
                 };
                 goal.signature = signature;
                 goal.checks.push(Check {
                     at: crate::now(),
                     said,
                     passed: met,
+                    verification,
+                    run,
                 });
                 let extra = goal.checks.len().saturating_sub(CHECKS);
                 goal.checks.drain(..extra);
@@ -691,15 +952,148 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
     Ok((goal, next))
 }
 
+/// Match at job creation, before any command can change the workspace. No
+/// caller flag is necessary, and a later goal cannot adopt an earlier job.
+pub(crate) fn for_job(
+    manager: &Manager,
+    job: &JobRequest,
+    cwd: &std::path::Path,
+) -> Option<WorkspaceObservation> {
+    let goal = get(manager, job.session.as_deref()?).ok()??;
+    if goal.state != State::Active || cwd != std::path::Path::new(&goal.cwd) {
+        return None;
+    }
+    let task = scrub::redact(&job.command);
+    let mut commands = goal
+        .check
+        .iter()
+        .chain(goal.items.iter().filter_map(|i| i.command.as_ref()));
+    if !commands.any(|cmd| takes(&goal, cmd, &task)) {
+        return None;
+    }
+    // A later read of two second-resolution timestamps cannot prove order.
+    // Record which prerequisites actually held before starting this command.
+    let ready_workers = goal
+        .items
+        .iter()
+        .filter_map(|i| i.worker.as_ref())
+        .filter(|id| manager.get(id).is_ok_and(|r| worker_ready(&r)))
+        .cloned()
+        .collect();
+    Some(WorkspaceObservation {
+        goal_id: Some(goal.id),
+        ready_workers,
+        ..Default::default()
+    })
+}
+
+/// For explicit status, check active ticks against one current point without
+/// resuming a paused goal or rewriting a historical completion.
+pub(crate) async fn refresh(manager: &Manager, goal: &mut Goal) {
+    if matches!(goal.state, State::Active | State::Paused)
+        && goal.items.iter().any(Item::recheckable)
+    {
+        let now = manager.observe_workspace(goal.cwd.as_ref(), false).await;
+        recheck(manager, goal, now.as_ref());
+    }
+}
+
+/// For a result requested outside Pi: validity of this run on disk, not
+/// permission to transfer a tick to a different goal or session.
+pub async fn evidence(manager: &Manager, r: &RunRecord) -> Verification {
+    let Some(id) = r
+        .workspace_observation
+        .as_ref()
+        .and_then(|o| o.goal_id.as_deref())
+    else {
+        return Verification::Unverified;
+    };
+    if r.status.is_live() {
+        return Verification::Unverified;
+    }
+    if r.status != RunStatus::Succeeded || r.exit_code != Some(0) {
+        return Verification::Failed;
+    }
+    let now = manager.observe_workspace(r.cwd.as_ref(), false).await;
+    validity(id, r, now.as_ref())
+}
+
+fn validity(id: &str, r: &RunRecord, now: Option<&WorkspacePoint>) -> Verification {
+    let Some(o) = &r.workspace_observation else {
+        return Verification::Unverified;
+    };
+    if o.goal_id.as_deref() != Some(id) {
+        return Verification::Unverified;
+    }
+    let (Some(before), Some(after), Some(now)) = (&o.before, &o.after, now) else {
+        return Verification::Inconclusive;
+    };
+    if o.machine.as_deref() != Some(&crate::verify::machine())
+        || before.changed(after)
+        || before.index.is_none()
+        || now.index.is_none()
+    {
+        Verification::Inconclusive
+    } else if after.changed(now) {
+        Verification::Stale
+    } else {
+        Verification::Valid
+    }
+}
+
+fn finished_before(worker: &RunRecord, job: &RunRecord) -> bool {
+    worker_ready(worker)
+        && job
+            .workspace_observation
+            .as_ref()
+            .is_some_and(|o| o.ready_workers.contains(&worker.id))
+}
+
+fn worker_ready(worker: &RunRecord) -> bool {
+    worker.status == RunStatus::Succeeded
+        && worker.finished_at.is_some()
+        && worker.verified.as_ref().is_none_or(|check| check.passed)
+        && !matches!(
+            worker.verdict,
+            Some(crate::types::Verdict::Rejected | crate::types::Verdict::Superseded)
+        )
+}
+
+fn recheck(manager: &Manager, goal: &mut Goal, point: Option<&WorkspacePoint>) {
+    // Only an explicit move can carry an already accepted tick across sessions.
+    for item in goal.items.iter_mut().filter(|i| i.recheckable()) {
+        item.verification = item
+            .run
+            .as_deref()
+            .and_then(|id| manager.get(id).ok())
+            .filter(|r| {
+                r.cwd == goal.cwd
+                    && r.status == RunStatus::Succeeded
+                    && r.exit_code == Some(0)
+                    && item.worker.as_ref().is_none_or(|id| {
+                        manager
+                            .get(id)
+                            .is_ok_and(|worker| finished_before(&worker, r))
+                    })
+            })
+            .map_or(Verification::Unverified, |r| validity(&goal.id, &r, point));
+        item.verified = item.verification == Verification::Valid;
+    }
+}
+
 /// Whether `r` is a run of `command` as the user approved it (behind the session's
 /// shell prefix, if any), in `session`, where the goal works, begun at or after the
-/// second the goal was set (times have one-second resolution), that exited 0.
-fn proves(goal: &Goal, session: &str, command: &str, r: &RunRecord) -> bool {
+/// second the goal was set (times have one-second resolution).
+fn matches_check(goal: &Goal, session: &str, command: &str, r: &RunRecord) -> bool {
     r.action == Action::Job
         && takes(goal, command, &r.task)
         && r.cwd == goal.cwd
         && r.session.as_deref() == Some(session)
         && r.created_at >= goal.started_at
+}
+
+fn proves(goal: &Goal, session: &str, command: &str, r: &RunRecord) -> bool {
+    matches_check(goal, session, command, r)
         && r.status == RunStatus::Succeeded
         && r.exit_code == Some(0)
 }
@@ -719,6 +1113,7 @@ fn tick(
     item: usize,
     evidence: Option<String>,
     run: Option<String>,
+    point: Option<&WorkspacePoint>,
 ) -> Result<()> {
     let count = goal.items.len();
     let Some(at) = item.checked_sub(1).filter(|at| *at < count) else {
@@ -734,16 +1129,29 @@ fn tick(
                 "this criterion has no command to verify it; tick it without run, as claimed",
             ));
         };
-        if !proves(goal, session, command, &manager.get(id)?) {
+        let record = manager.get(id)?;
+        if !proves(goal, session, command, &record) {
             return Err(Failure::invalid(format!(
                 "run {id} is no run of `{command}` where the goal works, in this session, \
                  begun after the goal was set, that exited 0; nothing was ticked"
+            )));
+        }
+        let state = validity(&goal.id, &record, point);
+        if state != Verification::Valid {
+            return Err(Failure::invalid(format!(
+                "run {id}: {state:?} evidence; repeat the check on the current workspace"
             )));
         }
         evidence = format!("{evidence} (run {id})");
     }
     let entry = &mut goal.items[at];
     (entry.done, entry.evidence, entry.verified) = (true, Some(evidence), run.is_some());
+    entry.verification = if entry.verified {
+        Verification::Valid
+    } else {
+        Verification::Unverified
+    };
+    entry.run = run;
     Ok(())
 }
 
@@ -753,9 +1161,15 @@ fn settle(goal: &mut Goal, tools: u32, tokens: u64, continued: bool, met: bool, 
     goal.tokens += tokens;
     let listed = !goal.items.is_empty();
     let verified = goal.items.iter().all(|i| i.done && i.verified);
-    // Criteria alone need every one verified; with a check, the check decides.
+    // With a separate check, prose items are notes, but a criterion that names
+    // its own command is a required check too.
     let checked = goal.check.is_some() || goal.ci;
-    if met || (!checked && listed && verified) {
+    let required = goal
+        .items
+        .iter()
+        .filter(|i| i.command.is_some())
+        .all(|i| i.done && i.verified);
+    if (met && required) || (!checked && listed && verified) {
         goal.state = State::Met;
         return Next::Met;
     }
@@ -810,11 +1224,15 @@ mod tests {
         let item = |n| Item {
             text: format!("part {n}"),
             command: None,
+            worker: None,
             done: false,
             evidence: None,
             verified: false,
+            run: None,
+            verification: Verification::Unverified,
         };
         Goal {
+            id: "test".into(),
             objective: "x".into(),
             check: Some("true".into()),
             ci: false,

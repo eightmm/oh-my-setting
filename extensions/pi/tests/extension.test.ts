@@ -1432,14 +1432,15 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	const asked: string[] = [];
 	r.ctx.hasUI = true;
 	r.ctx.ui.confirm = async (title: string, text: string) => (asked.push(`${title}\n${text}`), true);
+	await assert.rejects(r.tool("oms_goal", { action: "set", objective: "review", criteria: [{ text: "review it", worker: details.run.id }] }), /worker criterion needs a command/);
 	const criteria = [
 		{ text: "write the notes", command: "test -f notes.md" },
-		{ text: "get a review", command: "test -f reviewed" },
+		{ text: "get a review", command: "test -f reviewed", worker: details.run.id },
 	];
 	await r.tool("oms_goal", { action: "set", objective: "notes and a review", criteria });
-	assert.deepEqual(asked, ['Run these commands for the goal?\nfor "write the notes": test -f notes.md\nfor "get a review": test -f reviewed']);
+	assert.deepEqual(asked, [`Run these commands for the goal?\nfor "write the notes": test -f notes.md\nfor "get a review" after worker ${details.run.id}: test -f reviewed`]);
 	const claimed = body(await r.tool("oms_goal", { action: "tick", item: 1, evidence: "notes.md" }));
-	assert.match(claimed, /\[~\] 1\. write the notes \(run: test -f notes\.md\) \(claimed: notes\.md\)\n {2}\[ \] 2\. get a review \(run: test -f reviewed\)\n/);
+	assert.match(claimed, /\[~\] 1\. write the notes \(run: test -f notes\.md\) \(claimed: notes\.md\)\n {2}\[ \] 2\. get a review \(run: test -f reviewed\) \(worker: r\w+\)\n/);
 	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 2 }), /Give item and the evidence/);
 	// An agent's answer is no run of the command; a background run of it that exited 0 is.
 	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 2, evidence: "reviewed", run: details.run.id }), /is no run of `test -f reviewed`/);
@@ -1455,7 +1456,7 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	};
 	writeFileSync(join(r.repo, "reviewed"), "");
 	const id = await background("test -f reviewed");
-	assert.match(await tick(2, id, "both done"), new RegExp(`\\[x\\] 2\\. get a review \\(run: test -f reviewed\\) \\(verified: it passed \\(run ${id}\\)\\)[^]*\\nprogress: both done\\n`));
+	assert.match(await tick(2, id, "both done"), new RegExp(`\\[x\\] 2\\. get a review \\(run: test -f reviewed\\) \\(worker: ${details.run.id}\\) \\(verified: it passed \\(run ${id}\\)\\)[^]*\\nprogress: both done\\n`));
 	// What is only claimed meets nothing; the model is told the command to run.
 	r.ctx.isIdle = () => true;
 	await goalTurn(r, 1);
@@ -1463,7 +1464,12 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	assert.match(said()[0] ?? "", /^goal: not met yet; continue toward: notes and a review\. Turn 2 of at most 20\. Criteria not verified: write the notes \(test -f notes\.md\); run each command in the background and tick it with oms_goal and the run's id\.$/);
 	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 1, evidence: "notes.md exists", run: id }), /is no run of `test -f notes\.md`/);
 	writeFileSync(join(r.repo, "notes.md"), "");
+	// Adding the notes invalidates the earlier review. Status must say why
+	// even before the next automatic settle; both checks must now be fresh.
+	assert.match(body(await r.tool("oms_goal", { action: "status" })), /get a review .*\(stale: it passed/);
+	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 2, evidence: "previous", run: id }), /Stale evidence/);
 	await tick(1, await background("test -f notes.md"));
+	await tick(2, await background("test -f reviewed"));
 	await goalTurn(r, 1);
 	await until("the end", () => said().length === 2);
 	assert.equal(said()[1], "goal met: notes and a review. Tell the user what was done and how it was verified.");
@@ -1532,6 +1538,16 @@ run("a CI goal reads the checks of the commit here and waits on them without a t
 	await goalTurn(r, 1);
 	await until("the end", () => r.messages.length === 3);
 	assert.match(r.messages[2]?.message.content, /^goal met: green CI \(CI passed\)\./);
+
+	const cache = join(r.home, ".local/state/oms-v2/cache");
+	const name = readdirSync(cache).find((s) => s.startsWith("goal-"));
+	assert.ok(name);
+	const file = join(cache, name);
+	writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), state: "active", head: null }));
+	await r.tool("oms_goal", { action: "status" });
+	await goalTurn(r, 1);
+	await until("a legacy goal explains why it paused", () => r.notes.some((s) => s.includes("no starting commit")));
+	assert.equal(r.messages.length, 3, "no automatic turn on missing baseline");
 });
 
 /** One turn as Pi reports it: the prompt, each tool call before it runs, the end. */

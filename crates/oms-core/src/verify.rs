@@ -2033,6 +2033,7 @@ mod tests {
         (r.status, r.exit_code) = (status, exit);
         let before = WorkspacePoint {
             tree: tree.into(),
+            index: None,
             omitted: 0,
             head: Some("c1".into()),
             clean,

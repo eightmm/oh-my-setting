@@ -148,6 +148,283 @@ fn a_job_can_record_the_git_tree_at_both_ends() {
 }
 
 #[test]
+fn a_goal_needs_the_checked_workspace_at_completion() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let session = json!({"session":"proof"});
+    let start = |cmd: &str| json!({"session":"proof","op":"start","cwd":rig.repo,"objective":"green","approved":true,"check":cmd});
+    let settle =
+        |run: &Value| json!({"session":"proof","op":"settle","tools":1,"tokens":0,"run":run["id"]});
+    let edit = |text| fs::write(rig.repo.join("a.txt"), text).unwrap();
+    let check = "test -f a.txt";
+    fs::write(rig.repo.join(".gitignore"), "build/\n").unwrap();
+    c.call("goal.update", start(check)).unwrap();
+    for change in [
+        "same size",
+        "stage only",
+        "new file",
+        "empty commit",
+        "delete",
+        "rename",
+        "mode",
+    ] {
+        let passed = finish(&mut c, &rig, check, session.clone());
+        match change {
+            "same size" => edit("HELLO\n"),
+            "stage only" => {
+                rig.git(&["add", "a.txt"]);
+            }
+            "new file" => fs::write(rig.repo.join("Cargo.lock"), "v1").unwrap(),
+            "empty commit" => {
+                rig.git(&["commit", "--allow-empty", "-qm", "stage"]);
+                rig.git(&["commit", "--allow-empty", "-qm", "same files"]);
+            }
+            "delete" => fs::remove_file(rig.repo.join("Cargo.lock")).unwrap(),
+            "rename" => fs::rename(rig.repo.join(".gitignore"), rig.repo.join("ignore")).unwrap(),
+            _ => {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(rig.repo.join("a.txt"), fs::Permissions::from_mode(0o755))
+                    .unwrap();
+            }
+        }
+        if change == "same size" {
+            let result = rig.json(&["result", passed["id"].as_str().unwrap()]);
+            assert_eq!(result["verification"], "stale");
+        }
+        let out = c.call("goal.update", settle(&passed)).unwrap();
+        assert_eq!(out["next"], "continue", "{change}: {out}");
+        assert_eq!(
+            out["goal"]["checks"].as_array().unwrap().last().unwrap()["verification"],
+            "stale",
+            "{change}"
+        );
+    }
+    fs::rename(rig.repo.join("ignore"), rig.repo.join(".gitignore")).unwrap();
+    let passed = finish(&mut c, &rig, check, session.clone());
+    fs::create_dir(rig.repo.join("build")).unwrap();
+    fs::write(rig.repo.join("build/out"), "ok").unwrap();
+    assert_eq!(
+        c.call("goal.update", settle(&passed)).unwrap()["next"],
+        "met"
+    );
+    c.call("goal.update", start(check)).unwrap();
+    assert_eq!(
+        c.call("goal.update", settle(&passed)).unwrap()["next"],
+        "continue"
+    );
+    c.call("goal.update", json!({"session":"proof","op":"clear"}))
+        .unwrap();
+    let writes = "printf changed > a.txt";
+    c.call("goal.update", start(writes)).unwrap();
+    let ran = finish(&mut c, &rig, writes, session);
+    let out = c.call("goal.update", settle(&ran)).unwrap();
+    assert_eq!(out["next"], "continue");
+    assert_eq!(out["goal"]["checks"][0]["verification"], "inconclusive");
+    // Outside Git the selected directory, not its siblings, is the scope.
+    let dir = rig.home.join("plain");
+    fs::create_dir(&dir).unwrap();
+    let file = dir.join("a.txt");
+    fs::write(&file, "one").unwrap();
+    let mut plain = start(check);
+    plain["cwd"] = json!(dir);
+    plain["session"] = json!("plain");
+    c.call("goal.update", plain).unwrap();
+    fs::write(dir.join("\"notes"), "ok").unwrap();
+    for (i, expected) in ["continue", "continue", "met"].into_iter().enumerate() {
+        let passed = finish(&mut c, &rig, check, json!({"session":"plain", "cwd":dir}));
+        if i == 1 {
+            fs::create_dir(dir.join("empty")).unwrap();
+        }
+        let mut judge = settle(&passed);
+        judge["session"] = json!("plain");
+        fs::write(&file, "two").unwrap();
+        let out = c.call("goal.update", judge).unwrap();
+        assert_eq!(out["next"], expected, "{out}");
+        if i < 2 {
+            assert_eq!(out["goal"]["checks"][i]["verification"], "stale");
+        }
+    }
+}
+
+#[test]
+fn a_goal_never_drops_a_criterion_or_continues_the_same_turn_twice() {
+    let rig = Rig::new();
+    let (mut a, mut b) = (rig.serve(), rig.serve());
+    let mut start = json!({"op":"start","session":"shared","cwd":rig.repo,"objective":"all","approved":true,"check":"true"});
+    start["criteria"] = json!(vec![json!({"text":"must pass", "command":"false"}); 21]);
+    assert!(a.call("goal.update", start.clone()).is_err());
+    start["criteria"] = json!([{"text":"required", "command":"false"}]);
+    let goal = a.call("goal.update", start.clone()).unwrap()["goal"].take();
+    let passed = finish(&mut a, &rig, "true", json!({"session":"shared"}));
+    let settle = json!({"op":"settle","session":"shared","goal_id":goal["id"],"turn":0,"run":passed["id"],"tokens":1,"tools":1});
+    assert_eq!(
+        a.call("goal.update", settle.clone()).unwrap()["next"],
+        "continue"
+    );
+    let replay = b.call("goal.update", settle.clone()).unwrap();
+    assert_eq!(replay["next"], "none");
+    assert_eq!(replay["goal"]["turns"], 1);
+    a.call("goal.update", json!({"op":"clear","session":"shared"}))
+        .unwrap();
+    a.call("goal.update", start).unwrap();
+    let late = b.call("goal.update", settle).unwrap();
+    assert_eq!(late["next"], "none");
+    assert_eq!(late["goal"]["turns"], 0);
+}
+
+#[test]
+fn a_goal_check_does_not_cross_worktrees_or_ignore_a_submodule() {
+    let rig = Rig::new();
+    rig.git(&["worktree", "add", "-q", "--detach", "../sibling"]);
+    rig.git(&[
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        "../sibling",
+        "module",
+    ]);
+    rig.git(&["commit", "-qm", "with module"]);
+    let mut c = rig.serve();
+    c.call("goal.update", json!({"op":"start","session":"modules","cwd":rig.repo,"objective":"check","approved":true,"check":"true"})).unwrap();
+    let settle = |c: &mut Client, run: Value| {
+        let out = c
+            .call(
+                "goal.update",
+                json!({"op":"settle","session":"modules","run":run["id"],"tools":1,"tokens":0}),
+            )
+            .unwrap();
+        out["goal"]["checks"].as_array().unwrap().last().unwrap()["verification"].clone()
+    };
+    let other = finish(
+        &mut c,
+        &rig,
+        "true",
+        json!({"session":"modules", "cwd":rig.home.join("sibling")}),
+    );
+    assert_eq!(settle(&mut c, other), "unverified");
+    let here = |c: &mut Client| finish(c, &rig, "true", json!({"session":"modules"}));
+    let before = here(&mut c);
+    rig.git(&[
+        "-C",
+        "module",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "submodule revision",
+    ]);
+    assert_eq!(settle(&mut c, before), "stale");
+    let clean = here(&mut c);
+    fs::write(rig.repo.join("module/a.txt"), "dirty").unwrap();
+    assert_eq!(settle(&mut c, clean), "inconclusive");
+}
+
+#[test]
+fn a_required_worker_must_finish_and_its_patch_must_be_in_the_checked_tree() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let mine = json!({"session":"s"});
+    let gate = c.run("FAKE=gate", json!({"session":"s","provider":"claude"}));
+    let patch = c.finish(
+        "FAKE=edit",
+        json!({"provider":"codex","action":"delegate","mode":"write","session":"s"}),
+    );
+    let criterion = |worker: &str| json!({"text":"checked","command":"true","worker":worker});
+    let items = json!([criterion(&gate), criterion(patch["id"].as_str().unwrap())]);
+    let mut start = json!({"session":"other","op":"start","objective":"integrate","criteria":items,"approved":true,"cwd":rig.repo});
+    let foreign = c.call("goal.update", start.clone()).unwrap_err();
+    assert!(
+        foreign["message"].as_str().unwrap().contains("session"),
+        "{foreign}"
+    );
+    start["session"] = json!("s");
+    c.call("goal.update", start).unwrap();
+    let tick = |item, run: &Value| json!({"session":"s","op":"update","item":item,"run":run["id"],"evidence":"checked"});
+    let early = finish(&mut c, &rig, "true", mine.clone());
+    for (n, why) in [(1, "worker"), (2, "patch")] {
+        let refused = c.call("goal.update", tick(n, &early)).unwrap_err();
+        assert!(
+            refused["message"].as_str().unwrap().contains(why),
+            "{refused}"
+        );
+    }
+    assert_eq!(rig.git(&["status", "--porcelain"]), "");
+    rig.put("open", "");
+    c.wait(&gate);
+    // Make the same-second ordering deterministic: the command already
+    // ended before this worker, even if the recorded wall clocks tie.
+    let path = rig
+        .home
+        .join(format!(".local/state/oms-v2/runs/{gate}/run.json"));
+    let mut worker: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    worker["finished_at"] = early["created_at"].clone();
+    fs::write(&path, serde_json::to_vec(&worker).unwrap()).unwrap();
+    let stale = c.call("goal.update", tick(1, &early)).unwrap_err();
+    assert!(
+        stale["message"].as_str().unwrap().contains("worker"),
+        "{stale}"
+    );
+    let apply = json!({"cwd":rig.repo,"id":patch["id"],"forward":true});
+    assert!(c.call("history.undo", apply).unwrap()["entry"].is_object());
+    let done = finish(&mut c, &rig, "true", mine);
+    for n in 1..=2 {
+        c.call("goal.update", tick(n, &done)).unwrap();
+    }
+    drop(c);
+    let mut c = rig.serve();
+    let settle = json!({"session":"s","op":"settle","tools":1,"tokens":0});
+    assert_eq!(c.call("goal.update", settle).unwrap()["next"], "met");
+}
+
+#[test]
+fn criteria_are_rechecked_together_even_after_reload() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let criteria = json!([{"text":"first","command":"true"},{"text":"second","command":"true"}]);
+    c.call("goal.update", json!({"session":"criteria","op":"start","cwd":rig.repo,"objective":"both","approved":true,"criteria":criteria})).unwrap();
+    let tick = |c: &mut Client, n| {
+        let run = finish(c, &rig, "true", json!({"session":"criteria"}));
+        c.call(
+            "goal.update",
+            json!({"session":"criteria","op":"update","item":n,"run":run["id"],"evidence":"ok"}),
+        )
+        .unwrap();
+    };
+    tick(&mut c, 1);
+    let settle = json!({"session":"criteria","op":"settle","tools":1,"tokens":0});
+    // Fail closed while the workspace is missing. Once it is available, check
+    // the very same evidence again without re-running or re-ticking anything.
+    let away = rig.home.join("repo-away");
+    fs::rename(&rig.repo, &away).unwrap();
+    let gone = c.call("goal.update", settle.clone()).unwrap();
+    assert_eq!(gone["next"], "continue");
+    assert_eq!(gone["goal"]["items"][0]["verification"], "inconclusive");
+    assert_eq!(gone["goal"]["items"][0]["verified"], false);
+    fs::rename(&away, &rig.repo).unwrap();
+    let back = c.call("goal.update", settle.clone()).unwrap();
+    assert_eq!(back["goal"]["items"][0]["verified"], true);
+    assert_eq!(
+        back["goal"]["items"][0]["run"],
+        gone["goal"]["items"][0]["run"]
+    );
+    fs::write(rig.repo.join("a.txt"), "other\n").unwrap();
+    drop(c);
+    let mut c = rig.serve();
+    tick(&mut c, 2);
+    let out = c.call("goal.update", settle.clone()).unwrap();
+    assert_eq!(out["next"], "continue");
+    assert_eq!(out["goal"]["items"][0]["verification"], "stale");
+    assert_eq!(out["goal"]["items"][1]["verified"], true);
+    tick(&mut c, 1);
+    assert_eq!(c.call("goal.update", settle).unwrap()["next"], "met");
+}
+
+#[test]
 fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -284,6 +561,11 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let fresh = json!({"session": "t2", "op": "start", "cwd": cwd, "objective": "y", "criteria": [{"text": "z"}]});
     let refused = c.call("goal.update", fresh.clone()).unwrap_err();
     assert!(message(refused).contains("stays there, the user's to resume or end"));
+    // A failed CI baseline is not a replacement and cannot release the guard.
+    let bad = json!({"session":"t2","op":"start","cwd":rig.home,"objective":"CI","ci":true,"replace":true});
+    assert!(c.call("goal.update", bad).is_err());
+    let refused = c.call("goal.update", fresh.clone()).unwrap_err();
+    assert!(message(refused).contains("stays there, the user's to resume or end"));
     let mut asked = fresh;
     asked["replace"] = json!(true);
     c.call("goal.update", asked).unwrap();
@@ -338,6 +620,18 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let unasked = c.call("goal.update", start.clone()).unwrap_err();
     assert!(message(unasked).contains("once the user approved it"));
     start["approved"] = json!(true);
+    // Repeatedly seeing a live check does not make it a repeated failure.
+    let pending = json!({"session":"pending","op":"start","cwd":cwd,"objective":"wait","check":"sleep 60","approved":true});
+    c.call("goal.update", pending).unwrap();
+    let running = self::start(&mut c, &rig, "sleep 60", json!({"session":"pending"})).unwrap();
+    for _ in 0..6 {
+        let op = json!({"session":"pending","op":"settle","run":running["id"],"signature":"running","tools":1,"tokens":0});
+        let answer = c.call("goal.update", op).unwrap();
+        assert_eq!(answer["next"], "continue");
+        assert_eq!(answer["goal"]["same"], 0);
+    }
+    c.call("agent.cancel", json!({"id":running["id"]})).unwrap();
+    c.wait(running["id"].as_str().unwrap());
     // A check that fails the same way again and again is counted.
     let started = c.call("goal.update", start.clone()).unwrap();
     assert_eq!(started["goal"]["max_turns"], 50);
@@ -382,6 +676,7 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
         );
     }
     let checks = get(&mut c, "s3")["checks"].take();
+    assert_eq!(checks[4]["verification"], "unverified", "unrelated failure");
     let elsewhere = "exit 0; not a run of the goal's check where it works";
     for (at, said) in [elsewhere, elsewhere, elsewhere, elsewhere, "exit 0"]
         .iter()
@@ -445,7 +740,10 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let refused = c.call("goal.update", model).unwrap_err();
     assert!(message(refused).contains("cannot be read"));
     let set = json!({"session": "s2", "op": "start", "cwd": cwd, "objective": "x", "criteria": [{"text": "y"}]});
+    assert!(c.call("goal.update", set.clone()).is_err());
+    fs::write(&file, [0xc3]).unwrap();
     assert!(c.call("goal.update", set).is_err());
+    assert_eq!(fs::read(&file).unwrap(), [0xc3]);
     c.call("goal.update", json!({"session": "s2", "op": "clear"}))
         .unwrap();
     assert_eq!(get(&mut c, "s2"), Value::Null);

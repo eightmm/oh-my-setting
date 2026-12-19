@@ -584,7 +584,19 @@ check (a command, or CI) or criteria, one of which it needs, when to give up, th
 limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
 `agent.run` enforces for the session), the last 10 check results and the model's
 progress.
-A criterion is `{text, command}`, the command optional. A tick is `verified` by a run
+A criterion is `{text, command, worker}`, the last two optional. For example,
+“wait for this worker and check the integrated fix” names the existing worker's
+run ID **and** a command. The worker must belong to this session and directory,
+succeed before the check and not be rejected or superseded. The command records
+which required workers had succeeded **before launch**. Equal timestamps or a
+legacy record lacking that observation do not prove the order. At tick time OMS
+previews any implementation patch without applying it: the full change must
+already be present. A verify run's disposable output is not a patch to adopt.
+A later workspace change invalidates the command proof. Optional opinions need
+not be named. Older cores reject the new field rather than ignore it.
+
+More than 20 criteria are
+refused rather than silently dropping any. A tick is `verified` by a run
 of exactly that command (behind Pi's shell prefix, if one is set), started by the same session (a background `bash`) where the
 goal works, since the second the goal was set, that exited 0; one run verifies every
 criterion of the same command, and a tick that names a run still going waits for it.
@@ -592,13 +604,29 @@ Agents' answers, other commands and words alone count as claimed, and a criterio
 without a command can only be claimed, so criteria without commands never meet a
 goal by themselves. Criteria alone meet the goal only when all are verified; one
 that is only claimed keeps it going to its limit, and the last message names it. With
-a check, only the check meets the goal, and the core decides that itself: the
-extension names the run of the check command, which meets it only as a tick's run
-would verify a criterion (that command, this session, where the goal works, since it
-was set, exit 0); for CI the core reads the commit's checks as it last fetched them
-(the extension refreshed them just before), and they must have passed on GitHub, on
-another commit than the one checked out when the goal was set: checks that were green
-already are no new work. A check run behind another shell prefix than the goal was set
+a separate check, that check **and** every criterion with a command must pass;
+prose items are notes. Use a command that checks the integrated files for a required
+patch, not a worker's exit code or a reviewer's claim.
+
+The core binds a matching job to the active goal at launch. It compares HEAD,
+the staging area and the working tree (including untracked inputs) before and
+after the command and again at completion. Ignored build products do not count.
+An edit during the check, an incomplete snapshot or a dirty submodule makes proof
+`inconclusive`; an edit afterwards makes it `stale`. An unsuccessful run is
+`failed`, and a claim or an older run without the binding is `unverified`.
+Only `valid` evidence counts. Ask for the goal or `oms-v2 result RUN` to see why.
+A tick's run must still be available at completion. Outside Git the scope is the
+selected directory; symlinks, oversized inputs and unreadable files cannot prove it.
+This checks snapshots, not intervening changes that were undone, external services
+or arbitrary files outside the workspace. CI needs a fresh successful lookup for
+the exact pushed HEAD, a clean workspace and a different commit from the start.
+A retained green result after a lookup error is for display only. Setting a CI
+goal reads the local starting commit, not the remote. A first commit on an
+unborn branch can qualify; an unreadable baseline refuses the goal. A temporary
+failure to observe the workspace blocks completion without erasing an accepted
+tick's run. The next settle can recheck it; a known mismatch needs a fresh tick.
+
+A check run behind another shell prefix than the goal was set
 with (a changed setting, a `/reload`) could never meet it, so the goal pauses for the
 user with that reason, and no turn is spent. The
 extension's own reading only words its message. Only an active goal takes ticks and
@@ -608,8 +636,9 @@ file that cannot be read is an error, not no goal: `set` and the model's clear r
 over it, the session says so at its start and in the Agent Hub, where `e e` clears it.
 Goal files left
 untouched for 30 days are removed when a goal is set. Changes to goals are made one at
-a time, so a pause in the Agent Hub is not lost to a turn's settling, and a handoff
-does not move a goal over one the new session has.
+a time across cores, so a pause in the Agent Hub is not lost to a turn's settling,
+and a handoff does not move a goal over one the new session has. Pi identifies the
+goal and turn being settled: the second of two clients settling it gets no continuation.
 
 `oms_goal` is on demand: `tool_search` finds it by "persistent" ("goal" would load
 `oms_handoff` too, whose brief has a goal), and while a goal is
@@ -709,8 +738,14 @@ work in a fork the checks are read where its pull request is.
 A commit GitHub does not know has no `pushed_at`; a pull request at another commit says
 so; a check that ran again counts once, with its newest run; a running workflow whose
 next job has no check yet is still pending, and one that could not start has failed; more
-checks than one answer holds are `unknown`, not passed. Nothing passes that GitHub itself
-calls failed. The merged commit has checks of its own and is only named.
+contexts or suites than one answer holds prevent a pass. A pending or expected
+rollup still waits even when the visible checks are green. When GitHub exposes
+required status checks on the branch or the matching open PR's base through
+`branchProtectionRule`, a missing name, wrong app or skipped required job also
+waits. A check GitHub does not expose there or in the rollup cannot be inferred.
+This is not a merge authorization or a query of every organization ruleset.
+Nothing passes that GitHub itself calls failed. The merged commit has checks of
+its own and is only named.
 
 All sessions share one answer per commit (`cache.rs`): while one asks, the others
 wait for it. It is asked again after a commit, a push, a change of branch or a `gh`

@@ -30,15 +30,17 @@ const MOST_NAMED: usize = 10;
 /// fork and those whose branch is gone; a name alone would fit other people's too.
 const QUERY: &str = "query($owner:String!,$name:String!,$ref:String!,$oid:GitObjectID!){
 viewer{login} repository(owner:$owner,name:$name){nameWithOwner
-ref(qualifiedName:$ref){associatedPullRequests(first:5,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{...pull}}}
+ref(qualifiedName:$ref){...required associatedPullRequests(first:5,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{...pull}}}
 object(oid:$oid){...on Commit{...checks associatedPullRequests(first:5){nodes{...pull}}}}}}
+fragment required on Ref{branchProtectionRule{requiresStatusChecks requiredStatusChecks{context app{slug}}}}
 fragment pull on PullRequest{
+baseRef{...required}
 number title url state isDraft baseRefName headRefOid reviewDecision mergeStateStatus
 repository{nameWithOwner} mergeCommit{oid} commits(last:1){nodes{commit{oid ...checks}}}
 reviewThreads(first:100){nodes{isResolved}}
 reviews(last:20){nodes{submittedAt author{login}}} comments(last:20){nodes{createdAt author{__typename login}}}}
 fragment checks on Commit{
-checkSuites(first:50){nodes{status conclusion createdAt workflowRun{event url workflow{name}}}}
+checkSuites(first:50){totalCount nodes{status conclusion createdAt workflowRun{event url workflow{name}}}}
 statusCheckRollup{state contexts(first:100){totalCount nodes{__typename
 ...on CheckRun{name status conclusion startedAt detailsUrl checkSuite{createdAt app{slug} workflowRun{event workflow{name}}}}
 ...on StatusContext{context state targetUrl}}}}}";
@@ -438,7 +440,20 @@ fn parse(reply: &Value, here: &Here, before: Option<Hosted>) -> Option<Hosted> {
     };
     pulls.sort_by_key(|p| words(p, "/state") != Some("OPEN"));
     let name = words(repo, "/nameWithOwner")?;
-    let theirs = |p| head(p).map(checks).unwrap_or_default();
+    let theirs = |p: &Value| {
+        head(p)
+            .map(|commit| checks(commit, &[&p["baseRef"]]))
+            .unwrap_or_default()
+    };
+    // A PR on this branch can have a different head. Never import its base
+    // requirements into an unrelated local commit or a past merge.
+    let mut refs = vec![&repo["ref"]];
+    if let Some(p) = pulls
+        .first()
+        .filter(|p| this(p) && words(p, "/state") == Some("OPEN"))
+    {
+        refs.push(&p["baseRef"]);
+    }
     let pull = pulls
         .first()
         .and_then(|p| Some((pull(p, here, me)?, theirs(p))));
@@ -447,7 +462,9 @@ fn parse(reply: &Value, here: &Here, before: Option<Hosted>) -> Option<Hosted> {
         repo: name.into(),
         commit: here.commit.clone(),
         pushed_at: object.map(|_| known.unwrap_or_else(crate::now)),
-        checks: object.map(checks).unwrap_or_default(),
+        checks: object
+            .map(|commit| checks(commit, &refs))
+            .unwrap_or_default(),
         pull: None,
     };
     if let Some((mut pull, checks)) = pull {
@@ -501,7 +518,7 @@ fn pull(row: &Value, here: &Here, me: Option<&str>) -> Option<Pull> {
     })
 }
 
-fn checks(commit: &Value) -> Checks {
+fn checks(commit: &Value, refs: &[&Value]) -> Checks {
     let none = Value::Null;
     let rollup = commit.get("statusCheckRollup").unwrap_or(&none);
     let all: Vec<_> = rows(rollup, "/contexts/nodes").collect();
@@ -524,7 +541,8 @@ fn checks(commit: &Value) -> Checks {
     let counts = |row: &&Value| last.get(&flow(row)) == Some(&start(row));
     let mut out = tally(all.iter().copied().filter(counts));
     // GitHub itself still counts an earlier one.
-    let bad = matches!(words(rollup, "/state"), Some("FAILURE" | "ERROR"));
+    let state = words(rollup, "/state");
+    let bad = matches!(state, Some("FAILURE" | "ERROR"));
     if bad && out.failed + out.cancelled == 0 {
         out = tally(all.iter().copied());
     }
@@ -535,7 +553,9 @@ fn checks(commit: &Value) -> Checks {
     // that waits for another has none yet. Suites of other apps may stay queued
     // for ever and do not count.
     let mut flows = BTreeMap::new();
+    let mut suites = 0;
     for suite in rows(commit, "/checkSuites/nodes") {
+        suites += 1;
         let run = suite.get("workflowRun").filter(|r| r.is_object());
         let Some(run) = run else { continue };
         let key = (words(run, "/workflow/name"), words(run, "/event"));
@@ -545,7 +565,38 @@ fn checks(commit: &Value) -> Checks {
             *seen = (began, suite);
         }
     }
-    let mut waits = false;
+    // A green subset proves nothing about a workflow beyond the page or
+    // an expected check which the rollup already knows about but which has
+    // not posted a context yet.
+    if let Some(total) = commit
+        .pointer("/checkSuites/totalCount")
+        .and_then(Value::as_u64)
+    {
+        out.unseen = out.unseen.saturating_add(total.saturating_sub(suites));
+    }
+    // Rollup SUCCESS may precede a required workflow posting its first job.
+    // Only the current attempt and (where specified) the right app count.
+    let missing = refs.iter().any(|branch| {
+        let rule = &branch["branchProtectionRule"];
+        if rule["requiresStatusChecks"] != true {
+            return false;
+        }
+        let Some(required) = rule["requiredStatusChecks"].as_array() else {
+            return true;
+        };
+        required.iter().any(|need| {
+            let Some(name) = words(need, "/context") else {
+                return true;
+            };
+            !all.iter().copied().filter(counts).any(|row| {
+                words(row, "/name").or_else(|| words(row, "/context")) == Some(name)
+                    && words(need, "/app/slug")
+                        .is_none_or(|app| words(row, "/checkSuite/app/slug") == Some(app))
+                    && !matches!(words(row, "/conclusion"), Some("SKIPPED" | "NEUTRAL"))
+            })
+        })
+    });
+    let mut waits = missing || matches!(state, Some("PENDING" | "EXPECTED"));
     for ((name, _), (_, suite)) in flows {
         waits |= words(suite, "/status") != Some("COMPLETED");
         let what = match words(suite, "/conclusion") {

@@ -785,6 +785,26 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Result { id, patch, .. } => {
             let run = manager.get(&id)?;
             let text = manager.store.result(&id)?;
+            if run
+                .workspace_observation
+                .as_ref()
+                .is_some_and(|o| o.goal_id.is_some())
+                && !patch
+            {
+                let verification = oms_core::goal::evidence(&manager, &run).await;
+                if json {
+                    show(
+                        json!({"run": rpc::view(&run), "text": text, "verification": verification}),
+                    );
+                } else {
+                    report(&run, &text);
+                    say!(
+                        "goal evidence: {verification:?} — {}",
+                        verification.reason()
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
             match &run.patch {
                 _ if json => show(json!({"run": rpc::view(&run), "text": text})),
                 Some(path) if patch => {

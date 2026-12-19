@@ -163,6 +163,14 @@ export interface Paid {
 	cost: string;
 }
 
+interface WorkspacePoint {
+	tree: string;
+	omitted: number;
+	index?: string;
+	head?: string;
+	clean?: boolean;
+}
+
 export interface Run {
 	id: string;
 	action: (typeof RUN_ACTIONS)[number];
@@ -205,8 +213,10 @@ export interface Run {
 	exit_code: number | null;
 	log: string | null;
 	workspace_observation?: {
-		before: { tree: string; omitted: number; head?: string; clean?: boolean } | null;
-		after: { tree: string; omitted: number; head?: string; clean?: boolean } | null;
+		goal_id?: string;
+		ready_workers?: string[];
+		before: WorkspacePoint | null;
+		after: WorkspacePoint | null;
 		machine?: string;
 		environment?: string[];
 	};
@@ -307,11 +317,15 @@ export interface Project {
 }
 
 /** The goal of a session, as the core keeps it. */
+type Verification = "unverified" | "valid" | "stale" | "inconclusive" | "failed";
+
 export interface Goal {
+	id?: string;
 	objective: string;
 	check: string | null;
 	ci: boolean;
-	items: { text: string; command: string | null; done: boolean; evidence: string | null; verified: boolean }[];
+	head?: string | null;
+	items: { text: string; command: string | null; worker?: string; done: boolean; evidence: string | null; verified: boolean; run?: string | null; verification?: Verification }[];
 	stop_when: string | null;
 	cwd: string;
 	state: "active" | "paused" | "met" | "stopped";
@@ -328,7 +342,7 @@ export interface Goal {
 	limits: number;
 	prefix: string | null;
 	check_secs: number;
-	checks: { at: number; said: string; passed: boolean }[];
+	checks: { at: number; said: string; passed: boolean; run?: string | null; verification?: Verification }[];
 	progress: string | null;
 	started_at: number;
 }
@@ -341,7 +355,7 @@ export type GoalOp =
 			check?: string;
 			ci?: boolean;
 			/** A criterion with a command is verified by a run of it; without one it can only be claimed. */
-			criteria?: { text: string; command?: string }[];
+			criteria?: { text: string; command?: string; worker?: string }[];
 			stop_when?: string;
 			turns?: number;
 			tokens?: number;
@@ -362,7 +376,7 @@ export type GoalOp =
 	| { op: "move"; to: string }
 	| { op: "update"; progress?: string; item?: number; evidence?: string; run?: string }
 	/** `run`: the check's run, which the core verifies; CI it reads itself. */
-	| { op: "settle"; tools: number; tokens: number; continued: boolean; run?: string; said: string; signature: string };
+	| { op: "settle"; goal_id?: string; turn?: number; tools: number; tokens: number; continued: boolean; run?: string; said: string; signature: string };
 
 export const EVENT_KINDS = ["status", "activity", "instruction", "recovered", "truncated"] as const;
 

@@ -317,6 +317,12 @@ pub struct JobRequest {
 /// where the command ran: what a verification result names.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct WorkspaceObservation {
+    /// Only a check selected when this goal was active can prove it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_id: Option<String>,
+    /// Required goal workers known to have succeeded before the check began.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ready_workers: Vec<String>,
     pub before: Option<WorkspacePoint>,
     pub after: Option<WorkspacePoint>,
     /// The host name: a state directory may be shared.
@@ -331,6 +337,9 @@ pub struct WorkspaceObservation {
 pub struct WorkspacePoint {
     pub tree: String,
     pub omitted: usize,
+    /// Identity of the staging area, absent on old or incomplete observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
     /// The commit checked out; the tree holds the files as they were, changes included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,

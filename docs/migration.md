@@ -4,6 +4,12 @@ New clones use `v2` by default. Existing checkouts stay on their current branch.
 Follow the [quick start](../README.md#quick-start) to install V2 alongside V1.
 V2 does not import or overwrite V1 settings or run history.
 
+When updating V2, an active goal can keep its notes and limits, but an older
+check without a workspace snapshot tied to that goal cannot prove completion.
+Ask Pi to run those checks again. If an older CI goal has no starting commit,
+OMS pauses it instead of spending turns on an unverifiable result. Set a new
+CI goal before the next change. A goal that already ended stays in its history.
+
 | | V1 | V2 |
 |---|---|---|
 | Branch | `main` (legacy) | `v2` (default) |

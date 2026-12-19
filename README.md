@@ -121,7 +121,9 @@ Ask in plain words; the agent finds and uses the right tool itself:
   there too. `/resume` goes back.
 - "Fix it until the tests pass": Pi shows the goal in the HUD. After each turn OMS
   checks GitHub CI or runs the commands you approved. A model's claim alone doesn't
-  count as success. Pi stops at its limits (20 turns by default, 50 maximum), after
+  count as success. If you edit or stage files after a check, OMS asks for fresh
+  [evidence](docs/architecture.md#a-goal). A passing CI run must cover the clean
+  commit checked out here. Pi stops at its limits (20 turns by default, 50 maximum), after
   three turns without a tool call, or when the same failure persists. Escape pauses
   the goal. In the Agent Hub, `g` pauses or resumes it and `e` ends it. Goals survive
   `/reload` and handoffs. A new session in the same directory may suggest `/resume`
