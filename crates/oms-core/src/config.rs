@@ -67,6 +67,10 @@ pub struct Billing {
     pub overage_margin_percent: f64,
     /// How often a run looks at limits its provider does not announce.
     pub recheck_secs: u64,
+    /// Set by [`Config::never_paying`], never by a file: nothing may be paid, whatever
+    /// an account says.
+    #[serde(skip)]
+    pub never_pay: bool,
 }
 
 impl Default for Billing {
@@ -83,6 +87,7 @@ impl Default for Billing {
             on_quota_exhausted: OnExhausted::SwitchOrStop,
             overage_margin_percent: 2.0,
             recheck_secs: 60,
+            never_pay: false,
         }
     }
 }
@@ -389,6 +394,25 @@ impl Default for GoalSettings {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct LocalSettings {
+    /// Let OMS pick a model on a computer of the user's for light work, once a run
+    /// on it has succeeded and while its server answers.
+    pub auto: bool,
+    /// Runs one server of the user's takes at once, named or not.
+    pub workers: usize,
+}
+
+impl Default for LocalSettings {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            workers: 4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub billing: Billing,
     pub limits: Limits,
@@ -409,6 +433,7 @@ pub struct Config {
     pub bash: bool,
     pub notify: Notify,
     pub goal: GoalSettings,
+    pub local: LocalSettings,
     pub providers: BTreeMap<String, Provider>,
     pub accounts: BTreeMap<String, Account>,
     pub machines: BTreeMap<String, Machine>,
@@ -430,6 +455,7 @@ impl Default for Config {
             bash: true,
             notify: Notify::default(),
             goal: GoalSettings::default(),
+            local: LocalSettings::default(),
             providers: BTreeMap::new(),
             accounts: BTreeMap::new(),
             machines: BTreeMap::new(),
@@ -458,6 +484,9 @@ impl Config {
     fn checked(mut self, state: &Path) -> std::result::Result<Self, String> {
         if self.billing.strict_no_overage && self.billing.allow_credit_overage {
             return Err("strict_no_overage and allow_credit_overage exclude each other".into());
+        }
+        if !(1..=64).contains(&self.local.workers) {
+            return Err("local.workers: 1 to 64 runs per server".into());
         }
         if let Height::Rows(rows) = self.hud.height
             && !(2..=60).contains(&rows)
@@ -564,7 +593,8 @@ impl Config {
 
     /// Whether runs of this login may be paid per use.
     pub fn may_pay(&self, id: &str) -> bool {
-        self.metered_allowed() || self.accounts.get(id).is_some_and(|a| a.metered)
+        !self.billing.never_pay
+            && (self.metered_allowed() || self.accounts.get(id).is_some_and(|a| a.metered))
     }
 
     /// User settings over the built-in preference table.
@@ -606,6 +636,18 @@ impl Config {
 
     pub fn metered_allowed(&self) -> bool {
         !self.billing.subscription_only && self.billing.allow_metered_api
+    }
+
+    /// For work that starts while nobody watches, such as a schedule's: subscriptions
+    /// only, whatever this config would otherwise allow to be paid.
+    pub fn never_paying(&mut self) {
+        let b = &mut self.billing;
+        b.subscription_only = true;
+        b.allow_metered_api = false;
+        b.allow_paid_fallback = false;
+        b.require_paid_confirmation = true;
+        b.allow_credit_overage = false;
+        b.never_pay = true;
     }
 }
 
@@ -743,6 +785,14 @@ mod tests {
         assert_eq!(agy.fragments(Profile::Fast), ["carbon"]);
         assert_eq!(agy.fragments(Profile::Deep), ["neon"]);
         assert_eq!(agy.exclude.unwrap(), ["argon", "orchestrator"]);
+        for workers in [0, 65] {
+            let cfg: Config = toml::from_str(&format!("[local]\nworkers = {workers}")).unwrap();
+            assert!(
+                cfg.checked(Path::new("."))
+                    .unwrap_err()
+                    .contains("local.workers")
+            );
+        }
     }
 
     #[test]

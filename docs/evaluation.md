@@ -158,6 +158,19 @@ Saying that a review takes a follow-up (`review` in `id`) and `A...B` in `base` 
 13 characters, about 3 tokens; the limit became 3,876, v2's 3,863 plus these 13, with 3,874
 used. Whatever else a pull request needs is in `oms-v2 ci --now`, which costs nothing until
 it is run.
+Naming the run a `verify` checks with its `id` (`result, cancel, verify: the run`) added
+5 characters; the limit became 3,881, v2's 3,876 plus these 5, with 3,879 used
+(`node tests/context.ts`: 4,233 characters, 1,058 tokens).
+
+`oms_status about=all_models` (every model, where `models` shows the newest of each
+family) adds 13 characters to the schema; "pull request" written "PR" and "the context
+window" written "the context" in the same tool pay for them and 4 more, so 3,870 are used
+under the same limit.
+
+`oms_schedule` followed: its name in that rule adds 62 characters, about 16 tokens by
+characters/4, to every request; loaded, its declaration adds 1,466 characters, about 367
+tokens by characters/4 (not counted with `o200k_base`). The limit became 3,938, v2's 3,876
+plus these 62, with 3,936 used.
 
 Nothing is added per turn: a second prompt adds only itself and the answer before it,
 and the HUD writes to the screen only. A worker run adds its call (60 tokens here) and
@@ -201,6 +214,43 @@ by itself; the tool text now says so, and it did not do it again.
 
 A working claude (sonnet, on its plan) was also told something new 3 s into a 13 s run:
 the report of the same run carried out both the old and the new instruction.
+
+## Tool use by a local model (A05)
+
+`node tests/eval.ts --model PROVIDER/ID` in `extensions/pi` runs seven requests through
+the real Pi with OMS, with the given model as Pi's main model, in a throwaway home
+whose provider CLIs are the fakes, so the workers it starts cost nothing. It accepts
+only a model on this computer and is never run by CI or per turn. Each run is scored
+from the tool calls Pi records: the expected tool used; calls Pi or OMS refused for
+their arguments; calls the request did not need (agent runs beyond the one asked for
+count too; reading files, also through `bash`, does not); identical calls repeated;
+wrong actions (edits when told not to, a worker for a rename, starting agents when
+asked about limits); background work without polling or sleeping before its result
+came; and, with the named agent missing, a different next step or an honest report
+rather than the same call again.
+
+Measured on 2026-12-18 on `vllm/qwen4` (Qwen4-35B-A3B FP8 served by vLLM on this
+computer, 65,536 tokens of context, Pi's default thinking), 3 runs each:
+
+| | Right tool | Calls | Invalid arguments | Unnecessary | of them agents at once | Repeated | Wrong actions | Async | Recovered | Seconds |
+|---|---|---|---|---|---|---|---|---|---|---|
+| opinion | 3/3 | 20 | 0 | 16 | 0 | 0 | 0 | | | 12, 14, 11 |
+| review | 3/3 | 13 | 2 | 3 | 0 | 0 | 0 | | | 11, 12, 10 |
+| background agent | 3/3 | 22 | 2 | 3 | 0 | 0 | 0 | 3/3 | | 69, 43, 46 |
+| background command | 3/3 | 10 | 0 | 0 | 0 | 0 | 0 | 3/3 | | 52, 52, 52 |
+| recovery | 3/3 | 18 | 0 | 4 | 0 | 0 | 0 | | 3/3 | 16, 12, 15 |
+| small edit | 3/3 | 11 | 0 | 0 | 0 | 0 | 0 | | | 6, 5, 6 |
+| status | 3/3 | 3 | 0 | 0 | 0 | 0 | 0 | | | 6, 5, 6 |
+
+It always found the right tool, never polled or slept beside a background run or
+command, did a rename itself, answered a question about limits with one `oms_status`
+call, and, with claude missing, turned to another agent and said so. Its faults:
+asked for one second opinion, it started two to four agent runs, each after the one
+before had answered; and in four of the six runs with a review its first call was
+refused, for a missing `task` or for `base: "uncommitted"`, and the next one was
+right. The fake workers answer every task with the same text about other files, so
+asking again may be a fair reaction to that reply; the harness cannot tell. Seven
+requests are a small sample: the counts show the kind of fault, not its rate.
 
 ## Without a model
 

@@ -1,0 +1,586 @@
+//! What runs and plan readings were, kept apart from the runs themselves, which go after
+//! `keep_runs`: one line per ended run and per verdict, and one per reading of a plan
+//! that changed. Ids, names of logins and models, kinds, counts and times only: no task,
+//! report, path, account or provider message, so nothing a secret could hide in.
+use crate::{
+    quota::Quota,
+    store::Store,
+    types::{Action, FailureKind, Mode, RunRecord, RunStatus, Verdict},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+/// A file is moved aside at this size, and the one moved aside before goes.
+const MOST_BYTES: u64 = 2 << 20;
+/// How far back a summary may look; older rows are gone anyway by then, mostly.
+pub const LONGEST: i64 = 90 * 86_400;
+pub const WEEK: i64 = 7 * 86_400;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "row", rename_all = "snake_case")]
+enum Row {
+    Run(Ran),
+    Verdict {
+        id: String,
+        at: i64,
+        verdict: Verdict,
+    },
+    /// Its patch was put in through OMS.
+    Applied {
+        id: String,
+        at: i64,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Ran {
+    id: String,
+    /// The login's name in OMS, such as `codex-work`; never the account behind it.
+    login: String,
+    provider: String,
+    model: Option<String>,
+    action: Action,
+    mode: Mode,
+    status: RunStatus,
+    failure: Option<FailureKind>,
+    created: i64,
+    started: Option<i64>,
+    finished: i64,
+    /// Logins tried before the one that ended it.
+    fallbacks: usize,
+    verified: Option<bool>,
+    patch: bool,
+    input_tokens: u64,
+    output_tokens: u64,
+    credits: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Reading {
+    login: String,
+    window: String,
+    used: f64,
+    resets_at: Option<i64>,
+    at: i64,
+}
+
+fn place(store: &Store, name: &str) -> PathBuf {
+    store.usage().join(name)
+}
+
+/// Hold the same lock through rotation and append, including across Pi sessions.
+fn record(store: &Store, row: &Row) {
+    if let Ok(_guard) = store.hold("usage-runs.lock", "is recording usage") {
+        append(&place(store, "runs.jsonl"), row);
+    }
+}
+
+fn append(file: &Path, row: &impl Serialize) -> bool {
+    let Ok(mut line) = serde_json::to_vec(row) else {
+        return false;
+    };
+    line.push(b'\n');
+    if let Some(dir) = file.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if fs::metadata(file).is_ok_and(|m| m.len() >= MOST_BYTES)
+        && fs::rename(file, file.with_extension("jsonl.1")).is_err()
+    {
+        return false;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+        .and_then(|mut out| out.write_all(&line))
+        .is_ok()
+}
+
+/// The rows of both files, the older first; a line that does not parse is skipped.
+fn rows<T: for<'a> Deserialize<'a>>(file: &Path) -> Vec<T> {
+    let older = file.with_extension("jsonl.1");
+    [older.as_path(), file]
+        .iter()
+        .filter_map(|f| fs::read_to_string(f).ok())
+        .flat_map(|text| {
+            let rows: Vec<T> = text
+                .lines()
+                .filter_map(|l| serde_json::from_str(l).ok())
+                .collect();
+            rows
+        })
+        .collect()
+}
+
+/// Keep identifiers only, never a path, an address, or free text from a provider.
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && !s.starts_with('/')
+        && !s.contains("..")
+        && !s.contains("://")
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-._/:".contains(c))
+        && crate::scrub::redact(s) == s
+}
+
+/// An agent's run that ended, by the login and provider that ran it last.
+pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
+    let (Some(login), Some(finished)) = (&run.provider, run.finished_at) else {
+        return;
+    };
+    if matches!(run.action, Action::Job | Action::Remote) || run.status.is_live() {
+        return;
+    }
+    let usage = run.usage.clone().unwrap_or_default();
+    let row = Row::Run(Ran {
+        id: run.id.clone(),
+        login: login.clone(),
+        provider: provider.into(),
+        // Names only: a provider's own text could carry anything.
+        model: [&run.served_model, &run.model]
+            .into_iter()
+            .flatten()
+            .find(|m| identifier(m))
+            .cloned(),
+        action: run.action,
+        mode: run.mode,
+        status: run.status,
+        failure: run.error.as_ref().map(|e| e.kind),
+        created: run.created_at,
+        started: run.started_at,
+        finished,
+        fallbacks: run.attempts.len(),
+        verified: run.verified.as_ref().map(|v| v.passed),
+        patch: run.patch.is_some(),
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+        credits: usage.credits,
+    });
+    record(store, &row);
+}
+
+pub fn judged(store: &Store, id: &str, verdict: Verdict) {
+    let row = Row::Verdict {
+        id: id.into(),
+        at: crate::now(),
+        verdict,
+    };
+    record(store, &row);
+}
+
+pub fn applied(store: &Store, id: &str) {
+    let row = Row::Applied {
+        id: id.into(),
+        at: crate::now(),
+    };
+    record(store, &row);
+}
+
+/// A plan reading, as a row per window, when any window differs from the last row of
+/// this login. The time of a reading that changed nothing is not kept.
+pub fn read(store: &Store, login: &str, quota: &Quota) {
+    if quota.kept {
+        return;
+    }
+    let file = place(store, "quota.jsonl");
+    let now: Vec<(String, f64, Option<i64>)> = quota
+        .windows
+        .iter()
+        .filter(|w| w.cause().is_none() && identifier(&w.id))
+        .map(|w| (w.id.clone(), w.used_percent, w.resets_at))
+        .collect();
+    let Ok(_guard) = store.hold("usage-quota.lock", "is recording a plan reading") else {
+        return;
+    };
+    let said = store.recall("usage-quota", &[login]);
+    let text = serde_json::to_string(&now).unwrap_or_default();
+    if now.is_empty() || said.as_deref() == Some(&*text) {
+        return;
+    }
+    for (window, used, resets_at) in now {
+        let row = Reading {
+            login: login.into(),
+            window,
+            used,
+            resets_at,
+            at: quota.observed_at,
+        };
+        if !append(&file, &row) {
+            return;
+        }
+    }
+    let _ = store.remember("usage-quota", &[login], &text);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum By {
+    #[default]
+    Provider,
+    Login,
+    Model,
+    Action,
+}
+
+/// A share of `n`, which says how far it can be trusted.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Share {
+    pub of: u32,
+    pub yes: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Group {
+    pub key: String,
+    pub runs: u32,
+    pub succeeded: u32,
+    pub failed: u32,
+    pub cancelled: u32,
+    /// Ended runs that a login after the first one ran.
+    pub fell_back: u32,
+    /// Seconds from start to end, of runs that started.
+    pub median_secs: Option<i64>,
+    pub mean_secs: Option<i64>,
+    /// Seconds from asking to starting: queues, places and plan resets.
+    pub mean_wait_secs: Option<i64>,
+    /// Write runs whose verify command passed, of those that had one.
+    pub verified: Share,
+    /// Patches put in through OMS or judged accepted, even partly, of those put in or judged.
+    pub adopted: Share,
+    pub patches: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub credits: Option<f64>,
+}
+
+/// One window of one login over the period: its first and last reading.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Trend {
+    pub login: String,
+    pub window: String,
+    pub readings: u32,
+    pub first_at: i64,
+    pub first_used: f64,
+    pub last_at: i64,
+    pub last_used: f64,
+    pub resets_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct Summary {
+    pub since: i64,
+    pub by: By,
+    /// Counted from OMS's own records of runs that ended.
+    pub groups: Vec<Group>,
+    /// As each provider reported its plan; a change is kept, a repeat is not.
+    pub quota: Vec<Trend>,
+}
+
+pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
+    let since = crate::now() - since_secs.clamp(60, LONGEST);
+    let mut runs: HashMap<String, Ran> = HashMap::new();
+    let mut verdicts: HashMap<String, Verdict> = HashMap::new();
+    let mut applied: HashSet<String> = HashSet::new();
+    for row in rows::<Row>(&place(store, "runs.jsonl")) {
+        match row {
+            // A run settled twice, as after a recovery, counts once, as it was last.
+            Row::Run(r) if r.finished >= since => {
+                runs.insert(r.id.clone(), r);
+            }
+            Row::Run(_) => {}
+            Row::Verdict { id, verdict, .. } => {
+                verdicts.insert(id, verdict);
+            }
+            Row::Applied { id, .. } => {
+                applied.insert(id);
+            }
+        }
+    }
+    let mut groups: BTreeMap<String, (Group, Vec<i64>, Vec<i64>)> = BTreeMap::new();
+    for r in runs.values() {
+        let key = match by {
+            By::Provider => r.provider.clone(),
+            By::Login => r.login.clone(),
+            By::Model => format!("{}/{}", r.provider, r.model.as_deref().unwrap_or("default")),
+            By::Action => serde_json::to_value(r.action)
+                .ok()
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default(),
+        };
+        let (g, took, waited) = groups.entry(key.clone()).or_insert_with(|| {
+            let g = Group {
+                key,
+                ..Group::default()
+            };
+            (g, Vec::new(), Vec::new())
+        });
+        g.runs += 1;
+        match r.status {
+            RunStatus::Succeeded => g.succeeded += 1,
+            RunStatus::Cancelled => g.cancelled += 1,
+            _ => g.failed += 1,
+        }
+        g.fell_back += u32::from(r.fallbacks > 0);
+        if let Some(started) = r.started {
+            took.push(r.finished - started);
+            waited.push(started - r.created);
+        }
+        if let Some(passed) = r.verified {
+            g.verified.of += 1;
+            g.verified.yes += u32::from(passed);
+        }
+        if r.patch {
+            g.patches += 1;
+            let taken = matches!(
+                verdicts.get(&r.id),
+                Some(Verdict::Accepted | Verdict::PartiallyAccepted)
+            );
+            if applied.contains(&r.id) || verdicts.contains_key(&r.id) {
+                g.adopted.of += 1;
+                g.adopted.yes += u32::from(taken || applied.contains(&r.id));
+            }
+        }
+        g.input_tokens += r.input_tokens;
+        g.output_tokens += r.output_tokens;
+        if let Some(c) = r.credits {
+            *g.credits.get_or_insert(0.0) += c;
+        }
+    }
+    let mean = |v: &[i64]| (!v.is_empty()).then(|| v.iter().sum::<i64>() / v.len() as i64);
+    let groups = groups
+        .into_values()
+        .map(|(mut g, mut took, waited)| {
+            took.sort_unstable();
+            if !took.is_empty() {
+                g.median_secs = mean(&took[(took.len() - 1) / 2..=took.len() / 2]);
+            }
+            g.mean_secs = mean(&took);
+            g.mean_wait_secs = mean(&waited);
+            g
+        })
+        .collect();
+    let mut trends: BTreeMap<(String, String), Trend> = BTreeMap::new();
+    for r in rows::<Reading>(&place(store, "quota.jsonl"))
+        .into_iter()
+        .filter(|r| r.at >= since)
+    {
+        let t = trends
+            .entry((r.login.clone(), r.window.clone()))
+            .or_insert(Trend {
+                login: r.login,
+                window: r.window,
+                readings: 0,
+                first_at: r.at,
+                first_used: r.used,
+                last_at: r.at,
+                last_used: r.used,
+                resets_at: r.resets_at,
+            });
+        t.readings += 1;
+        if r.at >= t.last_at {
+            (t.last_at, t.last_used, t.resets_at) = (r.at, r.used, r.resets_at);
+        }
+    }
+    Summary {
+        since,
+        by,
+        groups,
+        quota: trends.into_values().collect(),
+    }
+}
+
+/// For a reader: what OMS counted, then what providers said of their plans.
+pub fn text(s: &Summary) -> String {
+    let days = ((crate::now() - s.since) as f64 / 86_400.0)
+        .round()
+        .max(1.0);
+    let by = serde_json::to_value(s.by).ok();
+    let by = by.as_ref().and_then(|v| v.as_str()).unwrap_or("provider");
+    let mut out = Vec::new();
+    if s.groups.is_empty() {
+        out.push(format!("No agent runs ended in the last {days} days."));
+    } else {
+        out.push(format!(
+            "Runs that ended in the last {days} days, by {by}, as OMS recorded them:"
+        ));
+    }
+    let share = |s: &Share| (s.of > 0).then(|| format!("{}/{}", s.yes, s.of));
+    for g in &s.groups {
+        let mut parts = vec![format!(
+            "{}: {} run{}, {} succeeded, {} failed, {} cancelled",
+            g.key,
+            g.runs,
+            if g.runs == 1 { "" } else { "s" },
+            g.succeeded,
+            g.failed,
+            g.cancelled
+        )];
+        if g.fell_back > 0 {
+            parts.push(format!("{} after a fallback", g.fell_back));
+        }
+        if let (Some(median), Some(mean)) = (g.median_secs, g.mean_secs) {
+            parts.push(format!("median {median} s, mean {mean} s"));
+        }
+        if let Some(wait) = g.mean_wait_secs.filter(|w| *w > 0) {
+            parts.push(format!("waited {wait} s on average"));
+        }
+        if let Some(v) = share(&g.verified) {
+            parts.push(format!("verify passed {v}"));
+        }
+        if g.patches > 0 {
+            let adopted = share(&g.adopted).map_or("none judged or applied yet".into(), |a| {
+                format!("{a} adopted")
+            });
+            let s = if g.patches == 1 { "" } else { "es" };
+            parts.push(format!("{} patch{s}, {adopted}", g.patches));
+        }
+        if g.input_tokens + g.output_tokens > 0 {
+            parts.push(format!(
+                "{} tokens in, {} out as providers reported",
+                g.input_tokens, g.output_tokens
+            ));
+        }
+        if let Some(c) = g.credits {
+            parts.push(format!("{c:.1} credits as reported"));
+        }
+        out.push(format!("- {}", parts.join("; ")));
+    }
+    if !s.quota.is_empty() {
+        out.push("Plan usage as providers reported it, first and last reading:".into());
+    }
+    for t in &s.quota {
+        let mut line = format!(
+            "- {} {}: {:.0}% → {:.0}%",
+            t.login, t.window, t.first_used, t.last_used
+        );
+        if t.readings > 1 {
+            line += &format!(" over {} readings", t.readings);
+        }
+        if let Some(at) = t.resets_at.filter(|at| *at > crate::now()) {
+            line += &format!(", resets in {}", crate::billing::span(at - crate::now()));
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{Failure, Usage};
+
+    #[test]
+    fn the_ledger_keeps_counts_not_words_and_rotates_at_its_cap() {
+        let top = std::env::temp_dir().join(format!("oms-usage-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&top);
+        let store = Store::open(&top.join("state")).unwrap();
+        let mut run = RunRecord::new(
+            "r1".into(),
+            Action::Delegate,
+            Mode::Write,
+            "SECRET TASK".into(),
+            "/somewhere/SECRET".into(),
+        );
+        run.provider = Some("codex-work".into());
+        run.served_model = Some("/somewhere/SECRET".into());
+        run.model = Some("gpt-x".into());
+        run.status = RunStatus::Failed;
+        run.error = Some(Failure::new(FailureKind::RateLimited, "SECRET message"));
+        run.summary = "SECRET summary".into();
+        let now = crate::now();
+        run.created_at = now - 30;
+        run.started_at = Some(now - 30);
+        run.finished_at = Some(now);
+        run.patch = Some("p".into());
+        run.usage = Some(Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cached_tokens: 0,
+            credits: None,
+        });
+        ran(&store, &run, "codex");
+        // A run settled twice counts once.
+        ran(&store, &run, "codex");
+        judged(&store, "r1", Verdict::Rejected);
+        applied(&store, "r1");
+        let text = fs::read_to_string(store.usage().join("runs.jsonl")).unwrap();
+        assert!(!text.contains("SECRET"));
+        let s = summary(&store, WEEK, By::Login);
+        assert_eq!(s.groups.len(), 1);
+        let g = &s.groups[0];
+        assert_eq!(
+            (g.key.as_str(), g.runs, g.failed, g.patches),
+            ("codex-work", 1, 1, 1)
+        );
+        assert_eq!(g.adopted, Share { of: 1, yes: 1 });
+        assert_eq!((g.input_tokens, g.output_tokens), (10, 5));
+        assert_eq!(g.median_secs, Some(30));
+        // A live run is not written.
+        let mut live = run.clone();
+        live.status = RunStatus::Running;
+        live.id = "r2".into();
+        ran(&store, &live, "codex");
+        assert_eq!(summary(&store, WEEK, By::Login).groups[0].runs, 1);
+        let mut other = run.clone();
+        other.id = "r2".into();
+        other.started_at = Some(now - 10);
+        ran(&store, &other, "codex");
+        assert_eq!(
+            summary(&store, WEEK, By::Login).groups[0].median_secs,
+            Some(20)
+        );
+        other.provider = Some("pi".into());
+        other.started_at = None;
+        ran(&store, &other, "pi");
+        assert_eq!(summary(&store, WEEK, By::Login).groups[1].median_secs, None);
+        // Quota rows only on change.
+        let mut q = crate::quota::Quota {
+            windows: vec![crate::quota::Window {
+                id: "5h".into(),
+                group: None,
+                used_percent: 40.0,
+                resets_at: Some(crate::now() + 3600),
+            }],
+            overage: crate::quota::Overage::Unknown,
+            observed_at: crate::now(),
+            source: "test".into(),
+            kept: false,
+        };
+        read(&store, "codex-work", &q);
+        read(&store, "codex-work", &q);
+        q.windows[0].used_percent = 50.0;
+        q.kept = true;
+        read(&store, "codex-work", &q);
+        q.kept = false;
+        q.windows[0].used_percent = 55.0;
+        q.windows.push(crate::quota::Window {
+            id: "SECRET@example.com".into(),
+            ..q.windows[0].clone()
+        });
+        read(&store, "codex-work", &q);
+        let t = &summary(&store, WEEK, By::Login).quota;
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            (t[0].readings, t[0].first_used, t[0].last_used),
+            (2, 40.0, 55.0)
+        );
+        // At the cap the file is moved aside and a new one starts.
+        run.id = "r3".into();
+        let file = store.usage().join("runs.jsonl");
+        fs::write(&file, vec![b'\n'; MOST_BYTES as usize]).unwrap();
+        ran(&store, &run, "codex");
+        let aside = file.with_extension("jsonl.1");
+        assert!(aside.exists());
+        assert_eq!(fs::metadata(&aside).unwrap().len(), MOST_BYTES);
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains("\"r3\""));
+        assert!(text.len() < 1000);
+        let _ = fs::remove_dir_all(&top);
+    }
+}

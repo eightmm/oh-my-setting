@@ -80,6 +80,74 @@ export interface Note {
 	replaces: string | null;
 }
 
+export const SCHEDULE_STATES = ["active", "paused", "done", "cancelled", "expired", "failed"] as const;
+export const SCHEDULE_OUTCOMES = ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"] as const;
+export const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
+
+/** When a schedule fires; times are seconds since the epoch, `daily` the local clock's `HH:MM`. */
+export type When =
+	| { kind: "at"; at: number }
+	| { kind: "every"; minutes: number; from: number }
+	| { kind: "daily"; at: string; days: (typeof DAYS)[number][] }
+	| { kind: "after_run"; run: string }
+	| { kind: "ci"; on: "done" | "failed"; commit: string };
+
+export interface Fire {
+	due: number;
+	at: number;
+	late_secs: number;
+	outcome: (typeof SCHEDULE_OUTCOMES)[number];
+	run: string | null;
+	status: RunStatus | null;
+	note: string | null;
+	/** Skips in a row are kept as one. */
+	count: number;
+}
+
+/** Work the user asked for later, as the core keeps it. */
+export interface Schedule {
+	schema: number;
+	id: string;
+	session: string | null;
+	cwd: string;
+	when: When;
+	do: { kind: "remind"; text: string } | { kind: "agent"; action: (typeof ACTIONS)[number]; task: string; provider?: string; model?: string };
+	until: number | null;
+	approved: boolean;
+	state: (typeof SCHEDULE_STATES)[number];
+	why: string | null;
+	created_at: number;
+	ended_at: number | null;
+	next_due: number | null;
+	fires: number;
+	history: Fire[];
+	/** Fires the session has not been told of yet, by due time. */
+	pending: number[];
+}
+
+/** Exactly one of the times or events, and either `remind` or `task`. */
+export interface ScheduleRequest {
+	session?: string;
+	cwd: string;
+	at?: string;
+	in_minutes?: number;
+	every_minutes?: number;
+	daily?: string;
+	days?: (typeof DAYS)[number][];
+	after_run?: string;
+	ci?: "done" | "failed";
+	until?: string | number;
+	remind?: string;
+	action?: (typeof ACTIONS)[number];
+	task?: string;
+	provider?: string;
+	model?: string;
+	/** The user's yes in a dialog, never a model's word, with the `digest` of what it showed. */
+	approved?: boolean;
+	digest?: string;
+	dry_run?: boolean;
+}
+
 export interface Failure {
 	kind: string;
 	message: string;
@@ -156,6 +224,10 @@ export interface Run {
 	remote?: Work;
 	/** The group it belongs to. */
 	group?: string | null;
+	/** Of a verify: the run whose result it checks. */
+	of?: string;
+	/** The verifies that named this run with `of`. */
+	checked_by?: string[];
 }
 
 /** Runs one request started: answers each alone (`independent`) or the parts of a change (`batch`). */
@@ -306,6 +378,14 @@ export type TaskEvent = { seq: number; at: number } & (
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
 export type Billing = "subscription" | "metered" | "unknown" | "local";
 
+/** An account's models: `lines` the newest of each family, `all` every one; `hidden` are in `all` only. */
+export interface Shelf {
+	id: string;
+	lines: string[];
+	all: string[];
+	hidden: number;
+}
+
 export interface Provider {
 	/** The account; for a CLI's own login this is the provider. */
 	id: string;
@@ -333,6 +413,10 @@ export interface Provider {
 		execution_location?: "cloud" | "local" | "remote" | null;
 		/** When a run of this account on it last succeeded. */
 		last_verified_at?: number | null;
+		/** On a computer of the user's: where its server answers. */
+		endpoint?: string;
+		/** On a computer of the user's: whether its server listed it at the last look. */
+		health?: { up: boolean; why?: string; checked_at: number };
 	}[];
 	models_source: string;
 	quota: {
@@ -340,6 +424,8 @@ export interface Provider {
 		overage: "disabled" | "enabled" | "unknown";
 		observed_at: number;
 		source: string;
+		/** Kept from an earlier reading because this one failed. */
+		kept?: boolean;
 	} | null;
 	/** What OMS can do with it, by capability: see `Support`. Absent from a core built before they were added. */
 	capabilities?: Record<string, Support>;
@@ -373,6 +459,8 @@ export interface RunRequest {
 	/** Set when `paid` rests on the user's yes to every run on that account; `until` is when that yes ends, in seconds since the epoch, `given_ms` when the user gave it. */
 	standing?: { until?: number; given_ms?: number };
 	main_provider?: string;
+	/** For a verify: the ended worker run whose result it checks. */
+	of?: string;
 	session?: string;
 }
 
@@ -519,7 +607,8 @@ export interface Candidate {
 }
 
 export interface Methods {
-	"providers.list": [{ refresh?: boolean }, { providers: Provider[] }];
+	/** `models`: each account's models as the core shows them; absent from a core built before it. */
+	"providers.list": [{ refresh?: boolean }, { providers: Provider[]; models?: Shelf[] }];
 	/** A dry run: who would run, and why, with no model asked. */
 	"route.resolve": [RunRequest, { candidates: Candidate[] }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
@@ -531,7 +620,13 @@ export interface Methods {
 	"projects.overview": [{ cwd: string; sessions?: TerminalSession[] }, { projects: Project[] }];
 	"agent.result": [
 		{ id: string; check_workspace?: boolean },
-		{ run: Run; text: string; workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded" },
+		{
+			run: Run;
+			text: string;
+			workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded";
+			/** The verifies that named it with `of`. */
+			checked_by?: { id: string; provider: string | null; model: string | null; status: RunStatus; independence: string | null }[];
+		},
 	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
 	/** Its event log after `after`, oldest first, and its `seq` now. */
@@ -579,7 +674,7 @@ export interface Methods {
 	"agent.batch": [{ request: RunRequest; tasks: Part[] }, GroupReport];
 	/** `wait` until it ends; `cancel` stops what still runs. */
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
-	"goal.get": [{ session: string }, { goal: Goal | null }];
+	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
 	/** The notes seen from `cwd`, closest first: only those `query` matches, or those `prefer` matches first. `text` has a line for each that fits. */
 	"memory.recall": [{ cwd: string; query?: string; prefer?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
@@ -594,14 +689,28 @@ export interface Methods {
 	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
+	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
+	"usage.summary": [{ since_secs?: number; by?: "provider" | "login" | "model" | "action" }, { summary: unknown; text: string }];
 	/** The checks the project's files name, none run; `text` frames them for the model. */
 	"verify.discover": [{ cwd: string }, { checks: Check[]; skipped: string[]; text: string }];
+	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
+	"schedule.set": [
+		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean },
+		{ schedule: Schedule; needs_approval: boolean; digest: string | null },
+	];
+	/** With `session` and `cwd`, the core tells that session of fires from now on; with `id`, that one with all its fires. */
+	"schedule.list": [
+		{ session?: string; cwd?: string; all?: boolean; id?: string },
+		{ schedules: Schedule[]; timer: { unit: string; armed: boolean; note: string | null } },
+	];
 }
 
 export type Notice =
 	| { method: "agent.started"; params: { run: Run } }
 	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus; resume_at?: number | null; seq?: number } }
 	| { method: "agent.finished"; params: { run: Run } }
-	| { method: "agent.group_finished"; params: GroupReport };
+	| { method: "agent.group_finished"; params: GroupReport }
+	/** `earlier`: of a session in this directory that has gone. */
+	| { method: "schedule.fired"; params: { schedule: Schedule; fire: Fire; earlier: boolean } };
 
 export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);

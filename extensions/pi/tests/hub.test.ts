@@ -232,7 +232,8 @@ test("limits and models are fetched once, on demand", async () => {
 		quota: { windows: [{ id: "monthly", group: null, used_percent: 3.9, resets_at: null }], overage: "unknown", observed_at: 1, source: "x" },
 		capabilities: { write: "unsupported" },
 	};
-	const h = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [provider] }, "projects.overview": { projects: [] } });
+	const replies: Record<string, unknown> = { "agent.list": { runs: [] }, "providers.list": { providers: [provider] }, "projects.overview": { projects: [] } };
+	const h = open([], replies);
 	await h.settle();
 	assert.match(h.text(), /No agents yet/);
 	await h.press(TAB as string);
@@ -240,8 +241,17 @@ test("limits and models are fetched once, on demand", async () => {
 	await h.press(TAB as string);
 	assert.match(h.text(), /kiro: logged in, subscription \(kiro pro\), left monthly 96%, credits unknown, plan used up[^]*#0a1b2c3d[^]*a note/);
 	await h.press(TAB as string);
-	assert.match(h.text(), /\[low\] 272k: m1/);
+	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}\[low\] 272k: m1/);
 	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);
+	// A core that sends its view of the models: the newest, and `a` for all of them.
+	const shelf = { id: "kiro", lines: ["  m2  low  default", "  +1 older hidden"], all: ["  m2  low  default", "  m1  low"], hidden: 1 };
+	replies["providers.list"] = { providers: [provider], models: [shelf] };
+	await h.press("a");
+	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}m1 {2}low\n/);
+	assert.match(h.text(), /a newest only · tab next/);
+	await h.press("a");
+	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}\+1 older hidden\n[^]*\+1 older hidden: pressing a lists every model; a hidden one still runs when named\./);
+	assert.match(h.text(), /a all models · tab next/);
 	h.hub.dispose();
 });
 
@@ -260,6 +270,30 @@ test("the memory tab lists the notes, marks one obsolete and deletes one only af
 	const forgets = h.calls.filter(([m]) => m === "memory.forget").map(([, p]) => p);
 	assert.deepEqual(forgets, [{ cwd: "/w", id: "m1" }, { cwd: "/w", id: "m2", delete: true }]);
 	assert.deepEqual(h.calls.find(([m]) => m === "memory.recall")?.[1], { cwd: "/w", obsolete: true });
+	h.hub.dispose();
+});
+
+test("the schedules tab lists them with their last fires, pauses with p and cancels only after y", async () => {
+	const fire = { due: 100, at: 160, late_secs: 0, outcome: "ended", run: "r9", status: "failed", note: null, count: 1 };
+	const plan = (id: string, state: string, cwd = "/w") => ({
+		schema: 1, id, session: "s", cwd, when: { kind: "every", minutes: 60, from: 0 },
+		do: { kind: "agent", action: "review", task: "check CI\u001b[2J" }, until: null, approved: true, state, why: null,
+		created_at: 1, ended_at: null, next_due: 4000, fires: 1, history: [fire], pending: [100],
+	});
+	const replies = { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "memory.recall": { entries: [], text: "" },
+		"schedule.list": { schedules: [plan("s1", "active"), plan("s2", "paused", "/other/place")], timer: { unit: "u", armed: true, note: null } }, "schedule.set": {} };
+	const h = open([], replies);
+	await h.press(TAB as string, TAB as string, TAB as string, TAB as string, TAB as string);
+	const shown = h.text(120);
+	assert.match(shown, /› s1 active · every 60 min · next [^·]+ · review: check CI\n {3}s2 paused · every 60 min · review: check CI \[place\]/);
+	assert.match(shown, /1 not told to its session yet\n {3}\d\d-\d\d \d\d:\d\d ended r9 failed[^]*p pause\/resume · x cancel/);
+	assert.doesNotMatch(shown, /\u001b/);
+	await h.press("p", DOWN as string, "p", "x");
+	assert.match(h.text(), /Cancel schedule s2\? y cancel/);
+	await h.press("n", "x", "y");
+	const sets = h.calls.filter(([m]) => m === "schedule.set").map(([, p]) => p);
+	assert.deepEqual(sets, [{ id: "s1", op: "pause", approved: true }, { id: "s2", op: "resume", approved: true }, { id: "s2", op: "cancel" }]);
+	assert.deepEqual(h.calls.find(([m]) => m === "schedule.list")?.[1], {});
 	h.hub.dispose();
 });
 

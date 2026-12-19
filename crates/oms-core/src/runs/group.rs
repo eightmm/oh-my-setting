@@ -309,13 +309,7 @@ pub fn compare(parts: &[Part], runs: &[Option<&RunRecord>], main: Option<&str>) 
             label: part.label.clone(),
             run: run.map(|r| r.id.clone()),
             same_model_as: same.map(|(a, _)| a.label.clone()),
-            // By the model's name, or else by the CLI that ran it.
-            same_vendor_as_caller: caller.is_some()
-                && caller
-                    == model.as_deref().and_then(provider::vendor).or_else(|| {
-                        run.and_then(|r| r.provider.as_deref())
-                            .and_then(provider::vendor)
-                    }),
+            same_vendor_as_caller: caller.is_some() && caller == run.and_then(provider::vendor_of),
             model,
             evidence: run.map_or(0, |r| r.evidence.len()),
             tools: run.map_or(0, |r| r.tools),

@@ -34,6 +34,7 @@ log in there with `ssh`; they need nothing of OMS.
 oms-v2                  # in the project: the session that is open there, or a new one
 oms-v2 sessions         # all that are open, the last used first
 oms-v2 projects         # what runs, waits or failed in each project, and what waits for you
+oms-v2 status --usage --by model  # ended runs and plan readings over the last week
 oms-v2 --session NAME   # one of them, from any directory
 oms-v2 --view           # only look; also with --session
 oms-v2 --takeover       # detach the other terminals from it
@@ -110,7 +111,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
   check keeps failing the same way, and then says what is left. Escape pauses it; `g`
   pauses or resumes it and `e` ends it in the Agent Hub; "drop the goal" clears it. What
   you paused or what has ended, Pi replaces only when you ask in a new message. It
-  survives `/reload` and a handoff.
+  survives `/reload` and a handoff. A new session in the same directory points you to
+  `/resume` if another session has a recently active goal. It does not take that goal over.
 - "Go on when the usage limit resets": a goal paused by a usage limit, and an agent run
   that meets one, even when it is asked for, resume at its reset (`waiting for reset 14:05`) if that is known and
   within 24 hours, and are routed and billed anew. A billing error ends the goal instead.
@@ -140,7 +142,7 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 | | |
 |---|---|
 | `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, diffs; apply, judge or cancel |
-| `/oms quota`, `/oms models`, `/oms doctor` | limits, models, login and probe details |
+| `/oms quota`, `/oms models`, `/oms doctor` | limits, models (the newest of each family; `/oms models all` lists every one), login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
@@ -159,6 +161,7 @@ oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # i
 oms-v2 run --dry-run --action review x              # who would run, and why
 oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms-v2 agents | watch | result ID [--patch] | cancel ID
+oms-v2 status --usage --days 30 --by login           # group by provider, login, model or action
 oms-v2 ci                                           # waits for GitHub's checks of this commit
 oms-v2 ci --now [--pr N|URL]                        # how it stands now: checks, failed logs, open threads
 oms-v2 on lab [--submit] -- make bench              # on another computer of yours, on the code as it is here

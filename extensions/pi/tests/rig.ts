@@ -68,6 +68,8 @@ export function rig(options: { bin?: string } = {}): Rig {
 	for (const name of ["codex", "claude", "agy", "kiro-cli", "pi"]) {
 		symlinkSync(join(root, "tests/fake/provider.sh"), join(home, "bin", name));
 	}
+	// No test may arm a real timer.
+	for (const name of ["systemd-run", "systemctl"]) symlinkSync(join(root, "tests/fake/systemd.sh"), join(home, "bin", name));
 	writeFileSync(join(repo, "a.txt"), "hello\n");
 	const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
 	git("init", "-q");

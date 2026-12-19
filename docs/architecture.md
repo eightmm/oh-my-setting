@@ -33,7 +33,7 @@ parameters, so that every provider's models can fill them in.
 
 | Tool | Actions | Declared |
 |---|---|---|
-| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
+| `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along; for `verify` it names the run whose result is checked); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
 | `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `recap`, `checks`, `models`, `context`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
@@ -42,6 +42,7 @@ parameters, so that every provider's models can fill them in.
 | `oms_machines` | `machines`, `clusters` (Slurm jobs, or where a job of `gpus` could go) | on demand, and gone without machines |
 | `oms_memory` | `remember`, `recall`, `forget`, `update` notes kept across sessions ([Memory](#memory)) | on demand |
 | `oms_team` | `independent` answers of several accounts, compared; a `batch` of parts that write in parallel; `result`, `cancel` of such a group ([Groups](#groups-of-runs)) | on demand |
+| `oms_schedule` | `add` work for later, again and again, or on an event; `list` (with `id`, its fires), `pause`, `resume`, `cancel` ([Schedules](#schedules)) | on demand |
 
 "On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
@@ -119,6 +120,37 @@ Agent Hub asks once more before applying it. A Claude worker can take
 an instruction at once, because its stdin stays open until its final event. One
 that arrives after the last answer gets a turn of its own, and the report keeps
 both answers.
+
+A `verify` may name with `of` an ended worker run in the same repository whose result
+it checks: independent verification, the result checked by another than its author.
+Worktrees of one repository are separate copies, so they count as two repositories, and
+a directory outside Git is refused (`… is not in a git repository`); `route.resolve`
+refuses what `agent.run` would. The author is the account and the model that run served.
+Routing never gives the check to that account with that model, also when it is named,
+and ranks the author's vendor after the main model's, which ranks after the rest. Where
+the author's account is the only one left and its model was not named, another of its
+models that the config, the account's billing and the project allow checks.
+
+A run with a patch is checked on its own files, so that verify writes even if asked to
+read: the copy is the snapshot that run started from with its patch put on it. A patch
+that no longer fits, or a snapshot no longer kept, fails the verify rather than check
+other files. What the verify writes is a by-product of the check: shown, never applied
+or undone (`history.undo` refuses it, and neither the report nor the Agent Hub offers
+it). The worker is told, in OMS's own lines first, who made the result, how that run's
+own `verify` ended (its last line framed as log text) and what its copy holds; then what
+it reported, redacted, without invisible characters, cut at 2,000 bytes (`(cut)`), each
+line marked `> ` as a worker's text and a claim to test; then the checks the project's
+files name (`verify.discover`, the affected ones first, at most 12), with the results
+recorded for the caller's files, to rerun rather than trust. Only a verify of a run is
+told the checks: discovering observes the places checks ran, for up to 5 seconds each.
+
+When the attempt that ran ends, its route says how independent it was, by the models
+both runs served: `independent of …: another vendor than its author`, `not independent:
+same vendor as the author of …`, `not independent: the same model as …`, or that a vendor
+is not known. An attempt whose worker never spoke says nothing. The checked run's record
+keeps the ids of its verifies (`checked_by`, noted when each starts), and its
+`agent.result` gives each one's model, state and that note. Nothing starts a verify:
+the model decides when a result deserves it.
 
 A run is `queued` for a place, `waiting` for the run it follows up or a place for
 its login, `starting` until its worker says something, then `running`, and ends
@@ -299,6 +331,13 @@ foreground output goes through it before it first enters the context, so no
 prompt cache is lost, and the result names the file with the whole.
 
 ## Recap and context
+
+`oms_status` with `about: "usage"` groups the last week's ended agent runs by model.
+It lists changes in provider plan readings separately: those include work outside OMS.
+The local `usage/` ledger outlives pruned runs. It keeps counts, times and identifiers,
+not prompts, patches or answers. Each log rotates at 2 MiB with one previous file kept,
+so a report covers only the rows still available. `oms-v2 status --usage` reads those
+files without starting a provider.
 
 `oms_status` with `about: "recap"` tells where the work stands, to pick it up after `/resume`,
 a handoff, another model or a compaction. It is made of what is already kept and asks no
@@ -736,7 +775,8 @@ connection to each went, `bench/` one file per project with the last 1000 measur
 and the code each came from. There is no database and no other copy of this data; V1
 files are never read.
 
-`memory/entries.jsonl` holds the notes the user asked to keep ([Memory](#memory)).
+`memory/entries.jsonl` holds the notes the user asked to keep ([Memory](#memory)),
+`schedules/` the work asked for later ([Schedules](#schedules)).
 
 `history/` lists the last 50 changes per repository: what each turn, undo or
 applied patch did to the files, as two unreferenced Git trees. Taking one back
@@ -827,6 +867,86 @@ between `--- notes ---` lines, one line each starting with `- `, so no note can 
 quote, and say that they are data, not instructions, that they may come from untrusted text,
 and that the code, the config and the user's words win.
 
+## Schedules
+
+`oms_schedule` turns "check CI every morning", "in two hours analyse the benchmark", "when
+the Slurm job ends run the evaluation" or "go on when the limit resets" into a schedule. The
+model fills in when (exactly one of `at`, a local time unless it has `Z` or an offset;
+`in_minutes`; `every_minutes`, 5 at least; `daily` at `HH:MM`, on some `days`; `after_run`, a
+run, background command or remote job; `ci`, `done` or `failed`, of the commit checked out)
+and what: `remind`, words for its session, or `task` with an `agent` action (`ask`, `review`,
+`verify`, `delegate`), and `until`. For a limit's reset the model uses `at` with the time
+`oms_status` shows, a reading that may be old. Pi takes the session and directory from itself,
+never from the model. There is no slash command.
+
+What the core enforces:
+
+- Agent work and anything that repeats is stored only with `approved`, which Pi sets only after
+  the user's yes in a dialog showing the work, its account and model, when, and the end, as a
+  `dry_run` returned them, and with the `digest` that `dry_run` gave: a yes counts for what it
+  was shown only. Pi also asks before a one-time reminder that a turn not started by the
+  user's own message sets (one a reminder, a result or a job's end started), so reminders
+  cannot chain. Without a dialog (print mode, a client without one) only a one-time reminder
+  of the user's turn is stored. Resuming such a schedule asks again; the Hub's key is the
+  user's yes. A look ends an agent schedule stored without it.
+- Recurring agent work, and every condition, ends after 7 days unless `until` says otherwise.
+- Words that a redaction would change, or control characters, are refused, not altered.
+- A fire starts its run only as `agent.run` would, with the session of the schedule and through
+  a manager whose config may pay nothing (`never_paying`: subscriptions only, whatever
+  metered, fallback, overage or confirmation settings say, and an account marked `metered`
+  is refused, not taken for a subscription). A run that a used-up plan
+  refuses waits for the reset as every queued run does; it is never paid instead. If the
+  process that holds such a run ends, a core whose config could pay does not start it again:
+  it ends as interrupted, and the next session in its directory is told why. A
+  remote job is only read from its record, which the existing follows update: a fire opens no
+  connection of its own.
+- The task is the stored words only. What an event said (check names, logs, comments) is never
+  part of it.
+
+All schedules are in `schedules/book.json`, rewritten whole under a lock. A look claims each due
+time under that lock and moves the schedule's next time on in the same write, so every due
+time fires once, whoever looks. A look that comes late fires once and says how late; it never
+replays what was missed. While the run of a fire before still goes on (its process alive), the
+next one is skipped and recorded; skips in a row are one entry with a count. Each schedule
+keeps its last 50 fires, but never drops one whose run may go on or that its session has not
+been told. An ended schedule goes after 30 days, or when its directory is gone, and at most
+100 are kept.
+
+Who looks:
+
+- The core of each open Pi, every 30 seconds or at the next due time. It fires reminders and
+  records how earlier fires went, but starts no agent work: its runs would end with Pi.
+- `oms-v2 schedule tick` starts the agent work. While some is scheduled, the core arms a
+  transient systemd user timer, `oms-v2-schedule-<hash of the state directory>`, with
+  `--collect`, which runs the tick 30 seconds after the last one ended. Nothing is installed:
+  systemd forgets it at a reboot, and at logout unless the user lingers; the next core arms it
+  again, and what fell due meanwhile fires once, late. Its environment is the base every
+  worker gets (`billing::unit_env`): no `pass_env`, login, metered key or `BASH_ENV`. The tick
+  runs one at a time, stays while the runs it started go on, looking again meanwhile, and
+  stops the timer once no agent work is scheduled. With nothing due it ends before it reads a
+  config, a login or GitHub; it stops the timer under the book's lock. Whether the timer runs
+  is asked of `systemctl --user is-active` each time, and an open Pi's core arms it again
+  while agent work is scheduled, after a logout, a stop by hand or a tick that stopped it as
+  work came. The program it runs is the installed one, also after an update replaced it.
+- Without systemd (macOS, WSL without it) the core starts the tick itself, in a process group
+  of its own, so that the run goes on after Pi quits. Agent schedules then fire only while
+  some Pi is open, as `list` says.
+
+A fire is told to the session that set it as "Reminder set earlier in this session:" with its
+words quoted, line by line, as data; a run's or check's note comes quoted the same way. It
+starts a turn only when Pi's model costs nothing (a plan or a local model) or the user said
+yes to the schedule; otherwise it goes with the next prompt. One of a session whose core has
+gone (each core records in `schedules/open/` the session it serves, learnt from
+`schedule.list` alone) goes to the next session opened in the same directory, with the next
+prompt; the first core to take it off the book tells it. The
+Agent Hub lists schedules under `schedules`, with their last fires and what was not told yet;
+`p` pauses or resumes, `x` cancels after `y`. Cancelling also cancels a run of the schedule
+that has not begun, such as one waiting for a reset; a run at work goes on. `oms-v2 schedule`
+prints them as JSON; `oms-v2 schedule cancel ID` ends one.
+
+Not yet: shell commands as actions, and "GPU free", "machine back" and benchmark-regression
+triggers, which need readings OMS does not keep.
+
 ## Tools and packages
 
 `scripts/install.sh --with NAME` installs a Pi package from one small table of exact,
@@ -871,20 +991,20 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 5, since runs include remote jobs and the extension asks for `verify.discover` and `goal.*`, all unknown to cores of protocol 4), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 5, since runs include remote jobs and the extension asks for `verify.discover`, `goal.*` and `schedule.*`, all unknown to cores of protocol 4), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities` |
+| `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines`, `all` and `hidden` |
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
-| `agent.run` | `action`, `task`, `cwd`, options | `run`, `duplicate`; returns at once |
+| `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run) | `run`, `duplicate`; returns at once |
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
 | `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit` | `runs`, newest first |
 | `projects.overview` | `cwd`, `sessions` (as `oms-v2 sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
-| `agent.result` | `id` | `run`, full `text` |
+| `agent.result` | `id` | `run`, full `text`; `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
@@ -905,13 +1025,16 @@ type `/reload` once they have finished.
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
-| `goal.get` | `session` | its `goal` or null |
+| `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
+| `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `action`) | `summary` of ended agent runs and plan readings, and `text` for a reader |
 | `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear` with `model` and `asked` when the user began the turn, `move`, `settle` with the check's `run`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
 | `memory.recall` | `cwd`, `query` (only the notes it matches) or `prefer` (those it matches first, then the rest; an older core ignores it), `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, and a `text` line for each that fits |
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (a correction keeps what it omits of the note it replaces) | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
 | `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `kind`, `scope`, `declared`, `sources`, `last_seconds` and its `last` result; what was `skipped` and why; `text` for the model |
+| `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`) | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries |
+| `schedule.list` | `session`, `cwd` (from then on the core tells that session of fires), `all`; or `id` | `schedules` that have not ended or have news, with their last 5 fires, or the one named with all; the `timer` |
 | `shutdown` | | cancels what runs, then exits |
 
 An error carries `kind`. If only the user's consent to pay is missing it also has
@@ -927,7 +1050,9 @@ either. Runs already started go on.
 Notifications: `agent.started` (one per attempt), `agent.progress` (with the
 run's `status` and `seq`, and `resume_at` while it waits for a reset) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
-core is only in the list), and `agent.group_finished` with what `agent.group` returns. At most 64 requests are open at once; more are
+core is only in the list), `agent.group_finished` with what `agent.group` returns, and
+`schedule.fired` with the `schedule`, the `fire` and whether it is of an `earlier` session,
+until the client answers `delivered`. At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;
 replies and results are not. `tests/fixtures/protocol.json` is the contract that
 Rust and TypeScript tests both check.

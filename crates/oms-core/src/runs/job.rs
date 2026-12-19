@@ -56,6 +56,7 @@ impl Manager {
                 verify: None,
                 accounts: Vec::new(),
                 main_provider: None,
+                of: None,
                 paid: None,
                 standing: None,
                 session: job.session.clone(),

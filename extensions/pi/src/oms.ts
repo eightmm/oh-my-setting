@@ -17,6 +17,7 @@ import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
 import { detached, focused, Notifier } from "./notify.ts";
+import { schedules } from "./schedule.ts";
 import { later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
@@ -215,6 +216,7 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	function receive(notice: Notice): void {
+		if (notice.method === "schedule.fired") return scheduling.fired(notice.params, context);
 		if (notice.method === "agent.progress") {
 			const { id, activity, status, seq, resume_at = null } = notice.params;
 			const run = live.get(id);
@@ -251,6 +253,7 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`Group ${group.id} of another session ended. oms_team result shows it.`, "info");
 			return;
 		}
+		scheduling.begin(false);
 		pi.sendMessage({ customType: "oms-result", content: format.group(report), display: true, details: { group } }, { deliverAs: "steer", triggerTurn: true });
 	}
 
@@ -367,6 +370,7 @@ export default function oms(pi: ExtensionAPI): void {
 		ready.clear();
 		if (!all.length) return;
 		const wakes = !leaving && all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
+		if (wakes) scheduling.begin(false);
 		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
 		for (const { run } of all) forget(run.id);
 		if (wakes) return;
@@ -418,7 +422,7 @@ export default function oms(pi: ExtensionAPI): void {
 	function next(run: Run): Next[] {
 		if (isLive(run)) return [{ tool: "oms_agents", args: { action: "cancel", id: run.id }, why: "stop it" }];
 		const steps: Next[] = [];
-		if (run.patch && run.root && !run.verdict) steps.push({ tool: "oms_changes", args: { id: run.id, action: "apply" }, why: "adopt its patch" });
+		if (run.patch && run.root && !run.of && !run.verdict) steps.push({ tool: "oms_changes", args: { id: run.id, action: "apply" }, why: "adopt its patch" });
 		if (run.action !== "job" && !run.verdict) steps.push({ tool: "oms_agents", args: { action: "result", id: run.id }, why: "record your verdict" });
 		return steps;
 	}
@@ -435,7 +439,7 @@ export default function oms(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String({ description: "Goal, paths, constraints, what to report" })),
-			id: Type.Optional(Type.String({ description: "result, cancel: the run; ask, delegate, review: to follow up" })),
+			id: Type.Optional(Type.String({ description: "result, cancel, verify: the run; ask, delegate, review: follow up" })),
 			provider: Type.Optional(
 				Type.String({ description: "Omit to let OMS choose, or an account from oms_status; paid only if the user asked" }),
 			),
@@ -472,7 +476,7 @@ export default function oms(pi: ExtensionAPI): void {
 				model,
 				effort,
 				profile,
-				continue_run: id,
+				...(action === "verify" ? { of: id } : { continue_run: id }),
 				base: since,
 				...(write ? { mode: "write" as const, ...(verify ? { verify } : {}) } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
@@ -622,7 +626,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	async function result(id: string, { transcript, offset, verdict, check_workspace }: { transcript?: boolean; offset?: number; verdict?: Verdict; check_workspace?: boolean }) {
 		if (verdict) await core.call("agent.verdict", { id, verdict });
-		const { run, text: full, workspace_comparison } = await core.call("agent.result", { id, ...(check_workspace ? { check_workspace } : {}) });
+		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, ...(check_workspace ? { check_workspace } : {}) });
 		// The session that takes over has not read it.
 		if (!isLive(run) && !passing.waiting) known(id);
 		if (transcript) {
@@ -637,7 +641,8 @@ export default function oms(pi: ExtensionAPI): void {
 		const body = format.clean(full || run.summary);
 		const rest = body.length - from - PAGE;
 		const more = rest > 0 ? `\n[${rest} more characters; continue with offset ${from + PAGE}]` : "";
-		const comparison = format.workspaceComparison(workspace_comparison);
+		const checks = (checked_by ?? []).map((c) => `${c.id} (${[c.provider, c.model].filter(Boolean).join(" ")}, ${c.status}${c.independence ? `; ${c.independence}` : ""})`);
+		const comparison = [format.workspaceComparison(workspace_comparison), checks.length ? `Checked by ${checks.join(", ")}.` : ""].filter(Boolean).join("\n");
 		const steps = rest > 0 ? [{ tool: "oms_agents", args: { action: "result", id, offset: from + PAGE }, why: "the next page" }, ...next(run)] : next(run);
 		return reply(`${format.facts(run)}${comparison ? `\n${comparison}` : ""}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run, steps);
 	}
@@ -693,9 +698,15 @@ export default function oms(pi: ExtensionAPI): void {
 		void hud.limits();
 	}
 
-	async function open(ctx: ExtensionContext, tab: Tab): Promise<void> {
+	async function open(ctx: ExtensionContext, tab: Tab, all = false): Promise<void> {
 		context = ctx;
 		if (ctx.mode !== "tui") {
+			const listed = async () => {
+				const { providers, models } = await core.call("providers.list", {});
+				if (tab !== "models") return providers.map((p) => format.provider(p, true));
+				const shown = providers.filter((p) => p.program).map((p) => format.models(p, models, all));
+				return [...shown, ...(all ? [] : format.hidden(models, "/oms models all"))];
+			};
 			const body =
 				tab === "agents"
 					? (await core.call("agent.list", { limit: 30 })).runs.map(format.line)
@@ -705,9 +716,7 @@ export default function oms(pi: ExtensionAPI): void {
 							)
 						: tab === "memory"
 						? [(await core.call("memory.recall", { cwd: ctx.cwd, obsolete: true })).text || "No notes."]
-						: (await core.call("providers.list", {})).providers.map((p) =>
-								tab === "models" ? format.models(p) : format.provider(p, true),
-							);
+						: await listed();
 			const main = tab === "providers" ? await mainLine(ctx) : undefined;
 			if (main) body.unshift(main.text);
 			ctx.ui.notify(body.join("\n") || (tab === "projects" ? "Nothing went on in any project this week." : "No agents yet."), "info");
@@ -729,6 +738,7 @@ export default function oms(pi: ExtensionAPI): void {
 						done: () => done(),
 					},
 					tab,
+					all,
 				);
 				return hub;
 			},
@@ -747,9 +757,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, projects, quota, models, doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "projects", "quota", "models", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "projects", "quota", "models", "models all", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -777,11 +787,11 @@ export default function oms(pi: ExtensionAPI): void {
 					ctx.ui.notify(`Advisor ${value}: ${ADVISOR[value as Mode]}`, "info");
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
-					// The memory tab is reached inside the Hub; it is no command of its own.
-					if (TABS.includes(tab as Tab) && tab !== "memory") {
-						await open(ctx, tab as Tab);
+					// The memory and schedules tabs are reached inside the Hub; they are no commands of their own.
+					if (TABS.includes(tab as Tab) && tab !== "memory" && tab !== "schedules") {
+						await open(ctx, tab as Tab, tab === "models" && value === "all");
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models, doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -806,10 +816,11 @@ export default function oms(pi: ExtensionAPI): void {
 		handler: (ctx) => open(ctx, "agents").catch((error: Error) => ctx.ui.notify(error.message, "error")),
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		context = ctx;
 		arrange();
 		await gate(ctx);
+		scheduling.arrive(ctx);
 		const gone = consent.arrive();
 		if (gone.length) ctx.ui.notify(`Your yes to pay for every run on ${gone.join(", ")} stayed with the earlier session; OMS asks again here.`, "warning");
 		if (skew) warn(skew);
@@ -823,7 +834,7 @@ export default function oms(pi: ExtensionAPI): void {
 			hud.pointer();
 		});
 		const handed = await passing.arrive(ctx);
-		void goal.arrive(ctx, handed);
+		void goal.arrive(ctx, handed, event.reason === "reload");
 		if (!kept) return;
 		// After a handoff the brief comes first, then the results.
 		if (!handed) release();
@@ -833,6 +844,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const { look, tool: changesTool } = changes(pi, core);
 	pi.registerTool({ ...teamTool, exposure: "deferred" });
 	const { tool: memoryTool } = memory(pi, core);
+	const scheduling = schedules(pi, core, () => stale);
 
 	/** Whether the user has other computers; while that is unknown their tool stays findable. */
 	let machinesHere: boolean | undefined;
@@ -848,6 +860,7 @@ export default function oms(pi: ExtensionAPI): void {
 		pi.registerTool({ ...goal.tool, exposure });
 		pi.registerTool({ ...memoryTool, exposure });
 		pi.registerTool({ ...teamTool, exposure });
+		pi.registerTool({ ...scheduling.tool, exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
 		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere === true)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
@@ -872,9 +885,10 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	const troubled = (ctx: ExtensionContext) => (error: Error) => ctx.ui.notify(`Advisor: ${error.message}`, "warning");
-	pi.on("before_agent_start", (event, ctx) =>
-		advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx)),
-	);
+	pi.on("before_agent_start", (event, ctx) => {
+		scheduling.begin(event.messageType === "user");
+		return advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx));
+	});
 	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError));
 	pi.on("agent_settled", async ({ aborted }, ctx) => {
 		try {

@@ -101,6 +101,23 @@ pub struct ModelInfo {
     /// When a run of this account on this model last succeeded, from the run records.
     #[serde(default)]
     pub last_verified_at: Option<i64>,
+    /// For a model on a computer of the user's: the address its server answers at,
+    /// without a user name or password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// For a model on a computer of the user's: whether its server listed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+}
+
+/// What `GET {endpoint}/models` said about a model; no model is called.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    pub up: bool,
+    /// Why it is down, such as `connection refused`, or what it listed instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub checked_at: i64,
 }
 
 impl ModelInfo {
@@ -116,6 +133,8 @@ impl ModelInfo {
             billing: None,
             execution_location: None,
             last_verified_at: None,
+            endpoint: None,
+            health: None,
         }
     }
 }
@@ -131,6 +150,15 @@ pub fn vendor(id: &str) -> Option<&'static str> {
         () if named(&["google", "agy", "gemini"]) => Some("google"),
         () => None,
     }
+}
+
+/// The vendor of the model a run used: by the model's name, or else by the CLI that
+/// ran it.
+pub fn vendor_of(run: &crate::types::RunRecord) -> Option<&'static str> {
+    let model = run.served_model.as_deref().or(run.model.as_deref());
+    model
+        .and_then(vendor)
+        .or_else(|| run.provider.as_deref().and_then(vendor))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -164,6 +192,10 @@ pub struct Status {
     /// When this process read it, to the instant; `checked_at` counts whole seconds.
     #[serde(skip)]
     pub read: Option<std::time::Instant>,
+    /// Why the limits could not be read, where asking for them failed; not where the
+    /// provider has none to report.
+    #[serde(skip)]
+    pub unread: Option<String>,
 }
 
 impl Status {
@@ -189,10 +221,20 @@ impl Status {
             notes: Vec::new(),
             checked_at: crate::now(),
             read: None,
+            unread: None,
         }
     }
     pub fn installed(&self) -> bool {
         self.program.is_some()
+    }
+    /// A reading kept after one that failed.
+    pub fn standing_in(&self) -> bool {
+        self.quota.as_ref().is_some_and(|q| q.kept)
+    }
+    /// The note for limits that could not be read, kept to tell a failure from none.
+    pub fn unread(&mut self, why: String) {
+        self.notes.push(why.clone());
+        self.unread = Some(why);
     }
 }
 
@@ -257,6 +299,26 @@ impl Kind {
             Self::Kiro => "kiro",
             Self::Pi => "pi",
         }
+    }
+    /// The longest one reading may take, all its questions together. Kiro's `/usage`
+    /// opens a chat, which takes longer while the computer is busy.
+    pub fn probe_limit(self) -> std::time::Duration {
+        // For tests that wait for CLIs that never answer.
+        let set = std::env::var("OMS_V2_PROBE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok());
+        std::time::Duration::from_secs(
+            set.map(|s| s.clamp(1, 60))
+                .unwrap_or(if self == Self::Kiro { 25 } else { 15 }),
+        )
+    }
+    /// Whether its limits say if credits pay beyond the plan; agy and Kiro never do.
+    pub fn reports_overage(self) -> bool {
+        matches!(self, Self::Codex | Self::Claude)
+    }
+    /// The longest a reading may take: two tries.
+    pub fn read_limit(self) -> std::time::Duration {
+        2 * self.probe_limit() + std::time::Duration::from_millis(500)
     }
     fn program(self) -> &'static str {
         match self {

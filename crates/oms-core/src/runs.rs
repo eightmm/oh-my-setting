@@ -39,8 +39,40 @@ pub use group::{Group, Report, Task};
 
 pub const DEPTH_ENV: &str = "OMS_V2_DEPTH";
 const STATUS_TTL: i64 = 300;
-/// The longest a reading of one CLI may take, all its questions together.
-pub const PROBE_LIMIT: Duration = Duration::from_secs(15);
+/// How long a good reading stands in for ones that failed. Usage only rises, but by
+/// little in this time, and the margins before credits stay as they are.
+const KEPT: i64 = 900;
+/// How the note of a reading that stands in begins.
+const STANDS: &str = "this reading failed (";
+
+/// Whether a session may answer with a reading it holds, asked at `asked`.
+fn reusable(s: &Status, failed: u32, asked: i64) -> bool {
+    let unsure = s.installed() && s.billing == Billing::Unknown;
+    let expired = s
+        .quota
+        .as_ref()
+        .is_some_and(|q| q.kept && q.observed_at + KEPT <= asked);
+    asked - s.checked_at <= keep_for(failed, unsure) && !expired
+}
+
+/// Seconds a session keeps a reading: an inconclusive one is worth repeating soon;
+/// limits that keep failing (`failed` readings in a row), less and less often.
+fn keep_for(failed: u32, unsure: bool) -> i64 {
+    match failed {
+        0 if unsure => 15,
+        0 => STATUS_TTL,
+        1 => 15,
+        2 => 60,
+        _ => STATUS_TTL,
+    }
+}
+
+/// Seconds the limits of `s` may still stand in for a reading that failed.
+fn kept_for(s: &Status) -> i64 {
+    s.quota
+        .as_ref()
+        .map_or(0, |q| q.observed_at + KEPT - crate::now())
+}
 const MAX_TASK: usize = 256 * 1024;
 const MAX_SUMMARY: usize = 6000;
 /// Instructions a worker has not read yet.
@@ -59,6 +91,19 @@ const LOOKS: usize = 16;
 pub const PARK_LIMIT: i64 = 24 * 3600;
 /// How often one run waits for a reset before it fails with the refusal.
 const PARKS: u32 = 3;
+/// The login whose models on the user's computers OMS may pick unnamed.
+const LOCAL_LOGIN: &str = "pi";
+
+/// Login, model and, for a model on a computer of the user's, its address.
+type Tried = (String, String, Option<String>);
+
+/// A worker's places: held until dropped, or which of them were all taken.
+enum Place {
+    Taken(Vec<std::fs::File>),
+    Full,
+    /// Those of the user's server that the model runs on.
+    ServerFull,
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
@@ -80,6 +125,13 @@ pub enum Notice {
     },
     GroupFinished {
         report: Box<Report>,
+    },
+    /// A schedule fired, or the run it started ended; `earlier`: it is of a session
+    /// that has gone, in the same directory.
+    Fired {
+        schedule: Box<crate::schedule::Schedule>,
+        fire: crate::schedule::Fire,
+        earlier: bool,
     },
 }
 
@@ -164,8 +216,10 @@ pub struct Manager {
     logins: Vec<(Login, Cached)>,
     /// Consecutive failures and time of the last one, per login.
     health: Mutex<HashMap<String, (u32, i64)>>,
+    /// Readings in a row whose limits could not be read, per login.
+    unread: Mutex<HashMap<String, u32>>,
     /// When a run of each login and model last succeeded; read from the records once.
-    verified: Mutex<Option<HashMap<(String, String), i64>>>,
+    verified: Mutex<Option<HashMap<Tried, i64>>>,
     /// How often an identical request already failed in this process.
     repeats: Mutex<HashMap<String, u32>>,
     /// The last withdrawal of a yes to every run, in milliseconds, by session and
@@ -221,7 +275,7 @@ pub async fn together<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Out
     all.into_iter().filter_map(|(_, out)| out).collect()
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     // State behind these locks is valid between statements, so a panic
     // elsewhere does not make it unusable.
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -229,8 +283,18 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Manager {
     pub fn open(notices: Option<mpsc::Sender<Notice>>) -> Result<Arc<Self>> {
+        Self::opened(notices, false)
+    }
+    /// One whose runs are never paid, whatever the config allows: see [`Config::never_paying`].
+    pub fn unpaid(notices: Option<mpsc::Sender<Notice>>) -> Result<Arc<Self>> {
+        Self::opened(notices, true)
+    }
+    fn opened(notices: Option<mpsc::Sender<Notice>>, unpaid: bool) -> Result<Arc<Self>> {
         let paths = Paths::from_env()?;
-        let cfg = Config::load(&paths)?;
+        let mut cfg = Config::load(&paths)?;
+        if unpaid {
+            cfg.never_paying();
+        }
         let store = Store::open(&paths.state)?;
         let names = cfg.accounts.values().filter_map(|a| a.key_env.as_ref());
         scrub::hide(names.filter_map(|name| std::env::var(name).ok()));
@@ -252,6 +316,7 @@ impl Manager {
             depth,
             live: Mutex::default(),
             health: Mutex::default(),
+            unread: Mutex::default(),
             verified: Mutex::default(),
             repeats: Mutex::default(),
             withdrawals: Mutex::default(),
@@ -412,9 +477,12 @@ impl Manager {
                         why =
                             "the process that held it ended while it waited for its plan to reset"
                                 .into();
-                        if let Some(next) = self.repark(&run.id, at).await {
-                            run.route
-                                .push(format!("it waits on for the reset as {next}"));
+                        match self.repark(&run.id, at).await {
+                            Ok(next) => run
+                                .route
+                                .push(format!("it waits on for the reset as {next}")),
+                            Err(Some(held)) => why = format!("{why}; {held}"),
+                            Err(None) => {}
                         }
                     }
                     run.error = Some(Failure::new(FailureKind::Interrupted, why));
@@ -439,43 +507,67 @@ impl Manager {
             what.extend(happened(Some(&before), &run, false));
             self.store.log(&run.id, &mut run.seq, what)?;
             self.store.save(&run)?;
+            self.ledger(&run);
         }
         self.store.prune(self.cfg.limits.keep_runs);
         Ok(())
     }
 
+    /// The ended run in the usage ledger, which outlives `keep_runs`.
+    fn ledger(&self, run: &RunRecord) {
+        let login = run.provider.as_deref().and_then(|id| self.login(id));
+        let kind = login.map_or("unknown", |(l, _)| l.kind.id());
+        crate::usage::ran(&self.store, run, kind);
+    }
+
     /// Starts a run that waited for a reset when its core ended once more, as it was
     /// asked, if that reset is still within [`PARK_LIMIT`]; returns the new id. It
-    /// carries no consent to pay, which belonged to its first start.
-    async fn repark(self: &Arc<Self>, id: &str, at: i64) -> Option<String> {
+    /// carries no consent to pay, which belonged to its first start. A schedule's, held
+    /// where nothing may be paid, is never started again by a core that may pay.
+    /// Says why when it was held back for what it might cost.
+    async fn repark(
+        self: &Arc<Self>,
+        id: &str,
+        at: i64,
+    ) -> std::result::Result<String, Option<String>> {
         if at - crate::now() > PARK_LIMIT {
-            return None;
+            return Err(None);
         }
         #[derive(serde::Deserialize)]
         struct Kept {
             request: RunRequest,
             since: i64,
             parks: u32,
+            #[serde(default)]
+            unpaid: bool,
         }
-        let text = std::fs::read_to_string(self.store.dir(id).join("request.json")).ok()?;
+        let text =
+            std::fs::read_to_string(self.store.dir(id).join("request.json")).map_err(|_| None)?;
         let Kept {
             mut request,
             since,
             parks,
-        } = serde_json::from_str(&text).ok()?;
+            unpaid,
+        } = serde_json::from_str(&text).map_err(|_| None)?;
+        if unpaid && !self.cfg.billing.never_pay {
+            return Err(Some(
+                "a scheduled run goes on only where nothing can be paid, which this process does not promise".into(),
+            ));
+        }
         (request.paid, request.standing) = (None, None);
-        Some(
-            self.launch(request, None, Some((since, parks)))
-                .await
-                .ok()?
-                .run
-                .id,
-        )
+        let started = self.launch(request, None, Some((since, parks))).await;
+        started.map(|r| r.run.id).map_err(|_| None)
     }
 
     /// Every login by its id, the CLIs' own ones first.
     pub fn ids(&self) -> Vec<&str> {
         self.logins.iter().map(|(l, _)| l.id.as_str()).collect()
+    }
+
+    /// The longest a reading of this login may take.
+    pub fn read_limit(&self, id: &str) -> Duration {
+        self.login(id)
+            .map_or(Duration::from_secs(31), |(l, _)| l.kind.read_limit())
     }
 
     fn login(&self, id: &str) -> Option<&(Login, Cached)> {
@@ -513,15 +605,16 @@ impl Manager {
                     run.model,
                     run.finished_at,
                 ) {
-                    let last: &mut i64 = at.entry((login, model)).or_default();
+                    let last: &mut i64 = at.entry((login, model, run.endpoint)).or_default();
                     *last = end.max(*last);
                 }
             }
             at
         });
         for model in &mut status.models {
-            let key = (status.id.clone(), model.id.clone());
+            let key = (status.id.clone(), model.id.clone(), model.endpoint.clone());
             model.last_verified_at = seen.get(&key).copied();
+            model.health = crate::provider::pi::kept_health(&self.store, model);
         }
     }
 
@@ -535,10 +628,15 @@ impl Manager {
 
     async fn look(&self, login: &Login, cached: &Cached, asked: i64, refresh: bool) -> Status {
         let mut slot = cached.lock().await;
+        let failed = self
+            .unread
+            .lock()
+            .unwrap()
+            .get(&login.id)
+            .copied()
+            .unwrap_or(0);
         let fresh = |s: &Status| {
-            // An inconclusive probe is worth repeating soon.
-            let unsure = s.installed() && s.billing == Billing::Unknown;
-            asked - s.checked_at <= if unsure { 15 } else { STATUS_TTL }
+            reusable(s, failed, asked)
                 // Callers that waited for the same probe share it.
                 && (!refresh || s.checked_at > asked)
         };
@@ -546,7 +644,16 @@ impl Manager {
         let stale = slot.as_ref().is_some_and(|s| s.checked_at == 0);
         let mut status = match slot.take().filter(fresh) {
             Some(status) => status,
-            None => self.read(login, refresh || stale).await,
+            None => {
+                let status = self.read(login, refresh || stale).await;
+                let mut unread = self.unread.lock().unwrap();
+                if status.unread.is_some() || status.standing_in() {
+                    *unread.entry(login.id.clone()).or_default() += 1;
+                } else {
+                    unread.remove(&login.id);
+                }
+                status
+            }
         };
         status.state = billing::state(&self.cfg, &status);
         self.verify(&mut status);
@@ -558,24 +665,29 @@ impl Manager {
     /// `STATUS_TTL` ago for the same login, program and settings. `ask` reads at
     /// once, and so for every session that asks at that moment.
     async fn read(&self, login: &Login, ask: bool) -> Status {
-        let secs = PROBE_LIMIT.as_secs();
+        let limit = login.kind.probe_limit();
+        let most = login.kind.read_limit();
+        let secs = limit.as_secs();
         let late = || {
             Failure::new(
                 FailureKind::Timeout,
                 format!("its CLI did not answer within {secs} s"),
             )
         };
-        let until = tokio::time::Instant::now() + PROBE_LIMIT;
-        let probe = async || {
+        let attempt = async || {
             let probe = Kind::probe(login, &self.cfg, &self.paths);
-            let Ok(mut status) = tokio::time::timeout_at(until, probe).await else {
+            let Ok(mut status) = tokio::time::timeout(limit, probe).await else {
                 return Err(late());
             };
             let said = [
                 &mut status.version,
                 &mut status.plan,
                 &mut status.auth_method,
+                &mut status.unread,
             ];
+            if let Some(quota) = &status.quota {
+                crate::usage::read(&self.store, &login.id, quota);
+            }
             for text in said.into_iter().flatten().chain(&mut status.notes) {
                 *text = scrub::redact(text).into_owned();
                 // No address is kept in a file.
@@ -591,11 +703,46 @@ impl Manager {
             }
             Ok(status)
         };
+        // A busy computer or a passing network error: one more try. Then the limits of
+        // the last good reading stand in for a while; one that timed out stays in the cache.
+        let probe = async |last: Option<Status>| {
+            let first = attempt().await;
+            let mut got = match first {
+                Ok(s) if s.unread.is_none() => return Ok(s),
+                _ => attempt().await?,
+            };
+            // A login that now says it is logged out is a new reading, not a failure.
+            if got.unread.is_some()
+                && got.auth != Auth::Required
+                && let Some(last) = last.filter(|l| kept_for(l) > 0)
+                && let Some(quota) = last.quota
+            {
+                let ago = billing::span(crate::now() - quota.observed_at);
+                let why = got.unread.clone().unwrap_or_default();
+                got.notes.retain(|n| *n != why);
+                got.notes
+                    .push(format!("{STANDS}{why}); the one from {ago} ago stands"));
+                // What this reading said about credits wins over the older one.
+                let overage = got.quota.as_ref().map_or(quota.overage, |q| q.overage);
+                got.quota = Some(crate::quota::Quota {
+                    kept: true,
+                    overage,
+                    ..quota
+                });
+                // Codex's guard leaves billing unknown where credits could pay unseen.
+                let free = !login.kind.reports_overage() || overage == Overage::Disabled;
+                if got.billing == Billing::Unknown && free {
+                    got.billing = last.billing;
+                }
+            }
+            Ok(got)
+        };
         // Only a settled subscription login is taken from another session for minutes;
         // a login that is missing, metered or unclear may be changed any moment.
         let fresh = |s: &Status, age: i64| {
-            let settled = s.auth == Auth::Ok && s.billing == Billing::Subscription;
-            age <= if settled { STATUS_TTL } else { 15 }
+            let settled =
+                s.auth == Auth::Ok && s.billing == Billing::Subscription && !s.standing_in();
+            age <= if settled { STATUS_TTL } else { 15 } && !(s.standing_in() && kept_for(s) <= 0)
         };
         // A command such as `status` asks the CLIs itself, and keeps what it read for
         // the sessions and for `doctor`.
@@ -606,11 +753,13 @@ impl Manager {
             // Waiting for another session's reading counts too; a moment more lets a
             // probe of our own that ran out say so in the cache first.
             Some(name) => {
-                let shared = cache::shared(&self.store, name, ask, fresh, async |_| probe().await);
-                let last = until + Duration::from_millis(500);
-                match tokio::time::timeout_at(last, shared).await {
+                let shared = cache::shared(&self.store, name, ask, fresh, probe);
+                match tokio::time::timeout(most, shared).await {
                     Ok(shared) => shared,
-                    Err(_) => return self.late(login, Some(late())),
+                    Err(_) => {
+                        let kept = cache::kept(&self.store, name).and_then(|k| k.value);
+                        return self.standing(login, kept, late());
+                    }
                 }
             }
             None => Err(Failure::invalid("not shared")),
@@ -622,13 +771,41 @@ impl Manager {
                 return status;
             }
             // It did not answer, now or a moment ago: no new reading.
-            Ok(got) if got.error.is_some() => return self.late(login, got.error),
-            _ => match probe().await {
+            Ok(got) if got.error.is_some() => {
+                let why = got.error.clone().expect("checked");
+                return self.standing(login, got.value, why);
+            }
+            _ => match probe(None).await {
                 Ok(status) => status,
                 Err(why) => return self.late(login, Some(why)),
             },
         };
         status.read = Some(Instant::now());
+        status
+    }
+
+    /// A reading that failed: the last good one stands for `KEPT` seconds after it was
+    /// read, saying so, and billing is judged on it; after that nothing is known.
+    fn standing(&self, login: &Login, kept: Option<Status>, why: Failure) -> Status {
+        let Some(mut status) = kept.filter(|s| kept_for(s) > 0) else {
+            return self.late(login, Some(why));
+        };
+        let age = status
+            .quota
+            .as_ref()
+            .map_or(0, |q| crate::now() - q.observed_at);
+        let ago = billing::span(age);
+        status.notes.retain(|n| !n.starts_with(STANDS));
+        status.notes.push(format!(
+            "{STANDS}{}); the one from {ago} ago stands",
+            why.message
+        ));
+        status.checked_at = crate::now();
+        status.read = Some(Instant::now());
+        status.unread = Some(why.message);
+        if let Some(quota) = &mut status.quota {
+            quota.kept = true;
+        }
         status
     }
 
@@ -644,7 +821,10 @@ impl Manager {
         if login.account.metered {
             status.billing = Billing::Metered;
         }
-        status.notes.extend(why.map(|why| why.message));
+        status
+            .notes
+            .extend(why.as_ref().map(|why| why.message.clone()));
+        status.unread = why.map(|why| why.message);
         status
     }
 
@@ -666,6 +846,7 @@ impl Manager {
             if crate::now() - last.observed_at >= every as i64 {
                 let limits = Kind::limits(call.login, &self.cfg, &self.paths, call.program);
                 let Some(quota) = limits.await else { continue };
+                crate::usage::read(&self.store, &call.login.id, &quota);
                 status.quota = Some(quota);
                 if let Some(kept) = &mut *cached.lock().await {
                     kept.quota.clone_from(&status.quota);
@@ -686,16 +867,118 @@ impl Manager {
     }
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
+        // As `start` would run it: a verify of a run with a patch writes.
+        let mut req = req.clone();
+        if self
+            .author_of(&req)
+            .await?
+            .is_some_and(|a| a.patch.is_some())
+        {
+            req.mode = Some(Mode::Write);
+        }
+        let diff = match req.action {
+            Action::Review => workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await,
+            _ => Ok(None),
+        };
+        let size = diff.map(|d| d.map_or(0, |d| d.len())).ok();
+        self.route_sized(&req, size).await
+    }
+
+    /// `diff`: bytes of the diff a review carries.
+    async fn route_sized(
+        &self,
+        req: &RunRequest,
+        diff: Option<usize>,
+    ) -> Result<(Plan, Vec<Status>)> {
         let (ids, wanted) = self.wanted(req)?;
-        let statuses = self.statuses(&wanted, false).await;
-        let plan = self.plan(req, ids, &wanted, &statuses)?;
+        let local = self.local(req, |id| self.kept_status(id));
+        let asked: Vec<&str> = wanted.iter().copied().chain(local).collect();
+        let mut statuses = self.statuses(&asked, false).await;
+        // Only a server that may get this request is asked, at most once a minute.
+        for status in statuses.iter_mut().filter(|s| Some(s.id.as_str()) == local) {
+            for model in status.models.iter_mut() {
+                if model.last_verified_at.is_some() {
+                    model.health = crate::provider::pi::health(&self.store, model, false).await;
+                }
+            }
+        }
+        let plan = self.plan(req, ids, &wanted, &statuses, local, diff)?;
         Ok((plan, statuses))
     }
 
     /// The route over readings the caller has, as `doctor` has them: no CLI is asked.
     pub fn route_on(&self, req: &RunRequest, statuses: &[Status]) -> Result<Plan> {
         let (ids, wanted) = self.wanted(req)?;
-        self.plan(req, ids, &wanted, statuses)
+        let found = |id: &str| statuses.iter().find(|s| s.id == id).cloned();
+        let local = self.local(req, found);
+        let diff = (req.action != Action::Review).then_some(0);
+        self.plan(req, ids, &wanted, statuses, local, diff)
+    }
+
+    /// The login whose models on computers of the user's may take `req` unnamed: one
+    /// of them must have worked in a run before. `status` reads without asking a CLI;
+    /// where it knows no models, a run of that login that worked counts.
+    fn local(
+        &self,
+        req: &RunRequest,
+        status: impl Fn(&str) -> Option<Status>,
+    ) -> Option<&'static str> {
+        let unnamed = req.provider.is_none() && req.continue_run.is_none();
+        if !self.cfg.local.auto || !unnamed || self.login(LOCAL_LOGIN).is_none() {
+            return None;
+        }
+        let worked =
+            |m: &ModelInfo| m.billing == Some(Billing::Local) && m.last_verified_at.is_some();
+        let found = status(LOCAL_LOGIN).filter(|s| !s.models.is_empty());
+        if let Some(found) = found {
+            return found.models.iter().any(worked).then_some(LOCAL_LOGIN);
+        }
+        // Never read yet: a run of Pi that worked is reason enough to read it.
+        let seen = lock(&self.verified);
+        let ran = seen
+            .iter()
+            .flatten()
+            .any(|((login, _, at), _)| login == LOCAL_LOGIN && at.is_some());
+        ran.then_some(LOCAL_LOGIN)
+    }
+
+    /// The run whose result a verify checks: a worker's, ended, in the same repository.
+    /// Worktrees of one repository are separate copies, so they count as two.
+    async fn author_of(&self, req: &RunRequest) -> Result<Option<RunRecord>> {
+        let Some(of) = req.of.as_deref() else {
+            return Ok(None);
+        };
+        if req.action != Action::Verify {
+            return Err(Failure::invalid("`of` belongs to a verify"));
+        }
+        if req.continue_run.is_some() {
+            return Err(Failure::invalid(
+                "`of` starts a verify; a follow-up has the run it checks already",
+            ));
+        }
+        let author = self.get(of)?;
+        if matches!(author.action, Action::Job | Action::Remote) {
+            return Err(Failure::invalid(format!(
+                "run {of} is a command, not a worker's result"
+            )));
+        }
+        if author.status.is_live() {
+            return Err(Failure::invalid(format!(
+                "run {of} has not ended; check its result once it has"
+            )));
+        }
+        let Some(here) = workspace::root(Path::new(&req.cwd)).await else {
+            return Err(Failure::invalid(format!(
+                "{} is not in a git repository, and a verify of a run works in a copy of one",
+                req.cwd
+            )));
+        };
+        if workspace::root(Path::new(&author.cwd)).await != Some(here) {
+            return Err(Failure::invalid(format!(
+                "run {of} worked in another repository"
+            )));
+        }
+        Ok(Some(author))
     }
 
     /// The logins a request may go to, each once, and what it named or `order`.
@@ -739,7 +1022,10 @@ impl Manager {
         ids: &[String],
         wanted: &[&str],
         statuses: &[Status],
+        local: Option<&str>,
+        diff: Option<usize>,
     ) -> Result<Plan> {
+        let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
         let want = Want {
             action: req.action,
             mode: req.mode(),
@@ -748,8 +1034,17 @@ impl Manager {
             model: req.model.as_deref(),
             effort: req.effort.as_deref(),
             main_provider: req.main_provider.as_deref(),
+            author: author.as_ref().map(|r| crate::routing::Author {
+                login: r.provider.as_deref().unwrap_or_default(),
+                model: r.served_model.as_deref().or(r.model.as_deref()),
+                vendor: crate::provider::vendor_of(r),
+            }),
             resume: req.continue_run.is_some(),
             paid: req.consent(),
+            local,
+            profile_named: req.profile.is_some(),
+            task_bytes: req.task.len(),
+            diff_bytes: diff,
         };
         let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
@@ -762,8 +1057,9 @@ impl Manager {
         if req.provider.is_none() {
             // Never read: a login outside `order` is not asked about.
             let unlisted = self.ids().into_iter();
-            let unlisted =
-                unlisted.filter(|id| !wanted.contains(id) && !ids.iter().any(|i| i == *id));
+            let unlisted = unlisted.filter(|id| {
+                !wanted.contains(id) && !ids.iter().any(|i| i == *id) && Some(*id) != local
+            });
             for id in unlisted {
                 // A key account is paid for whatever its CLI says; see `Kind::probe`.
                 let paid = self
@@ -860,7 +1156,9 @@ impl Manager {
         }
         *times += 1;
         // A core that ends meanwhile starts it again from this, with the waits so far.
-        let kept = serde_json::json!({"request": req, "since": since, "parks": times});
+        let unpaid = self.cfg.billing.never_pay;
+        let kept =
+            serde_json::json!({"request": req, "since": since, "parks": times, "unpaid": unpaid});
         let _ = self.store.put(id, "request.json", &kept.to_string());
         let activity = "waiting for reset".to_string();
         let parked = self.update(id, |run| {
@@ -960,6 +1258,14 @@ impl Manager {
             .filter(|p| p.is_dir())
             .ok_or_else(|| Failure::invalid(format!("not a directory: {}", req.cwd)))?;
         req.cwd = cwd.display().to_string();
+        // Its copy holds the run's patch, so a verify of a run with one writes.
+        if self
+            .author_of(&req)
+            .await?
+            .is_some_and(|a| a.patch.is_some())
+        {
+            req.mode = Some(Mode::Write);
+        }
         if req.continue_run.is_some() && req.mode() == Mode::Write {
             return Err(Failure::invalid(
                 "a follow-up continues a read-only run only",
@@ -980,12 +1286,18 @@ impl Manager {
             }
         }
         // Refuse an impossible request now instead of through a failed run.
-        if req.base.is_some() {
-            if req.action != Action::Review {
-                return Err(Failure::invalid("`base` belongs to a review"));
-            }
-            workspace::diff(&cwd, req.base.as_deref()).await?;
+        if req.base.is_some() && req.action != Action::Review {
+            return Err(Failure::invalid("`base` belongs to a review"));
         }
+        let diff = match req.action {
+            Action::Review => workspace::diff(&cwd, req.base.as_deref()).await,
+            _ => Ok(None),
+        };
+        let size = match diff {
+            Ok(diff) => Some(diff.map_or(0, |d| d.len())),
+            Err(e) if req.base.is_some() => return Err(e),
+            Err(_) => None,
+        };
         if let Some(command) = &req.verify {
             if req.mode() != Mode::Write {
                 return Err(Failure::invalid("`verify` belongs to a write run"));
@@ -1007,6 +1319,7 @@ impl Manager {
             asked.continue_run,
             asked.base,
             asked.verify,
+            asked.of,
             asked.accounts,
             member.as_ref().map(|m| (&m.group, &m.salt))
         ])
@@ -1032,7 +1345,7 @@ impl Manager {
         }
         // Only plans that are used up keep it from starting: then it waits in the queue
         // for their reset, as a queued run would. A refusal that offers to pay is told.
-        if let Err(mut e) = self.route(&req).await
+        if let Err(mut e) = self.route_sized(&req, size).await
             && (e.paid.is_some()
                 || self
                     .resumes(&req, &mut e, parked.map_or_else(crate::now, |p| p.0))
@@ -1091,6 +1404,9 @@ impl Manager {
         if let Err(e) = self.open_log(&mut run) {
             lock(&self.live).remove(&run.id);
             return Err(e);
+        }
+        if let Some(of) = &run.of {
+            self.checked(of, &run.id);
         }
         let (me, id) = (self.clone(), run.id.clone());
         // The run it waits for can still end on another provider.
@@ -1157,6 +1473,7 @@ impl Manager {
             }
         }
         lock(&self.live).remove(&run.id);
+        self.ledger(&run);
         // Waiters read the store, so it is written before they wake.
         let _ = finished.send(true);
         self.store.prune(self.cfg.limits.keep_runs);
@@ -1230,6 +1547,7 @@ impl Manager {
         Ok(RunRecord {
             session: req.session.clone(),
             owner: self.me.clone(),
+            of: req.of.clone(),
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)
         })
     }
@@ -1399,6 +1717,27 @@ impl Manager {
             });
         }
         // Once more after a wait for a used-up plan to reset.
+        // What a verify is told besides its task: the result it checks and the
+        // project's checks. A follow-up has it already.
+        let mut context = String::new();
+        // Only for a verify of a run: discovering reads the files and observes the places
+        // checks ran, for up to seconds, which no other verify pays for.
+        // The run it checks, once: one pruned while this waited fails it, never lets it
+        // run unaware of whose result it checks.
+        let author = match req.of.as_deref().map(|of| self.get(of)) {
+            Some(Err(e)) => {
+                let text = format!("the run it checks is no longer kept: {}", e.message);
+                return finish(snapshot(), RunStatus::Failed, Some(Failure::invalid(text)));
+            }
+            found => found.and_then(Result::ok),
+        };
+        if let Some(author) = author.as_ref().filter(|_| resume.is_none()) {
+            context.push_str(&crate::verify::claim(author));
+            let found = crate::verify::discover(&self.store, Path::new(&req.cwd)).await;
+            if let Ok(found) = found {
+                context.push_str(&crate::verify::brief(&found, crate::now()));
+            }
+        }
         'admit: loop {
             let permit = tokio::select! {
                 permit = self.slots.acquire() => permit,
@@ -1410,8 +1749,18 @@ impl Manager {
                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
             }
             let placed = std::time::Instant::now();
+            let review = req.action == Action::Review;
+            let diff = if review {
+                workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
+            } else {
+                Ok(None)
+            };
+            let size = diff
+                .as_ref()
+                .ok()
+                .map(|d| d.as_ref().map_or(0, String::len));
             // Routed again here because limits can change while a run is queued.
-            let (plan, statuses) = match self.route(&req).await {
+            let (plan, statuses) = match self.route_sized(&req, size).await {
                 Ok(found) => found,
                 Err(mut e) => {
                     drop(permit);
@@ -1425,17 +1774,12 @@ impl Manager {
                     }
                 }
             };
-            let review = req.action == Action::Review;
-            let diff = if review {
-                workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
-            } else {
-                Ok(None)
-            };
+            // After routing, so that a refusal is told first, as before.
             let diff = match diff {
                 Ok(found) => found,
                 Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
             };
-            let prompt = prompt(&req, diff.as_deref(), resume.is_some());
+            let prompt = prompt(&req, diff.as_deref(), resume.is_some()) + &context;
             let total = plan.choices.len();
             let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
             for (at, choice) in plan.choices.iter().enumerate() {
@@ -1446,15 +1790,25 @@ impl Manager {
                 }
                 // Every session of this user draws on the same plans.
                 let mut waited = false;
-                let _slots = loop {
-                    match self.take_slots(name) {
-                        Ok(Some(slots)) => break slots,
-                        Ok(None) => {}
+                // A local model OMS picked does not hold the run up while others can take it.
+                let pass = req.provider.is_none() && at + 1 < total;
+                let busy = format!(
+                    "{} runs use the server of {} already",
+                    self.cfg.local.workers, choice.model.id
+                );
+                let taken = loop {
+                    let server = match self.take_slots(name, &choice.model) {
+                        Ok(Place::Taken(slots)) => break Some(slots),
+                        Ok(Place::ServerFull) if pass => break None,
+                        Ok(place) => matches!(place, Place::ServerFull),
                         Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
-                    }
+                    };
                     if !waited {
                         waited = true;
-                        let text = format!("waiting: all places for {name} are taken");
+                        let text = match server {
+                            true => format!("waiting: {busy}"),
+                            false => format!("waiting: all places for {name} are taken"),
+                        };
                         let run = self.update(id, |run| {
                             run.enter(RunStatus::Waiting);
                             run.activity = Some(text.clone());
@@ -1478,17 +1832,44 @@ impl Manager {
                         return finish(snapshot(), RunStatus::Cancelled, Some(stop));
                     }
                 };
+                let Some(_slots) = taken else {
+                    self.update(id, |run| {
+                        run.attempts.push(Attempt {
+                            provider: choice.provider.clone(),
+                            model: Some(choice.model.id.clone()),
+                            error: Failure::new(FailureKind::LimitReached, busy.clone()),
+                        });
+                    });
+                    continue;
+                };
                 // A reading older than the run's place can predate a new login or a full plan.
                 let old = statuses
                     .iter()
                     .find(|s| s.id == name)
                     .is_none_or(|s| s.read.is_none_or(|at| at < placed));
-                if at > 0 || waited || old {
-                    let fresh = self.statuses(&[name], true).await;
+                // A server of the user's that OMS picked may have stopped since the answer
+                // routing went by, which can be a minute old.
+                let down = match req.provider {
+                    None if choice.model.endpoint.is_some() => {
+                        let health = crate::provider::pi::health(&self.store, &choice.model, true);
+                        health.await.filter(|h| !h.up).map(|h| {
+                            let why = h.why.unwrap_or_default();
+                            let text = format!("{} is down: {why}", choice.model.id);
+                            Failure::new(FailureKind::TransportError, text)
+                        })
+                    }
+                    _ => None,
+                };
+                if at > 0 || waited || old || down.is_some() {
                     let paid = req.consent();
-                    let admitted = fresh
-                        .first()
-                        .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0, paid));
+                    let admitted = match down {
+                        Some(e) => Some(Err(e)),
+                        None => self
+                            .statuses(&[name], true)
+                            .await
+                            .first()
+                            .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0, paid)),
+                    };
                     if let Some(Err(mut e)) = admitted {
                         if at + 1 == total || stay && e.kind == FailureKind::QuotaExhausted {
                             drop((_slots, permit));
@@ -1535,6 +1916,7 @@ impl Manager {
                     run.started_at = run.started_at.or(Some(crate::now()));
                     run.provider = Some(choice.provider.clone());
                     run.model = Some(choice.model.id.clone());
+                    run.endpoint.clone_from(&choice.model.endpoint);
                     run.effort = choice.effort.clone();
                     run.route = choice.reasons.clone();
                     run.candidates = plan.candidates(at, &run.attempts);
@@ -1581,6 +1963,15 @@ impl Manager {
                     req: &req,
                 };
                 let mut failure = self.execute(call, cancelled.clone()).await.err();
+                // Each attempt starts its route anew, so this says who checked in the
+                // attempt that ran, and nothing for one whose worker never spoke.
+                let ran = snapshot();
+                if ran.status != RunStatus::Starting
+                    && let Some(author) = &author
+                {
+                    let note = crate::verify::independence(author, &ran);
+                    self.update(id, |run| run.route.push(note));
+                }
                 let mut mismatch = false;
                 if let Some(served) = snapshot().served_model {
                     let verdict = served::check(&choice.model.id, &served);
@@ -1628,7 +2019,9 @@ impl Manager {
                     && !mismatch
                     && let Some(seen) = &mut *lock(&self.verified)
                 {
-                    seen.insert((name.to_string(), choice.model.id.clone()), crate::now());
+                    let model = &choice.model;
+                    let key = (name.to_string(), model.id.clone(), model.endpoint.clone());
+                    seen.insert(key, crate::now());
                 }
                 // The run changed this provider's quota; look again before routing.
                 if let Some(status) = &mut *cached.lock().await {
@@ -1702,14 +2095,65 @@ impl Manager {
         }
     }
 
-    /// A place for one worker, among all and for its login.
-    fn take_slots(&self, name: &str) -> Result<Option<[std::fs::File; 2]>> {
-        let limits = &self.cfg.limits;
-        let Some(any) = self.store.slot("all", limits.max_global_workers)? else {
+    /// The files a worker's result left: those its copy started from with its patch
+    /// put on them, for a verify of it. None for a result without a patch.
+    async fn files_of(&self, of: &str, at: &Path) -> Result<Option<workspace::Base>> {
+        let author = self.get(of)?;
+        let Some(patch) = author.patch.as_deref() else {
             return Ok(None);
         };
-        let own = self.store.slot(name, limits.max_provider_workers)?;
-        Ok(own.map(|own| [any, own]))
+        let gone = || {
+            Failure::invalid(format!(
+                "the files run {of} started from are no longer kept"
+            ))
+        };
+        let commit = self.store.base(of).ok_or_else(gone)?;
+        // A run recovered from a lost core may not know its repository; its directory does.
+        let repo = match author.root.as_deref() {
+            Some(root) => std::path::PathBuf::from(root),
+            None => workspace::root(Path::new(&author.cwd))
+                .await
+                .ok_or_else(gone)?,
+        };
+        let base = workspace::Base {
+            commit: commit.trim().to_string(),
+            skipped: Vec::new(),
+        };
+        let (index, out) = (at.with_extension("of-index"), at.with_extension("of.patch"));
+        let stacked = base.stack(&repo, &[Path::new(patch)], &index, &out).await;
+        let _ = std::fs::remove_file(&out);
+        let stacked = stacked.map_err(|e| {
+            Failure::invalid(format!(
+                "the files run {of} started from could not be made: {}",
+                e.message
+            ))
+        });
+        match stacked? {
+            (files, misfits) if misfits.iter().all(Option::is_none) => Ok(Some(files)),
+            (_, misfits) => Err(Failure::invalid(format!(
+                "the patch of run {of} does not fit the files it started from: {}",
+                misfits.into_iter().flatten().collect::<Vec<_>>().join("; ")
+            ))),
+        }
+    }
+
+    /// A place for one worker, among all, for its login and on its server.
+    fn take_slots(&self, name: &str, model: &ModelInfo) -> Result<Place> {
+        let limits = &self.cfg.limits;
+        let Some(any) = self.store.slot("all", limits.max_global_workers)? else {
+            return Ok(Place::Full);
+        };
+        let Some(endpoint) = &model.endpoint else {
+            let Some(own) = self.store.slot(name, limits.max_provider_workers)? else {
+                return Ok(Place::Full);
+            };
+            return Ok(Place::Taken(vec![any, own]));
+        };
+        let server = cache::name("local", &[&crate::provider::pi::server(endpoint)]);
+        Ok(match self.store.slot(&server, self.cfg.local.workers)? {
+            Some(place) => Place::Taken(vec![any, place]),
+            None => Place::ServerFull,
+        })
     }
 
     async fn execute(&self, call: Call<'_>, cancelled: watch::Receiver<bool>) -> Result<()> {
@@ -1719,7 +2163,10 @@ impl Manager {
                 let at = self.store.worktree(call.id);
                 let mut stop = cancelled.clone();
                 let from = Path::new(&call.req.cwd);
-                let base = lock(&self.live).get(call.id).and_then(|l| l.from.clone());
+                let mut base = lock(&self.live).get(call.id).and_then(|l| l.from.clone());
+                if let Some(of) = call.req.of.as_deref().filter(|_| base.is_none()) {
+                    base = self.files_of(of, &at).await?;
+                }
                 let made = tokio::select! {
                     copy = Checkout::create(from, &at, base.as_ref()) => Some(copy?),
                     _ = stop.wait_for(|stop| *stop) => None,
@@ -2113,9 +2560,22 @@ impl Manager {
     pub async fn revert(&self, ask: &history::Request) -> Result<history::Outcome> {
         // `shutdown` waits for this: Git must not be stopped between two files.
         let _writing = self.writing.lock().await;
+        if ask.id.starts_with('r')
+            && let Some(of) = self.get(&ask.id)?.of
+        {
+            return Err(Failure::invalid(format!(
+                "run {} checked run {of}: what it wrote is a by-product of the check, not a change to put in or take out",
+                ask.id
+            )));
+        }
         let history = self.history(&ask.cwd).await?;
         let step = self.step(&history, &ask.id).await?;
-        history.revert(step, ask).await
+        let done = history.revert(step, ask).await?;
+        // An agent's patch put in counts as taken, whatever verdict comes later.
+        if ask.forward && !ask.dry_run && done.entry.is_some() && ask.id.starts_with('r') {
+            crate::usage::applied(&self.store, &ask.id);
+        }
+        Ok(done)
     }
 
     pub fn get(&self, id: &str) -> Result<RunRecord> {
@@ -2425,6 +2885,22 @@ impl Manager {
         stopped
     }
 
+    /// Notes on an ended run that a verify checks it, for its result to name. Best
+    /// effort: a verify runs whether or not the note is kept.
+    fn checked(&self, of: &str, by: &str) {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = lock(&ONE);
+        if let Ok(mut author) = self.store.load(of) {
+            author.checked_by.push(by.into());
+            if let Err(e) = self.store.save(&author) {
+                eprintln!(
+                    "oms: run {of} could not note its verify {by}: {}",
+                    e.message
+                );
+            }
+        }
+    }
+
     pub fn judge(&self, id: &str, verdict: Verdict) -> Result<RunRecord> {
         let mut run = self.store.load(id)?;
         if run.action == Action::Remote {
@@ -2437,6 +2913,7 @@ impl Manager {
         }
         run.verdict = Some(verdict);
         self.store.save(&run)?;
+        crate::usage::judged(&self.store, id, verdict);
         Ok(run)
     }
 
@@ -3013,5 +3490,31 @@ async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verified {
         passed: exit_code == Some(0),
         exit_code,
         tail: scrub::redact(scrub::tail(out.trim_end(), TAIL)).into_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_that_keep_failing_are_asked_for_less_and_less_often() {
+        let waits: Vec<_> = (1..=4).map(|n| keep_for(n, false)).collect();
+        assert_eq!(waits, [15, 60, STATUS_TTL, STATUS_TTL]);
+        assert_eq!((keep_for(0, true), keep_for(0, false)), (15, STATUS_TTL));
+        // A reading that stands in is not reused past 15 minutes from when it was read.
+        let mut s = Status::new("codex", "openai");
+        s.checked_at = 10_000;
+        s.quota = Some(crate::quota::Quota {
+            windows: vec![],
+            overage: Overage::Disabled,
+            observed_at: 10_000 - KEPT + 100,
+            source: String::new(),
+            kept: true,
+        });
+        assert!(reusable(&s, 3, 10_099));
+        assert!(!reusable(&s, 3, 10_100));
+        let secs = |k: Kind| k.probe_limit().as_secs();
+        assert_eq!((secs(Kind::Codex), secs(Kind::Kiro)), (15, 25));
     }
 }

@@ -36,6 +36,7 @@ case "$me $*" in
     exit ;;
 "claude --input-format stream-json "*)
     echo '{"type":"control_response","response":{"request_id":"0","response":{"models":[{"value":"default"},{"value":"opus","supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"sonnet","supportedEffortLevels":["low","medium","high"]},{"value":"haiku","supportedEffortLevels":["low","medium","high"]}]}}}'
+    [ ! -f "$HOME/claude.unread" ] || exit 1
     answer claude.usage '{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"extra_usage":{"is_enabled":false,"credits_can_pay":"no"},"limits":[{"kind":"weekly_all","percent":20,"resets_at":"2099-01-01T00:00:00Z"}]}}}}'
     cat >/dev/null
     exit ;;
@@ -48,7 +49,8 @@ case "$me $*" in
 "kiro-cli whoami"*) answer kiro.login '{"accountType":"BuilderId"}'; exit ;;
 "kiro-cli chat --list-models"*) echo '{"models":[{"model_id":"auto"},{"model_id":"claude-sonnet-9"}]}'; exit ;;
 "kiro-cli chat"*" /usage")
-    printf '%s\n' '{"type":"runFinished","data":{"status":"success","finalText":"Estimated Usage | resets on 2099-01-01 | KIRO PRO\nCredits (10.00 of 1000 covered in plan), 1.0%"}}'
+    [ ! -f "$HOME/kiro.unread" ] || { echo "connection reset by peer" >&2; exit 1; }
+    answer kiro.usage '{"type":"runFinished","data":{"status":"success","finalText":"Estimated Usage | resets on 2099-01-01 | KIRO PRO\nCredits (10.00 of 1000 covered in plan), 1.0%"}}'
     exit ;;
 "pi auth check --provider openai-codex"*) echo '{"status":"ready","authType":"oauth"}'; exit ;;
 "pi auth check --provider openai "*) answer pi.openai '{"status":"not_ready"}'; exit ;;
@@ -177,6 +179,7 @@ huge)
 clean) begin; sleep 1; say "NO FINDINGS"; end "NO FINDINGS" ;;
 secret) begin; say "found $(cat "$HOME/secret")"; end "found $(cat "$HOME/secret")" ;;
 edit) begin; echo "by $me" >"made-by-$me"; echo changed >a.txt; say "edited"; end "edited" ;;
+look) begin; text="a.txt: $(cat a.txt) made: $(ls made-by-* 2>/dev/null | tr '\n' ' ')"; say "$text"; end "$text" ;;
 ignored) begin; mkdir -p config; echo made >config/settings
     # A repository whose settings run a program when Git looks at it.
     printf '#!/bin/sh\necho fired >"%s/fired"\n' "$HOME" >"$HOME/hook"; chmod +x "$HOME/hook"

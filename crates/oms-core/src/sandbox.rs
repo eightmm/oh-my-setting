@@ -517,7 +517,19 @@ mod tests {
     /// The boundary itself, where bwrap works on this host.
     #[tokio::test]
     async fn only_the_copy_and_toolchains_exist_with_no_network_socket_or_key() {
-        let base = scratch("sandbox-test");
+        // Both bind here and connect inside the sandbox need a short Unix socket
+        // path, even when the checkout (or TMPDIR) is deeply nested.
+        use std::os::unix::fs::DirBuilderExt;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = Path::new("/tmp").join(format!("oms-socket-{}-{stamp}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&base)
+            .unwrap();
+        let base = std::fs::canonicalize(base).unwrap();
         let (copy, outside, home) = (base.join("copy"), base.join("outside"), base.join("home"));
         for dir in [
             &copy,
@@ -543,7 +555,10 @@ mod tests {
         let _shown = UnixListener::bind(home.join(".venv/shown.sock")).unwrap();
         let bwrap = match check(&base, Some(&home), &[]).await {
             Ok(bwrap) => bwrap,
-            Err(why) => return required(&why),
+            Err(why) => {
+                let _ = std::fs::remove_dir_all(&base);
+                return required(&why);
+            }
         };
         std::fs::write(copy.join(".git"), "gitdir: elsewhere\n").unwrap();
         let script = r#"echo in >"$0/in"

@@ -7,8 +7,8 @@ use oms_core::{
     quota::Overage,
     rpc,
     runs::Manager,
-    scrub,
-    store::{PAGE, PART},
+    schedule, scrub,
+    store::{PAGE, PART, Store},
     types::{
         Action, Failure, FailureKind, Mode, Profile, Result, RunRecord, RunRequest, RunStatus,
         Verdict,
@@ -30,6 +30,7 @@ mod bench;
 mod ci;
 mod clusters;
 mod doctor;
+mod narrow;
 mod on;
 mod pane;
 mod session;
@@ -57,7 +58,15 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Providers, limits and running agents at a glance.
-    Status,
+    Status {
+        /// Instead: runs that ended and plan readings, from OMS's own records.
+        #[arg(long)]
+        usage: bool,
+        #[arg(long, value_enum, default_value = "provider", requires = "usage")]
+        by: Grouping,
+        #[arg(long, default_value_t = 7, requires = "usage", value_parser = clap::value_parser!(u16).range(1..=90))]
+        days: u16,
+    },
     /// Status plus paths, versions and every probe note, for troubleshooting.
     ///
     /// Local and quick: providers as a Pi session last read them. `--deep` asks
@@ -66,9 +75,13 @@ enum Command {
         #[arg(long)]
         deep: bool,
     },
-    /// Models and efforts each provider offers now.
+    /// Models and efforts each provider offers now: the newest of each family,
+    /// with older versions, dated snapshots and variants counted behind it.
     Models {
         provider: Option<String>,
+        /// Every model, a row each; hidden ones still run when named.
+        #[arg(long)]
+        all: bool,
     },
     /// Run one agent and print its result.
     Run(Run),
@@ -208,6 +221,11 @@ enum Command {
     Jobs(clusters::Jobs),
     /// The sessions that go on here, the last used first.
     Sessions,
+    /// What you asked to happen later, which you set by asking in Pi; `cancel ID` ends one.
+    Schedule {
+        #[command(subcommand)]
+        what: Option<Later>,
+    },
     /// What goes on in each project: runs, patches and goals that wait, sessions and
     /// changes. Read from files here, without Git or SSH; counts, states and run ids only.
     Projects,
@@ -237,6 +255,16 @@ enum Command {
     },
     /// Serve JSON-RPC on stdin and stdout for a harness extension.
     Serve,
+}
+
+#[derive(Subcommand)]
+enum Later {
+    Cancel {
+        id: String,
+    },
+    /// Fire what is due; the schedules' timer runs this.
+    #[command(hide = true)]
+    Tick,
 }
 
 #[derive(Args)]
@@ -283,6 +311,13 @@ enum What {
     Delegate,
     Review,
     Verify,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Grouping {
+    Provider,
+    Login,
+    Model,
+    Action,
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum Depth {
@@ -522,8 +557,19 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         sessions(json);
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Schedule { what } = command {
+        return later(what).await;
+    }
     if let Command::Projects = command {
         return projects(json);
+    }
+    if let Command::Status {
+        usage: true,
+        by,
+        days,
+    } = command
+    {
+        return usage(json, by, days);
     }
     if let Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } = command {
         // Dropped, it closes the connection. What runs there goes on.
@@ -549,11 +595,12 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         | Command::Storage { .. }
         | Command::Cleanup { .. }
         | Command::Jobs(_)
+        | Command::Schedule { .. }
         | Command::Sessions
         | Command::Projects => {
             unreachable!("handled above")
         }
-        Command::Status | Command::Doctor { .. } => {
+        Command::Status { .. } | Command::Doctor { .. } => {
             let deep = match command {
                 Command::Doctor { deep } => Some(deep),
                 _ => None,
@@ -584,7 +631,12 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 return Ok(ExitCode::SUCCESS);
             }
             let wide = providers.iter().map(|p| p.id.len()).max().unwrap_or(0);
+            let small = narrow::width().filter(|_| !full);
             for p in &providers {
+                if let Some(width) = small {
+                    say!("{}", narrow::cut(&provider_short(p), width));
+                    continue;
+                }
                 say!("{}", provider_line(p, wide.max(8)));
                 if let Some(note) = unanswered(p).filter(|_| !full) {
                     say!("         note: {note}");
@@ -627,7 +679,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 }
             }
             say!("\n{} running", live.len());
-            live.iter().for_each(|r| say!("{}", run_line(r)));
+            live.iter().for_each(|r| say!("{}", fitted(r, small)));
             if full {
                 let file = paths.config_file();
                 let state = if file.exists() {
@@ -659,7 +711,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 tools.iter().for_each(|t| say!("{}", t.line()));
             }
         }
-        Command::Models { provider } => {
+        Command::Models { provider, all } => {
             let wanted = match &provider {
                 Some(id) => {
                     manager.cfg.login(id)?;
@@ -678,11 +730,23 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 ));
                 return Ok(ExitCode::SUCCESS);
             }
+            let shelves = oms_core::catalog::shelves(&providers, &manager.cfg, oms_core::now());
+            let wide = providers.iter().map(|p| p.id.len()).max().unwrap_or(0);
             for p in &providers {
-                say!("{} ({})", p.id, p.models_source);
-                for m in &p.models {
-                    say!("  {:<44} {}", m.id, m.efforts.join(" "));
+                say!("{}", provider_line(p, wide));
+                if let Some(shelf) = shelves.iter().find(|s| s.id == p.id) {
+                    let lines = if all { &shelf.all } else { &shelf.lines };
+                    lines.iter().for_each(|l| say!("{l}"));
                 }
+            }
+            let hidden: usize = shelves.iter().map(|s| s.hidden).sum();
+            let fewer = shelves.iter().any(|s| s.lines.len() < s.all.len());
+            if !all && hidden > 0 {
+                say!(
+                    "\n+{hidden} older hidden: `oms-v2 models --all` lists every model; a hidden one still runs when named."
+                );
+            } else if !all && fewer {
+                say!("\n`oms-v2 models --all` lists every model.");
             }
         }
         Command::Run(args) => return start(&manager, args, json).await,
@@ -691,7 +755,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             if json {
                 show(json!(views(&runs)));
             } else {
-                runs.iter().for_each(|r| say!("{}", run_line(r)));
+                let small = narrow::width();
+                runs.iter().for_each(|r| say!("{}", fitted(r, small)));
             }
         }
         Command::Watch { id } => watch(&manager, id).await?,
@@ -768,10 +833,12 @@ async fn providers(manager: &Manager, deep: Option<bool>) -> Vec<Status> {
         return manager.statuses(&ids, true).await;
     }
     let one = async |id: &str| {
-        let read = tokio::time::timeout(doctor::DEEP, manager.statuses(&[id], true)).await;
+        // Each as long as its own reading may take.
+        let most = manager.read_limit(id) + Duration::from_secs(1);
+        let read = tokio::time::timeout(most, manager.statuses(&[id], true)).await;
         let late = || {
             let mut kept = manager.kept_status(id)?;
-            let secs = doctor::DEEP.as_secs();
+            let secs = most.as_secs();
             kept.notes
                 .push(format!("its CLI did not answer within {secs} s"));
             Some(kept)
@@ -816,6 +883,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         paid: None,
         standing: None,
         main_provider: None,
+        of: None,
         session: Some("cli".into()),
     };
     if args.dry_run {
@@ -963,6 +1031,15 @@ fn capabilities(p: &Status) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join("; "))
 }
 
+/// A provider refusal is not a measured percentage of a plan.
+fn window(w: &oms_core::quota::Window) -> String {
+    if w.cause().is_some() {
+        format!("{} blocked", w.id)
+    } else {
+        format!("{} {}", w.id, billing::left(w.used_percent))
+    }
+}
+
 fn provider_line(p: &Status, wide: usize) -> String {
     if !p.installed() {
         return format!("{:<wide$} not installed", p.id);
@@ -986,11 +1063,7 @@ fn provider_line(p: &Status, wide: usize) -> String {
     let quota = match &p.quota {
         None => "quota unknown".into(),
         Some(q) => {
-            let windows: Vec<_> = q
-                .windows
-                .iter()
-                .map(|w| format!("{} {}", w.id, billing::left(w.used_percent)))
-                .collect();
+            let windows: Vec<_> = q.windows.iter().map(window).collect();
             let credits = match q.overage {
                 Overage::Disabled => ", credits off",
                 Overage::Enabled => ", account has credits",
@@ -1039,6 +1112,74 @@ fn run_line(r: &RunRecord) -> String {
     )
 }
 
+/// A run in one line of `width` at most, when the terminal is narrow: what it is
+/// and how it stands, then what it does or why it failed.
+fn fitted(r: &RunRecord, width: Option<usize>) -> String {
+    let Some(width) = width else {
+        return run_line(r);
+    };
+    let until = r.finished_at.unwrap_or_else(oms_core::now);
+    let first = |text: &str| text.lines().next().unwrap_or("").to_string();
+    let what = match r.action {
+        Action::Job => first(r.name.as_ref().unwrap_or(&r.task)),
+        Action::Remote => {
+            let machine = r.remote.as_ref().map_or("?", |w| w.machine.as_str());
+            format!("{machine}: {}", first(&r.task))
+        }
+        _ => r.model.clone().or(r.provider.clone()).unwrap_or_default(),
+    };
+    let said = r
+        .error
+        .as_ref()
+        .map(ToString::to_string)
+        .or(r.activity.clone());
+    let status = json!(r.status);
+    let line = format!(
+        "{} {} {} {}{}",
+        r.id,
+        status.as_str().unwrap_or("?"),
+        narrow::age(until - r.started_at.unwrap_or(r.created_at)),
+        scrub::head(&what, 60),
+        said.map(|s| format!(" · {s}")).unwrap_or_default()
+    );
+    narrow::cut(&scrub::visible(&line, false), width)
+}
+
+/// An account in a few words: what is left, and only what goes wrong besides.
+fn provider_short(p: &Status) -> String {
+    if !p.installed() {
+        return format!("{} not installed", p.id);
+    }
+    let auth = match p.auth {
+        Auth::Ok => None,
+        Auth::Required => Some("login required"),
+        Auth::Unknown => Some("login unknown"),
+    };
+    let metered = (p.billing == Billing::Metered).then_some("METERED");
+    let left = p
+        .quota
+        .as_ref()
+        .map(|q| q.windows.iter().map(window).collect::<Vec<_>>().join(" "));
+    let state = match p.state {
+        State::Exhausted => Some("PLAN USED UP"),
+        State::QuotaStale => Some("reading is old"),
+        _ => None,
+    };
+    let parts = [
+        auth,
+        metered,
+        state,
+        left.as_deref().filter(|l| !l.is_empty()),
+    ];
+    let parts: Vec<&str> = parts.into_iter().flatten().collect();
+    let details = if parts.is_empty() {
+        "limits unknown".into()
+    } else {
+        parts.join(", ")
+    };
+    format!("{}  {details}", p.id)
+}
+
 fn report(run: &RunRecord, text: &str) {
     say!("{}\n", run_line(run));
     say!("{}", if text.is_empty() { &run.summary } else { text });
@@ -1082,6 +1223,68 @@ fn report(run: &RunRecord, text: &str) {
     }
 }
 
+/// `schedule`: the list, a cancel, or the look the timer runs.
+async fn later(what: Option<Later>) -> Result<ExitCode> {
+    let paths = Paths::from_env()?;
+    let store = Store::open(&paths.state)?;
+    let now = oms_core::now();
+    match what {
+        Some(Later::Tick) => {
+            // With nothing due it ends here, before any config or login is read.
+            if schedule::quiet(&schedule::load(&store)?, now) {
+                schedule::settled(&store);
+                return Ok(ExitCode::SUCCESS);
+            }
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let manager = Manager::unpaid(Some(tx))?;
+            tokio::select! {
+                done = schedule::tick(manager.clone()) => done?,
+                () = stop_signal() => manager.shutdown().await,
+            }
+        }
+        // The way to stop one from outside Pi.
+        Some(Later::Cancel { id }) => {
+            let (op, due, approved) = (schedule::Op::Cancel, None, false);
+            let ch = schedule::Change {
+                id,
+                op,
+                due,
+                approved,
+            };
+            let s = schedule::update(&store, &ch, now, &schedule::local_offset)?;
+            schedule::settled(&store);
+            say!("{:#}", json!({"schedule": s}));
+        }
+        None => {
+            let all = schedule::load(&store)?;
+            say!(
+                "{:#}",
+                json!({"schedules": all, "timer": schedule::timer(&store)})
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn usage(json: bool, by: Grouping, days: u16) -> Result<ExitCode> {
+    use oms_core::usage::By;
+    let store = oms_core::store::Store::open(&Paths::from_env()?.state)?;
+    let by = match by {
+        Grouping::Provider => By::Provider,
+        Grouping::Login => By::Login,
+        Grouping::Model => By::Model,
+        Grouping::Action => By::Action,
+    };
+    let summary = oms_core::usage::summary(&store, i64::from(days) * 86_400, by);
+    if json {
+        say!("{}", json!(summary));
+    } else {
+        say!("{}", oms_core::usage::text(&summary));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 fn projects(json: bool) -> Result<ExitCode> {
     let store = oms_core::store::Store::open(&Paths::from_env()?.state)?;
     let here = std::env::current_dir()
@@ -1101,10 +1304,20 @@ fn projects(json: bool) -> Result<ExitCode> {
     } else if all.is_empty() {
         say!("nothing in the last week");
     } else {
+        let small = narrow::width();
         for p in &all {
             let mark = if p.current { "*" } else { " " };
-            say!("{mark} {}  {}", p.name.escape_debug(), p.summary);
-            say!("    {}", p.root.escape_debug());
+            let (head, root) = (
+                format!("{mark} {}  {}", p.name.escape_debug(), p.summary),
+                p.root.escape_debug().to_string(),
+            );
+            match small {
+                Some(width) => {
+                    say!("{}", narrow::cut(&head, width));
+                    say!("    {}", narrow::cut_start(&root, width.saturating_sub(4)));
+                }
+                None => say!("{head}\n    {root}"),
+            }
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1128,6 +1341,19 @@ fn sessions(json: bool) {
         };
         let idle = (oms_core::now() - s.used_at).max(0) / 60;
         let (name, directory) = (s.name.escape_debug(), s.directory.escape_debug());
-        say!("{name}  {shown}, used {idle}m ago, {directory}");
+        match narrow::width() {
+            Some(width) => {
+                say!(
+                    "{}",
+                    narrow::cut(&format!("{name}  {shown}, {idle}m ago"), width)
+                );
+                let directory = directory.to_string();
+                say!(
+                    "    {}",
+                    narrow::cut_start(&directory, width.saturating_sub(4))
+                );
+            }
+            None => say!("{name}  {shown}, used {idle}m ago, {directory}"),
+        }
     }
 }

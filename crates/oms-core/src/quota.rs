@@ -14,21 +14,74 @@ pub struct Window {
 pub const SPEND_LIMIT: &str = "spend_limit";
 /// Codex allows no plan usage now; only credits would run.
 pub const ORDINARY_USAGE_OFF: &str = "ordinary_usage_off";
+/// Codex sets a member's own spend cap (`individualLimit`) without saying how much is left.
+pub const INDIVIDUAL_UNREAD: &str = "individual_unread";
+/// Codex names a limit that is reached (`rateLimitReachedType`): `reached:` and its words.
+pub const REACHED: &str = "reached:";
+/// Claude says the plan is locked (`locked_reason`): `locked:` and its words.
+pub const LOCKED: &str = "locked:";
 
 impl Window {
     /// Why the provider refuses plan use, where this window is such a refusal and no
-    /// share of a plan. Neither says when it ends.
-    pub fn cause(&self) -> Option<&'static str> {
-        match self.id.as_str() {
+    /// share of a plan. None says when it ends.
+    pub fn cause(&self) -> Option<String> {
+        let id = self.id.as_str();
+        if let Some(said) = id.strip_prefix(REACHED) {
+            return Some(format!(
+                "Codex reports {}; when that ends is unknown",
+                words(said)
+            ));
+        }
+        if let Some(said) = id.strip_prefix(LOCKED) {
+            return Some(format!(
+                "Claude reports the plan locked ({}); when that ends is unknown",
+                words(said)
+            ));
+        }
+        match id {
             SPEND_LIMIT => Some(
                 "the workspace spend limit is reached, which is the admin's setting: the 5h and \
-                 weekly limits do not apply, and it holds until the admin raises it",
+                 weekly limits do not apply, and it holds until the admin raises it"
+                    .into(),
+            ),
+            INDIVIDUAL_UNREAD => Some(
+                "a spend cap of this member is set but how much of it is left could not be read; \
+                 when that changes is unknown"
+                    .into(),
             ),
             ORDINARY_USAGE_OFF => Some(
-                "plan usage is not allowed now and only credits would run; when that ends is unknown",
+                "plan usage is not allowed now and only credits would run; when that ends is unknown"
+                    .into(),
             ),
             _ => None,
         }
+    }
+}
+
+/// A provider's word, bounded and plain: `workspace_member_credits_depleted` is
+/// "workspace member credits depleted".
+fn words(text: &str) -> String {
+    let plain: String = text
+        .chars()
+        .take(64)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                ' '
+            }
+        })
+        .collect();
+    plain.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A refusal of the provider's own, beside the windows; it holds until a reading says otherwise.
+fn refusal(prefix: &str, said: &str, group: Option<&str>) -> Window {
+    Window {
+        id: format!("{prefix}{}", words(said).replace(' ', "_")),
+        group: group.map(Into::into),
+        used_percent: 100.0,
+        resets_at: None,
     }
 }
 
@@ -47,6 +100,9 @@ pub struct Quota {
     pub overage: Overage,
     pub observed_at: i64,
     pub source: String,
+    /// Kept from an earlier reading for one that failed; see `runs::KEPT`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
 }
 
 impl Quota {
@@ -82,10 +138,36 @@ pub fn codex(result: &Value) -> Option<Quota> {
                 resets_at: row.get("resetsAt").and_then(Value::as_i64),
             })
         };
-        ["primary", "secondary"]
+        let mut found: Vec<_> = ["primary", "secondary"]
             .into_iter()
             .filter_map(window)
-            .collect()
+            .collect();
+        // A member's own spend cap in a workspace, given as the share left.
+        let cap = limits
+            .get("individualLimit")
+            .filter(|c| !c["limit"].is_null() && c["limit"] != "unlimited");
+        if let Some(cap) = cap {
+            let left = cap.get("remainingPercent").and_then(Value::as_f64);
+            found.push(match left {
+                Some(left) => Window {
+                    id: group.map_or("individual".into(), |g| format!("{g}-individual")),
+                    group: group.map(Into::into),
+                    used_percent: (100.0 - left).clamp(0.0, 100.0),
+                    resets_at: cap.get("resetsAt").and_then(Value::as_i64),
+                },
+                // A cap of unknown use may be spent.
+                None => Window {
+                    id: INDIVIDUAL_UNREAD.into(),
+                    group: group.map(Into::into),
+                    used_percent: 100.0,
+                    resets_at: None,
+                },
+            });
+        }
+        if let Some(said) = limits.get("rateLimitReachedType").and_then(Value::as_str) {
+            found.push(refusal(REACHED, said, group));
+        }
+        found
     };
     let mut windows = rows(limits, None);
     // Limits of single models come beside the plan's own.
@@ -126,6 +208,7 @@ pub fn codex(result: &Value) -> Option<Quota> {
         },
         observed_at: crate::now(),
         source: "codex app-server".into(),
+        kept: false,
     })
 }
 
@@ -154,6 +237,7 @@ pub fn agy(usage: &Value) -> Option<Quota> {
         overage: Overage::Unknown,
         observed_at: crate::now(),
         source: "agy usage".into(),
+        kept: false,
     })
 }
 
@@ -183,10 +267,23 @@ pub fn agy_groups(usage: &Value) -> Vec<(String, Vec<String>)> {
 /// The `get_usage` reply of Claude Code.
 pub fn claude_usage(reply: &Value) -> Option<Quota> {
     let limits = reply.get("rate_limits")?;
-    let windows: Vec<_> = limits
+    let extra = |key: &str| limits.pointer(&format!("/extra_usage/{key}"));
+    let overage = match (
+        extra("is_enabled").and_then(Value::as_bool),
+        extra("credits_can_pay").and_then(Value::as_str),
+        extra("spend_limit_reached").and_then(Value::as_bool),
+    ) {
+        // Extra usage that has reached its own spend limit pays for nothing more.
+        (_, _, Some(true)) | (Some(false), Some("no"), _) => Overage::Disabled,
+        (Some(true), _, _) => Overage::Enabled,
+        _ => Overage::Unknown,
+    };
+    let mut windows: Vec<_> = limits
         .get("limits")?
         .as_array()?
         .iter()
+        // A model's limit that does not apply now, where nothing could pay beyond it.
+        .filter(|row| row["is_active"] != false || overage != Overage::Disabled)
         .filter_map(|row| {
             let name = row.pointer("/scope/model/display_name");
             let group = name.and_then(Value::as_str).map(str::to_lowercase);
@@ -206,19 +303,21 @@ pub fn claude_usage(reply: &Value) -> Option<Quota> {
             })
         })
         .collect();
-    let extra = |key: &str| limits.pointer(&format!("/extra_usage/{key}"));
+    let listed = limits.get("limits").and_then(Value::as_array);
+    let rows = limits.as_object().into_iter().flatten().map(|(_, row)| row);
+    let locked = rows
+        .chain(listed.into_iter().flatten())
+        .filter_map(|row| row.get("locked_reason"))
+        .find(|why| !why.is_null());
+    // Any reason locks it; one that is no text says nothing more.
+    windows
+        .extend(locked.map(|said| refusal(LOCKED, said.as_str().unwrap_or("unspecified"), None)));
     (!windows.is_empty()).then(|| Quota {
         windows,
-        overage: match (
-            extra("is_enabled").and_then(Value::as_bool),
-            extra("credits_can_pay").and_then(Value::as_str),
-        ) {
-            (Some(false), Some("no")) => Overage::Disabled,
-            (Some(true), _) => Overage::Enabled,
-            _ => Overage::Unknown,
-        },
+        overage,
         observed_at: crate::now(),
         source: "claude get_usage".into(),
+        kept: false,
     })
 }
 
@@ -242,6 +341,7 @@ pub fn kiro(report: &str) -> Option<(String, Quota)> {
         overage: Overage::Unknown,
         observed_at: crate::now(),
         source: "kiro-cli /usage".into(),
+        kept: false,
     };
     Some((plan.trim().to_lowercase(), quota))
 }
@@ -315,6 +415,49 @@ mod tests {
                 .fullest(None, quota.observed_at + 7200)
                 .is_some_and(|w| w.cause().is_some())
         );
+        // Constructed from the app server's schema (`generate-ts`), not seen in a reply: a
+        // member's own cap, given as the share left, and a limit Codex names as reached.
+        let mut capped = pro.clone();
+        capped["rateLimits"]["individualLimit"] = json!({"unit": "credits", "limit": "100",
+            "used": "40", "remainingPercent": 60, "resetsAt": 4102444800i64});
+        capped["rateLimits"]["rateLimitReachedType"] =
+            json!("workspace_member_usage_limit_reached");
+        let quota = codex(&capped).unwrap();
+        let ids: Vec<_> = quota
+            .windows
+            .iter()
+            .map(|w| (w.id.as_str(), w.used_percent))
+            .collect();
+        let reached = "reached:workspace_member_usage_limit_reached";
+        assert_eq!(
+            ids,
+            [("weekly", 92.0), ("individual", 40.0), (reached, 100.0)]
+        );
+        let full = quota.fullest(None, crate::now()).unwrap().cause().unwrap();
+        assert!(
+            full.starts_with("Codex reports workspace member usage limit reached;"),
+            "{full}"
+        );
+        capped["rateLimits"]["individualLimit"]["limit"] = json!("unlimited");
+        capped["rateLimits"]["rateLimitReachedType"] =
+            json!("<b>odd\nvalue</b> that goes on and on and on and on and on and on");
+        let quota = codex(&capped).unwrap();
+        let ids: Vec<_> = quota.windows.iter().map(|w| w.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "weekly",
+                "reached:b_odd_value_b_that_goes_on_and_on_and_on_and_on_and_on_and_on"
+            ]
+        );
+        // A cap whose share left is missing may be spent; one out of range is bounded.
+        capped["rateLimits"]["rateLimitReachedType"] = Value::Null;
+        capped["rateLimits"]["individualLimit"] = json!({"limit": "100", "remainingPercent": -20});
+        assert_eq!(codex(&capped).unwrap().windows[1].used_percent, 100.0);
+        capped["rateLimits"]["individualLimit"] = json!({"limit": "100", "remainingPercent": "x"});
+        let quota = codex(&capped).unwrap();
+        assert_eq!(quota.windows[1].id, INDIVIDUAL_UNREAD);
+        assert!(quota.windows[1].cause().is_some());
         row["rateLimits"]["credits"]["hasCredits"] = json!(false);
         assert_eq!(codex(&row).unwrap().overage, Overage::Disabled);
         row["rateLimits"]["credits"] = Value::Null;
@@ -377,6 +520,40 @@ mod tests {
         assert_eq!(overage(json!({"is_enabled": false})), Overage::Unknown);
         assert_eq!(overage(Value::Null), Overage::Unknown);
         assert!(claude_usage(&json!({"rate_limits": null})).is_none());
+        // As claude 2.1 sends it: a model's limit marked inactive does not count. A locked
+        // plan (constructed; no reply has shown one) is a refusal with its reason.
+        let mut real = row(json!({"is_enabled": false, "credits_can_pay": "no"}));
+        real["rate_limits"]["limits"][1]["is_active"] = json!(false);
+        real["rate_limits"]["seven_day"] = json!({"utilization": 61, "locked_reason": null});
+        let quota = claude_usage(&real).unwrap();
+        assert_eq!(quota.windows.len(), 1);
+        assert_eq!(
+            quota.fullest(Some("fable"), crate::now()).unwrap().id,
+            "weekly"
+        );
+        // Where extra usage could pay beyond it, an inactive limit still counts.
+        let mut paying = real.clone();
+        paying["rate_limits"]["extra_usage"] = json!({"is_enabled": true});
+        assert_eq!(claude_usage(&paying).unwrap().windows.len(), 2);
+        // Extra usage at its own spend limit pays for nothing more.
+        paying["rate_limits"]["extra_usage"]["spend_limit_reached"] = json!(true);
+        let quota = claude_usage(&paying).unwrap();
+        assert_eq!((quota.overage, quota.windows.len()), (Overage::Disabled, 1));
+        real["rate_limits"]["seven_day"]["locked_reason"] = json!("payment_failed");
+        let quota = claude_usage(&real).unwrap();
+        let full = quota.fullest(None, crate::now()).unwrap();
+        assert_eq!(full.id, "locked:payment_failed");
+        assert!(
+            full.cause()
+                .unwrap()
+                .contains("plan locked (payment failed)")
+        );
+        // In a row of `limits` as well, and a reason that is no text still locks it.
+        real["rate_limits"]["seven_day"]["locked_reason"] = Value::Null;
+        real["rate_limits"]["limits"][0]["locked_reason"] = json!(true);
+        let quota = claude_usage(&real).unwrap();
+        let full = quota.fullest(None, crate::now()).unwrap();
+        assert_eq!(full.id, "locked:unspecified");
     }
 
     #[test]

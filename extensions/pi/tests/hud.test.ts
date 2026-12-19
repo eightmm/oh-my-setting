@@ -96,6 +96,28 @@ test("compact keeps to its line budget and minimal to one line", () => {
 	assert.deepEqual(compact({ ...heavy(), attention: [], runs: [], providers: [], git: undefined, hosted: undefined, elsewhere: undefined }, theme, 80, now, true), []);
 });
 
+test("usage never hides what the agents did, in any layout or width", () => {
+	const view: View = {
+		cwd: "/w", using: [], attention: ["a question waits"],
+		providers: Array.from({ length: 8 }, (_, i) => provider(`acct-${i}`, [["5h", null, 50, now + 3600], ["weekly", null, 70, now + 86400]])),
+		runs: [run(0), run(1), run(2), run(3, { status: "succeeded", finished_at: now - 5 }), run(4, { status: "succeeded", finished_at: now - 5 }), run(5, { status: "failed", finished_at: now - 5, error: { kind: "x", message: "m" } })],
+	};
+	for (const width of WIDTHS) {
+		for (const minimal of [false, true]) {
+			const text = compact(view, theme, width, now, minimal).join("\n");
+			if (/% left|limits/.test(text)) assert.match(text, /✗ ?1\b|1 failed/, `${minimal ? "minimal" : "compact"} ${width}: limits shown, the failure not: ${text}`);
+		}
+	}
+	for (const width of [40, 60]) {
+		const side = column(view, theme, width, 14, now).join("\n");
+		if (/limits/.test(side)) assert.match(side, /1 failed/, `column ${width}: ${side}`);
+	}
+	// So the test is never empty: what the agents did and the limits both stand.
+	const wide = compact(view, theme, 120, now).join("\n");
+	assert.match(wide, /1 failed/);
+	assert.match(wide, /% left/);
+});
+
 test("a plan shows what is left, rounded down and never made up", () => {
 	const text = (p: Provider, at = now) => quota(p, theme, at);
 	const one = (used: number) => text(provider("codex", [["weekly", null, used, now + 3 * 86400]]));
@@ -130,8 +152,18 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	assert.match(text(provider("claude", [["5h", null, 40, now + 60]], {}, now - 2400)), /read 40m ago/);
 	assert.match(text(provider("claude", [["5h", null, 40, now + 60]], {}, now - 7200)), /read 2h ago/);
 	assert.doesNotMatch(text(provider("claude", [["5h", null, 40, now + 60]], {}, now - 60)), /read/);
-	// One row an account: the limit that binds first, of any model group.
-	assert.equal(text(provider("agy", [["gemini-5h", "gemini", 0, null], ["gemini-weekly", "gemini", 99, now + 7200], ["3p-weekly", "3p", 10, null]])), "agy █░░░░ 1% left · low · Gemini · week · 2h");
+	// One row an account; where each limit covers a group of models, a part for each group,
+	// the tightest first: agy's real reading, and its short form.
+	const agy = provider("agy", [["gemini-weekly", "gemini", 99.73, now + 49 * 3600], ["gemini-5h", "gemini", 0, now + 3 * 3600], ["3p-weekly", "3p", 8.94, now + 5 * 86400], ["3p-5h", "3p", 0, now + 3 * 3600]]);
+	assert.equal(text(agy), "agy █░░░░ Gemini <1% left · low · 2d | Claude/GPT 91% left · 5d");
+	assert.equal(quota(agy, theme, now, false), "agy G <1% · C 91%");
+	// Limits of one model beside the plan's own stay one row: the binding one.
+	assert.equal(text(provider("claude", [["weekly", null, 85.8, now + 37 * 3600], ["fable-weekly", "fable", 2.5, now + 37 * 3600]])), "claude █░░░░ 14% left · week · 37h");
+	// A reading that stands in for one that failed says how old it is, however recent.
+	const kept = provider("codex", [["weekly", null, 92, now + 3 * 86400]], {}, now - 240);
+	assert.equal(text(kept), "codex █░░░░ 8% left · low · week · 3d");
+	kept.quota!.kept = true;
+	assert.equal(text(kept), "codex █░░░░ 8% left · low · week · 3d · read 4m ago");
 	// A refusal beside the limits names its cause and borrows no reset of theirs, now or hours later.
 	const edu = provider("codex-work", [["5h", null, 0, now + 3600], ["weekly", null, 20, now + 5 * 86400], ["spend_limit", null, 100, null]]);
 	const spent = "codex-work ░░░░░ spend limit reached · the admin's setting, not 5h/weekly · until the admin raises it";
@@ -139,12 +171,15 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	assert.equal(text(edu, now + 7200), `${spent} · read 2h ago`);
 	assert.match(text(provider("codex", [["weekly", null, 100, now + 86400], ["ordinary_usage_off", null, 100, null]])), /░ plan usage off · only credits would run · reset unknown$/);
 	assert.doesNotMatch(describe({ ...edu, state: "exhausted" }), /used up/);
+	// Refusals in the provider's own words, as the core names them.
+	assert.match(text(provider("codex", [["weekly", null, 20, now + 86400], ["reached:workspace_member_credits_depleted", null, 100, null]])), /░ limit reached · Codex: workspace member credits depleted · reset unknown$/);
+	assert.match(text(provider("claude", [["weekly", null, 20, now + 86400], ["locked:payment_failed", null, 100, null]])), /░ plan locked · Claude: payment failed · reset unknown$/);
 	assert.match(describe(edu), /left 5h 100% [^,]*, weekly 80% [^,]*, none: workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply, until the admin raises it, credits/);
 	// Plain words for the names of limits; a model's own name stays as it is.
 	const named = (id: string, group: string | null = null) => label({ id, group, used_percent: 0, resets_at: null });
 	assert.deepEqual(
 		[named("weekly"), named("monthly"), named("5h"), named("plan"), named("fable-weekly", "fable"), named("3p-weekly", "3p"), named("gemini-5h", "gemini"), named("gpt-6-codex-weekly", "gpt-6-codex")],
-		["week", "month", "5h", "plan", "Fable · week", "other models · week", "Gemini · 5h", "gpt-6-codex · week"],
+		["week", "month", "5h", "plan", "Fable · week", "Claude/GPT · week", "Gemini · 5h", "gpt-6-codex · week"],
 	);
 });
 

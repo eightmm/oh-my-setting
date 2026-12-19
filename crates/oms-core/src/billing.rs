@@ -66,6 +66,18 @@ fn matches(pattern: &str, name: &str) -> bool {
         .map_or(pattern == name, |prefix| name.starts_with(prefix))
 }
 
+fn base(name: &str) -> bool {
+    BASE_ENV.iter().any(|p| matches(p, name))
+}
+
+/// What a process that OMS leaves to the system gets, such as a schedule's timer:
+/// the base every worker has, no `pass_env`, no login and nothing a shell would run.
+pub fn unit_env(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    let kept =
+        vars.filter(|(name, _)| base(name) && !crate::sandbox::starts_code(name) && !metered(name));
+    kept.map(crate::process::absolute_path).collect()
+}
+
 fn metered(name: &str) -> bool {
     METERED_ENV.iter().any(|p| matches(p, name))
 }
@@ -90,9 +102,7 @@ pub fn worker_env(
     let mut env: Vec<_> = vars
         .into_iter()
         .filter(|(name, _)| {
-            let wanted = own(name)
-                || BASE_ENV.iter().any(|p| matches(p, name))
-                || cfg.pass_env.iter().any(|p| matches(p, name));
+            let wanted = own(name) || base(name) || cfg.pass_env.iter().any(|p| matches(p, name));
             wanted
                 && (own(name) || name != CLAUDE_TOKEN)
                 && !is_account_key(cfg, name)
@@ -269,6 +279,10 @@ fn limit(cfg: &Config, overage: Overage) -> f64 {
     }
 }
 
+/// The most a reading that stands in may show used, for a provider that never says
+/// whether credits pay beyond its plan: room for 15 minutes of use.
+const KEPT_USED: f64 = 80.0;
+
 /// Who pays for a model through this account.
 pub fn source(status: &Status, model: &ModelInfo) -> Source {
     model.billing.unwrap_or(status.billing)
@@ -279,7 +293,7 @@ fn state_for(cfg: &Config, status: &Status, model: &ModelInfo, now: i64) -> Stat
         Source::Subscription => {}
         Source::Metered => return State::Metered,
         Source::Unknown => return State::Unknown,
-        // Nothing limits it, and nothing has checked that it answers.
+        // Nothing limits it; whether it answers is its health, not a quota.
         Source::Local => return State::QuotaUnknown,
     }
     let Some(quota) = &status.quota else {
@@ -309,7 +323,10 @@ pub fn state(cfg: &Config, status: &Status) -> State {
 /// What a caller should know about an admitted run, if anything.
 pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'static str> {
     if source(status, model) == Source::Local {
-        return Some("runs on a computer of the user's; nothing has checked that it answers");
+        return Some(match &model.health {
+            Some(h) if h.up => "runs on a computer of the user's",
+            _ => "runs on a computer of the user's; nothing has checked that it answers",
+        });
     }
     match state_for(cfg, status, model, crate::now()) {
         State::QuotaUnknown => Some("quota unknown, so use beyond the plan cannot be ruled out"),
@@ -364,7 +381,9 @@ fn admit_at(
     let state = state_for(cfg, status, model, now);
     match state {
         State::Metered if !cfg.may_pay(id) => {
-            let how = if cfg.accounts.contains_key(id) {
+            let how = if cfg.billing.never_pay {
+                ", and nothing may be paid here"
+            } else if cfg.accounts.contains_key(id) {
                 "; to allow that, set `metered = true` for it"
             } else {
                 ""
@@ -417,6 +436,31 @@ fn admit_at(
                 })
             ),
         ));
+    }
+    // A reading that stands in for a failed one may be 15 minutes old. Runs start on it
+    // only where use since then cannot have moved silently to credits.
+    if status.standing_in() && !cfg.billing.allow_credit_overage {
+        let used = status
+            .quota
+            .as_ref()
+            .and_then(|q| q.fullest(model.quota_group.as_deref(), now))
+            .map_or(0.0, |w| w.used_percent);
+        let says = Kind::parse(&status.provider).is_some_and(Kind::reports_overage);
+        let why = match overage {
+            Overage::Disabled => None,
+            Overage::Enabled => Some("credits on the account would pay beyond the plan"),
+            Overage::Unknown if says => {
+                Some("whether credits would pay beyond the plan is unknown")
+            }
+            Overage::Unknown if used > KEPT_USED => Some("it was over 80% used then"),
+            Overage::Unknown => None,
+        };
+        if let Some(why) = why {
+            return blocked(format!(
+                "{id}: its limits could not be read just now, and the older reading is no \
+                 proof that the plan covers a run: {why}"
+            ));
+        }
     }
     if cfg.billing.strict_no_overage && (state, overage) != (State::Available, Overage::Disabled) {
         return blocked(format!(
@@ -476,6 +520,7 @@ mod tests {
                 overage,
                 observed_at: now - age,
                 source: "test".into(),
+                kept: false,
             }),
             ..Status::new("codex", "openai")
         }
