@@ -586,19 +586,75 @@ async fn served(base: &str) -> std::result::Result<Vec<String>, String> {
     }
     let late = || format!("its server did not answer within {} s", ANSWER.as_secs());
     let until = std::time::Instant::now() + ANSWER;
-    let answer = tokio::time::timeout(ANSWER, tokio::task::spawn_blocking(move || ask(&to, until)))
-        .await
-        .map_err(|_| late())?
-        .map_err(|_| late())?
-        .map_err(|e| format!("its server did not answer: {e}"))?;
+    let path = format!("{}/models", to.path.trim_end_matches('/'));
+    let answer = tokio::time::timeout(
+        ANSWER,
+        tokio::task::spawn_blocking(move || ask(&to, &path, until)),
+    )
+    .await
+    .map_err(|_| late())?
+    .map_err(|_| late())?
+    .map_err(|e| format!("its server did not answer: {e}"))?;
     listed(&answer)
+}
+
+/// A loopback server may also be serving other clients. Only a positive
+/// reading adds backpressure. Never probe remote hosts, send credentials,
+/// retain labels, or infer capacity from the name of a model.
+pub async fn pressure(endpoint: &str) -> Option<&'static str> {
+    let to = address(endpoint)?;
+    if to.tls || !to.loopback() || to.path.trim_end_matches('/') != "/v1" {
+        return None;
+    }
+    let limit = std::time::Duration::from_millis(200);
+    let until = std::time::Instant::now() + limit;
+    let read = tokio::task::spawn_blocking(move || ask(&to, "/metrics", until));
+    let reply = tokio::time::timeout(limit, read).await.ok()?.ok()?.ok()?;
+    let (head, body) = std::str::from_utf8(&reply).ok()?.split_once("\r\n\r\n")?;
+    if head.split_whitespace().nth(1) != Some("200") {
+        return None;
+    }
+    load(body)
+}
+
+fn load(body: &str) -> Option<&'static str> {
+    for line in body.lines() {
+        let Some((name, rest)) = line.split_once(['{', ' ']) else {
+            continue;
+        };
+        let sample = rest.rsplit_once('}').map_or(rest, |(_, sample)| sample);
+        let Some(value) = sample
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+        else {
+            continue;
+        };
+        if !value.is_finite() {
+            continue;
+        }
+        match name {
+            "vllm:num_requests_waiting" if value > 0.0 => {
+                return Some("inference queue is backed up");
+            }
+            "vllm:kv_cache_usage_perc" if (0.95..=1.0).contains(&value) => {
+                return Some("inference KV cache is at least 95% full");
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The most of an answer that is read.
 const MOST_ANSWER: usize = 256 * 1024;
 
 /// One GET, all of it before `until`, however slowly the server sends.
-fn ask(to: &Address, until: std::time::Instant) -> std::result::Result<Vec<u8>, String> {
+fn ask(
+    to: &Address,
+    path: &str,
+    until: std::time::Instant,
+) -> std::result::Result<Vec<u8>, String> {
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
     let left = || {
@@ -642,10 +698,9 @@ fn ask(to: &Address, until: std::time::Instant) -> std::result::Result<Vec<u8>, 
         true => format!("[{}]", to.host),
         false => to.host.clone(),
     };
-    let path = format!("{}/models", to.path.trim_end_matches('/'));
     // HTTP/1.0: the answer comes whole, never in chunks, and ends with the connection.
     let request = format!(
-        "GET {path} HTTP/1.0\r\nHost: {host}:{}\r\nAccept: application/json\r\n\r\n",
+        "GET {path} HTTP/1.0\r\nHost: {host}:{}\r\nAccept: */*\r\n\r\n",
         to.port
     );
     stream
@@ -749,6 +804,32 @@ mod tests {
         );
         assert!(matches!(events.last(), Some(Event::Done(None))));
         assert!(!events.iter().any(|e| matches!(e, Event::Error(_))));
+    }
+
+    #[test]
+    fn pressure_requires_a_positive_finite_measurement() {
+        assert_eq!(
+            load(
+                "# HELP vllm:num_requests_waiting 4\nvllm:num_requests_waiting 0\nvllm:kv_cache_usage_perc 0.94"
+            ),
+            None
+        );
+        assert_eq!(
+            load(
+                "vllm:num_requests_waiting NaN\nvllm:num_requests_waiting_by_reason 3\nvllm:kv_cache_usage_perc 99"
+            ),
+            None
+        );
+        assert!(
+            load("vllm:kv_cache_usage_perc{model_name=\"a b\"} 9.5e-1")
+                .unwrap()
+                .contains("KV cache")
+        );
+        assert!(
+            load("vllm:num_requests_waiting 1")
+                .unwrap()
+                .contains("queue")
+        );
     }
 
     #[test]
@@ -867,7 +948,7 @@ mod tests {
         // The thread that reads is free again too, not only the run that waited for it.
         let began = std::time::Instant::now();
         let until = began + ANSWER;
-        let slow = ask(&address(&drip).unwrap(), until).unwrap_err();
+        let slow = ask(&address(&drip).unwrap(), "/models", until).unwrap_err();
         assert!(began.elapsed() < Duration::from_millis(1300), "{slow}");
         let long = served(&huge).await.unwrap_err();
         assert!(long.contains("longer than 256 KiB"), "{long}");

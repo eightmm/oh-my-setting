@@ -172,6 +172,7 @@ pub fn plan(
     cfg: &Config,
     project: &Project,
     shaky: &dyn Fn(&str) -> bool,
+    history: Option<&crate::store::Store>,
 ) -> Result<Plan> {
     let main = want.main_provider.and_then(vendor);
     let mut excluded = Vec::new();
@@ -248,7 +249,7 @@ pub fn plan(
                         choice.reasons.push(text.into());
                     }
                 }
-                ranked.push(((shaky, 1, author, same, tight, !expiring, order), choice));
+                ranked.push(((shaky, 1, author, same, tight, !expiring), order, choice));
             }
             Err(reason) => {
                 if reason.kind == FailureKind::QuotaExhausted && spent.is_none() {
@@ -264,7 +265,7 @@ pub fn plan(
     let mut aside = None;
     let local_login = want.local.filter(|_| want.provider.is_none());
     if let Some(status) = local_login.and_then(|id| statuses.iter().find(|s| s.id == id))
-        && !ranked.iter().any(|(_, c)| c.provider == status.id)
+        && !ranked.iter().any(|(_, _, c)| c.provider == status.id)
         && status
             .models
             .iter()
@@ -289,7 +290,7 @@ pub fn plan(
                         .push("failed recently, so it ranks last".into());
                 }
                 let tier = if first { 0 } else { 2 };
-                ranked.push(((shaky, tier, false, false, 0, true, ids.len()), choice));
+                ranked.push(((shaky, tier, false, false, 0, true), ids.len(), choice));
             }
             Err(reason) => {
                 aside = Some(Excluded {
@@ -299,16 +300,57 @@ pub fn plan(
             }
         }
     }
-    ranked.sort_by_key(|(rank, _)| *rank);
+    ranked.sort_by_key(|(rank, _, _)| *rank);
+    // Only break genuine ties. A single candidate, a named model or login,
+    // or an account shown in the catalog needs no ledger scan.
+    if let Some(store) =
+        history.filter(|_| want.provider.is_none() && want.model.is_none() && !want.resume)
+    {
+        let scores =
+            std::cell::LazyCell::new(|| crate::usage::outcomes(store, want.action, want.mode));
+        for tied in ranked
+            .chunk_by_mut(|a, b| a.0 == b.0)
+            .filter(|t| t.len() > 1)
+        {
+            let score = |c: &Choice| {
+                scores.get(&(c.provider.clone(), crate::served::outcome_key(&c.model.id)))
+            };
+            // Unknown or small samples keep the configured order. Even with
+            // evidence, distinguish only strong and weak records, not 7/8 vs 8/8.
+            if tied
+                .iter()
+                .any(|(_, _, c)| score(c).is_none_or(|s| s.of < 8))
+            {
+                continue;
+            }
+            for (_, _, c) in tied.iter_mut() {
+                let s = score(c).expect("all sampled above");
+                c.reasons.push(format!(
+                    "tie-break: {}/{} accepted for this action and mode in 28 days",
+                    s.yes, s.of
+                ));
+            }
+            tied.sort_by_key(|(_, _, c)| {
+                let s = score(c).expect("all sampled above");
+                if 4 * s.yes >= 3 * s.of {
+                    0
+                } else if 2 * s.yes >= s.of {
+                    1
+                } else {
+                    2
+                }
+            });
+        }
+    }
     // `stop` forbids moving past a spent provider, not having one further down.
     if let (OnExhausted::Stop, Some((at, reason))) = (cfg.billing.on_quota_exhausted, spent)
-        && ranked.iter().all(|((.., order), _)| at < *order)
+        && ranked.iter().all(|(_, order, _)| at < *order)
     {
         return Err(reason);
     }
     // Ranking can turn the first choice into a fallback, so this comes last.
     let mut choices: Vec<Choice> = Vec::new();
-    for (_, choice) in ranked {
+    for (_, _, choice) in ranked {
         let status = statuses.iter().find(|s| s.id == choice.provider);
         let fallback = !choices.is_empty();
         let status = status.expect("ranked above");
@@ -883,7 +925,7 @@ mod tests {
     ) -> Result<Plan> {
         let order = cfg.order.iter().map(String::as_str);
         let ids = w.provider.map_or(order.collect(), |id| vec![id]);
-        super::plan(w, &ids, s, cfg, project, shaky)
+        super::plan(w, &ids, s, cfg, project, shaky, None)
     }
     fn go(w: &Want<'_>, s: &[Status]) -> Result<Plan> {
         plan(w, s, &Config::default(), &Project::default(), &|_| false)
@@ -1285,6 +1327,7 @@ mod tests {
             &Config::default(),
             &Project::default(),
             &|_| false,
+            None,
         );
         let skipped = &p.unwrap().excluded[0];
         assert_eq!(

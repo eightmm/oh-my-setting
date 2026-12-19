@@ -187,6 +187,7 @@ fn picks(status: &Status, cfg: &Config) -> BTreeMap<String, Vec<&'static str>> {
             cfg,
             &Project::default(),
             &|_| false,
+            None,
         );
         if let Some(choice) = plan.ok().and_then(|p| p.choices.into_iter().next()) {
             let tag = if profile == default { "default" } else { tag };

@@ -297,18 +297,27 @@ fn place(text: &str) -> Option<String> {
 pub fn compare(parts: &[Part], runs: &[Option<&RunRecord>], main: Option<&str>) -> Comparison {
     let mut out = Comparison::default();
     let caller = main.and_then(provider::vendor);
+    let mut seen = Vec::<(String, &str)>::new();
     for (part, run) in parts.iter().zip(runs) {
         let model = run.and_then(|r| r.served_model.clone().or(r.model.clone()));
-        let key = model.as_deref().map(served::normalize);
-        let same = out
-            .answers
-            .iter()
-            .zip(runs)
-            .find(|(a, _)| key.is_some() && a.model.as_deref().map(served::normalize) == key);
+        let mut same_model_as = None;
+        if let Some(key) = run.and_then(served::identity) {
+            if let Some((_, first)) = seen.iter().find(|(k, _)| *k == key) {
+                same_model_as = Some((*first).to_owned());
+            } else {
+                if let Some((_, first)) = seen.iter().find(|(k, _)| served::same_family(k, &key)) {
+                    out.notes.push(format!(
+                        "{} and {first} use the same model family, not independent vendors",
+                        part.label
+                    ));
+                }
+                seen.push((key, &part.label));
+            }
+        }
         out.answers.push(Answer {
             label: part.label.clone(),
             run: run.map(|r| r.id.clone()),
-            same_model_as: same.map(|(a, _)| a.label.clone()),
+            same_model_as,
             same_vendor_as_caller: caller.is_some() && caller == run.and_then(provider::vendor_of),
             model,
             evidence: run.map_or(0, |r| r.evidence.len()),
@@ -1245,6 +1254,35 @@ mod tests {
         let notes = found.notes.join("\n");
         assert!(notes.contains("pi and codex are the same model"), "{notes}");
         assert!(notes.contains("claude used no tool"), "{notes}");
+        // Kiro and AGY can report one underlying model with different punctuation.
+        let mut agy = answer("r4", "claude-sonnet-5-5", &[], 1);
+        agy.served_model = Some("claude-sonnet-5-5-medium".into());
+        let kiro = answer("r5", "claude-sonnet-5.5", &[], 1);
+        let other = answer("r6", "claude-sonnet-5.6", &[], 1);
+        let auto = answer("r7", "auto", &[], 1);
+        let comparison = compare(
+            &parts(&["agy", "kiro", "pi", "one", "two"]),
+            &[
+                Some(&agy),
+                Some(&kiro),
+                Some(&other),
+                Some(&auto),
+                Some(&auto),
+            ],
+            None,
+        );
+        assert_eq!(comparison.answers[1].same_model_as.as_deref(), Some("agy"));
+        assert!(
+            comparison.answers[2..]
+                .iter()
+                .all(|a| a.same_model_as.is_none())
+        );
+        assert!(
+            comparison
+                .notes
+                .iter()
+                .any(|s| s.contains("pi and agy") && s.contains("same model family"))
+        );
         // Nothing reads as a vote.
         let all = format!("{found:?}");
         assert!(

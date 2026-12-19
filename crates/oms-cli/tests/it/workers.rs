@@ -171,6 +171,7 @@ fn every_method_and_notification_keeps_its_contract() {
             let summary = &reply["summary"];
             assert_eq!(keys(summary), names(&contract["usage_summary"]));
             assert_eq!(keys(&summary["groups"][0]), names(&contract["usage_group"]));
+            assert_eq!(summary["groups"][0]["failures"], json!({}));
             assert_eq!(
                 summary["groups"][0]["adopted"]["of"], 0,
                 "a run without a patch"
@@ -904,7 +905,7 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
     // Neither the main model's vendor nor, last of all, the author's; its copy holds
     // the author's patch, so it writes even when asked to read.
     let checked = c.finish(
-        "FAKE=look check that a.txt changed",
+        "FAKE=look check that a.txt changed SERVED=gemini-9-neon",
         verify(json!({"mode": "read_only"})),
     );
     assert_eq!(
@@ -999,6 +1000,20 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
     );
     let said = checks[1]["independence"].as_str().unwrap();
     assert!(said.starts_with("not independent"), "{result}");
+    // In the same route the CLI can return an opaque served id. Its login
+    // alone does not establish Google as the vendor: agy also serves Claude.
+    let opaque = c.finish(
+        "FAKE=look check that a.txt changed",
+        verify(json!({"mode": "read_only"})),
+    );
+    assert_eq!(opaque["provider"], "agy");
+    assert_eq!(opaque["status"], "succeeded");
+    assert_eq!(
+        labels(&opaque),
+        [format!(
+            "independence from {of} unknown: a vendor is not known"
+        )]
+    );
     for (params, said) in [
         (
             json!({"action": "ask", "of": of}),

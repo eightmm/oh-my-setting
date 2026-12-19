@@ -152,13 +152,15 @@ pub fn vendor(id: &str) -> Option<&'static str> {
     }
 }
 
-/// The vendor of the model a run used: by the model's name, or else by the CLI that
-/// ran it.
+/// A login label is not evidence of which vendor served a model. Only the
+/// built-in single-vendor CLIs can stand in for a missing model name.
 pub fn vendor_of(run: &crate::types::RunRecord) -> Option<&'static str> {
     let model = run.served_model.as_deref().or(run.model.as_deref());
-    model
-        .and_then(vendor)
-        .or_else(|| run.provider.as_deref().and_then(vendor))
+    model.and_then(vendor).or(match run.provider.as_deref() {
+        Some("codex") => Some("openai"),
+        Some("claude") => Some("anthropic"),
+        _ => None,
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

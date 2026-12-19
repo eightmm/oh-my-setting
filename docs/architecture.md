@@ -152,7 +152,11 @@ told the checks: discovering observes the places checks ran, for up to 5 seconds
 When the attempt that ran ends, its route says how independent it was, by the models
 both runs served: `independent of …: another vendor than its author`, `not independent:
 same vendor as the author of …`, `not independent: the same model as …`, or that a vendor
-is not known. An attempt whose worker never spoke says nothing. The checked run's record
+is not known. A selector like `auto` is not a model identity, nor does an agy
+login establish that Google served the model. Kiro and agy can name one Claude
+version with a dot or a dash. OMS treats those as the same model, and flags
+different versions of the same named Claude series as the same family. Other
+catalogs may not identify families reliably. An attempt whose worker never spoke says nothing. The checked run's record
 keeps the ids of its verifies (`checked_by`, noted when each starts), and its
 `agent.result` gives each one's model, state and that note. Nothing starts a verify:
 the model decides when a result deserves it.
@@ -354,7 +358,10 @@ prompt cache is lost, and the result names the file with the whole.
 ## Recap and context
 
 `oms_status` with `about: "usage"` groups the last week's ended agent runs by model.
-It lists changes in provider plan readings separately: those include work outside OMS.
+Each group's `failures` maps recorded error kinds to counts, excluding cancelled
+runs. `unrecorded` means no kind was saved, distinct from an explicit `unknown`.
+A transport error or timeout does not establish that the model gave a bad answer.
+Changes in provider plan readings are separate: those include work outside OMS.
 The local `usage/` ledger outlives pruned runs. It keeps counts, times and identifiers,
 not prompts, patches or answers. Each log rotates at 2 MiB with one previous file kept,
 so a report covers only the rows still available. `oms-v2 status --usage` reads those

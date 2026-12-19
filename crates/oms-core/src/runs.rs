@@ -1065,7 +1065,15 @@ impl Manager {
                 .get(id)
                 .is_some_and(|(count, last)| *count >= 2 && now - last < 600)
         };
-        let mut plan = routing::plan(&want, wanted, statuses, &self.cfg, &project, &shaky)?;
+        let mut plan = routing::plan(
+            &want,
+            wanted,
+            statuses,
+            &self.cfg,
+            &project,
+            &shaky,
+            Some(&self.store),
+        )?;
         if req.provider.is_none() {
             // Never read: a login outside `order` is not asked about.
             let unlisted = self.ids().into_iter();
@@ -1834,13 +1842,39 @@ impl Manager {
                 let mut waited = false;
                 // A local model OMS picked does not hold the run up while others can take it.
                 let pass = req.provider.is_none() && at + 1 < total;
-                let busy = format!(
+                let mut busy = format!(
                     "{} runs use the server of {} already",
                     self.cfg.local.workers, choice.model.id
                 );
+                let mut pressure_since = None;
                 let taken = loop {
                     let server = match self.take_slots(name, &choice.model) {
-                        Ok(Place::Taken(slots)) => break Some(slots),
+                        Ok(Place::Taken(slots)) => {
+                            let Some(endpoint) = &choice.model.endpoint else {
+                                break Some(slots);
+                            };
+                            let pressure = crate::provider::pi::pressure(endpoint).await;
+                            if *cancelled.borrow() || self.store.cancel_requested(id) {
+                                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+                            }
+                            let Some(why) = pressure else {
+                                break Some(slots);
+                            };
+                            // Release all places before waiting. A named model
+                            // never spills its prompt to another provider.
+                            busy = format!("{}: {why}", choice.model.id);
+                            if pass {
+                                break None;
+                            }
+                            let since = pressure_since.get_or_insert_with(std::time::Instant::now);
+                            if since.elapsed()
+                                >= Duration::from_secs(req.timeout_secs.unwrap_or(30).min(30))
+                            {
+                                let error = Failure::new(FailureKind::LimitReached, busy);
+                                return finish(snapshot(), RunStatus::Failed, Some(error));
+                            }
+                            true
+                        }
                         Ok(Place::ServerFull) if pass => break None,
                         Ok(place) => matches!(place, Place::ServerFull),
                         Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),

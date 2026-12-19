@@ -239,6 +239,8 @@ pub struct Group {
     pub runs: u32,
     pub succeeded: u32,
     pub failed: u32,
+    /// Recorded kinds only, never a provider's message. Missing is not `unknown`.
+    pub failures: BTreeMap<String, u32>,
     pub cancelled: u32,
     /// Ended runs that a login after the first one ran.
     pub fell_back: u32,
@@ -280,8 +282,7 @@ pub struct Summary {
     pub quota: Vec<Trend>,
 }
 
-pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
-    let since = crate::now() - since_secs.clamp(60, LONGEST);
+fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdict>, bool)> {
     let mut runs: HashMap<String, Ran> = HashMap::new();
     let mut verdicts: HashMap<String, Verdict> = HashMap::new();
     let mut applied: HashSet<String> = HashSet::new();
@@ -298,8 +299,50 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
             applied.insert(id);
         }
     });
+    runs.into_values().map(move |r| {
+        let judged = verdicts.get(&r.id).copied();
+        let used = applied.contains(&r.id);
+        (r, judged, used)
+    })
+}
+
+/// A reply alone is no evidence. Only explicit decisions or actual patch
+/// adoption count; a failed check may be infrastructure, not model quality.
+pub(crate) fn outcomes(
+    store: &Store,
+    action: Action,
+    mode: Mode,
+) -> HashMap<(String, String), Share> {
+    let mut out = HashMap::new();
+    let now = crate::now();
+    for (r, verdict, applied) in history(store, now - 4 * WEEK) {
+        if r.action != action
+            || r.mode != mode
+            || r.status != RunStatus::Succeeded
+            || r.finished > now
+        {
+            continue;
+        }
+        let Some(model) = r.model else { continue };
+        let accepted = match verdict {
+            Some(Verdict::Accepted) => true,
+            Some(Verdict::Rejected) => false,
+            None if applied && r.patch => true,
+            _ => continue,
+        };
+        let n = out
+            .entry((r.login, crate::served::outcome_key(&model)))
+            .or_insert_with(Share::default);
+        n.of += 1;
+        n.yes += u32::from(accepted);
+    }
+    out
+}
+
+pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
+    let since = crate::now() - since_secs.clamp(60, LONGEST);
     let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
-    for r in runs.into_values() {
+    for (r, verdict, applied) in history(store, since) {
         let key = match by {
             By::Provider => r.provider,
             By::Login => r.login,
@@ -314,7 +357,15 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
         match r.status {
             RunStatus::Succeeded => g.succeeded += 1,
             RunStatus::Cancelled => g.cancelled += 1,
-            _ => g.failed += 1,
+            _ => {
+                g.failed += 1;
+                let kind = r.failure.and_then(|k| serde_json::to_value(k).ok());
+                let name = kind
+                    .as_ref()
+                    .and_then(|k| k.as_str())
+                    .unwrap_or("unrecorded");
+                *g.failures.entry(name.to_owned()).or_default() += 1;
+            }
         }
         g.fell_back += u32::from(r.fallbacks > 0);
         if let Some(started) = r.started {
@@ -328,12 +379,12 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
         if r.patch {
             g.patches += 1;
             let taken = matches!(
-                verdicts.get(&r.id),
+                verdict,
                 Some(Verdict::Accepted | Verdict::PartiallyAccepted)
             );
-            if applied.contains(&r.id) || verdicts.contains_key(&r.id) {
+            if applied || verdict.is_some() {
                 g.adopted.of += 1;
-                g.adopted.yes += u32::from(taken || applied.contains(&r.id));
+                g.adopted.yes += u32::from(taken || applied);
             }
         }
         g.input_tokens += r.input_tokens;
@@ -412,6 +463,14 @@ pub fn text(s: &Summary) -> String {
             g.failed,
             g.cancelled
         )];
+        if !g.failures.is_empty() {
+            let kinds: Vec<_> = g
+                .failures
+                .iter()
+                .map(|(kind, n)| format!("{kind} {n}"))
+                .collect();
+            parts.push(format!("failures: {}", kinds.join(", ")));
+        }
         if g.fell_back > 0 {
             parts.push(format!("{} after a fallback", g.fell_back));
         }
@@ -579,6 +638,36 @@ mod tests {
         let across = summary(&store, WEEK, By::Provider);
         assert_eq!(across.groups[0].runs, 2);
         assert_eq!(across.groups[1].median_secs, Some(4));
+
+        // A missing kind differs from a recorded Unknown. Neither cancellations
+        // nor successful runs contribute to the total, even after recovery.
+        for (i, (status, kind)) in [
+            (RunStatus::Failed, Some(FailureKind::TransportError)),
+            (RunStatus::Failed, Some(FailureKind::TransportError)),
+            (RunStatus::TimedOut, Some(FailureKind::Timeout)),
+            (RunStatus::Interrupted, None),
+            (RunStatus::Failed, Some(FailureKind::Unknown)),
+            (RunStatus::Cancelled, Some(FailureKind::Cancelled)),
+            (RunStatus::Succeeded, None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            run.id = format!("k{i}");
+            run.status = status;
+            run.error = kind.map(|k| Failure::new(k, "SECRET raw"));
+            ran(&store, &run, "kinds");
+            ran(&store, &run, "kinds");
+        }
+        let s = summary(&store, WEEK, By::Provider);
+        let g = s.groups.iter().find(|g| g.key == "kinds").unwrap();
+        assert_eq!((g.failed, g.cancelled, g.succeeded), (5, 1, 1));
+        assert_eq!(g.failures.values().sum::<u32>(), g.failed);
+        let readable = super::text(&s);
+        assert!(
+            readable.contains("failures: timeout 1, transport_error 2, unknown 1, unrecorded 1")
+        );
+        assert!(!readable.contains("SECRET"));
         let _ = fs::remove_dir_all(&top);
     }
 }

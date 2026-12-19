@@ -410,8 +410,22 @@ be observed:
    not `deep`
 4. at least half left in a window that resets within the hour: earlier, also not
    for `deep` work, because what is left expires
+5. only when all those rules tie, compare outcomes for that exact login, model,
+   action and read/write mode over the last 28 days. Every tied candidate needs
+   eight distinct completed runs with a clear verdict or a patch applied in OMS.
+   For this comparison, an effort suffix on a Gemini or versioned Claude slug
+   does not change the model. Dotted and dashed Claude versions and their date
+   stamps follow the served-model check. Provider-qualified names stay distinct.
+   At least 75% accepted ranks before 50–74%, then below 50%. Configured order
+   breaks the remaining ties and wins if anyone lacks evidence. These thresholds
+   are conservative defaults, not a measured prediction of quality.
 
-The run's route records these reasons and why others were skipped. Its
+An explicit verdict takes precedence over patch application for routing.
+A reply, a test failure alone, partial or superseded work, infrastructure failures
+and cancellations do not train this preference. It uses the existing bounded
+usage files, never prompt or source text. It cannot add a provider, change a
+named model, resume elsewhere, turn a paid account into a fallback or override
+eligibility or quota. The run's route records these reasons and why others were skipped. Its
 `candidates` list every login looked at, once each: `chosen`, `fallback`,
 `tried` (ran first and failed) or `skipped`, with its reasons and, for a skip,
 the failure kind: little quota left with the share, a capability the adapter
@@ -454,6 +468,15 @@ are one server. These runs do not count against Pi's `max_provider_workers`. Whe
 all are taken, a run OMS picked it for moves on to its next choice (`limit_reached`
 in its attempts) and waits only when it is the last. `[local] auto = false` turns
 the unnamed choice off.
+
+Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
+on loopback only, a worker about to start also checks `/metrics` without a key
+(200 ms limit). A nonempty vLLM waiting queue or KV cache at least 95% full
+sends an automatic choice to the next eligible route. A named server instead
+waits up to 30 seconds, less with a shorter request timeout, then reports the
+limit. Missing or unfamiliar metrics are unknown, not proof of free memory;
+the worker limit still applies. This does not reserve a GPU, stop other work,
+start a server or infer available VRAM from a model's name.
 
 agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
 exists, but Google ranks it beside Neon, not above it, both draw on the same
