@@ -846,6 +846,7 @@ impl Manager {
             if crate::now() - last.observed_at >= every as i64 {
                 let limits = Kind::limits(call.login, &self.cfg, &self.paths, call.program);
                 let Some(quota) = limits.await else { continue };
+                crate::usage::read(&self.store, &call.login.id, &quota);
                 status.quota = Some(quota);
                 if let Some(kept) = &mut *cached.lock().await {
                     kept.quota.clone_from(&status.quota);

@@ -959,6 +959,17 @@ fn a_plan_that_runs_out_during_a_run_stops_it_and_keeps_the_work() {
         );
         assert_eq!(run["changed_files"], json!(["M\ta.txt"]));
     }
+    // Read the ledger before status asks the CLI again. Both workers saw the same change.
+    let usage = rig.json(&["status", "--usage"]);
+    let week = usage["quota"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["login"] == "codex" && r["window"] == "weekly")
+        .unwrap();
+    assert_eq!(week["first_used"], 97.0);
+    assert_eq!(week["last_used"], 98.0);
+    assert_eq!(week["readings"], 2);
     // The account is told apart, never named.
     let status = rig.json(&["status"]);
     assert_eq!(status["providers"][0]["account"].as_str().unwrap().len(), 8);
