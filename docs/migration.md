@@ -10,6 +10,11 @@ Ask Pi to run those checks again. If an older CI goal has no starting commit,
 OMS pauses it instead of spending turns on an unverifiable result. Set a new
 CI goal before the next change. A goal that already ended stays in its history.
 
+Pending reminders now wait for their originating session rather than going to
+another conversation in the same directory. Resume the saved session there or
+look in the Agent Hub's schedules tab. Older cores still use the old delivery
+rules; let their work finish and reload Pi before relying on session isolation.
+
 | | V1 | V2 |
 |---|---|---|
 | Branch | `main` (legacy) | `v2` (default) |

@@ -27,4 +27,21 @@ Measure read-only enforcement with a live attempt to write before you claim it.
 `extensions/pi`. The tested version is pinned in `package.json`.
 
 **Change the protocol:** edit `tests/fixtures/protocol.json` first; both test
-suites then fail until `rpc.rs` and `protocol.ts` agree with it.
+suites then fail until `rpc.rs` and `protocol.ts` agree with it. A live core can
+survive an extension reload. Keep optional data readable on both sides. If an
+old core could silently skip a required check, negotiate it in `initialize`
+(`batch_verify`), or use a request field an older core rejects (`worker` on a
+goal criterion). Exercise the refusal before allowing work to start.
+
+**Reproduce a recovery issue:** use the test rig's private HOME, two instances
+of the real binary and a gated fake worker. Interrupt only the child the rig
+started. Check the persisted ID, run record, event sequence, worktree and number
+of provider calls after restart, not just the in-memory reply. Simulate a broken
+write on a single fixture path instead of filling a real disk. For an integrated
+patch test set `OMS_REQUIRE_BWRAP=1` on a host with usable Linux namespaces.
+
+**Measure separately:** the [local execution audit](evaluation.md#local-execution-audit-2026-12-19)
+distinguishes synthetic jobs, actual Pi with a controlled model, and opt-in live
+inference. Keep live prompts, cluster reads and performance loops outside the
+automated gate. Record the exact binary revision and repeat matched workloads;
+report tails and missed targets as well as medians.

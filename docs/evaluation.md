@@ -308,6 +308,244 @@ No paid fallback happened in any run. Success and selection rates, duplicate
 delegations and quota per task are unknown: one or two runs each say nothing about
 them.
 
+## Local execution audit (2026-12-19)
+
+These are development measurements, not release guarantees. The control was
+`d526e8707cf8` (already includes the earlier catalog and history improvements).
+The measured candidate was `aeb5bbd0bf0f`, **before** the subsequent CI failure
+counter, worker criterion and memory fixes. Linux, Rust 1.99.1, Pi 1.10.0, Node
+26.15.0. The numbers are median / nearest-rank p95 in milliseconds, not the best
+of repeated runs. Each CLI or RPC trial used a temporary project and private HOME.
+
+| Workload | Control | Candidate |
+|---|---:|---:|
+| First RPC initialize, 21 launches | 12.09 / 12.70 | 9.92 / 10.33 |
+| Start and finish 1 `true` job | 34.98 / 35.47 | 33.65 / 34.12 |
+| 5 concurrent jobs | 167.77 / 172.96 | 163.57 / 167.40 |
+| 10 concurrent jobs | 331.44 / 340.69 | 329.19 / 332.05 |
+| 1,000 records / 50 projects: list agents | 9.78 / 10.17 | 9.65 / 14.73 |
+| 10,000 records / 50 projects: list agents | 110.47 / 192.76 | 107.49 / 192.02 |
+| 10,000 records / 50 projects: projects | 98.57 / 117.52 | 98.77 / 104.78 |
+| 768 synthetic models: catalog only, 61 samples after 5 warmups | 1.140 / 1.150 | 1.151 / 1.162 |
+
+The jobs are **shell commands**, not model throughput. History runs alternated
+binaries over the same generated records, 21 samples per size. At 10,000 records
+the agent list still issued 40,013 `statx` and 20,011 `openat` calls; projects
+30,116 and 10,031. Idle samples were 8,688 vs 9,532 KiB RSS, nine descriptors each.
+The catalog's displayed and full rows had identical digests; a second block in
+reverse order gave 1.153 vs 1.150 ms medians. No catalog speedup. Earlier runs
+on this host had much slower startup and sometimes slower job tails on the
+candidate; differences of a few milliseconds are not evidence of a general gain.
+
+### A separate history and idle measurement
+
+At `4f001c86c8bd` the CLI still checked every run directory before reading
+`run.json`, even for lists that ignore unreadable entries. Comparing that build
+with the change in `4759ab71f` on the same 10,000 records and 50 projects:
+
+| Command | Before, ms | After, ms | `statx` calls before → after |
+|---|---:|---:|---:|
+| `agents` | 100.60 / 106.23 | 89.91 / 96.04 | 40,013 → 20,013 |
+| `projects` | 68.43 / 73.57 | 64.11 / 69.41 | 30,126 → 20,126 |
+
+Two alternating blocks of 21 pairs, reversing first position. Second block
+medians were 101.21 → 90.90 and 68.85 → 64.18 ms. Two identical controls had
+as much as a 6.22 ms difference on `projects`, so its latency gain is uncertain.
+File opens and process starts did not change; JSON matched at 100, 1,000 and
+10,000 records. Direct lookups still distinguish an unknown run. This does
+not avoid reading the history or change which runs are kept.
+
+With a registered but empty schedule inbox, the original `d526e8707cf8` and
+`4f001c86c8bd` cores used 0.50 and 0.27 ms of CPU over 105 s each (21 five-second
+intervals, median 0% for both). Median RSS was 8,888 and 9,000 KiB; the latter
+held one more file descriptor for the inbox lock (10 vs 9). No children were
+present at the sample times. This measures idle cores, not a running Pi or an
+active schedule.
+
+### One small edit and Korean tool selection
+
+Real Pi RPC, with and without the extension, asked the same local Qwen4 to rename
+one function. Each side started fresh, alternated order for 21 matched seeds,
+and received the entire file. A local adapter admitted only the exact requested
+Pi `edit` and checked the resulting bytes and an unrelated file. Other model
+calls or shell actions were not allowed. Both sides got 21/21 right, with no
+worker calls. From process launch to `agent_settled`: Pi 608.88 / 664.57 ms,
+Pi + OMS 705.39 / 746.54 ms. **15.9% median overhead missed the 5% target.**
+First request reached the adapter at 255.26 vs 321.28 ms median. Median time in
+model calls was 301.89 vs 307.80 ms; token totals per task 3,387 vs 5,651. This
+measures a cold session per edit, not a long-lived interactive session.
+
+For a separate first-tool check, 15 Korean prompts (two seeds each) covered
+background tests, review, undo, handoff, goals, limits, scheduling, clusters,
+local summary, project progress, a rename and explanation only. Pi supplied the
+schemas; only native `tool_search` was allowed to run. With thinking off the
+control matched 13/30 expected first actions. With thinking on, the goal-only
+control and a candidate with an extra Korean glossary both matched 17/30. The
+glossary cost more tokens and was not kept. Inspecting files first can be a
+reasonable choice even when it misses this measure. This is **not** a task
+success rate, nor evidence of a 20% multi-agent speedup.
+
+### Local endpoint and external checks
+
+The existing loopback vLLM endpoint advertised 262,144 tokens. Structured JSON,
+a tool call and its follow-up, all four expected facts in a 19,597-byte synthetic
+log, a missing model (404) and a request after cancellation were checked. On an
+idle RTX PRO 6000 with 47,689 MiB free, ten samples per concurrency gave first
+token 24.15 / 24.36 ms at one request and 25.44 / 25.72 ms at two. Median decode
+rates were 434.6 and 403.5 tokens/s per request. Saturation was simulated in the
+billing tests, not forced on a shared GPU. A read-only query to one enabled
+Slurm cluster returned queue and accounting data. No job was submitted or
+modified. Multi-cluster failures, delayed accounting, submission loss and disk
+errors were exercised with fixtures, not on production machines.
+
+### Follow-up: where the time went
+
+At `551978cb5106`, with the same control as above, a local deterministic
+adapter answered three short requests per Pi process, no inference or tool
+calls. In 21 alternating launches each, time until the **first model request**
+was 231 / 274 ms standalone, 291 / 310 ms with the control and 294 / 339 ms with
+the candidate. The second request reached the adapter in 3.14 / 3.80, 3.36 / 4.18
+and 3.75 / 4.80 ms respectively. Initial request and schema sizes were 5,630,
+9,708 and 9,924 characters, with 4, 7 and 7 active tools. Most of the cold-start
+cost was present in the control. This separates first-use costs from later turns;
+it does not replace the live rename result.
+
+The following RPC trials used real cores and fake provider CLIs, not inference.
+Each of 21 matched pairs used fresh stores, ten permitted slots in the fixture,
+serialized start requests and overlapping workers. Acknowledgement measures
+through the **last start reply**; settlement through the last worker result.
+
+| Milliseconds, median / p95 | Control | `551978cb5106` |
+|---|---:|---:|
+| 1 worker, acknowledge | 48.54 / 54.47 | 48.55 / 49.67 |
+| 5 workers, acknowledge | 316.31 / 346.05 | 316.12 / 336.75 |
+| 10 workers, acknowledge | 674.09 / 684.51 | 676.06 / 704.97 |
+| 10 workers, settle | 778.17 / 789.96 | 778.19 / 890.70 |
+| List 16 workers | 0.75 / 0.92 | 0.83 / 1.55 |
+| Empty schedule list, fake timer | 5.43 / 6.40 | 6.22 / 6.63 |
+| Restart, read goal and list 16 workers | 11.05 / 14.17 | 10.88 / 15.04 |
+
+The ten-worker median was flat and the tail was worse. No multi-agent speedup
+is inferred from dispatch times.
+
+In a separate 30-minute check at `aeb5bbd0bf0f`, 61 local pulses left 122 distinct
+worker and job IDs. The goal survived 12 core restarts. Six simulated provider
+timeouts did not duplicate work. Maximum sampled core RSS was 15.6 MiB and the
+descriptor count was nine. An isolated real systemd user timer also ran a single
+fake-provider task after its originating core exited, leaving one pending notice.
+The temporary timer was inactive afterward. These are not reboot, real quota
+exhaustion, 12-hour stability or production workload tests.
+
+### Recovering an unacknowledged reminder
+
+At `c3dac2e0bf64`, two real cores opened one session in each of 100 fresh
+Linux state directories. Only one sent the initial reminder. Before it could
+acknowledge delivery, its input was closed in 50 trials; in the other 50 the
+harness terminated its own child by pidfd. In 100/100 trials the other core
+recovered the same ID and due time and the book recorded one fire. From asking
+the surviving core to look again to receiving its notice took 2.77 / 3.16 ms
+(median / p95). That excludes detecting the exit and normal timer latency.
+
+A separate Pi RPC test restored a pending fire **after** Pi had recorded its
+message. Opening that saved session in a fresh Pi process cleared the pending
+notice without another message or request to the test model. These checks do
+not establish exactly-once display to the user or a recovery rate for all jobs.
+
+### One research question, four configurations
+
+At `bc0bc66c358e` a synthetic question combined an array task that exited on
+a signal with an experiment comparison. The correct JSON result had to give
+all six fields: task, signal, comparable run, gain in percentage points,
+severity and next action. Pi used the same local Qwen4 final reader in three
+matched rounds. For C and D a test adapter issued the initial worker calls, not
+the model. The extension, core, subscription and local workers were real.
+
+| Configuration | All fields correct | Launch through settlement, ms median / p95 |
+|---|---:|---:|
+| A. Pi alone | 0/3 | 385 / 386 |
+| B. Pi with OMS | 0/3 | 365 / 424 |
+| C. B plus agy Sonnet checking the array | 0/3 | 9,595 / 10,003 |
+| D. C plus a local Qwen4 worker checking experiments | 2/3 | 8,879 / 8,992 |
+
+All nine worker runs succeeded, but in D's last round the local worker chose a
+higher AUC from a run with twice the budget. The final answer also missed the
+run and gain. With the same conditions supplied to `bench`, the budget mismatch
+was explicit. Checking the history separately also exposed a bug: a partial
+match could win “best so far” in a later comparison. It is now excluded.
+
+No checkout changed. A GPU load guard paused between trials; no answer was
+replaced. Three rounds make p95 the maximum, not a reliable tail estimate.
+Delegating did not save time. This is neither a test of when to delegate nor
+a speedup measurement for a large coding task.
+
+### When no one tells the model whether to delegate
+
+At `f1483bf1e724` seven small Korean edit requests with three seeds each
+specified the file and change, not the tools. With the same local Qwen4, both
+Pi alone and Pi with OMS produced 21/21 correct edits. Each requested a shell
+command once after editing; the adapter refused it, so only 20/21 per arm
+stayed within the permitted actions. With OMS there were no worker requests.
+This does not estimate a delegation rate for complex work.
+
+Median / p95 launch through settlement was 789 / 1,027 ms alone and 830 / 952
+ms with OMS. **The 5.22% median increase missed the under-5% target.** Median
+time to the first request rose from 182 to 233 ms and tokens from 5,115 to
+8,530. A load guard interrupted the run between samples; only unfinished
+trials resumed. The earlier edit used different tasks and reasoning settings.
+
+A separate synthetic coding task at the same revision used agy Sonnet to
+fix experiment selection and array status. One writer took 22.52 s; two in
+parallel including their combined check took 20.21 s, 10.26% less, short of
+20%. Reported input rose from 65,092 to 129,606 tokens. This was one pair,
+single writer first. Both passed 249 held-out assertions in separate offline
+copies. **Neither was complete**: an extreme integer broke both, and malformed
+list inputs also broke the pair's code. A local Qwen4 correction took another
+13.89 s and added two unwanted bytecode files. Only the reviewed sources went
+into a disposable copy; all 249 assertions and three new cases then passed.
+No research checkout was changed.
+
+### Pi session costs
+
+For 21 alternating pairs of deterministic local reads, the official Pi SDK in
+a warm Node process reached its first request in 6.61 / 10.06 ms versus
+360.33 / 367.69 ms for a fresh Pi CLI. Importing the SDK once cost 262 ms.
+Separate sessions read only their assigned markers. This says nothing about
+subscription or filesystem isolation, recovery or forced cancellation. It
+was not a reason to replace the worker path. Deferring the Hub import also
+missed its 5 ms startup threshold in both 21-pair blocks (2.04 and 4.49 ms
+saved), and made the first `/oms agents` slower. We kept the static import.
+
+With five deterministic reads per fresh Pi process, 21 alternating pairs,
+Linux process-tree PSS after settlement was 87,709 / 89,188 KiB alone and
+99,188 / 100,820 KiB with OMS (`f1483bf1e724`), including a median 6,808 KiB
+for the core. Settled file descriptors rose from 22 to 34. Median observed
+peak summed RSS was 131,268 vs 145,792 KiB. Sampling every 10 ms and at model
+requests can miss short children; one transient process read failed. RSS can
+count shared pages twice. The local responder ran outside the measured tree.
+
+Reopening 200 synthetic messages in a new Pi 1.10.0 CLI and reading one
+file at `66b9f2bb3a45` took 391 / 409 ms alone and 438 / 496 ms with OMS
+(21 alternating pairs, median / p95, excluding fixture creation). A second
+21-pair block also checked the presence or absence of `oms_agents` at every
+first request. The read started at 388 / 428 vs 444 / 795 ms; the turn ended
+at 396 / 437 vs 452 / 812 ms. The larger second-block tail is unexplained.
+Both blocks used a fixed local responder, not model inference.
+
+### Display and project summaries
+
+At `4d099d732a3c`, in two blocks of 41 alternating measurements against the
+original control, opening the Hub through its first render (50 of 100 records,
+warm real core) took 1.26 / 3.54 and 1.21 / 2.58 ms versus 1.37 / 3.73 and
+1.24 / 2.59 ms. Median compact HUD rendering stayed around 0.02 ms for ten
+synthetic jobs with Korean text and emoji, cycling through 40, 60, 80, 120
+and 200 columns. This excludes terminal I/O, network and mobile clients.
+
+For 50 sessions and ten 1,000-row benchmark histories, adding ages to the top
+five rows at `0595f749ebb9` cost 0.23 and 0.25 ms more at the median than
+`c3dac2e0bf64` in two blocks of 41 matched RPCs. The respective p95s rose from
+0.40 to 0.64 and 2.69 to 3.02 ms. The two controls were too variable to infer
+a general speedup.
+
 ## Not measured
 
 Gemini models (their allowance was spent) and Google AI Ultra in Pi (no login),

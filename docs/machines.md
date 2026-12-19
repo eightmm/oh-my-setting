@@ -231,6 +231,18 @@ oms-v2 bench speed --metric ligands_per_second --kind speed --set gpu_model=A100
   --set gpu_count=1 --set precision=bf16 -- make bench
 ```
 
+For example, “compare the docking results across seeds, but keep different
+budgets apart.” Keep the project's own report and export a small JSON summary.
+Use the fields above for dataset, split, seed, hardware, batch size and evaluation
+budget. Map other settings, such as search method, scoring function, ligand
+count and exhaustiveness, with `--pick` or `--set`. Keep Top-1, Top-5, Top-10,
+RMSD, throughput, runtime and peak memory as separate metric keys, not conditions.
+Name one metric per reading; `--lower` reverses the direction for errors, time or
+memory. Keep a link to the original report outside the condition keys: a different
+artifact path does not make two evaluation budgets different. The same pattern
+works for any project with a JSON export. OMS does not import a tracker database,
+interpret arbitrary CSV/Parquet or treat a partial result as a successful run.
+
 Each earlier run is judged against the new one as `comparable`, `partially_comparable`,
 `incomparable` or `unknown`, and the reasons are listed:
 
