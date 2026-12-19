@@ -2607,11 +2607,16 @@ impl Manager {
         cwd: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunRecord>> {
-        let mut runs = self.store.list()?;
-        runs.retain(|r| session.is_none() || r.session.as_deref() == session);
-        if let Some(cwd) = cwd {
+        let mine = |r: &RunRecord| session.is_none() || r.session.as_deref() == session;
+        let mut runs = if let Some(cwd) = cwd {
+            // Names shared by projects in other sessions still disambiguate remote jobs.
+            let mut runs = self.store.list()?;
             crate::projects::keep(&self.store, cwd, &mut runs);
-        }
+            runs.retain(mine);
+            runs
+        } else {
+            self.store.matching(mine)?
+        };
         runs.truncate(limit);
         for run in &mut runs {
             match self.update(&run.id, |_| {}) {

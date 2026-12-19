@@ -193,40 +193,31 @@ fn root_of(run: &RunRecord) -> PathBuf {
 
 /// The one project here named as a remote job's project, if exactly one is.
 fn named<'a>(name: &Path, roots: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
-    let found: BTreeSet<_> = roots
-        .filter(|r| r.is_absolute() && r.file_name() == Some(name.as_os_str()))
-        .collect();
-    let mut found = found.into_iter();
-    match (found.next(), found.next()) {
-        (Some(one), None) => Some(one.clone()),
-        _ => None,
-    }
+    let mut found = roots.filter(|r| r.is_absolute() && r.file_name() == Some(name.as_os_str()));
+    let first = found.next()?;
+    found.all(|r| r == first).then(|| first.clone())
 }
 
 /// Keeps the runs of the project that holds `cwd`, its worktrees' and its remote
 /// jobs' too. A remote job is joined by the projects with runs this week, which
-/// `overview` sees too, so a job it joins to a row is in that row's list.
+/// `overview` sees too. Pass the full list, before filtering by session or limit.
 pub fn keep(store: &Store, cwd: &str, runs: &mut Vec<RunRecord>) {
     let root = place(Path::new(cwd)).0;
-    let mut week: Option<Vec<PathBuf>> = None;
-    let mut names = HashMap::new();
-    runs.retain(|run| {
-        let of = root_of(run);
-        if of == root {
-            return true;
-        }
-        if !of.is_relative() || !root.is_absolute() {
+    // Only a remote job with this exact name can join this project. Check for
+    // other projects of that name against the same snapshot, not a second scan.
+    let remote = root.file_name().filter(|&name| {
+        if !root.is_absolute() || !runs.iter().any(|r| Path::new(&r.cwd).as_os_str() == name) {
             return false;
         }
-        let week = week.get_or_insert_with(|| {
-            let recent = store.recent(crate::now() - WEEK);
-            recent.iter().map(root_of).chain([root.clone()]).collect()
-        });
-        let joined = names
-            .entry(of)
-            .or_insert_with_key(|of| named(of, week.iter()));
-        joined.as_ref() == Some(&root)
+        let since = crate::now() - WEEK;
+        let week: Vec<_> = runs
+            .iter()
+            .filter(|r| young(&store.dir(&r.id), &r.id, since))
+            .map(root_of)
+            .collect();
+        named(Path::new(name), week.iter().chain([&root])).is_some()
     });
+    runs.retain(|r| Some(Path::new(&r.cwd).as_os_str()) == remote || root_of(r) == root);
 }
 
 #[derive(Deserialize)]
@@ -480,7 +471,7 @@ pub(crate) fn young(dir: &Path, id: &str, since: i64) -> bool {
     let micros = id
         .strip_prefix('r')
         .filter(|h| h.len() > 3)
-        .map(|h| &h[..h.len() - 3]);
+        .and_then(|h| h.get(..h.len() - 3));
     if micros
         .and_then(|h| i64::from_str_radix(h, 16).ok())
         .is_some_and(|m| m / 1_000_000 >= since)
@@ -699,10 +690,17 @@ mod tests {
             (9, 1, 1)
         );
 
-        // A second repository of that name: the remote job joins neither.
+        // An old namesake does not count until its record changes again.
         let twin = top.join("elsewhere/repo");
         repo_at(&twin);
-        save(run(&twin, RunStatus::Succeeded, 40, Action::Delegate));
+        let old = run(&twin, RunStatus::Succeeded, 8 * DAY, Action::Delegate);
+        let record = store.dir(&old.id).join("run.json");
+        save(old);
+        let file = fs::File::options().write(true).open(record).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(8 * DAY as u64))
+            .unwrap();
+        assert_eq!(listed(&s(&repo)), 9);
+        file.set_modified(SystemTime::now()).unwrap();
         let all = overview(&store, &s(&plain), vec![session], now);
         let away = all
             .iter()

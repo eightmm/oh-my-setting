@@ -824,8 +824,8 @@ fn settle(s: &mut Schedule, seen: &Seen) {
 /// When the schedule is due now, if it is; it may end it instead.
 fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
     let now = seen.now;
-    match s.when.clone() {
-        When::AfterRun { run } => match (seen.run)(&run) {
+    match &s.when {
+        When::AfterRun { run } => match (seen.run)(run) {
             Some(g) if g.live => None,
             Some(_) => Some(now),
             None => {
@@ -840,7 +840,7 @@ fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
         When::Ci { on, .. } => match seen.checks.get(&s.id)? {
             CheckState::Pending | CheckState::NoChecks | CheckState::Unknown => None,
             CheckState::Failed | CheckState::Cancelled => Some(now),
-            _ if on == CiOn::Done => Some(now),
+            _ if *on == CiOn::Done => Some(now),
             _ => {
                 let note = Some("the checks passed, so there was nothing to do".into());
                 s.record(Fire::new(now, now, Outcome::NotNeeded, note));
@@ -1022,12 +1022,16 @@ async fn checks(store: &Store, cwd: &str, commit: &str) -> Option<CheckState> {
 /// this process starts agent work, which only `tick` does. Returns the runs it started.
 pub async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<Vec<String>> {
     let store = manager.store.clone();
+    let all = load(&store)?;
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut read = HashMap::new();
-    for s in load(&store)? {
+    for s in all {
         if let (State::Active, When::Ci { commit, .. }) = (s.state, &s.when)
             && let Some(state) = checks(&store, &s.cwd, commit).await
         {
-            read.insert(s.id.clone(), state);
+            read.insert(s.id, state);
         }
     }
     let now = crate::now();
@@ -1180,12 +1184,12 @@ fn open_sessions(store: &Store) -> HashSet<String> {
 
 /// The fires to tell a session: its own, and those of sessions in its directory
 /// that no core serves any more, which say so (`earlier`).
-pub fn fired(
-    all: &[Schedule],
+fn fired<'a>(
+    all: &'a [Schedule],
     session: &str,
     cwd: &str,
     open: &HashSet<String>,
-) -> Vec<(Schedule, Fire, bool)> {
+) -> Vec<(&'a Schedule, &'a Fire, bool)> {
     let mut out = Vec::new();
     for s in all {
         let mine = s.session.as_deref() == Some(session);
@@ -1195,7 +1199,7 @@ pub fn fired(
         }
         for due in &s.pending {
             if let Some(f) = s.history.iter().rev().find(|f| f.due == *due) {
-                out.push((s.clone(), f.clone(), !mine));
+                out.push((s, f, !mine));
             }
         }
     }
@@ -1253,10 +1257,9 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
                 {
                     continue;
                 }
-                let schedule = Box::new(schedule);
                 let notice = Notice::Fired {
-                    schedule,
-                    fire,
+                    schedule: Box::new(schedule.clone()),
+                    fire: fire.clone(),
                     earlier,
                 };
                 let _ = tx.send(notice).await;

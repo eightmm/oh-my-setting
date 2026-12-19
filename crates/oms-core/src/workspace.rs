@@ -344,18 +344,23 @@ pub struct Overview {
 
 pub async fn overview(cwd: &Path) -> Result<Overview> {
     let mut seen = Overview::default();
-    let args = ["rev-parse", "--git-dir", "--git-common-dir"];
-    let dirs = match git(cwd, &args, &[]).await {
-        Ok(dirs) => dirs,
+    let args = [
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--git-dir",
+        "--git-common-dir",
+    ];
+    let out = match git(cwd, &args, &[]).await {
+        Ok(out) => out,
         Err(e) if e.message.contains("not a git repository") => return Ok(seen),
         Err(e) => return Err(e),
     };
-    let args = ["rev-parse", "--is-inside-work-tree"];
-    if git(cwd, &args, &[]).await?.trim() != "true" {
+    let mut lines = out.lines();
+    if lines.next() != Some("true") {
         return Ok(seen);
     }
     // Relative to `cwd`, and `--path-format` is missing before Git 2.31.
-    let mut dirs = dirs.lines().map(|dir| cwd.join(dir).canonicalize());
+    let mut dirs = lines.map(|dir| cwd.join(dir).canonicalize());
     let (Some(Ok(own)), Some(Ok(common))) = (dirs.next(), dirs.next()) else {
         return Err(Failure::new(
             FailureKind::Unknown,
