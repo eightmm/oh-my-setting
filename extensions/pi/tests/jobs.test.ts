@@ -87,9 +87,35 @@ run("a job of an abandoned Pi branch does not wake the new branch", async (r) =>
 	writeFileSync(join(r.home, "open"), "");
 	await until("the job ends", () => r.notes.some((note) => note.includes(id) && note.includes("branch")) || r.messages.length > 0);
 	await quiet();
-	assert.deepEqual(r.messages, []);
+	assert.deepEqual([...r.messages], []);
 	assert.ok(!r.notes.some((note) => note.includes("branch-private")));
 	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /branch-private/);
+
+	// Change branches after Pi invokes each tool but before its start RPC can reply.
+	const begin = (tool: string, args: object) => r.tools[tool].execute(tool, { ...args, background: true }, undefined, undefined, r.ctx);
+	const opening = [
+		begin("bash", { command: "echo late-private", wake: true }),
+		begin("oms_agents", { action: "ask", provider: "codex", task: "late answer" }),
+		begin("oms_team", { action: "independent", accounts: ["codex", "claude"], task: "late answers" }),
+	];
+	leaf = "sibling";
+	await r.emit("session_tree", { oldLeafId: "other", newLeafId: leaf });
+	const ids = (await Promise.all(opening)).map((reply) => /\b[rg][a-f0-9]{12,}\b/.exec(body(reply))?.[0]);
+	assert.ok(ids.every(Boolean));
+	await until("all late starts stay on their branch", () => r.messages.length > 0 || ids.every((key) => key && r.notes.some((n) => n.includes(key) && n.includes("branch"))));
+	assert.deepEqual([...r.messages], []);
+	// Advancing on the original branch is not a switch away from it.
+	const same = begin("bash", { command: "echo still-here", wake: true });
+	leaf = "next";
+	r.ctx.sessionManager.getBranch = () => [{ id: "root" }, { id: "sibling" }, { id: leaf }];
+	await r.emit("session_tree", { oldLeafId: "sibling", newLeafId: leaf });
+	await same;
+	await until("same branch message", () => r.messages.length === 1);
+	assert.match(r.messages[0]?.message.content, /still-here/);
+	const moved = begin("bash", { command: "touch must-not-run" });
+	r.ctx.sessionManager.getSessionId = () => "session-2";
+	await assert.rejects(moved, /Session changed/);
+	assert.equal(existsSync(join(r.repo, "must-not-run")), false);
 });
 
 run("work in the tree of a running job is told once per job, and so is its result", async (r) => {
@@ -333,6 +359,7 @@ run("a handoff takes along what runs and what has just ended, and tells each onc
 		await r.replace("new", "session-2");
 		const sendUserMessage = async (text: string) => {
 			brief = text;
+			await r.emit("before_agent_start", { prompt: text, messageType: "user" });
 			await r.emit("agent_start");
 		};
 		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });

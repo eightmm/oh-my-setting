@@ -313,8 +313,6 @@ async function clusters(
 	return text || "No machine has scheduler = \"slurm\" in the configuration.";
 }
 
-const WORKERS = new Set(["oms_agents"]);
-
 /** The parts add up to what Pi would send, but only Pi's total is counted. */
 function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 	const active = new Set(pi.getActiveTools());
@@ -353,7 +351,11 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 				if (what === "assistant") what = `call of ${calls.get(block.id)}`;
 			}
 		} else if (message.role === "toolResult") {
-			part = WORKERS.has(message.toolName) ? "worker reports" : message.toolName === "bash" ? "command output" : "tool results";
+			const { toolName, details } = message;
+			const job = toolName === "oms_agents" && (details as { run?: Run } | undefined)?.run?.action === "job";
+			if (toolName === "bash" || job) part = "command output";
+			else if (toolName === "oms_agents" || toolName === "oms_team") part = "worker reports";
+			else part = "tool results";
 			what = calls.get(message.toolCallId) ?? message.toolName;
 		} else if (message.role === "bashExecution") {
 			if (message.excludeFromContext) continue; // Pi drops it before it sends anything.

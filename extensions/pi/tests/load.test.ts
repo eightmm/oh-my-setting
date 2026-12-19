@@ -2,7 +2,7 @@
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as listenOn } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -119,23 +119,28 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	}
 });
 
-test("Pi only receives deferred advice on the branch that requested it", async () => {
+test("Pi only receives deferred advice and hands off workers on the requesting branch", async () => {
 	const r = rig();
-	const { requests, close } = await model(r.home, () => "done");
+	let next: Call | undefined;
+	const { requests, close } = await model(r.home, () => {
+		const call = next;
+		next = undefined;
+		return call ? [call] : "done";
+	});
 	// RPC exposes fork, but tree navigation in the same session is a command API.
 	const helper = join(r.home, "tree.ts");
 	writeFileSync(helper, `export default function (pi) {
-		pi.registerCommand("back", { handler: async (_, ctx) => {
-			const first = ctx.sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "assistant");
+		pi.registerCommand("back", { handler: async (args, ctx) => {
+			const first = ctx.sessionManager.getBranch().find(e => e.type === "message" && e.message.role === (args || "assistant"));
 			await ctx.navigateTree(first.id, { summarize: false });
 			ctx.ui.notify("back on the first turn", "info");
 		} });
 	}`);
 	const session = start(r.repo, "--model", "local/local", "-e", helper);
-	const prompt = async (message: string) => {
+	const prompt = async (message: string, turns = 1) => {
 		const count = session.seen.out.split('"type":"agent_settled"').length;
 		session.send({ type: "prompt", message });
-		await until(message, () => session.seen.out.split('"type":"agent_settled"').length > count);
+		await until(message, () => session.seen.out.split('"type":"agent_settled"').length >= count + turns);
 	};
 	const review = async () => {
 		const count = session.seen.out.split("has remarks").length;
@@ -155,6 +160,45 @@ test("Pi only receives deferred advice on the branch that requested it", async (
 		await prompt("same branch");
 		assert.equal(requests.length, 4);
 		assert.match(JSON.stringify(requests[3].messages), /wrong greeting/);
+
+		// A session id alone cannot authorize taking a sibling branch's worker.
+		next = ["oms_agents", { action: "ask", task: "FAKE=gate private-branch", background: true }];
+		await prompt("start private work");
+		const run = /Started: (r\w+)/.exec(session.seen.out)?.[1];
+		assert.ok(run);
+		const before = session.seen.out.length;
+		session.send({ type: "prompt", message: "/back" });
+		await until("back before the worker", () => session.seen.out.slice(before).includes("back on the first turn"));
+		next = ["oms_handoff", { goal: "continue here", next: "report" }];
+		await prompt("hand off this branch", 2);
+		const brief = JSON.stringify(requests.at(-1).messages);
+		assert.match(brief, /Goal: continue here/);
+		assert.doesNotMatch(brief, new RegExp(`private-branch|${run}`));
+		const after = requests.length;
+		writeFileSync(join(r.home, "open"), "");
+		await session.until(/of another session ended/);
+		await prompt("check again");
+		assert.equal(requests.length, after + 1, "the other branch must not wake the new session");
+		assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /private-branch|let through/);
+
+		// This time the handoff carries the worker. Leaving the brief's branch
+		// in the destination must leave that worker behind too.
+		rmSync(join(r.home, "open"));
+		next = ["oms_agents", { action: "ask", task: "FAKE=gate passed-along", background: true }];
+		await prompt("start another");
+		next = ["oms_handoff", { goal: "second transfer", next: "continue" }];
+		await prompt("hand off again", 2);
+		assert.match(JSON.stringify(requests.at(-1).messages), /passed-along/);
+		const landed = session.seen.out.length;
+		session.send({ type: "prompt", message: "/back user" });
+		await until("back before the brief", () => session.seen.out.slice(landed).includes("back on the first turn"));
+		await prompt("another branch");
+		const count = requests.length;
+		writeFileSync(join(r.home, "open"), "");
+		await until("the transferred result", () => requests.length > count || session.seen.out.slice(landed).includes("belongs to another branch"));
+		assert.equal(requests.length, count, "no wake outside the brief's branch");
+		await prompt("check again");
+		assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /passed-along|let through|second transfer/);
 	} finally {
 		await session.stop();
 		close();

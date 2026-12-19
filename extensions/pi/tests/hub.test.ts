@@ -311,6 +311,8 @@ test("the schedules tab lists them with their last fires, pauses with p and canc
 	assert.deepEqual(sets, [{ id: "s1", op: "pause", approved: true }, { id: "s2", op: "resume", approved: true }, { id: "s2", op: "cancel" }]);
 	assert.deepEqual(h.calls.find(([m]) => m === "schedule.list")?.[1], {});
 	h.hub.dispose();
+	h.hub.handleInput("p");
+	assert.equal(h.calls.filter(([m]) => m === "schedule.set").length, sets.length, "no approval from a disposed overlay");
 });
 
 test("the projects tab shows each project in counts, and enter lists that project's runs alone", async () => {

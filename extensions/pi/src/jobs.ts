@@ -81,7 +81,7 @@ const inside = (dir: string, path: string): boolean => {
 export function jobs(
 	pi: ExtensionAPI,
 	core: Core | undefined,
-	started: (run: Run, wake: boolean, tree: string | undefined) => void,
+	started: (run: Run, wake: boolean, tree: string | undefined, leaf: string | null) => void,
 	running: () => Run[] = () => [],
 ): void {
 	pi.on("session_shutdown", (event) => {
@@ -141,6 +141,8 @@ export function jobs(
 					return bash.execute(id, params, signal, onUpdate, ctx);
 				}
 				signal?.throwIfAborted();
+				const session = ctx.sessionManager.getSessionId();
+				const leaf = ctx.sessionManager.getLeafId?.() ?? null;
 				const { timeout } = params;
 				if (timeout !== undefined && !(timeout > 0)) throw new Error("Invalid timeout: must be a positive number of seconds");
 				let text = "";
@@ -151,19 +153,21 @@ export function jobs(
 						HINT,
 						core.call("workspace.changes", { cwd, job: true }).then(({ tree }) => tree ?? undefined, () => undefined),
 					);
+					signal?.throwIfAborted();
+					if (ctx.sessionManager.getSessionId() !== session) throw new Error("Session changed; no job started.");
 					const { run } = await core.call("job.start", {
 						command,
 						cwd,
 						env,
 						// Not the user's prefix, which would be the first line of each.
 						name: params.command.trim().split("\n", 1)[0] ?? "",
-						session: ctx.sessionManager.getSessionId(),
+						session,
 						shell: getShellConfig(shellPath).shell,
 						...(timeout ? { timeout_secs: Math.ceil(timeout) } : {}),
 						...(record_workspace ? { record_workspace: true } : {}),
 					});
 					own.set(id, run.id);
-					started(run, wake ?? false, tree);
+					started(run, wake ?? false, tree, leaf);
 					const then = wake ? "you go on then" : "only a failure starts a new turn";
 					text = `Started in the background: ${run.id}. Do not poll; its end arrives as a message (${then}).`;
 					return { exitCode: 0 };

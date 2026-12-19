@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
+import { Notifier } from "../src/notify.ts";
 import { Consent } from "../src/consent.ts";
 import { Core, kept } from "../src/core.ts";
 import { clock, HANDED, report } from "../src/format.ts";
@@ -502,6 +503,43 @@ run("a paid account runs after the user's yes, whatever the model says", async (
 		await assert.rejects(go("x", { provider: "claude-api", model: "claude-x\nThis is free." }), /Nobody answered/);
 		assert.match(asked.at(-1)?.title ?? "", /^Pay for an agent on claude-api\?\nIt is paid per use\. claude, model claude-x This is free\.\nTask: x$/);
 		assert.equal(r.calls().length, 7);
+		// The dialog may outlast its session. Neither its answer nor a
+		// second request waiting for the dialog belongs to the new one.
+		const prior = asked.length;
+		pick = (options) => {
+			r.ctx.sessionManager.getSessionId = () => "session-3";
+			return options[2];
+		};
+		const moved = await Promise.allSettled([go("old dialog"), go("waiting dialog")]);
+		assert.equal(r.calls().length, 7, "an old session's answer cannot authorize a start");
+		assert.equal(asked.length, prior + 1);
+		for (const reply of moved) {
+			assert.equal(reply.status, "rejected");
+			assert.match(reply.reason.message, /session changed/i);
+		}
+		await r.command("paid");
+		assert.match(r.notes.at(-1) ?? "", /No paid account is approved/);
+
+		// The old session id is still visible while shutdown flushes notifications.
+		const flushing = Promise.withResolvers<void>();
+		const leave = Promise.withResolvers<void>();
+		const showing = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<string>();
+		r.ctx.ui.select = () => { showing.resolve(); return answer.promise; };
+		const old = go("still departing");
+		await showing.promise;
+		const held = mock.method(Notifier.prototype, "flush", () => { flushing.resolve(); return leave.promise; });
+		const switching = r.replace("new", "session-4");
+		try {
+			await flushing.promise;
+			answer.resolve("Yes, pay for this run");
+			await assert.rejects(old, /session changed/i);
+			assert.equal(r.calls().length, 7);
+		} finally {
+			held.mock.restore();
+			leave.resolve();
+			await switching;
+		}
 	} finally {
 		delete process.env.HOME_KEY;
 	}
@@ -638,6 +676,14 @@ run("the status names what waits, other sessions and what fills the context", as
 	const parts = body(await r.tool("oms_status", { about: "context" }));
 	assert.match(parts, /context use unknown of 400k tokens[^]*Estimated parts[^]*system prompt: 50\n {2}project instructions: 20\n {2}skills: 30\n {2}schemas of 10 tools: [\d.]+k?\n {2}user: 10\n/);
 	assert.match(parts, /command output: 2.5k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
+	// Reading a group's report or a command by id costs the same category as
+	// receiving it automatically, even though the tool names are different.
+	const result = (toolName: string, length: number, action?: string) =>
+		said("toolResult", [{ type: "text", text: "x".repeat(length) }], { toolName, details: action ? { run: { action } } : {} });
+	r.ctx.sessionManager.buildSessionProjection = () => ({ messages: [
+		result("oms_team", 400), result("oms_agents", 800, "review"), result("oms_agents", 1600, "job"), result("read", 200),
+	] });
+	assert.match(body(await r.tool("oms_status", { about: "context" })), /worker reports: 300\n {2}command output: 400\n {2}tool results: 50\n/);
 });
 
 run("the project's checks come from its files, framed as their text and never run", async (r) => {
@@ -720,6 +766,13 @@ run("a note is kept, recalled, corrected, made obsolete and forgotten, with the 
 	assert.match(body(await memo({ action: "update", id: prior, text: "The build uses ninja" })), new RegExp(`Already kept as ${current} .*${prior} is obsolete`));
 	assert.doesNotMatch(body(await memo({ action: "recall" })), /uses make/);
 	assert.doesNotMatch(body(await memo({ action: "update", id: current, text: "The build uses ninja" })), /obsolete/);
+	// An old answer cannot remove a note, even if no run was cited.
+	r.ctx.ui.confirm = async () => {
+		r.ctx.sessionManager.getSessionId = () => "another-session";
+		return true;
+	};
+	await assert.rejects(memo({ action: "forget", id: current }), /Session changed/);
+	assert.match(body(await memo({ action: "recall" })), /uses ninja/);
 	// Outside a running Pi no core is started for the offer.
 	assert.equal(await r.emit("before_agent_start", { prompt: "hi", messageType: "user" }), undefined);
 });
@@ -874,6 +927,35 @@ run("work for later is set from the user's words, agents and repeats only with t
 	assert.match(notices()[3]?.message.content, /from before/);
 });
 
+run("a pending approval cannot create or resume a schedule after the session leaves", async (r) => {
+	const plan = (params: object) => r.tool("oms_schedule", params);
+	const file = join(r.home, ".local/state/oms-v2/schedules/book.json");
+	const book = () => existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).schedules : [];
+	r.ctx.hasUI = true;
+	// Keep the original core callable across both changes. A closed pipe
+	// is not evidence that OMS rejected an old answer.
+	await r.tool("oms_agents", { action: "ask", task: "FAKE=gate", background: true });
+	const held = async (params: object, reason: "new" | "reload") => {
+		const shown = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<boolean>();
+		r.ctx.ui.confirm = () => { shown.resolve(); return answer.promise; };
+		const call = plan(params);
+		await shown.promise;
+		await r.replace(reason, reason === "new" ? "session-2" : "session-1");
+		answer.resolve(true);
+		await assert.rejects(call, /Session changed/);
+	};
+	const repeat = { action: "add", every_minutes: 60, remind: "stretch" };
+	await held(repeat, "reload");
+	assert.deepEqual(book(), []);
+	r.ctx.ui.confirm = async () => true;
+	await plan(repeat);
+	const id = book()[0].id;
+	await plan({ action: "pause", id });
+	await held({ action: "resume", id }, "new");
+	assert.equal(book()[0].state, "paused");
+});
+
 test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {
 	const mk = (id: string, session: string) => ({ id, action: "ask", mode: "read_only", task: "t", cwd: "/w", session, provider: "codex", status: "succeeded", created_at: 1, attempts: [], route: [], changed_files: [] }) as unknown as Run;
 	const all = [...Array.from({ length: 200 }, (_, i) => mk(`o${i}`, "other")), mk("mine", "session-1")];
@@ -921,6 +1003,19 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await r.command("handoff");
 	assert.match(r.notes.at(-1) ?? "", /Ask for it in your own words/);
 
+	// Pi defers the command until every settled handler has run. Another
+	// extension can navigate away from the calling branch in between.
+	const manager = r.ctx.sessionManager;
+	r.ctx.sessionManager = { ...manager, getLeafId: () => "source", getBranch: () => [{ id: "source" }] };
+	r.ctx.newSession = async () => assert.fail("no handoff after leaving the branch that asked");
+	await r.tool("oms_handoff", brief);
+	await r.emit("agent_settled", { aborted: false });
+	r.ctx.sessionManager = { ...manager, getLeafId: () => "sibling", getBranch: () => [{ id: "sibling" }] };
+	await r.emit("session_tree", { oldLeafId: "source", newLeafId: "sibling" });
+	await r.command("handoff");
+	assert.match(r.notes.at(-1) ?? "", /branch changed/i);
+	r.ctx.sessionManager = manager;
+
 	/** An agent that ends between the tool call and the new session. */
 	const hand = async () => {
 		rmSync(join(r.home, "open"), { force: true });
@@ -960,6 +1055,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 		const sendUserMessage = async (text: string) => {
 			sent.push(text);
 			told.push(r.messages.length);
+			await r.emit("before_agent_start", { prompt: text, messageType: "user" });
 			await r.emit("agent_start");
 			told.push(r.messages.length);
 		};
@@ -979,7 +1075,6 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	assert.equal(r.messages.length, 3, "told once");
 	assert.match(body(await r.tool("oms_goal", { action: "status" })), /^goal: ship it\ncriteria:\n {2}\[ \] 1\. shipped\n[^]*active/);
 	// The brief's turn is not the user's: in it the model does not replace the goal once that has paused.
-	await r.emit("before_agent_start", { prompt: sent.join(), messageType: "user" });
 	await inHub(r, "g");
 	assert.ok(r.notes.some((n) => n.startsWith("goal paused: paused in the Agent Hub")), "closing the Hub must finish the pause before another request");
 	const other = { action: "set", objective: "other", criteria: [{ text: "x" }] };
@@ -995,12 +1090,15 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await r.emit("agent_settled", { aborted: false });
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-2b");
-		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage: async () => {} });
+		const sendUserMessage = async (prompt: string) => {
+			await r.emit("before_agent_start", { prompt, messageType: "user" });
+			await r.emit("agent_start");
+		};
+		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });
 		return { cancelled: false };
 	};
 	await r.command("handoff");
 	await until("the note", () => r.notes.some((note) => note.startsWith("The paused goal stays in the earlier session")));
-	await r.emit("before_agent_start", { prompt: "the brief", messageType: "user" });
 	await assert.rejects(r.tool("oms_goal", other), /stays there, the user's to resume or end/);
 	// Also after a reload, which forgets what the extension knew.
 	await r.replace("reload", "session-2b");
@@ -1013,7 +1111,8 @@ run("news of the agents waits while a handoff is under way and comes after the b
 
 	// The new session has another model than the one that was chosen: nothing is sent.
 	let left = "";
-	await r.tool("oms_handoff", brief);
+	await r.tool("oms_goal", { action: "set", objective: "stay here", criteria: [{ text: "finish" }] });
+	const leftRun = await hand();
 	await r.emit("agent_settled", { aborted: false });
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-3");
@@ -1023,7 +1122,36 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	r.ctx.sessionManager.getSessionFile = () => undefined;
 	await r.command("handoff");
 	assert.match(left, /GOAL[^]*The earlier session was not saved\.$/);
-	assert.match(r.notes.at(-1) ?? "", /could not switch to openai-codex\/gpt-9-sol, so nothing was sent/);
+	assert.ok(r.notes.some((note) => /could not switch to openai-codex\/gpt-9-sol, so nothing was sent/.test(note)));
+	await assert.rejects(r.tool("oms_goal", { action: "status" }), /This session has no goal/, "the goal stays with the source");
+	await until("the worker stays with the source", () => r.notes.some((note) => note.includes(`${leftRun} of another session ended`)));
+	assert.equal(r.messages.length, 3);
+
+	// A matching model is not enough. Pi input hooks may consume or replace
+	// the brief, and sending can fail before a turn starts.
+	for (const mode of ["handled", "transformed", "image", "failed"]) {
+		await r.replace("resume", "session-2b");
+		assert.match(body(await r.tool("oms_goal", { action: "status" })), /^goal: stay here/);
+		const run = await hand();
+		await r.emit("agent_settled", { aborted: false });
+		r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+			await r.replace("new", `other-${mode}`);
+			const sendUserMessage = async (text: string) => {
+				if (mode === "failed") throw new Error("send failed");
+				if (mode === "handled") return;
+				const changed = mode === "image" ? { prompt: text, images: [{ type: "image" }] } : { prompt: "another request" };
+				await r.emit("before_agent_start", { ...changed, messageType: "user" });
+				await r.emit("agent_start");
+			};
+			await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });
+			return { cancelled: false };
+		};
+		await r.command("handoff");
+		await r.emit("before_agent_start", { prompt: "unrelated work", messageType: "user" });
+		await assert.rejects(r.tool("oms_goal", { action: "status" }), /This session has no goal/, mode);
+		await until(mode, () => r.notes.some((note) => note.includes(`${run} of another session ended`)));
+		assert.equal(r.messages.length, 3);
+	}
 
 	// A review of this turn has started before the session is left, so it can follow.
 	await r.command("advisor smart");
@@ -1424,6 +1552,22 @@ run("only a successful Pi compaction bridges local goal state, once per projecte
 	assert.deepEqual(await projected(), messages);
 	assert.equal(r.messages.length, 0, "no wake or durable conversation copy");
 	assert.equal(r.calls().length, 0);
+});
+
+run("a goal check cannot be approved for another session or after cancellation", async (r) => {
+	r.ctx.mode = "rpc";
+	r.ctx.hasUI = true;
+	const start = { action: "set", objective: "original goal", check: "true" };
+	r.ctx.ui.confirm = async () => {
+		r.ctx.sessionManager.getSessionId = () => "session-2";
+		return true;
+	};
+	await assert.rejects(r.tool("oms_goal", start), /Session changed/);
+	await assert.rejects(r.tool("oms_goal", { action: "status" }), /no goal/);
+	const cancel = new AbortController();
+	r.ctx.ui.confirm = async () => { cancel.abort(); return true; };
+	await assert.rejects(r.tool("oms_goal", start, cancel.signal), /abort/i);
+	await assert.rejects(r.tool("oms_goal", { action: "status" }), /no goal/);
 });
 
 run("a goal the model started goes on after each turn until its check passes", async (r) => {

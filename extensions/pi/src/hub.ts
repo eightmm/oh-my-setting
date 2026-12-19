@@ -312,6 +312,7 @@ export class Hub implements Component {
 	}
 
 	handleInput(data: string): void {
+		if (this.closed) return;
 		this.problem = this.said = undefined;
 		const ending = this.ending;
 		this.ending = false;

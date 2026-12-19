@@ -20,8 +20,17 @@ you ── oms-v2 run / agents / … ──────────────�
 Pi keeps the conversation, the model loop, its own logins, themes and sessions.
 Pi starts one core per Pi process, on first use. It outlives `/new`, `/resume`,
 `/fork` and `/reload` while agents work; a result reaches only the session that
-asked for it, or the one a handoff passed it to. Quitting Pi stops them. Without a core Pi works as usual
-and the tools return an error that says what is missing.
+asked for it, or the one a handoff passed it to. Handoff and compaction use the
+same branch check. A worker started on a sibling branch stays behind: neither its
+task in the brief nor its eventual result goes to the new session automatically.
+Leaving the calling branch before the queued handoff runs cancels it. The new
+session takes the goal and workers only when Pi presents the unchanged brief
+on the requested model at `before_agent_start`. If an input hook consumes or
+rewrites the brief, or sending fails before that point, ownership stays behind.
+This checks the prompt, not whether the model answered. Transferred workers
+follow the branch containing the brief, not a sibling created by navigating
+back before it. Quitting Pi stops the workers. Without a core Pi works as
+usual and the tools return an error that says what is missing.
 
 ## The model's tools
 
@@ -375,8 +384,9 @@ or quitting clears it. A successful Pi retry or a new user turn clears the limit
 with the outstanding work, including a group's integration check after its last
 worker exits. This does not make the interactive core survive quitting Pi.
 
-OMS tracks the Pi entry where a background run
-was requested. Moving to a branch that lacks that entry suppresses automatic
+OMS records the Pi entry when a background job, agent or group is requested,
+not when the core replies with its ID. Moving to a branch that lacks that entry
+before or after the start reply suppresses automatic
 result delivery; the run ID still works for an explicit lookup. A reload of the
 live extension keeps the pending batch; quitting Pi is not a durable message queue.
 Of the output the first 3 MiB and at least the
@@ -419,7 +429,8 @@ the session drops even a note still being prepared. It is a snapshot, not proof.
 `about: "context"` splits what Pi sends: Pi's prompt, the project's instructions (`AGENTS.md`
 and the like) and the skills, as the sections of Pi's system message; the tool schemas; then
 the user, the assistant, command output (`bash`, the user's shell, background commands), other
-tool results, agents' reports and summaries, with the five largest items. The total and what is
+tool results, individual and team reports and summaries, with the five largest items.
+Retrieving a job by run ID still counts as command output. The total and what is
 left are Pi's count from the provider's last reply plus its estimate since; the parts are
 estimates of characters/4.
 
@@ -597,6 +608,12 @@ shown and a client of its session has the terminal's focus, which tmux learns on
 `focus-events` on. Pi takes the terminal's own focus reports for itself, so outside tmux
 whether the user looks is not known, and the notice goes out. A notice answers nothing: the
 question it names still waits in Pi.
+
+An unanswered dialog belongs to the Pi session and extension instance that
+opened it. An old answer cannot approve a goal command, change a note or
+create or resume a schedule after cancellation, session replacement or reload.
+This does not undo a request already sent to the core. A closed Hub ignores
+queued keystrokes.
 
 In its own server OMS turns on tmux's mouse mode for Pi's session while the HUD is on
 (`[hud] mouse`, on by default), so that the border can be dragged. It does so once the core
@@ -1194,7 +1211,10 @@ type `/reload` once they have finished.
 
 An error carries `kind`. If only the user's consent to pay is missing it also has
 `paid` with `account`, `provider`, `model` and `cost`; the client asks the user and
-sends the request again with `paid` set to that account. When that rests on a yes to
+sends the request again with `paid` set to that account. Pi checks that the
+request's session is still current before showing a queued question, recording
+the answer or sending a paid request. Switching sessions does not transfer a
+pending answer. When that request rests on a yes to
 every run on the account, the request also carries `standing`: `given_ms`, when the
 user gave that yes, and `until` if it ends at a set time. Such a run that has not
 started when the yes ends, or when `agent.withdraw` names its session and account,
