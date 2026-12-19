@@ -7,7 +7,7 @@ use crate::{
 use std::{
     fs,
     io::{BufWriter, Read, Seek, SeekFrom, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
 };
@@ -40,6 +40,19 @@ const EVENTS_RESERVE: u64 = 64 * 1024;
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+}
+
+/// Remove the marker while still holding its lock. A crashed process leaves
+/// only an unlocked, empty file which the next matching request can reuse.
+pub(crate) struct RequestClaim {
+    path: PathBuf,
+    _lock: fs::File,
+}
+
+impl Drop for RequestClaim {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 pub(crate) fn private_dir(path: &Path) -> Result<()> {
@@ -76,6 +89,20 @@ fn replace(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     Ok(written?)
 }
 
+pub(crate) fn newest_first(runs: &mut [RunRecord]) {
+    runs.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+}
+
+fn plain_id(id: &str) -> bool {
+    !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+fn read_record(id: &str, dir: PathBuf) -> Result<RunRecord> {
+    let text = fs::read(dir.join("run.json"))?;
+    serde_json::from_slice(&text)
+        .map_err(|e| Failure::new(FailureKind::Unknown, format!("run {id}: {e}")))
+}
+
 impl Store {
     pub fn open(state: &Path) -> Result<Self> {
         for dir in [
@@ -98,28 +125,12 @@ impl Store {
 
     /// Sortable by creation time and unique across processes.
     pub fn new_id(&self) -> Result<String> {
-        for serial in 0..1000u32 {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_micros());
-            let id = format!("r{:x}{:03x}", nanos, (std::process::id() + serial) & 0xfff);
-            if fs::DirBuilder::new()
-                .mode(0o700)
-                .create(self.dir(&id))
-                .is_ok()
-            {
-                return Ok(id);
-            }
-        }
-        Err(Failure::new(
-            FailureKind::Unknown,
-            "cannot create a run directory",
-        ))
+        Self::allocate('r', |id| self.dir(id))
     }
 
     /// The directory of a run whose id was given elsewhere, as a remote job's.
     pub(crate) fn make_dir(&self, id: &str) -> Result<()> {
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        if !plain_id(id) {
             return Err(Failure::invalid(format!("not a run id: `{id}`")));
         }
         private_dir(&self.dir(id))
@@ -130,22 +141,27 @@ impl Store {
 
     /// Like `new_id`, for a group of runs.
     pub fn new_group_id(&self) -> Result<String> {
+        Self::allocate('g', |id| self.group_dir(id))
+    }
+
+    fn allocate(prefix: char, dir: impl Fn(&str) -> PathBuf) -> Result<String> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_micros());
         for serial in 0..1000u32 {
-            let id = format!("g{:x}{:03x}", nanos, (std::process::id() + serial) & 0xfff);
-            if fs::DirBuilder::new()
-                .mode(0o700)
-                .create(self.group_dir(&id))
-                .is_ok()
-            {
-                return Ok(id);
+            let id = format!(
+                "{prefix}{nanos:x}{:03x}",
+                (std::process::id() + serial) & 0xfff
+            );
+            match fs::DirBuilder::new().mode(0o700).create(dir(&id)) {
+                Ok(()) => return Ok(id),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
             }
         }
         Err(Failure::new(
             FailureKind::Unknown,
-            "cannot create a group directory",
+            "1000 consecutive ID collisions",
         ))
     }
     pub fn group_dir(&self, id: &str) -> PathBuf {
@@ -154,7 +170,7 @@ impl Store {
     /// The record of a group, if `id` names one.
     pub fn group_file(&self, id: &str) -> Result<PathBuf> {
         let dir = self.group_dir(id);
-        let plain = id.starts_with('g') && id.bytes().all(|b| b.is_ascii_alphanumeric());
+        let plain = id.starts_with('g') && plain_id(id);
         if plain && dir.is_dir() {
             Ok(dir.join("group.json"))
         } else {
@@ -183,8 +199,7 @@ impl Store {
 
     fn checked(&self, id: &str) -> Result<PathBuf> {
         let dir = self.dir(id);
-        let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric());
-        if plain && dir.is_dir() {
+        if plain_id(id) && dir.is_dir() {
             Ok(dir)
         } else {
             Err(Failure::invalid(format!("unknown run `{id}`")))
@@ -204,9 +219,7 @@ impl Store {
         replace(&self.dir(&run.id).join("run.json"), &text, sync)
     }
     pub fn load(&self, id: &str) -> Result<RunRecord> {
-        let text = fs::read(self.checked(id)?.join("run.json"))?;
-        serde_json::from_slice(&text)
-            .map_err(|e| Failure::new(FailureKind::Unknown, format!("run {id}: {e}")))
+        read_record(id, self.checked(id)?)
     }
     pub fn put(&self, id: &str, name: &str, text: &str) -> Result<()> {
         write_atomic(&self.dir(id).join(name), text.as_bytes())
@@ -229,10 +242,13 @@ impl Store {
         keep: impl Fn(&RunRecord) -> bool,
     ) -> Vec<RunRecord> {
         let mut runs: Vec<_> = ids
-            .filter_map(|id| self.load(&id).ok())
+            // A missing or non-directory entry already fails the read. Only
+            // direct lookups need a separate probe for the unknown-run error.
+            .filter(|id| plain_id(id))
+            .filter_map(|id| read_record(&id, self.dir(&id)).ok())
             .filter(keep)
             .collect();
-        runs.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+        newest_first(&mut runs);
         runs
     }
 
@@ -367,6 +383,24 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// One live request in a resumed session, even across cores. No task text
+    /// goes on disk. Never claim a file opened just before the owner unlinked it.
+    pub(crate) fn claim_request(&self, key: &str) -> Result<RequestClaim> {
+        let name = format!("slots/{}", crate::cache::name("request", &[key]));
+        if let Some(file) = self.lock(&name)?
+            && file.metadata()?.nlink() > 0
+        {
+            return Ok(RequestClaim {
+                path: self.root.join(name),
+                _lock: file,
+            });
+        }
+        Err(Failure::new(
+            FailureKind::LimitReached,
+            "another OMS process owns this request in the same session; check its result before starting it again",
+        ))
     }
 
     /// Held until the returned file is dropped; None when another process
@@ -514,9 +548,14 @@ impl Store {
             std::cmp::Reverse(saved.and_then(|m| m.modified()).ok())
         });
         for run in runs.iter().skip(keep) {
+            // A failed collection can leave the only copy of a writer's
+            // changes here. Retain its record too, so it stays discoverable.
+            let copy = self.worktree(&run.id);
+            if copy.try_exists().unwrap_or(true) && !self.is_collected(&run.id) {
+                continue;
+            }
+            let _ = fs::remove_dir_all(copy);
             let _ = fs::remove_dir_all(self.dir(&run.id));
-            // Present only if its changes could not be collected.
-            let _ = fs::remove_dir_all(self.worktree(&run.id));
         }
     }
 
@@ -804,6 +843,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn allocation_reports_storage_failure_instead_of_exhausting_collision_retries() {
+        let store = Store {
+            root: std::env::current_exe().unwrap(),
+        };
+        let reason = fs::metadata(store.dir("missing")).unwrap_err().to_string();
+        for error in [
+            store.new_id().unwrap_err(),
+            store.new_group_id().unwrap_err(),
+        ] {
+            assert!(error.message.contains(&reason), "{error}");
+        }
+    }
+
+    #[test]
     fn an_offset_means_the_same_before_and_after_the_middle_is_dropped() {
         const LINE: u64 = 64;
         let root = std::env::temp_dir().join(format!("oms-v2-store-{}", std::process::id()));
@@ -931,6 +984,27 @@ mod tests {
         for run in [&ra, &rb, &rv] {
             store.make_dir(&run.id).unwrap();
             store.save(run).unwrap();
+        }
+        // A stray file, a bad record and a valid record under a non-ID must
+        // not affect either list order or retention.
+        fs::write(store.dir("rf"), "x").unwrap();
+        store.make_dir("rbroken").unwrap();
+        store.put("rbroken", "run.json", "{").unwrap();
+        fs::create_dir(store.dir("bad-id")).unwrap();
+        fs::copy(
+            store.dir("ra").join("run.json"),
+            store.dir("bad-id").join("run.json"),
+        )
+        .unwrap();
+        let ids = |runs: Vec<RunRecord>| runs.into_iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(store.list().unwrap()), ["rv", "rb", "ra"]);
+        assert_eq!(ids(store.recent(0)), ["rv", "rb", "ra"]);
+        assert_eq!(ids(store.matching(|r| r.status.is_live()).unwrap()), ["rv"]);
+        for id in ["rf", "bad-id", "rmissing"] {
+            assert_eq!(
+                store.load(id).unwrap_err().message,
+                format!("unknown run `{id}`")
+            );
         }
         // The verify still at work reads `ra`, so pruning keeps it; `rb` goes.
         store.prune(0);

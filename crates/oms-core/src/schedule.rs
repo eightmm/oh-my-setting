@@ -1516,6 +1516,53 @@ mod tests {
     }
 
     #[test]
+    fn two_cores_then_a_restart_never_replay_a_claimed_due_time() {
+        let root = std::env::temp_dir().join(format!("oms-v2-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let now = utc("2026-07-01T12:00Z");
+        let work = schedule(
+            Add {
+                cwd: root.display().to_string(),
+                every_minutes: Some(10),
+                task: Some("check CI".into()),
+                ..Add::default()
+            },
+            now,
+        );
+        add(&Store::open(&root).unwrap(), work, true).unwrap();
+        let due = now + 600;
+        let tick = |at| {
+            change(&Store::open(&root).unwrap(), |all| {
+                Ok(look(all, at, &nobody))
+            })
+            .unwrap()
+        };
+        let gate = std::sync::Barrier::new(2);
+        let race = || {
+            gate.wait();
+            tick(due)
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(race);
+            assert_eq!(race().len() + other.join().unwrap().len(), 1);
+        });
+        // The winner died between saving its claim and attaching a run.
+        assert!(tick(due + 1).is_empty());
+        assert!(tick(due + 600).is_empty());
+        assert!(tick(due + LOST + 1).is_empty());
+        let next = tick(due + 1200);
+        assert_eq!((next.len(), next[0].due), (1, due + 1200));
+        let book = load(&Store::open(&root).unwrap()).unwrap();
+        let history: Vec<_> = book[0].history.iter().map(|f| f.outcome).collect();
+        assert_eq!(
+            history,
+            [Outcome::Lost, Outcome::Skipped, Outcome::Starting]
+        );
+        assert!(book[0].pending.contains(&due));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
         let now = utc("2026-07-01T12:00Z");
         let add = Add {

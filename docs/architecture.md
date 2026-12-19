@@ -72,7 +72,12 @@ tools and their rules grows.
 
 ## A run
 
-1. **Admission.** Depth limit, duplicate check, resumable session.
+1. **Admission.** Depth limit, duplicate check, resumable session. An identical
+   in-flight worker request in one session returns its run on the owning core.
+   Another core for that session refuses the duplicate instead of promising a
+   notification it will not receive. Other sessions get their own runs. This
+   lock is not a replay log: it ends with the run or process. Shell jobs, group
+   members and anonymous requests in separate processes are not deduplicated by it.
 2. **Routing.** Candidates come from `order` or from the named provider. Each is
    dropped with a reason if it is missing, logged out, denied, not a
    subscription, or at its limit. The rest are ranked: providers that failed
@@ -179,6 +184,18 @@ is the exception below, so the log is locked while an entry is added. A recovery
 log does not say yet, so one that dies before it saves the record and runs again
 adds nothing twice.
 
+If the final write fails, the core retries the recording, **not the work**, after
+1, 2 and 4 seconds plus up to 255 ms of jitter. A continued failure is flagged in
+the route as `incomplete recording`. If even the final record cannot be saved,
+`get`, `wait` and the list on the owning core still show the result until it
+exits, even if its record is unreadable. Session, project and count limits
+still apply. The run directory itself must be listable.
+That core also keeps the session request claim so another core cannot repeat
+the work while the only terminal result is in memory. After eight such records the core refuses new starts. Save the results, repair
+storage and check the actual files before restarting or repeating work. Another
+core may see only an earlier state; an interrupted operation is not proof that
+nothing happened.
+
 Each instruction (`agent.steer`) is kept on its run with how far it got:
 `queued` for a run that has not started, then `in_prompt` once its worker started
 with a prompt that carries it; `sent` to a worker's input; `acknowledged` once the
@@ -208,7 +225,11 @@ asking, and with it each group.
 A core that was killed leaves records with its PID and start time. The next
 core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their
-worktree, and the record says where. `initialize` waits 2 s for this at most; until
+worktree, and the record says where. In particular, a lost or unreadable base
+is not proof that the worker never wrote. Inspect `kept` in the run's result;
+ordinary retention leaves that uncollected copy and its record alone. This differs
+from files successfully collected into a run's `left-out` directory, which expire
+with that run. `initialize` waits 2 s for recovery at most; until
 it is done such a run counts as `orphaned`. A run whose log already ends, as when
 its owner logged the end and died before saving the record, ends as logged
 instead, and a success of an agent only with its result on disk; files that are

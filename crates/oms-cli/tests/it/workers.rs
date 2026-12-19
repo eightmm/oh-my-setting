@@ -1305,6 +1305,32 @@ fn identical_requests_share_one_run_and_repeated_failures_stop() {
 }
 
 #[test]
+fn duplicate_workers_share_a_session_not_a_process() {
+    let rig = Rig::new();
+    let mut first = rig.serve();
+    let mut other = rig.serve();
+    let ask = |session: &str| json!({"provider":"codex","session":session});
+    let task = "same FAKE=gate";
+    let a = first.run(task, ask("one"));
+    let b = first.run(task, ask("two"));
+    assert_ne!(a, b, "a different Pi session must not inherit this run");
+    assert_eq!(first.run(task, ask("one")), a);
+    let refused = other.try_run(task, ask("one")).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("another OMS process")
+    );
+    rig.put("open", "");
+    assert_eq!(first.wait(&a)["status"], "succeeded");
+    assert_eq!(first.wait(&b)["status"], "succeeded");
+    assert_eq!(rig.model_calls().len(), 2);
+    assert_eq!(other.finish(task, ask("one"))["status"], "succeeded");
+    assert_eq!(rig.model_calls().len(), 3);
+}
+
+#[test]
 fn a_worker_cannot_start_workers() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -1883,6 +1909,34 @@ fn a_killed_core_keeps_the_work_of_a_second_attempt() {
         assert!(facts.contains(fact), "{fact}: {facts}");
     }
     assert_eq!(log["seq"], tail[2]["seq"]);
+}
+
+#[test]
+fn a_damaged_base_never_costs_an_interrupted_writer_its_only_copy() {
+    let rig = Rig::new();
+    rig.config("[limits]\nkeep_runs = 1\n");
+    let mut c = rig.serve();
+    let id = c.run(
+        "FAKE=editgate",
+        json!({"provider": "codex", "mode": "write"}),
+    );
+    eventually("file changed", || rig.read("edited") == "codex\n");
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let root = rig.home.join(".local/state/oms-v2");
+    let copy = root.join("worktrees").join(&id);
+    let contents = fs::read(copy.join("a.txt")).unwrap();
+    fs::write(root.join("runs").join(&id).join("base"), [0xff]).unwrap();
+    let mut c = rig.serve();
+    let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+    assert_eq!(run["status"], "interrupted");
+    assert_eq!(run["kept"], copy.to_str().unwrap());
+    assert!(run["route"].to_string().contains("base"));
+    for task in ["first", "second"] {
+        assert_eq!(c.finish(task, json!({}))["status"], "succeeded");
+    }
+    assert_eq!(fs::read(copy.join("a.txt")).unwrap(), contents);
+    assert!(root.join("runs").join(&id).join("run.json").exists());
 }
 
 #[test]
@@ -2639,4 +2693,69 @@ fn an_end_that_cannot_be_logged_is_tried_again_before_anyone_hears_of_it() {
         (&json!("status"), &json!("cancelled"))
     );
     assert_eq!(events["seq"], run["seq"]);
+}
+
+#[test]
+fn permanent_storage_errors_end_the_wait_without_restarting_the_worker() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request = json!({"provider":"codex", "session":"unsaved"});
+    let ids = ["events.jsonl", "run.json"].map(|name| {
+        let id = c.run(&format!("FAKE=gate {name}"), request.clone());
+        c.until(|n| n["params"]["id"] == id && n["params"]["status"] == "running");
+        let dir = rig.home.join(format!(".local/state/oms-v2/runs/{id}"));
+        fs::rename(dir.join(name), dir.join("original")).unwrap();
+        fs::create_dir(dir.join(name)).unwrap();
+        id
+    });
+    rig.put("open", "");
+    for id in &ids {
+        let run = c.wait(id);
+        assert_eq!(run["status"], "succeeded", "{run}");
+        assert!(
+            run["route"].to_string().contains("incomplete recording"),
+            "{run}"
+        );
+        let dir = rig.home.join(format!(".local/state/oms-v2/runs/{id}"));
+        assert!(dir.join("original").is_file());
+    }
+    // The only terminal record must remain discoverable without knowing its id.
+    let listed = |c: &mut Client, args: Value| c.call("agent.list", args).unwrap()["runs"].take();
+    let newest = listed(&mut c, json!({"session":"unsaved", "limit":1}));
+    assert_eq!(newest[0]["id"], ids[1], "{newest}");
+    assert_eq!(newest[0]["status"], "succeeded");
+    let project = listed(&mut c, json!({"cwd":rig.repo, "session":"unsaved"}));
+    assert_eq!(project.as_array().unwrap().len(), 2);
+    assert_eq!(project[0]["id"], ids[1]);
+    assert_eq!(listed(&mut c, json!({"session":"other"})), json!([]));
+    assert_eq!(listed(&mut c, json!({"cwd":rig.home})), json!([]));
+    // The owner still has the only final record. Retrying the same request
+    // here or from another core must not launch a second copy.
+    let task = "FAKE=gate run.json";
+    assert_eq!(c.run(task, request.clone()), ids[1]);
+    let mut other = rig.serve();
+    let denied = other.try_run(task, request).unwrap_err();
+    assert!(denied.to_string().contains("owns this request"), "{denied}");
+    assert_eq!(rig.model_calls().len(), 2);
+    // The earlier disk record becoming readable again must not duplicate the
+    // row or undo the owner's terminal status.
+    let dir = rig
+        .home
+        .join(format!(".local/state/oms-v2/runs/{}", ids[1]));
+    fs::remove_dir(dir.join("run.json")).unwrap();
+    fs::rename(dir.join("original"), dir.join("run.json")).unwrap();
+    let restored = listed(&mut c, json!({"session":"unsaved"}));
+    assert_eq!(restored.as_array().unwrap().len(), 2);
+    assert_eq!(restored[0]["id"], ids[1]);
+    assert_eq!(restored[0]["status"], "succeeded");
+    assert_eq!(
+        c.finish("independent task", json!({}))["status"],
+        "succeeded"
+    );
+    drop(c);
+    // With the old record restored, the terminal log survives the owner.
+    let mut restarted = rig.serve();
+    let record = restarted.call("agent.get", json!({"id":ids[1]})).unwrap();
+    assert_eq!(record["run"]["status"], "succeeded", "{record}");
+    assert_eq!(rig.model_calls().len(), 3);
 }

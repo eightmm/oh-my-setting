@@ -44,26 +44,29 @@ impl Manager {
                     format!("{MAX_JOBS} background commands already run; cancel one or wait"),
                 ));
             }
-            let mut run = self.record(&RunRequest {
-                action: Action::Job,
-                task: job.command.clone(),
-                cwd: cwd.display().to_string(),
-                provider: None,
-                model: None,
-                effort: None,
-                profile: None,
-                mode: None,
-                timeout_secs: None,
-                continue_run: None,
-                base: None,
-                verify: None,
-                accounts: Vec::new(),
-                main_provider: None,
-                of: None,
-                paid: None,
-                standing: None,
-                session: job.session.clone(),
-            })?;
+            let mut run = self.record(
+                &live,
+                &RunRequest {
+                    action: Action::Job,
+                    task: job.command.clone(),
+                    cwd: cwd.display().to_string(),
+                    provider: None,
+                    model: None,
+                    effort: None,
+                    profile: None,
+                    mode: None,
+                    timeout_secs: None,
+                    continue_run: None,
+                    base: None,
+                    verify: None,
+                    accounts: Vec::new(),
+                    main_provider: None,
+                    of: None,
+                    paid: None,
+                    standing: None,
+                    session: job.session.clone(),
+                },
+            )?;
             let name = job.name.as_deref().and_then(|n| n.trim().lines().next());
             run.name = name.map(|n| scrub::head(&scrub::redact(n), 80).to_string());
             run.enter(RunStatus::Running);
@@ -75,6 +78,7 @@ impl Manager {
                     run: run.clone(),
                     // Never equal to another: the same command may run again.
                     key: run.id.clone(),
+                    claim: None,
                     cancel,
                     done,
                     input: None,

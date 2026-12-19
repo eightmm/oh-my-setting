@@ -138,6 +138,7 @@ pub enum Notice {
 struct Live {
     run: RunRecord,
     key: String,
+    claim: Option<crate::store::RequestClaim>,
     cancel: watch::Sender<bool>,
     done: watch::Receiver<bool>,
     /// The worker's stdin while it takes instructions. Dropping it ends the
@@ -422,22 +423,33 @@ impl Manager {
             }
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
-                let base = self.store.base(&run.id);
-                let kept = match base.filter(|_| !self.store.is_collected(&run.id)) {
-                    Some(base) => {
-                        facts.push("its copy held a change, which was kept".into());
-                        self.keep_change(&mut run, Checkout::reopen(&copy, base), None)
-                            .await
+                if self.store.is_collected(&run.id) {
+                    facts.push("its already collected copy was discarded".into());
+                    Checkout::discard(Path::new(&run.cwd), &copy).await;
+                } else {
+                    let kept = match self.store.base(&run.id) {
+                        Some(base)
+                            if matches!(base.len(), 40 | 64)
+                                && base.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                        {
+                            self.keep_change(&mut run, Checkout::reopen(&copy, base), None)
+                                .await
+                        }
+                        _ => Err(Failure::invalid(format!(
+                            "missing or unreadable base; inspect the copy in {}",
+                            copy.display()
+                        ))),
+                    };
+                    match kept {
+                        Ok(()) => facts.push("its copy held a change, which was kept".into()),
+                        Err(e) => {
+                            run.kept = Some(copy.display().to_string());
+                            facts.push(
+                                "its copy could not be collected and was left in place".into(),
+                            );
+                            run.route.push(e.to_string());
+                        }
                     }
-                    // No worker ran in it yet, or its change is already kept.
-                    None => {
-                        facts.push("its copy was discarded".into());
-                        Checkout::discard(Path::new(&run.cwd), &copy).await;
-                        Ok(())
-                    }
-                };
-                if let Err(e) = kept {
-                    run.route.push(e.to_string());
                 }
             }
             let logged = self.read_log(&run.id);
@@ -1309,6 +1321,9 @@ impl Manager {
             }
         }
         let key = serde_json::json!([
+            asked.session,
+            asked.main_provider,
+            asked.profile,
             asked.action,
             asked.mode(),
             asked.cwd,
@@ -1333,7 +1348,7 @@ impl Manager {
         let twin = |live: &HashMap<String, Live>| {
             let same = live
                 .values()
-                .find(|l| l.key == key && l.run.status.is_live())?;
+                .find(|l| l.key == key && (l.run.status.is_live() || l.claim.is_some()))?;
             Some(Started {
                 run: same.run.clone(),
                 duplicate: true,
@@ -1368,7 +1383,7 @@ impl Manager {
             if let Some(max) = most {
                 let mine = live
                     .values()
-                    .filter(|l| l.run.session.as_deref() == session);
+                    .filter(|l| l.run.status.is_live() && l.run.session.as_deref() == session);
                 if mine.filter(|l| l.run.action != Action::Job).count() >= max as usize {
                     return Err(Failure::new(
                         FailureKind::LimitReached,
@@ -1376,7 +1391,12 @@ impl Manager {
                     ));
                 }
             }
-            let mut run = self.record(&req)?;
+            // Group members have their own durable driver; anonymous CLI
+            // requests in unrelated processes do not share a session.
+            let claim = (session.is_some() && member.is_none())
+                .then(|| self.store.claim_request(&key))
+                .transpose()?;
+            let mut run = self.record(&live, &req)?;
             run.group = member.as_ref().map(|m| m.group.clone());
             if let (Some(id), Some(_)) = (&req.continue_run, &after) {
                 run.enter(RunStatus::Waiting);
@@ -1387,6 +1407,7 @@ impl Manager {
                 Live {
                     run: run.clone(),
                     key: key.clone(),
+                    claim,
                     cancel,
                     done,
                     input: None,
@@ -1452,29 +1473,43 @@ impl Manager {
                 last.writer.clone()
             })
         };
-        match writer {
-            // Waiters read the store: it says how the run ended before they wake,
-            // and its live copy says so meanwhile.
-            Some(writer) => {
-                let mut pause = Duration::from_secs(1);
-                loop {
-                    let (seq, written) = self.flush(&run.id, &writer);
-                    run.seq = seq;
-                    if written.is_ok() {
-                        break;
-                    }
-                    tokio::time::sleep(pause).await;
-                    pause = (pause * 2).min(Duration::from_secs(30));
+        // Retrying persistence must neither replay work nor hold waiters
+        // forever on a full disk. Spread simultaneous retries over 256 ms.
+        let mut saved = false;
+        if let Some(writer) = writer {
+            let jitter = run.id.bytes().fold(0u8, u8::wrapping_add);
+            for delay in [0, 1000, 2000, 4000] {
+                if delay != 0 {
+                    tokio::time::sleep(Duration::from_millis(delay + u64::from(jitter))).await;
                     writer.queue(Vec::new(), &run, true);
                 }
-            }
-            None => {
-                let _ = self.store.save(&run);
+                let (seq, written) = self.flush(&run.id, &writer);
+                run.seq = seq;
+                if written.is_ok() {
+                    saved = true;
+                    break;
+                }
             }
         }
-        lock(&self.live).remove(&run.id);
+        if !saved {
+            run.route.push("incomplete recording: could not flush run history after retries; inspect the saved result before repeating any work".into());
+            saved = self.store.save(&run).is_ok();
+        }
+        if saved {
+            lock(&self.live).remove(&run.id);
+        } else if let Some(last) = lock(&self.live).get_mut(&run.id) {
+            // Keep the terminal record for get/wait until this core exits.
+            run.route.push(
+                "incomplete recording: final status only in memory; restore writable storage before restarting OMS"
+                    .into(),
+            );
+            last.run = run.clone();
+            // The only terminal record is here. Retain its claim, or retrying
+            // this exact request in either core could start the work twice.
+            last.writer = Arc::default();
+        }
         self.ledger(&run);
-        // Waiters read the store, so it is written before they wake.
+        // Waiters on this core can now read either the store or the retained copy.
         let _ = finished.send(true);
         self.store.prune(self.cfg.limits.keep_runs);
         if let Some(tx) = &self.notices {
@@ -1541,7 +1576,14 @@ impl Manager {
             .ok_or_else(|| Failure::invalid(format!("run {id} is still working")))
     }
 
-    fn record(&self, req: &RunRequest) -> Result<RunRecord> {
+    fn record(&self, live: &HashMap<String, Live>, req: &RunRequest) -> Result<RunRecord> {
+        // Completed entries remain here only if even the final save failed.
+        if live.values().filter(|l| *l.done.borrow()).count() >= 8 {
+            return Err(Failure::new(
+                FailureKind::LimitReached,
+                "run storage is not writable; recover the unsaved results and fix storage before restarting OMS",
+            ));
+        }
         let task = scrub::redact(&req.task).into_owned();
         let (id, cwd) = (self.store.new_id()?, req.cwd.clone());
         Ok(RunRecord {
@@ -2608,15 +2650,25 @@ impl Manager {
         limit: usize,
     ) -> Result<Vec<RunRecord>> {
         let mine = |r: &RunRecord| session.is_none() || r.session.as_deref() == session;
-        let mut runs = if let Some(cwd) = cwd {
-            // Names shared by projects in other sessions still disambiguate remote jobs.
-            let mut runs = self.store.list()?;
+        // Names shared by projects in other sessions still disambiguate remote jobs.
+        let include = |r: &RunRecord| cwd.is_some() || mine(r);
+        let mut runs = self.store.matching(include)?;
+        // A failed final save may leave no readable record to overlay. Only
+        // the owner has these results, even if an older record reappears.
+        let retained: Vec<_> = lock(&self.live)
+            .values()
+            .filter(|l| *l.done.borrow() && include(&l.run))
+            .map(|l| l.run.clone())
+            .collect();
+        if !retained.is_empty() {
+            runs.retain(|r| !retained.iter().any(|saved| saved.id == r.id));
+            runs.extend(retained);
+            store::newest_first(&mut runs);
+        }
+        if let Some(cwd) = cwd {
             crate::projects::keep(&self.store, cwd, &mut runs);
             runs.retain(mine);
-            runs
-        } else {
-            self.store.matching(mine)?
-        };
+        }
         runs.truncate(limit);
         for run in &mut runs {
             match self.update(&run.id, |_| {}) {
