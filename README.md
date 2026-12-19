@@ -1,34 +1,51 @@
 # OMS V2
 
-Lets one coding agent use others: Codex, Claude Code, Antigravity, Kiro and Pi
-run as supervised workers on the subscriptions you already have. A small Rust
-core does the work; a thin extension shows it in the [Pi](https://pi.dev)
-coding agent.
+Ask [Pi](https://pi.dev) to delegate a change, get a second opinion or follow CI
+while you work. OMS runs Codex, Claude Code, Antigravity, Kiro and Pi through
+their own CLIs and logins. You can also use OMS directly from the terminal.
+Write workers edit disposable copies and return patches for you to review.
 
-V2 is an independent rewrite on the `v2` branch. V1 stays on `main`, and both
-can be installed side by side ([migration](docs/migration.md)).
+**`v2` is the default branch. The command is `oms-v2`.** V1 remains on
+[`main`](https://github.com/eightmm/oh-my-setting/tree/main) as `oms`.
+You can [keep both installed](docs/migration.md) with separate settings and run history.
 
-## Install
+## Quick start
 
-Needs Rust (the version in `rust-toolchain.toml`), Git, and any of the
-`codex`, `claude`, `agy`, `kiro-cli` and `pi` commands, already logged in.
-Pi also needs Node (the version in `.node-version`).
+Install Git, Rust and at least one [provider CLI](docs/providers.md)
+(`codex`, `claude`, `agy`, `kiro-cli` or `pi`). Sign in with that CLI first.
+The Pi interface requires `pi` and Node.js. Use the versions specified in
+[`rust-toolchain.toml`](rust-toolchain.toml) and [`.node-version`](.node-version). Make sure
+`~/.local/bin` is on your `PATH`.
 
 ```bash
-git clone -b v2 https://github.com/eightmm/oh-my-setting && cd oh-my-setting
-scripts/install.sh --pi        # drop --pi to use only the command line
-oms-v2 doctor [--deep]         # versions, tools, logins and limits; calls no model
-oms-v2                         # opens Pi with OMS in it
+git clone https://github.com/eightmm/oh-my-setting.git
+cd oh-my-setting
+scripts/install.sh --pi        # omit --pi for CLI-only use
+oms-v2 doctor                  # check the installation without calling a model
 ```
 
-With tmux installed, Pi and its agents go on when the terminal closes. `Ctrl-b d`
-leaves them yourself; a reboot still ends them. `tmux = false` in the
-[settings](docs/providers.md#settings) turns this off.
+In the project you want to work on, run `oms-v2` to open Pi and ask
+“Have another agent review my changes.” For a CLI-only preview that calls no
+model, run `oms-v2 run --dry-run --action review "Review my changes"`.
+
+**Already using V1?** Changing the default branch does not switch an existing
+checkout. To keep it untouched, clone into a new directory with
+`git clone https://github.com/eightmm/oh-my-setting.git oh-my-setting-v2`,
+then run `scripts/install.sh --pi` from `oh-my-setting-v2`.
+
+### Update or uninstall
+
+From a clean checkout on `v2`, run `git pull --ff-only` and then `scripts/install.sh`.
+This updates the CLI and Pi extension without registering it again. Once running
+agents finish, use `/reload` in an open Pi session. `scripts/install.sh --uninstall`
+removes V2 but keeps your settings, run records and V1 installation.
 
 ### From your other devices
 
-Projects, logins and agents stay on the machine where OMS runs. From a laptop or a phone
-log in there with `ssh`; they need nothing of OMS.
+With tmux installed, Pi and its agents keep running when you close the terminal.
+Detach with `Ctrl-b d`, then reconnect over SSH from a laptop or phone and run
+`oms-v2` in the same project. Only the host needs OMS. A reboot ends the session.
+Set `tmux = false` in [settings](docs/providers.md#settings) to disable this behavior.
 
 ```bash
 oms-v2                  # in the project: the session that is open there, or a new one
@@ -50,8 +67,6 @@ directory outside Git has its own, and so does each account you open with
 `oms-v2 cli ACCOUNT`. The sessions run on a tmux server of OMS's own (`-L oms-v2`), so the
 options OMS sets stay away from your tmux; a plain `tmux ls` does not list them, but
 `oms-v2 sessions` or `tmux -L oms-v2 ls` does.
-
-`scripts/install.sh --uninstall` removes the command and the extension.
 
 ### Optional Pi packages
 
@@ -83,7 +98,10 @@ servers); a missing one is not an error. Others that were looked at are in
 
 Ask in plain words; the agent finds and uses the right tool itself:
 
-- "Have another model review this", "check this claim with Codex in the background".
+- "Have another model verify that patch": OMS checks the worker's changes in a separate
+  copy and excludes the original account and model combination from verification.
+- "Remind me when CI finishes" or "Check CI every morning": Pi asks for approval
+  before [scheduling](docs/architecture.md#schedules) recurring reminders or agent work.
 - "How is everything going?": repository, checks and pull request, agents, limits and context use.
 - "Push this and fix it if CI fails", "handle the review remarks when they come": it waits in
   the background and goes on when there is something to do. Needs [`gh`](https://cli.github.com), logged in.
@@ -101,18 +119,13 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Continue in a new session", "continue with another model": it writes a short
   brief and takes its running agents along. What it only proposed waits for your yes
   there too. `/resume` goes back.
-"- "Fix it until the tests pass", "keep at it until CI is green": Pi sets itself a goal, tells you, shows it in the HUD and works on it
-  turn after turn. It needs something to check it by. After each turn OMS
-  checks it, by a command's exit code (you approve the command first), the checks of
-  your commit on GitHub, or criteria each verified by a run of the command you approved
-  for it, and goes on
-  with a message you see. A criterion the model only claims does not count as done. It stops at its limits (20 turns unless you say otherwise, at most 50; a
-  time, tokens, how many agents at once), after 3 turns without a tool call, or when the
-  check keeps failing the same way, and then says what is left. Escape pauses it; `g`
-  pauses or resumes it and `e` ends it in the Agent Hub; "drop the goal" clears it. What
-  you paused or what has ended, Pi replaces only when you ask in a new message. It
-  survives `/reload` and a handoff. A new session in the same directory points you to
-  `/resume` if another session has a recently active goal. It does not take that goal over.
+- "Fix it until the tests pass": Pi shows the goal in the HUD. After each turn OMS
+  checks GitHub CI or runs the commands you approved. A model's claim alone doesn't
+  count as success. Pi stops at its limits (20 turns by default, 50 maximum), after
+  three turns without a tool call, or when the same failure persists. Escape pauses
+  the goal. In the Agent Hub, `g` pauses or resumes it and `e` ends it. Goals survive
+  `/reload` and handoffs. A new session in the same directory may suggest `/resume`
+  for a recent goal, but it won't take over that goal.
 - "Go on when the usage limit resets": a goal paused by a usage limit, and an agent run
   that meets one, even when it is asked for, resume at its reset (`waiting for reset 14:05`) if that is known and
   within 24 hours, and are routed and billed anew. A billing error ends the goal instead.
@@ -124,8 +137,7 @@ a sandbox with a command of its own, it must be loaded before OMS, or OMS's `bas
 stays in use outside the sandbox. `bash = false` in the [settings](docs/providers.md#settings)
 leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
 
-The model decides when help is worth it; nothing is planned, reviewed or
-delegated automatically.
+The model decides when to ask for help. Automatic advisor reviews are off by default.
 
 What you need to know stays in view: uncommitted work, the checks of your commit, what is **left** of each
 plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
@@ -139,7 +151,7 @@ To drag, OMS turns on tmux's mouse mode for Pi's session in its own server while
 gives the session its own setting back after `/oms hud off` and when Pi ends (`mouse = false` leaves
 tmux's setting alone); with mouse mode most terminals select text with Shift held while you drag.
 
-| | |
+| Pi command or shortcut | What it does |
 |---|---|
 | `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, diffs; apply, judge or cancel |
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models (the newest of each family; `/oms models all` lists every one), login and probe details |
@@ -151,22 +163,29 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 
 ## On the command line
 
+These review examples use this repository's `origin/v2`. In other projects,
+substitute the branch your change targets.
+
 ```bash
+oms-v2 status                                       # providers, remaining limits and active runs
+oms-v2 models --all                                 # include older models and variants
 oms-v2 run "Is this locking scheme sound?"          # ask
 oms-v2 run --action review "Check the retry logic"  # gets the uncommitted diff
-oms-v2 run --action review --base main "Ready to merge?"  # all changes since main
-oms-v2 run --action review --base main...FETCH_HEAD "Ready?"  # a fetched pull request, without main's later work
+oms-v2 run --action review --base origin/v2 "Ready to merge?"
+oms-v2 run --action review --base origin/v2...FETCH_HEAD "Review the fetched PR"
 oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
 oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # in the OMS sandbox
 oms-v2 run --dry-run --action review x              # who would run, and why
 oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
-oms-v2 agents | watch | result ID [--patch] | cancel ID
+oms-v2 agents                                       # recent runs and their IDs
+oms-v2 result ID --patch                            # inspect a worker's patch
+oms-v2 schedule                                     # list work scheduled in Pi
 oms-v2 status --usage --days 30 --by login           # group by provider, login, model or action
 oms-v2 ci                                           # waits for GitHub's checks of this commit
-oms-v2 ci --now [--pr N|URL]                        # how it stands now: checks, failed logs, open threads
-oms-v2 on lab [--submit] -- make bench              # on another computer of yours, on the code as it is here
-oms-v2 machines [NAME] | attach ID                  # those computers; what was started there
-oms-v2 storage | cleanup [--yes]                    # the copies of the code there; which may go
+oms-v2 ci --now                                     # checks, failed logs and open threads
+oms-v2 machines                                     # registered hosts and remote work
+oms-v2 on lab -- make bench                         # run on a registered host named lab
+oms-v2 storage                                      # inspect remote copies of the code
 oms-v2 bench NAME --metric M -- make bench          # records M with the code, compares it with earlier runs
 ```
 
@@ -177,12 +196,14 @@ but left out.
 
 ## Costs
 
-Only subscription logins are used, [several per provider](docs/providers.md#several-accounts)
-if you like. API keys in your environment never reach a worker, and a metered or
-unknown billing source is refused, unless you set up a key as an account of its
-own, name it and say yes to the run. A run stops near the
-end of the plan if the account could pay beyond it. That is a safety margin, not
-a guarantee: [Providers](docs/providers.md) says what each CLI allows, and how to
-be stricter.
+By default, OMS routes work to subscription logins and can use
+[verified local models](docs/providers.md#models-on-your-computers) for light tasks.
+You can use [multiple accounts](docs/providers.md#several-accounts) per provider.
+OMS does not pass API keys from your shell to workers. Metered or unknown billing
+is blocked by default. See [paid runs](docs/providers.md#paid-runs) for the settings
+and approvals required to opt in.
+
+When a plan could spend credits after its limit, OMS stops early. That margin
+reduces the risk of overage but cannot guarantee zero extra charges.
 
 More: [other computers](docs/machines.md) · [architecture](docs/architecture.md) · [evaluation](docs/evaluation.md) · [development](docs/development.md)
