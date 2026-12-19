@@ -315,9 +315,17 @@ export function activity(text: string): string {
  */
 function agent(run: Run, theme: Paint, now: number, width: number): string {
 	const [icon, color] = ICONS[run.status];
-	const tail = `${SEP}${span(seconds(run, now))}${run.exit_code ? ` exit ${run.exit_code}` : ""}`;
-	const head = (text: string) => truncateToWidth(text, Math.max(1, width - 2 - visibleWidth(tail)), "…");
-	const done = theme.fg("muted", span(seconds(run, now))) + (run.exit_code ? theme.fg("error", ` exit ${run.exit_code}`) : "");
+	const time = span(seconds(run, now));
+	const exit = run.exit_code ? ` exit ${run.exit_code}` : "";
+	const done = theme.fg("muted", time) + (exit ? theme.fg("error", exit) : "");
+	const room = width - visibleWidth(`${icon} ${SEP}${time}${exit}`);
+	// Keep the exit code even when the pane has no room for a task name.
+	if (room < 1) {
+		if (room >= -1) return `${theme.fg(color, icon)}${SEP}${done}`;
+		if (visibleWidth(`${SEP}${time}${exit}`) <= width) return `${SEP}${done}`;
+		return visibleWidth(time + exit) <= width ? done : theme.fg(color, exit.trim() || time);
+	}
+	const head = (text: string) => truncateToWidth(text, room, "…");
 	if (run.action === "job" || run.action === "remote") return `${theme.fg(color, icon)} ${head(`${run.action} ${flat(who(run))}`)}${SEP}${done}`;
 	const model = run.served_model ?? run.model;
 	const words = flat(run.task).split(" ").slice(0, 3).join(" ");

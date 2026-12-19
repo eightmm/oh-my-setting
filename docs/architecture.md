@@ -343,8 +343,14 @@ the readings. `oms_agents` `result` with `check_workspace: true` can compare the
 Git content against matching job snapshots on demand; a later difference does
 not alter the recorded command exit status or output.
 
-Ends that fall within 400 ms share one message. A failure starts a model turn; a
-success does so only with `wake`. Of the output the first 3 MiB and at least the
+Ends that fall within 400 ms share one message. Failures steer the active turn;
+requested wakes on success use Pi's `followUp` instead of interrupting current
+work. A quiet success or cancellation starts no turn. An optional advisor's
+opinion waits for `nextTurn`. OMS tracks the Pi entry where a background run
+was requested. Moving to a branch that lacks that entry suppresses automatic
+result delivery; the run ID still works for an explicit lookup. A reload of the
+live extension keeps the pending batch; quitting Pi is not a durable message queue.
+Of the output the first 3 MiB and at least the
 last 512 KiB are kept. An offset counts from the beginning of the whole output,
 so it stays right when the middle is dropped.
 
@@ -374,7 +380,12 @@ check); the goal, what is left and the next step
 of the last handoff brief on this branch; the repository and its uncommitted files, GitHub's last answer
 for the commit, this session's running, failed and finished agents and jobs (a few of each),
 patches and paid approvals that wait for the user, and the last record of each benchmark.
-Nothing of it is sent unless the model asks.
+The full recap is on demand. After a successful Pi compaction, a local checkpoint
+of up to 4,000 UTF-8 bytes can accompany the projected summary: goal, stop rule,
+progress, criteria still open, workspace and up to ten live runs of this branch.
+It does not call a model or GitHub, start a turn, or change the saved summary.
+A failed compaction leaves the previous note alone. Changing branches or closing
+the session drops even a note still being prepared. It is a snapshot, not proof.
 
 `about: "context"` splits what Pi sends: Pi's prompt, the project's instructions (`AGENTS.md`
 and the like) and the skills, as the sections of Pi's system message; the tool schemas; then

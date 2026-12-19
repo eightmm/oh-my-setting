@@ -48,6 +48,32 @@ run("commands that end together share one message; success alone starts no turn"
 	assert.equal(r.status.at(-1), undefined);
 });
 
+run("ten actionable completions follow up together without steering a busy turn", async (r) => {
+	r.ctx.isIdle = () => false;
+	const ids = await Promise.all(Array.from({ length: 10 }, (_, i) => start(r, `while [ ! -e ../open ]; do sleep 0.05; done; echo ${i}`, { wake: true })));
+	writeFileSync(join(r.home, "open"), "");
+	await until("the batch", () => r.messages.length > 0);
+	await quiet();
+	assert.equal(r.messages.length, 1);
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.deepEqual(new Set(r.messages[0]?.message.details.runs.map((run: { id: string }) => run.id)), new Set(ids));
+});
+
+run("a job of an abandoned Pi branch does not wake the new branch", async (r) => {
+	let leaf = "first";
+	r.ctx.sessionManager.getLeafId = () => leaf;
+	r.ctx.sessionManager.getBranch = () => [{ id: "root" }, { id: leaf }];
+	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo branch-private", { wake: true });
+	leaf = "other";
+	await r.emit("session_tree", { oldLeafId: "first", newLeafId: leaf });
+	writeFileSync(join(r.home, "open"), "");
+	await until("the job ends", () => r.notes.some((note) => note.includes(id) && note.includes("branch")) || r.messages.length > 0);
+	await quiet();
+	assert.deepEqual(r.messages, []);
+	assert.ok(!r.notes.some((note) => note.includes("branch-private")));
+	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /branch-private/);
+});
+
 run("work in the tree of a running job is told once per job, and so is its result", async (r) => {
 	const wait = "while [ ! -e ../open ]; do sleep 0.05; done";
 	const first = await start(r, `${wait}; cat a.txt`);
@@ -114,7 +140,7 @@ run("a failure wakes the model, and so does a success it waits for", async (r) =
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
 	await start(r, "echo built", { wake: true });
 	await until("another", () => r.messages.length === 2);
-	assert.deepEqual(r.messages[1]?.options, { deliverAs: "steer", triggerTurn: true });
+	assert.deepEqual(r.messages[1]?.options, { deliverAs: "followUp", triggerTurn: true });
 	await start(r, "sleep 60", { timeout: 0.5 });
 	await until("the timeout", () => r.messages.length === 3);
 	assert.match(r.messages[2]?.message.content, /timed_out[^]*stopped after 1 s[^]*It printed nothing/);

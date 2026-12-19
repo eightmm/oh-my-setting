@@ -106,11 +106,53 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// With a machine its tool can be found.
 		onCluster(r);
 		session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
-		session.send({ id: "1", type: "prompt", message: "my jobs?" });
+		session.send({ id: "1", type: "prompt", message: "내 GPU 작업 확인해 줘" });
 		await session.until(/"type":"agent_end"/);
 		assert.match(requests[3].messages[0].content, /, oms_machines by "machines" \(/);
+		assert.doesNotMatch(requests[3].messages[0].content, /내 GPU 작업 확인해 줘/);
 		// Its word finds oms_goal alone; "goal" would load the handoff too, whose brief has a goal.
 		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_goal", "oms_machines", "oms_status"]);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("the real Pi projects a compact worker checkpoint without writing it into the session", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, (turn) => turn === 1
+		? [["oms_agents", { action: "ask", task: "look FAKE=gate", background: true }]]
+		: "original Pi content");
+	writeFileSync(join(r.home, ".pi/agent/settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 64 } }));
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/local");
+	try {
+		session.send({ type: "prompt", message: "read the first note " + "many words ".repeat(500) });
+		await session.until(/"type":"agent_settled"/);
+		const id = /Started: (r\w+)/.exec(session.seen.out)?.[1];
+		assert.ok(id);
+		const settled = () => session.seen.out.split('"type":"agent_settled"').length;
+		for (let pass = 1; pass <= 3; pass++) {
+			const previous = settled();
+			session.send({ type: "prompt", message: `keep this recent note ${pass} ` + "here ".repeat(200) });
+			await until("recent note settled", () => settled() > previous);
+			session.send({ id: `cut-${pass}`, type: "compact" });
+			await session.until(new RegExp(`"id":"cut-${pass}"[^\\n]*"success":true`));
+			const before = requests.length;
+			session.send({ type: "prompt", message: "continue now" });
+			await until("first turn after compaction", () => settled() > previous + 1);
+			assert.equal(requests.length, before + 1, "no extra model call for the bridge");
+			const messages = requests[before].messages;
+			assert.equal(messages[0].role, "system");
+			const content = JSON.stringify(messages);
+			assert.match(content, new RegExp(`original Pi content[^]*OMS at compaction[^]*${id}`));
+			assert.equal(content.split("OMS at compaction").length, 2, `one checkpoint after compaction ${pass}`);
+		}
+		session.send({ id: "stored", type: "get_messages" });
+		await session.until(/"id":"stored"[^\n]*"success":true[^\n]*\n/);
+		const stored = session.seen.out.split("\n").find((line) => line.includes('"id":"stored"'))!;
+		assert.match(stored, /compactionSummary/);
+		assert.doesNotMatch(stored, /OMS at compaction/);
 	} finally {
 		await session.stop();
 		close();

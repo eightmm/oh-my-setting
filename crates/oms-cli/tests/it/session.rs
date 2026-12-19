@@ -344,9 +344,8 @@ fn no_second_pi_starts_unseen() {
     eventually("each has a pi", || count() == 5);
     apart.into_iter().for_each(close);
     // One that an earlier version keyed by this directory alone is still found from here.
-    for name in ["=inner", "=tree", "=repo"] {
-        tmux(&["kill-session", "-t", name]);
-    }
+    // Seeded before the others die: killing the last session ends the server under
+    // the next command that comes for it.
     let at = fs::metadata(&deep).unwrap();
     let place = format!(
         "{}:{}:",
@@ -363,6 +362,9 @@ fn no_second_pi_starts_unseen() {
         .output()
         .unwrap();
     assert!(made.status.success(), "{made:?}");
+    for name in ["=inner", "=tree", "=repo"] {
+        tmux(&["kill-session", "-t", name]);
+    }
     let mut again = desk.shell("again", "exec $oms");
     let again = again.current_dir(&deep).spawn().unwrap();
     eventually("the old one is shown", || shown() == "deep 1\n");

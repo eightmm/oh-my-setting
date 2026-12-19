@@ -18,7 +18,7 @@ import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
 import { detached, focused, Notifier } from "./notify.ts";
 import { schedules } from "./schedule.ts";
-import { later, status } from "./status.ts";
+import { bridge, later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
@@ -43,6 +43,8 @@ interface Kept {
 	groups: Set<string>;
 	/** The sessions that took over runs of another one. */
 	owners: Map<string, string>;
+	/** Pi entry at which pending work was requested. */
+	anchors?: Map<string, string>;
 	/** What happened between the two, for the next listener. */
 	missed: ((listener: CoreOptions) => void)[];
 }
@@ -94,6 +96,24 @@ export default function oms(pi: ExtensionAPI): void {
 	let soon: NodeJS.Timeout | undefined;
 	const owners = kept?.owners ?? new Map<string, string>();
 	const owner = (run: Run) => owners.get(run.id) ?? run.session;
+	const anchors = kept?.anchors ?? new Map<string, string>();
+	const away = new Set<string>();
+	function anchor(id: string): void {
+		const leaf = context?.sessionManager.getLeafId?.();
+		if (leaf) anchors.set(id, leaf);
+	}
+	function branch(ctx: ExtensionContext): void {
+		away.clear();
+		if (!anchors.size) return;
+		const path = new Set(ctx.sessionManager.getBranch().map((e) => e.id));
+		for (const [id, leaf] of anchors) if (!path.has(leaf)) away.add(id);
+	}
+	function offBranch(id: string): boolean {
+		anchors.delete(id);
+		if (!away.delete(id)) return false;
+		context?.ui.notify(`Result ${id} belongs to another branch. It remains available in OMS.`, "info");
+		return true;
+	}
 	/** News that came while no session could take it. */
 	const missed = kept?.missed ?? [];
 	/** The latest ended runs: a quick one can end before its start is handled. */
@@ -235,7 +255,7 @@ export default function oms(pi: ExtensionAPI): void {
 			ended.set(run.id, run);
 			// The advisor's reviews are no work the user waits for.
 			const checked = checks.delete(run.id);
-			if (!checked && owner(run) === context?.sessionManager.getSessionId() && background.get(run.id) !== "advice") notifier.ended(run);
+			if (!checked && !away.has(run.id) && owner(run) === context?.sessionManager.getSessionId() && background.get(run.id) !== "advice") notifier.ended(run);
 			const [oldest] = ended.keys();
 			if (ended.size > 50 && oldest) ended.delete(oldest);
 			deliver(run);
@@ -248,13 +268,14 @@ export default function oms(pi: ExtensionAPI): void {
 	/** A group whose end a message reports, once. */
 	function gone(report: GroupReport): void {
 		const { group } = report;
-		if (!groups.delete(group.id) || group.status === "cancelled") return;
+		if (!groups.delete(group.id) || offBranch(group.id) || group.status === "cancelled") return;
 		if (group.session !== context?.sessionManager.getSessionId()) {
 			context?.ui.notify(`Group ${group.id} of another session ended. oms_team result shows it.`, "info");
 			return;
 		}
 		scheduling.begin(false);
-		pi.sendMessage({ customType: "oms-result", content: format.group(report), display: true, details: { group } }, { deliverAs: "steer", triggerTurn: true });
+		const failed = group.parts.some((p) => p.state === "failed" || p.state === "blocked" || p.state === "interrupted");
+		pi.sendMessage({ customType: "oms-result", content: format.group(report), display: true, details: { group } }, { deliverAs: failed ? "steer" : "followUp", triggerTurn: true });
 	}
 
 	function fresh(): void {
@@ -319,6 +340,7 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	function announce(id: string, kind: Told): void {
+		anchor(id);
 		background.set(id, kind);
 		const run = ended.get(id);
 		if (run) deliver(run);
@@ -331,10 +353,12 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!kind || !background.delete(run.id)) return;
 		// Asked for in a session that is not open any more.
 		if (owner(run) !== context?.sessionManager.getSessionId()) {
+			forget(run.id);
 			context?.ui.notify(`${run.action === "job" ? "Job" : "Agent"} ${run.id} of another session ended: ${run.status}. /oms agents shows its report.`, "info");
 			return;
 		}
-		if (kind === "advice") {
+		if (kind === "advice" || run.status === "cancelled") {
+			if (offBranch(run.id) || run.status === "cancelled") return;
 			if (run.status !== "succeeded") {
 				context?.ui.notify(`Advisor: no review, ${run.error?.kind ?? run.status}.`, "warning");
 				return;
@@ -344,12 +368,12 @@ export default function oms(pi: ExtensionAPI): void {
 			if (!matters && (run.findings.length || /\bno findings\b/i.test(run.summary))) return;
 			pi.sendMessage(message([run]), { deliverAs: "nextTurn" });
 			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
-		} else if (run.status !== "cancelled") {
+		} else {
 			ready.set(run.id, { run, kind });
 			if (tree) {
 				// A slow look must not hold the result back for long.
 				const late = new Promise<void>((done) => setTimeout(done, 2000).unref());
-				const look = during(run, tree).then((note) => void (note && notes.set(run.id, note)), () => {});
+				const look = during(run, tree).then((note) => void (note && ready.has(run.id) && notes.set(run.id, note)), () => {});
 				looks.set(run.id, Promise.race([look, late]));
 			}
 			soon ??= setTimeout(due, TOGETHER_MS).unref();
@@ -366,12 +390,18 @@ export default function oms(pi: ExtensionAPI): void {
 	function flush(leaving = false): void {
 		clearTimeout(soon);
 		soon = undefined;
-		const all = [...ready.values()];
+		const all = [...ready.values()].filter(({ run }) => {
+			if (!offBranch(run.id)) return true;
+			forget(run.id);
+			return false;
+		});
 		ready.clear();
 		if (!all.length) return;
-		const wakes = !leaving && all.some(({ run, kind }) => kind === "result" || run.status !== "succeeded");
+		const critical = all.some(({ run }) => run.status !== "succeeded");
+		const wakes = !leaving && (critical || all.some(({ kind }) => kind === "result"));
 		if (wakes) scheduling.begin(false);
-		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
+		const deliverAs = critical ? "steer" : "followUp";
+		pi.sendMessage(message(all.map(({ run }) => run)), wakes ? { deliverAs, triggerTurn: true } : { triggerTurn: false });
 		for (const { run } of all) forget(run.id);
 		if (wakes) return;
 		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
@@ -386,6 +416,8 @@ export default function oms(pi: ExtensionAPI): void {
 		forget(id);
 	}
 	function forget(id: string): void {
+		anchors.delete(id);
+		away.delete(id);
 		notes.delete(id);
 		looks.delete(id);
 	}
@@ -600,6 +632,7 @@ export default function oms(pi: ExtensionAPI): void {
 		const { id } = started.group;
 		for (const run of started.runs) track(run);
 		if (detached) {
+			anchor(id);
 			groups.add(id);
 			// All of it may have been refused at once, before its end could be heard.
 			if (started.group.status !== "running") gone(await core.call("agent.group", { id }));
@@ -617,7 +650,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	async function gathered(id: string, how: { wait?: boolean; cancel?: boolean }) {
 		const report: GroupReport = await core.call("agent.group", { id, ...how });
-		if (report.group.status !== "running") groups.delete(id);
+		if (report.group.status !== "running" && groups.delete(id)) forget(id);
 		const steps = report.group.combined?.patch ? [{ tool: "oms_changes", args: { id, action: "apply" }, why: "adopt the parts it holds" }] : [];
 		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
 	}
@@ -663,7 +696,14 @@ export default function oms(pi: ExtensionAPI): void {
 		return reply(isLive(run) ? `Cancelling ${id}.` : `${id} had already ended: ${run.status}.`, run, []);
 	}
 
-	const passing = handoff(pi, { core, live, background, owner, give: (run, to) => owners.set(run, to), hold, release });
+	const passing = handoff(pi, {
+		core, live, background, owner, hold, release,
+		give: (run, to) => {
+			anchors.delete(run);
+			away.delete(run);
+			owners.set(run, to);
+		},
+	});
 
 	const goal = goals(pi, {
 		core,
@@ -676,7 +716,7 @@ export default function oms(pi: ExtensionAPI): void {
 			ready.size > 0 ||
 			[...background].some(([id, kind]) => {
 				const run = live.get(id);
-				return kind !== "advice" && run !== undefined && owner(run) === context?.sessionManager.getSessionId();
+				return kind !== "advice" && !away.has(id) && run !== undefined && owner(run) === context?.sessionManager.getSessionId();
 			}),
 		leaving: () => passing.waiting,
 		changed: () => hud.paint(),
@@ -816,8 +856,14 @@ export default function oms(pi: ExtensionAPI): void {
 		handler: (ctx) => open(ctx, "agents").catch((error: Error) => ctx.ui.notify(error.message, "error")),
 	});
 
+	bridge(pi, core, (session) => {
+		if (!core.started || stale) return;
+		return [...live.values()].filter((r) => owner(r) === session && !away.has(r.id));
+	});
+	pi.on("session_tree", (_event, ctx) => branch(ctx));
 	pi.on("session_start", async (event, ctx) => {
 		context = ctx;
+		branch(ctx);
 		arrange();
 		await gate(ctx);
 		scheduling.arrive(ctx);
@@ -919,6 +965,6 @@ export default function oms(pi: ExtensionAPI): void {
 		if (event.reason !== "reload") flush(true);
 		hold();
 		if (event.reason === "quit" || !live.size) return core.close();
-		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, missed };
+		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, anchors, missed };
 	});
 }

@@ -91,7 +91,7 @@ run("a background result arrives once and wakes the agent", async (r) => {
 	await r.tool("oms_status", {});
 	assert.equal(r.messages.length, 1);
 	assert.match(r.messages[0]?.message.content, /slow answer/);
-	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "followUp", triggerTurn: true });
 });
 
 run("independent answers come back labelled, with where they differ and no vote", async (r) => {
@@ -1328,6 +1328,30 @@ async function userTurn(r: Rig, prompt: string, goal: object, end: object = {}):
 	await r.emit("agent_settled", { aborted: false });
 	return said;
 }
+
+run("only a successful Pi compaction bridges local goal state, once per projected summary", async (r) => {
+	await r.tool("oms_goal", { action: "set", objective: "keep the Korean notes", criteria: [{ text: "review" }], stop_when: "never upload" });
+	const messages = [{ role: "system", content: "unchanged" }, { role: "compactionSummary", summary: "Pi summary" }];
+	const projected = async () => (await r.emit("context_with_system", { messages: structuredClone(messages) }))?.messages ?? messages;
+	await r.emit("session_compact_failed", { aborted: true });
+	assert.deepEqual(await projected(), messages);
+	for (let i = 0; i < 3; i++) {
+		await r.emit("session_compact", { compactionEntry: { id: `c${i}` } });
+		const next = await projected();
+		assert.deepEqual(next[0], messages[0]);
+		assert.match(next[1].summary, /^Pi summary[^]*keep the Korean notes[^]*never upload/);
+		assert.equal(next[1].summary.split("keep the Korean notes").length, 2);
+		assert.ok(Buffer.byteLength(next[1].summary) <= 4100);
+		await r.emit("session_compact_failed", { aborted: false });
+		assert.deepEqual(await projected(), next);
+	}
+	const pending = r.emit("session_compact", { compactionEntry: { id: "late" } });
+	await r.emit("session_tree", { oldLeafId: "a", newLeafId: "b" });
+	await pending;
+	assert.deepEqual(await projected(), messages);
+	assert.equal(r.messages.length, 0, "no wake or durable conversation copy");
+	assert.equal(r.calls().length, 0);
+});
 
 run("a goal the model started goes on after each turn until its check passes", async (r) => {
 	// Its check runs as a background command, which Pi's print mode has not.
