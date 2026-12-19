@@ -78,8 +78,7 @@ impl Rig {
         };
         rig.git(&["init", "-q"]);
         rig.git(&["add", "."]);
-        let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
-        rig.git(&[&id[..], &["commit", "-qm", "i"]].concat());
+        rig.git(&["commit", "-qm", "i"]);
         // Pi runs only with the extension that keeps its tools in their place.
         rig.put(WORKER, "");
         rig
@@ -87,6 +86,8 @@ impl Rig {
 
     pub fn git(&self, args: &[&str]) -> String {
         let out = Command::new("git")
+            // Later commits and recreated repositories need an identity too.
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
             .args(args)
             .current_dir(&self.repo)
             .output()
