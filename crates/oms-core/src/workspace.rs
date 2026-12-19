@@ -854,9 +854,13 @@ fn is_private(name: &str) -> bool {
 pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
     let repo = root(cwd).await;
     let repo = repo.ok_or_else(|| Failure::invalid("this is no git repository"))?;
-    let (commit, mut left_out) = frozen(&repo, index).await?;
-    let head = git(&repo, &["rev-parse", "HEAD"], &[]).await?;
-    let head = head.trim().to_string();
+    let base = frozen(&repo, index).await?;
+    base.ensure_head(&repo).await?;
+    let Base {
+        commit,
+        head,
+        skipped: mut left_out,
+    } = base;
     let args = [
         "diff-tree",
         "-r",
@@ -936,17 +940,23 @@ fn as_dir(name: &str) -> String {
 
 /// The files as they are now as a commit that nothing refers to: HEAD itself when
 /// nothing differs, and the same one again for the same files.
-async fn frozen(repo: &Path, index: &Path) -> Result<(String, Vec<String>)> {
+async fn frozen(repo: &Path, index: &Path) -> Result<Base> {
     let args = ["log", "-1", "--format=%H %T %ct"];
     let head = git(repo, &args, &[]).await?;
     let mut head = head.split_whitespace();
     let mut next = || head.next().unwrap_or_default().to_string();
-    let (commit, tree, date) = (next(), next(), next());
+    let (head, tree, date) = (next(), next(), next());
     let (now, skipped) = snapshot(repo, index).await?;
-    if now == tree {
-        return Ok((commit, skipped));
-    }
-    Ok((commit_tree(repo, &now, &commit, &date).await?, skipped))
+    let commit = if now == tree {
+        head.clone()
+    } else {
+        commit_tree(repo, &now, &head, &date).await?
+    };
+    Ok(Base {
+        commit,
+        head,
+        skipped,
+    })
 }
 
 async fn commit_tree(repo: &Path, tree: &str, parent: &str, date: &str) -> Result<String> {
@@ -1160,10 +1170,27 @@ fn made(at: &Path) -> SystemTime {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Base {
     pub commit: String,
+    /// The checkout's actual HEAD, not the synthetic commit of uncommitted files.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub head: String,
     pub skipped: Vec<String>,
 }
 
 impl Base {
+    /// A change of HEAD during the snapshot leaves its baseline uncertain.
+    pub(crate) async fn ensure_head(&self, repo: &Path) -> Result<()> {
+        if git(repo, &["rev-parse", "--verify", "HEAD"], &[])
+            .await?
+            .trim()
+            != self.head
+        {
+            return Err(Failure::invalid(
+                "HEAD changed while preparing the files; review the base again",
+            ));
+        }
+        Ok(())
+    }
+
     /// Commits the working files of the repository of `cwd`, tracked and
     /// untracked, through the private `index`. The caller's index and refs stay as is.
     pub async fn take(cwd: &Path, index: &Path) -> Result<(PathBuf, Self)> {
@@ -1172,8 +1199,7 @@ impl Base {
         })?;
         let snapshot = frozen(&repo, index).await;
         let _ = std::fs::remove_file(index);
-        let (commit, skipped) = snapshot?;
-        Ok((repo, Self { commit, skipped }))
+        Ok((repo, snapshot?))
     }
 
     /// This base with `patches` put on it one after another, as far as each
@@ -1228,8 +1254,14 @@ impl Base {
         git(repo, &args, &[]).await?;
         let date = git(repo, &["log", "-1", "--format=%ct", &self.commit], &[]).await?;
         let commit = commit_tree(repo, &tree, &self.commit, date.trim()).await?;
-        let skipped = self.skipped.clone();
-        Ok((Self { commit, skipped }, misfits))
+        Ok((
+            Self {
+                commit,
+                head: self.head.clone(),
+                skipped: self.skipped.clone(),
+            },
+            misfits,
+        ))
     }
 }
 
@@ -1244,6 +1276,7 @@ impl Checkout {
             Base {
                 commit: base,
                 skipped,
+                ..
             },
         ) = match from {
             None => Base::take(cwd, &index).await?,

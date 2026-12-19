@@ -313,7 +313,8 @@ export function group({ group: g, runs, comparison }: GroupReport): string {
 	}
 	const combined = g.combined;
 	if (combined) {
-		out.push("", combined.patch ? `${holds(g)} fit together: oms_changes apply ${g.id} adopts them at once.` : "No combined patch.");
+		const apply = combined.verified ? `oms_changes shows whether the check still covers ${g.id}.` : `oms_changes apply ${g.id} adopts them at once.`;
+		out.push("", combined.patch ? `${holds(g)} fit together: ${apply}` : "No combined patch.");
 		if (!combined.patch) out.push(...combined.omitted.map((o) => `Omitted part ${o.part}: ${o.why}`));
 		const check = combined.verified;
 		if (check) {

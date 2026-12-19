@@ -2495,6 +2495,7 @@ fn individually_green_parts_cannot_offer_a_failing_integration() {
         );
         assert_eq!(combined["verified"]["exit_code"], 4);
         assert_eq!(combined["verified"]["tail"], "incompatible");
+        fs::write(rig.repo.join(".git/info/exclude"), "artifact\n").unwrap();
         let good = check(&mut c, "test -f mine && touch artifact");
         let result = &good["group"]["combined"];
         assert_eq!(result["verified"]["passed"], true, "{result}");
@@ -2503,6 +2504,75 @@ fn individually_green_parts_cannot_offer_a_failing_integration() {
         for i in 1..=5 {
             assert!(patch.contains(&format!("file{i}")));
         }
+        let mut apply = json!({"id":good["group"]["id"], "forward":true, "cwd":rig.repo});
+        let preview = |c: &mut Client, ask: &Value| {
+            let mut ask = ask.clone();
+            ask["dry_run"] = json!(true);
+            c.call("history.undo", ask).unwrap()
+        };
+        let blocked = |c: &mut Client, ask: &Value| {
+            let seen = preview(c, ask);
+            assert!(
+                seen["review"]
+                    .as_str()
+                    .is_some_and(|why| why.contains("review")),
+                "{seen}"
+            );
+            assert!(c.call("history.undo", ask.clone()).is_err());
+            for i in 1..=5 {
+                assert!(!rig.repo.join(format!("file{i}")).exists());
+            }
+            assert_eq!(
+                fs::read_to_string(rig.repo.join("mine")).unwrap(),
+                "unchanged"
+            );
+        };
+        fs::write(rig.repo.join("artifact"), "ignored output").unwrap();
+        let clean = preview(&mut c, &apply);
+        assert_eq!(clean["conflicts"], json!([]));
+        assert!(clean["review"].is_null() && clean["already"] == false);
+        let mut one = apply.clone();
+        one["files"] = json!(["file1"]);
+        blocked(&mut c, &one);
+        let file = rig.repo.join("a.txt");
+        let original = fs::read(&file).unwrap();
+        fs::write(&file, "drift\n").unwrap();
+        blocked(&mut c, &apply);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "drift\n");
+        fs::write(&file, original).unwrap();
+        // Verifying the original stack did not verify a replacement patch.
+        let path = result["patch"].as_str().unwrap();
+        fs::write(path, patch.replace("file1", "other")).unwrap();
+        blocked(&mut c, &apply);
+        assert!(!rig.repo.join("other").exists());
+        fs::write(path, patch).unwrap();
+        // A legacy checked batch is not an unchecked batch.
+        let group = Path::new(path).with_file_name("group.json");
+        let saved = fs::read(&group).unwrap();
+        let mut legacy: Value = serde_json::from_slice(&saved).unwrap();
+        legacy["combined"]
+            .as_object_mut()
+            .unwrap()
+            .remove("checked_commit");
+        legacy["base"].as_object_mut().unwrap().remove("head");
+        fs::write(&group, legacy.to_string()).unwrap();
+        blocked(&mut c, &apply);
+        fs::write(group, saved).unwrap();
+        assert!(c.call("history.undo", apply.clone()).unwrap()["entry"].is_object());
+        assert_eq!(preview(&mut c, &one)["already"], true);
+        assert_eq!(
+            c.call("history.undo", apply.clone()).unwrap()["already"],
+            true
+        );
+        apply["forward"] = json!(false);
+        assert!(c.call("history.undo", apply.clone()).unwrap()["entry"].is_object());
+        apply["forward"] = json!(true);
+        rig.git(&["commit", "--allow-empty", "-qm", "moved"]);
+        blocked(&mut c, &apply);
+        let shown = c
+            .call("history.show", json!({"id":apply["id"],"cwd":rig.repo}))
+            .unwrap();
+        assert!(shown["text"].as_str().unwrap().contains("file1"));
     }
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
     assert_eq!(rig.git(&["status", "--porcelain"]), "?? mine\n");

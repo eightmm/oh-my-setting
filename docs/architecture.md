@@ -296,6 +296,19 @@ that finished can still be combined unless a required check was interrupted:
 reading a result never reruns a command. Older cores lack `batch_verify` in
 `initialize`; Pi refuses a checked batch on those cores.
 
+“Does this still pass after I edited the config?” A successful batch check is
+about the stack it tested. Before applying a checked batch the core compares
+its original checkout, HEAD and starting files (including uncommitted work)
+and the tree reconstructed from the complete patch against the checked commit.
+A preview repeats this comparison; it never authorizes a later write. The core
+holds the repository history lock for each comparison. If it cannot establish
+a match, including a partial selection or an older checked group without those
+identities, the diff stays available for review but the group cannot be applied.
+Review the individual changes and check the new combination again. The core
+never starts a replacement check on its own. Already-applied files, undo and
+unchecked batches keep their usual behavior. Ignored build products are not
+inputs; this does not lock out external editors or check external dependencies.
+
 ## A background command
 
 The extension gives Pi's own `bash` two more parameters, `background` and
@@ -1166,7 +1179,7 @@ type `/reload` once they have finished.
 | `history.list` | `cwd` | `root`, `entries`, newest first |
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
-| `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change |
+| `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
 | `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `action`) | `summary` of ended agent runs and plan readings, and `text` for a reader |
 | `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear` with `model` and `asked` when the user began the turn, `move`, `settle` with the check's `run`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |

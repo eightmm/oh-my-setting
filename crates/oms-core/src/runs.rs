@@ -2193,7 +2193,7 @@ impl Manager {
         };
         let base = workspace::Base {
             commit: commit.trim().to_string(),
-            skipped: Vec::new(),
+            ..Default::default()
         };
         let (index, out) = (at.with_extension("of-index"), at.with_extension("of.patch"));
         let stacked = base.stack(&repo, &[Path::new(patch)], &index, &out).await;
@@ -2613,8 +2613,7 @@ impl Manager {
             return history.step(id);
         }
         if id.starts_with('g') {
-            let (task, base, patch) = self.combined(id)?;
-            return history.patched(history::label(&task), &base, &patch).await;
+            return self.combined(id, history).await;
         }
         let run = self.get(id)?;
         let base = self.store.base(id);

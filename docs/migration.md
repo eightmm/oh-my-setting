@@ -10,6 +10,11 @@ Ask Pi to run those checks again. If an older CI goal has no starting commit,
 OMS pauses it instead of spending turns on an unverifiable result. Set a new
 CI goal before the next change. A goal that already ended stays in its history.
 
+You can still inspect an older checked batch. If its record lacks the original
+HEAD or the commit that passed integration checks, the updated core won't apply
+it as a group. Review the individual patches and check the combination again.
+Unchecked batches keep the normal file conflict checks.
+
 Pending reminders now wait for their originating session rather than going to
 another conversation in the same directory. Resume the saved session there or
 look in the Agent Hub's schedules tab. Older cores still use the old delivery

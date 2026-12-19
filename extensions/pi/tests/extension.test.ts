@@ -133,6 +133,18 @@ run("a combined check is not a vote of the passing parts", async (r) => {
 	} else assert.match(body(result), /its check failed or did not run/);
 	assert.equal(existsSync(join(r.repo, "one")), false);
 	if (process.env.OMS_REQUIRE_BWRAP !== "1") return;
+	// The two patches still fit after an unrelated edit, but the check no longer covers it.
+	const good = await r.tool("oms_team", { action: "batch", task: "FAKE=put", parts: [{ task: "PUT=one" }, { task: "PUT=two" }], verify: "grep -qx hello a.txt" });
+	const checked = good.details.id;
+	assert.deepEqual(good.details.next_actions[0].args, { id: checked });
+	assert.match(body(await r.tool("oms_changes", { id: checked })), /apply would fit/);
+	writeFileSync(join(r.repo, "a.txt"), "later\n");
+	const stale = body(await r.tool("oms_changes", { id: checked }));
+	assert.match(stale, /review.*again/i);
+	assert.doesNotMatch(stale, /apply would fit/);
+	await assert.rejects(r.tool("oms_changes", { id: checked, action: "apply" }), /review.*again/i);
+	assert.equal(existsSync(join(r.repo, "one")), false);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "later\n");
 	// The workers have left but their group still owns a running integration check.
 	const gate = verify.replace("echo incompatible", "touch verifying; i=0; while [ ! -e release ] && [ $i -lt 200 ]; do i=$((i+1)); sleep 0.05; done; echo incompatible");
 	const started = await r.tool("oms_team", { action: "batch", task: "FAKE=put", parts: [{ task: "PUT=one" }, { task: "PUT=two" }], verify: gate, background: true });

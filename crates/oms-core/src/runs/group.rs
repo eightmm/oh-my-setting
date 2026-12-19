@@ -5,6 +5,7 @@
 //! their patches put together only where they fit.
 use super::{Manager, Member, Notice, lock};
 use crate::{
+    history::{self, Integration},
     provider, served,
     types::*,
     workspace::{self, Base},
@@ -90,6 +91,9 @@ pub struct Combined {
     /// The result on the stacked changes, distinct from each part's check.
     #[serde(default)]
     pub verified: Option<Verified>,
+    /// The exact stack that passed, absent on older groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_commit: Option<String>,
     /// The patches of the parts it holds as one, only if all of them fit.
     pub patch: Option<String>,
     /// The parts whose patches it holds.
@@ -654,6 +658,9 @@ impl Manager {
         let mut group = self.new_group(GroupKind::Batch, &req, parts)?;
         let index = self.store.group_dir(&group.id).join("index");
         let (repo, base) = Base::take(&cwd, &index).await?;
+        if group.check_required {
+            base.ensure_head(&repo).await?;
+        }
         group.root = Some(repo.display().to_string());
         if !base.skipped.is_empty() {
             group.notes.push(format!(
@@ -1018,7 +1025,9 @@ impl Manager {
                 Some((command, stop)) => {
                     match self.check_stack(group, &integrated, command, stop).await {
                         Ok(result) => {
-                            if !result.passed {
+                            if result.passed {
+                                out.checked_commit = Some(integrated.commit.clone());
+                            } else {
                                 out.conflicts.push("integration check failed".into());
                             }
                             out.verified = Some(result);
@@ -1158,10 +1167,14 @@ impl Manager {
     }
 
     /// The step behind a batch's combined patch, for `history`.
-    pub(crate) fn combined(&self, id: &str) -> Result<(String, String, PathBuf)> {
+    pub(crate) async fn combined(
+        &self,
+        id: &str,
+        history: &history::History,
+    ) -> Result<history::Step> {
         let group = self.load_group(id)?;
-        let combined = group.combined.clone().unwrap_or_default();
-        let (Some(base), Some(patch)) = (group.base, combined.patch.clone()) else {
+        let combined = group.combined.unwrap_or_default();
+        let (Some(base), Some(patch)) = (group.base, combined.patch.as_deref()) else {
             let why = match (group.status, combined.conflicts.is_empty()) {
                 (GroupStatus::Running, _) => "it is still at work".to_string(),
                 (_, false) => format!(
@@ -1176,7 +1189,27 @@ impl Manager {
         };
         // Never silently partial: the change's label names first what it leaves out.
         let label = format!("{}: {}", holds(&combined, group.parts.len()), group.task);
-        Ok((label, base.commit, PathBuf::from(patch)))
+        let mut step = history
+            .patched(history::label(&label), &base.commit, Path::new(patch))
+            .await?;
+        if group.check_required || combined.verified.is_some() || combined.checked_commit.is_some()
+        {
+            step.check = match (group.root, combined.checked_commit) {
+                (Some(root), Some(commit))
+                    if !base.head.is_empty()
+                        && base.skipped.is_empty()
+                        && combined.verified.is_some_and(|v| v.passed) =>
+                {
+                    Integration::Passed {
+                        root: root.into(),
+                        head: base.head,
+                        commit,
+                    }
+                }
+                _ => Integration::Unproven,
+            };
+        }
+        Ok(step)
     }
 }
 

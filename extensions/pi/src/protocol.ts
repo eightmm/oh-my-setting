@@ -266,7 +266,7 @@ export interface Group {
 	}[];
 	/** A batch's parts put together: `patch` when those that changed files fit, naming every part left out. */
 	check_required?: boolean;
-	combined: { verified?: Run["verified"] | null; patch: string | null; parts: string[]; omitted: { part: string; why: string }[]; unchanged: string[]; conflicts: string[]; notes: string[] } | null;
+	combined: { verified?: Run["verified"] | null; checked_commit?: string; patch: string | null; parts: string[]; omitted: { part: string; why: string }[]; unchanged: string[]; conflicts: string[]; notes: string[] } | null;
 	notes: string[];
 }
 
@@ -689,7 +689,7 @@ export interface Methods {
 	"history.show": [{ cwd: string; id: string; files?: string[] }, Pick<Change, "files" | "total" | "left_out"> & { text: string }];
 	"history.undo": [
 		{ cwd: string; id: string; files?: string[]; forward?: boolean; dry_run?: boolean; session?: string },
-		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
+		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; review?: string; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 	"agent.independent": [{ request: RunRequest; accounts: string[] }, GroupReport];

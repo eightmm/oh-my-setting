@@ -666,7 +666,10 @@ export default function oms(pi: ExtensionAPI): void {
 	async function gathered(id: string, how: { wait?: boolean; cancel?: boolean }) {
 		const report: GroupReport = await core.call("agent.group", { id, ...how });
 		if (report.group.status !== "running" && groups.delete(id)) forget(id);
-		const steps = report.group.combined?.patch ? [{ tool: "oms_changes", args: { id, action: "apply" }, why: "adopt the parts it holds" }] : [];
+		const batch = report.group.combined;
+		const steps = !batch?.patch ? [] : batch.verified
+			? [{ tool: "oms_changes", args: { id }, why: "review against the checked base" }]
+			: [{ tool: "oms_changes", args: { id, action: "apply" }, why: "adopt the parts it holds" }];
 		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
 	}
 
