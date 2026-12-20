@@ -10,6 +10,13 @@ Ask Pi to run those checks again. If an older CI goal has no starting commit,
 OMS pauses it instead of spending turns on an unverifiable result. Set a new
 CI goal before the next change. A goal that already ended stays in its history.
 
+After an upgrade, let running work finish and reload Pi in each open session.
+Older extensions can treat a stale quota timer like a manual resume. New timers
+identify the goal and turn; a core that cannot check them refuses the request.
+Check the goal in the Agent Hub before resuming. No state conversion is needed.
+For an immediate one-shot, older cores reject `in_minutes: 0`. If a reply was
+lost, inspect **Schedules** before requesting a new run.
+
 You can still inspect an older checked batch. If its record lacks the original
 HEAD or the commit that passed integration checks, the updated core won't apply
 it as a group. Review the individual patches and check the combination again.

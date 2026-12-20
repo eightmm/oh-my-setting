@@ -343,6 +343,45 @@ fn a_goal_never_drops_a_criterion_or_continues_the_same_turn_twice() {
 }
 
 #[test]
+fn a_plan_reset_can_only_wake_its_original_pause_once_and_with_time_left() {
+    let rig = Rig::new();
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let start = json!({"session":"plan","op":"start","cwd":rig.repo,"objective":"test","criteria":[{"text":"ready"}]});
+    let g = a.call("goal.update", start).unwrap()["goal"].clone();
+    let file = rig
+        .home
+        .join(".local/state/oms-v2/cache")
+        .join(oms_core::cache::name("goal", &["plan"]));
+    // A reset that is due now, without advancing a real clock.
+    let mut paused = g.clone();
+    paused["state"] = json!("paused");
+    paused["until"] = json!(1);
+    paused["turns"] = json!(1);
+    paused["tokens"] = json!(15);
+    let wake = json!({"session":"plan","op":"resume","model":true,"goal_id":g["id"],"turn":1});
+    for (key, value) in [
+        ("deadline", json!(1)),
+        ("max_turns", json!(1)),
+        ("max_tokens", json!(15)),
+        ("id", json!("replacement")),
+        ("turns", json!(2)),
+        ("state", json!("stopped")),
+    ] {
+        let mut changed = paused.clone();
+        changed[key] = value;
+        let saved = serde_json::to_vec(&changed).unwrap();
+        fs::write(&file, &saved).unwrap();
+        assert!(a.call("goal.update", wake.clone()).is_err(), "{key}");
+        assert_eq!(fs::read(&file).unwrap(), saved);
+    }
+    fs::write(&file, serde_json::to_vec(&paused).unwrap()).unwrap();
+    let awake = a.call("goal.update", wake.clone()).unwrap();
+    assert_eq!(awake["goal"]["state"], "active");
+    assert!(b.call("goal.update", wake).is_err());
+}
+
+#[test]
 fn a_goal_check_does_not_cross_worktrees_or_ignore_a_submodule() {
     let rig = Rig::new();
     rig.git(&["worktree", "add", "-q", "--detach", "../sibling"]);
@@ -647,12 +686,25 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     c.call("goal.update", clear).unwrap();
     let refused = c.call("goal.update", claim).unwrap_err();
     assert!(message(refused).contains("only an active goal takes ticks"));
+    // No crash window with two active owners: move the file itself. Holding
+    // the old descriptor excludes an inode reused after unlink.
+    use std::os::unix::fs::MetadataExt;
+    let path = |s: &str| {
+        rig.home
+            .join(".local/state/oms-v2/cache")
+            .join(oms_core::cache::name("goal", &[s]))
+    };
+    let source = fs::File::open(path("s1")).unwrap();
     c.call(
         "goal.update",
         json!({"session": "s1", "op": "move", "to": "s2"}),
     )
     .unwrap();
     assert_eq!(get(&mut c, "s1"), Value::Null);
+    assert_eq!(
+        source.metadata().unwrap().ino(),
+        fs::metadata(path("s2")).unwrap().ino()
+    );
     // A tick without a run is only claimed, even for a criterion with a command, and
     // a claim meets nothing.
     let claim = json!({"session": "s2", "op": "update", "item": 2, "evidence": "the tests pass"});

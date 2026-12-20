@@ -1621,6 +1621,34 @@ run("a goal check cannot be approved for another session or after cancellation",
 	await assert.rejects(r.tool("oms_goal", { action: "status" }), /no goal/);
 });
 
+test("a delayed reset timer cannot resume a goal stopped in another Pi", async (t) => {
+	const r = rig();
+	const peer = new Core({ onNotice() {}, onLost() {}, onRecovered() {} });
+	try {
+		r.ctx.mode = "rpc";
+		r.ctx.isIdle = () => true;
+		r.ctx.hasPendingMessages = () => false;
+		await r.tool("oms_goal", { action: "set", objective: "test the reset", criteria: [{ text: "done" }] });
+		const timers = t.mock.method(globalThis, "setTimeout");
+		await goalTurn(r, 1, { stopReason: "error", errorMessage: "Usage limit reached. Try again in ~42 min." });
+		await until("the reset timer", () => r.notes.some((n) => n.startsWith("goal paused:")));
+		const timer = timers.mock.calls.find((c) => Number(c.arguments[1]) > 2_000_000);
+		assert.ok(timer);
+		const session = r.ctx.sessionManager.getSessionId();
+		await peer.call("goal.update", { session, op: "stop", reason: "stopped by user" });
+		const calls = t.mock.method(Core.prototype, "call");
+		timer.arguments[0]();
+		const resume = calls.mock.calls.find((c) => c.arguments[0] === "goal.update");
+		assert.ok(resume);
+		await Promise.resolve(resume.result).catch(() => undefined);
+		assert.equal((await peer.call("goal.get", { session })).goal?.state, "stopped");
+		assert.equal(r.messages.length, 0);
+	} finally {
+		await peer.close();
+		await r.close();
+	}
+});
+
 run("a goal the model started goes on after each turn until its check passes", async (r) => {
 	// Its check runs as a background command, which Pi's print mode has not.
 	r.ctx.mode = "rpc";

@@ -730,7 +730,10 @@ over it, the session says so at its start and in the Agent Hub, where `e e` clea
 Goal files left
 untouched for 30 days are removed when a goal is set. Changes to goals are made one at
 a time across cores, so a pause in the Agent Hub is not lost to a turn's settling,
-and a handoff does not move a goal over one the new session has. Pi identifies the
+and a handoff does not move a goal over one the new session has. The transfer
+renames the same file under the lock: there is no second active copy to recover
+if the process dies between saving and removing a file. Legacy session-derived
+IDs are stored before this rename. Pi identifies the
 goal and turn being settled: the second of two clients settling it gets no continuation.
 
 `oms_goal` is on demand: `tool_search` finds it by "persistent" ("goal" would load
@@ -761,8 +764,12 @@ details", "payment required") that
 does not say when to try again ends the
 goal with that error, since waiting does not mend it. That turn counts, so a plan
 that never resets as said cannot wake the goal forever; Pi's own retry that worked
-does not pause it. A timer resumes it while the session is open; a session that starts
-after that time says so, and the model may resume it when the user asks. An ended
+does not pause it. While the session is open a reset timer may resume only its
+own goal and turn. It uses the model's restricted resume, not the user's Hub
+action. Under the goal lock the core checks that the pause is still due and there
+is time and budget left. An older core that rejects the binding is not retried
+with an unrestricted resume. A session that starts after that time says so, and
+the model may resume it when the user asks. An ended
 goal stays through the user's next request, so that the Agent Hub can still resume
 it, and is cleared when that turn ends.
 

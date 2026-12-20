@@ -209,6 +209,9 @@ pub enum Op {
     Resume {
         #[serde(default)]
         model: bool,
+        /// A reset timer is not the user's permission to resume a different pause.
+        goal_id: Option<String>,
+        turn: Option<u32>,
     },
     /// Ends it, not met.
     Stop { reason: String },
@@ -268,13 +271,16 @@ pub enum Next {
     Stopped,
 }
 
-/// The goal of `session`; an error if its file cannot be read.
-pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
-    let path = manager
+fn goal_file(manager: &Manager, session: &str) -> std::path::PathBuf {
+    manager
         .store
         .cache()
-        .join(crate::cache::name("goal", &[session]));
-    let bytes = match std::fs::read(path) {
+        .join(crate::cache::name("goal", &[session]))
+}
+
+/// The goal of `session`; an error if its file cannot be read.
+pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
+    let bytes = match std::fs::read(goal_file(manager, session)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -722,10 +728,19 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             goal.reason = Some(reason);
             Some(goal)
         }
-        Op::Resume { model } => {
+        Op::Resume {
+            model,
+            goal_id,
+            turn,
+        } => {
             let mut goal = found?.ok_or_else(none)?;
-            let reset =
-                goal.state == State::Paused && goal.until.is_some_and(|at| at <= crate::now());
+            if outdated(&goal, goal_id.as_deref(), turn) {
+                return Err(Failure::invalid(
+                    "the goal or turn changed; check its current state",
+                ));
+            }
+            let now = crate::now();
+            let reset = goal.state == State::Paused && goal.until.is_some_and(|at| at <= now);
             if model && !reset {
                 return Err(Failure::invalid(match goal.until {
                     Some(_) if goal.state == State::Paused => {
@@ -737,8 +752,21 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             if goal.state == State::Met {
                 return Err(Failure::invalid("this goal was met; start a new one"));
             }
+            if goal.deadline.is_some_and(|at| at <= now) {
+                return Err(Failure::invalid(
+                    "the goal's deadline passed; start a new one",
+                ));
+            }
+            if model
+                && (goal.turns >= goal.max_turns
+                    || goal.max_tokens.is_some_and(|n| goal.tokens >= n))
+            {
+                return Err(Failure::invalid(
+                    "the goal has no remaining turn or token budget",
+                ));
+            }
             if goal.state == State::Stopped {
-                // Another budget, as for a new goal; a deadline that passed stays.
+                // Only the user can grant another budget.
                 (goal.turns, goal.tokens, goal.idle, goal.same) = (0, 0, 0, 0);
             }
             (goal.state, goal.reason, goal.until) = (State::Active, None, None);
@@ -785,8 +813,13 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             if get(manager, &to)?.is_some() {
                 return Err(Failure::invalid(format!("session {to} has a goal already")));
             }
-            put(manager, &to, Some(&goal))?;
-            put(manager, session, None)?;
+            // Both paths share the goals lock and directory. Never publish a
+            // second owner before retiring the first. Materialize an old file's
+            // session-derived ID before moving it out of that session.
+            if goal.id.starts_with("legacy-") {
+                put(manager, session, Some(&goal))?;
+            }
+            std::fs::rename(goal_file(manager, session), goal_file(manager, &to))?;
             return Ok((Some(goal), next));
         }
         Op::Update {

@@ -156,15 +156,27 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	function arm(): void {
 		clearTimeout(timer);
 		timer = undefined;
-		const at = goal?.state === "paused" ? goal.until : null;
-		if (!at || !context) return;
-		timer = setTimeout(() => void wake().catch((error: Error) => context?.ui.notify(`goal: ${error.message}`, "warning")), Math.max(0, at * 1000 - Date.now()));
+		const paused = goal;
+		if (paused?.state !== "paused" || !paused.until || !context) return;
+		const owner = session();
+		timer = setTimeout(() => {
+			if (session() !== owner || goal?.id !== paused.id || goal?.turns !== paused.turns || goal?.until !== paused.until) return;
+			void wake(paused).catch((error: Error) => {
+				if (session() === owner) context?.ui.notify(`goal: ${error.message}`, "warning");
+			});
+		}, Math.max(0, paused.until * 1000 - Date.now()));
 		timer.unref();
 	}
-	async function wake(): Promise<void> {
-		if (goal?.state !== "paused" || !goal.until) return;
-		const { goal: g } = await update({ op: "resume" });
-		if (g && context?.isIdle() && !context.hasPendingMessages()) say(`goal: its plan has reset; ${toward(g)}`, true);
+	// Timers and model requests have the same authority. Only an explicit
+	// Hub action may grant a stopped goal a fresh budget.
+	function resumeAfterReset(paused: Goal) {
+		if (!paused.id) throw new Error("Cannot identify the paused goal. Reload OMS and check the Agent Hub.");
+		return update({ op: "resume", model: true, goal_id: paused.id, turn: paused.turns });
+	}
+	async function wake(paused: Goal): Promise<void> {
+		if (goal?.state !== "paused") return;
+		const { goal: g } = await resumeAfterReset(paused);
+		if (g?.state === "active" && context?.isIdle() && !context.hasPendingMessages()) say(`goal: its plan has reset; ${toward(g)}`, true);
 	}
 
 	async function pause(reason: string, limit = false): Promise<Goal | null> {
@@ -364,7 +376,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			} else if (action === "update") {
 				if (goal?.state !== "paused" && !words) throw new Error("Give note: the progress.");
 				if (goal?.state === "paused") {
-					await update({ op: "resume", model: true });
+					await resumeAfterReset(goal);
 					arm();
 				}
 				if (words) {
