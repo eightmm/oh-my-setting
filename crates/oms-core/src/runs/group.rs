@@ -13,6 +13,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -129,6 +130,14 @@ pub struct Group {
     /// The calling model, whose vendor an answer may share.
     pub main_provider: Option<String>,
     pub owner: Option<ProcessId>,
+}
+
+impl Group {
+    /// Older groups have no driver lock. Match the owner by PID and start time.
+    pub(crate) fn owner_live(&self) -> bool {
+        self.status == GroupStatus::Running
+            && self.owner.as_ref().is_some_and(crate::process::is_alive)
+    }
 }
 
 /// One answer as the comparison sees it.
@@ -430,6 +439,14 @@ impl Manager {
         crate::store::write_atomic(&file, &text)
     }
 
+    /// A driver holds this until its last save attempt. The file persists so
+    /// a reader can distinguish a departed driver from one in another live core.
+    fn group_driver(&self, id: &str) -> Result<File> {
+        self.store
+            .lock(&format!("groups/{id}/driver.lock"))?
+            .ok_or_else(|| Failure::invalid(format!("group {id} already has a driver")))
+    }
+
     fn load_group(&self, id: &str) -> Result<Group> {
         let text = std::fs::read(self.store.group_file(id)?)?;
         serde_json::from_slice(&text)
@@ -525,6 +542,7 @@ impl Manager {
             &req,
             accounts.iter().enumerate().map(part).collect(),
         )?;
+        let driver = self.group_driver(&group.id)?;
         self.save_group(&group)?;
         for (at, account) in accounts.iter().enumerate() {
             let mut one = req.clone();
@@ -550,7 +568,10 @@ impl Manager {
         let (me, id) = (self.clone(), group.id.clone());
         let (stop, stopped) = watch::channel(false);
         lock(&self.groups).insert(id.clone(), stop);
-        tokio::spawn(async move { me.answers(group, stopped).await });
+        tokio::spawn(async move {
+            let _driver = driver;
+            me.answers(group, stopped).await;
+        });
         self.group(&id).await
     }
 
@@ -576,12 +597,28 @@ impl Manager {
             GroupStatus::Done
         };
         group.finished_at = Some(crate::now());
-        if let Err(e) = self.save_group(&group) {
-            eprintln!("oms-v2: cannot save group {}: {e}", group.id);
+        // Retry only persistence, never the work that produced this record.
+        let mut saved = false;
+        for delay in [0, 1000, 2000, 4000] {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            match self.save_group(&group) {
+                Ok(()) => {
+                    saved = true;
+                    break;
+                }
+                Err(e) => eprintln!("oms-v2: cannot save group {}: {e}", group.id),
+            }
         }
         lock(&self.groups).remove(&group.id);
+        if !saved {
+            return;
+        }
         self.store.prune_groups(self.cfg.limits.keep_runs);
-        if let (Some(tx), Ok(report)) = (&self.notices, self.group(&group.id).await) {
+        if let (Some(tx), Ok(report)) = (&self.notices, self.group(&group.id).await)
+            && report.group.status != GroupStatus::Running
+        {
             let _ = tx
                 .send(Notice::GroupFinished {
                     report: Box::new(report),
@@ -697,11 +734,15 @@ impl Manager {
                 }
             }
         }
+        let driver = self.group_driver(&group.id)?;
         self.save_group(&group)?;
         let (me, id) = (self.clone(), group.id.clone());
         let (stop, stopped) = watch::channel(false);
         lock(&self.groups).insert(id.clone(), stop);
-        tokio::spawn(async move { me.drive_batch(group, req, order, stopped).await });
+        tokio::spawn(async move {
+            let _driver = driver;
+            me.drive_batch(group, req, order, stopped).await;
+        });
         self.group(&id).await
     }
 
@@ -805,6 +846,22 @@ impl Manager {
         self.end_group(group, cancelled).await;
     }
 
+    /// A prerequisite and a final patch must pass the same admission check.
+    /// A missing record is not a successful part with no changes.
+    fn stack_input(&self, group: &Group, part: &Part) -> std::result::Result<RunRecord, String> {
+        if !part.outside.is_empty() {
+            return Err("changed files outside its scope".into());
+        }
+        let id = part.runs.last().ok_or("it has no run")?;
+        let run = self
+            .get(id)
+            .map_err(|e| format!("its run cannot be read: {}", e.message))?;
+        if group.check_required && !run.verified.as_ref().is_some_and(|v| v.passed) {
+            return Err("its check failed or did not run".into());
+        }
+        Ok(run)
+    }
+
     async fn start_part(
         self: &Arc<Self>,
         group: &mut Group,
@@ -837,11 +894,18 @@ impl Manager {
         }
         if !needed.is_empty() {
             // Its copy starts from the changes of the parts it builds on.
-            let patches: Vec<PathBuf> = needed
-                .iter()
-                .filter_map(|b| group.parts[*b].runs.last())
-                .filter_map(|id| self.get(id).ok()?.patch.map(PathBuf::from))
-                .collect();
+            let mut patches = Vec::new();
+            for &b in &needed {
+                match self.stack_input(group, &group.parts[b]) {
+                    Ok(run) => patches.extend(run.patch.map(PathBuf::from)),
+                    Err(why) => {
+                        let text = format!("part {}: {why}", b + 1);
+                        group.parts[at].state = PartState::Blocked;
+                        group.parts[at].error = Some(Failure::invalid(text));
+                        return;
+                    }
+                }
+            }
             let refs: Vec<&Path> = patches.iter().map(PathBuf::as_path).collect();
             let dir = self.store.group_dir(&group.id);
             let out = dir.join(format!("start-{}.patch", part.label));
@@ -921,18 +985,9 @@ impl Manager {
                 Some(format!("{:?}", part.state).to_lowercase())
             } else if let Some(b) = left.iter().find(|b| needs(&group.parts, at, **b)) {
                 Some(format!("builds on part {}", group.parts[*b].label))
-            } else if !part.outside.is_empty() {
-                // The files are in `outside`; the reason stays short for labels.
-                Some("changed files outside its scope".into())
             } else {
-                match part.runs.last().map(|id| self.get(id)) {
-                    Some(Ok(run))
-                        if group.check_required
-                            && !run.verified.as_ref().is_some_and(|v| v.passed) =>
-                    {
-                        Some("its check failed or did not run".into())
-                    }
-                    Some(Ok(run)) => {
+                match self.stack_input(group, part) {
+                    Ok(run) => {
                         match run.patch {
                             Some(patch) => {
                                 taken.push((at, PathBuf::from(patch), paths(&run.changed_files)))
@@ -941,8 +996,7 @@ impl Manager {
                         }
                         None
                     }
-                    Some(Err(e)) => Some(format!("its run cannot be read: {}", e.message)),
-                    None => Some("it has no run".into()),
+                    Err(why) => Some(why),
                 }
             };
             if let Some(why) = why {
@@ -1095,10 +1149,7 @@ impl Manager {
     pub async fn group(&self, id: &str) -> Result<Report> {
         let mut group = self.load_group(id)?;
         let driven = lock(&self.groups).contains_key(id);
-        if group.status == GroupStatus::Running
-            && !driven
-            && !group.owner.as_ref().is_some_and(crate::process::is_alive)
-        {
+        if group.status == GroupStatus::Running && !driven && !group.owner_live() {
             // Its runs were settled on their own; what finished still counts.
             settle(&mut group.parts, |id| self.get(id).ok());
             if group.kind == GroupKind::Batch {
@@ -1143,11 +1194,31 @@ impl Manager {
     /// Waits until the group has ended.
     pub async fn wait_group(&self, id: &str) -> Result<Report> {
         loop {
+            // Subscribe before reading: end_group drops the sole sender
+            // after its save attempts. A wake is not proof of completion.
+            let local = lock(&self.groups).get(id).map(watch::Sender::subscribe);
             let report = self.group(id).await?;
             if report.group.status != GroupStatus::Running {
                 return Ok(report);
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            // Older records have no driver lock and retain PID-based waiting.
+            if self.store.group_driven(id)? == Some(false) {
+                // A successful final save may have raced the earlier read.
+                let report = self.group(id).await?;
+                if report.group.status != GroupStatus::Running {
+                    return Ok(report);
+                }
+                return Err(Failure::new(
+                    FailureKind::Unknown,
+                    format!("group {id}: driver ended without saving its final record"),
+                ));
+            }
+            let interval = Duration::from_millis(250);
+            if let Some(mut stop) = local {
+                let _ = tokio::time::timeout(interval, stop.changed()).await;
+            } else {
+                tokio::time::sleep(interval).await;
+            }
         }
     }
 

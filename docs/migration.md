@@ -1,14 +1,35 @@
 # From V1 to V2
 
-New clones use `v2` by default. Existing checkouts stay on their current branch.
-Follow the [quick start](../README.md#quick-start) to install V2 alongside V1.
-V2 does not import or overwrite V1 settings or run history.
+New clones use `main`, which now contains V2 only. The former `main` tip
+is preserved at `archive/oms-v1-before-v2`. A fast-forward of an old V1
+`main` checkout replaces the tracked V1 sources, not the installed command.
+Preserve local work first or use a fresh clone. If you already have a clean
+V2 checkout on `v2`, fetch `origin` and switch to `main` before updating.
+Follow the [quick start](../README.md#quick-start) to install V2. V2 does not
+import or overwrite V1 settings or run history.
 
 When updating V2, an active goal can keep its notes and limits, but an older
 check without a workspace snapshot tied to that goal cannot prove completion.
 Ask Pi to run those checks again. If an older CI goal has no starting commit,
 OMS pauses it instead of spending turns on an unverifiable result. Set a new
 CI goal before the next change. A goal that already ended stays in its history.
+
+After an upgrade, let running work finish and reload Pi in each open session.
+Older extensions can treat a stale quota timer like a manual resume. New timers
+identify the goal and turn; a core that cannot check them refuses the request.
+Check the goal in the Agent Hub before resuming. No state conversion is needed.
+
+Update the Pi adapter and core together. Automatic checks now send `goal_check`
+with `job.start`; older cores reject that field rather than running the check
+without its turn guard. A changed or previously redacted shell prefix cannot
+start an automatic check. Review your settings before approving a new goal.
+If a goal shows a reserved check with a missing result, inspect its run ID
+and workspace first. A missing record does not mean it is safe to run again.
+For an immediate one-shot, older cores reject `in_minutes: 0`. Agent and
+recurring schedules now require a fresh preview from the same client before
+creation. Already saved schedules keep their IDs and approval. If a reply was
+lost, inspect **Schedules** before requesting a new run. Never reuse a preview
+across an upgrade.
 
 You can still inspect an older checked batch. If its record lacks the original
 HEAD or the commit that passed integration checks, the updated core won't apply
@@ -22,7 +43,7 @@ rules; let their work finish and reload Pi before relying on session isolation.
 
 | | V1 | V2 |
 |---|---|---|
-| Branch | `main` (legacy) | `v2` (default) |
+| Source | `archive/oms-v1-before-v2` (tag) | `main` (default branch) |
 | Command | `oms` | `oms-v2` |
 | Settings | V1 paths | `~/.config/oms-v2/` |
 | Run records | `.oms/` in each project | `~/.local/state/oms-v2/` |

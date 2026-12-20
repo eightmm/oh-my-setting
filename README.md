@@ -5,9 +5,9 @@ while you work. OMS runs Codex, Claude Code, Antigravity, Kiro and Pi through
 their own CLIs and logins. You can also use OMS directly from the terminal.
 Write workers edit disposable copies and return patches for you to review.
 
-**`v2` is the default branch. The command is `oms-v2`.** V1 remains on
-[`main`](https://github.com/eightmm/oh-my-setting/tree/main) as `oms`.
-You can [keep both installed](docs/migration.md) with separate settings and run history.
+**`main` now contains OMS V2. The command is `oms-v2`.** The former V1
+source is archived at [`archive/oms-v1-before-v2`](https://github.com/eightmm/oh-my-setting/tree/archive/oms-v1-before-v2).
+See [migration](docs/migration.md) before updating an older checkout.
 
 ## Quick start
 
@@ -28,14 +28,14 @@ In the project you want to work on, run `oms-v2` to open Pi and ask
 “Have another agent review my changes.” For a CLI-only preview that calls no
 model, run `oms-v2 run --dry-run --action review "Review my changes"`.
 
-**Already using V1?** Changing the default branch does not switch an existing
-checkout. To keep it untouched, clone into a new directory with
+**Already using V1?** Pulling `main` into a V1 checkout replaces its tracked
+sources with V2. To keep the old checkout untouched, clone into a new directory with
 `git clone https://github.com/eightmm/oh-my-setting.git oh-my-setting-v2`,
 then run `scripts/install.sh --pi` from `oh-my-setting-v2`.
 
 ### Update or uninstall
 
-From a clean checkout on `v2`, run `git pull --ff-only` and then `scripts/install.sh`.
+From a clean V2 checkout on `main`, run `git pull --ff-only` and then `scripts/install.sh`.
 This updates the CLI and Pi extension without registering it again. Once running
 agents finish, use `/reload` in an open Pi session. `scripts/install.sh --uninstall`
 removes V2 but keeps your settings, run records and V1 installation.
@@ -100,6 +100,10 @@ Ask in plain words; the agent finds and uses the right tool itself:
 
 - "Have another model verify that patch": OMS checks the worker's changes in a separate
   copy and excludes the original account and model combination from verification.
+- "Start this review now and keep it running after I close Pi": confirm a
+  one-time agent. Find its run ID in **Schedules**, stop it in **Agents**, or
+  reopen the same session in the same directory for its result. This does not
+  keep the whole conversation running or guarantee survival across a reboot.
 - "Remind me when CI finishes" or "Check CI every morning": Pi asks for approval
   before [scheduling](docs/architecture.md#schedules) recurring reminders or agent work.
 - "How is everything going?": repository, checks and pull request, agents, limits and context use.
@@ -170,7 +174,7 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 
 ## On the command line
 
-These review examples use this repository's `origin/v2`. In other projects,
+These review examples use this repository's `origin/main`. In other projects,
 substitute the branch your change targets.
 
 ```bash
@@ -178,8 +182,8 @@ oms-v2 status                                       # providers, remaining limit
 oms-v2 models --all                                 # include older models and variants
 oms-v2 run "Is this locking scheme sound?"          # ask
 oms-v2 run --action review "Check the retry logic"  # gets the uncommitted diff
-oms-v2 run --action review --base origin/v2 "Ready to merge?"
-oms-v2 run --action review --base origin/v2...FETCH_HEAD "Review the fetched PR"
+oms-v2 run --action review --base origin/main "Ready to merge?"
+oms-v2 run --action review --base origin/main...FETCH_HEAD "Review the fetched PR"
 oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
 oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # in the OMS sandbox
 oms-v2 run --dry-run --action review x              # who would run, and why

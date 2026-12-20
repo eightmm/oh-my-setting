@@ -75,6 +75,12 @@ hold the same for other clients: of `oms_agents` the `id`, `state`, `next_action
 (`state`, or the `about` read). Long output stays behind an offset: `result`
 pages a report by 24,000 characters and a transcript by the core's byte offsets.
 
+A worker gets the assigned question, not the main conversation. Asks and
+reviews request findings by location so independent answers can be compared.
+A delegate instead reports results, checks and limits; a verifier tests the
+claim, including relevant boundary cases, without repairing it. Neither a
+worker's conclusion nor a quoted check is verification evidence by itself.
+
 `node tests/context.ts` in `extensions/pi` measures what OMS adds to each request
 ([numbers](evaluation.md#what-each-request-carries)); a test fails if the text of these
 tools and their rules grows.
@@ -255,6 +261,16 @@ discarded, and the end in the log or its absence.
 One call of `oms_team` can start several runs that belong together; the core drives them and keeps
 the group in `state/groups/<id>/` (ids begin with `g`, the last `keep_runs` are kept).
 Each member is an ordinary run with `group` set, routed and billed as any other.
+The driver holds `driver.lock` from before publication through the last save.
+While it holds the lock, pruning leaves both the group and its finished members
+alone: a later part may still need their patches. They become eligible for
+normal cleanup after the driver releases the lock.
+If the final write fails, only the write is retried (after 1, 2 and 4 seconds),
+never the workers or their checks. No completion notice goes out on permanent
+failure. A waiter in this or another core rechecks the record after the lock is
+released and reports an unknown result if it still says running in a live core.
+Inspect the individual runs before repeating anything. Older groups without a
+driver lock keep their process-based checks.
 
 **Independent answers** (`independent` with 2 to 5 `accounts`, `review` for a review)
 ask each named account the same question alone. Each is a named-provider run: an
@@ -276,8 +292,9 @@ the others to end and be told; only cancelling the group ends it `cancelled`.
 **A batch** (`batch` with `parts: [{task, scope, after}]`, 2 to 12 of them) writes
 the parts in parallel. The files are taken once, as for a write run, and every
 part's copy starts from them; a part with `after` (numbers of other parts) starts
-once those have succeeded, from their patches put on those files, and is `blocked`
-if one did not succeed or their patches do not fit. Ready parts are all started:
+once those have succeeded, from their patches put on those files. A dependent
+part is `blocked` before dispatch if a prerequisite failed, went outside its scope,
+lacks a passing required check, or cannot be stacked. Independent parts may still run:
 how many work at once is decided by the same places, per-login limits and routing as
 any run, not by a fixed count. `scope` paths (from the caller's directory, inside
 the repository) go into the part's prompt; files changed outside them are named and
@@ -395,8 +412,10 @@ so it stays right when the middle is dropped.
 
 `output.digest` leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
-rows, errors, warnings, non-finite numbers and JSON data stay. It decides by fixed
-patterns, keeps everything else word for word and leaves diffs alone. Long
+rows, recognized errors, warnings and non-finite numbers take precedence over
+routine prefixes, including diagnostics overwritten by a progress bar. Unrecognized
+lines and JSON records stay verbatim. This is a fixed set of patterns, not a
+complete log parser. Diffs are left alone. Long
 foreground output goes through it before it first enters the context, so no
 prompt cache is lost, and the result names the file with the whole.
 
@@ -410,7 +429,20 @@ Changes in provider plan readings are separate: those include work outside OMS.
 The local `usage/` ledger outlives pruned runs. It keeps counts, times and identifiers,
 not prompts, patches or answers. Each log rotates at 2 MiB with one previous file kept,
 so a report covers only the rows still available. `oms-v2 status --usage` reads those
-files without starting a provider.
+files without starting a provider. Use `--by route --days 28` to separate
+logins offering the same model. Each key is `login/full-model-id`, ending in
+`/` if the model was not recorded. Unlike a routing preview, this groups all
+worker actions and measures execution time from start, excluding queue time.
+A successful exit is not a review verdict or an adopted patch.
+
+`usage.summary` reports `cached_tokens` **within** input, not in addition to
+it. Codex includes reads in input; Claude reports reads and creation separately,
+AGY separates reads, and Pi separates reads and writes. OMS normalizes those
+counts on ingestion. Kiro credit reports carry no token evidence. Only positive
+read counts no larger than input enter the ledger. A group without such a
+reading has `null`, not a measured zero. Older rows still contribute their
+original totals, so the reported cache subset may be incomplete. A run may span
+several attempts: do not interpret these figures as a per-login bill.
 
 `oms_status` with `about: "recap"` tells where the work stands, to pick it up after `/resume`,
 a handoff, another model or a compaction. It is made of what is already kept and asks no
@@ -421,7 +453,14 @@ for the commit, this session's running, failed and finished agents and jobs (a f
 patches and paid approvals that wait for the user, and the last record of each benchmark.
 The full recap is on demand. After a successful Pi compaction, a local checkpoint
 of up to 4,000 UTF-8 bytes can accompany the projected summary: goal, stop rule,
-progress, criteria still open, workspace and up to ten live runs of this branch.
+progress, open criteria and up to three checked criteria with run IDs, workspace,
+and up to ten live runs of this branch (including Slurm IDs where known). It
+also names up to five pending patches. Only results on this branch nominate
+patches; the core must still list each in this session without a verdict.
+When descriptions would fill the checkpoint, OMS shortens progress, the last
+check and criterion labels before clipping the end. Pending decisions and live
+run IDs come before the workspace description. Use the full recap for omissions.
+A verification by-product is not an adoptable patch. No patch text is copied.
 It does not call a model or GitHub, start a turn, or change the saved summary.
 A failed compaction leaves the previous note alone. Changing branches or closing
 the session drops even a note still being prepared. It is a snapshot, not proof.
@@ -483,9 +522,10 @@ code, summary and log, and the environment: the system and the versions of the k
 programs the command names, asked in its directory with its environment before it ran.
 The commit, tree, machine and environment are recorded only for a job with
 `record_workspace`. Its `state` is `passed`, `failed`, `blocked` (it could not start) or
-`inconclusive` (timed out, cancelled, or the files changed while it ran), and `stale` when
-the files now differ from those it ran on, or nobody recorded them: an earlier result is
-never shown as one of the current files.
+`inconclusive` (timed out, cancelled, missing a complete observation, or inputs changed
+while it ran), and `stale` when inputs changed afterwards or no starting snapshot was
+recorded. Inputs include the checked-out commit and staging area, not just working-tree
+bytes: a command can test the index or compare against HEAD without editing a file.
 
 A failed or blocked result also carries a likely `cause`, with the `evidence` it was read
 from, so the model does not edit code for a failure the code did not cause; a stale or
@@ -676,6 +716,22 @@ check (a command, or CI) or criteria, one of which it needs, when to give up, th
 limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
 `agent.run` enforces for the session), the last 10 check results and the model's
 progress.
+
+For an active goal with a worker limit, every newly admitted agent reserves a
+place keyed by goal ID. Separate cores use the same file locks, including during
+queueing and retry. A handoff does not give the goal new places. As for global
+slots, the shared bank has at most 64 places. Release follows the end of the
+worker, not the delivery of its result. Local counting also includes agents
+already running when the goal was set. This is not retroactive across cores:
+workers started before the goal, or by an older binary, hold no reservation.
+
+Two Pi clients can share a session. Pi binds progress, criterion updates, stop,
+resume and cleanup to the goal ID it saw. Under the goals lock the core rejects
+stale requests, including cleanup of a stopped goal after a peer restarted it
+with a fresh budget. The Hub's cleanup of an unreadable goal is refused if it
+has become readable. Older callers that omit these guards do not gain this
+protection; after upgrading, reload the extension and use the matching core.
+
 A criterion is `{text, command, worker}`, the last two optional. For example,
 “wait for this worker and check the integrated fix” names the existing worker's
 run ID **and** a command. The worker must belong to this session and directory,
@@ -700,9 +756,12 @@ a separate check, that check **and** every criterion with a command must pass;
 prose items are notes. Use a command that checks the integrated files for a required
 patch, not a worker's exit code or a reviewer's claim.
 
-The core binds a matching job to the active goal at launch. It compares HEAD,
-the staging area and the working tree (including untracked inputs) before and
-after the command and again at completion. Ignored build products do not count.
+The core binds a matching job to the active goal at launch. It compares the
+commit, branch fingerprint (including detached HEAD), staging area and working
+tree (including untracked inputs) before and after the command and again at
+completion. A check may depend on the branch even when the commit is unchanged.
+Older Git snapshots without that fingerprint need a fresh check. Ignored build
+products do not count.
 An edit during the check, an incomplete snapshot or a dirty submodule makes proof
 `inconclusive`; an edit afterwards makes it `stale`. An unsuccessful run is
 `failed`, and a claim or an older run without the binding is `unverified`.
@@ -718,10 +777,29 @@ unborn branch can qualify; an unreadable baseline refuses the goal. A temporary
 failure to observe the workspace blocks completion without erasing an accepted
 tick's run. The next settle can recheck it; a known mismatch needs a fresh tick.
 
-A check run behind another shell prefix than the goal was set
-with (a changed setting, a `/reload`) could never meet it, so the goal pauses for the
-user with that reason, and no turn is spent. The
-extension's own reading only words its message. Only an active goal takes ticks and
+The approval dialog includes the shell prefix of an automatic check. Pi sends
+`goal_check: {id, turn}` with the actual command to `job.start`. Before launch
+the core checks the active goal, session, directory, exact command including
+prefix, turn and remaining budget. It reserves `check_run` under the goals lock
+before spawning, then checks again after preparing the workspace and sandbox.
+A competing client cannot take over a live check. A retry after completion
+returns the same receipt, not a second execution. Pi pauses for inspection if
+it gets an already finished receipt instead of starting its own check, or if
+another turn or a session change interrupts the check. A new automatic check's
+workspace observation records its reserved turn: a later turn cannot claim
+that result, even with identical files and a legacy settlement. If the reserved
+record is lost or belongs to another session, recovery pauses: inspect the
+workspace and end the goal rather than assuming it never ran. A handoff leaves
+an unsettled check with its original owner. An unrelated settlement cannot
+advance a reserved turn. Ordinary background jobs have no such reservation and
+may be deliberately repeated.
+
+When Pi detects a changed shell prefix, it pauses the matching goal and turn.
+Pausing during a check retires that turn; resuming waits for the old job to
+end, without counting its cancellation as a failed test. Resuming a **stopped**
+goal grants a new budget with a new ID: late results for the previous turn
+zero cannot finish it. Check evidence from that budget needs fresh runs.
+The extension's own reading only words its message. Only an active goal takes ticks and
 progress. These rules
 stop an overeager model, not a hostile one that can write to the state folder. A goal
 file that cannot be read is an error, not no goal: `set` and the model's clear refuse
@@ -729,7 +807,10 @@ over it, the session says so at its start and in the Agent Hub, where `e e` clea
 Goal files left
 untouched for 30 days are removed when a goal is set. Changes to goals are made one at
 a time across cores, so a pause in the Agent Hub is not lost to a turn's settling,
-and a handoff does not move a goal over one the new session has. Pi identifies the
+and a handoff does not move a goal over one the new session has. The transfer
+renames the same file under the lock: there is no second active copy to recover
+if the process dies between saving and removing a file. Legacy session-derived
+IDs are stored before this rename. Pi identifies the
 goal and turn being settled: the second of two clients settling it gets no continuation.
 
 `oms_goal` is on demand: `tool_search` finds it by "persistent" ("goal" would load
@@ -743,9 +824,11 @@ check command as a background command of OMS, which nobody is told of, for at mo
 `limits.timeout_secs` (30 minutes unless set) and never past the goal's time, so a check
 that hangs cannot outlast its deadline, or reads
 `github.status` for CI (a pending check waits on a timer, not a turn, until the
-deadline). A result that arrives after another turn began is dropped, a turn is
-settled once even when it is asked for twice, and pausing, clearing, stopping or
-leaving the session cancels a check command that runs. The core then applies the
+deadline). A callback that arrives after another turn began cannot start a
+continuation. On a retry, the reserved result is checked against the current
+workspace. Each turn settles once. Pausing, clearing or stopping the goal asks
+the core to cancel its live check, even on another client. Leaving Pi cancels
+its local check. This is not a detached execution service for shell commands. The core then applies the
 rules in `goal.rs`: count the turn and its tokens; met; 3 continuations in a row
 without a tool call; the same failed check (its result and the end of its output,
 numbers aside, kept only as a digest) 6 times in a row; the turn, token or time limit. The extension goes on with a message
@@ -760,8 +843,12 @@ details", "payment required") that
 does not say when to try again ends the
 goal with that error, since waiting does not mend it. That turn counts, so a plan
 that never resets as said cannot wake the goal forever; Pi's own retry that worked
-does not pause it. A timer resumes it while the session is open; a session that starts
-after that time says so, and the model may resume it when the user asks. An ended
+does not pause it. While the session is open a reset timer may resume only its
+own goal and turn. It uses the model's restricted resume, not the user's Hub
+action. Under the goal lock the core checks that the pause is still due and there
+is time and budget left. An older core that rejects the binding is not retried
+with an unrestricted resume. A session that starts after that time says so, and
+the model may resume it when the user asks. An ended
 goal stays through the user's next request, so that the Agent Hub can still resume
 it, and is cleared when that turn ends.
 
@@ -1045,12 +1132,37 @@ and what: `remind`, words for its session, or `task` with an `agent` action (`as
 `oms_status` shows, a reading that may be old. Pi takes the session and directory from itself,
 never from the model. There is no slash command.
 
+For a **single agent that should start now and outlive Pi**, use `in_minutes: 0`
+with `task`, not a reminder or an ordinary background run. The dialog says explicitly
+that Pi can close. Its confirmation is bound to the requesting client, session,
+canonical directory and preview, for ten minutes. An older core rejects zero. Once
+saved, the schedule ID is the receipt. Retrying the same confirmation after a lost
+reply can retrieve it, not authorize a second fire. A missing receipt requires inspection,
+not automatic resubmission. `schedule.set` tries a detached tick immediately, without
+waiting for a timer; if spawning fails it returns a warning **with** the saved ID.
+A concurrent tick checks for new one-shots under the book lock before retiring.
+While it owns a live worker it checks once a second for a wake hint from another
+tick. This empty file authorizes nothing. Contention on the book lock yields to
+other tasks for up to one scheduling interval (30 seconds); the tick retries
+only lock acquisition, not a write, claim or provider start. A longer stall can
+leave work for a later tick.
+A saved receipt proves neither that the worker started nor that it succeeded.
+The Hub shows the fire and run ID even after the schedule is done firing; stop a
+running worker by its run ID in **Agents**. `until` limits when a fire may start,
+not how long its worker may run. This does not keep a goal loop alive, auto-apply
+patches, or promise survival across logout or reboot.
+
 What the core enforces:
 
 - Agent work and anything that repeats is stored only with `approved`, which Pi sets only after
   the user's yes in a dialog showing the work, its account and model, when, and the end, as a
   `dry_run` returned them, and with the `digest` that `dry_run` gave: a yes counts for what it
-  was shown only. Pi also asks before a one-time reminder that a turn not started by the
+  was shown only. Each preview of agent or recurring work is specific to one client,
+  session and canonical directory and expires after ten minutes. One confirmation
+  creates at most one schedule. A retry, even after reconnecting, can retrieve the
+  saved schedule, not restart a paused one or authorize another copy. After a failed
+  save inspect the book before asking for a new confirmation. Pi also asks before
+  a one-time reminder that a turn not started by the
   user's own message sets (one a reminder, a result or a job's end started), so reminders
   cannot chain. Without a dialog (print mode, a client without one) only a one-time reminder
   of the user's turn is stored. Resuming such a schedule asks again; the Hub's key is the
@@ -1076,7 +1188,15 @@ What the core enforces:
 All schedules are in `schedules/book.json`, rewritten whole under a lock. A look claims each due
 time under that lock and moves the schedule's next time on in the same write, so every due
 time fires once, whoever looks. A look that comes late fires once and says how late; it never
-replays what was missed. While the preceding run is starting, running or awaiting
+replays what was missed. A claimed agent fire is `starting`, not evidence of dispatch.
+While the tick probes eligibility, even a one-shot can still be cancelled by schedule ID.
+The tick rechecks the claim under the book lock and saves the run ID **before** releasing
+new model work. A lost claim, cancellation or failed write withholds that release. If the
+tick dies between saving and release, consult the run record; never replay the fire. Once
+linked, stop the worker by run ID. If a second schedule would share an identical live
+request in that session, its fire is refused without linking the other schedule's run.
+Ordinary duplicate `agent.run` calls can still share a result.
+While the preceding run is starting, running or awaiting
 recovery after losing its owner, the next one is skipped and recorded; skips in a
 row are one entry with a count. Each schedule
 keeps its last 50 fires, protecting live runs and the pending list (up to 20 due times
@@ -1091,10 +1211,13 @@ Who looks:
   transient systemd user timer, `oms-v2-schedule-<hash of the state directory>`, with
   `--collect`, which runs the tick 30 seconds after the last one ended. Nothing is installed:
   systemd forgets it at a reboot, and at logout unless the user lingers; the next core arms it
-  again, and what fell due meanwhile fires once, late. Its environment is the base every
-  worker gets (`billing::unit_env`): no `pass_env`, login, metered key or `BASH_ENV`. The tick
-  runs one at a time, stays while the runs it started go on, looking again meanwhile, and
-  stops the timer once no agent work is scheduled. With nothing due it ends before it reads a
+  again, and what fell due meanwhile fires once, late. OMS passes `systemd-run` the worker
+  base (`billing::unit_env`) without proxy settings, which can carry credentials. It passes
+  no `pass_env`, login, metered key or `BASH_ENV`. This does not change the user manager's
+  own environment or the proxy settings for direct handovers. One tick owns dispatch.
+  It keeps waiting through a wake-up even if a worker's terminal status is already
+  visible: the event log can still be retrying a write. After its workers finish it
+  checks the book again and stops the timer once no agent work is scheduled. With nothing due it ends before it reads a
   config, a login or GitHub; it stops the timer under the book's lock. Whether the timer runs
   is asked of `systemctl --user is-active` each time, and an open Pi's core arms it again
   while agent work is scheduled, after a logout, a stop by hand or a tick that stopped it as
@@ -1192,7 +1315,7 @@ type `/reload` once they have finished.
 | `agent.independent` | `request` (as `agent.run`, without `model`), `accounts` | `group`, its `runs`, `comparison` once it has ended; returns at once |
 | `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after` | as `agent.independent` |
 | `agent.group` | `id`, `wait`, `cancel` | as `agent.independent` |
-| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
+| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, optional `goal_check` (`id`, `turn`) for an automatic check, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
@@ -1205,14 +1328,14 @@ type `/reload` once they have finished.
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
-| `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `action`) | `summary` of ended agent runs and plan readings, and `text` for a reader |
+| `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `route`, `action`) | `summary` of ended agent runs and plan readings, and `text` for a reader |
 | `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear` with `model` and `asked` when the user began the turn, `move`, `settle` with the check's `run`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
 | `memory.recall` | `cwd`, `query` (only the notes it matches) or `prefer` (those it matches first, then the rest; an older core ignores it), `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, `assessments` by returned ID (absent on older cores), and a `text` line for each that fits |
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (inherits scope, kind and key when omitted); optional `related_run` with `session` | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
 | `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `kind`, `scope`, `declared`, `sources`, `last_seconds` and its `last` result; what was `skipped` and why; `text` for the model |
-| `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`) | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries |
+| `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`) | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries; optional `note` if saved but launch failed |
 | `schedule.list` | `session`, `cwd` (from then on the core tells that session of fires), `all`; or `id` | `schedules` that have not ended or have news, with their last 5 fires, or the one named with all; the `timer` |
 | `shutdown` | | cancels what runs, then exits |
 

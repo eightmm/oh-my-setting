@@ -732,6 +732,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn malformed_usage_reports_preserve_valid_counts() {
+        for (kind, row, cached) in [
+            (
+                Kind::Claude,
+                serde_json::json!({"type":"result","subtype":"success","usage":{
+                "input_tokens":u64::MAX,"cache_creation_input_tokens":1,"cache_read_input_tokens":2,"output_tokens":7}}),
+                2,
+            ),
+            (
+                Kind::Agy,
+                serde_json::json!({"event":"result","result":{"status":"SUCCESS","usage":{
+                "input_tokens":u64::MAX,"cache_read_tokens":2,"output_tokens":7}}}),
+                2,
+            ),
+            (
+                Kind::Pi,
+                serde_json::json!({"type":"message_end","message":{"role":"assistant","usage":{
+                "input":u64::MAX,"cacheWrite":1,"cacheRead":2,"output":7}}}),
+                2,
+            ),
+            (
+                Kind::Codex,
+                serde_json::json!({"type":"turn.completed","usage":{
+                "input_tokens":-1,"cached_input_tokens":2,"output_tokens":7}}),
+                0,
+            ),
+        ] {
+            let events = kind.events(&row);
+            let usage = events
+                .iter()
+                .find_map(|event| match event {
+                    Event::Usage(usage) => Some(usage),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{kind:?} usage missing"));
+            assert_eq!(
+                usage.input_tokens,
+                if kind == Kind::Codex { 0 } else { u64::MAX }
+            );
+            assert_eq!(usage.cached_tokens, cached);
+            assert_eq!(usage.output_tokens, 7);
+        }
+    }
+
+    #[test]
+    fn malformed_credit_reports_preserve_finite_nonnegative_values() {
+        let row = |values| serde_json::json!({"type":"metadata","data":{"meteringUsage":values}});
+        let invalid = serde_json::json!([
+            {"unit":"credit","value":-1.0},
+            {"unit":"credit","value":"bad"}
+        ]);
+        assert!(Kind::Kiro.events(&row(invalid)).is_empty());
+        let values = serde_json::json!([
+            {"unit":"credit","value":f64::MAX},
+            {"unit":"credit","value":f64::MAX},
+            {"unit":"credit","value":-1.0}
+        ]);
+        assert!(matches!(
+            Kind::Kiro.events(&row(values)).as_slice(),
+            [Event::Usage(usage)] if usage.credits == Some(f64::MAX)
+        ));
+    }
+
+    #[test]
     fn diagnostics_are_classified_and_kept() {
         for (text, kind) in [
             (

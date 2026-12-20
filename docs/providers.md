@@ -114,8 +114,14 @@ for the worker.
   bwrap the probe found.
 - Every worker, of any CLI, and every Git command of the core get a `PATH`
   without empty or relative folders, which would find a program in the copy.
+- A new `.pyc` or `.pyo` in `__pycache__` or beside its `.py` source is
+  treated as possible generated output, even after `git add`. OMS compares
+  with the worker's starting snapshot, not just the index. Existing files,
+  including untracked user inputs in that snapshot, remain eligible for edits.
+  Suspected additions that would enter the patch are kept separately, not
+  silently discarded, and prevent automatic inclusion in a combined batch.
 - What a write run leaves out of its patch (files Git ignores, refuses or
-  converts, and repositories) moves next to the patch, in the run's
+  converts, suspected bytecode and repositories) moves next to the patch, in the run's
   `left-out` folder, readable only by the user, and the copy is removed: a repository the worker made in
   it would apply its own settings, and run their programs, when the user ran
   `git` there. In that folder each `.git` becomes `.git.left-out`, as does the
@@ -436,6 +442,18 @@ model on your computers may take the run. `oms-v2 run
 without asking a model; the Hub's report shows it for a run. Small tasks need
 no worker at all; the tool text tells the main model so.
 
+A dry run also reports observed **cost**, not a recommendation. For each
+eligible choice it matches the final login, model, action and read/write mode
+in the last 28 days. It gives the sample size, unsuccessful count (including
+cancellations), median seconds from request to finish including queueing and
+fallbacks, and median input tokens where reported. Zero on old rows cannot be
+distinguished from missing usage, so only positive counts enter that median.
+Fewer than eight runs are flagged as a small sample. Different tasks, machine
+loads and cache policies can be mixed. These figures neither change the route
+nor predict quality or price. Add the main session's preparation, integration,
+rework and verification costs when deciding whether delegation is worthwhile.
+Actual worker starts do not scan the ledger again for this explanation.
+
 ### Models on your computers
 
 A model that Pi reaches on this computer or on one in `own_hosts` costs nothing and
@@ -471,8 +489,10 @@ the unnamed choice off.
 
 Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
 on loopback only, a worker about to start also checks `/metrics` without a key
-(200 ms limit). A nonempty vLLM waiting queue or KV cache at least 95% full
-sends an automatic choice to the next eligible route. A named server instead
+(200 ms limit). A nonempty vLLM waiting queue, a running request gauge at or
+above `[local] workers`, or KV cache at least 95% full sends an automatic
+choice to the next eligible route. Each gauge is checked separately, without
+adding OMS slots to requests that may already include those workers. A named server instead
 waits up to 30 seconds, less with a shorter request timeout, then reports the
 limit. Missing or unfamiliar metrics are unknown, not proof of free memory;
 the worker limit still applies. This does not reserve a GPU, stop other work,
@@ -486,7 +506,9 @@ agy's own `3p` allowance also covers its Claude models (Opus, Sonnet), with
 buckets apart from Gemini's. Automatic choice takes Gemini first; once Gemini's
 group is at 95% used or more and `3p` has room, agy's Claude model stands in
 (Opus for deep work, otherwise Sonnet, at the catalog's default effort), and the
-run's route says why. For reviews these count as Anthropic, so a Claude main
+run's route says why. A missing or expired reading for the other group is not
+spare capacity. A malformed bucket or remaining fraction outside [0, 1]
+cannot confirm a subscription. For reviews these count as Anthropic, so a Claude main
 model ranks them below another vendor. Argon and the orchestrators stay out of
 automatic choice. Naming a model still works as before.
 
@@ -530,6 +552,13 @@ snapshot. On open and refresh, the Hub and the separate tmux HUD pane ask up to 
 loopback endpoints for their model lists in parallel (one second, no key or
 inference). Online means the server listed that ID, not that a run succeeded.
 This check does not change routing's cache or contact other computers.
+
+Opening a model's details reads 28 days of local run history once per snapshot.
+Each login and full model ID has its own success count, median execution time
+(excluding queue time), verify results and patch decisions where available.
+Adoption includes partial acceptance. These counts describe past runs, not a
+quality rating or permission to use a model. No samples means unknown. With an
+older core that cannot group by route, details omit the history.
 
 `oms-v2 models`, account details and `oms_status about=models`
 show each account's models from the core's one view (`models` of

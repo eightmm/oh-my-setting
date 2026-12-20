@@ -28,7 +28,7 @@ use time::{
     Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset,
     format_description::{parse_borrowed, parse_owned},
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 const SCHEMA: u32 = 1;
 /// Schedules that have not ended, at most.
@@ -374,7 +374,7 @@ impl Schedule {
             Err(e) => self.end(State::Failed, e.message, now),
         }
     }
-    fn open(&self) -> bool {
+    pub(crate) fn open(&self) -> bool {
         self.history.iter().any(Fire::open)
     }
 }
@@ -411,7 +411,34 @@ pub fn load(store: &Store) -> Result<Vec<Schedule>> {
 
 /// Reads, changes and writes them while no other process does. It blocks.
 fn change<T>(store: &Store, work: impl FnOnce(&mut Vec<Schedule>) -> Result<T>) -> Result<T> {
-    let _turn = store.hold("schedules/lock", "holds the schedules")?;
+    let turn = store.hold("schedules/lock", "holds the schedules")?;
+    under_lock(store, turn, work)
+}
+
+/// A detached owner can be the only process left. Yield to other tasks during
+/// contention, for at most one scheduling interval. Only retry acquisition,
+/// never a claim, provider start or possibly committed write.
+async fn tick_lock(store: &Store) -> Result<fs::File> {
+    let mut delay = Duration::from_millis(20);
+    let acquire = async {
+        loop {
+            if let Some(guard) = store.lock("schedules/lock")? {
+                return Ok(guard);
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(500));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(PASS), acquire)
+        .await
+        .map_err(|_| Failure::new(FailureKind::Timeout, "another process holds the schedules"))?
+}
+
+fn under_lock<T>(
+    store: &Store,
+    _turn: fs::File,
+    work: impl FnOnce(&mut Vec<Schedule>) -> Result<T>,
+) -> Result<T> {
     let mut all = load(store)?;
     let before = all.clone();
     let done = work(&mut all)?;
@@ -469,9 +496,13 @@ pub struct Add {
 }
 
 /// What a yes is to: the request as sent (without what only marks it), the end it
-/// resolves to and the commit it follows.
-pub fn digest(request: &serde_json::Value, until: Option<i64>, commit: Option<&str>) -> String {
-    let text = serde_json::to_string(&(request, until, commit)).unwrap_or_default();
+/// resolves to, canonical directory and the commit it follows.
+pub fn digest(request: &serde_json::Value, plan: &Schedule) -> String {
+    let commit = match &plan.when {
+        When::Ci { commit, .. } => Some(commit),
+        _ => None,
+    };
+    let text = serde_json::to_string(&(request, plan.until, &plan.cwd, commit)).unwrap_or_default();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.bytes() {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
@@ -537,8 +568,14 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
         }
         When::At { at }
     } else if let Some(m) = add.in_minutes {
-        if !(1..=400 * 1440).contains(&m) {
-            return Err(Failure::invalid("in_minutes is 1 to 576000"));
+        if m > 400 * 1440
+            || m == 0
+                && (add.task.is_none()
+                    || add.session.as_deref().is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err(Failure::invalid(
+                "in_minutes is 1 to 576000, or 0 for an agent with a session",
+            ));
         }
         When::At {
             at: now + m as i64 * 60,
@@ -645,9 +682,14 @@ pub fn add(store: &Store, mut schedule: Schedule, approved: bool) -> Result<Sche
     }
     schedule.approved = approved;
     change(store, |all| {
+        if all.iter().any(|s| s.id == schedule.id) {
+            return Err(Failure::invalid(
+                "schedule ID already in use; check the saved schedule",
+            ));
+        }
         if all
             .iter()
-            .filter(|s| matches!(s.state, State::Active | State::Paused))
+            .filter(|s| matches!(s.state, State::Active | State::Paused) || s.open())
             .count()
             >= MOST
         {
@@ -710,7 +752,11 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
                 }
             }
             Op::Resume => return Err(wrong("resume")),
-            Op::Cancel if matches!(state, State::Active | State::Paused) => {
+            Op::Cancel
+                if matches!(state, State::Active | State::Paused)
+                    || (state == State::Done
+                        && s.history.iter().any(|f| f.outcome == Outcome::Starting)) =>
+            {
                 s.end(State::Cancelled, "cancelled", now);
                 // A run of it that has not begun, as one waiting for a reset, goes too.
                 for f in s.history.iter().filter(|f| f.outcome == Outcome::Started) {
@@ -957,20 +1003,37 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
 
 /// Records how starting a claimed fire went. A run that a used-up plan refuses
 /// waits for its reset by itself, as every queued run does; it is never paid instead.
-pub fn started(store: &Store, id: &str, due: i64, outcome: Result<RunRecord>) -> Result<()> {
-    change(store, |all| {
+fn started(
+    store: &Store,
+    book: fs::File,
+    id: &str,
+    due: i64,
+    outcome: Result<RunRecord>,
+) -> Result<bool> {
+    under_lock(store, book, |all| {
         let Some(s) = all.iter_mut().find(|s| s.id == id) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(at) = s
             .history
             .iter()
-            // One taken for lost while it started gets its run back.
-            .rposition(|f| f.due == due && matches!(f.outcome, Outcome::Starting | Outcome::Lost))
+            .rposition(|f| f.due == due && f.outcome == Outcome::Starting)
         else {
-            return Ok(());
+            return Ok(false);
         };
+        // A one-shot is Done firing before its provider probe. Re-read the
+        // claim after that probe; cancellation can still win in between.
         let f = &mut s.history[at];
+        if !s.approved || !matches!(s.state, State::Active | State::Done) {
+            f.outcome = Outcome::Refused;
+            f.note = Some("schedule no longer active or approved; no dispatch".into());
+            // The history is still visible. Pausing or cancelling is not
+            // permission to wake Pi for a new turn.
+            if !matches!(s.state, State::Paused | State::Cancelled) {
+                s.tell(due);
+            }
+            return Ok(false);
+        }
         match outcome {
             Ok(run) => {
                 (f.outcome, f.run, f.status, f.note) =
@@ -980,9 +1043,10 @@ pub fn started(store: &Store, id: &str, due: i64, outcome: Result<RunRecord>) ->
                 let why = scrub::redact(&e.message);
                 (f.outcome, f.note) = (Outcome::Refused, Some(scrub::head(&why, 500).to_string()));
                 s.tell(due);
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -1035,18 +1099,26 @@ async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<String>, bool
             read.insert(s.id, state);
         }
     }
-    let now = crate::now();
+    let book = if agents {
+        Some(tick_lock(&store).await?)
+    } else {
+        None
+    };
     let kept = store.clone();
     let (starts, ready) = blocking(move || {
+        let book = match book {
+            Some(guard) => guard,
+            None => kept.hold("schedules/lock", "holds the schedules")?,
+        };
         let run = |id: &str| going(&kept, id);
         let seen = Seen {
-            now,
+            now: crate::now(),
             agents,
             run: &run,
             checks: &read,
             offset: &local_offset,
         };
-        change(&kept, |all| {
+        under_lock(&kept, book, |all| {
             let starts = claim(all, &seen);
             Ok((starts, !agents && agent_due(all, &seen)))
         })
@@ -1054,12 +1126,18 @@ async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<String>, bool
     .await?;
     let mut ids = Vec::new();
     for start in starts {
-        let outcome = manager.start(start.request).await.map(|s| s.run);
+        let (release, linked) = oneshot::channel();
+        let outcome = manager.scheduled(start.request, linked).await;
         if let Ok(run) = &outcome {
             ids.push(run.id.clone());
         }
         let store = store.clone();
-        blocking(move || started(&store, &start.id, start.due, outcome)).await?;
+        let book = tick_lock(&store).await?;
+        // The sender is dropped on every error or missing claim. No worker
+        // may call a provider before the book contains its run ID.
+        if blocking(move || started(&store, book, &start.id, start.due, outcome)).await? {
+            let _ = release.send(());
+        }
     }
     Ok((ids, ready))
 }
@@ -1069,29 +1147,57 @@ async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<String>, bool
 /// with nothing to do it ends at once and, once no agent work is scheduled, stops
 /// its timer.
 pub async fn tick(manager: Arc<Manager>) -> Result<()> {
-    let Some(_turn) = manager.store.lock("schedules/tick.lock")? else {
+    let wake = manager.store.schedules().join("wake");
+    let Some(turn) = manager.store.lock("schedules/tick.lock")? else {
+        // Coalesce wake-ups. This empty file never authorizes work; a missed
+        // hint costs at most the usual interval. The book alone decides.
+        let _ = fs::File::create_new(&wake);
         return Ok(());
     };
-    let mut own: Vec<String> = Vec::new();
+    let mut waits = tokio::task::JoinSet::new();
     loop {
-        own.extend(pass(&manager, true).await?.0);
-        own.retain(|id| manager.get(id).is_ok_and(|r| r.status.is_live()));
-        if own.is_empty() {
+        let _ = fs::remove_file(&wake);
+        // A terminal status can precede the last durable write. Only retire
+        // waiters before a pass, so it reconciles every completion we consume.
+        while waits.try_join_next().is_some() {}
+        for id in pass(&manager, true).await?.0 {
+            let manager = manager.clone();
+            waits.spawn(async move {
+                let _ = manager.wait(&id).await;
+            });
+        }
+        if waits.is_empty() {
+            // A one-shot can be saved after our last pass. Its new tick might
+            // already have yielded to us. Give up ownership under the same
+            // lock as add(), so either we see it or its tick can take over.
+            let _book = tick_lock(&manager.store).await?;
+            let now = crate::now();
+            if load(&manager.store)?.iter().any(|s| {
+                s.state == State::Active
+                    && s.agent()
+                    && matches!(s.when, When::At { .. })
+                    && s.next_due.is_some_and(|d| d <= now)
+            }) {
+                continue;
+            }
+            drop(turn);
             break;
         }
-        let (tx, mut rx) = mpsc::channel::<()>(own.len());
-        let waits: Vec<_> = own
-            .iter()
-            .map(|id| {
-                let (manager, id, tx) = (manager.clone(), id.clone(), tx.clone());
-                tokio::spawn(async move {
-                    let _ = manager.wait(&id).await;
-                    let _ = tx.send(()).await;
-                })
-            })
-            .collect();
-        let _ = tokio::time::timeout(Duration::from_secs(PASS), rx.recv()).await;
-        waits.iter().for_each(tokio::task::JoinHandle::abort);
+        // While we own a live run, look only for a wake hint, not the whole
+        // schedule, CI or the run list. No timer at all after the last run.
+        let notified = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if wake.is_file() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            _ = waits.join_next() => (),
+            () = notified => (),
+            () = tokio::time::sleep(Duration::from_secs(PASS)) => (),
+        }
     }
     settled(&manager.store);
     Ok(())
@@ -1105,10 +1211,8 @@ fn agent_due(all: &mut [Schedule], seen: &Seen) -> bool {
 
 /// Starts `oms-v2 schedule tick` apart from this process, where no timer does:
 /// in a process group of its own, which Pi's end does not reach.
-fn hand_over() {
-    let Some(exe) = program() else {
-        return;
-    };
+pub(crate) fn hand_over() -> std::io::Result<()> {
+    let exe = program().ok_or_else(|| std::io::Error::other("cannot locate oms-v2"))?;
     let mut tick = tokio::process::Command::new(exe);
     tick.args(["schedule", "tick"])
         .env_clear()
@@ -1117,15 +1221,18 @@ fn hand_over() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    if let Ok(mut child) = tick.spawn() {
-        tokio::spawn(async move { child.wait().await });
-    }
+    let mut child = tick.spawn()?;
+    tokio::spawn(async move { child.wait().await });
+    Ok(())
 }
 
 /// Where this core's client works, which its `schedule.*` calls say.
 #[derive(Default)]
 pub struct Client {
     inbox: Mutex<Inbox>,
+    // Only this client can accept a fresh confirmation. After disconnect a
+    // retried RPC can read the stored receipt, never authorize a second start.
+    previews: Mutex<HashMap<String, std::time::Instant>>,
     wake: Notify,
 }
 
@@ -1136,6 +1243,68 @@ struct Inbox {
 }
 
 impl Client {
+    /// Each dialog gets its own identity, even for two identical requests.
+    pub(crate) fn preview(&self, id: &str, digest: &str) -> Result<String> {
+        let mut previews = lock(&self.previews);
+        previews.retain(|_, t| t.elapsed() < Duration::from_secs(600));
+        if previews.len() >= MOST {
+            return Err(Failure::new(
+                FailureKind::LimitReached,
+                "too many open confirmations",
+            ));
+        }
+        let key = format!("{id}:{digest}");
+        previews.insert(key.clone(), std::time::Instant::now());
+        Ok(key)
+    }
+
+    pub(crate) fn confirm(
+        &self,
+        store: &Store,
+        mut plan: Schedule,
+        given: &str,
+        digest: &str,
+    ) -> Result<Schedule> {
+        let invalid = || {
+            Failure::invalid(
+                "confirmation missing, expired or for another schedule; check the saved schedules before asking again",
+            )
+        };
+        let (id, expected) = given.split_once(':').ok_or_else(invalid)?;
+        if expected != digest {
+            return Err(invalid());
+        }
+        if lock(&self.previews)
+            .remove(given)
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(600))
+        {
+            plan.id = id.to_owned();
+            return add(store, plan, true);
+        }
+        // This is a replay, possibly from a new core after the reply was lost.
+        // A missing or pruned record is not permission to repeat an external action.
+        load(store)?
+            .into_iter()
+            .find(|s| {
+                s.id == id
+                    && s.approved
+                    && s.session == plan.session
+                    && s.cwd == plan.cwd
+                    && s.action == plan.action
+                    && s.until == plan.until
+                    // Relative times are resolved again on a later RPC. Compare
+                    // the interval, not the new clock reading or the next fire.
+                    && match (&s.when, &plan.when) {
+                        (When::At { at: a }, When::At { at: b }) => {
+                            a == b || a.checked_sub(s.created_at) == b.checked_sub(plan.created_at)
+                        }
+                        (When::Every { minutes: a, .. }, When::Every { minutes: b, .. }) => a == b,
+                        _ => s.when == plan.when,
+                    }
+            })
+            .ok_or_else(invalid)
+    }
+
     /// Knowing a schedule ID from the Hub is not a delivery receipt.
     pub(crate) fn check_receipt(&self, change: &Change) -> Result<()> {
         if change.op == Op::Delivered
@@ -1199,8 +1368,9 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
                 .flatten()
                 .is_some()
             && ready
+            && let Err(e) = hand_over()
         {
-            hand_over();
+            eprintln!("oms: could not start schedule tick: {e}");
         }
         if readable
             && delivery.is_some()
@@ -1306,7 +1476,10 @@ pub fn arm(store: &Store) -> Option<String> {
         return None;
     }
     let exe = program()?;
-    let env = billing::unit_env(process::own_env().into_iter());
+    let mut env = billing::unit_env(process::own_env().into_iter());
+    // Proxy URLs can contain credentials. Unlike a direct handover, systemd
+    // retains the values of --setenv names in the transient unit.
+    env.retain(|(name, _)| !name.ends_with("_PROXY") && !name.ends_with("_proxy"));
     let start = || {
         let mut run = Command::new("systemd-run");
         run.env_clear().envs(env.iter().cloned());
@@ -1486,6 +1659,44 @@ mod tests {
         assert_eq!(s.next_due, Some(now + 6 * 3600));
         assert!(quiet(&all, later));
         assert!(!quiet(&all, now + 6 * 3600));
+    }
+
+    #[test]
+    fn immediate_approval_is_single_use_even_after_expiry_and_pruning() {
+        let root = std::env::temp_dir().join(format!("oms-v2-approve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let client = Client::default();
+        let plan = schedule(
+            Add {
+                session: Some("one".into()),
+                in_minutes: Some(0),
+                task: Some("once".into()),
+                ..Add::default()
+            },
+            crate::now(),
+        );
+        let given = client.preview(&plan.id, "shown").unwrap();
+        let confirm = || client.confirm(&store, plan.clone(), &given, "shown");
+        *lock(&client.previews).get_mut(&given).unwrap() -= Duration::from_secs(601);
+        assert!(confirm().is_err());
+        assert!(load(&store).unwrap().is_empty());
+        client.preview(&plan.id, "shown").unwrap();
+        std::thread::scope(|scope| {
+            let other = scope.spawn(confirm);
+            let here = confirm();
+            assert!(other.join().unwrap().is_ok() || here.is_ok());
+        });
+        assert_eq!(load(&store).unwrap().len(), 1);
+        assert_eq!(confirm().unwrap().id, plan.id);
+        change(&store, |all| {
+            all.clear();
+            Ok(())
+        })
+        .unwrap();
+        assert!(confirm().is_err());
+        assert!(load(&store).unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

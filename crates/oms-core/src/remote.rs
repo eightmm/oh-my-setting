@@ -137,6 +137,19 @@ pub struct Submitted {
 }
 
 impl Submitted {
+    /// Retained display rows may be truncated, or missing a task between
+    /// queue and accounting. A placement query must not change the record.
+    pub(crate) fn complete_rows(&self) -> bool {
+        let Some(count) = self
+            .rows
+            .iter()
+            .try_fold(0u64, |n, r| n.checked_add(r.tasks()))
+        else {
+            return false;
+        };
+        !self.rows.is_empty() && self.clone().covers(self.rows.iter(), count)
+    }
+
     /// Can these rows account for every task ever observed? A different task
     /// or an overlapping range must not stand in for a missing one.
     fn covers<'a>(&mut self, rows: impl Iterator<Item = &'a Job>, count: u64) -> bool {
@@ -797,7 +810,7 @@ pub async fn start(
         machine: asked.machine.into(),
         project,
         place,
-        command: scrub::redact(scrub::head(asked.command, 500)).into_owned(),
+        command: scrub::command(asked.command),
         started_at: crate::now(),
         seen_at: crate::now(),
         progress: Progress::Unknown,
@@ -1930,6 +1943,7 @@ mod tests {
             ));
         };
         observe(&mut record, vec![row("0-2%2", "PENDING")]);
+        assert!(record.slurm.as_ref().unwrap().complete_rows());
         // Restart after squeue has already forgotten all but the last task.
         observe(&mut record, vec![row("2", "RUNNING")]);
         let mut record: Record =
@@ -1975,6 +1989,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&swapped).unwrap()).unwrap();
         observe(&mut swapped, vec![completed("1"), completed("3")]);
         assert!(swapped.live(), "the previous rows now omit task 2 too");
+        assert!(!swapped.slurm.as_ref().unwrap().complete_rows());
         observe(&mut swapped, vec![completed("1-3")]);
         assert_eq!(swapped.progress, Progress::Ended(0));
 
@@ -2007,6 +2022,7 @@ mod tests {
             (0..30).map(|i| row(&i.to_string(), "RUNNING")).collect(),
         );
         assert_eq!(large.slurm.as_ref().unwrap().rows.len(), MOST_ROWS);
+        assert!(!large.slurm.as_ref().unwrap().complete_rows());
         observe(&mut large, vec![completed("0-28,30")]);
         assert!(large.live(), "missing task 29");
         observe(&mut large, vec![completed("0-30")]);

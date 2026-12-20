@@ -1478,7 +1478,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     for line in [
         "lab: eligible; gpu: 3 of 8 a100 GPUs free on 2 nodes, at most 3 on one, limit 1-00:00:00; you have 2 running and 3 waiting there",
         "gpu: not eligible: OMS may not submit there: no [machines.gpu.submit]",
-        "down: not eligible: unreachable (ssh: connect",
+        "down: unknown; unreachable (ssh: connect",
         "old: not eligible: its use ended on 2020-01-31",
         "slow: not eligible: OMS may not submit there",
     ] {
@@ -1516,6 +1516,10 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     let mut server = rig.serve();
     let fit = server.call("machines.fit", json!({"gpus": 2})).unwrap();
     assert_eq!(keys(&fit["machines"][0]), names(&contract()["fit"]));
+    assert_eq!(fit["machines"][0]["name"], "lab");
+    assert_eq!(fit["machines"][0]["eligible"], true);
+    assert_eq!(fit["machines"][1]["name"], "down");
+    assert_eq!(fit["machines"][1]["eligible"], Value::Null);
     let text = fit["text"].as_str().unwrap();
     assert!(
         text.starts_with("Where a job of 2 GPUs could go.") && text.lines().count() == 7,

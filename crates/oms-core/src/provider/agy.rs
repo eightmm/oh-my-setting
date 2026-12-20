@@ -86,7 +86,7 @@ pub fn events(row: &Value) -> Vec<Event> {
             // Unlike the others, agy counts cached input separately.
             let cached = count(&usage, "cache_read_tokens");
             out.push(Event::Usage(Usage {
-                input_tokens: count(&usage, "input_tokens") + cached,
+                input_tokens: count(&usage, "input_tokens").saturating_add(cached),
                 output_tokens: count(&usage, "output_tokens"),
                 cached_tokens: cached,
                 ..Usage::default()
@@ -135,6 +135,9 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
                     "entitlement: agy reports quota groups ({}) and no tier",
                     names.join(", ")
                 ));
+            } else {
+                s.notes
+                    .push("usage: no valid allowance reading; subscription not confirmed".into());
             }
         }
         Ok(row) => s

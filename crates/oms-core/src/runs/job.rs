@@ -28,6 +28,41 @@ impl Manager {
         if !Path::new(&shell).is_file() {
             return Err(Failure::invalid(format!("no such shell: {shell}")));
         }
+        let mut automatic = if let Some(expected) = &job.goal_check {
+            let guard = self.store.hold("goals.lock", "is updating a goal")?;
+            let goal = crate::goal::automatic(self, &job, &cwd, expected)?;
+            if let Some(id) = &goal.check_run {
+                let run = crate::goal::receipt(
+                    self,
+                    job.session.as_deref().expect("checked session"),
+                    &goal,
+                    id,
+                )?;
+                if run.status.is_live() {
+                    return Err(Failure::invalid(format!(
+                        "the goal check is already running as {id}"
+                    )));
+                }
+                return Ok(run);
+            }
+            let now = crate::now();
+            if goal.deadline.is_some_and(|d| d <= now)
+                || goal.turns >= goal.max_turns
+                || goal.max_tokens.is_some_and(|n| goal.tokens >= n)
+            {
+                return Err(Failure::invalid("no budget left to start the goal check"));
+            }
+            let left = goal.deadline.map_or(HARD_LIMIT, |d| d.abs_diff(now));
+            job.timeout_secs = Some(
+                job.timeout_secs
+                    .unwrap_or(HARD_LIMIT)
+                    .min(goal.check_secs)
+                    .min(left),
+            );
+            Some((guard, goal))
+        } else {
+            None
+        };
         let observation = crate::goal::for_job(self, &job, &cwd)
             .or_else(|| job.record_workspace.then(WorkspaceObservation::default));
         let record = observation.is_some();
@@ -72,6 +107,14 @@ impl Manager {
             run.enter(RunStatus::Running);
             run.workspace_observation = observation;
             run.started_at = Some(run.created_at);
+            if let Some((_, goal)) = automatic.as_mut() {
+                crate::goal::reserve(
+                    self,
+                    job.session.as_deref().expect("checked session"),
+                    goal,
+                    &run.id,
+                )?;
+            }
             live.insert(
                 run.id.clone(),
                 Live {
@@ -97,6 +140,7 @@ impl Manager {
             lock(&self.live).remove(&run.id);
             return Err(e);
         }
+        drop(automatic);
         let (me, id) = (self.clone(), run.id.clone());
         let began = run.clone();
         tokio::spawn(async move {
@@ -178,15 +222,22 @@ impl Manager {
         cwd: &Path,
         before: bool,
     ) -> Option<WorkspacePoint> {
-        tokio::time::timeout(Duration::from_secs(10), self.observe_point(cwd, before))
-            .await
-            .ok()?
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            Self::observe_point(&self.store, cwd, before),
+        )
+        .await
+        .ok()?
     }
 
-    async fn observe_point(&self, cwd: &Path, before: bool) -> Option<WorkspacePoint> {
+    pub(crate) async fn observe_point(
+        store: &Store,
+        cwd: &Path,
+        before: bool,
+    ) -> Option<WorkspacePoint> {
         // Reuse the turn-history rules and temporary index, without changing
         // the real index or consuming the turn-history start cache.
-        let seen = tokio::time::timeout(Duration::from_secs(5), history::observe(&self.store, cwd))
+        let seen = tokio::time::timeout(Duration::from_secs(5), history::observe(store, cwd))
             .await
             .ok()?
             .ok()?;
@@ -211,11 +262,35 @@ impl Manager {
                     .ok()?;
             Some(hash.trim().to_owned())
         };
-        let head = workspace::git(cwd, &["rev-parse", "--verify", "-q", "HEAD"], &[]).await;
-        let head = head
-            .ok()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty());
+        // A check can depend on the branch even at the same commit. Ask
+        // for both in one process; detached checkouts report literal HEAD.
+        let refs = workspace::git(
+            cwd,
+            &[
+                "rev-parse",
+                "--revs-only",
+                "HEAD",
+                "--symbolic-full-name",
+                "HEAD",
+            ],
+            &[],
+        )
+        .await
+        .ok()?;
+        let (head, branch) = if refs.is_empty() {
+            // No commit yet: rev-parse has no object to name.
+            let name = workspace::git(cwd, &["symbolic-ref", "HEAD"], &[])
+                .await
+                .ok()?;
+            (None, name.trim_end_matches('\n').to_owned())
+        } else {
+            let (oid, name) = refs.trim_end_matches('\n').split_once('\n')?;
+            (Some(oid.to_owned()), name.to_owned())
+        };
+        if branch.contains(['\n', '\u{fffd}']) || !(branch == "HEAD" || branch.starts_with("refs/"))
+        {
+            return None;
+        }
         // Only ignored files may differ: a new file is as much a change as an edit.
         let mut clean = false;
         if before && head.is_some() {
@@ -227,6 +302,7 @@ impl Manager {
             tree,
             omitted: seen.left_out.len(),
             index,
+            branch: Some(Instruction::digest(&branch)),
             head,
             clean,
         })
@@ -247,6 +323,25 @@ impl Manager {
                 Some(self.boundary(&top, &cwd, &job.command).await)
             }
             false => None,
+        };
+        // Snapshotting or preparing the sandbox may have taken seconds. The
+        // user could have stopped the goal in another client meanwhile.
+        let limit = if let Some(expected) = &job.goal_check {
+            let goal = crate::goal::automatic(self, &job, &cwd, expected).map_err(|e| {
+                // Consent was withdrawn during preparation, not a failing test.
+                (None, Failure::new(FailureKind::Cancelled, e.message))
+            })?;
+            let now = crate::now();
+            if goal.check_run.as_deref() != Some(id) || goal.deadline.is_some_and(|at| at <= now) {
+                return Err((
+                    None,
+                    Failure::new(FailureKind::Cancelled, "the goal check is no longer due"),
+                ));
+            }
+            goal.deadline
+                .map_or(limit, |at| limit.min(at.abs_diff(now)))
+        } else {
+            limit
         };
         let spec = Spec {
             program: shell.into(),
@@ -284,6 +379,12 @@ impl Manager {
             last: None,
             told: None,
         };
+        if *cancelled.borrow() || self.store.cancel_requested(id) {
+            return Err((
+                None,
+                Failure::new(FailureKind::Cancelled, "cancelled before launch"),
+            ));
+        }
         let exit = process::stream(
             spec,
             None,

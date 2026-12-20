@@ -117,6 +117,20 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
         "OPENAI_API_KEY".into(),
         ["sk", "proj", "abcdefghijklmnop"].join("-"),
     ));
+    // A proxy URL can include credentials. Only use synthetic values here.
+    let proxy = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ];
+    for name in proxy {
+        rig.env.push((name.into(), "proxy.invalid".into()));
+    }
     let mut c = rig.serve();
     let ask = json!({"session": "s1", "cwd": cwd(&rig), "every_minutes": 60, "task": "check the nightly run", "provider": "codex"});
     let refused = c.call("schedule.set", ask.clone()).unwrap_err();
@@ -152,10 +166,20 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
             .contains("another schedule")
     );
     yes["digest"] = shown["digest"].clone();
-    let id = c.call("schedule.set", yes).unwrap()["schedule"]["id"]
+    let id = c.call("schedule.set", yes.clone()).unwrap()["schedule"]["id"]
         .as_str()
         .unwrap()
         .to_string();
+    // Reposting a lost approval reply after a reconnect must not arm a
+    // second copy of a recurring workflow, even with a fresh core.
+    let mut reopened = rig.serve();
+    let replay = reopened.call("schedule.set", yes.clone()).unwrap();
+    assert_eq!(replay["schedule"]["id"], id);
+    assert_eq!(rig.schedules().len(), 1);
+    let mut changed = yes.clone();
+    changed["every_minutes"] = json!(5);
+    assert!(reopened.call("schedule.set", changed).is_err());
+    drop(reopened);
     let armed = calls(&rig, "systemd-run");
     assert_eq!(armed.len(), 1, "{armed:?}");
     for word in [
@@ -174,8 +198,17 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
         .filter_map(|w| w.strip_prefix("--setenv="))
     {
         assert!(!set.contains('='), "{set}");
+        assert!(!proxy.contains(&set), "unexpected --setenv={set}");
     }
     let env = rig.read("timer.env");
+    for name in proxy {
+        assert!(
+            !env.lines()
+                .any(|line| line.starts_with(&format!("{name}="))),
+            "{name}"
+        );
+    }
+    assert!(!env.contains("proxy.invalid") && !armed[0].contains("proxy.invalid"));
     assert!(env.contains("HOME=") && env.contains("PATH="));
     assert!(
         !env.contains("BASH_ENV") && !env.contains("OPENAI_API_KEY"),
@@ -186,6 +219,9 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
     // Paused, it starts again only with the user's yes, whoever asks.
     c.call("schedule.set", json!({"id": id, "op": "pause"}))
         .unwrap();
+    let replay = c.call("schedule.set", yes).unwrap();
+    assert_eq!(replay["schedule"]["state"], "paused");
+    assert_eq!(rig.schedules().len(), 1);
     let resume = json!({"id": id, "op": "resume"});
     let refused = c.call("schedule.set", resume.clone()).unwrap_err();
     assert!(
@@ -251,6 +287,276 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
             .any(|l| l.contains("oms-v2-schedule-") && l.ends_with(".timer")),
         "{stopped:?}"
     );
+}
+
+#[test]
+fn immediate_agent_survives_disconnect_and_a_replayed_approval_does_not_run_twice() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    let mut ask = json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":0,
+        "task":"FAKE=gate check this once", "provider":"codex"});
+    assert!(c.call("schedule.set", ask.clone()).is_err());
+    ask["dry_run"] = json!(true);
+    let shown = c.call("schedule.set", ask.clone()).unwrap();
+    assert_eq!(shown["needs_approval"], true);
+    ask["dry_run"] = json!(false);
+    ask["approved"] = json!(true);
+    ask["digest"] = shown["digest"].clone();
+    for (key, changed) in [
+        ("task", json!("different task")),
+        ("session", json!("s2")),
+        ("cwd", json!(rig.home)),
+        ("provider", json!("claude")),
+        ("approved", json!(false)),
+    ] {
+        let mut other = ask.clone();
+        other[key] = changed;
+        assert!(c.call("schedule.set", other).is_err(), "{key}");
+    }
+    let mut stranger = rig.serve();
+    assert!(stranger.call("schedule.set", ask.clone()).is_err());
+    assert!(rig.model_calls().is_empty());
+    let saved = c.call("schedule.set", ask.clone()).unwrap();
+    assert_eq!(saved["schedule"]["id"], shown["schedule"]["id"]);
+    // No schedule.list to wake a watcher. The tick owns it before Pi goes away.
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    eventually("one call after disconnect", || rig.model_calls().len() == 1);
+    let mut back = rig.serve();
+    let replayed = back.call("schedule.set", ask).unwrap();
+    assert_eq!(replayed["schedule"]["id"], saved["schedule"]["id"]);
+    rig.put("open", "");
+    eventually("the same run finishes", || {
+        let book = rig.schedules();
+        book.len() == 1 && book[0]["history"][0]["outcome"] == "ended"
+    });
+    let book = rig.schedules();
+    assert_eq!(book[0]["history"][0]["status"], "succeeded");
+    assert_eq!(book[0]["fires"], 1);
+    assert_eq!(rig.model_calls().len(), 1);
+    back.call("schedule.list", json!({"session":"s1", "cwd":cwd(&rig)}))
+        .unwrap();
+    let notice = back.until(|n| n["method"] == "schedule.fired");
+    assert_eq!(
+        notice["params"]["fire"]["run"],
+        book[0]["history"][0]["run"]
+    );
+}
+
+#[test]
+fn the_tick_keeps_ownership_through_book_contention_and_another_immediate_request() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    let mut ask = json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":30,
+        "task":"FAKE=gate first", "provider":"codex"});
+    c.approved(&ask);
+    c.call("shutdown", json!({})).unwrap();
+    rig.due(2);
+    let dir = rig.home.join(".local/state/oms-v2/schedules");
+    let book = std::fs::File::options()
+        .write(true)
+        .open(dir.join("lock"))
+        .unwrap();
+    book.lock().unwrap();
+    let mut tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    eventually("tick owns the schedule", || {
+        std::fs::File::open(dir.join("tick.lock")).is_ok_and(|file| file.try_lock().is_err())
+    });
+    // Inject a writer stall past the normal interactive lock deadline. A
+    // concurrent tick yields: only this owner can take the due work now.
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    drop(book);
+    assert!(tick.try_wait().unwrap().is_none(), "lost the only tick");
+    eventually("first run", || rig.model_calls().len() == 1);
+    let mut c = rig.serve();
+    ask["in_minutes"] = json!(0);
+    ask["task"] = json!("second");
+    let next = c.approved(&ask);
+    c.call("shutdown", json!({})).unwrap();
+    let start = Instant::now();
+    let claimed = || {
+        rig.schedules()
+            .iter()
+            .any(|s| s["id"] == next["id"] && s["fires"] == 1)
+    };
+    eventually("another tick wakes the owner", || {
+        claimed() || start.elapsed().as_secs() >= 10
+    });
+    let before_release = claimed();
+    rig.put("open", "");
+    assert!(tick.wait().unwrap().success());
+    assert!(
+        before_release,
+        "owner missed the wake while the first run was live"
+    );
+    assert_eq!(rig.model_calls().len(), 2);
+    assert!(
+        rig.schedules()
+            .iter()
+            .all(|s| s["fires"] == 1 && s["history"][0]["outcome"] == "ended")
+    );
+}
+
+#[test]
+fn a_woken_tick_finishes_its_workers_durable_write_before_retiring() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    c.approved(&json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":30,
+        "task":"FAKE=gate", "provider":"codex"}));
+    c.call("shutdown", json!({})).unwrap();
+    rig.due(2);
+    let mut tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    eventually("one gated worker", || rig.model_calls().len() == 1);
+    let fire = &rig.schedules()[0]["history"][0];
+    let id = fire["run"].as_str().unwrap();
+    let run = format!(".local/state/oms-v2/runs/{id}");
+    let events = format!("{run}/events.jsonl");
+    let path = rig.home.join(&events);
+    std::fs::rename(&path, path.with_extension("kept")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    rig.put("open", "");
+    eventually(
+        "the terminal status is visible before the log retry",
+        || {
+            rig.read(&format!("{run}/run.json"))
+                .contains("\"succeeded\"")
+        },
+    );
+    // A concurrent tick wakes the owner in the middle of persistence.
+    // Seeing a terminal status is not the same as finishing the worker.
+    rig.put(".local/state/oms-v2/schedules/wake", "");
+    eventually("owner made another pass", || {
+        rig.schedules()[0]["history"][0]["outcome"] == "ended"
+    });
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(path.with_extension("kept"), &path).unwrap();
+    assert!(tick.wait().unwrap().success());
+    assert!(
+        rig.read(&events).contains("\"succeeded\""),
+        "lost the terminal event"
+    );
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn identical_schedules_due_together_never_share_a_run_or_its_cancellation() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    let ask = json!({"session":"s1", "cwd":cwd(&rig), "every_minutes":60,
+        "task":"FAKE=gate the same work", "provider":"codex"});
+    let first = c.approved(&ask)["id"].clone();
+    let second = c.approved(&ask)["id"].clone();
+    assert_ne!(first, second);
+    rig.due(5);
+    // Keep the first run live while the tick tries the second fire.
+    let tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    eventually("both claims resolved", || {
+        rig.schedules().iter().all(|s| {
+            matches!(
+                s["history"][0]["outcome"].as_str(),
+                Some("started" | "refused")
+            )
+        })
+    });
+    let all = rig.schedules();
+    let refused = all.iter().find(|s| s["history"][0]["outcome"] == "refused");
+    if let Some(s) = refused {
+        c.call("schedule.set", json!({"id":s["id"], "op":"cancel"}))
+            .unwrap();
+    }
+    // Cancelling the refused schedule must not touch the owner's run.
+    rig.put("open", "");
+    assert!(tick.wait_with_output().unwrap().status.success());
+    let refused = &refused.expect("one fire must refuse the duplicate")["history"][0];
+    assert!(refused["run"].is_null());
+    assert!(
+        refused["note"]
+            .as_str()
+            .unwrap()
+            .contains("started nothing")
+    );
+    let book = rig.schedules();
+    let owner = book
+        .iter()
+        .find(|s| s["history"][0]["outcome"] == "ended")
+        .unwrap();
+    assert_eq!(owner["history"][0]["status"], "succeeded");
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn cancelling_during_the_provider_probe_never_dispatches_a_claimed_fire() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let held = rig.program(
+        "held/codex",
+        r#"#!/bin/sh
+: > "$HOME/probing"
+i=0
+while [ ! -f "$HOME/release" ] && [ "$i" -lt 100 ]; do sleep 0.03; i=$((i+1)); done
+exec "$HOME/bin/codex" "$@"
+"#,
+    );
+    rig.config(&format!("[providers.codex]\nprogram = {:?}\n", held));
+    let mut c = rig.serve();
+    let ask = json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":1,
+        "task":"do not start", "provider":"codex"});
+    let s = c.approved(&ask);
+    rig.due(1);
+    let mut tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    eventually("the tick is probing", || rig.home.join("probing").exists());
+    let claim = &rig.schedules()[0]["history"][0];
+    assert_eq!(claim["outcome"], "starting");
+    assert!(claim["run"].is_null());
+    let cancelled = c.call("schedule.set", json!({"id":s["id"],"op":"cancel"}));
+    rig.put("release", "");
+    assert!(tick.wait().unwrap().success());
+    assert!(rig.model_calls().is_empty(), "{cancelled:?}");
+    assert_eq!(cancelled.unwrap()["schedule"]["state"], "cancelled");
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    assert!(rig.model_calls().is_empty());
+    assert_eq!(rig.schedules()[0]["history"][0]["outcome"], "refused");
+    assert_eq!(rig.schedules()[0]["pending"], json!([]));
+}
+
+#[test]
+fn a_detached_run_can_be_stopped_by_id_from_another_core_and_stays_stopped() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    for bad in [
+        json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":0, "remind":"not a task"}),
+        json!({"cwd":cwd(&rig), "in_minutes":0, "task":"no session"}),
+    ] {
+        let mut preview = bad;
+        preview["dry_run"] = json!(true);
+        assert!(c.call("schedule.set", preview).is_err());
+    }
+    let ask = json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":0,
+        "task":"FAKE=gate stop this one", "provider":"codex"});
+    let saved = c.approved(&ask);
+    c.call("shutdown", json!({})).unwrap();
+    eventually("a live detached run", || {
+        rig.model_calls().len() == 1 && rig.schedules()[0]["history"][0]["run"].is_string()
+    });
+    let mut other = rig.serve();
+    let listed = other.call("schedule.list", json!({})).unwrap();
+    let s = &listed["schedules"][0];
+    assert_eq!(s["id"], saved["id"]);
+    other
+        .call("agent.cancel", json!({"id":s["history"][0]["run"]}))
+        .unwrap();
+    eventually("a recorded cancellation", || {
+        rig.schedules()[0]["history"][0]["status"] == "cancelled"
+    });
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    assert_eq!(rig.model_calls().len(), 1);
+    assert_eq!(rig.schedules()[0]["fires"], 1);
 }
 
 #[test]

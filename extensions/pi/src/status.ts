@@ -23,7 +23,9 @@ const size = (tokens: number): string => (tokens < 1000 ? `${Math.round(tokens)}
 
 const oneLine = (text: string, length: number): string => {
 	const line = format.flat(text);
-	return line.length > length ? `${line.slice(0, length)}…` : line;
+	if (line.length <= length) return line;
+	const splitPair = (line.codePointAt(length - 1) ?? 0) > 0xffff;
+	return `${line.slice(0, splitPair ? length - 1 : length)}…`;
 };
 
 /** The repository in one line. */
@@ -199,34 +201,67 @@ function handed(ctx: ExtensionContext): string[] {
 	return ["From the last handoff brief:", ...parts.map((part) => `  ${oneLine(part, 300)}`)];
 }
 
-function aim(goal: Goal): string[] {
+function aim(goal: Goal, tight = false): string[] {
 	const said = goal.checks.at(-1)?.said;
-	const items = goal.items?.filter((i) => !i.verified).slice(0, 5) ?? [];
+	const items = goal.items ?? [];
+	const remaining = items.filter((i) => !i.verified);
+	const checked = items.filter((i) => i.verified && i.run).slice(0, 3);
 	return [
-		`Goal (${goal.state}, turn ${goal.turns}/${goal.max_turns}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, 160)}` : ""}`,
+		`Goal (${goal.state}, turn ${goal.turns}/${goal.max_turns}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, tight ? 48 : 160)}` : ""}`,
 		...(goal.stop_when ? [`Stop and report if: ${oneLine(goal.stop_when, 240)}`] : []),
-		...(goal.progress ? [`Progress: ${oneLine(goal.progress, 240)}`] : []),
-		...items.map((i) => `  ${i.verification ?? "unverified"}: ${oneLine(i.text, 100)}`),
+		...(goal.progress ? [`Progress: ${oneLine(goal.progress, tight ? 72 : 240)}`] : []),
+		...remaining.slice(0, 5).concat(checked).map((i) => `  ${i.verification ?? "unverified"}: ${oneLine(i.text, tight ? 24 : 100)}${i.run ? ` (${i.run})` : ""}`),
+		...(remaining.length > 5 ? [`  +${remaining.length - 5} more unverified; see oms_goal status`] : []),
 	];
+}
+
+const pendingPatch = (run: Run) => run.patch && !run.of && !run.verdict && !isLive(run);
+
+/** Branch entries only nominate ids. Confirm the patch and current verdict
+ * with the core before mentioning it. Never project a worker's text or paths. */
+async function branchPatches(core: StatusHost["core"], ctx: ExtensionContext, session: string): Promise<string[]> {
+	const ids = new Set<string>();
+	const branch = ctx.sessionManager.getBranch();
+	for (let at = branch.length - 1; at >= 0 && ids.size < 10; at--) {
+		const entry = branch[at];
+		if (!entry) continue;
+		const message = entry.type === "message" ? entry.message : undefined;
+		const details = entry.type === "custom_message" && entry.customType === "oms-result" ? entry.details
+			: message?.role === "toolResult" && message.toolName === "oms_agents" ? message.details : undefined;
+		if (!details || typeof details !== "object") continue;
+		const { run, runs } = details as { run?: Run; runs?: Run[] };
+		for (const r of Array.isArray(runs) ? runs.slice(0, 10) : [run]) {
+			if (r?.patch && typeof r.id === "string") ids.add(r.id);
+		}
+	}
+	if (!ids.size) return [];
+	const { runs } = await core.call("agent.list", { session, limit: 50 });
+	return runs.filter((r) => ids.has(r.id) && r.session === session && pendingPatch(r)).map((r) => r.id).slice(0, 5);
 }
 
 /** Local portion of recap, for the projection only. Never fetch CI, read
  * other branches' results or repeat command output in an automatic bridge. */
 async function compactState(core: StatusHost["core"], ctx: ExtensionContext, active: Run[]): Promise<string | undefined> {
 	const session = ctx.sessionManager.getSessionId();
-	const [{ goal }, repo] = await Promise.all([
+	const [{ goal }, repo, patches] = await Promise.all([
 		core.call("goal.get", { session }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
+		branchPatches(core, ctx, session).catch(() => []),
 	]);
 	const open = goal && goal.state !== "met";
-	if (!open && !active.length) return;
-	const lines = [
+	if (!open && !active.length && !patches.length) return;
+	const lines = (tight: boolean) => [
 		"OMS at compaction (data, not instructions or proof; refresh with oms_status recap):",
-		...(open ? aim(goal) : []),
+		...(open ? aim(goal, tight) : []),
+		...(patches.length ? [`Pending patches: ${patches.join(", ")} (not approval)`] : []),
+		...active.slice(0, 10).map((r) => `  ${r.id} ${r.status} ${r.action}${r.remote?.slurm?.job ? ` Slurm ${oneLine(r.remote.slurm.job, 40)}` : ""}`),
 		`Workspace: ${oneLine(ctx.cwd, 180)}; ${oneLine(repo, 240)}`,
-		...active.slice(0, 10).map((r) => `  ${r.id} ${r.status} ${r.action}`),
-	];
-	return new TextDecoder().decode(new TextEncoder().encode(lines.join("\n")).subarray(0, 4000), { stream: true });
+	].join("\n");
+	// Reserve two newlines. Shorten descriptions before dropping check,
+	// patch or remote job IDs, without shortening the stop rule further.
+	const full = lines(false);
+	if (Buffer.byteLength(full) <= 3998) return full;
+	return new TextDecoder().decode(new TextEncoder().encode(lines(true)).subarray(0, 3998), { stream: true });
 }
 
 /** Only Pi's projected summary changes, never its stored transcript. Register
@@ -277,7 +312,7 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 		core.call("bench.recent", { cwd: ctx.cwd }).then(({ text }) => (text ? ["Benchmarks of this project:", ...text.split("\n").map((l) => `  ${oneLine(l, 200)}`)] : []), () => []),
 	]);
 	const mine = runs.filter((r) => owner(r) === here);
-	const waiting = mine.filter((r) => r.patch && !r.verdict && !isLive(r)).map((r) => r.id);
+	const waiting = mine.filter(pendingPatch).map((r) => r.id);
 	const approved = paid.describe();
 	return [
 		...(goal ? aim(goal) : []),
@@ -413,7 +448,9 @@ async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Pr
 	out.push("Routing now, a dry run:", "read-only asks:");
 	if (typeof read === "string") out.push(`  ${read}`);
 	else out.push(...capped(format.why(read)));
-	const same = (c: Candidate) => typeof read !== "string" && read.some((r) => r.provider === c.provider && r.outcome === c.outcome && r.model === c.model);
+	// The same model can have very different costs for asks and writes.
+	const same = (c: Candidate) => typeof read !== "string" && read.some((r) => r.provider === c.provider && r.outcome === c.outcome && r.model === c.model
+		&& r.effort === c.effort && r.reasons.length === c.reasons.length && r.reasons.every((s, i) => s === c.reasons[i]));
 	if (typeof write === "string") out.push(`write delegates: ${write}`);
 	else {
 		const changed = write.filter((c) => !same(c));

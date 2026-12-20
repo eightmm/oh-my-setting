@@ -174,6 +174,7 @@ interface WorkspacePoint {
 	tree: string;
 	omitted: number;
 	index?: string;
+	branch?: string;
 	head?: string;
 	clean?: boolean;
 }
@@ -221,6 +222,7 @@ export interface Run {
 	log: string | null;
 	workspace_observation?: {
 		goal_id?: string;
+		goal_turn?: number;
 		ready_workers?: string[];
 		before: WorkspacePoint | null;
 		after: WorkspacePoint | null;
@@ -327,8 +329,11 @@ export interface Project {
 /** The goal of a session, as the core keeps it. */
 type Verification = "unverified" | "valid" | "stale" | "inconclusive" | "failed";
 
+export interface CheckTurn { id: string; turn: number }
+
 export interface Goal {
 	id?: string;
+	check_run?: string;
 	objective: string;
 	check: string | null;
 	ci: boolean;
@@ -376,13 +381,13 @@ export type GoalOp =
 			/** Pi's shell prefix, a line before each command of its bash. */
 			prefix?: string;
 	  }
-	| { op: "pause"; reason: string; limit?: boolean; until?: number; main_provider?: string }
-	| { op: "resume"; model?: boolean }
+	| { op: "pause"; goal_id?: string; turn?: number; reason: string; limit?: boolean; until?: number; main_provider?: string }
+	| { op: "resume"; model?: boolean; goal_id?: string; turn?: number }
 	/** `asked`: the user began this turn, so the model may end an active goal. */
-	| { op: "clear"; model?: boolean; asked?: boolean }
-	| { op: "stop"; reason: string }
+	| { op: "clear"; goal_id?: string; unreadable_only?: boolean; model?: boolean; asked?: boolean }
+	| { op: "stop"; goal_id?: string; reason: string }
 	| { op: "move"; to: string }
-	| { op: "update"; progress?: string; item?: number; evidence?: string; run?: string }
+	| { op: "update"; goal_id?: string; progress?: string; item?: number; evidence?: string; run?: string }
 	/** `run`: the check's run, which the core verifies; CI it reads itself. */
 	| { op: "settle"; goal_id?: string; turn?: number; tools: number; tokens: number; continued: boolean; run?: string; said: string; signature: string };
 
@@ -628,6 +633,17 @@ export interface Candidate {
 	reasons: string[];
 }
 
+export interface UsageGroup {
+	key: string;
+	/** Positive reported reads already included in input; absent on older cores. */
+	cached_tokens?: number | null;
+	runs: number;
+	succeeded: number;
+	median_secs: number | null;
+	verified: { yes: number; of: number };
+	adopted: { yes: number; of: number };
+}
+
 export interface Methods {
 	/** `models`: each account's models as the core shows them; absent from a core built before it. */
 	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[] }];
@@ -662,7 +678,7 @@ export interface Methods {
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"agent.withdraw": [{ session: string; account?: string }, { runs: Run[] }];
 	"job.start": [
-		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean },
+		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean; goal_check?: CheckTurn },
 		{ run: Run },
 	];
 	/** The text without routine lines, and how many of those there were. */
@@ -712,13 +728,13 @@ export interface Methods {
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
 	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
-	"usage.summary": [{ since_secs?: number; by?: "provider" | "login" | "model" | "action" }, { summary: unknown; text: string }];
+	"usage.summary": [{ since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
 	/** The checks the project's files name, none run; `text` frames them for the model. */
 	"verify.discover": [{ cwd: string }, { checks: Check[]; skipped: string[]; text: string }];
 	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
 	"schedule.set": [
 		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean },
-		{ schedule: Schedule; needs_approval: boolean; digest: string | null },
+		{ schedule: Schedule; needs_approval: boolean; digest: string | null; note?: string },
 	];
 	/** With `session` and `cwd`, the core tells that session of fires from now on; with `id`, that one with all its fires. */
 	"schedule.list": [

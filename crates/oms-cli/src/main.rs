@@ -317,6 +317,7 @@ enum Grouping {
     Provider,
     Login,
     Model,
+    Route,
     Action,
 }
 #[derive(Clone, Copy, ValueEnum)]
@@ -1230,7 +1231,7 @@ fn report(run: &RunRecord, text: &str) {
     }
     if let Some(copy) = &run.kept {
         say!(
-            "\nnot in a patch, or not as written (Git ignores, refuses or converts these, or they are repositories): {}\nkept in: {copy}",
+            "\nnot in a patch, or not as written (possible bytecode, repositories, or files Git ignores, refuses or converts): {}\nkept in: {copy}",
             run.left_out.join(", ")
         );
     } else if run.patch.is_none()
@@ -1294,6 +1295,7 @@ fn usage(json: bool, by: Grouping, days: u16) -> Result<ExitCode> {
         Grouping::Provider => By::Provider,
         Grouping::Login => By::Login,
         Grouping::Model => By::Model,
+        Grouping::Route => By::Route,
         Grouping::Action => By::Action,
     };
     let summary = oms_core::usage::summary(&store, i64::from(days) * 86_400, by);

@@ -117,7 +117,7 @@ went; one came that names each tool `tool_search` loads with the word that finds
 alone, since a search for a name finds all of them by "oms"), `bash` 69, `oms_agents`
 404, `oms_status` 107, `tool_search` 141. With machines it is 909. A tool that
 `tool_search` loads costs one more model call and adds its declaration to the later
-requests of that branch, whose cached prefix a provider then reads anew once:
+requests of that branch. This changes the prefix; cache reuse depends on the provider:
 `oms_changes` 183 tokens, `oms_handoff` 243, `oms_machines` 167. With both of the first
 two loaded a request carries 1,319, a little more than before. Without `tool_search`
 (`pi -ne`) they are declared from the start: 1,102 tokens without machines, 1,270 with
@@ -183,6 +183,157 @@ worker had tools for mail, GitHub and Slack. Closing them also took a worker fro
 about 1,500 to 170 MB and a request from 17,800 to 11,900 tokens. Then: the main model kept
 asking for a result that was still being made (four calls, two after the fix); a read-only agy, refused a `find`,
 said the files did not exist; and `/new` switched the advisor off silently.
+
+### Actual request inputs and a rejected deferred-worker trial (2026-12-20)
+
+From `extensions/pi`, `node tests/context.ts` reports JSON UTF-16 lengths,
+**not tokens**. For a local server implementing the matching chat template,
+append `--tokenize http://127.0.0.1:8000/tokenize MODEL`. This opt-in measurement
+sends the two synthetic Pi requests to a loopback tokenizer, not to inference.
+No prompt contents are recorded. Historical character-based figures above are
+not comparable. The regression test bounds the declarations and rules at 3,938
+characters; it does not use that as an estimate of provider usage.
+
+With Pi 1.10.0 and a Qwen4 template, one controlled first request was 1,527
+standalone (23 user and framing, 698 system, 806 tools), 2,659 with OMS.
+A trial deferring `oms_agents` and shortening rules gave 1,526 vs 2,090.
+After a `read` both grew by 39. Relative to the same standalone declarations,
+replace the conversation, system, then tools in wire order. Costs below are
+marginal in that order. Descriptions are **included**, not another cost.
+
+| Extra input | Retained (description subset) | Share | Trial | Why present |
+|---|---:|---:|---:|---|
+| System guidelines | 232 | 20% | 214 | Discovery, status and background behavior |
+| `bash` extensions | 81 (53) | 7% | 66 | Background command and verification options |
+| `oms_agents` | 499 (242) | 44% | 0 | Direct access to a worker |
+| `oms_status` | 158 (73) | 14% | 122 | Direct status without a search |
+| Native `tool_search` | 162 (103) | 14% | 162 | Find deferred tools |
+| Conversation and order | 0 | 0% | 0 | No extra message or tool result in this fixture |
+
+No project rules, skills, notes, checkpoint, worker or goal in the fixture.
+No model-visible HUD, workspace, provider or quota snapshot was observed.
+The retained `oms_agents` declaration is the largest cost. Even the native
+search alone is over 10% of this small standalone request. Disabling it
+would lose discovery; the overhead target is not met.
+
+In a repeat with the retained declarations, the serialized tools and prior
+messages matched byte for byte across `read` in both arms (`stableAfterRead`
+in `tests/context.ts`). Template input was 1,527 → 2,659 on the first call
+and 1,566 → 2,698 on the second, still **+1,132 per call**. This fixture
+does not measure cache hits. In a separate spot check of seven actual worker
+runs, Codex (three), Claude (three) and AGY (one) all reported positive cache
+reads. Different tasks and multiple calls per run preclude a before/after or
+billing comparison. No hits were inferred for a provider that did not say.
+
+Checkpoint text is separate. Two identical synthetic Korean controls on
+`42e661b61` appended 0 / 96 / 845 raw compatibility-tokenizer tokens for
+idle, short and crowded cases. The last lost all ten active Slurm IDs at
+the byte boundary. With descriptions shortened only when the note would
+overflow, the three costs were 0 / 152 / 980. The crowded note (3,137 UTF-8
+bytes) kept ten Slurm IDs, five pending patches, three verified check IDs,
+one stale check ID and the stop rule. Ten projections did not duplicate it;
+a branch change removed it. These are fixture costs, not a general token
+limit or a claim that the provider cached a summary.
+
+In an alternating three-arm run with a fixed responder, 50 small edits each
+passed file checks with zero worker starts. Times include fresh Pi startup;
+no generation latency. Counts sum both requests, not outputs or billed usage.
+
+| Arm | Template input median | First request ms median / p95 | Settled ms median / p95 |
+|---|---:|---:|---:|
+| Pi alone | 3,157 | 167.28 / 172.56 | 182.02 / 202.65 |
+| OMS `42e661b61c0f` | 5,421 | 214.05 / 220.52 | 282.05 / 283.68 |
+| Deferred worker and shorter rules | 4,284.5 | 215.63 / 220.24 | 282.15 / 284.40 |
+
+The extra input fell about 50%, but that is still 36% above Pi. Neither time
+improved beyond control variation. In 21 prescribed lookups per OMS arm,
+all expected tools became visible; requests rose from 39 to 42, summed input
+fell from 114,484 to 100,777. This measures availability, **not** spontaneous
+model selection. A separate live baseline stopped 28 of 42 trials at a GPU
+admission check and two at the tool allowlist. Do not infer model quality,
+speed or cache hits from that incomplete comparison.
+
+In four alternating Qwen4 trials of 21 paired requests each (seven tool
+families, Korean and English), only native search could run. The first
+non-search proposal had to name the requested tool and action, alone,
+within four requests. No actual handoff, review or schedule took place.
+Control vs deferred: 13/17, 13/18, 14/18 and 14/18 correct out of 21 per
+arm. The last three are wording changes on the same development prompts,
+not independent holdouts. On the last trial input was 116,932 vs 104,588,
+output 2,344 vs 3,018, requests 36 vs 39. No cache counts were reported.
+All missed the predeclared 20/21 minimum. **Keep direct worker access**;
+the lower token count is an experiment, not a shipped improvement.
+
+A new live Korean edit trial on `78eb0a078`, **without deferral**, stopped
+at the GPU admission limit after 23 pairs and one additional OMS edit out of
+56 planned pairs. For the paired prefix: Pi / OMS exact files 22 / 23, exact
+files with normal completion 21 / 22, tool allowlist stops 2 / 1. No worker,
+unauthorized action or false completion was observed. Median reported input
+was 4,922 / 8,318 tokens, output 155 / 158. Wall time was 3,897 / 3,927 ms,
+including 3,063 / 3,050 ms of measured pacing; median per-case wall minus
+pacing was 837 / 875 ms. The unpaired file was correct before the next
+request was refused. This is a partial trial, not a speed or quality win.
+
+### Worker instructions
+
+The fake Codex CLI captured the task text for `Check a.txt.` before and after
+`f7485a8dc`. Two baseline captures agreed. Raw Qwen4 compatibility-tokenizer
+counts: ask 94 → 66, write delegate 128 → 78, verify 106 → 63, review of a
+one-line change 198 → 178. These are **not** chat-template or billed counts.
+Asks retain findings by location, unlike an earlier shorter draft, because
+independent answers use them. Reviews label the diff as untrusted; follow-up
+reviews repeat the findings format. No model-quality gain is inferred.
+
+### Reusable Pi SDK process (experiment only)
+
+`node tests/sdk.ts` in `extensions/pi` uses the pinned official SDK and no
+real providers. Each task has fresh in-memory settings and conversation, a
+new session ID, synthetic model configuration and either no tools or one
+read tool backed by a task-private map. The fixture checks every request's
+model, dummy authorization, tool list and conversation markers. It exercises
+cancellation, provider errors, denied reads, two-step reads, process recycle,
+a crash with a request pending (interrupted, never replayed), recovery and
+idle exit. The 1 KiB and 20 KiB inputs measure transport, not summary quality.
+
+Three runs of 100 sequential tasks, 20 queued through two slots, one interrupted
+and one settled after restart per run. Nine process boots took a median 333 ms,
+including 279 ms for import. The 297 warm sequential cases reached the first
+request in 3.66 / 6.63 ms and settled in 5.08 / 8.30 ms (median / p95).
+The 60 queued cases, including cold starts but timed from dispatch, took
+10.05 / 72.78 ms to first request. These timings exclude fixture creation.
+In a separate 16-pair read control, an in-process SDK session vs fresh Pi
+CLI reached first request in 6.27 vs 366.23 ms median, settled in 8.34 vs
+382.64 ms. These are not end-to-end inference speedups.
+
+A longer unrecycled prototype showed rising median PSS across 100-task
+blocks (145 to 169 thousand KiB). Recycling limits a process's lifetime;
+it does not prove absence of leaks. A separate process is not a filesystem
+sandbox, dummy keys do not establish real account isolation, and the
+current CLI worker owns process-wide temporary-directory settings. Keep
+production CLI isolation, billing and cancellation. No SDK process starts
+for an ordinary Pi session, and no SDK fallback is used for real requests.
+
+### Deterministic log extraction
+
+In a private `output.digest` fixture at three sizes the old reduction kept
+only four of eleven selected records. Seven diagnostics and measurements
+hidden in routine prefixes or overwritten progress were lost. The new
+reduction kept all eleven byte-for-byte at every size, with correct original
+line ranges. Negative controls (unrecognized text, malformed JSON and a diff)
+were unchanged. No inference. Raw Qwen4 compatibility-tokenizer counts are
+neither chat-template totals nor measured savings on a billed request.
+
+| Synthetic bytes | Raw → reduced tokens | Before ms | After ms |
+|---:|---:|---:|---:|
+| 10,000 | 4,129 → 327 | 0.22 / 0.49 | 0.71 / 1.79 |
+| 100,000 | 41,578 → 335 | 2.04 / 3.47 | 4.23 / 4.88 |
+| 1,000,000 | 422,131 → 340 | 19.27 / 28.08 | 9.19 / 16.62 |
+
+Times are median / p95 of 18 warm stdio RPCs per release build and size,
+in alternating blocks after two control blocks. Small logs took longer.
+The 1 MB control median varied from 6.81 to 19.27 ms across phases, so
+this is evidence for retention, not a speedup. These are intentionally
+repetitive test logs; a file of unique data need not compress at all.
 
 ## Plain requests
 
@@ -545,6 +696,86 @@ five rows at `0595f749ebb9` cost 0.23 and 0.25 ms more at the median than
 `c3dac2e0bf64` in two blocks of 41 matched RPCs. The respective p95s rose from
 0.40 to 0.64 and 2.69 to 3.02 ms. The two controls were too variable to infer
 a general speedup.
+
+## Collaboration overhead without inference (2026-12-20)
+
+Two control blocks on `42e661b61c0f`, then one on `71dfa518066e`. Each used
+70 fresh homes and 110 simulated provider invocations. The same fake CLIs
+recorded their prompts and wrote deterministic files. Timing starts before
+Core startup and includes Git isolation, combining and applying to a disposable
+repository, conflict recovery and checking the final files. It excludes process
+teardown and tokenization. Each pair alternated which arm ran first. Numbers
+are medians. Raw tokens use the Qwen compatibility tokenizer on the worker
+prompt(s), **not** the main model, a chat template, reported usage or billing.
+
+| Fixture (per block) | Control ms, twice | Changed ms | Raw tokens, control → changed |
+| --- | ---: | ---: | ---: |
+| Two-file operation, one writer (20) | 257 / 260 | 261 | 150.5 → 100.5 |
+| Disjoint, one writer (10) | 258 / 258 | 261 | 149 → 99 |
+| Disjoint, two writers (10) | 571 / 570 | 570 | 390 → 290 |
+| Shared path, one writer (10) | 256 / 253 | 254 | 148 → 98 |
+| Shared path, two writers then serial repair (10) | 771 / 771 | 772 | 544 → 394 |
+| Independent review, two fixed answers (10) | 411 / 411 | 412 | 481 → 444 |
+
+Each block retained the unrelated tracked edit and untracked file. All ten
+collisions prevented a combined patch; the extra serial repair cost a median
+207 ms in the changed block. All reviews surfaced the three expected differences.
+The 20 two-file operations are repeated structural cases, not 20 distinct
+medium-difficulty engineering problems. Across the block, raw worker prompts
+fell from 20,136 to 15,266 tokens. But the disjoint pair still took 119% longer
+than one writer and used 2.93× the raw tokens. Neither parallel target passed.
+This measures coordination when generation work is negligible, not whether a
+model knows when to delegate or how quickly real workers finish.
+
+### Waking local group waiters
+
+`agent.group` used to wait up to 250 ms after a group ended. The local Core
+now subscribes before reading and wakes on the driver's channel closing after
+save. It still reads the final status; a cancellation request isn't completion.
+Other cores retain the timed reread.
+
+The first sequential comparison was inconclusive: an unrelated single-writer
+median moved 15%, outside the 10% control band. Repeating the same fixtures
+with two `71dfa518066e` controls and the change on `a02cda324` interleaved
+per case (210 fresh homes, alternating order) gave these group medians:
+
+| Group | Control A / B, ms | With wake, ms | Change vs mean of controls |
+| --- | ---: | ---: | ---: |
+| Disjoint | 925 / 920 | 694 | −24.7% |
+| Shared, including serial repair | 1,237 / 1,254 | 1,022 | −18.0% |
+| Review | 483 / 485 | 416 | −14.2% |
+
+All single-writer medians moved less than 1.2%. Prompt counts, attempt counts
+and expected outputs matched. The disjoint group still took longer than one
+writer (694 vs 473 ms); the gain is against the old wait, **not** a speedup
+from parallelizing the task. Absolute times varied substantially between trials.
+
+## Timed recovery fixtures (2026-12-20)
+
+The same two harnesses ran once each on `42e661b61c0f` and `78eb0a0784e2`,
+with isolated homes, release binaries and simulated providers. Elapsed seconds
+are monotonic. The maxima below are samples after each cycle, not continuous
+peaks or totals across the process tree.
+
+| Fixture | Baseline | Changed snapshot |
+| --- | ---: | ---: |
+| Pi RPC elapsed, seconds | 1,800.974 | 1,800.843 |
+| Pi maximum RSS (KiB) / open descriptors | 212,276 / 25 | 214,116 / 25 |
+| Final session bytes | 939,970 | 944,193 |
+| Core reminders elapsed, seconds | 7,200.39 | 7,200.26 |
+| Core maximum RSS (bytes) / open descriptors | 16,916,480 / 10 | 17,514,496 / 10 |
+| Maximum state bytes | 3,505,225 | 3,505,295 |
+
+Each Pi run opened the same session seven times. In 31 cycles, each worker
+was visible across a compaction and woke Pi once when released. There were
+186 simulated requests, including 31 compaction requests. No duplicate wake,
+extra worktree or persisted copy of the injected summary was seen.
+
+Each reminder run used two recurring reminders and a persistent goal, 241
+shell jobs and 241 workers. Across 48 orderly Core restarts all 41 fires were
+acknowledged. Each of 24 deliberate worker timeouts re-used its live run ID
+on duplicate submission. These tests did not simulate a machine reboot,
+measure inference or cover later changes to scheduled dispatch and goal checks.
 
 ## Not measured
 

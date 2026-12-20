@@ -472,6 +472,22 @@ fn metered_and_unknown_billing_are_never_used_by_default() {
         assert_eq!(error["data"]["kind"], "billing_blocked", "{provider}");
     }
     assert_eq!(rig.model_calls().len(), 1);
+
+    // A listed AGY model and a success envelope do not establish a plan
+    // when the binding bucket cannot be read. No earlier snapshot here.
+    let fresh = Rig::new();
+    fresh.put(
+        "agy.usage",
+        &json!({"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+            {"id":"gemini-weekly","remaining_fraction":1.0},
+            {"id":"gemini-5h","remaining_fraction":null}
+        ]}]}}})
+        .to_string(),
+    );
+    let mut client = fresh.serve();
+    let refused = client.try_run("x", json!({"provider":"agy"})).unwrap_err();
+    assert_eq!(refused["data"]["kind"], "billing_blocked", "{refused}");
+    assert!(fresh.model_calls().is_empty());
 }
 
 #[test]
@@ -678,7 +694,7 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     let port = server.local_addr().unwrap().port();
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = stopped.clone();
-    let loaded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loaded = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let waiting = loaded.clone();
     std::thread::spawn(move || {
         for mut stream in server.incoming().flatten() {
@@ -686,10 +702,10 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
             let mut asked = [0; 1024];
             let _ = stream.read(&mut asked);
             let body = if asked.starts_with(b"GET /metrics ") {
-                if waiting.load(std::sync::atomic::Ordering::SeqCst) {
-                    "vllm:num_requests_waiting{model_name=\"qwen-9-coder\"} 2.0\n"
-                } else {
-                    "vllm:num_requests_waiting 0\n"
+                match waiting.load(std::sync::atomic::Ordering::SeqCst) {
+                    1 => "vllm:num_requests_waiting{model_name=\"qwen-9-coder\"} 2.0\n",
+                    2 => "vllm:num_requests_waiting 0\nvllm:num_requests_running{engine=\"0\"} 2\n",
+                    _ => "vllm:num_requests_waiting 0\nvllm:num_requests_running 1\n",
                 }
             } else {
                 r#"{"object":"list","data":[{"id":"qwen-9-coder"}]}"#
@@ -883,7 +899,7 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     }
     // OMS has free slots, but another client has filled the inference queue.
     let before = rig.model_calls().len();
-    loaded.store(true, std::sync::atomic::Ordering::SeqCst);
+    loaded.store(1, std::sync::atomic::Ordering::SeqCst);
     let held = c.run("only here", named.clone());
     crate::rig::eventually("named local model waits for the server", || {
         let seen = c.call("agent.get", json!({"id":held})).unwrap();
@@ -913,7 +929,19 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
             .unwrap()
             .contains("inference queue")
     );
-    loaded.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Two active generations can fill this server even with no queue.
+    loaded.store(2, std::sync::atomic::Ordering::SeqCst);
+    let local_before = calls();
+    let busy = c.finish("another light task", json!({"profile":"fast"}));
+    assert_eq!(busy["provider"], "codex", "{busy}");
+    assert!(
+        busy["attempts"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("active generation")
+    );
+    assert_eq!(calls(), local_before);
+    loaded.store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(c.finish("local now", named)["provider"], "pi");
     let plan = String::from_utf8(rig.cli(&["run", "--dry-run", "x"]).stdout).unwrap();
     let last = plan
@@ -1244,6 +1272,24 @@ fn two_subscriptions_of_one_provider_work_side_by_side() {
     assert_eq!(c.finish("more", next)["provider"], "codex");
     let wrong = json!({"continue_run": first["id"], "provider": "codex-work"});
     assert!(c.try_run("more", wrong).is_err());
+
+    // One model, separate histories. Inspecting them is local to the ledger.
+    let before = rig.read("calls");
+    let routes = c
+        .call("usage.summary", json!({"by":"route", "since_secs":2419200}))
+        .unwrap();
+    let cli = rig.json(&["status", "--usage", "--by", "route", "--days", "28"]);
+    assert_eq!(routes["summary"]["groups"], cli["groups"]);
+    let rows = cli["groups"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (login, count) in [("codex", 2), ("codex-work", 3)] {
+        let key = format!("{login}/gpt-9-sol");
+        let row = rows.iter().find(|r| r["key"] == key).unwrap();
+        assert_eq!(row["runs"], count);
+        assert_eq!(row["succeeded"], count);
+        assert!(row["median_secs"].is_u64());
+    }
+    assert_eq!(rig.read("calls"), before);
 
     // What denies a provider denies each account of it.
     rig.put("repo/.oms-v2.toml", "deny_providers = [\"codex\"]");

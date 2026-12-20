@@ -69,7 +69,7 @@
   "project_counts": ["done", "failed", "patches", "running", "waiting"],
   "usage_summary": ["by", "groups", "quota", "since"],
   "usage_group": [
-    "adopted", "cancelled", "credits", "failed", "failures", "fell_back", "input_tokens", "key", "mean_secs", "mean_wait_secs", "median_secs",
+    "adopted", "cached_tokens", "cancelled", "credits", "failed", "failures", "fell_back", "input_tokens", "key", "mean_secs", "mean_wait_secs", "median_secs",
     "output_tokens", "patches", "runs", "succeeded", "verified"
   ],
   "usage_trend": ["first_at", "first_used", "last_at", "last_used", "login", "readings", "resets_at", "window"],
@@ -133,6 +133,7 @@
     "approved", "created_at", "cwd", "do", "ended_at", "fires", "history", "id", "next_due",
     "pending", "schema", "session", "state", "until", "when", "why"
   ],
+  "schedule_saved_warning": ["digest", "needs_approval", "note", "schedule"],
   "schedule_fire": ["at", "count", "due", "late_secs", "note", "outcome", "run", "status"],
   "schedule_states": ["active", "paused", "done", "cancelled", "expired", "failed"],
   "schedule_outcomes": ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"]

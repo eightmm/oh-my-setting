@@ -5,9 +5,14 @@
 //! benchmarks; then what Cargo and pyproject manifests imply. The model picks what
 //! to run; this module only finds it and says what is known of it.
 use crate::{
-    bench, history, process, scrub,
+    bench, process,
+    runs::Manager,
+    scrub,
     store::Store,
-    types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus, WorkspaceObservation},
+    types::{
+        Action, Failure, FailureKind, Result, RunRecord, RunStatus, WorkspaceObservation,
+        WorkspacePoint,
+    },
     workspace,
 };
 use serde::{Deserialize, Serialize};
@@ -1425,24 +1430,33 @@ pub fn judge(
     Some(FailureCause { cause, evidence })
 }
 
-fn outcome(run: &RunRecord, now: Option<&(String, usize)>) -> Outcome {
+fn outcome(run: &RunRecord, now: Option<&WorkspacePoint>) -> Outcome {
     let observation = run.workspace_observation.as_ref();
     let before = observation.and_then(|o| o.before.as_ref());
     let after = observation.and_then(|o| o.after.as_ref());
     let ended = match (run.status, run.exit_code) {
-        (RunStatus::Succeeded, _) => State::Passed,
+        (RunStatus::Succeeded, Some(0)) => State::Passed,
         (RunStatus::Failed, Some(_)) => State::Failed,
         (RunStatus::Failed, None) => State::Blocked,
         _ => State::Inconclusive,
     };
-    let moved = matches!((before, after), (Some(b), Some(a)) if b.tree != a.tree);
-    let fresh = matches!((before, now), (Some(b), Some((tree, omitted))) if &b.tree == tree && b.omitted == *omitted);
-    let state = if moved {
-        State::Inconclusive
-    } else if !fresh {
-        State::Stale
-    } else {
-        ended
+    // A command may inspect HEAD or the index without ever changing a file.
+    // A missing endpoint cannot establish that the command ran on stable inputs.
+    let state = match (before, after, now) {
+        (None, _, _) => State::Stale,
+        (Some(b), Some(a), Some(n))
+            if b.index.is_some()
+                && n.index.is_some()
+                && !b.changed(a)
+                && observation.and_then(|o| o.machine.as_deref()) == Some(&machine()) =>
+        {
+            if a.changed(n) || b.omitted != n.omitted {
+                State::Stale
+            } else {
+                ended
+            }
+        }
+        _ => State::Inconclusive,
     };
     // A cause speaks of these files only; a stale or unsettled result has none.
     let failure = run.failure_cause.clone();
@@ -1486,19 +1500,17 @@ pub async fn discover(store: &Store, cwd: &Path) -> Result<Found> {
             .push(format!("files past the first {MOST_LISTED} Git lists"));
     }
     // The files as they are now, once for each place a job ran in.
-    let mut now: HashMap<String, Option<(String, usize)>> = HashMap::new();
+    let mut now: HashMap<String, Option<WorkspacePoint>> = HashMap::new();
     for (check, run) in found.checks.iter_mut().zip(ran) {
         let Some(run) = run else { continue };
         if !now.contains_key(&run.cwd) {
             let seen = tokio::time::timeout(
                 Duration::from_secs(5),
-                history::observe(store, Path::new(&run.cwd)),
+                Manager::observe_point(store, Path::new(&run.cwd), false),
             )
-            .await;
-            let seen = seen
-                .ok()
-                .and_then(|s| s.ok())
-                .and_then(|s| Some((s.tree?, s.left_out.len())));
+            .await
+            .ok()
+            .flatten();
             now.insert(run.cwd.clone(), seen);
         }
         check.last = Some(outcome(&run, now[&run.cwd].as_ref()));
@@ -1785,7 +1797,7 @@ pub fn text(found: &Found, now: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Mode, WorkspacePoint};
+    use crate::types::Mode;
 
     #[test]
     fn every_kind_of_file_names_its_checks_its_own_first_and_nothing_else_is_taken() {
@@ -2042,6 +2054,7 @@ mod tests {
             index: None,
             omitted: 0,
             head: Some("c1".into()),
+            branch: None,
             clean,
         };
         r.workspace_observation = Some(WorkspaceObservation {

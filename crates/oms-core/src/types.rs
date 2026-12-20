@@ -294,6 +294,8 @@ impl RunRequest {
 #[serde(deny_unknown_fields)]
 pub struct JobRequest {
     pub command: String,
+    /// Only the automatic, once-per-turn check. Ordinary jobs remain repeatable.
+    pub goal_check: Option<crate::goal::CheckTurn>,
     /// Opt in to Git observations before and after the command.
     #[serde(default)]
     pub record_workspace: bool,
@@ -320,6 +322,9 @@ pub struct WorkspaceObservation {
     /// Only a check selected when this goal was active can prove it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    /// An automatic check is evidence only for its reserved turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_turn: Option<u32>,
     /// Required goal workers known to have succeeded before the check began.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ready_workers: Vec<String>,
@@ -340,6 +345,9 @@ pub struct WorkspacePoint {
     /// Identity of the staging area, absent on old or incomplete observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
+    /// Fingerprint of the symbolic ref or detached HEAD, absent outside Git and on old records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// The commit checked out; the tree holds the files as they were, changes included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,
@@ -360,11 +368,27 @@ pub struct Usage {
 
 impl Usage {
     pub fn add(&mut self, more: &Usage) {
-        self.input_tokens += more.input_tokens;
-        self.output_tokens += more.output_tokens;
-        self.cached_tokens += more.cached_tokens;
+        // Reject impossible reads before combining reports: another call's
+        // input must not make a bad cache count look plausible.
+        if self.cached_tokens > self.input_tokens {
+            self.cached_tokens = 0;
+        }
+        if more.cached_tokens <= more.input_tokens {
+            self.cached_tokens = self.cached_tokens.saturating_add(more.cached_tokens);
+        }
+        self.input_tokens = self.input_tokens.saturating_add(more.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(more.output_tokens);
         if let Some(credits) = more.credits {
-            *self.credits.get_or_insert(0.0) += credits;
+            self.credits = Self::add_credits(self.credits, credits);
+        }
+    }
+
+    /// Same bounds for one provider event, all attempts and the ledger.
+    pub(crate) fn add_credits(total: Option<f64>, sample: f64) -> Option<f64> {
+        if sample.is_finite() && sample >= 0.0 {
+            Some((total.unwrap_or_default() + sample).min(f64::MAX))
+        } else {
+            total
         }
     }
 }
@@ -667,6 +691,35 @@ pub enum Happened {
 #[cfg(test)]
 mod tests {
     use super::RunStatus::{self, *};
+
+    #[test]
+    fn usage_add_bounds_untrusted_counts() {
+        let mut usage = super::Usage {
+            input_tokens: u64::MAX,
+            output_tokens: u64::MAX,
+            cached_tokens: 4,
+            credits: Some(f64::MAX),
+        };
+        usage.add(&super::Usage {
+            input_tokens: 2,
+            output_tokens: 3,
+            cached_tokens: 5,
+            credits: Some(f64::MAX),
+        });
+        assert_eq!(usage.input_tokens, u64::MAX);
+        assert_eq!(usage.output_tokens, u64::MAX);
+        assert_eq!(usage.cached_tokens, 4);
+        assert_eq!(usage.credits, Some(f64::MAX));
+        usage.credits = Some(2.0);
+        usage.add(&super::Usage {
+            input_tokens: 1,
+            cached_tokens: 1,
+            credits: Some(-1.0),
+            ..Default::default()
+        });
+        assert_eq!(usage.cached_tokens, 5);
+        assert_eq!(usage.credits, Some(2.0));
+    }
 
     #[test]
     fn a_record_written_before_candidates_existed_still_loads() {

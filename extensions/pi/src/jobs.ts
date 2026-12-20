@@ -22,7 +22,7 @@ import {
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import { flat } from "./format.ts";
-import type { Run } from "./protocol.ts";
+import type { CheckTurn, Run } from "./protocol.ts";
 
 /** Shorter output is not worth a second look. */
 const LONG = 8_000;
@@ -209,7 +209,7 @@ function shell(pi: ExtensionAPI) {
 }
 
 /** Starts the check `line` in the background for OMS itself, its files recorded, in the OMS sandbox where it can be made unless `[goal] check_sandbox = false`, else as `bash` would: nobody is told of its end. */
-export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContext, line: string, timeout?: number): Promise<Run> {
+export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContext, line: string, expected: CheckTurn, timeout: number): Promise<Run> {
 	const sandbox = await core.sandbox();
 	const { shellPath, options } = shell(pi);
 	let started: Run | undefined;
@@ -223,9 +223,9 @@ export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContex
 			session,
 			shell: getShellConfig(shellPath).shell,
 			sandbox,
-			// A check: its files are recorded, so a failure's cause can be told.
+			goal_check: expected,
 			record_workspace: true,
-			...(timeout ? { timeout_secs: timeout } : {}),
+			timeout_secs: timeout,
 		}));
 		return { exitCode: 0 };
 	};

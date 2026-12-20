@@ -109,6 +109,14 @@ pub struct Check {
     pub run: Option<String>,
 }
 
+/// An automatic check belongs to a specific turn, not just a session.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckTurn {
+    pub id: String,
+    pub turn: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Goal {
     /// Survives an explicit move, but not a replacement in the same second.
@@ -117,6 +125,9 @@ pub struct Goal {
     pub objective: String,
     /// A command whose exit code 0 meets it.
     pub check: Option<String>,
+    /// Reserved before spawning. A lost receipt is never permission to repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run: Option<String>,
     /// Passed checks of the commit checked out meet it.
     pub ci: bool,
     /// Criteria the model ticks with evidence; all verified meets it.
@@ -198,6 +209,8 @@ pub enum Op {
     /// `limit`: a plan ran out, so it goes on at `until`, or at the reset of the
     /// plan of `main_provider` as the core last read it.
     Pause {
+        goal_id: Option<String>,
+        turn: Option<u32>,
         reason: String,
         #[serde(default)]
         limit: bool,
@@ -209,12 +222,21 @@ pub enum Op {
     Resume {
         #[serde(default)]
         model: bool,
+        /// A reset timer is not the user's permission to resume a different pause.
+        goal_id: Option<String>,
+        turn: Option<u32>,
     },
     /// Ends it, not met.
-    Stop { reason: String },
+    Stop {
+        goal_id: Option<String>,
+        reason: String,
+    },
     /// `model`: the model asks, which a paused or stopped goal refuses, and an active
     /// one unless `asked`: the user asked in a new message.
     Clear {
+        goal_id: Option<String>,
+        #[serde(default)]
+        unreadable_only: bool,
         #[serde(default)]
         model: bool,
         #[serde(default)]
@@ -225,6 +247,7 @@ pub enum Op {
     /// Progress in the model's words, and or a criterion, counted from 1, ticked
     /// with evidence; `run`, the id of a run of its command, verifies it.
     Update {
+        goal_id: Option<String>,
         progress: Option<String>,
         item: Option<usize>,
         evidence: Option<String>,
@@ -268,13 +291,16 @@ pub enum Next {
     Stopped,
 }
 
-/// The goal of `session`; an error if its file cannot be read.
-pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
-    let path = manager
+fn goal_file(manager: &Manager, session: &str) -> std::path::PathBuf {
+    manager
         .store
         .cache()
-        .join(crate::cache::name("goal", &[session]));
-    let bytes = match std::fs::read(path) {
+        .join(crate::cache::name("goal", &[session]))
+}
+
+/// The goal of `session`; an error if its file cannot be read.
+pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
+    let bytes = match std::fs::read(goal_file(manager, session)) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -285,6 +311,11 @@ pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
     };
     let mut goal: Goal = serde_json::from_slice(&bytes)
         .map_err(|e| Failure::invalid(format!("the goal of this session cannot be read: {e}")))?;
+    if goal.check_secs == 0 {
+        // Older records predate the per-goal timeout. Match Pi's default,
+        // respecting a shorter configured limit.
+        goal.check_secs = manager.cfg.limits.timeout_secs.min(1800);
+    }
     if goal.id.is_empty() {
         goal.id = format!(
             "legacy-{}-{}",
@@ -297,8 +328,18 @@ pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
 
 /// How many agents the active goal of `session` lets run at once, if it says.
 pub fn workers(manager: &Manager, session: &str) -> Option<u32> {
-    let goal = get(manager, session).ok().flatten();
-    goal.filter(|g| g.state == State::Active)?.max_workers
+    worker_budget(manager, session)
+        .ok()
+        .flatten()
+        .map(|(_, max)| max)
+}
+
+/// Admission needs both the limit and its owner from one read. A handoff
+/// moves a goal to a new session without giving it another set of places.
+pub(crate) fn worker_budget(manager: &Manager, session: &str) -> Result<Option<(String, u32)>> {
+    Ok(get(manager, session)?
+        .filter(|goal| goal.state == State::Active)
+        .and_then(|goal| goal.max_workers.map(|max| (goal.id, max))))
 }
 
 /// Whether another session has an active goal in `cwd`, touched within [`RECENT`].
@@ -530,9 +571,38 @@ fn exact(what: &str, value: &str) -> Result<String> {
     Ok(value.into())
 }
 
+fn new_id() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_nanos()
+    )
+}
+
 fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal>, Next)> {
     let session = request.session.as_str();
     let found = get(manager, session);
+    let current = found.as_ref().ok().and_then(Option::as_ref);
+    // A peer may have replaced this session's goal while Pi waited for a
+    // job or finished a turn. Never direct those requests at its successor.
+    if let Op::Clear { goal_id, .. } | Op::Stop { goal_id, .. } | Op::Update { goal_id, .. } =
+        &request.op
+        && let Some(id) = goal_id
+        && current.is_none_or(|g| g.id != *id)
+    {
+        return Err(Failure::invalid(
+            "the goal changed or cannot be read; check its current state",
+        ));
+    }
+    // The owner of a running check can be another core. A cancellation
+    // request must stay scoped to this goal, session and local job.
+    let cancel = current.and_then(|g| {
+        let id = g.check_run.as_ref()?;
+        Some((g.id.clone(), id.clone()))
+    });
     let none = || Failure::invalid("this session has no goal");
     let mut next = Next::None;
     let goal = match request.op {
@@ -609,10 +679,19 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                 None => None,
             };
             let objective = text("objective", &objective)?;
-            // As run records keep commands: redacted.
-            let prefix = prefix
-                .filter(|p| !p.is_empty() && p.len() <= MAX_TEXT)
-                .map(|p| scrub::redact(&p).into_owned());
+            // An automatic check must be shown and matched exactly. Manual
+            // criterion runs keep the shell prefix redacted as in run records.
+            let prefix = prefix.filter(|p| !p.is_empty());
+            let prefix = if check.is_some() {
+                prefix
+                    .as_deref()
+                    .map(|p| exact("the check's shell prefix", p))
+                    .transpose()?
+            } else {
+                prefix
+                    .filter(|p| p.len() <= MAX_TEXT)
+                    .map(|p| scrub::redact(&p).into_owned())
+            };
             // Runs record where they ran as such; a tick compares with it.
             let cwd = std::fs::canonicalize(&cwd)
                 .map_err(|e| Failure::invalid(format!("{cwd}: {e}")))?
@@ -643,14 +722,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             prune(manager);
             manager.store.forget(BEHIND, &[session])?;
             Some(Goal {
-                id: format!(
-                    "{}-{}",
-                    std::process::id(),
-                    std::time::UNIX_EPOCH
-                        .elapsed()
-                        .unwrap_or_default()
-                        .as_nanos()
-                ),
+                id: new_id(),
                 objective,
                 check,
                 ci,
@@ -670,6 +742,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                 same: 0,
                 limits: 0,
                 prefix,
+                check_run: None,
                 check_secs: manager.cfg.limits.timeout_secs,
                 signature: String::new(),
                 head,
@@ -679,13 +752,20 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             })
         }
         Op::Pause {
+            goal_id,
+            turn,
             reason,
             limit,
             until,
             main_provider,
         } => {
             let mut goal = found?.ok_or_else(none)?;
-            if matches!(goal.state, State::Met | State::Stopped) {
+            if matches!(goal.state, State::Met | State::Stopped)
+                || outdated(&goal, goal_id.as_deref(), turn)
+                // Another reset can extend an existing timer, never install
+                // one over an indefinite pause (including a user's pause).
+                || (goal.state == State::Paused && limit && goal.until.is_none())
+            {
                 return Ok((Some(goal), next));
             }
             let mut reason = scrub::head(&scrub::redact(&reason), 300).to_string();
@@ -697,7 +777,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             };
             if limit {
                 // Each limit in a row waits longer, so a reset that is not one cannot spin.
-                goal.limits += 1;
+                goal.limits = goal.limits.saturating_add(1);
             }
             let floor = BACKOFF[(goal.limits.max(1) as usize - 1).min(BACKOFF.len() - 1)];
             let until = until.map(|at| at.max(now + floor));
@@ -709,23 +789,33 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                     None => "; when its plan resets is not known".into(),
                 });
             }
+            // Retire an interrupted check's turn exactly once. Keep the
+            // reservation until cancellation is known to have finished.
+            let retire = goal.state == State::Active && (limit || goal.check_run.is_some());
             goal.state = State::Paused;
-            // The turn that met the limit counts, so a plan that never resets as said
-            // cannot wake it forever.
-            if limit {
-                goal.turns += 1;
+            if retire {
+                goal.turns = goal.turns.saturating_add(1);
             }
-            if limit && goal.turns >= goal.max_turns {
+            if retire && goal.turns >= goal.max_turns {
                 (goal.state, goal.until) = (State::Stopped, None);
                 reason = format!("{} turns", goal.max_turns);
             }
             goal.reason = Some(reason);
             Some(goal)
         }
-        Op::Resume { model } => {
+        Op::Resume {
+            model,
+            goal_id,
+            turn,
+        } => {
             let mut goal = found?.ok_or_else(none)?;
-            let reset =
-                goal.state == State::Paused && goal.until.is_some_and(|at| at <= crate::now());
+            if outdated(&goal, goal_id.as_deref(), turn) {
+                return Err(Failure::invalid(
+                    "the goal or turn changed; check its current state",
+                ));
+            }
+            let now = crate::now();
+            let reset = goal.state == State::Paused && goal.until.is_some_and(|at| at <= now);
             if model && !reset {
                 return Err(Failure::invalid(match goal.until {
                     Some(_) if goal.state == State::Paused => {
@@ -737,14 +827,41 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             if goal.state == State::Met {
                 return Err(Failure::invalid("this goal was met; start a new one"));
             }
+            if goal.deadline.is_some_and(|at| at <= now) {
+                return Err(Failure::invalid(
+                    "the goal's deadline passed; start a new one",
+                ));
+            }
+            if model
+                && (goal.turns >= goal.max_turns
+                    || goal.max_tokens.is_some_and(|n| goal.tokens >= n))
+            {
+                return Err(Failure::invalid(
+                    "the goal has no remaining turn or token budget",
+                ));
+            }
+            if matches!(goal.state, State::Paused | State::Stopped)
+                && let Some(id) = &goal.check_run
+            {
+                let check = receipt(manager, session, &goal, id)?;
+                if check.status.is_live() {
+                    return Err(Failure::invalid(format!(
+                        "wait for check {id} to stop before resuming"
+                    )));
+                }
+                goal.check_run = None;
+            }
             if goal.state == State::Stopped {
-                // Another budget, as for a new goal; a deadline that passed stays.
+                // A new budget starts at turn zero. A late settlement or
+                // timer from the previous budget must not match that turn.
+                goal.id = new_id();
+                recheck(manager, &mut goal, None);
                 (goal.turns, goal.tokens, goal.idle, goal.same) = (0, 0, 0, 0);
             }
             (goal.state, goal.reason, goal.until) = (State::Active, None, None);
             Some(goal)
         }
-        Op::Stop { reason } => {
+        Op::Stop { reason, .. } => {
             let mut goal = found?.ok_or_else(none)?;
             if goal.state != State::Met {
                 goal.state = State::Stopped;
@@ -752,7 +869,17 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             }
             Some(goal)
         }
-        Op::Clear { model, asked } => {
+        Op::Clear {
+            model,
+            asked,
+            unreadable_only,
+            ..
+        } => {
+            if unreadable_only && current.is_some() {
+                return Err(Failure::invalid(
+                    "the goal is readable again; check it before clearing",
+                ));
+            }
             // The user can clear even a file that cannot be read; the model cannot.
             let state = match found {
                 Ok(goal) => goal.map(|g| g.state),
@@ -782,11 +909,22 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                     "a paused or stopped goal stays until the user resumes or ends it",
                 ));
             }
+            if let Some(id) = &goal.check_run {
+                manager.store.remember(BEHIND, &[&to], session)?;
+                return Err(Failure::invalid(format!(
+                    "unsettled goal check {id} stays in the earlier session; settle it there before handing off"
+                )));
+            }
             if get(manager, &to)?.is_some() {
                 return Err(Failure::invalid(format!("session {to} has a goal already")));
             }
-            put(manager, &to, Some(&goal))?;
-            put(manager, session, None)?;
+            // Both paths share the goals lock and directory. Never publish a
+            // second owner before retiring the first. Materialize an old file's
+            // session-derived ID before moving it out of that session.
+            if goal.id.starts_with("legacy-") {
+                put(manager, session, Some(&goal))?;
+            }
+            std::fs::rename(goal_file(manager, session), goal_file(manager, &to))?;
             return Ok((Some(goal), next));
         }
         Op::Update {
@@ -794,6 +932,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             item,
             evidence,
             run,
+            ..
         } => {
             let mut goal = found?.ok_or_else(none)?;
             if goal.state != State::Active {
@@ -834,9 +973,30 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             if outdated(&goal, goal_id.as_deref(), turn) {
                 return Ok((Some(goal), Next::None));
             }
+            let found = if let Some(id) = &goal.check_run {
+                // Never advance past another client's unrelated or live check.
+                if run.as_ref() != Some(id) {
+                    return Ok((Some(goal), Next::None));
+                }
+                let checked = receipt(manager, session, &goal, id)?;
+                if checked.status.is_live() {
+                    return Ok((Some(goal), Next::None));
+                }
+                Some(Ok(checked))
+            } else {
+                run.as_deref().map(|id| manager.get(id))
+            };
+            // A legacy caller may omit the turn, or a stale client may put
+            // the current turn on a receipt retired by a pause.
+            if let Some(Ok(r)) = &found
+                && let Some(t) = r.workspace_observation.as_ref().and_then(|o| o.goal_turn)
+                && (t != goal.turns || goal.check_run != run)
+            {
+                return Ok((Some(goal), Next::None));
+            }
+            goal.check_run = None;
             goal.limits = 0;
             let mut said = scrub::head(&scrub::redact(&said), 300).to_string();
-            let found = run.as_deref().map(|id| manager.get(id));
             // No later turn can recover a missing baseline or the original
             // shell prefix. Preserve the goal for the user without spending one.
             let pause = match (&goal.check, &found) {
@@ -949,7 +1109,93 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
         }
     };
     put(manager, session, goal.as_ref())?;
+    if goal
+        .as_ref()
+        .is_none_or(|g| matches!(g.state, State::Stopped | State::Paused))
+        && let Some((owner, id)) = cancel
+        && let Ok(run) = manager.get(&id)
+        && run.action == Action::Job
+        && run.status.is_live()
+        && run.session.as_deref() == Some(session)
+        && run
+            .workspace_observation
+            .as_ref()
+            .and_then(|o| o.goal_id.as_ref())
+            == Some(&owner)
+    {
+        manager.cancel(&id)?;
+    }
     Ok((goal, next))
+}
+
+/// Called with goals.lock held from authorization through reservation. A
+/// concurrent client can retrieve the receipt, not start another command.
+pub(crate) fn automatic(
+    manager: &Manager,
+    job: &JobRequest,
+    cwd: &std::path::Path,
+    expected: &CheckTurn,
+) -> Result<Goal> {
+    let refused = || {
+        Failure::invalid(
+            "the goal, turn or approved check changed; inspect the goal before continuing",
+        )
+    };
+    let session = job.session.as_deref().ok_or_else(refused)?;
+    let goal = get(manager, session)?.ok_or_else(refused)?;
+    let command = goal.check.as_deref().ok_or_else(refused)?;
+    let matches = match &goal.prefix {
+        Some(p) => job.command == format!("{p}\n{command}"),
+        None => job.command == command,
+    };
+    if !matches
+        || goal.state != State::Active
+        || cwd != std::path::Path::new(&goal.cwd)
+        || goal.id != expected.id
+        || goal.turns != expected.turn
+    {
+        return Err(refused());
+    }
+    Ok(goal)
+}
+
+/// A reservation never transfers a job across sessions or authorizes
+/// repeating a missing record. Callers hold goals.lock.
+pub(crate) fn receipt(
+    manager: &Manager,
+    session: &str,
+    goal: &Goal,
+    id: &str,
+) -> Result<RunRecord> {
+    if let Ok(run) = manager.get(id)
+        && goal
+            .check
+            .as_deref()
+            .is_some_and(|cmd| matches_check(goal, session, cmd, &run))
+        && run
+            .workspace_observation
+            .as_ref()
+            .and_then(|o| o.goal_id.as_ref())
+            == Some(&goal.id)
+    {
+        return Ok(run);
+    }
+    let reason = format!(
+        "the check was reserved as {id} but its result is unknown; not running it again. Inspect the workspace and end the goal"
+    );
+    if goal.state == State::Active {
+        let mut paused = goal.clone();
+        paused.state = State::Paused;
+        paused.reason = Some(reason.clone());
+        paused.until = None;
+        put(manager, session, Some(&paused))?;
+    }
+    Err(Failure::invalid(reason))
+}
+
+pub(crate) fn reserve(manager: &Manager, session: &str, goal: &mut Goal, id: &str) -> Result<()> {
+    goal.check_run = Some(id.to_string());
+    put(manager, session, Some(goal))
 }
 
 /// Match at job creation, before any command can change the workspace. No
@@ -982,6 +1228,7 @@ pub(crate) fn for_job(
         .collect();
     Some(WorkspaceObservation {
         goal_id: Some(goal.id),
+        goal_turn: job.goal_check.as_ref().map(|check| check.turn),
         ready_workers,
         ..Default::default()
     })
@@ -1157,8 +1404,8 @@ fn tick(
 
 /// The fixed rules after a turn of an active goal.
 fn settle(goal: &mut Goal, tools: u32, tokens: u64, continued: bool, met: bool, now: i64) -> Next {
-    goal.turns += 1;
-    goal.tokens += tokens;
+    goal.turns = goal.turns.saturating_add(1);
+    goal.tokens = goal.tokens.saturating_add(tokens);
     let listed = !goal.items.is_empty();
     let verified = goal.items.iter().all(|i| i.done && i.verified);
     // With a separate check, prose items are notes, but a criterion that names
@@ -1174,13 +1421,13 @@ fn settle(goal: &mut Goal, tools: u32, tokens: u64, continued: bool, met: bool, 
         return Next::Met;
     }
     goal.idle = match continued && tools == 0 {
-        true => goal.idle + 1,
+        true => goal.idle.saturating_add(1),
         false => 0,
     };
     let (stop, next) = if goal.idle >= IDLE {
         let why = format!("{IDLE} continuations in a row called no tool");
         (why, Next::Stopped)
-    } else if goal.same + 1 >= SAME_FAILS {
+    } else if goal.same >= SAME_FAILS - 1 {
         let why = format!("the check failed the same way {SAME_FAILS} times in a row");
         (why, Next::Stopped)
     } else if goal.turns >= goal.max_turns {
@@ -1252,6 +1499,7 @@ mod tests {
             same: 0,
             limits: 0,
             prefix: None,
+            check_run: None,
             check_secs: 0,
             signature: String::new(),
             head: None,
@@ -1277,6 +1525,15 @@ mod tests {
         let mut g = goal(0);
         assert_eq!(settle(&mut g, 1, 1200, true, false, 0), Next::Capped);
         assert_eq!(g.reason.as_deref(), Some("1200 tokens"));
+
+        // A malformed cost report must not wrap a capped budget back to zero.
+        let mut g = goal(0);
+        g.tokens = 1;
+        assert_eq!(settle(&mut g, 1, u64::MAX, true, false, 0), Next::Capped);
+        assert_eq!(g.tokens, u64::MAX);
+        let mut g = goal(0);
+        g.same = u32::MAX;
+        assert_eq!(settle(&mut g, 1, 1, true, false, 0), Next::Stopped);
 
         let mut g = goal(0);
         g.deadline = Some(100);

@@ -392,6 +392,20 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
         "{text}"
     );
 
+    // Two missing dataset identities must not establish a new best or a repeat.
+    let missing = data.replace("casf", "unknown");
+    for score in [0.97, 0.99] {
+        let reading = quality(&[], &format!("{{{missing}, \"auc\": {score}}}"));
+        let text = err(&reading);
+        assert!(
+            reading.status.success() && text.contains("unknown against"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("best so far") && !text.contains("this code:"),
+            "{text}"
+        );
+    }
     // Incomplete or not finite: no value, exit 1, and why.
     for (json, why) in [
         (r#"{"auc": 0.9, "status":"partial"}"#, "marked incomplete"),

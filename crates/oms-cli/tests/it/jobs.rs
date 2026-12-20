@@ -232,6 +232,8 @@ fn a_goal_needs_the_checked_workspace_at_completion() {
     for change in [
         "same size",
         "stage only",
+        "same commit on a different branch",
+        "detach at the same commit",
         "new file",
         "empty commit",
         "delete",
@@ -243,6 +245,12 @@ fn a_goal_needs_the_checked_workspace_at_completion() {
             "same size" => edit("HELLO\n"),
             "stage only" => {
                 rig.git(&["add", "a.txt"]);
+            }
+            "same commit on a different branch" => {
+                rig.git(&["checkout", "-qb", "other-branch"]);
+            }
+            "detach at the same commit" => {
+                rig.git(&["checkout", "-q", "--detach"]);
             }
             "new file" => fs::write(rig.repo.join("Cargo.lock"), "v1").unwrap(),
             "empty commit" => {
@@ -282,6 +290,15 @@ fn a_goal_needs_the_checked_workspace_at_completion() {
         c.call("goal.update", settle(&passed)).unwrap()["next"],
         "continue"
     );
+    c.call("goal.update", json!({"session":"proof","op":"clear"}))
+        .unwrap();
+    let switch = "git checkout -qb moved-during-check";
+    c.call("goal.update", start(switch)).unwrap();
+    let changed = finish(&mut c, &rig, switch, session.clone());
+    assert_eq!(changed["status"], "succeeded");
+    let out = c.call("goal.update", settle(&changed)).unwrap();
+    assert_eq!(out["next"], "continue");
+    assert_eq!(out["goal"]["checks"][0]["verification"], "inconclusive");
     c.call("goal.update", json!({"session":"proof","op":"clear"}))
         .unwrap();
     let writes = "printf changed > a.txt";
@@ -325,7 +342,12 @@ fn a_goal_never_drops_a_criterion_or_continues_the_same_turn_twice() {
     assert!(a.call("goal.update", start.clone()).is_err());
     start["criteria"] = json!([{"text":"required", "command":"false"}]);
     let goal = a.call("goal.update", start.clone()).unwrap()["goal"].take();
-    let passed = finish(&mut a, &rig, "true", json!({"session":"shared"}));
+    let guard = json!({"session":"shared","goal_check":{"id":goal["id"],"turn":0}});
+    // Even a successful check must not run twice while two clients of this
+    // session race to settle a turn. Recover its receipt instead.
+    let passed = finish(&mut a, &rig, "true", guard.clone());
+    let repeated = self::start(&mut b, &rig, "true", guard.clone()).unwrap();
+    assert_eq!(repeated["id"], passed["id"]);
     let settle = json!({"op":"settle","session":"shared","goal_id":goal["id"],"turn":0,"run":passed["id"],"tokens":1,"tools":1});
     assert_eq!(
         a.call("goal.update", settle.clone()).unwrap()["next"],
@@ -334,12 +356,278 @@ fn a_goal_never_drops_a_criterion_or_continues_the_same_turn_twice() {
     let replay = b.call("goal.update", settle.clone()).unwrap();
     assert_eq!(replay["next"], "none");
     assert_eq!(replay["goal"]["turns"], 1);
+    assert!(self::start(&mut b, &rig, "true", guard.clone()).is_err());
     a.call("goal.update", json!({"op":"clear","session":"shared"}))
         .unwrap();
     a.call("goal.update", start).unwrap();
     let late = b.call("goal.update", settle).unwrap();
     assert_eq!(late["next"], "none");
     assert_eq!(late["goal"]["turns"], 0);
+    assert!(self::start(&mut b, &rig, "true", guard).is_err());
+    // A delayed progress update, hard limit or end-of-turn cleanup must
+    // not act on the replacement, even if it reuses the same objective.
+    for mut op in [
+        json!({"op":"update","progress":"earlier"}),
+        json!({"op":"update","item":1,"evidence":"earlier"}),
+        json!({"op":"stop","reason":"earlier"}),
+        json!({"op":"clear"}),
+    ] {
+        op["session"] = json!("shared");
+        op["goal_id"] = goal["id"].clone();
+        let err = b.call("goal.update", op).unwrap_err();
+        assert!(
+            err["message"].as_str().unwrap().contains("goal changed"),
+            "{err}"
+        );
+        let current = a.call("goal.get", json!({"session":"shared"})).unwrap();
+        assert_eq!(current["goal"], late["goal"]);
+    }
+    let repaired = b
+        .call(
+            "goal.update",
+            json!({"op":"clear","session":"shared","unreadable_only":true}),
+        )
+        .unwrap_err();
+    assert!(
+        repaired["message"]
+            .as_str()
+            .unwrap()
+            .contains("readable again")
+    );
+    b.call(
+        "goal.update",
+        json!({"op":"clear","session":"shared","goal_id":late["goal"]["id"]}),
+    )
+    .unwrap();
+}
+
+#[test]
+fn an_automatic_goal_check_must_still_be_authorized_before_it_starts() {
+    let rig = Rig::new();
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let command = "printf x >> ../checks";
+    let goal = a.call("goal.update", json!({"op":"start","session":"auto","cwd":rig.repo,"objective":"once","approved":true,"prefix":"set -e","check":command})).unwrap()["goal"].take();
+    let req = json!({"session":"auto", "goal_check":{"id":goal["id"],"turn":0}});
+    let exact = format!("set -e\n{command}");
+    for changed in [command, "set +e\nprintf x >> ../checks", "set -e\ntrue"] {
+        assert!(start(&mut a, &rig, changed, req.clone()).is_err());
+    }
+    assert!(!rig.home.join("checks").exists());
+    let passed = finish(&mut a, &rig, &exact, req.clone());
+    assert_eq!(passed["exit_code"], 0);
+    drop(a);
+    let mut reopened = rig.serve();
+    let original = start(&mut reopened, &rig, &exact, req.clone()).unwrap();
+    assert_eq!(original["id"], passed["id"]);
+    assert_eq!(rig.read("checks"), "x");
+    b.call(
+        "goal.update",
+        json!({"session":"auto", "op":"stop", "reason":"user stopped"}),
+    )
+    .unwrap();
+    assert!(start(&mut reopened, &rig, &exact, req.clone()).is_err());
+    let resumed = b
+        .call("goal.update", json!({"session":"auto","op":"resume"}))
+        .unwrap();
+    let stale_pause = b.call("goal.update", json!({"session":"auto","op":"pause","goal_id":goal["id"],"turn":0,"reason":"earlier client"})).unwrap();
+    assert_eq!(stale_pause["goal"]["state"], "active");
+    let late = reopened.call("goal.update", json!({"session":"auto","op":"settle","run":passed["id"],"goal_id":goal["id"],"turn":0,"tools":1,"tokens":4})).unwrap();
+    assert_eq!(late["next"], "none", "{late}");
+    assert_ne!(resumed["goal"]["id"], goal["id"]);
+    assert!(start(&mut reopened, &rig, &exact, req).is_err());
+    assert_eq!(rig.read("checks"), "x");
+
+    // The workspace is still identical, but pausing retired this receipt.
+    // Even a legacy settlement with no turn must not finish the next one.
+    let id = &resumed["goal"]["id"];
+    let req = json!({"session":"auto", "goal_check":{"id":id,"turn":0}});
+    let passed = finish(&mut reopened, &rig, &exact, req);
+    assert_eq!(passed["exit_code"], 0);
+    b.call(
+        "goal.update",
+        json!({"session":"auto","op":"pause","reason":"inspect"}),
+    )
+    .unwrap();
+    let after = b
+        .call("goal.update", json!({"session":"auto","op":"resume"}))
+        .unwrap();
+    assert_eq!(after["goal"]["turns"], 1);
+    for legacy in [true, false] {
+        let mut settle =
+            json!({"session":"auto","op":"settle","run":passed["id"],"tools":1,"tokens":2});
+        if !legacy {
+            settle["goal_id"] = id.clone();
+            settle["turn"] = json!(1);
+        }
+        let old = reopened.call("goal.update", settle).unwrap();
+        assert_eq!(old["next"], "none", "{old}");
+        assert_eq!(old["goal"], after["goal"]);
+    }
+
+    // A second client may stop it, not adopt a live check as its own or
+    // discharge an outstanding receipt with an unrelated settlement.
+    let slow = "printf ready > ../ready; exec sleep 15";
+    let g = b.call("goal.update", json!({"op":"start","session":"live","cwd":rig.repo,"objective":"stop","approved":true,"check":slow})).unwrap()["goal"].take();
+    let check = json!({"session":"live","goal_check":{"id":g["id"],"turn":0}});
+    let run = start(&mut reopened, &rig, slow, check.clone()).unwrap();
+    eventually("the automatic check runs", || {
+        rig.home.join("ready").exists()
+    });
+    let replay = start(&mut b, &rig, slow, check).unwrap_err();
+    assert!(
+        replay["message"]
+            .as_str()
+            .unwrap()
+            .contains("already running")
+    );
+    let ignored = b
+        .call(
+            "goal.update",
+            json!({"session":"live","op":"settle","goal_id":g["id"],"turn":0,"tools":1,"tokens":1}),
+        )
+        .unwrap();
+    assert_eq!(ignored["next"], "none");
+    assert_eq!(ignored["goal"]["check_run"], run["id"]);
+    b.call(
+        "goal.update",
+        json!({"session":"live","op":"stop","reason":"user stopped"}),
+    )
+    .unwrap();
+    let ended = reopened.wait(run["id"].as_str().unwrap());
+    assert_eq!(ended["status"], "cancelled", "{ended}");
+}
+
+#[test]
+fn an_unsettled_check_belongs_to_its_session_and_a_pause_retires_its_turn() {
+    let rig = Rig::new();
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let slow = "printf ready > ../ready; exec sleep 15";
+    let g = a.call("goal.update", json!({"op":"start","session":"owner","cwd":rig.repo,"objective":"pause","approved":true,"check":slow})).unwrap()["goal"].take();
+    let guard = json!({"session":"owner","goal_check":{"id":g["id"],"turn":0}});
+    let check = start(&mut a, &rig, slow, guard.clone()).unwrap();
+    eventually("the check runs", || rig.home.join("ready").exists());
+    let move_goal = json!({"op":"move","session":"owner","to":"other"});
+    assert!(b.call("goal.update", move_goal.clone()).is_err());
+    b.call(
+        "goal.update",
+        json!({"op":"pause","session":"owner","reason":"user paused"}),
+    )
+    .unwrap();
+    assert_eq!(a.wait(check["id"].as_str().unwrap())["status"], "cancelled");
+    let delayed = a
+        .call(
+            "goal.update",
+            json!({"session":"owner","op":"pause","limit":true,"until":1,"reason":"late reset"}),
+        )
+        .unwrap();
+    assert_eq!(delayed["goal"]["reason"], "user paused");
+    assert!(delayed["goal"]["until"].is_null());
+    assert!(b.call("goal.update", move_goal.clone()).is_err());
+    let resumed = b
+        .call("goal.update", json!({"session":"owner","op":"resume"}))
+        .unwrap()["goal"]
+        .take();
+    assert_eq!(resumed["turns"], 1, "{resumed}");
+    assert!(resumed["check_run"].is_null());
+    assert!(start(&mut a, &rig, slow, guard).is_err());
+    assert_eq!(resumed["checks"], json!([]));
+    b.call("goal.update", move_goal).unwrap();
+    let next = start(
+        &mut b,
+        &rig,
+        slow,
+        json!({"session":"other","goal_check":{"id":g["id"],"turn":1}}),
+    )
+    .unwrap();
+    assert_ne!(next["id"], check["id"]);
+    b.call(
+        "goal.update",
+        json!({"session":"other","op":"stop","reason":"finished"}),
+    )
+    .unwrap();
+    assert_eq!(b.wait(next["id"].as_str().unwrap())["status"], "cancelled");
+}
+
+#[test]
+fn a_missing_automatic_check_needs_inspection_not_another_try() {
+    let rig = Rig::new();
+    let mut a = rig.serve();
+    let command = "printf x >> ../checks";
+    let mut g = a.call("goal.update", json!({"session":"lost","op":"start","cwd":rig.repo,"objective":"once","approved":true,"check":command})).unwrap()["goal"].take();
+    let request = json!({"session":"lost","goal_check":{"id":g["id"],"turn":0}});
+    let file = rig
+        .home
+        .join(".local/state/oms-v2/cache")
+        .join(oms_core::cache::name("goal", &["lost"]));
+    g.as_object_mut().unwrap().remove("check_secs");
+    fs::write(&file, serde_json::to_vec(&g).unwrap()).unwrap();
+    let old = a.call("goal.get", json!({"session":"lost"})).unwrap();
+    assert!(old["goal"]["check_secs"].as_u64().unwrap() > 1);
+    let run = finish(&mut a, &rig, command, request.clone());
+    drop(a);
+    fs::remove_file(
+        rig.home
+            .join(".local/state/oms-v2/runs")
+            .join(run["id"].as_str().unwrap())
+            .join("run.json"),
+    )
+    .unwrap();
+    let mut b = rig.serve();
+    let refused = start(&mut b, &rig, command, request).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("not running it again")
+    );
+    let paused = b.call("goal.get", json!({"session":"lost"})).unwrap();
+    assert_eq!(paused["goal"]["state"], "paused");
+    assert!(
+        b.call("goal.update", json!({"session":"lost","op":"resume"}))
+            .is_err()
+    );
+    assert_eq!(rig.read("checks"), "x");
+}
+
+#[test]
+fn a_plan_reset_can_only_wake_its_original_pause_once_and_with_time_left() {
+    let rig = Rig::new();
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let start = json!({"session":"plan","op":"start","cwd":rig.repo,"objective":"test","criteria":[{"text":"ready"}]});
+    let g = a.call("goal.update", start).unwrap()["goal"].clone();
+    let file = rig
+        .home
+        .join(".local/state/oms-v2/cache")
+        .join(oms_core::cache::name("goal", &["plan"]));
+    // A reset that is due now, without advancing a real clock.
+    let mut paused = g.clone();
+    paused["state"] = json!("paused");
+    paused["until"] = json!(1);
+    paused["turns"] = json!(1);
+    paused["tokens"] = json!(15);
+    let wake = json!({"session":"plan","op":"resume","model":true,"goal_id":g["id"],"turn":1});
+    for (key, value) in [
+        ("deadline", json!(1)),
+        ("max_turns", json!(1)),
+        ("max_tokens", json!(15)),
+        ("id", json!("replacement")),
+        ("turns", json!(2)),
+        ("state", json!("stopped")),
+    ] {
+        let mut changed = paused.clone();
+        changed[key] = value;
+        let saved = serde_json::to_vec(&changed).unwrap();
+        fs::write(&file, &saved).unwrap();
+        assert!(a.call("goal.update", wake.clone()).is_err(), "{key}");
+        assert_eq!(fs::read(&file).unwrap(), saved);
+    }
+    fs::write(&file, serde_json::to_vec(&paused).unwrap()).unwrap();
+    let awake = a.call("goal.update", wake.clone()).unwrap();
+    assert_eq!(awake["goal"]["state"], "active");
+    assert!(b.call("goal.update", wake).is_err());
 }
 
 #[test]
@@ -595,8 +883,20 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let error = c.try_run("and more", json!({"session": "s1"})).unwrap_err();
     assert_eq!(error["data"]["kind"], "limit_reached", "{error}");
     assert!(message(error).contains("lets 1 agents run at once"));
+    // The detached scheduler and a second Pi have their own live maps.
+    // Neither gets a fresh allowance for the same active goal.
+    let mut peer = rig.serve();
+    let error = peer
+        .try_run("other request", json!({"session":"s1"}))
+        .unwrap_err();
+    assert_eq!(error["data"]["kind"], "limit_reached", "{error}");
+    assert!(message(error).contains("lets 1 agents run at once"));
+    let separate = peer.run("unrelated", json!({"session":"other"}));
     rig.put("open", "");
     c.wait(&busy);
+    assert_eq!(peer.wait(&separate)["status"], "succeeded");
+    let next = peer.run("other request", json!({"session":"s1"}));
+    assert_eq!(peer.wait(&next)["status"], "succeeded");
     // A criterion without a command can only be claimed, so such a goal is never
     // met by ticks.
     let taken = json!({"session": "taken", "op": "start", "cwd": cwd, "objective": "x", "criteria": [{"text": "y"}]});
@@ -647,12 +947,25 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     c.call("goal.update", clear).unwrap();
     let refused = c.call("goal.update", claim).unwrap_err();
     assert!(message(refused).contains("only an active goal takes ticks"));
+    // No crash window with two active owners: move the file itself. Holding
+    // the old descriptor excludes an inode reused after unlink.
+    use std::os::unix::fs::MetadataExt;
+    let path = |s: &str| {
+        rig.home
+            .join(".local/state/oms-v2/cache")
+            .join(oms_core::cache::name("goal", &[s]))
+    };
+    let source = fs::File::open(path("s1")).unwrap();
     c.call(
         "goal.update",
         json!({"session": "s1", "op": "move", "to": "s2"}),
     )
     .unwrap();
     assert_eq!(get(&mut c, "s1"), Value::Null);
+    assert_eq!(
+        source.metadata().unwrap().ino(),
+        fs::metadata(path("s2")).unwrap().ino()
+    );
     // A tick without a run is only claimed, even for a criterion with a command, and
     // a claim meets nothing.
     let claim = json!({"session": "s2", "op": "update", "item": 2, "evidence": "the tests pass"});

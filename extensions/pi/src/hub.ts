@@ -7,7 +7,7 @@ import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWith
 import { Catalog } from "./catalog.ts";
 import { type Core, findCore, panelSnapshot } from "./core.ts";
 import * as format from "./format.ts";
-import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession } from "./protocol.ts";
+import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession, type UsageGroup } from "./protocol.ts";
 import { Diff, detail } from "./review.ts";
 import { fireLine, line } from "./schedule.ts";
 import { ICONS } from "./view.ts";
@@ -57,6 +57,7 @@ export class Hub implements Component {
 	private readonly cancelling = new Set<string>();
 	private selected: string | undefined;
 	private catalog: Catalog | undefined;
+	private routeUsage: Promise<UsageGroup[] | undefined> | undefined;
 	private refreshCatalog = false;
 	/** The models tab lists every model, not the newest of each family. */
 	private all = false;
@@ -150,6 +151,7 @@ export class Hub implements Component {
 				this.refreshCatalog = false;
 				this.message = "Loading…";
 				this.catalog = undefined;
+				this.routeUsage = undefined;
 				this.problem = undefined;
 				const data = await panelSnapshot(this.host.core, refresh);
 				const main = await this.host.main();
@@ -277,6 +279,23 @@ export class Hub implements Component {
 		}
 	}
 
+	private async openCatalog(tab: "providers" | "models"): Promise<void> {
+		const catalog = this.catalog;
+		const row = catalog?.select(tab);
+		if (!row) return;
+		const reader = this.reader = { run: "", title: row.title, text: row.info() };
+		this.top = 0;
+		this.follow = false;
+		if (!row.model) return;
+		this.routeUsage ??= this.host.core.call("usage.summary", { by: "route", since_secs: 28 * 86400 })
+			.then(({ summary }) => summary?.by === "route" && Array.isArray(summary.groups) ? summary.groups : undefined)
+			.catch(() => undefined);
+		const usage = await this.routeUsage;
+		if (this.closed || this.catalog !== catalog || this.tab !== tab || this.reader !== reader || !usage) return;
+		reader.text = row.info(usage);
+		this.host.redraw();
+	}
+
 	private question({ run, apply }: NonNullable<Hub["asking"]>, width: number): string[] {
 		const failed = run.verified?.passed === false ? "Its verify command failed. " : "";
 		const target = apply ? `${failed}Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
@@ -339,7 +358,8 @@ export class Hub implements Component {
 		const plan = this.plans[this.plan];
 		if (this.tab === "schedules" && !this.reader && key("up", "k", "down", "j", "x", "p")) {
 			const open = plan?.state === "active" || plan?.state === "paused";
-			if (key("x") && plan && open) this.dropping = plan;
+			const starting = plan?.state === "done" && plan.history.at(-1)?.outcome === "starting";
+			if (key("x") && plan && (open || starting)) this.dropping = plan;
 			// The user's key is their yes to resume what it does.
 			else if (key("p") && plan && open) this.act(this.host.core.call("schedule.set", { id: plan.id, op: plan.state === "active" ? "pause" : "resume", approved: true }));
 			else this.plan = Math.min(Math.max(0, this.plans.length - 1), Math.max(0, this.plan + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
@@ -385,10 +405,7 @@ export class Hub implements Component {
 				if (tab === "models" && key("a")) this.all = !this.all;
 				this.catalog?.toggle(tab, key("a"));
 			} else if (key("enter")) {
-				const detail = this.catalog?.select(tab);
-				if (detail) this.reader = { run: "", ...detail };
-				this.top = 0;
-				this.follow = false;
+				void this.openCatalog(tab);
 			}
 		}
 		if (key("escape", "q", "ctrl+c")) {

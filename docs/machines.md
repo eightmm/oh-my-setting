@@ -178,10 +178,20 @@ machine that failed alone for one to fifteen minutes. `--since` counts in whole 
 by itself: no HUD frame and no timer, only you or the agent, through `oms_machines` with `clusters`. An `until` that is over, or
 `enabled = false`, keeps a machine out of both views.
 
-`--gpus` gives observations, no plan: for each Slurm machine whether OMS may send such a job there,
-by `[machines.NAME.submit]` and the jobs OMS has there, and if so the GPUs of that kind that no job
-held when asked. That is no promise of a start: Slurm decides, also by your priority and its limits.
-Machines that your limits rule out are not asked.
+`--gpus` ranks candidates, not reservations. Machines ruled out by
+`[machines.NAME.submit]` or existing OMS allocations are not contacted.
+A job must fit one permitted partition at the requested GPU type and time
+limit. OMS does not add up overlapping partitions or treat different models
+on one node as the same GPU. It lists potential fits first, then unknowns,
+then exclusions. Within a tier it prefers enough observed free GPUs, then
+more free GPUs and finally the machine name. A busy partition may still fit
+later. Check the single-node count if the job cannot span nodes.
+
+A missing reading, incomplete job array, or unverified allocation on a
+configured account cannot establish eligibility. The free count is conservative
+when usage cannot be attributed to a model. A queue snapshot does not predict
+wait time or establish GPU memory, RAM, dataset or environment compatibility.
+Slurm decides when a job starts. This lookup submits and cancels nothing.
 
 Where something runs decides how long it lives:
 
@@ -272,7 +282,16 @@ Each earlier run is judged against the new one as `comparable`, `partially_compa
 | `quality` | dataset, its version and split, evaluation budget. A fingerprint counts when either side has it | GPUs, CPU, CUDA, driver, the machine |
 | none | every condition either side has, the machine and the computer | |
 
-A condition one side lacks makes the result `unknown`, never the same. For a job read with `--from`,
+A missing required condition makes the result `unknown`, never the same.
+That includes `unknown`, `n/a`, `?`, redacted values and values near the
+record limit, even if both sides show the same text. An optional condition
+with such a value allows at most a partial comparison. A redacted or possibly
+truncated command cannot establish a match either. A UTF-8 prefix may end
+three bytes short of the cut, so the last four sizes up to the 200-byte
+condition and 500-byte command limits are ambiguous. Use short identifiers
+and commands when you need matched repeats.
+
+For a job read with `--from`,
 the GPU count and kind Slurm gave it on its compute nodes, as `a100`, stand for `gpu_count` and
 `gpu_model` when none is given, never what the login node has. Rows of the job that disagree leave
 them unknown. A value given with `--set` or `--meta` wins, and one that differs from Slurm's is
@@ -290,10 +309,23 @@ both versions. Without seed labels, the original comparison of individual observ
 “Did the change help on the same seeds?” For comparable groups with repeats on both sides,
 OMS also averages runs within each known seed, then gives each **shared seed** equal weight.
 It shows this code versus the earlier code and counts better, worse and tied seeds using the
-metric's direction. Differences within floating-point roundoff count as ties. A missing,
+metric's direction. Signed differences are **current minus previous**, in the original
+units even when smaller is better. The first ten seed differences are listed; the count,
+mean, median and sample standard deviation (at least two pairs) use all pairs. Differences
+within floating-point roundoff count as zero. If even one difference is out of range,
+OMS withholds the difference summary rather than discarding that seed. A missing,
 redacted or possibly truncated label cannot establish a pair. Running an easy seed
-more often can raise the overall mean even if every matched seed got worse. Neither comparison
-is a test of statistical significance.
+more often can raise the overall mean even if every matched seed got worse.
+
+With 6–100 shared seeds OMS also reports a two-sided, distribution-free confidence
+interval for the **median paired difference**, not the pooled mean or the probability
+of a win. Coverage is at least 95% if the recorded seed differences are independent,
+representative draws from the same population. OMS cannot establish this: seed labels
+are exact strings, not proof of independence. Don't interpret the interval that way
+for hand-picked seeds or repeated looks chosen by their results. The endpoints are
+the k-th smallest and k-th largest differences, with the largest k satisfying
+`40 × sum(binomial(n, i), i = 0..k−1) ≤ 2^n`. Fewer than six pairs cannot meet the
+coverage bound; above 100 the exact integer calculation is omitted, not subsampled.
 
 A run read with `--from` whose files are not the ones here now is flagged, and so is a run whose
 commit is unknown. Private files that `on` leaves here, such as `.env`, are no part of the code's

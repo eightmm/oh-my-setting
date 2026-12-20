@@ -5,7 +5,7 @@
 use crate::{
     quota::Quota,
     store::Store,
-    types::{Action, FailureKind, Mode, RunRecord, RunStatus, Verdict},
+    types::{Action, FailureKind, Mode, RunRecord, RunStatus, Usage, Verdict},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -57,6 +57,8 @@ struct Ran {
     patch: bool,
     input_tokens: u64,
     output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached_tokens: Option<u64>,
     credits: Option<f64>,
 }
 
@@ -155,6 +157,9 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         patch: run.patch.is_some(),
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
+        cached_tokens: (1..=usage.input_tokens)
+            .contains(&usage.cached_tokens)
+            .then_some(usage.cached_tokens),
         credits: usage.credits,
     });
     record(store, &row);
@@ -223,6 +228,8 @@ pub enum By {
     Provider,
     Login,
     Model,
+    /// Exact login and full model ID, not the shared provider or vendor.
+    Route,
     Action,
 }
 
@@ -256,6 +263,9 @@ pub struct Group {
     pub patches: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Positive provider cache reads, included in input. Missing or zero
+    /// cannot establish whether a provider reports cache usage at all.
+    pub cached_tokens: Option<u64>,
     pub credits: Option<f64>,
 }
 
@@ -306,6 +316,69 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdi
     })
 }
 
+/// Measurements for an explicit dry run only. Include unsuccessful requests
+/// and time spent queued or trying fallbacks. The ledger knows the final login,
+/// not the cost of individual attempts or subsequent integration work.
+#[derive(Default)]
+struct Cost {
+    elapsed: Vec<u64>,
+    input: Vec<u64>,
+    unsuccessful: usize,
+}
+
+impl Cost {
+    fn describe(mut self) -> String {
+        let n = self.elapsed.len();
+        let median = |v: &mut [u64]| {
+            v.sort_unstable();
+            v[(v.len() - 1) / 2].midpoint(v[v.len() / 2])
+        };
+        let caution = if n < 8 { " (small sample)" } else { "" };
+        let seconds = median(&mut self.elapsed);
+        let input = match self.input.len() {
+            0 => "input unknown".into(),
+            count => format!(
+                "median input {} tokens ({count} reported)",
+                median(&mut self.input)
+            ),
+        };
+        format!(
+            "28d: n={n}{caution}, {} unsuccessful, median wall {seconds}s, {input}",
+            self.unsuccessful
+        )
+    }
+}
+
+pub(crate) fn costs(
+    store: &Store,
+    action: Action,
+    mode: Mode,
+) -> HashMap<(String, String), String> {
+    let mut costs = HashMap::new();
+    let now = crate::now();
+    for (r, _, _) in history(store, now - 4 * WEEK) {
+        if r.action != action
+            || r.mode != mode
+            || r.status.is_live()
+            || r.finished > now
+            || r.created < 0
+            || r.finished < r.created
+        {
+            continue;
+        }
+        let Some(model) = r.model else { continue };
+        let key = (r.login, crate::served::outcome_key(&model));
+        let cost = costs.entry(key).or_insert_with(Cost::default);
+        cost.elapsed.push((r.finished - r.created) as u64);
+        cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
+        // Older rows used zero for an absent provider report.
+        if r.input_tokens != 0 {
+            cost.input.push(r.input_tokens);
+        }
+    }
+    costs.into_iter().map(|(k, c)| (k, c.describe())).collect()
+}
+
 /// A reply alone is no evidence. Only explicit decisions or actual patch
 /// adoption count; a failed check may be infrastructure, not model quality.
 pub(crate) fn outcomes(
@@ -340,12 +413,19 @@ pub(crate) fn outcomes(
 }
 
 pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
-    let since = crate::now() - since_secs.clamp(60, LONGEST);
+    let now = crate::now();
+    let since = now - since_secs.clamp(60, LONGEST);
     let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
     for (r, verdict, applied) in history(store, since) {
+        if r.finished > now || r.status.is_live() {
+            continue;
+        }
         let key = match by {
             By::Provider => r.provider,
             By::Login => r.login,
+            // Login IDs cannot contain '/'. Never attribute an unnamed model
+            // to a real model called `default`.
+            By::Route => format!("{}/{}", r.login, r.model.as_deref().unwrap_or_default()),
             By::Model => format!("{}/{}", r.provider, r.model.as_deref().unwrap_or("default")),
             By::Action => serde_json::to_value(r.action)
                 .ok()
@@ -368,7 +448,10 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
             }
         }
         g.fell_back += u32::from(r.fallbacks > 0);
-        if let Some(started) = r.started {
+        if let Some(started) = r.started
+            && r.created >= 0
+            && (r.created..=r.finished).contains(&started)
+        {
             took.push(r.finished - started);
             *waited += started - r.created;
         }
@@ -387,10 +470,13 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
                 g.adopted.yes += u32::from(taken || applied);
             }
         }
-        g.input_tokens += r.input_tokens;
-        g.output_tokens += r.output_tokens;
+        g.input_tokens = g.input_tokens.saturating_add(r.input_tokens);
+        g.output_tokens = g.output_tokens.saturating_add(r.output_tokens);
+        if let Some(read) = r.cached_tokens.filter(|n| (1..=r.input_tokens).contains(n)) {
+            g.cached_tokens = Some(g.cached_tokens.unwrap_or_default().saturating_add(read));
+        }
         if let Some(c) = r.credits {
-            *g.credits.get_or_insert(0.0) += c;
+            g.credits = Usage::add_credits(g.credits, c);
         }
     }
     let mean = |v: &[i64]| (!v.is_empty()).then(|| v.iter().sum::<i64>() / v.len() as i64);
@@ -409,7 +495,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
         .collect();
     let mut trends: BTreeMap<(String, String), Trend> = BTreeMap::new();
     rows(&place(store, "quota.jsonl"), |r: Reading| {
-        if r.at < since {
+        if r.at < since || r.at > now {
             return;
         }
         let t = trends
@@ -490,11 +576,14 @@ pub fn text(s: &Summary) -> String {
             let s = if g.patches == 1 { "" } else { "es" };
             parts.push(format!("{} patch{s}, {adopted}", g.patches));
         }
-        if g.input_tokens + g.output_tokens > 0 {
+        if g.input_tokens > 0 || g.output_tokens > 0 {
             parts.push(format!(
                 "{} tokens in, {} out as providers reported",
                 g.input_tokens, g.output_tokens
             ));
+            if let Some(read) = g.cached_tokens {
+                parts.push(format!("{read} input tokens reported read from cache"));
+            }
         }
         if let Some(c) = g.credits {
             parts.push(format!("{c:.1} credits as reported"));
@@ -523,7 +612,7 @@ pub fn text(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Failure, Usage};
+    use crate::types::Failure;
 
     #[test]
     fn the_ledger_keeps_counts_not_words_and_rotates_at_its_cap() {
@@ -551,8 +640,8 @@ mod tests {
         run.usage = Some(Usage {
             input_tokens: 10,
             output_tokens: 5,
-            cached_tokens: 0,
-            credits: None,
+            cached_tokens: 4,
+            credits: Some(f64::MAX),
         });
         ran(&store, &run, "codex");
         // A run settled twice counts once.
@@ -571,6 +660,7 @@ mod tests {
         assert_eq!(g.adopted, Share { of: 1, yes: 1 });
         assert_eq!((g.input_tokens, g.output_tokens), (10, 5));
         assert_eq!(g.median_secs, Some(30));
+        assert_eq!(g.cached_tokens, Some(4), "a duplicate must not count twice");
         // A live run is not written.
         let mut live = run.clone();
         live.status = RunStatus::Running;
@@ -580,14 +670,20 @@ mod tests {
         let mut other = run.clone();
         other.id = "r2".into();
         other.started_at = Some(now - 10);
+        // A record without cache evidence stays compatible with older ledgers.
+        other.usage.as_mut().unwrap().cached_tokens = 0;
         ran(&store, &other, "codex");
         let two = &summary(&store, WEEK, By::Login).groups[0];
+        assert_eq!(two.cached_tokens, Some(4));
+        assert_eq!(two.credits, Some(f64::MAX));
         assert_eq!((two.median_secs, two.mean_wait_secs), (Some(20), Some(10)));
         other.provider = Some("pi".into());
         other.started_at = None;
+        other.usage.as_mut().unwrap().cached_tokens = 11;
         ran(&store, &other, "pi");
         let queued = &summary(&store, WEEK, By::Login).groups[1];
         assert_eq!((queued.median_secs, queued.mean_wait_secs), (None, None));
+        assert_eq!(queued.cached_tokens, None, "cannot exceed input");
         // Quota rows only on change.
         let mut q = crate::quota::Quota {
             windows: vec![crate::quota::Window {
@@ -638,6 +734,44 @@ mod tests {
         let across = summary(&store, WEEK, By::Provider);
         assert_eq!(across.groups[0].runs, 2);
         assert_eq!(across.groups[1].median_secs, Some(4));
+
+        // Time covers the whole request, not just execution. Duplicate IDs,
+        // future observations and unknown token counts cannot bias the medians.
+        let costs_for = || costs(&store, Action::Delegate, Mode::Write);
+        let key = ("codex-work".to_string(), "gpt-x".to_string());
+        assert_eq!(
+            costs_for()[&key],
+            "28d: n=2 (small sample), 2 unsuccessful, median wall 30s, median input 10 tokens (2 reported)"
+        );
+        let mut sample = run.clone();
+        sample.provider = Some("other".into());
+        sample.usage = None;
+        sample.id = "unreported".into();
+        ran(&store, &sample, "other");
+        sample.id = "future".into();
+        sample.finished_at = Some(now + WEEK);
+        ran(&store, &sample, "other");
+        let other = ("other".to_string(), "gpt-x".to_string());
+        assert_eq!(
+            costs_for()[&other],
+            "28d: n=1 (small sample), 1 unsuccessful, median wall 30s, input unknown"
+        );
+        assert!(costs(&store, Action::Delegate, Mode::ReadOnly).is_empty());
+        // No model, a model literally called default and a qualified Pi
+        // model are three routes. A reversed clock cannot time one.
+        sample.finished_at = Some(now);
+        sample.started_at = Some(now + 1);
+        for model in ["", "default", "vllm/small"] {
+            sample.id = format!("case-{model}");
+            sample.model = (!model.is_empty()).then(|| model.to_string());
+            ran(&store, &sample, "other");
+        }
+        let by_route = summary(&store, WEEK, By::Route);
+        for key in ["other/", "other/default", "other/vllm/small", "other/gpt-x"] {
+            let row = by_route.groups.iter().find(|r| r.key == key).unwrap();
+            assert_eq!(row.runs, 1);
+            assert_eq!(row.median_secs, (key == "other/gpt-x").then_some(30));
+        }
 
         // A missing kind differs from a recorded Unknown. Neither cancellations
         // nor successful runs contribute to the total, even after recovery.

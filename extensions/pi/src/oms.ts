@@ -762,8 +762,8 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const goal = goals(pi, {
 		core, sessionGuard,
-		command: async (ctx, line, timeout) => {
-			const run = await command(pi, core, ctx, line, timeout);
+		command: async (ctx, line, expected, timeout) => {
+			const run = await command(pi, core, ctx, line, expected, timeout);
 			checks.add(run.id);
 			return run;
 		},
@@ -1020,7 +1020,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (event.reason !== "quit") await notifier.flush();
 		notifier.close();
 		context = undefined;
-		goal.leave();
+		await goal.leave();
 		hud.stop(event.reason !== "quit");
 		chosen.limited = event.reason === "reload" && goal.limited();
 		if (event.reason === "quit") delete shelf[CHOSEN];

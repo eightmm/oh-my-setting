@@ -120,8 +120,8 @@ pub fn events(row: &Value) -> Vec<Event> {
             let cached = count(&usage, "cache_read_input_tokens");
             let mut out = vec![Event::Usage(Usage {
                 input_tokens: count(&usage, "input_tokens")
-                    + count(&usage, "cache_creation_input_tokens")
-                    + cached,
+                    .saturating_add(count(&usage, "cache_creation_input_tokens"))
+                    .saturating_add(cached),
                 output_tokens: count(&usage, "output_tokens"),
                 cached_tokens: cached,
                 ..Usage::default()

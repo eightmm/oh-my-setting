@@ -43,7 +43,7 @@ pub fn events(row: &Value) -> Vec<Event> {
                 .flatten()
                 .filter(|m| text(m, "unit") == "credit")
                 .filter_map(|m| m.get("value")?.as_f64())
-                .reduce(|a, b| a + b);
+                .fold(None, Usage::add_credits);
             let usage = |credits| {
                 Event::Usage(Usage {
                     credits: Some(credits),

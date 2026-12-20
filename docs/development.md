@@ -26,6 +26,17 @@ Measure read-only enforcement with a live attempt to write before you claim it.
 **Try another Pi version:** `PI_TEST_BIN=/path/to/pi npm test` in
 `extensions/pi`. The tested version is pinned in `package.json`.
 
+**Measure the experimental Pi SDK path:** in `extensions/pi`, run
+`node tests/sdk.ts` separately from the gate. It creates a private HOME,
+uses a loopback responder and emits JSON lines, not tasks or credentials.
+Boot/import and each task's first request, round trip, RSS and cancellation
+are separate. Exclude the first task of each process for warm measurements;
+include it for a cold or whole-batch comparison. The 20 queued submissions
+share two execution slots, not 20 active sessions. Intentionally failed,
+aborted and out-of-scope reads count as successful test cases only if they
+fail as expected. The result is a lifecycle test, not a benchmark of a
+model's answers or a production SDK routing switch.
+
 **Change the protocol:** edit `tests/fixtures/protocol.json` first; both test
 suites then fail until `rpc.rs` and `protocol.ts` agree with it. A live core can
 survive an extension reload. Keep optional data readable on both sides. If an
