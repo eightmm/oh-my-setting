@@ -1352,7 +1352,22 @@ impl Checkout {
         more.retain(|name| !left_out.contains(name));
         left_out.append(&mut more);
         let names = ["diff", "--cached", "--name-status", &self.base];
-        let files = git(&self.path, &names, &env).await?;
+        let mut files = git(&self.path, &names, &env).await?;
+        // Compare against the worker's base, not its index: a worker can run
+        // `git add .`, and an untracked user file may already be in the base.
+        // Suspected cache files stay recoverable on the shelf, not in the patch.
+        let cache: Vec<_> = files
+            .lines()
+            .filter_map(|l| l.strip_prefix("A\t"))
+            .filter(|name| python_cache(&self.path, &unquote(name)))
+            .collect();
+        if !cache.is_empty() {
+            let args = ["update-index", "--force-remove", "--stdin"];
+            let list = cache.join("\n") + "\n";
+            git_with(&self.path, &args, &env, list.into_bytes()).await?;
+            left_out.extend(cache.into_iter().map(String::from));
+            files = git(&self.path, &names, &env).await?;
+        }
         let named: HashSet<_> = left_out.iter().map(|name| unquote(name)).collect();
         let written = |path: &Path, later| later && !named.contains(path);
         let (marked, converted) = uncovered(&self.path, &env, self.made, written).await?;
@@ -1520,6 +1535,17 @@ impl Checkout {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
+}
+
+fn python_cache(root: &Path, path: &Path) -> bool {
+    let ext = path.extension().and_then(|e| e.to_str());
+    if !matches!(ext, Some("pyc" | "pyo")) {
+        return false;
+    }
+    let parent = path.parent().and_then(Path::file_name);
+    let source = root.join(path.with_extension("py"));
+    parent.is_some_and(|d| d == "__pycache__")
+        || source.symlink_metadata().is_ok_and(|m| m.is_file())
 }
 
 #[cfg(test)]
@@ -1856,6 +1882,53 @@ mod tests {
         let change = copy.change(&tmp.join("p")).await.unwrap();
         assert!(change.left_out.iter().any(|f| f == ".gitmodules"));
         copy.remove().await;
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[tokio::test]
+    async fn new_python_cache_files_are_shelved_not_adopted_or_lost() {
+        let tmp = std::env::temp_dir().join(format!("oms-v2-pyc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(repo.join("pkg/__pycache__")).unwrap();
+        sh(
+            &repo,
+            "git init -q; git config user.name t; git config user.email t@example.invalid
+            echo x=1 > pkg/n.py; echo tracked > pkg/__pycache__/m.cpython-312.pyc
+            git add -f .; git commit -qm i
+            echo user > pkg/__pycache__/u.cpython-312.pyc",
+        );
+        let copy = Checkout::create(&repo, &own(&tmp), None).await.unwrap();
+        sh(
+            &copy.path,
+            "test -f pkg/__pycache__/u.cpython-312.pyc
+            echo new > pkg/__pycache__/m.cpython-312.pyc
+            echo gen > pkg/__pycache__/n.cpython-312.pyc
+            git add -f pkg/__pycache__/n.cpython-312.pyc
+            echo legacy > pkg/n.pyc; echo deliberate > lib.pyc; echo x=2 > pkg/n.py",
+        );
+        let patch = tmp.join("p");
+        let change = copy.change(&patch).await.unwrap();
+        assert_eq!(
+            change.files,
+            [
+                "A\tlib.pyc",
+                "M\tpkg/__pycache__/m.cpython-312.pyc",
+                "M\tpkg/n.py"
+            ]
+        );
+        assert_eq!(
+            change.left_out,
+            ["pkg/__pycache__/n.cpython-312.pyc", "pkg/n.pyc"]
+        );
+        let shelf = tmp.join("shelf");
+        assert!(copy.shelve(&change.left_out, &shelf).await.is_ok());
+        assert_eq!(
+            sh(&shelf, "cat pkg/n.pyc pkg/__pycache__/n.cpython-312.pyc"),
+            "legacy\ngen\n"
+        );
+        sh(&repo, "git apply ../p; test ! -e pkg/n.pyc; test ! -e pkg/__pycache__/n.cpython-312.pyc
+            grep -q user pkg/__pycache__/u.cpython-312.pyc; grep -q new pkg/__pycache__/m.cpython-312.pyc");
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

@@ -1230,7 +1230,7 @@ fn report(run: &RunRecord, text: &str) {
     }
     if let Some(copy) = &run.kept {
         say!(
-            "\nnot in a patch, or not as written (Git ignores, refuses or converts these, or they are repositories): {}\nkept in: {copy}",
+            "\nnot in a patch, or not as written (possible bytecode, repositories, or files Git ignores, refuses or converts): {}\nkept in: {copy}",
             run.left_out.join(", ")
         );
     } else if run.patch.is_none()

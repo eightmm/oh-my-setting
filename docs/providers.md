@@ -114,8 +114,14 @@ for the worker.
   bwrap the probe found.
 - Every worker, of any CLI, and every Git command of the core get a `PATH`
   without empty or relative folders, which would find a program in the copy.
+- A new `.pyc` or `.pyo` in `__pycache__` or beside its `.py` source is
+  treated as possible generated output, even after `git add`. OMS compares
+  with the worker's starting snapshot, not just the index. Existing files,
+  including untracked user inputs in that snapshot, remain eligible for edits.
+  Suspected additions that would enter the patch are kept separately, not
+  silently discarded, and prevent automatic inclusion in a combined batch.
 - What a write run leaves out of its patch (files Git ignores, refuses or
-  converts, and repositories) moves next to the patch, in the run's
+  converts, suspected bytecode and repositories) moves next to the patch, in the run's
   `left-out` folder, readable only by the user, and the copy is removed: a repository the worker made in
   it would apply its own settings, and run their programs, when the user ran
   `git` there. In that folder each `.git` becomes `.git.left-out`, as does the

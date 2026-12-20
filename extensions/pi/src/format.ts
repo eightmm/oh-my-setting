@@ -115,7 +115,7 @@ export function facts(run: Run): string {
 		}
 	}
 	if (run.kept) {
-		out.push(`Not in a patch as written (Git ignores, converts or refuses these): ${run.left_out.join(", ")}. Kept in ${run.kept}`);
+		out.push(`Not in a patch as written (Git exclusions, conversions or cache): ${run.left_out.join(", ")}. Kept in ${run.kept}`);
 	} else if (!run.patch && run.action === "delegate" && run.mode === "write" && run.status === "succeeded") {
 		// Small models sometimes report an edit they never made.
 		out.push("No file was changed, whatever the report says.");
