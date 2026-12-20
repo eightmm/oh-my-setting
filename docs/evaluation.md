@@ -245,6 +245,35 @@ output 2,344 vs 3,018, requests 36 vs 39. No cache counts were reported.
 All missed the predeclared 20/21 minimum. **Keep direct worker access**;
 the lower token count is an experiment, not a shipped improvement.
 
+### Reusable Pi SDK process (experiment only)
+
+`node tests/sdk.ts` in `extensions/pi` uses the pinned official SDK and no
+real providers. Each task has fresh in-memory settings and conversation, a
+new session ID, synthetic model configuration and either no tools or one
+read tool backed by a task-private map. The fixture checks every request's
+model, dummy authorization, tool list and conversation markers. It exercises
+cancellation, provider errors, denied reads, two-step reads, process recycle,
+a crash with a request pending (interrupted, never replayed), recovery and
+idle exit. The 1 KiB and 20 KiB inputs measure transport, not summary quality.
+
+One run: 100 sequential tasks, 20 queued through two slots, one interrupted
+and one settled after restart. Three process boots took a median 335 ms,
+including 281 ms for import. The 99 warm sequential cases reached the first
+request in 3.59 / 6.33 ms and settled in 5.00 / 8.70 ms (median / p95).
+The 20 queued cases, including cold starts but timed from dispatch, took
+11.10 / 70.99 ms to first request. These timings exclude fixture creation.
+In a separate 16-pair read control, an in-process SDK session vs fresh Pi
+CLI reached first request in 6.27 vs 366.23 ms median, settled in 8.34 vs
+382.64 ms. These are not end-to-end inference speedups.
+
+A longer unrecycled prototype showed rising median PSS across 100-task
+blocks (145 to 169 thousand KiB). Recycling limits a process's lifetime;
+it does not prove absence of leaks. A separate process is not a filesystem
+sandbox, dummy keys do not establish real account isolation, and the
+current CLI worker owns process-wide temporary-directory settings. Keep
+production CLI isolation, billing and cancellation. No SDK process starts
+for an ordinary Pi session, and no SDK fallback is used for real requests.
+
 ### Deterministic log extraction
 
 In a private `output.digest` fixture at three sizes the old reduction kept
