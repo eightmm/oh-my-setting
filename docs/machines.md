@@ -282,7 +282,16 @@ Each earlier run is judged against the new one as `comparable`, `partially_compa
 | `quality` | dataset, its version and split, evaluation budget. A fingerprint counts when either side has it | GPUs, CPU, CUDA, driver, the machine |
 | none | every condition either side has, the machine and the computer | |
 
-A condition one side lacks makes the result `unknown`, never the same. For a job read with `--from`,
+A missing required condition makes the result `unknown`, never the same.
+That includes `unknown`, `n/a`, `?`, redacted values and values near the
+record limit, even if both sides show the same text. An optional condition
+with such a value allows at most a partial comparison. A redacted or possibly
+truncated command cannot establish a match either. A UTF-8 prefix may end
+three bytes short of the cut, so the last four sizes up to the 200-byte
+condition and 500-byte command limits are ambiguous. Use short identifiers
+and commands when you need matched repeats.
+
+For a job read with `--from`,
 the GPU count and kind Slurm gave it on its compute nodes, as `a100`, stand for `gpu_count` and
 `gpu_model` when none is given, never what the login node has. Rows of the job that disagree leave
 them unknown. A value given with `--set` or `--meta` wins, and one that differs from Slurm's is

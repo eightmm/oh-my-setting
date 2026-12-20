@@ -122,6 +122,14 @@ pub fn visible(text: &str, lines: bool) -> String {
     text.chars().filter_map(one).collect()
 }
 
+/// Remote commands and benchmark records share this display bound. Near
+/// the boundary the recorded command may be a prefix, not an identity.
+pub const COMMAND_BYTES: usize = 500;
+
+pub fn command(text: &str) -> String {
+    redact(head(text, COMMAND_BYTES)).into_owned()
+}
+
 /// Cuts on a character boundary.
 pub fn head(text: &str, max: usize) -> &str {
     if text.len() <= max {

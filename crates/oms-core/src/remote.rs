@@ -810,7 +810,7 @@ pub async fn start(
         machine: asked.machine.into(),
         project,
         place,
-        command: scrub::redact(scrub::head(asked.command, 500)).into_owned(),
+        command: scrub::command(asked.command),
         started_at: crate::now(),
         seen_at: crate::now(),
         progress: Progress::Unknown,

@@ -580,7 +580,11 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
     if then.lower != now.lower {
         j.say(Incomparable, "other direction");
     }
-    if then.command != now.command {
+    if !complete(&then.command, scrub::COMMAND_BYTES)
+        || !complete(&now.command, scrub::COMMAND_BYTES)
+    {
+        j.say(Unknown, "command not fully known");
+    } else if then.command != now.command {
         j.say(Incomparable, "other command");
     }
     let kind = match (then.kind, now.kind) {
@@ -615,10 +619,13 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
             &[],
         ),
     };
-    let same = |x: &String, y: &String| x.eq_ignore_ascii_case(y);
+    let uncertain = |x: &String, y: &String| !known(x) || !known(y);
     for &key in &required {
         match (a.get(key), b.get(key)) {
-            (Some(x), Some(y)) if same(x, y) => {}
+            (Some(x), Some(y)) if uncertain(x, y) => {
+                j.say(Unknown, format!("{key} not fully known"))
+            }
+            (Some(x), Some(y)) if x.eq_ignore_ascii_case(y) => {}
             (Some(x), Some(_)) => j.say(Incomparable, format!("other {key} ({x})")),
             (None, None) => j.say(Unknown, format!("{key} unknown for both")),
             (None, _) => j.say(Unknown, format!("{key} unknown for the earlier run")),
@@ -630,7 +637,15 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
             continue;
         }
         match (a.get(key), b.get(key)) {
-            (Some(x), Some(y)) if same(x, y) => {}
+            (Some(x), Some(y)) if uncertain(x, y) => {
+                let level = if decisive.contains(&key) {
+                    Unknown
+                } else {
+                    PartiallyComparable
+                };
+                j.say(level, format!("{key} not fully known"));
+            }
+            (Some(x), Some(y)) if x.eq_ignore_ascii_case(y) => {}
             (Some(x), Some(_)) if decisive.contains(&key) => {
                 j.say(Incomparable, format!("other {key} ({x})"));
             }
@@ -735,13 +750,16 @@ fn mean(values: &[f64]) -> f64 {
     (values.iter().map(|v| v / scale).sum::<f64>() / n) * scale
 }
 
+fn complete(value: &str, cap: usize) -> bool {
+    // A truncated prefix can stop just before a four-byte character.
+    !value.trim().is_empty() && value.len() <= cap - 4 && !value.contains(scrub::MARK)
+}
+
 fn known(value: &str) -> bool {
-    // A truncated condition can stop just before a four-byte character.
-    value.len() <= CONDITION_BYTES - 4
-        && !value.contains(scrub::MARK)
+    complete(value, CONDITION_BYTES)
         && !matches!(
             value.trim().to_ascii_lowercase().as_str(),
-            "" | "unknown" | "n/a" | "?"
+            "unknown" | "n/a" | "?"
         )
 }
 
@@ -1264,6 +1282,25 @@ mod tests {
             "{text}"
         );
         assert_eq!(compare(&[], &now), "b 1250 at 3f2a91bc+2 files");
+        for command in [
+            format!("test {}", scrub::MARK),
+            "x".repeat(500),
+            "x".repeat(497),
+        ] {
+            let prior = Record {
+                command: command.clone(),
+                ..rec(1., "t1")
+            };
+            let current = Record {
+                command,
+                ..rec(2., "t2")
+            };
+            let text = compare(&[prior], &current);
+            assert!(
+                text.contains("unknown against") && !text.contains("best so far"),
+                "{text}"
+            );
+        }
     }
 
     fn with(kind: Option<Kind>, value: f64, tree: &str, conditions: &[(&str, &str)]) -> Record {
@@ -1465,6 +1502,21 @@ mod tests {
             level(&plain, &with(None, 1.0, "t2", &[("dataset", "CASF")])).0,
             Level::Comparable
         );
+        // Identical placeholders or clipped prefixes are not matched inputs.
+        let long = "x".repeat(CONDITION_BYTES);
+        for value in ["unknown", "N/A", "?", scrub::MARK, &long] {
+            for (kind, key, expected) in [
+                (quality, "dataset", Level::Unknown),
+                (quality, "dataset_fingerprint", Level::Unknown),
+                (None, "data", Level::Unknown),
+                (quality, "note", Level::PartiallyComparable),
+            ] {
+                let r = with(kind, 1., "t1", &[&data[..], &[(key, value)]].concat());
+                let (got, why) = level(&r, &r);
+                assert_eq!(got, expected, "{key}={value}: {why:?}");
+                assert_ne!(level(&q, &r).0, Level::Comparable);
+            }
+        }
     }
 
     #[test]
