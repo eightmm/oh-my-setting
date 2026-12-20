@@ -483,9 +483,10 @@ code, summary and log, and the environment: the system and the versions of the k
 programs the command names, asked in its directory with its environment before it ran.
 The commit, tree, machine and environment are recorded only for a job with
 `record_workspace`. Its `state` is `passed`, `failed`, `blocked` (it could not start) or
-`inconclusive` (timed out, cancelled, or the files changed while it ran), and `stale` when
-the files now differ from those it ran on, or nobody recorded them: an earlier result is
-never shown as one of the current files.
+`inconclusive` (timed out, cancelled, missing a complete observation, or inputs changed
+while it ran), and `stale` when inputs changed afterwards or no starting snapshot was
+recorded. Inputs include the checked-out commit and staging area, not just working-tree
+bytes: a command can test the index or compare against HEAD without editing a file.
 
 A failed or blocked result also carries a likely `cause`, with the `evidence` it was read
 from, so the model does not edit code for a failure the code did not cause; a stale or

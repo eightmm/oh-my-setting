@@ -313,6 +313,50 @@ fn every_method_and_notification_keeps_its_contract() {
 }
 
 #[test]
+fn a_check_needs_the_same_index_and_head_during_and_after_its_run() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    fs::write(rig.repo.join("Makefile"), "check:\n\tgit add a.txt\n").unwrap();
+    fs::write(rig.repo.join("a.txt"), "changed\n").unwrap();
+    let check = |c: &mut Client| {
+        let job = c
+            .call(
+                "job.start",
+                json!({"command":"make check", "cwd":rig.repo,
+            "env":{"PATH":"/usr/bin:/bin"}, "record_workspace":true}),
+            )
+            .unwrap();
+        let run = c.wait(job["run"]["id"].as_str().unwrap());
+        assert_eq!(run["status"], "succeeded", "{run}");
+        run
+    };
+    let discover = |c: &mut Client, run: &Value, expected: &str| {
+        let found = c.call("verify.discover", json!({"cwd":rig.repo})).unwrap();
+        let last = &found["checks"][0]["last"];
+        assert_eq!(last["run"], run["id"], "{found}");
+        assert_eq!(last["state"], expected, "{found}");
+    };
+    let run = check(&mut c);
+    let observation = &run["workspace_observation"];
+    assert_eq!(observation["before"]["tree"], observation["after"]["tree"]);
+    assert!(observation["before"]["index"].is_string());
+    assert!(observation["after"]["index"].is_string());
+    assert_ne!(
+        observation["before"]["index"],
+        observation["after"]["index"]
+    );
+    discover(&mut c, &run, "inconclusive");
+    let stable = check(&mut c);
+    discover(&mut c, &stable, "passed");
+    rig.git(&["reset", "-q", "--", "a.txt"]);
+    discover(&mut c, &stable, "stale");
+    rig.git(&["add", "a.txt"]);
+    rig.git(&["commit", "-qm", "same files, new head"]);
+    discover(&mut c, &stable, "stale");
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
 fn a_failed_check_names_the_commit_or_an_earlier_pass_before_the_code() {
     let rig = Rig::new();
     let mut c = rig.serve();
