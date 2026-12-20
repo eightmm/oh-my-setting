@@ -717,6 +717,14 @@ limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
 `agent.run` enforces for the session), the last 10 check results and the model's
 progress.
 
+For an active goal with a worker limit, every newly admitted agent reserves a
+place keyed by goal ID. Separate cores use the same file locks, including during
+queueing and retry. A handoff does not give the goal new places. As for global
+slots, the shared bank has at most 64 places. Release follows the end of the
+worker, not the delivery of its result. Local counting also includes agents
+already running when the goal was set. This is not retroactive across cores:
+workers started before the goal, or by an older binary, hold no reservation.
+
 Two Pi clients can share a session. Pi binds progress, criterion updates, stop,
 resume and cleanup to the goal ID it saw. Under the goals lock the core rejects
 stale requests, including cleanup of a stopped goal after a peer restarted it

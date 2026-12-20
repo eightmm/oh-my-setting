@@ -883,8 +883,20 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let error = c.try_run("and more", json!({"session": "s1"})).unwrap_err();
     assert_eq!(error["data"]["kind"], "limit_reached", "{error}");
     assert!(message(error).contains("lets 1 agents run at once"));
+    // The detached scheduler and a second Pi have their own live maps.
+    // Neither gets a fresh allowance for the same active goal.
+    let mut peer = rig.serve();
+    let error = peer
+        .try_run("other request", json!({"session":"s1"}))
+        .unwrap_err();
+    assert_eq!(error["data"]["kind"], "limit_reached", "{error}");
+    assert!(message(error).contains("lets 1 agents run at once"));
+    let separate = peer.run("unrelated", json!({"session":"other"}));
     rig.put("open", "");
     c.wait(&busy);
+    assert_eq!(peer.wait(&separate)["status"], "succeeded");
+    let next = peer.run("other request", json!({"session":"s1"}));
+    assert_eq!(peer.wait(&next)["status"], "succeeded");
     // A criterion without a command can only be claimed, so such a goal is never
     // met by ticks.
     let taken = json!({"session": "taken", "op": "start", "cwd": cwd, "objective": "x", "criteria": [{"text": "y"}]});

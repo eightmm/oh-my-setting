@@ -328,8 +328,18 @@ pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
 
 /// How many agents the active goal of `session` lets run at once, if it says.
 pub fn workers(manager: &Manager, session: &str) -> Option<u32> {
-    let goal = get(manager, session).ok().flatten();
-    goal.filter(|g| g.state == State::Active)?.max_workers
+    worker_budget(manager, session)
+        .ok()
+        .flatten()
+        .map(|(_, max)| max)
+}
+
+/// Admission needs both the limit and its owner from one read. A handoff
+/// moves a goal to a new session without giving it another set of places.
+pub(crate) fn worker_budget(manager: &Manager, session: &str) -> Result<Option<(String, u32)>> {
+    Ok(get(manager, session)?
+        .filter(|goal| goal.state == State::Active)
+        .and_then(|goal| goal.max_workers.map(|max| (goal.id, max))))
 }
 
 /// Whether another session has an active goal in `cwd`, touched within [`RECENT`].

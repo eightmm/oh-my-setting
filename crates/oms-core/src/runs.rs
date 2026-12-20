@@ -1421,14 +1421,25 @@ impl Manager {
         let (finished, done) = watch::channel(false);
         // Read before the lock, which holds no file read.
         let session = req.session.as_deref();
-        let most = session.and_then(|s| crate::goal::workers(self, s));
-        let run = {
+        let budget = session
+            .map(|s| crate::goal::worker_budget(self, s))
+            .transpose()?
+            .flatten();
+        // Peers have distinct live maps. Keep a shared reservation from
+        // admission through the end of drive, including queues and retries.
+        let place = budget
+            .as_ref()
+            .map(|(id, max)| self.goal_place(id, *max))
+            .transpose();
+        let (run, place) = {
             // No await between the duplicate check and the insert.
             let mut live = lock(&self.live);
             if let Some(twin) = twin(&live) {
                 return Ok(twin);
             }
-            if let Some(max) = most {
+            let place = place?;
+            // Also count local agents that predate the goal and have no reservation.
+            if let Some((_, max)) = budget {
                 let mine = live
                     .values()
                     .filter(|l| l.run.status.is_live() && l.run.session.as_deref() == session);
@@ -1467,7 +1478,7 @@ impl Manager {
                     writer: Writer::opened(&run),
                 },
             );
-            run
+            (run, place)
         };
         let mut run = run;
         if let Err(e) = self.open_log(&mut run) {
@@ -1490,10 +1501,12 @@ impl Manager {
                     "the schedule did not release this run",
                 );
                 let ended = me.ended(held, RunStatus::Cancelled, Some(reason));
+                drop(place);
                 me.settle(ended, finished).await;
                 return;
             }
             let run = me.drive(&id, req, resume, after, cancelled, parked).await;
+            drop(place);
             {
                 use FailureKind::*;
                 let mut repeats = lock(&me.repeats);
@@ -1514,6 +1527,25 @@ impl Manager {
             run,
             duplicate: false,
         })
+    }
+
+    /// Reuse unlink-on-drop claims rather than leaving one slot file per goal.
+    /// As with global slots, bound the number of probes even for a huge budget.
+    fn goal_place(&self, id: &str, max: u32) -> Result<crate::store::RequestClaim> {
+        for n in 0..max.min(64) {
+            let key = cache::name("goal-worker", &[id, &n.to_string()]);
+            match self.store.claim_request(&key) {
+                Err(e) if e.kind == FailureKind::LimitReached => continue,
+                result => return result,
+            }
+        }
+        Err(Failure::new(
+            FailureKind::LimitReached,
+            format!(
+                "the goal of this session lets {} agents run at once",
+                max.min(64)
+            ),
+        ))
     }
 
     /// Makes an ended run known, first to the store, then to who waits for it.
