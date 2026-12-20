@@ -727,6 +727,29 @@ than one writer and used 2.93× the raw tokens. Neither parallel target passed.
 This measures coordination when generation work is negligible, not whether a
 model knows when to delegate or how quickly real workers finish.
 
+### Waking local group waiters
+
+`agent.group` used to wait up to 250 ms after a group ended. The local Core
+now subscribes before reading and wakes on the driver's channel closing after
+save. It still reads the final status; a cancellation request isn't completion.
+Other cores retain the timed reread.
+
+The first sequential comparison was inconclusive: an unrelated single-writer
+median moved 15%, outside the 10% control band. Repeating the same fixtures
+with two `71dfa518066e` controls and the change on `a02cda324` interleaved
+per case (210 fresh homes, alternating order) gave these group medians:
+
+| Group | Control A / B, ms | With wake, ms | Change vs mean of controls |
+| --- | ---: | ---: | ---: |
+| Disjoint | 925 / 920 | 694 | −24.7% |
+| Shared, including serial repair | 1,237 / 1,254 | 1,022 | −18.0% |
+| Review | 483 / 485 | 416 | −14.2% |
+
+All single-writer medians moved less than 1.2%. Prompt counts, attempt counts
+and expected outputs matched. The disjoint group still took longer than one
+writer (694 vs 473 ms); the gain is against the old wait, **not** a speedup
+from parallelizing the task. Absolute times varied substantially between trials.
+
 ## Timed recovery fixtures (2026-12-20)
 
 The same two harnesses ran once each on `42e661b61c0f` and `78eb0a0784e2`,

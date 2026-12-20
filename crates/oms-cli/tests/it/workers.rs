@@ -2902,12 +2902,20 @@ fn a_cancelled_group_stops_every_run_and_one_left_by_its_core_says_so() {
             .count()
             == 2
     });
+    let mut peer = rig.serve();
+    let wait = json!({"id": id, "wait": true});
+    let local = c.send("agent.group", wait.clone());
+    let other = peer.send("agent.group", wait.clone());
     c.call("agent.group", json!({"id": id, "cancel": true}))
         .unwrap();
-    let done = c
-        .call("agent.group", json!({"id": id, "wait": true}))
-        .unwrap();
+    let done = c.call("agent.group", wait).unwrap();
     assert_eq!(done["group"]["status"], "cancelled");
+    // The stop request itself is not completion. Both existing waiters
+    // must see the same final record as one that arrived after cancellation.
+    for reply in [c.reply(local.into()), peer.reply(other.into())] {
+        assert_eq!(reply["result"]["group"], done["group"]);
+    }
+    drop(peer);
     let states: Vec<_> = done["group"]["parts"]
         .as_array()
         .unwrap()

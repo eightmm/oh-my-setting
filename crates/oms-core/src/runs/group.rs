@@ -1143,11 +1143,19 @@ impl Manager {
     /// Waits until the group has ended.
     pub async fn wait_group(&self, id: &str) -> Result<Report> {
         loop {
+            // Subscribe before reading: end_group drops the sole sender
+            // after saving. A cancellation is a wake, not proof of completion.
+            let local = lock(&self.groups).get(id).map(watch::Sender::subscribe);
             let report = self.group(id).await?;
             if report.group.status != GroupStatus::Running {
                 return Ok(report);
             }
-            tokio::time::sleep(Duration::from_millis(250)).await;
+            let interval = Duration::from_millis(250);
+            if let Some(mut stop) = local {
+                let _ = tokio::time::timeout(interval, stop.changed()).await;
+            } else {
+                tokio::time::sleep(interval).await;
+            }
         }
     }
 
