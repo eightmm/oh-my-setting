@@ -254,6 +254,96 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
 }
 
 #[test]
+fn immediate_agent_survives_disconnect_and_a_replayed_approval_does_not_run_twice() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    let mut ask = json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":0,
+        "task":"FAKE=gate check this once", "provider":"codex"});
+    assert!(c.call("schedule.set", ask.clone()).is_err());
+    ask["dry_run"] = json!(true);
+    let shown = c.call("schedule.set", ask.clone()).unwrap();
+    assert_eq!(shown["needs_approval"], true);
+    ask["dry_run"] = json!(false);
+    ask["approved"] = json!(true);
+    ask["digest"] = shown["digest"].clone();
+    for (key, changed) in [
+        ("task", json!("different task")),
+        ("session", json!("s2")),
+        ("cwd", json!(rig.home)),
+        ("provider", json!("claude")),
+        ("approved", json!(false)),
+    ] {
+        let mut other = ask.clone();
+        other[key] = changed;
+        assert!(c.call("schedule.set", other).is_err(), "{key}");
+    }
+    let mut stranger = rig.serve();
+    assert!(stranger.call("schedule.set", ask.clone()).is_err());
+    assert!(rig.model_calls().is_empty());
+    let saved = c.call("schedule.set", ask.clone()).unwrap();
+    assert_eq!(saved["schedule"]["id"], shown["schedule"]["id"]);
+    // No schedule.list to wake a watcher. The tick owns it before Pi goes away.
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    eventually("one call after disconnect", || rig.model_calls().len() == 1);
+    let mut back = rig.serve();
+    let replayed = back.call("schedule.set", ask).unwrap();
+    assert_eq!(replayed["schedule"]["id"], saved["schedule"]["id"]);
+    rig.put("open", "");
+    eventually("the same run finishes", || {
+        let book = rig.schedules();
+        book.len() == 1 && book[0]["history"][0]["outcome"] == "ended"
+    });
+    let book = rig.schedules();
+    assert_eq!(book[0]["history"][0]["status"], "succeeded");
+    assert_eq!(book[0]["fires"], 1);
+    assert_eq!(rig.model_calls().len(), 1);
+    back.call("schedule.list", json!({"session":"s1", "cwd":cwd(&rig)}))
+        .unwrap();
+    let notice = back.until(|n| n["method"] == "schedule.fired");
+    assert_eq!(
+        notice["params"]["fire"]["run"],
+        book[0]["history"][0]["run"]
+    );
+}
+
+#[test]
+fn a_detached_run_can_be_stopped_by_id_from_another_core_and_stays_stopped() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    for bad in [
+        json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":0, "remind":"not a task"}),
+        json!({"cwd":cwd(&rig), "in_minutes":0, "task":"no session"}),
+    ] {
+        let mut preview = bad;
+        preview["dry_run"] = json!(true);
+        assert!(c.call("schedule.set", preview).is_err());
+    }
+    let ask = json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":0,
+        "task":"FAKE=gate stop this one", "provider":"codex"});
+    let saved = c.approved(&ask);
+    c.call("shutdown", json!({})).unwrap();
+    eventually("a live detached run", || {
+        rig.model_calls().len() == 1 && rig.schedules()[0]["history"][0]["run"].is_string()
+    });
+    let mut other = rig.serve();
+    let listed = other.call("schedule.list", json!({})).unwrap();
+    let s = &listed["schedules"][0];
+    assert_eq!(s["id"], saved["id"]);
+    other
+        .call("agent.cancel", json!({"id":s["history"][0]["run"]}))
+        .unwrap();
+    eventually("a recorded cancellation", || {
+        rig.schedules()[0]["history"][0]["status"] == "cancelled"
+    });
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    assert_eq!(rig.model_calls().len(), 1);
+    assert_eq!(rig.schedules()[0]["fires"], 1);
+}
+
+#[test]
 fn without_systemd_the_core_hands_due_agent_work_to_a_tick_that_outlives_it() {
     let rig = Rig::new();
     rig.put("no-systemd", "");

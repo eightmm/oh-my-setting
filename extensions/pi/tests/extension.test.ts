@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { Notifier } from "../src/notify.ts";
@@ -925,6 +925,57 @@ run("work for later is set from the user's words, agents and repeats only with t
 	await plan({ action: "list" });
 	await until("resuming the owner delivers its own reminder", () => notices().length === 4);
 	assert.match(notices()[3]?.message.content, /from before/);
+});
+
+run("starting outside Pi needs a specific confirmation and lists the live run, not a completed task", async (r) => {
+	const plan = (params: object) => r.tool("oms_schedule", params);
+	const start = { action: "add", in_minutes: 0, task: "FAKE=gate check it", agent: "ask", provider: "codex" };
+	await assert.rejects(plan({ ...start, approved: true }), /needs the user's yes/);
+	r.ctx.hasUI = true;
+	let agree = false;
+	r.ctx.ui.confirm = async (title: string, message: string) => {
+		assert.match(title, /now.*Pi closes/);
+		assert.match(message, /codex: FAKE=gate check it[^]*subscriptions only/);
+		return agree;
+	};
+	assert.match(body(await plan(start)), /nothing was scheduled/);
+	assert.equal(r.calls().length, 0);
+	agree = true;
+	assert.match(body(await plan(start)), /Scheduled: s\w+/);
+	try {
+		await until("one detached worker", () => r.calls().length === 1);
+		const listed = body(await plan({ action: "list" }));
+		assert.match(listed, /^s\w+ started r\w+/);
+		assert.doesNotMatch(listed, / done /);
+	} finally {
+		writeFileSync(join(r.home, "open"), "");
+		const book = join(r.home, ".local/state/oms-v2/schedules/book.json");
+		await until("the detached worker has settled", () => JSON.parse(readFileSync(book, "utf8")).schedules[0]?.history[0]?.outcome === "ended");
+	}
+});
+
+test("a saved one-shot whose tick could not launch keeps its receipt and warns against resubmission", { skip: process.platform !== "linux" }, async (t) => {
+	const r = rig();
+	try {
+		const exe = join(r.home, "bin/oms-v2");
+		copyFileSync(binary, exe);
+		process.env.OMS_V2_BIN = exe;
+		const calls = t.mock.method(Core.prototype, "call");
+		r.ctx.hasUI = true;
+		r.ctx.ui.confirm = async () => {
+			rmSync(exe); // The serving core remains alive; its detached child cannot start.
+			return true;
+		};
+		const reply = body(await r.tool("oms_schedule", { action: "add", in_minutes: 0, task: "check this once" }));
+		assert.match(reply, /^Scheduled: s\w+[^]*could not launch the tick[^]*do not submit again/);
+		assert.match(r.notes.at(-1) ?? "", /do not submit again/);
+		const saved = calls.mock.calls.findLast((call) => call.arguments[0] === "schedule.set");
+		const contract = JSON.parse(readFileSync(join(import.meta.dirname, "../../../tests/fixtures/protocol.json"), "utf8"));
+		assert.deepEqual(Object.keys((await saved?.result) ?? {}).sort(), contract.schedule_saved_warning);
+		assert.equal(r.calls().length, 0);
+	} finally {
+		await r.close();
+	}
 });
 
 run("a pending approval cannot create or resume a schedule after the session leaves", async (r) => {

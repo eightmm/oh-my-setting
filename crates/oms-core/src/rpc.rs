@@ -903,6 +903,7 @@ impl Server {
                     all.retain(|s| {
                         p.all
                             || matches!(s.state, schedule::State::Active | schedule::State::Paused)
+                            || s.open()
                             || !s.pending.is_empty()
                     });
                     for s in &mut all {
@@ -946,6 +947,7 @@ impl Server {
             return Ok(json!({"schedule": s, "needs_approval": false, "digest": null}));
         }
         let add: schedule::Add = parse(params)?;
+        let immediate = add.in_minutes == Some(0);
         let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
         let mut facts = schedule::Facts::default();
         if let Some(run) = &add.after_run {
@@ -964,9 +966,42 @@ impl Server {
         let planned =
             blocking(move || schedule::plan(add, facts, now, &schedule::local_offset)).await?;
         let needs = planned.needs_approval();
-        let digest = schedule::digest(&request, planned.until, commit.as_deref());
+        let bound = if immediate {
+            Some(planned.cwd.as_str())
+        } else {
+            commit.as_deref()
+        };
+        let digest = schedule::digest(&request, planned.until, bound);
         if dry_run {
+            let digest = if immediate {
+                self.client.preview(&planned.id, &digest)?
+            } else {
+                digest
+            };
             return Ok(json!({"schedule": planned, "needs_approval": needs, "digest": digest}));
+        }
+        if immediate {
+            let given = given.filter(|_| approved).ok_or_else(|| {
+                Failure::invalid("starting an agent now needs the user's confirmation")
+            })?;
+            let client = self.client.clone();
+            let (s, receipt) = blocking(move || {
+                let s = client.immediate(&store, planned, &given, &digest)?;
+                Ok((s, given))
+            })
+            .await?;
+            // The book is the receipt. Do not depend on a later schedule.list or
+            // an open stdio client to start the one-shot tick. Its lock and the
+            // per-fire claim also cover a concurrent timer or a lost reply.
+            let mut result = json!({"schedule": s, "needs_approval": needs, "digest": receipt});
+            if s.state == schedule::State::Active
+                && let Err(e) = schedule::hand_over()
+            {
+                result["note"] = json!(format!(
+                    "Saved, but could not launch the tick: {e}. Check this schedule, do not submit again."
+                ));
+            }
+            return Ok(result);
         }
         // A yes counts for what the dialog showed, nothing else.
         if approved && given.as_deref() != Some(digest.as_str()) {

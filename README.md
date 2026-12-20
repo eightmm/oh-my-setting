@@ -100,6 +100,10 @@ Ask in plain words; the agent finds and uses the right tool itself:
 
 - "Have another model verify that patch": OMS checks the worker's changes in a separate
   copy and excludes the original account and model combination from verification.
+- "Start this review now and keep it running after I close Pi": confirm a
+  one-time agent. Find its run ID in **Schedules**, stop it in **Agents**, or
+  reopen the same session in the same directory for its result. This does not
+  keep the whole conversation running or guarantee survival across a reboot.
 - "Remind me when CI finishes" or "Check CI every morning": Pi asks for approval
   before [scheduling](docs/architecture.md#schedules) recurring reminders or agent work.
 - "How is everything going?": repository, checks and pull request, agents, limits and context use.

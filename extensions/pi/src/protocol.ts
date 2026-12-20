@@ -718,7 +718,7 @@ export interface Methods {
 	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
 	"schedule.set": [
 		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean },
-		{ schedule: Schedule; needs_approval: boolean; digest: string | null },
+		{ schedule: Schedule; needs_approval: boolean; digest: string | null; note?: string },
 	];
 	/** With `session` and `cwd`, the core tells that session of fires from now on; with `id`, that one with all its fires. */
 	"schedule.list": [

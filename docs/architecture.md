@@ -1046,6 +1046,21 @@ and what: `remind`, words for its session, or `task` with an `agent` action (`as
 `oms_status` shows, a reading that may be old. Pi takes the session and directory from itself,
 never from the model. There is no slash command.
 
+For a **single agent that should start now and outlive Pi**, use `in_minutes: 0`
+with `task`, not a reminder or an ordinary background run. The dialog says explicitly
+that Pi can close. Its confirmation is bound to the requesting client, session,
+canonical directory and preview, for ten minutes. An older core rejects zero. Once
+saved, the schedule ID is the receipt. Retrying the same confirmation after a lost
+reply can retrieve it, not authorize a second fire. A missing receipt requires inspection,
+not automatic resubmission. `schedule.set` tries a detached tick immediately, without
+waiting for a timer; if spawning fails it returns a warning **with** the saved ID.
+A concurrent tick checks for new one-shots under the book lock before retiring.
+A saved receipt proves neither that the worker started nor that it succeeded.
+The Hub shows the fire and run ID even after the schedule is done firing; stop a
+running worker by its run ID in **Agents**. `until` limits when a fire may start,
+not how long its worker may run. This does not keep a goal loop alive, auto-apply
+patches, or promise survival across logout or reboot.
+
 What the core enforces:
 
 - Agent work and anything that repeats is stored only with `approved`, which Pi sets only after
@@ -1213,7 +1228,7 @@ type `/reload` once they have finished.
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
 | `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `kind`, `scope`, `declared`, `sources`, `last_seconds` and its `last` result; what was `skipped` and why; `text` for the model |
-| `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`) | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries |
+| `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`) | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries; optional `note` if saved but launch failed |
 | `schedule.list` | `session`, `cwd` (from then on the core tells that session of fires), `all`; or `id` | `schedules` that have not ended or have news, with their last 5 fires, or the one named with all; the `timer` |
 | `shutdown` | | cancels what runs, then exits |
 

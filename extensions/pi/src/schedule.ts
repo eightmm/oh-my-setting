@@ -57,7 +57,10 @@ export function line(s: Schedule): string {
 	const next = s.state === "active" ? s.next_due : null;
 	const end = s.until ? ` · until ${clock(s.until)}` : "";
 	const why = s.state !== "active" && s.why ? ` (${s.why})` : "";
-	return format.clean(`${s.id} ${s.state}${why} · ${when(s)}${next ? ` · next ${clock(next)}` : ""}${end} · ${work(s).split("\n", 1)[0]}`);
+	// A one-shot is done firing, not necessarily done running.
+	const last = s.state === "done" && s.do.kind === "agent" ? s.history.at(-1) : undefined;
+	const state = last ? `${last.outcome}${last.run ? ` ${last.run}` : ""}${last.status ? ` ${last.status}` : ""}` : s.state + why;
+	return format.clean(`${s.id} ${state} · ${when(s)}${next ? ` · next ${clock(next)}` : ""}${end} · ${work(s).split("\n", 1)[0]}`);
 }
 
 export function fireLine(f: Fire): string {
@@ -78,11 +81,12 @@ function told(s: Schedule, f: Fire): string {
 }
 
 /** The dialog for what needs the user's yes: the work, when, and until when. */
-function question(s: Schedule): [string, string] {
+function question(s: Schedule, immediate = false): [string, string] {
 	const title = s.do.kind === "agent" ? (s.when.kind === "every" || s.when.kind === "daily" ? `Run this agent ${when(s)}?` : "Run this agent later?") : `Remind ${when(s)}?`;
 	const first = s.next_due ? `\nFirst: ${clock(s.next_due)}` : "";
 	const end = s.until ? `\nUntil: ${clock(s.until)}, unless cancelled earlier` : "\nUntil cancelled";
 	const who = s.do.kind === "agent" ? `\n${s.do.action} in ${s.cwd}, on your subscriptions only; it waits rather than pays.` : "";
+	if (immediate) return ["Run this agent once now, even if Pi closes?", format.clean(`${work(s)}${who}\nThis starts one worker, not a continuing goal. Stop it by run ID in the Agent Hub.${s.until ? ` Start by ${clock(s.until)}.` : ""}`)];
 	return [title, format.clean(`${work(s)}\nWhen: ${when(s)}${first}${end}${who}`)];
 }
 
@@ -100,7 +104,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			"use at with the reset time oms_status shows, which is its last reading. " +
 			"add takes exactly one of at (YYYY-MM-DDTHH:MM, local time), in_minutes, every_minutes (5 or more), daily (HH:MM, days optional), " +
 			"after_run or ci, and remind (its words) or task. until ends it. OMS asks the user before agents or repeats. " +
-			"list, with id its fires; pause, resume and cancel take id.",
+			"For one task that must continue after Pi closes, use in_minutes:0. list, with id its fires; pause, resume and cancel take schedule id. Stop a running worker with oms_agents cancel by run id.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof WHAT)[number]>({ type: "string", enum: WHAT }),
 			id: Type.Optional(Type.String()),
@@ -160,16 +164,19 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			const { schedule: shown, needs_approval, digest } = await core.call("schedule.set", { ...request, dry_run: true });
 			// A reminder set in a turn the user did not start could start the next turn itself.
 			const ask = needs_approval || !asked;
-			if (ask && !(await yes(question(shown)))) return text("The user said no; nothing was scheduled.");
+			const immediate = request.in_minutes === 0;
+			if (ask && !(await yes(question(shown, immediate)))) return text("The user said no; nothing was scheduled.");
 			current();
-			const { schedule } = await core.call("schedule.set", { ...request, ...(ask ? { approved: true, digest: digest ?? undefined, until: shown.until ?? undefined } : {}) });
-			const saved = text(`Scheduled: ${line(schedule)}`);
+			const { schedule, note } = await core.call("schedule.set", { ...request, ...(ask ? { approved: true, digest: digest ?? undefined, until: shown.until ?? undefined } : {}) });
+			const saved = text(`Scheduled: ${line(schedule)}${note ? `\n${format.clean(note)}` : ""}`);
 			// It is already saved. A late reply must not move a shared core's
 			// inbox back to the outgoing session or invite a second submission.
 			try { current(); } catch { return saved; }
 			// The first schedule did not exist when session_start checked the book.
 			arrive(ctx);
-			ctx.ui.notify(`Scheduled ${schedule.id}: ${when(schedule)}. The Agent Hub (/oms) lists, pauses and cancels it.`, "info");
+			if (note) ctx.ui.notify(`${schedule.id}: ${format.clean(note)}`, "warning");
+			else if (immediate) ctx.ui.notify(`Scheduled ${schedule.id} now. See its run ID in /oms → schedules; stop the worker in agents.`, "info");
+			else ctx.ui.notify(`Scheduled ${schedule.id}: ${when(schedule)}. The Agent Hub (/oms) lists, pauses and cancels it.`, "info");
 			return saved;
 		},
 	});
