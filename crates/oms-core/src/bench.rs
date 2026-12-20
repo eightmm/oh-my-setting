@@ -774,6 +774,23 @@ fn by_seed<'a>(runs: &[(f64, &'a Record)]) -> BTreeMap<Option<&'a String>, Vec<f
     groups
 }
 
+/// Largest one-based rank k with 2 P(Bin(n, 1/2) < k) <= 1/20. The k-th
+/// smallest and largest bracket the population median with at least 95%
+/// coverage for independent draws. Ties make this conservative. Six is the
+/// first usable sample size; limit the exact integer calculation to 100.
+fn median_rank(n: usize) -> Option<usize> {
+    if !(6..=100).contains(&n) {
+        return None;
+    }
+    let (mut term, mut tail, mut k) = (1_u128, 1_u128, 0);
+    while tail.checked_mul(40)? <= 1_u128 << n {
+        k += 1;
+        term = term.checked_mul((n - k + 1) as u128)? / k as u128;
+        tail = tail.checked_add(term)?;
+    }
+    Some(k)
+}
+
 /// Signed differences retain the original units and direction. Bound the
 /// displayed list, not the sample; an overflowing pair must not be dropped.
 fn paired(pairs: &[(&str, f64)], lower: bool) -> String {
@@ -809,6 +826,16 @@ fn paired(pairs: &[(&str, f64)], lower: bool) -> String {
     );
     if n > 1 {
         text.push_str(&format!(", sample sd {}", sample_sd(&values, center)));
+    }
+    // Do not round the endpoints inward with num(). The observations are
+    // the same signed per-seed differences (including roundoff ties) as above.
+    if let Some(k) = median_rank(n) {
+        text.push_str(&format!(
+            "\nat least 95% interval for the median paired difference: [{}, {}] \
+             (assumes independent representative seeds from one population)",
+            values[k - 1],
+            values[n - k]
+        ));
     }
     text
 }
@@ -917,8 +944,8 @@ fn frontier<'a>(
 
 /// What `now` makes of the records before it, a line each. Its repeats are the runs
 /// of the same files under the same conditions; the last is the latest other code
-/// that can be compared, with its own repeats. Means are compared, and nothing is
-/// said about chance.
+/// that can be compared, with its own repeats. Only the median paired difference
+/// gets an interval, never the pooled mean.
 pub fn compare(earlier: &[Record], now: &Record) -> String {
     use Level::*;
     let valid = |r: &Record| {
@@ -1708,6 +1735,24 @@ mod tests {
     }
 
     #[test]
+    fn sign_interval_uses_two_tails_without_truncating_the_sample() {
+        for n in [0, 1, 5, 101, usize::MAX] {
+            assert_eq!(median_rank(n), None, "{n}");
+        }
+        for (n, k) in [
+            (6, 1),
+            (8, 1),
+            (9, 2),
+            (12, 3),
+            (20, 6),
+            (50, 18),
+            (100, 40),
+        ] {
+            assert_eq!(median_rank(n), Some(k), "{n}");
+        }
+    }
+
+    #[test]
     fn paired_differences_include_only_successful_shared_seeds() {
         let at = |v, tree: &str, seed: &str| with(None, v, tree, &[("seed", seed)]);
         let records = [
@@ -1751,10 +1796,41 @@ mod tests {
                 [at(1.0, "old", &seed), at(2.0, "new", &seed)]
             })
             .collect();
+        let text = compare(&many[..23], &many[23]);
+        assert!(text.contains("seed 09 +1, +2 more; count 12, mean +1, median +1, sample sd 0"));
+        assert!(text.contains("median paired difference: [1, 1]"), "{text}");
+        // Repeats are not new seeds. Roundoff ties count as zero.
+        let repeated: Vec<_> = (0..6)
+            .flat_map(|i| {
+                let s = i.to_string();
+                [at(0.15, "old", &s), at(0.1, "new", &s), at(0.2, "new", &s)]
+            })
+            .collect();
+        let five = compare(&repeated[..14], &repeated[14]);
         assert!(
-            compare(&many[..23], &many[23])
-                .contains("seed 09 +1, +2 more; count 12, mean +1, median +1, sample sd 0")
+            five.contains("5 matched seeds") && !five.contains("interval"),
+            "{five}"
         );
+        let six = compare(&repeated[..17], &repeated[17]);
+        assert!(
+            six.contains("6 tied") && six.contains("median paired difference: [0, 0]"),
+            "{six}"
+        );
+        let interval = |values: &[f64]| {
+            let pairs: Vec<_> = values.iter().map(|&v| ("seed", v)).collect();
+            paired(&pairs, false)
+        };
+        // The second smallest and largest of nine. Rounding either endpoint to
+        // three places would narrow the interval.
+        let nine = interval(&[9., -1., -5., -5.0001, -9., -3., -2., -4., 1.0001]);
+        assert!(
+            nine.contains("median paired difference: [-5.0001, 1.0001]"),
+            "{nine}"
+        );
+        assert!(nine.contains("independent") && nine.contains("95%"));
+        assert!(interval(&[1.; 100]).contains("interval"));
+        assert!(!interval(&[1.; 101]).contains("interval"));
+        assert!(!interval(&[0., 0., 0., 0., 0., f64::INFINITY]).contains("interval"));
     }
 
     #[test]

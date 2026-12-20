@@ -315,8 +315,17 @@ mean, median and sample standard deviation (at least two pairs) use all pairs. D
 within floating-point roundoff count as zero. If even one difference is out of range,
 OMS withholds the difference summary rather than discarding that seed. A missing,
 redacted or possibly truncated label cannot establish a pair. Running an easy seed
-more often can raise the overall mean even if every matched seed got worse. Neither comparison
-is a test of statistical significance.
+more often can raise the overall mean even if every matched seed got worse.
+
+With 6–100 shared seeds OMS also reports a two-sided, distribution-free confidence
+interval for the **median paired difference**, not the pooled mean or the probability
+of a win. Coverage is at least 95% if the recorded seed differences are independent,
+representative draws from the same population. OMS cannot establish this: seed labels
+are exact strings, not proof of independence. Don't interpret the interval that way
+for hand-picked seeds or repeated looks chosen by their results. The endpoints are
+the k-th smallest and k-th largest differences, with the largest k satisfying
+`40 × sum(binomial(n, i), i = 0..k−1) ≤ 2^n`. Fewer than six pairs cannot meet the
+coverage bound; above 100 the exact integer calculation is omitted, not subsampled.
 
 A run read with `--from` whose files are not the ones here now is flagged, and so is a run whose
 commit is unknown. Private files that `on` leaves here, such as `.env`, are no part of the code's
