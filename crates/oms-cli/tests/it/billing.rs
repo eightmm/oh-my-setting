@@ -694,7 +694,7 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     let port = server.local_addr().unwrap().port();
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = stopped.clone();
-    let loaded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let loaded = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let waiting = loaded.clone();
     std::thread::spawn(move || {
         for mut stream in server.incoming().flatten() {
@@ -702,10 +702,10 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
             let mut asked = [0; 1024];
             let _ = stream.read(&mut asked);
             let body = if asked.starts_with(b"GET /metrics ") {
-                if waiting.load(std::sync::atomic::Ordering::SeqCst) {
-                    "vllm:num_requests_waiting{model_name=\"qwen-9-coder\"} 2.0\n"
-                } else {
-                    "vllm:num_requests_waiting 0\n"
+                match waiting.load(std::sync::atomic::Ordering::SeqCst) {
+                    1 => "vllm:num_requests_waiting{model_name=\"qwen-9-coder\"} 2.0\n",
+                    2 => "vllm:num_requests_waiting 0\nvllm:num_requests_running{engine=\"0\"} 2\n",
+                    _ => "vllm:num_requests_waiting 0\nvllm:num_requests_running 1\n",
                 }
             } else {
                 r#"{"object":"list","data":[{"id":"qwen-9-coder"}]}"#
@@ -899,7 +899,7 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     }
     // OMS has free slots, but another client has filled the inference queue.
     let before = rig.model_calls().len();
-    loaded.store(true, std::sync::atomic::Ordering::SeqCst);
+    loaded.store(1, std::sync::atomic::Ordering::SeqCst);
     let held = c.run("only here", named.clone());
     crate::rig::eventually("named local model waits for the server", || {
         let seen = c.call("agent.get", json!({"id":held})).unwrap();
@@ -929,7 +929,19 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
             .unwrap()
             .contains("inference queue")
     );
-    loaded.store(false, std::sync::atomic::Ordering::SeqCst);
+    // Two active generations can fill this server even with no queue.
+    loaded.store(2, std::sync::atomic::Ordering::SeqCst);
+    let local_before = calls();
+    let busy = c.finish("another light task", json!({"profile":"fast"}));
+    assert_eq!(busy["provider"], "codex", "{busy}");
+    assert!(
+        busy["attempts"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("active generation")
+    );
+    assert_eq!(calls(), local_before);
+    loaded.store(0, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(c.finish("local now", named)["provider"], "pi");
     let plan = String::from_utf8(rig.cli(&["run", "--dry-run", "x"]).stdout).unwrap();
     let last = plan

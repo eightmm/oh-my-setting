@@ -489,8 +489,10 @@ the unnamed choice off.
 
 Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
 on loopback only, a worker about to start also checks `/metrics` without a key
-(200 ms limit). A nonempty vLLM waiting queue or KV cache at least 95% full
-sends an automatic choice to the next eligible route. A named server instead
+(200 ms limit). A nonempty vLLM waiting queue, a running request gauge at or
+above `[local] workers`, or KV cache at least 95% full sends an automatic
+choice to the next eligible route. Each gauge is checked separately, without
+adding OMS slots to requests that may already include those workers. A named server instead
 waits up to 30 seconds, less with a shorter request timeout, then reports the
 limit. Missing or unfamiliar metrics are unknown, not proof of free memory;
 the worker limit still applies. This does not reserve a GPU, stop other work,

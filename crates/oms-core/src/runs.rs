@@ -1872,7 +1872,9 @@ impl Manager {
                             let Some(endpoint) = &choice.model.endpoint else {
                                 break Some(slots);
                             };
-                            let pressure = crate::provider::pi::pressure(endpoint).await;
+                            let pressure =
+                                crate::provider::pi::pressure(endpoint, self.cfg.local.workers)
+                                    .await;
                             if *cancelled.borrow() || self.store.cancel_requested(id) {
                                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
                             }

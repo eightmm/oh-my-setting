@@ -636,7 +636,7 @@ async fn served(base: &str) -> std::result::Result<Vec<String>, String> {
 /// A loopback server may also be serving other clients. Only a positive
 /// reading adds backpressure. Never probe remote hosts, send credentials,
 /// retain labels, or infer capacity from the name of a model.
-pub async fn pressure(endpoint: &str) -> Option<&'static str> {
+pub async fn pressure(endpoint: &str, workers: usize) -> Option<&'static str> {
     let to = address(endpoint)?;
     if to.tls || !to.loopback() || to.path.trim_end_matches('/') != "/v1" {
         return None;
@@ -649,10 +649,10 @@ pub async fn pressure(endpoint: &str) -> Option<&'static str> {
     if head.split_whitespace().nth(1) != Some("200") {
         return None;
     }
-    load(body)
+    load(body, workers)
 }
 
-fn load(body: &str) -> Option<&'static str> {
+fn load(body: &str, workers: usize) -> Option<&'static str> {
     for line in body.lines() {
         let Some((name, rest)) = line.split_once(['{', ' ']) else {
             continue;
@@ -669,6 +669,11 @@ fn load(body: &str) -> Option<&'static str> {
             continue;
         }
         match name {
+            // This gauge already includes OMS requests. Adding the slot
+            // count again would throttle the same client twice.
+            "vllm:num_requests_running" if value.fract() == 0.0 && value >= workers as f64 => {
+                return Some("active generations reached the local worker limit");
+            }
             "vllm:num_requests_waiting" if value > 0.0 => {
                 return Some("inference queue is backed up");
             }
@@ -843,6 +848,11 @@ mod tests {
 
     #[test]
     fn pressure_requires_a_positive_finite_measurement() {
+        let active = "vllm:num_requests_running{engine=\"0\"} 2.0";
+        assert!(load(active, 2).is_some());
+        assert!(load(active, 3).is_none());
+        let load = |body: &str| load(body, 2);
+        assert!(load("vllm:num_requests_running 2.5\nvllm:num_requests_running_total 200\nvllm:num_requests_running inf").is_none());
         assert_eq!(
             load(
                 "# HELP vllm:num_requests_waiting 4\nvllm:num_requests_waiting 0\nvllm:kv_cache_usage_perc 0.94"
