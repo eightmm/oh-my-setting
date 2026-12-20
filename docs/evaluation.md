@@ -697,6 +697,33 @@ five rows at `0595f749ebb9` cost 0.23 and 0.25 ms more at the median than
 0.40 to 0.64 and 2.69 to 3.02 ms. The two controls were too variable to infer
 a general speedup.
 
+## Timed recovery fixtures (2026-12-20)
+
+The same two harnesses ran once each on `42e661b61c0f` and `78eb0a0784e2`,
+with isolated homes, release binaries and simulated providers. Elapsed seconds
+are monotonic. The maxima below are samples after each cycle, not continuous
+peaks or totals across the process tree.
+
+| Fixture | Baseline | Changed snapshot |
+| --- | ---: | ---: |
+| Pi RPC elapsed, seconds | 1,800.974 | 1,800.843 |
+| Pi maximum RSS (KiB) / open descriptors | 212,276 / 25 | 214,116 / 25 |
+| Final session bytes | 939,970 | 944,193 |
+| Core reminders elapsed, seconds | 7,200.39 | 7,200.26 |
+| Core maximum RSS (bytes) / open descriptors | 16,916,480 / 10 | 17,514,496 / 10 |
+| Maximum state bytes | 3,505,225 | 3,505,295 |
+
+Each Pi run opened the same session seven times. In 31 cycles, each worker
+was visible across a compaction and woke Pi once when released. There were
+186 simulated requests, including 31 compaction requests. No duplicate wake,
+extra worktree or persisted copy of the injected summary was seen.
+
+Each reminder run used two recurring reminders and a persistent goal, 241
+shell jobs and 241 workers. Across 48 orderly Core restarts all 41 fires were
+acknowledged. Each of 24 deliberate worker timeouts re-used its live run ID
+on duplicate submission. These tests did not simulate a machine reboot,
+measure inference or cover later changes to scheduled dispatch and goal checks.
+
 ## Not measured
 
 Gemini models (their allowance was spent) and Google AI Ultra in Pi (no login),
