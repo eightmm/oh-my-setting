@@ -178,10 +178,20 @@ machine that failed alone for one to fifteen minutes. `--since` counts in whole 
 by itself: no HUD frame and no timer, only you or the agent, through `oms_machines` with `clusters`. An `until` that is over, or
 `enabled = false`, keeps a machine out of both views.
 
-`--gpus` gives observations, no plan: for each Slurm machine whether OMS may send such a job there,
-by `[machines.NAME.submit]` and the jobs OMS has there, and if so the GPUs of that kind that no job
-held when asked. That is no promise of a start: Slurm decides, also by your priority and its limits.
-Machines that your limits rule out are not asked.
+`--gpus` ranks candidates, not reservations. Machines ruled out by
+`[machines.NAME.submit]` or existing OMS allocations are not contacted.
+A job must fit one permitted partition at the requested GPU type and time
+limit. OMS does not add up overlapping partitions or treat different models
+on one node as the same GPU. It lists potential fits first, then unknowns,
+then exclusions. Within a tier it prefers enough observed free GPUs, then
+more free GPUs and finally the machine name. A busy partition may still fit
+later. Check the single-node count if the job cannot span nodes.
+
+A missing reading, incomplete job array, or unverified allocation on a
+configured account cannot establish eligibility. The free count is conservative
+when usage cannot be attributed to a model. A queue snapshot does not predict
+wait time or establish GPU memory, RAM, dataset or environment compatibility.
+Slurm decides when a job starts. This lookup submits and cancels nothing.
 
 Where something runs decides how long it lives:
 

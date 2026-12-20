@@ -619,20 +619,25 @@ fn limits(store: &Store, name: &str, machine: &Machine, want: &Want) -> (Vec<Str
     }
     let live = remote::records(store).into_iter();
     let live = live.filter(|r| r.live() && r.machine == name);
-    let rows: Vec<_> = live.filter_map(|r| r.slurm).flat_map(|s| s.rows).collect();
-    let tasks: u64 = rows.iter().map(|r| r.tasks()).sum();
+    let mut rows = Vec::new();
+    for submitted in live.filter_map(|r| r.slurm) {
+        if !submitted.complete_rows() {
+            unknown.push("resources held by an incompletely observed OMS job".into());
+        }
+        rows.extend(submitted.rows);
+    }
+    if limits.account.is_some() {
+        unknown.push("allocation available to the configured Slurm account".into());
+    }
+    let tasks = rows.iter().fold(0u64, |n, r| n.saturating_add(r.tasks()));
     if tasks >= limits.max_jobs {
         why.push(format!(
             "OMS has {tasks} jobs there, and max_jobs = {}",
             limits.max_jobs
         ));
     }
-    match rows
-        .iter()
-        .map(|r| Some(r.gpus? * r.tasks()))
-        .sum::<Option<u64>>()
-    {
-        Some(used) if used + want.gpus > limits.max_gpus && want.gpus <= limits.max_gpus => why
+    match slurm::held_gpus(rows.iter()) {
+        Some(used) if want.gpus <= limits.max_gpus && used > limits.max_gpus - want.gpus => why
             .push(format!(
                 "OMS jobs there hold {used} GPUs, and max_gpus = {}",
                 limits.max_gpus
@@ -675,11 +680,44 @@ pub async fn fit(store: &Store, cfg: &Config, want: &Want, ask: &Ask<'_>) -> Vec
                     .detail
                     .map(|d| format!(" ({d})"))
                     .unwrap_or_default();
-                fit.why.push(format!("{status}{detail}"));
+                fit.eligible = None;
+                fit.unknown.push(format!("{status}{detail}"));
             }
         }
     }
+    rank(&mut all, want);
     all
+}
+
+// Partitions may contain the same nodes. Never add their capacities together.
+fn by_partition(gpus: &[Gpus], count: impl Fn(&Gpus) -> u64) -> BTreeMap<&str, Option<u64>> {
+    let mut totals = BTreeMap::new();
+    for g in gpus {
+        let n = totals.entry(g.partition.as_str()).or_insert(Some(0u64));
+        *n = n.and_then(|v| v.checked_add(count(g)));
+    }
+    totals
+}
+
+fn rank(all: &mut [Fit], want: &Want) {
+    all.sort_by_cached_key(|fit| {
+        let status = match fit.eligible {
+            Some(true) => 0,
+            None => 1,
+            Some(false) => 2,
+        };
+        let free = by_partition(&fit.free, |g| g.free)
+            .into_values()
+            .flatten()
+            .max()
+            .unwrap_or(0);
+        (
+            status,
+            free < want.gpus,
+            std::cmp::Reverse(free),
+            fit.name.clone(),
+        )
+    });
 }
 
 fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
@@ -703,9 +741,16 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
         fit.unknown.push(format!("sinfo names no GPUs in {places}"));
         return;
     }
+    let mut uncertain = false;
     if let Some(kind) = &want.gpu_type {
         let kinds: BTreeSet<_> = gpus.iter().map(|g| g.kind.clone()).collect();
+        uncertain = kinds.contains("");
         gpus.retain(|g| g.kind.eq_ignore_ascii_case(kind));
+        if gpus.is_empty() && uncertain {
+            fit.eligible = None;
+            fit.unknown.push(format!("GPU kind is unnamed in {places}"));
+            return;
+        }
         if gpus.is_empty() {
             let kinds: Vec<_> = kinds
                 .into_iter()
@@ -719,21 +764,46 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
         }
     }
     if let Some(hours) = want.hours {
-        let long = |g: &Gpus| slurm::seconds(&g.limit).is_none_or(|l| l >= hours * 3600);
-        let short: Vec<_> = gpus
-            .iter()
-            .filter(|g| !long(g))
-            .map(|g| format!("{} ({})", g.partition, g.limit))
-            .collect();
-        gpus.retain(long);
-        if gpus.is_empty() {
-            fit.why.push(format!(
-                "time limit under {hours} h in {}",
-                short.join(", ")
-            ));
+        gpus.retain(|g| {
+            if g.limit == "UNLIMITED" {
+                return true;
+            }
+            match slurm::seconds(&g.limit) {
+                Some(t) => t / 3600 >= hours,
+                None => {
+                    uncertain = true;
+                    false
+                }
+            }
+        });
+        if gpus.is_empty() && !uncertain {
+            fit.why
+                .push(format!("time limit under {hours} h in {places}"));
             return;
         }
     }
+    let totals = by_partition(&gpus, |g| g.total);
+    uncertain |= totals.values().any(Option::is_none);
+    let enough: BTreeSet<_> = totals
+        .into_iter()
+        .filter(|(_, n)| n.is_some_and(|n| n >= want.gpus))
+        .map(|(p, _)| p.to_owned())
+        .collect();
+    gpus.retain(|g| enough.contains(&g.partition));
+    if gpus.is_empty() {
+        if uncertain {
+            fit.eligible = None;
+            fit.unknown
+                .push(format!("GPU capacity or time limit in {places}"));
+        } else {
+            fit.why.push(format!(
+                "no single partition with {} matching GPUs in {places}",
+                want.gpus
+            ));
+        }
+        return;
+    }
+    fit.eligible = fit.unknown.is_empty().then_some(true);
     let mine: Vec<_> = seen.queue.iter().filter(|l| l.job.live()).collect();
     let (running, waiting) = mine.iter().fold((0, 0), |(r, w), l| match l.job.phase() {
         Phase::Running => (r + 1, w),
@@ -744,7 +814,6 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
             "you have {running} running and {waiting} waiting there"
         ));
     }
-    fit.eligible = Some(true);
     fit.free = gpus;
 }
 
@@ -787,7 +856,7 @@ pub fn verdicts(want: &Want, all: &[Fit]) -> Vec<String> {
         .map(|h| format!(" for {h} h"))
         .unwrap_or_default();
     let mut out = vec![format!(
-        "Where a job of {}{kind} GPUs{hours} could go. Free GPUs are those not given to a job when asked; Slurm decides when a job starts:",
+        "Where a job of {}{kind} GPUs{hours} could go. Eligibility is potential capacity within OMS limits. Observed free GPUs do not guarantee an allocation or a start:",
         want.gpus
     )];
     if all.is_empty() {
@@ -795,4 +864,83 @@ pub fn verdicts(want: &Want, all: &[Fit]) -> Vec<String> {
     }
     out.extend(all.iter().map(|f| format!("  {}", f.line())));
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn placement_distinguishes_capacity_availability_and_missing_evidence() {
+        let want = Want {
+            gpus: 4,
+            gpu_type: Some("A100".into()),
+            hours: Some(2),
+        };
+        let card = |partition: &str, total, free, limit: &str| Gpus {
+            partition: partition.into(),
+            kind: "a100".into(),
+            total,
+            free,
+            limit: limit.into(),
+            ..Default::default()
+        };
+        let candidate = |name: &str, nodes, unknown: Vec<String>| {
+            let mut fit = Fit {
+                name: name.into(),
+                eligible: Some(false),
+                why: vec![],
+                free: vec![],
+                unknown,
+            };
+            judge(
+                &mut fit,
+                &Machine::default(),
+                &Seen {
+                    nodes,
+                    ..Default::default()
+                },
+                &want,
+            );
+            fit
+        };
+        let split = candidate(
+            "split",
+            Some(vec![
+                card("a", 2, 2, "UNLIMITED"),
+                card("b", 2, 2, "UNLIMITED"),
+            ]),
+            vec![],
+        );
+        assert_eq!(split.eligible, Some(false));
+        assert!(split.free.is_empty());
+        let mut all = [
+            split,
+            candidate("busy", Some(vec![card("a", 8, 1, "UNLIMITED")]), vec![]),
+            candidate("ready-b", Some(vec![card("a", 8, 4, "02:00:00")]), vec![]),
+            candidate("ready-a", Some(vec![card("a", 8, 4, "UNLIMITED")]), vec![]),
+            candidate(
+                "unknown-account",
+                Some(vec![card("a", 8, 8, "UNLIMITED")]),
+                vec!["account allocation".into()],
+            ),
+            candidate("missing", None, vec![]),
+            candidate("unknown-time", Some(vec![card("a", 8, 8, "N/A")]), vec![]),
+            candidate("short", Some(vec![card("a", 8, 8, "01:00:00")]), vec![]),
+        ];
+        rank(&mut all, &want);
+        assert_eq!(
+            all.map(|f| (f.name, f.eligible)),
+            [
+                ("ready-a".into(), Some(true)),
+                ("ready-b".into(), Some(true)),
+                ("busy".into(), Some(true)),
+                ("unknown-account".into(), None),
+                ("missing".into(), None),
+                ("unknown-time".into(), None),
+                ("short".into(), Some(false)),
+                ("split".into(), Some(false)),
+            ]
+        );
+    }
 }

@@ -108,9 +108,16 @@ pub fn seconds(text: &str) -> Option<u64> {
     let (days, rest) = text.split_once('-').unwrap_or(("0", text));
     let parts = rest.split(':').map(|p| p.parse().ok());
     let parts = parts.collect::<Option<Vec<u64>>>()?;
-    let part = parts.iter().fold(0, |sum, p| sum * 60 + p);
-    (2..=3).contains(&parts.len()).then_some(())?;
-    Some(days.parse::<u64>().ok()? * 86_400 + part)
+    if !(2..=3).contains(&parts.len()) || parts[1..].iter().any(|&n| n >= 60) {
+        return None;
+    }
+    let part = parts
+        .iter()
+        .try_fold(0u64, |n, p| n.checked_mul(60)?.checked_add(*p))?;
+    days.parse::<u64>()
+        .ok()?
+        .checked_mul(86_400)?
+        .checked_add(part)
 }
 
 /// `3:0`, or before 23.02 the raw status.
@@ -301,6 +308,11 @@ pub fn history(text: &str) -> Vec<Job> {
     last.into_values().collect()
 }
 
+/// A missing count or overflow cannot justify a recommendation or a release.
+pub(crate) fn held_gpus<'a>(mut jobs: impl Iterator<Item = &'a Job>) -> Option<u64> {
+    jobs.try_fold(0u64, |n, j| n.checked_add(j.gpus?.checked_mul(j.tasks())?))
+}
+
 /// What a submission may not do. `jobs` are all of OMS there that wait or run,
 /// with the new one, as Slurm itself understood them.
 pub fn beyond(limits: &Submit, id: &str, jobs: &[&Job]) -> Option<String> {
@@ -309,7 +321,7 @@ pub fn beyond(limits: &Submit, id: &str, jobs: &[&Job]) -> Option<String> {
         return Some("Slurm does not show it, so nothing about it could be checked".into());
     }
     for job in &new {
-        let most = limits.max_hours * 3600;
+        let most = limits.max_hours.saturating_mul(3600);
         if job.limit.is_none_or(|l| l > most) {
             return Some(format!(
                 "its time limit is over max_hours = {}",
@@ -329,16 +341,16 @@ pub fn beyond(limits: &Submit, id: &str, jobs: &[&Job]) -> Option<String> {
             return Some(format!("partition {} is not one of {all}", job.partition));
         }
     }
-    let count = |j: &&&Job| j.tasks();
-    let total: u64 = jobs.iter().map(|j| count(&j)).sum();
+    let Some(total) = jobs.iter().try_fold(0u64, |n, j| n.checked_add(j.tasks())) else {
+        return Some("too many jobs to count".into());
+    };
     if total > limits.max_jobs {
         return Some(format!(
             "that would be {total} jobs at once, and max_jobs = {}",
             limits.max_jobs
         ));
     }
-    let gpus = jobs.iter().map(|j| Some(j.gpus? * j.tasks()));
-    match gpus.sum::<Option<u64>>() {
+    match held_gpus(jobs.iter().copied()) {
         None => Some("this cluster does not say how many GPUs a job gets".into()),
         Some(n) if n > limits.max_gpus => Some(format!(
             "that would be {n} GPUs, and max_gpus = {}",
@@ -351,43 +363,24 @@ pub fn beyond(limits: &Submit, id: &str, jobs: &[&Job]) -> Option<String> {
 /// What the nodes of each partition have, for whoever chooses where to submit.
 /// Free is what is not given to a job; whether a job starts is up to Slurm.
 pub fn partitions(text: &str) -> Vec<String> {
-    let mut all: BTreeMap<(String, String), (u64, u64, u64, String)> = BTreeMap::new();
-    for line in text.lines() {
-        let parts: Vec<_> = line.split(SEPARATOR).collect();
-        let &[name, state, gres, used, limit, ""] = &parts[..] else {
-            continue;
-        };
-        let count = |text: &str| -> u64 {
-            let gpus = text.split(',').filter(|g| g.starts_with("gpu"));
-            let gpus =
-                gpus.filter_map(|g| g.split('(').next()?.rsplit(':').next()?.parse::<u64>().ok());
-            gpus.sum()
-        };
-        let kind = gres.split(',').find(|g| g.starts_with("gpu:"));
-        let kind = kind.and_then(|g| g.split(':').nth(1)).unwrap_or("");
-        let up = ["idle", "mixed", "allocated", "completing"];
-        let usable = up.contains(&state.trim_end_matches(['*', '~', '#', '+', '-', '$', '@']));
-        let place = all
-            .entry((plain(name.trim_end_matches('*')), plain(kind)))
-            .or_default();
-        place.0 += 1;
-        place.2 += count(gres);
-        if usable && !state.ends_with(['*', '-', '$', '@']) {
-            place.1 += count(gres).saturating_sub(count(used));
-        }
-        place.3 = plain(limit);
-    }
-    let line = |((name, kind), (nodes, free, gpus, limit)): (
-        &(String, String),
-        &(u64, u64, u64, String),
-    )| {
-        let gpus = match gpus {
-            0 => String::new(),
-            _ => format!(", {free} of {gpus} {kind} GPUs not in use"),
-        };
-        format!("{name}: {nodes} nodes{gpus}, limit {limit}")
-    };
-    all.iter().map(line).collect()
+    gpus(text)
+        .into_iter()
+        .map(|g| {
+            let kind = if g.kind.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", g.kind)
+            };
+            let cards = match g.total {
+                0 => String::new(),
+                n => format!(", {} of {n}{kind} GPUs not in use", g.free),
+            };
+            format!(
+                "{}: {} nodes{cards}, limit {}",
+                g.partition, g.nodes, g.limit
+            )
+        })
+        .collect()
 }
 
 /// A row of the user's own view: a job with the part of a heterogeneous job, where
@@ -482,44 +475,69 @@ pub struct Gpus {
     pub limit: String,
 }
 
+/// Counts by model on one node. Socket and device lists are not model names.
+fn cards(text: &str) -> Option<BTreeMap<&str, u64>> {
+    let mut counts = BTreeMap::new();
+    for entry in text.split(',').filter_map(|s| s.strip_prefix("gpu:")) {
+        let spec = entry.split('(').next()?;
+        let (kind, count) = spec.rsplit_once(':').unwrap_or(("", spec));
+        let n = counts.entry(kind).or_insert(0u64);
+        *n = n.checked_add(count.parse().ok()?)?;
+    }
+    Some(counts)
+}
+
 pub fn gpus(text: &str) -> Vec<Gpus> {
     let mut all: BTreeMap<(String, String), Gpus> = BTreeMap::new();
-    let count = |text: &str| -> u64 {
-        let gpus = text.split(',').filter(|g| g.starts_with("gpu"));
-        let gpus =
-            gpus.filter_map(|g| g.split('(').next()?.rsplit(':').next()?.parse::<u64>().ok());
-        gpus.sum()
-    };
     for line in text.lines() {
         let parts: Vec<_> = line.split(SEPARATOR).collect();
         let &[name, state, gres, used, limit, ""] = &parts[..] else {
             continue;
         };
-        let kind = gres.split(',').find(|g| g.starts_with("gpu:"));
-        let kind = kind.and_then(|g| g.split(':').nth(1)).unwrap_or("");
-        // `gpu:4` names no kind.
-        let kind = match kind.bytes().all(|b| b.is_ascii_digit()) {
-            true => "",
-            false => kind,
+        let Some(mut available) = cards(gres) else {
+            continue;
         };
+        if available.is_empty() {
+            available.insert("", 0); // Keep CPU-only partitions in the machine view.
+        }
+        let used = cards(used).unwrap_or_default();
+        let typed = used.keys().all(|kind| available.contains_key(kind));
         let up = ["idle", "mixed", "allocated", "completing"];
         let usable = up.contains(&state.trim_end_matches(['*', '~', '#', '+', '-', '$', '@']))
             && !state.ends_with(['*', '-', '$', '@']);
         let name = plain(name.trim_end_matches('*'));
-        let place = all.entry((name.clone(), plain(kind))).or_insert(Gpus {
-            partition: name,
-            kind: plain(kind),
-            ..Gpus::default()
-        });
-        let free = match usable {
-            true => count(gres).saturating_sub(count(used)),
-            false => 0,
-        };
-        place.nodes += 1;
-        place.total += count(gres);
-        place.free += free;
-        place.most_on_one = place.most_on_one.max(free);
-        place.limit = plain(limit);
+        for (kind, total) in available {
+            let place = all
+                .entry((name.clone(), plain(kind)))
+                .or_insert_with(|| Gpus {
+                    partition: name.clone(),
+                    kind: plain(kind),
+                    limit: plain(limit),
+                    ..Default::default()
+                });
+            if place.limit != limit {
+                place.limit = "unknown".into();
+            }
+            // No model attribution: conservatively subtract all reported usage
+            // from each possible kind. Missing usage is not evidence of free GPUs.
+            let busy = if typed {
+                used.get(kind).copied()
+            } else {
+                used.values().try_fold(0u64, |n, &m| n.checked_add(m))
+            };
+            let free = if usable {
+                total.saturating_sub(busy.unwrap_or(total))
+            } else {
+                0
+            };
+            place.nodes += 1;
+            let Some(sum) = place.total.checked_add(total) else {
+                return Vec::new();
+            };
+            place.total = sum;
+            place.free += free;
+            place.most_on_one = place.most_on_one.max(free);
+        }
     }
     all.into_values().collect()
 }
@@ -580,6 +598,11 @@ mod tests {
         assert!(no("24", &[group]).contains("partition main"));
         assert!(no("9", &[silent]).contains("does not say how many GPUs"));
         assert!(no("7", &[wait]).contains("does not show it"));
+        assert_eq!(seconds("18446744073709551615-00:00:00"), None);
+        assert_eq!(seconds("01:99:00"), None);
+        let mut overflow = wait.clone();
+        overflow.gpus = Some(u64::MAX);
+        assert!(no("18", &[wait, &overflow]).contains("GPUs"));
     }
 
     /// As 21.08 and 24.11 gave them, for jobs that no limit of one part alone would stop.
@@ -737,6 +760,22 @@ mod tests {
             "cpu~idle~(null)~gpu:0~7-00:00:00~",
         ];
         let all = gpus(&nodes.join("\n").replace('~', "\u{1f}"));
+        // Neither an unnamed GPU with socket metadata nor a second model
+        // on the same node may supply extra GPUs of the first model.
+        let mixed = "gpu~mixed~gpu:a:2,gpu:b:4~gpu:a:1(IDX:0),gpu:b:0~01:00:00~\n\
+                     other~idle~gpu:2(S:0-1)~gpu:0~UNLIMITED~"
+            .replace('~', "\u{1f}");
+        let rows = gpus(&mixed);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.kind.as_str(), r.total, r.free))
+                .collect::<Vec<_>>(),
+            [("a", 2, 1), ("b", 4, 4), ("", 2, 2)]
+        );
+        assert_eq!(
+            partitions(&mixed)[2],
+            "other: 1 nodes, 2 of 2 GPUs not in use, limit UNLIMITED"
+        );
         let seen: Vec<_> = all
             .iter()
             .map(|g| {
