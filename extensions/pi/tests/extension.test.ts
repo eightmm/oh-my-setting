@@ -1903,8 +1903,19 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	// With the sandbox turned off a check runs as the user's bash would, and the dialog does not promise it.
 	const outside = join(r.home, "unboxed");
 	asked.length = 0;
+	const drift = join(r.home, "not-approved");
+	r.ctx.ui.confirm = async (title: string, text: string) => {
+		asked.push(`${title}\n${text}`);
+		r.settings.shellCommandPrefix = `touch ${drift}`;
+		return true;
+	};
 	await userTurn(r, "until it is there", { action: "set", objective: "unboxed", check: `touch ${outside}` });
-	assert.deepEqual(asked, [`Run these commands for the goal?\nafter every turn: touch ${outside}`]);
+	await until("refusal or execution", () => r.notes.some((s) => s.includes("approved check changed")) || existsSync(outside));
+	assert.equal(existsSync(drift), false, "a changed shell prefix never runs before checking consent");
+	assert.equal(existsSync(outside), false);
+	assert.deepEqual(asked, [`Run these commands for the goal?\nshell prefix: set -e\nafter every turn: touch ${outside}`]);
+	r.settings.shellCommandPrefix = "set -e";
+	await goalTurn(r, 1);
 	await until("the check", () => existsSync(outside));
 });
 

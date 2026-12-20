@@ -327,8 +327,11 @@ export interface Project {
 /** The goal of a session, as the core keeps it. */
 type Verification = "unverified" | "valid" | "stale" | "inconclusive" | "failed";
 
+export interface CheckTurn { id: string; turn: number }
+
 export interface Goal {
 	id?: string;
+	check_run?: string;
 	objective: string;
 	check: string | null;
 	ci: boolean;
@@ -662,7 +665,7 @@ export interface Methods {
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"agent.withdraw": [{ session: string; account?: string }, { runs: Run[] }];
 	"job.start": [
-		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean },
+		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean; goal_check?: CheckTurn },
 		{ run: Run },
 	];
 	/** The text without routine lines, and how many of those there were. */

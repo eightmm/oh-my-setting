@@ -28,6 +28,38 @@ impl Manager {
         if !Path::new(&shell).is_file() {
             return Err(Failure::invalid(format!("no such shell: {shell}")));
         }
+        let mut automatic = if let Some(expected) = &job.goal_check {
+            let guard = self.store.hold("goals.lock", "is updating a goal")?;
+            let goal = crate::goal::automatic(self, &job, &cwd, expected)?;
+            if let Some(id) = &goal.check_run {
+                let run = self.get(id).map_err(|_| Failure::invalid(format!(
+                    "the check was reserved as {id} but its result is unknown; not running it again"
+                )))?;
+                if run.status.is_live() {
+                    return Err(Failure::invalid(format!(
+                        "the goal check is already running as {id}"
+                    )));
+                }
+                return Ok(run);
+            }
+            let now = crate::now();
+            if goal.deadline.is_some_and(|d| d <= now)
+                || goal.turns >= goal.max_turns
+                || goal.max_tokens.is_some_and(|n| goal.tokens >= n)
+            {
+                return Err(Failure::invalid("no budget left to start the goal check"));
+            }
+            let left = goal.deadline.map_or(HARD_LIMIT, |d| d.abs_diff(now));
+            job.timeout_secs = Some(
+                job.timeout_secs
+                    .unwrap_or(HARD_LIMIT)
+                    .min(goal.check_secs)
+                    .min(left),
+            );
+            Some((guard, goal))
+        } else {
+            None
+        };
         let observation = crate::goal::for_job(self, &job, &cwd)
             .or_else(|| job.record_workspace.then(WorkspaceObservation::default));
         let record = observation.is_some();
@@ -72,6 +104,14 @@ impl Manager {
             run.enter(RunStatus::Running);
             run.workspace_observation = observation;
             run.started_at = Some(run.created_at);
+            if let Some((_, goal)) = automatic.as_mut() {
+                crate::goal::reserve(
+                    self,
+                    job.session.as_deref().expect("checked session"),
+                    goal,
+                    &run.id,
+                )?;
+            }
             live.insert(
                 run.id.clone(),
                 Live {
@@ -97,6 +137,7 @@ impl Manager {
             lock(&self.live).remove(&run.id);
             return Err(e);
         }
+        drop(automatic);
         let (me, id) = (self.clone(), run.id.clone());
         let began = run.clone();
         tokio::spawn(async move {
@@ -254,6 +295,22 @@ impl Manager {
                 Some(self.boundary(&top, &cwd, &job.command).await)
             }
             false => None,
+        };
+        // Snapshotting or preparing the sandbox may have taken seconds. The
+        // user could have stopped the goal in another client meanwhile.
+        let limit = if let Some(expected) = &job.goal_check {
+            let goal = crate::goal::automatic(self, &job, &cwd, expected).map_err(|e| (None, e))?;
+            let now = crate::now();
+            if goal.check_run.as_deref() != Some(id) || goal.deadline.is_some_and(|at| at <= now) {
+                return Err((
+                    None,
+                    Failure::new(FailureKind::Cancelled, "the goal check is no longer due"),
+                ));
+            }
+            goal.deadline
+                .map_or(limit, |at| limit.min(at.abs_diff(now)))
+        } else {
+            limit
         };
         let spec = Spec {
             program: shell.into(),

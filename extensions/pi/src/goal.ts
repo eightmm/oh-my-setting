@@ -10,13 +10,13 @@ import type { SessionGuard } from "./consent.ts";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import type { Event } from "./notify.ts";
-import type { Goal, GoalOp, Methods, Run } from "./protocol.ts";
+import type { CheckTurn, Goal, GoalOp, Methods, Run } from "./protocol.ts";
 
 export interface GoalHost {
 	sessionGuard: SessionGuard;
 	core: Pick<Core, "call" | "started" | "sandbox">;
 	/** Starts a command as `bash` with background would; nobody is told of its end. */
-	command(ctx: ExtensionContext, line: string, timeout?: number): Promise<Run>;
+	command(ctx: ExtensionContext, line: string, expected: CheckTurn, timeout: number): Promise<Run>;
 	/** Work of this session whose end starts a turn or is told anyway. */
 	waiting(): boolean;
 	/** A handoff takes over when this turn has ended. */
@@ -67,6 +67,7 @@ export function report(goal: Goal): string {
 		...(items.length ? ["criteria:", ...items] : []),
 		goal.stop_when ? `stop and report if: ${goal.stop_when}` : "",
 		`${goal.state}${until}${why} · ${limits.filter(Boolean).join(" · ")}`,
+		goal.check_run ? `check reserved: ${goal.check_run} (not yet settled)` : "",
 		last ? `last check: ${last.said}` : "",
 		goal.progress ? `progress: ${goal.progress}` : "",
 	];
@@ -219,7 +220,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			show(g, "checking");
 			// A check that hangs ends by its limit, or with the goal's time.
 			const left = g.deadline === null ? Number.POSITIVE_INFINITY : g.deadline - Date.now() / 1000;
-			const started = await host.command(ctx, g.check, Math.max(1, Math.ceil(Math.min(g.check_secs || 1800, left))));
+			if (!g.id) throw new Error("Cannot identify this goal. Reload OMS before running its check.");
+			const started = await host.command(ctx, g.check, { id: g.id, turn: g.turns }, Math.max(1, Math.ceil(Math.min(g.check_secs || 1800, left))));
 			job = started.id;
 			const { run } = await core.call("agent.wait", { id: started.id }).finally(() => {
 				if (job === started.id) job = undefined;
@@ -357,7 +359,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 					// Why an install or a download in it fails.
 					const boxed = check && !ci && (await core.sandbox()) ? ["The check runs in the OMS sandbox with /bin/sh: no network, empty home."] : [];
 					current();
-					const shown = [...commands, ...boxed].join("\n");
+					const before = check && !ci && prefix ? [`shell prefix: ${prefix}`] : [];
+					const shown = [...before, ...commands, ...boxed].join("\n");
 					if (format.clean(shown) !== shown) throw new Error(`A command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
 					host.tell({
 						key: `goal:${session()}:ask:${Date.now()}:${++questions}`,

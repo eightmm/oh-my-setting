@@ -109,6 +109,14 @@ pub struct Check {
     pub run: Option<String>,
 }
 
+/// An automatic check belongs to a specific turn, not just a session.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckTurn {
+    pub id: String,
+    pub turn: u32,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Goal {
     /// Survives an explicit move, but not a replacement in the same second.
@@ -117,6 +125,9 @@ pub struct Goal {
     pub objective: String,
     /// A command whose exit code 0 meets it.
     pub check: Option<String>,
+    /// Reserved before spawning. A lost receipt is never permission to repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_run: Option<String>,
     /// Passed checks of the commit checked out meet it.
     pub ci: bool,
     /// Criteria the model ticks with evidence; all verified meets it.
@@ -539,6 +550,12 @@ fn exact(what: &str, value: &str) -> Result<String> {
 fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal>, Next)> {
     let session = request.session.as_str();
     let found = get(manager, session);
+    // The owner of a running check can be another core. A cancellation
+    // request must stay scoped to this goal, session and local job.
+    let cancel = found.as_ref().ok().and_then(Option::as_ref).and_then(|g| {
+        let id = g.check_run.as_ref()?;
+        Some((g.id.clone(), id.clone()))
+    });
     let none = || Failure::invalid("this session has no goal");
     let mut next = Next::None;
     let goal = match request.op {
@@ -615,10 +632,19 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                 None => None,
             };
             let objective = text("objective", &objective)?;
-            // As run records keep commands: redacted.
-            let prefix = prefix
-                .filter(|p| !p.is_empty() && p.len() <= MAX_TEXT)
-                .map(|p| scrub::redact(&p).into_owned());
+            // An automatic check must be shown and matched exactly. Manual
+            // criterion runs keep the shell prefix redacted as in run records.
+            let prefix = prefix.filter(|p| !p.is_empty());
+            let prefix = if check.is_some() {
+                prefix
+                    .as_deref()
+                    .map(|p| exact("the check's shell prefix", p))
+                    .transpose()?
+            } else {
+                prefix
+                    .filter(|p| p.len() <= MAX_TEXT)
+                    .map(|p| scrub::redact(&p).into_owned())
+            };
             // Runs record where they ran as such; a tick compares with it.
             let cwd = std::fs::canonicalize(&cwd)
                 .map_err(|e| Failure::invalid(format!("{cwd}: {e}")))?
@@ -676,6 +702,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                 same: 0,
                 limits: 0,
                 prefix,
+                check_run: None,
                 check_secs: manager.cfg.limits.timeout_secs,
                 signature: String::new(),
                 head,
@@ -719,6 +746,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             // The turn that met the limit counts, so a plan that never resets as said
             // cannot wake it forever.
             if limit {
+                goal.check_run = None;
                 goal.turns = goal.turns.saturating_add(1);
             }
             if limit && goal.turns >= goal.max_turns {
@@ -767,6 +795,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             }
             if goal.state == State::Stopped {
                 // Only the user can grant another budget.
+                goal.check_run = None;
                 (goal.turns, goal.tokens, goal.idle, goal.same) = (0, 0, 0, 0);
             }
             (goal.state, goal.reason, goal.until) = (State::Active, None, None);
@@ -866,6 +895,14 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             };
             if outdated(&goal, goal_id.as_deref(), turn) {
                 return Ok((Some(goal), Next::None));
+            }
+            if let Some(id) = &goal.check_run {
+                // Never advance past an outstanding check on another client's
+                // empty or unrelated settlement, or while the command runs.
+                if run.as_ref() != Some(id) || manager.get(id)?.status.is_live() {
+                    return Ok((Some(goal), Next::None));
+                }
+                goal.check_run = None;
             }
             goal.limits = 0;
             let mut said = scrub::head(&scrub::redact(&said), 300).to_string();
@@ -982,7 +1019,59 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
         }
     };
     put(manager, session, goal.as_ref())?;
+    if goal
+        .as_ref()
+        .is_none_or(|g| matches!(g.state, State::Stopped | State::Paused))
+        && let Some((owner, id)) = cancel
+        && let Ok(run) = manager.get(&id)
+        && run.action == Action::Job
+        && run.status.is_live()
+        && run.session.as_deref() == Some(session)
+        && run
+            .workspace_observation
+            .as_ref()
+            .and_then(|o| o.goal_id.as_ref())
+            == Some(&owner)
+    {
+        manager.cancel(&id)?;
+    }
     Ok((goal, next))
+}
+
+/// Called with goals.lock held from authorization through reservation. A
+/// concurrent client can retrieve the receipt, not start another command.
+pub(crate) fn automatic(
+    manager: &Manager,
+    job: &JobRequest,
+    cwd: &std::path::Path,
+    expected: &CheckTurn,
+) -> Result<Goal> {
+    let refused = || {
+        Failure::invalid(
+            "the goal, turn or approved check changed; inspect the goal before continuing",
+        )
+    };
+    let session = job.session.as_deref().ok_or_else(refused)?;
+    let goal = get(manager, session)?.ok_or_else(refused)?;
+    let command = goal.check.as_deref().ok_or_else(refused)?;
+    let matches = match &goal.prefix {
+        Some(p) => job.command == format!("{p}\n{command}"),
+        None => job.command == command,
+    };
+    if !matches
+        || goal.state != State::Active
+        || cwd != std::path::Path::new(&goal.cwd)
+        || goal.id != expected.id
+        || goal.turns != expected.turn
+    {
+        return Err(refused());
+    }
+    Ok(goal)
+}
+
+pub(crate) fn reserve(manager: &Manager, session: &str, goal: &mut Goal, id: &str) -> Result<()> {
+    goal.check_run = Some(id.to_string());
+    put(manager, session, Some(goal))
 }
 
 /// Match at job creation, before any command can change the workspace. No
@@ -1285,6 +1374,7 @@ mod tests {
             same: 0,
             limits: 0,
             prefix: None,
+            check_run: None,
             check_secs: 0,
             signature: String::new(),
             head: None,

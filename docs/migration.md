@@ -14,6 +14,13 @@ After an upgrade, let running work finish and reload Pi in each open session.
 Older extensions can treat a stale quota timer like a manual resume. New timers
 identify the goal and turn; a core that cannot check them refuses the request.
 Check the goal in the Agent Hub before resuming. No state conversion is needed.
+
+Update the Pi adapter and core together. Automatic checks now send `goal_check`
+with `job.start`; older cores reject that field rather than running the check
+without its turn guard. A changed or previously redacted shell prefix cannot
+start an automatic check. Review your settings before approving a new goal.
+If a goal shows a reserved check with a missing result, inspect its run ID
+and workspace first. A missing record does not mean it is safe to run again.
 For an immediate one-shot, older cores reject `in_minutes: 0`. If a reply was
 lost, inspect **Schedules** before requesting a new run.
 

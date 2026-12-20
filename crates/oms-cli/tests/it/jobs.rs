@@ -325,7 +325,12 @@ fn a_goal_never_drops_a_criterion_or_continues_the_same_turn_twice() {
     assert!(a.call("goal.update", start.clone()).is_err());
     start["criteria"] = json!([{"text":"required", "command":"false"}]);
     let goal = a.call("goal.update", start.clone()).unwrap()["goal"].take();
-    let passed = finish(&mut a, &rig, "true", json!({"session":"shared"}));
+    let guard = json!({"session":"shared","goal_check":{"id":goal["id"],"turn":0}});
+    // Even a successful check must not run twice while two clients of this
+    // session race to settle a turn. Recover its receipt instead.
+    let passed = finish(&mut a, &rig, "true", guard.clone());
+    let repeated = self::start(&mut b, &rig, "true", guard.clone()).unwrap();
+    assert_eq!(repeated["id"], passed["id"]);
     let settle = json!({"op":"settle","session":"shared","goal_id":goal["id"],"turn":0,"run":passed["id"],"tokens":1,"tools":1});
     assert_eq!(
         a.call("goal.update", settle.clone()).unwrap()["next"],
@@ -334,12 +339,75 @@ fn a_goal_never_drops_a_criterion_or_continues_the_same_turn_twice() {
     let replay = b.call("goal.update", settle.clone()).unwrap();
     assert_eq!(replay["next"], "none");
     assert_eq!(replay["goal"]["turns"], 1);
+    assert!(self::start(&mut b, &rig, "true", guard.clone()).is_err());
     a.call("goal.update", json!({"op":"clear","session":"shared"}))
         .unwrap();
     a.call("goal.update", start).unwrap();
     let late = b.call("goal.update", settle).unwrap();
     assert_eq!(late["next"], "none");
     assert_eq!(late["goal"]["turns"], 0);
+    assert!(self::start(&mut b, &rig, "true", guard).is_err());
+}
+
+#[test]
+fn an_automatic_goal_check_must_still_be_authorized_before_it_starts() {
+    let rig = Rig::new();
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let command = "printf x >> ../checks";
+    let goal = a.call("goal.update", json!({"op":"start","session":"auto","cwd":rig.repo,"objective":"once","approved":true,"prefix":"set -e","check":command})).unwrap()["goal"].take();
+    let req = json!({"session":"auto", "goal_check":{"id":goal["id"],"turn":0}});
+    let exact = format!("set -e\n{command}");
+    for changed in [command, "set +e\nprintf x >> ../checks", "set -e\ntrue"] {
+        assert!(start(&mut a, &rig, changed, req.clone()).is_err());
+    }
+    assert!(!rig.home.join("checks").exists());
+    let passed = finish(&mut a, &rig, &exact, req.clone());
+    assert_eq!(passed["exit_code"], 0);
+    drop(a);
+    let mut reopened = rig.serve();
+    let original = start(&mut reopened, &rig, &exact, req.clone()).unwrap();
+    assert_eq!(original["id"], passed["id"]);
+    assert_eq!(rig.read("checks"), "x");
+    b.call(
+        "goal.update",
+        json!({"session":"auto", "op":"stop", "reason":"user stopped"}),
+    )
+    .unwrap();
+    assert!(start(&mut reopened, &rig, &exact, req).is_err());
+    assert_eq!(rig.read("checks"), "x");
+
+    // A second client may stop it, not adopt a live check as its own or
+    // discharge an outstanding receipt with an unrelated settlement.
+    let slow = "printf ready > ../ready; exec sleep 15";
+    let g = b.call("goal.update", json!({"op":"start","session":"live","cwd":rig.repo,"objective":"stop","approved":true,"check":slow})).unwrap()["goal"].take();
+    let check = json!({"session":"live","goal_check":{"id":g["id"],"turn":0}});
+    let run = start(&mut reopened, &rig, slow, check.clone()).unwrap();
+    eventually("the automatic check runs", || {
+        rig.home.join("ready").exists()
+    });
+    let replay = start(&mut b, &rig, slow, check).unwrap_err();
+    assert!(
+        replay["message"]
+            .as_str()
+            .unwrap()
+            .contains("already running")
+    );
+    let ignored = b
+        .call(
+            "goal.update",
+            json!({"session":"live","op":"settle","goal_id":g["id"],"turn":0,"tools":1,"tokens":1}),
+        )
+        .unwrap();
+    assert_eq!(ignored["next"], "none");
+    assert_eq!(ignored["goal"]["check_run"], run["id"]);
+    b.call(
+        "goal.update",
+        json!({"session":"live","op":"stop","reason":"user stopped"}),
+    )
+    .unwrap();
+    let ended = reopened.wait(run["id"].as_str().unwrap());
+    assert_eq!(ended["status"], "cancelled", "{ended}");
 }
 
 #[test]

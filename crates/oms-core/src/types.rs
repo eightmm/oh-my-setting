@@ -294,6 +294,8 @@ impl RunRequest {
 #[serde(deny_unknown_fields)]
 pub struct JobRequest {
     pub command: String,
+    /// Only the automatic, once-per-turn check. Ordinary jobs remain repeatable.
+    pub goal_check: Option<crate::goal::CheckTurn>,
     /// Opt in to Git observations before and after the command.
     #[serde(default)]
     pub record_workspace: bool,

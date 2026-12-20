@@ -731,10 +731,18 @@ unborn branch can qualify; an unreadable baseline refuses the goal. A temporary
 failure to observe the workspace blocks completion without erasing an accepted
 tick's run. The next settle can recheck it; a known mismatch needs a fresh tick.
 
-A check run behind another shell prefix than the goal was set
-with (a changed setting, a `/reload`) could never meet it, so the goal pauses for the
-user with that reason, and no turn is spent. The
-extension's own reading only words its message. Only an active goal takes ticks and
+The approval dialog includes the shell prefix of an automatic check. Pi sends
+`goal_check: {id, turn}` with the actual command to `job.start`. Before launch
+the core checks the active goal, session, directory, exact command including
+prefix, turn and remaining budget. It reserves `check_run` under the goals lock
+before spawning, then checks again after preparing the workspace and sandbox.
+A competing client cannot take over a live check. A retry after completion
+returns the same run for settlement, not a second execution. If the reserved
+record is lost, inspect the workspace and end the goal rather than assuming it
+never ran. An unrelated settlement cannot advance a reserved turn. Ordinary
+background jobs have no such reservation and may be deliberately repeated.
+A legacy settlement that reports a changed prefix pauses for the user.
+The extension's own reading only words its message. Only an active goal takes ticks and
 progress. These rules
 stop an overeager model, not a hostile one that can write to the state folder. A goal
 file that cannot be read is an error, not no goal: `set` and the model's clear refuse
@@ -759,9 +767,11 @@ check command as a background command of OMS, which nobody is told of, for at mo
 `limits.timeout_secs` (30 minutes unless set) and never past the goal's time, so a check
 that hangs cannot outlast its deadline, or reads
 `github.status` for CI (a pending check waits on a timer, not a turn, until the
-deadline). A result that arrives after another turn began is dropped, a turn is
-settled once even when it is asked for twice, and pausing, clearing, stopping or
-leaving the session cancels a check command that runs. The core then applies the
+deadline). A callback that arrives after another turn began cannot start a
+continuation. On a retry, the reserved result is checked against the current
+workspace. Each turn settles once. Pausing, clearing or stopping the goal asks
+the core to cancel its live check, even on another client. Leaving Pi cancels
+its local check. This is not a detached execution service for shell commands. The core then applies the
 rules in `goal.rs`: count the turn and its tokens; met; 3 continuations in a row
 without a tool call; the same failed check (its result and the end of its output,
 numbers aside, kept only as a digest) 6 times in a row; the turn, token or time limit. The extension goes on with a message
@@ -1232,7 +1242,7 @@ type `/reload` once they have finished.
 | `agent.independent` | `request` (as `agent.run`, without `model`), `accounts` | `group`, its `runs`, `comparison` once it has ended; returns at once |
 | `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after` | as `agent.independent` |
 | `agent.group` | `id`, `wait`, `cancel` | as `agent.independent` |
-| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
+| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, optional `goal_check` (`id`, `turn`) for an automatic check, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
 | `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
