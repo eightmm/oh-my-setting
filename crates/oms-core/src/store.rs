@@ -197,7 +197,17 @@ impl Store {
 
     /// Never discard parts when storage cannot tell us if the driver is live.
     fn keep_group(&self, id: &str) -> bool {
-        !matches!(self.group_driven(id), Ok(Some(false) | None))
+        match self.group_driven(id) {
+            Ok(Some(live)) => live,
+            Err(_) => true,
+            // A pre-upgrade core can still be combining a group with no lock.
+            // A missing record, unlike an unreadable one, may already be pruned.
+            Ok(None) => match fs::read(self.group_dir(id).join("group.json")) {
+                Ok(text) => serde_json::from_slice::<crate::runs::Group>(&text)
+                    .map_or(true, |group| group.id != id || group.owner_live()),
+                Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+            },
+        }
     }
 
     /// Keeps the groups made last, as `prune` keeps runs.
@@ -878,6 +888,33 @@ impl Tail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_legacy_group_survives_pruning_while_its_owner_is_running() {
+        let root = std::env::temp_dir().join(format!("oms-v2-legacy-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let id = store.new_group_id().unwrap();
+        let file = store.group_dir(&id).join("group.json");
+        let owner = process::identify(std::process::id() as i32).unwrap();
+        let mut record = serde_json::json!({
+            "id": id, "kind": "independent", "task": "t", "cwd": "/p",
+            "status": "running", "created_at": 0, "parts": [], "notes": [], "owner": owner
+        });
+        fs::write(&file, record.to_string()).unwrap();
+        store.prune_groups(0);
+        assert!(file.is_file(), "lost a live legacy group");
+        fs::write(&file, b"{").unwrap();
+        assert!(store.keep_group(&id), "unreadable ownership");
+        record["owner"]["started"] = serde_json::json!("a different process");
+        fs::write(&file, record.to_string()).unwrap();
+        assert!(!store.keep_group(&id), "reused PID");
+        record["owner"] = serde_json::json!(owner);
+        record["status"] = serde_json::json!("done");
+        fs::write(&file, record.to_string()).unwrap();
+        store.prune_groups(0);
+        assert!(!file.exists() && !store.keep_group(&id));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn allocation_reports_storage_failure_instead_of_exhausting_collision_retries() {

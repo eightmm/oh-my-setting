@@ -132,6 +132,14 @@ pub struct Group {
     pub owner: Option<ProcessId>,
 }
 
+impl Group {
+    /// Older groups have no driver lock. Match the owner by PID and start time.
+    pub(crate) fn owner_live(&self) -> bool {
+        self.status == GroupStatus::Running
+            && self.owner.as_ref().is_some_and(crate::process::is_alive)
+    }
+}
+
 /// One answer as the comparison sees it.
 #[derive(Clone, Debug, Serialize)]
 pub struct Answer {
@@ -1141,10 +1149,7 @@ impl Manager {
     pub async fn group(&self, id: &str) -> Result<Report> {
         let mut group = self.load_group(id)?;
         let driven = lock(&self.groups).contains_key(id);
-        if group.status == GroupStatus::Running
-            && !driven
-            && !group.owner.as_ref().is_some_and(crate::process::is_alive)
-        {
+        if group.status == GroupStatus::Running && !driven && !group.owner_live() {
             // Its runs were settled on their own; what finished still counts.
             settle(&mut group.parts, |id| self.get(id).ok());
             if group.kind == GroupKind::Batch {

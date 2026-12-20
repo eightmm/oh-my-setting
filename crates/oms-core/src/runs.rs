@@ -1714,6 +1714,18 @@ impl Manager {
     /// Whoever comes first writes what others queued before it. A failure is said
     /// on stderr, and given for a caller that must not go on without the record.
     fn flush(&self, id: &str, writer: &Writer) -> (u64, Result<()>) {
+        self.flush_run(id, writer, false)
+    }
+
+    fn flush_run(&self, id: &str, writer: &Writer, opening: bool) -> (u64, Result<()>) {
+        let (seq, written) = Self::persist(&self.store, id, writer, opening);
+        if let Some(live) = lock(&self.live).get_mut(id) {
+            live.run.seq = live.run.seq.max(seq);
+        }
+        (seq, written)
+    }
+
+    fn persist(store: &Store, id: &str, writer: &Writer, opening: bool) -> (u64, Result<()>) {
         let mut seq = lock(&writer.io);
         let Pending {
             what,
@@ -1723,47 +1735,51 @@ impl Manager {
         let mut written = Ok(());
         if let Some(mut run) = record {
             // Once more at once: a status must not go missing for a passing error.
-            let mut logged = self.store.log(id, &mut seq, what.clone());
+            let mut logged = store.log(id, &mut seq, what.clone());
             if logged.is_err() {
-                logged = self.store.log(id, &mut seq, what.clone());
+                logged = store.log(id, &mut seq, what.clone());
             }
             if let Err(e) = logged {
                 eprintln!("oms-v2: cannot log run {id}: {e}");
-                // In line again for the next write, before what came since; activity
-                // is a hint and goes.
-                let kept = what
-                    .into_iter()
-                    .filter(|w| !matches!(w, Happened::Activity { .. }));
-                let mut pending = lock(&writer.pending);
-                pending.what.splice(0..0, kept);
-                pending.lasting = true;
-                pending.record.get_or_insert_with(|| run.clone());
+                if opening {
+                    // No supervisor will start. Preserve the reservation as a
+                    // failed attempt, not a live check owned by this process.
+                    run.enter(RunStatus::Failed);
+                    run.finished_at = Some(crate::now());
+                    run.error = Some(e.clone());
+                } else {
+                    // In line again for the next write, before what came since;
+                    // activity is a hint and goes.
+                    let kept = what
+                        .into_iter()
+                        .filter(|w| !matches!(w, Happened::Activity { .. }));
+                    let mut pending = lock(&writer.pending);
+                    pending.what.splice(0..0, kept);
+                    pending.lasting = true;
+                    pending.record.get_or_insert_with(|| run.clone());
+                }
                 written = Err(e);
             }
             // Then the record claims no entry that is not there.
             run.seq = *seq;
             let saved = if lasting {
-                self.store.save(&run)
+                store.save(&run)
             } else {
-                self.store.save_unsynced(&run)
+                store.save_unsynced(&run)
             };
             if let Err(e) = saved {
                 eprintln!("oms-v2: cannot save run {id}: {e}");
                 written = written.and(Err(e));
             }
         }
-        let seq = *seq;
-        if let Some(live) = lock(&self.live).get_mut(id) {
-            live.run.seq = live.run.seq.max(seq);
-        }
-        (seq, written)
+        (*seq, written)
     }
 
     /// Writes a new run's first entries and record, queued when it became live;
     /// it does not start without them.
     fn open_log(&self, run: &mut RunRecord) -> Result<()> {
         let writer = lock(&self.live).get(&run.id).map(|l| l.writer.clone());
-        let (seq, written) = self.flush(&run.id, &writer.unwrap_or_default());
+        let (seq, written) = self.flush_run(&run.id, &writer.unwrap_or_default(), true);
         run.seq = seq;
         written
     }
@@ -3671,6 +3687,30 @@ async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verified {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_opening_journal_never_leaves_a_live_check_on_disk() {
+        let root = std::env::temp_dir().join(format!("oms-v2-first-log-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let id = store.new_id().unwrap();
+        let mut run = RunRecord::new(
+            id.clone(),
+            Action::Job,
+            Mode::ReadOnly,
+            "check".into(),
+            "/p".into(),
+        );
+        run.enter(RunStatus::Running);
+        // The journal is unwritable, but saving the reserved check's record works.
+        std::fs::create_dir(store.dir(&id).join("events.jsonl")).unwrap();
+        let (_, written) = Manager::persist(&store, &id, &Writer::opened(&run), true);
+        let saved = store.load(&id).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(written.is_err());
+        assert_eq!(saved.status, RunStatus::Failed);
+        assert!(saved.finished_at.is_some() && saved.error.is_some());
+        assert_eq!(saved.exit_code, None);
+    }
 
     #[test]
     fn limits_that_keep_failing_are_asked_for_less_and_less_often() {
