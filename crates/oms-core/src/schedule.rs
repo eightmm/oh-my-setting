@@ -411,7 +411,34 @@ pub fn load(store: &Store) -> Result<Vec<Schedule>> {
 
 /// Reads, changes and writes them while no other process does. It blocks.
 fn change<T>(store: &Store, work: impl FnOnce(&mut Vec<Schedule>) -> Result<T>) -> Result<T> {
-    let _turn = store.hold("schedules/lock", "holds the schedules")?;
+    let turn = store.hold("schedules/lock", "holds the schedules")?;
+    under_lock(store, turn, work)
+}
+
+/// A detached owner can be the only process left. Yield to other tasks during
+/// contention, for at most one scheduling interval. Only retry acquisition,
+/// never a claim, provider start or possibly committed write.
+async fn tick_lock(store: &Store) -> Result<fs::File> {
+    let mut delay = Duration::from_millis(20);
+    let acquire = async {
+        loop {
+            if let Some(guard) = store.lock("schedules/lock")? {
+                return Ok(guard);
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_millis(500));
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(PASS), acquire)
+        .await
+        .map_err(|_| Failure::new(FailureKind::Timeout, "another process holds the schedules"))?
+}
+
+fn under_lock<T>(
+    store: &Store,
+    _turn: fs::File,
+    work: impl FnOnce(&mut Vec<Schedule>) -> Result<T>,
+) -> Result<T> {
     let mut all = load(store)?;
     let before = all.clone();
     let done = work(&mut all)?;
@@ -968,8 +995,14 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
 
 /// Records how starting a claimed fire went. A run that a used-up plan refuses
 /// waits for its reset by itself, as every queued run does; it is never paid instead.
-pub fn started(store: &Store, id: &str, due: i64, outcome: Result<RunRecord>) -> Result<()> {
-    change(store, |all| {
+fn started(
+    store: &Store,
+    book: fs::File,
+    id: &str,
+    due: i64,
+    outcome: Result<RunRecord>,
+) -> Result<()> {
+    under_lock(store, book, |all| {
         let Some(s) = all.iter_mut().find(|s| s.id == id) else {
             return Ok(());
         };
@@ -1046,18 +1079,26 @@ async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<String>, bool
             read.insert(s.id, state);
         }
     }
-    let now = crate::now();
+    let book = if agents {
+        Some(tick_lock(&store).await?)
+    } else {
+        None
+    };
     let kept = store.clone();
     let (starts, ready) = blocking(move || {
+        let book = match book {
+            Some(guard) => guard,
+            None => kept.hold("schedules/lock", "holds the schedules")?,
+        };
         let run = |id: &str| going(&kept, id);
         let seen = Seen {
-            now,
+            now: crate::now(),
             agents,
             run: &run,
             checks: &read,
             offset: &local_offset,
         };
-        change(&kept, |all| {
+        under_lock(&kept, book, |all| {
             let starts = claim(all, &seen);
             Ok((starts, !agents && agent_due(all, &seen)))
         })
@@ -1070,7 +1111,8 @@ async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<String>, bool
             ids.push(run.id.clone());
         }
         let store = store.clone();
-        blocking(move || started(&store, &start.id, start.due, outcome)).await?;
+        let book = tick_lock(&store).await?;
+        blocking(move || started(&store, book, &start.id, start.due, outcome)).await?;
     }
     Ok((ids, ready))
 }
@@ -1080,20 +1122,23 @@ async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<String>, bool
 /// with nothing to do it ends at once and, once no agent work is scheduled, stops
 /// its timer.
 pub async fn tick(manager: Arc<Manager>) -> Result<()> {
+    let wake = manager.store.schedules().join("wake");
     let Some(turn) = manager.store.lock("schedules/tick.lock")? else {
+        // Coalesce wake-ups. This empty file never authorizes work; a missed
+        // hint costs at most the usual interval. The book alone decides.
+        let _ = fs::File::create_new(&wake);
         return Ok(());
     };
     let mut own: Vec<String> = Vec::new();
     loop {
+        let _ = fs::remove_file(&wake);
         own.extend(pass(&manager, true).await?.0);
         own.retain(|id| manager.get(id).is_ok_and(|r| r.status.is_live()));
         if own.is_empty() {
             // A one-shot can be saved after our last pass. Its new tick might
             // already have yielded to us. Give up ownership under the same
             // lock as add(), so either we see it or its tick can take over.
-            let _book = manager
-                .store
-                .hold("schedules/lock", "holds the schedules")?;
+            let _book = tick_lock(&manager.store).await?;
             let now = crate::now();
             if load(&manager.store)?.iter().any(|s| {
                 s.state == State::Active
@@ -1117,7 +1162,21 @@ pub async fn tick(manager: Arc<Manager>) -> Result<()> {
                 })
             })
             .collect();
-        let _ = tokio::time::timeout(Duration::from_secs(PASS), rx.recv()).await;
+        // While we own a live run, look only for a wake hint, not the whole
+        // schedule, CI or the run list. No timer at all after the last run.
+        let notified = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                if wake.is_file() {
+                    break;
+                }
+            }
+        };
+        tokio::select! {
+            _ = rx.recv() => (),
+            () = notified => (),
+            () = tokio::time::sleep(Duration::from_secs(PASS)) => (),
+        }
         waits.iter().for_each(tokio::task::JoinHandle::abort);
     }
     settled(&manager.store);

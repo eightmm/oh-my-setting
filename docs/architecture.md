@@ -1066,6 +1066,11 @@ reply can retrieve it, not authorize a second fire. A missing receipt requires i
 not automatic resubmission. `schedule.set` tries a detached tick immediately, without
 waiting for a timer; if spawning fails it returns a warning **with** the saved ID.
 A concurrent tick checks for new one-shots under the book lock before retiring.
+While it owns a live worker it checks once a second for a wake hint from another
+tick. This empty file authorizes nothing. Contention on the book lock yields to
+other tasks for up to one scheduling interval (30 seconds); the tick retries
+only lock acquisition, not a write, claim or provider start. A longer stall can
+leave work for a later tick.
 A saved receipt proves neither that the worker started nor that it succeeded.
 The Hub shows the fire and run ID even after the schedule is done firing; stop a
 running worker by its run ID in **Agents**. `until` limits when a fire may start,

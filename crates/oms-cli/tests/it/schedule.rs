@@ -309,6 +309,62 @@ fn immediate_agent_survives_disconnect_and_a_replayed_approval_does_not_run_twic
 }
 
 #[test]
+fn the_tick_keeps_ownership_through_book_contention_and_another_immediate_request() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    let mut ask = json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":30,
+        "task":"FAKE=gate first", "provider":"codex"});
+    c.approved(&ask);
+    c.call("shutdown", json!({})).unwrap();
+    rig.due(2);
+    let dir = rig.home.join(".local/state/oms-v2/schedules");
+    let book = std::fs::File::options()
+        .write(true)
+        .open(dir.join("lock"))
+        .unwrap();
+    book.lock().unwrap();
+    let mut tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    eventually("tick owns the schedule", || {
+        std::fs::File::open(dir.join("tick.lock")).is_ok_and(|file| file.try_lock().is_err())
+    });
+    // Inject a writer stall past the normal interactive lock deadline. A
+    // concurrent tick yields: only this owner can take the due work now.
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    drop(book);
+    assert!(tick.try_wait().unwrap().is_none(), "lost the only tick");
+    eventually("first run", || rig.model_calls().len() == 1);
+    let mut c = rig.serve();
+    ask["in_minutes"] = json!(0);
+    ask["task"] = json!("second");
+    let next = c.approved(&ask);
+    c.call("shutdown", json!({})).unwrap();
+    let start = Instant::now();
+    let claimed = || {
+        rig.schedules()
+            .iter()
+            .any(|s| s["id"] == next["id"] && s["fires"] == 1)
+    };
+    eventually("another tick wakes the owner", || {
+        claimed() || start.elapsed().as_secs() >= 10
+    });
+    let before_release = claimed();
+    rig.put("open", "");
+    assert!(tick.wait().unwrap().success());
+    assert!(
+        before_release,
+        "owner missed the wake while the first run was live"
+    );
+    assert_eq!(rig.model_calls().len(), 2);
+    assert!(
+        rig.schedules()
+            .iter()
+            .all(|s| s["fires"] == 1 && s["history"][0]["outcome"] == "ended")
+    );
+}
+
+#[test]
 fn a_detached_run_can_be_stopped_by_id_from_another_core_and_stays_stopped() {
     let rig = Rig::new();
     rig.put("no-systemd", "");
