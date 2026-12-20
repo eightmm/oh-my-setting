@@ -1154,7 +1154,12 @@ What the core enforces:
 All schedules are in `schedules/book.json`, rewritten whole under a lock. A look claims each due
 time under that lock and moves the schedule's next time on in the same write, so every due
 time fires once, whoever looks. A look that comes late fires once and says how late; it never
-replays what was missed. While the preceding run is starting, running or awaiting
+replays what was missed. A claimed agent fire is `starting`, not evidence of dispatch.
+While the tick probes eligibility, even a one-shot can still be cancelled by schedule ID.
+The tick rechecks the claim under the book lock and saves the run ID **before** releasing
+new model work. A lost claim, cancellation or failed write withholds that release. If the
+tick dies between saving and release, consult the run record; never replay the fire. Once
+linked, stop the worker by run ID. While the preceding run is starting, running or awaiting
 recovery after losing its owner, the next one is skipped and recorded; skips in a
 row are one entry with a count. Each schedule
 keeps its last 50 fires, protecting live runs and the pending list (up to 20 due times

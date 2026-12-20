@@ -28,7 +28,7 @@ use time::{
     Date, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset,
     format_description::{parse_borrowed, parse_owned},
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 const SCHEMA: u32 = 1;
 /// Schedules that have not ended, at most.
@@ -752,7 +752,11 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
                 }
             }
             Op::Resume => return Err(wrong("resume")),
-            Op::Cancel if matches!(state, State::Active | State::Paused) => {
+            Op::Cancel
+                if matches!(state, State::Active | State::Paused)
+                    || (state == State::Done
+                        && s.history.iter().any(|f| f.outcome == Outcome::Starting)) =>
+            {
                 s.end(State::Cancelled, "cancelled", now);
                 // A run of it that has not begun, as one waiting for a reset, goes too.
                 for f in s.history.iter().filter(|f| f.outcome == Outcome::Started) {
@@ -1005,20 +1009,31 @@ fn started(
     id: &str,
     due: i64,
     outcome: Result<RunRecord>,
-) -> Result<()> {
+) -> Result<bool> {
     under_lock(store, book, |all| {
         let Some(s) = all.iter_mut().find(|s| s.id == id) else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(at) = s
             .history
             .iter()
-            // One taken for lost while it started gets its run back.
-            .rposition(|f| f.due == due && matches!(f.outcome, Outcome::Starting | Outcome::Lost))
+            .rposition(|f| f.due == due && f.outcome == Outcome::Starting)
         else {
-            return Ok(());
+            return Ok(false);
         };
+        // A one-shot is Done firing before its provider probe. Re-read the
+        // claim after that probe; cancellation can still win in between.
         let f = &mut s.history[at];
+        if !s.approved || !matches!(s.state, State::Active | State::Done) {
+            f.outcome = Outcome::Refused;
+            f.note = Some("schedule no longer active or approved; no dispatch".into());
+            // The history is still visible. Pausing or cancelling is not
+            // permission to wake Pi for a new turn.
+            if !matches!(s.state, State::Paused | State::Cancelled) {
+                s.tell(due);
+            }
+            return Ok(false);
+        }
         match outcome {
             Ok(run) => {
                 (f.outcome, f.run, f.status, f.note) =
@@ -1028,9 +1043,10 @@ fn started(
                 let why = scrub::redact(&e.message);
                 (f.outcome, f.note) = (Outcome::Refused, Some(scrub::head(&why, 500).to_string()));
                 s.tell(due);
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     })
 }
 
@@ -1110,13 +1126,21 @@ async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<String>, bool
     .await?;
     let mut ids = Vec::new();
     for start in starts {
-        let outcome = manager.start(start.request).await.map(|s| s.run);
+        let (release, linked) = oneshot::channel();
+        let outcome = manager
+            .scheduled(start.request, linked)
+            .await
+            .map(|s| s.run);
         if let Ok(run) = &outcome {
             ids.push(run.id.clone());
         }
         let store = store.clone();
         let book = tick_lock(&store).await?;
-        blocking(move || started(&store, book, &start.id, start.due, outcome)).await?;
+        // The sender is dropped on every error or missing claim. No worker
+        // may call a provider before the book contains its run ID.
+        if blocking(move || started(&store, book, &start.id, start.due, outcome)).await? {
+            let _ = release.send(());
+        }
     }
     Ok((ids, ready))
 }

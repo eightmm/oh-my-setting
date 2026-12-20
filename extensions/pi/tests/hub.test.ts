@@ -434,8 +434,9 @@ test("the schedules tab lists them with their last fires, pauses with p and canc
 		do: { kind: "agent", action: "review", task: "check CI\u001b[2J" }, until: null, approved: true, state, why: null,
 		created_at: 1, ended_at: null, next_due: 4000, fires: 1, history: [fire], pending: [100],
 	});
+	const starting = { ...plan("s3", "done"), when: { kind: "at", at: 100 }, history: [{ ...fire, outcome: "starting", status: null, run: null }] };
 	const replies = { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "memory.recall": { entries: [], text: "" },
-		"schedule.list": { schedules: [plan("s1", "active"), plan("s2", "paused", "/other/place")], timer: { unit: "u", armed: true, note: null } }, "schedule.set": {} };
+		"schedule.list": { schedules: [plan("s1", "active"), plan("s2", "paused", "/other/place"), starting], timer: { unit: "u", armed: true, note: null } }, "schedule.set": {} };
 	const h = open([], replies);
 	await h.press(TAB as string, TAB as string, TAB as string, TAB as string, TAB as string);
 	const shown = h.text(120);
@@ -444,9 +445,11 @@ test("the schedules tab lists them with their last fires, pauses with p and canc
 	assert.doesNotMatch(shown, /\u001b/);
 	await h.press("p", DOWN as string, "p", "x");
 	assert.match(h.text(), /Cancel schedule s2\? y cancel/);
-	await h.press("n", "x", "y");
+	await h.press("n", "x", "y", DOWN as string, "x");
+	assert.match(h.text(), /Cancel schedule s3\? y cancel/);
+	await h.press("y");
 	const sets = h.calls.filter(([m]) => m === "schedule.set").map(([, p]) => p);
-	assert.deepEqual(sets, [{ id: "s1", op: "pause", approved: true }, { id: "s2", op: "resume", approved: true }, { id: "s2", op: "cancel" }]);
+	assert.deepEqual(sets, [{ id: "s1", op: "pause", approved: true }, { id: "s2", op: "resume", approved: true }, { id: "s2", op: "cancel" }, { id: "s3", op: "cancel" }]);
 	assert.deepEqual(h.calls.find(([m]) => m === "schedule.list")?.[1], {});
 	h.hub.dispose();
 	h.hub.handleInput("p");

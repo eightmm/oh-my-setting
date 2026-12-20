@@ -29,7 +29,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
-    sync::{Semaphore, mpsc, watch},
+    sync::{Semaphore, mpsc, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -567,7 +567,7 @@ impl Manager {
             ));
         }
         (request.paid, request.standing) = (None, None);
-        let started = self.launch(request, None, Some((since, parks))).await;
+        let started = self.launch(request, None, Some((since, parks)), None).await;
         started.map(|r| r.run.id).map_err(|_| None)
     }
 
@@ -1263,7 +1263,7 @@ impl Manager {
     }
 
     pub async fn start(self: &Arc<Self>, req: RunRequest) -> Result<Started> {
-        self.launch(req, None, None).await
+        self.launch(req, None, None, None).await
     }
 
     pub(crate) async fn start_in(
@@ -1271,7 +1271,16 @@ impl Manager {
         req: RunRequest,
         member: Option<Member>,
     ) -> Result<Started> {
-        self.launch(req, member, None).await
+        self.launch(req, member, None, None).await
+    }
+
+    /// Only a durable fire may release a prepared run to its provider.
+    pub(crate) async fn scheduled(
+        self: &Arc<Self>,
+        req: RunRequest,
+        linked: oneshot::Receiver<()>,
+    ) -> Result<Started> {
+        self.launch(req, None, None, Some(linked)).await
     }
 
     /// `parked`: since when, and how often, it waited for a reset before a restart.
@@ -1280,6 +1289,7 @@ impl Manager {
         mut req: RunRequest,
         member: Option<Member>,
         parked: Option<(i64, u32)>,
+        linked: Option<oneshot::Receiver<()>>,
     ) -> Result<Started> {
         if self.depth >= self.cfg.limits.max_nested_depth {
             return Err(Failure::new(
@@ -1460,6 +1470,18 @@ impl Manager {
         // The run it waits for can still end on another provider.
         let req = if after.is_some() { asked } else { req };
         tokio::spawn(async move {
+            if let Some(linked) = linked
+                && linked.await.is_err()
+            {
+                let held = me.get(&id).expect("live until settlement");
+                let reason = Failure::new(
+                    FailureKind::Cancelled,
+                    "the schedule did not release this run",
+                );
+                let ended = me.ended(held, RunStatus::Cancelled, Some(reason));
+                me.settle(ended, finished).await;
+                return;
+            }
             let run = me.drive(&id, req, resume, after, cancelled, parked).await;
             {
                 use FailureKind::*;

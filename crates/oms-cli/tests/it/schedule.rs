@@ -378,6 +378,41 @@ fn the_tick_keeps_ownership_through_book_contention_and_another_immediate_reques
 }
 
 #[test]
+fn cancelling_during_the_provider_probe_never_dispatches_a_claimed_fire() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let held = rig.program(
+        "held/codex",
+        r#"#!/bin/sh
+: > "$HOME/probing"
+i=0
+while [ ! -f "$HOME/release" ] && [ "$i" -lt 100 ]; do sleep 0.03; i=$((i+1)); done
+exec "$HOME/bin/codex" "$@"
+"#,
+    );
+    rig.config(&format!("[providers.codex]\nprogram = {:?}\n", held));
+    let mut c = rig.serve();
+    let ask = json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":1,
+        "task":"do not start", "provider":"codex"});
+    let s = c.approved(&ask);
+    rig.due(1);
+    let mut tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    eventually("the tick is probing", || rig.home.join("probing").exists());
+    let claim = &rig.schedules()[0]["history"][0];
+    assert_eq!(claim["outcome"], "starting");
+    assert!(claim["run"].is_null());
+    let cancelled = c.call("schedule.set", json!({"id":s["id"],"op":"cancel"}));
+    rig.put("release", "");
+    assert!(tick.wait().unwrap().success());
+    assert!(rig.model_calls().is_empty(), "{cancelled:?}");
+    assert_eq!(cancelled.unwrap()["schedule"]["state"], "cancelled");
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    assert!(rig.model_calls().is_empty());
+    assert_eq!(rig.schedules()[0]["history"][0]["outcome"], "refused");
+    assert_eq!(rig.schedules()[0]["pending"], json!([]));
+}
+
+#[test]
 fn a_detached_run_can_be_stopped_by_id_from_another_core_and_stays_stopped() {
     let rig = Rig::new();
     rig.put("no-systemd", "");

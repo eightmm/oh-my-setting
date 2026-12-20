@@ -358,7 +358,8 @@ export class Hub implements Component {
 		const plan = this.plans[this.plan];
 		if (this.tab === "schedules" && !this.reader && key("up", "k", "down", "j", "x", "p")) {
 			const open = plan?.state === "active" || plan?.state === "paused";
-			if (key("x") && plan && open) this.dropping = plan;
+			const starting = plan?.state === "done" && plan.history.at(-1)?.outcome === "starting";
+			if (key("x") && plan && (open || starting)) this.dropping = plan;
 			// The user's key is their yes to resume what it does.
 			else if (key("p") && plan && open) this.act(this.host.core.call("schedule.set", { id: plan.id, op: plan.state === "active" ? "pause" : "resume", approved: true }));
 			else this.plan = Math.min(Math.max(0, this.plans.length - 1), Math.max(0, this.plan + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
