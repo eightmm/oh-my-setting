@@ -152,10 +152,20 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
             .contains("another schedule")
     );
     yes["digest"] = shown["digest"].clone();
-    let id = c.call("schedule.set", yes).unwrap()["schedule"]["id"]
+    let id = c.call("schedule.set", yes.clone()).unwrap()["schedule"]["id"]
         .as_str()
         .unwrap()
         .to_string();
+    // Reposting a lost approval reply after a reconnect must not arm a
+    // second copy of a recurring workflow, even with a fresh core.
+    let mut reopened = rig.serve();
+    let replay = reopened.call("schedule.set", yes.clone()).unwrap();
+    assert_eq!(replay["schedule"]["id"], id);
+    assert_eq!(rig.schedules().len(), 1);
+    let mut changed = yes.clone();
+    changed["every_minutes"] = json!(5);
+    assert!(reopened.call("schedule.set", changed).is_err());
+    drop(reopened);
     let armed = calls(&rig, "systemd-run");
     assert_eq!(armed.len(), 1, "{armed:?}");
     for word in [
@@ -186,6 +196,9 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
     // Paused, it starts again only with the user's yes, whoever asks.
     c.call("schedule.set", json!({"id": id, "op": "pause"}))
         .unwrap();
+    let replay = c.call("schedule.set", yes).unwrap();
+    assert_eq!(replay["schedule"]["state"], "paused");
+    assert_eq!(rig.schedules().len(), 1);
     let resume = json!({"id": id, "op": "resume"});
     let refused = c.call("schedule.set", resume.clone()).unwrap_err();
     assert!(

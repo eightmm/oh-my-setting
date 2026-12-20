@@ -21,8 +21,11 @@ without its turn guard. A changed or previously redacted shell prefix cannot
 start an automatic check. Review your settings before approving a new goal.
 If a goal shows a reserved check with a missing result, inspect its run ID
 and workspace first. A missing record does not mean it is safe to run again.
-For an immediate one-shot, older cores reject `in_minutes: 0`. If a reply was
-lost, inspect **Schedules** before requesting a new run.
+For an immediate one-shot, older cores reject `in_minutes: 0`. Agent and
+recurring schedules now require a fresh preview from the same client before
+creation. Already saved schedules keep their IDs and approval. If a reply was
+lost, inspect **Schedules** before requesting a new run. Never reuse a preview
+across an upgrade.
 
 You can still inspect an older checked batch. If its record lacks the original
 HEAD or the commit that passed integration checks, the updated core won't apply

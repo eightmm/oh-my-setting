@@ -496,9 +496,13 @@ pub struct Add {
 }
 
 /// What a yes is to: the request as sent (without what only marks it), the end it
-/// resolves to and the commit it follows.
-pub fn digest(request: &serde_json::Value, until: Option<i64>, commit: Option<&str>) -> String {
-    let text = serde_json::to_string(&(request, until, commit)).unwrap_or_default();
+/// resolves to, canonical directory and the commit it follows.
+pub fn digest(request: &serde_json::Value, plan: &Schedule) -> String {
+    let commit = match &plan.when {
+        When::Ci { commit, .. } => Some(commit),
+        _ => None,
+    };
+    let text = serde_json::to_string(&(request, plan.until, &plan.cwd, commit)).unwrap_or_default();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in text.bytes() {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
@@ -1238,7 +1242,7 @@ impl Client {
         Ok(key)
     }
 
-    pub(crate) fn immediate(
+    pub(crate) fn confirm(
         &self,
         store: &Store,
         mut plan: Schedule,
@@ -1247,7 +1251,7 @@ impl Client {
     ) -> Result<Schedule> {
         let invalid = || {
             Failure::invalid(
-                "missing, expired or changed confirmation; check the saved schedules before asking again",
+                "confirmation missing, expired or for another schedule; check the saved schedules before asking again",
             )
         };
         let (id, expected) = given.split_once(':').ok_or_else(invalid)?;
@@ -1272,7 +1276,15 @@ impl Client {
                     && s.cwd == plan.cwd
                     && s.action == plan.action
                     && s.until == plan.until
-                    && matches!(s.when, When::At { .. })
+                    // Relative times are resolved again on a later RPC. Compare
+                    // the interval, not the new clock reading or the next fire.
+                    && match (&s.when, &plan.when) {
+                        (When::At { at: a }, When::At { at: b }) => {
+                            a == b || a.checked_sub(s.created_at) == b.checked_sub(plan.created_at)
+                        }
+                        (When::Every { minutes: a, .. }, When::Every { minutes: b, .. }) => a == b,
+                        _ => s.when == plan.when,
+                    }
             })
             .ok_or_else(invalid)
     }
@@ -1646,7 +1658,7 @@ mod tests {
             crate::now(),
         );
         let given = client.preview(&plan.id, "shown").unwrap();
-        let confirm = || client.immediate(&store, plan.clone(), &given, "shown");
+        let confirm = || client.confirm(&store, plan.clone(), &given, "shown");
         *lock(&client.previews).get_mut(&given).unwrap() -= Duration::from_secs(601);
         assert!(confirm().is_err());
         assert!(load(&store).unwrap().is_empty());

@@ -1123,7 +1123,12 @@ What the core enforces:
 - Agent work and anything that repeats is stored only with `approved`, which Pi sets only after
   the user's yes in a dialog showing the work, its account and model, when, and the end, as a
   `dry_run` returned them, and with the `digest` that `dry_run` gave: a yes counts for what it
-  was shown only. Pi also asks before a one-time reminder that a turn not started by the
+  was shown only. Each preview of agent or recurring work is specific to one client,
+  session and canonical directory and expires after ten minutes. One confirmation
+  creates at most one schedule. A retry, even after reconnecting, can retrieve the
+  saved schedule, not restart a paused one or authorize another copy. After a failed
+  save inspect the book before asking for a new confirmation. Pi also asks before
+  a one-time reminder that a turn not started by the
   user's own message sets (one a reminder, a result or a job's end started), so reminders
   cannot chain. Without a dialog (print mode, a client without one) only a one-time reminder
   of the user's turn is stored. Resuming such a schedule asks again; the Hub's key is the
