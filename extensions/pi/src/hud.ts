@@ -2,7 +2,7 @@
 // the core's cache and Git is read after something may have changed a file.
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
-import type { Core } from "./core.ts";
+import { type Core, panelSnapshot } from "./core.ts";
 import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
 import { above, area, inTmux, type Look, mouseBack, mouseOn, Pane, place, tmuxColour } from "./pane.ts";
@@ -75,6 +75,7 @@ export class Hud {
 	private shut = false;
 	private readonly view: View;
 	private timers: NodeJS.Timeout[] = [];
+	private reading = 0;
 	private tick: NodeJS.Timeout | undefined;
 	private git: { timer?: NodeJS.Timeout; busy: boolean; again: boolean; next: number } = { busy: false, again: false, next: 0 };
 	/** What GitHub was asked about last, and how often. */
@@ -88,7 +89,7 @@ export class Hud {
 	private placed: Promise<void> | undefined;
 	private readonly resized = () => {
 		clearTimeout(this.resizing);
-		this.resizing = setTimeout(() => void this.fit(), RESIZE_MS).unref();
+		this.resizing = setTimeout(() => void this.fit(true), RESIZE_MS).unref();
 	};
 
 	constructor(host: HudHost, mode: HudMode) {
@@ -133,6 +134,8 @@ export class Hud {
 
 	/** `keep` leaves the pane to the next session in this Pi. */
 	stop(keep: boolean): void {
+		// Switching modes reuses this HUD. Keep its last snapshot, not late replies.
+		this.reading++;
 		for (const timer of this.timers.splice(0)) clearInterval(timer);
 		clearInterval(this.tick);
 		clearTimeout(this.git.timer);
@@ -180,7 +183,7 @@ export class Hud {
 	}
 
 	/** Opens, moves or closes the pane for the size and shape of the room it has. */
-	private async fit(): Promise<void> {
+	private async fit(resized = false): Promise<void> {
 		if (!this.ctx) return;
 		this.pane ??= shelf[PANES];
 		delete shelf[PANES];
@@ -226,6 +229,9 @@ export class Hud {
 			opening.window = found.height;
 			this.pane = opening;
 			opening.open(to).then(this.resized, () => opening.close(false));
+			// Startup already requests a snapshot after placement. A compact-to-pane
+			// resize needs one too: the compact widget never probes local models.
+			if (resized) void this.limits();
 		} else if (pane.area !== now && found.at) {
 			// In the same area another size or side is the user's choice. A height the user
 			// dragged it to stays in another window, as far as Pi keeps its lines.
@@ -314,10 +320,19 @@ export class Hud {
 
 	async limits(): Promise<void> {
 		if (!this.shown) return;
+		const reading = ++this.reading;
 		try {
-			this.view.providers = (await this.host.core.call("providers.list", {})).providers;
+			// Only the pane shows local models. Never ask a server on a paint tick.
+			await this.placed;
+			if (reading !== this.reading) return;
+			const core = this.host.core;
+			const data = await (this.pane ? panelSnapshot(core) : core.call("providers.list", {}));
+			if (reading !== this.reading) return;
+			this.view.providers = data.providers;
 			this.view.problem = undefined;
 		} catch (error) {
+			if (reading !== this.reading) return;
+			// Retain the account names, but never present a failed refresh as current.
 			this.view.problem = `limits: ${(error as Error).message}`;
 		}
 		this.paint();

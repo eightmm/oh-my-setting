@@ -3,68 +3,26 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import * as fmt from "./format.ts";
 import type { Methods, Provider } from "./protocol.ts";
-import { fullest, label, level, middle, named, OLD, type Paint, recentHealth } from "./view.ts";
+import { accounts, balance, brand, connected, middle, named, type Paint, recentHealth, stale } from "./view.ts";
 
 type Snapshot = Methods["providers.list"][1];
 type Model = Provider["models"][number];
 type Route = { p: Provider; m: Model };
 type Tab = "providers" | "models";
 type Row = { title: string; group?: string; info(): string; paint(theme: Paint, width: number): string };
-const connected = (p: Provider) => !!p.program && p.auth === "ok";
-const brand = (id: string) => id === "agy" ? "Antigravity" : named(fmt.flat(id));
 const pad = (s: string, width: number) => middle(s, width) + " ".repeat(Math.max(0, width - visibleWidth(s)));
 
-const stale = (p: Provider, now = Date.now() / 1000) => p.state === "quota_stale" || !!p.quota && (p.quota.kept || now - p.quota.observed_at > OLD);
 const column = (width: number) => Math.max(8, Math.min(25, Math.floor(width * 0.52)));
 const warning = (p: Provider) => stale(p) ? "Last reading is stale.\n" : "";
-
-function account(p: Provider): string {
-	const name = brand(p.provider);
-	const plan = fmt.flat(p.plan ?? "").toLowerCase();
-	const tier = plan.replace(`${p.provider} `, "");
-	if (p.provider === "codex" && tier === "edu") return `${name} 학교 · Edu`;
-	if (p.id === "codex" && (tier === "pro" || tier === "plus")) return `${name} 개인 · ${named(tier)}`;
-	return [p.id === p.provider ? name : fmt.flat(p.id), tier && tier !== "tier not reported" ? named(tier) : ""].filter(Boolean).join(" · ");
-}
 
 function health(m: Model, theme: Paint): string {
 	const seen = recentHealth(m);
 	return seen ? theme.fg(seen.up ? "success" : "error", seen.up ? "online" : "offline") : theme.fg("dim", "not checked");
 }
 
-/** One binding window per quota group. A refusal beats a positive balance. */
-function balance(p: Provider, group: string, theme: Paint, room: number): string {
-	const now = Date.now() / 1000;
-	if (!p.program) return theme.fg("dim", "not installed");
-	if (p.auth !== "ok") return theme.fg("warning", p.auth === "required" ? "login required" : "login unknown");
-	if (p.billing === "metered") return theme.fg("warning", "paid API");
-	if (p.billing === "unknown") return theme.fg("dim", "billing unknown");
-	const q = p.quota;
-	const open = (q?.windows ?? []).filter((w) => !w.resets_at || w.resets_at > now);
-	const windows = open.filter((w) => (w.group ?? "") === group);
-	const refused = open.filter((w) => !w.group || w.group === group).map((w) => fmt.refusal(w.id)).find(Boolean);
-	const w = fullest(windows.filter((w) => !fmt.refusal(w.id)));
-	const spend = open.some((w) => w.id === "spend_limit");
-	const block = spend ? "spend limit reached" : refused?.short ?? (p.state === "exhausted" ? "used up" : "");
-	if (stale(p, now)) return theme.fg("warning", `stale${block ? ` · ${block}` : ""}`);
-	if (spend) return theme.fg("error", room >= 19 ? block : "admin cap");
-	if (block && (!w || w.used_percent < 100)) return theme.fg("error", block);
-	if (!w) return theme.fg("dim", q?.windows.length ? "reset · refresh" : "limits unknown");
-	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
-	const color = p.state === "unknown" || p.state === "quota_unknown" ? "dim" : level(rest);
-	const n = Math.max(rest > 0 ? 1 : 0, Math.round(rest / 10));
-	const bar = room >= 34 ? `${theme.fg(color, "█".repeat(n))}${theme.fg("dim", "░".repeat(10 - n))}  ` : "";
-	const period = label({ ...w, group: null, id: group ? w.id.replace(`${group}-`, "") : w.id });
-	const reset = fmt.until(w.resets_at, now);
-	const when = room >= 6 + visibleWidth(period + reset) ? period + reset : reset.trim();
-	return `${bar}${theme.fg(color, fmt.left(w.used_percent).padStart(4))}  ${theme.fg("muted", when)}`;
-}
-
 function subscriptions(providers: Provider[]): Row[] {
 	const rows: Row[] = [];
-	const order = [...new Set(providers.map((p) => p.provider))];
-	const names = providers.map(account);
-	for (const p of [...providers].sort((a, b) => order.indexOf(a.provider) - order.indexOf(b.provider))) {
+	for (const { p, title } of accounts(providers)) {
 		const add = (title: string, value: (theme: Paint, room: number) => string, m?: Model) => {
 			rows.push({ title, info: () => m ? details({ p, m }) : warning(p) + fmt.provider(p, true), paint(theme, width) {
 				const size = column(width);
@@ -89,9 +47,7 @@ function subscriptions(providers: Provider[]): Row[] {
 		}
 		const groups = new Set(p.quota?.windows.map((w) => w.group ?? ""));
 		if (!groups.size) groups.add("");
-		const name = account(p);
-		const title = names.indexOf(name) === names.lastIndexOf(name) ? name : `${fmt.flat(p.id)} · ${name}`;
-		for (const g of groups) add(title + (g ? ` · ${named(fmt.flat(g))}` : ""), (t, room) => balance(p, g, t, room));
+		for (const g of groups) add(title + (g ? ` · ${named(fmt.flat(g))}` : ""), (t, room) => balance(p, g, t, room, Date.now() / 1000));
 	}
 	return rows;
 }

@@ -187,7 +187,7 @@ call. Percentages in the pane and in status are the share *left* ("8% left · we
 |---|---|---|---|---|
 | codex | `codex app-server`: `account/rateLimits/read` | `primary`/`secondary` windows (`usedPercent`, `windowDurationMins`, `resetsAt`), limits of single models in `rateLimitsByLimitId`, a member's own cap `individualLimit` (`remainingPercent`, `resetsAt`), `credits.hasCredits`/`unlimited`, `spendControlReached`, `ordinaryUsageAllowed`, `rateLimitReachedType`, `planType` | one window per entry, named by its length (`5h`, `weekly`), and `individual` for a capped member; credits on → refuse from 98%; the refusals below | credit balance |
 | claude | `claude -p` control request `get_usage` | `rate_limits.limits[]` (`kind`, `percent_precise`, `resets_at`, model `scope`, `is_active`), `locked_reason`, `extra_usage.is_enabled`, `credits_can_pay`, `spend_limit_reached` | `weekly`, `5h`, and `<model>-weekly` for a limit of one model; one that is not active is left out only while extra usage cannot pay (off, or at its spend limit, which also adds the note "extra usage spend limit reached: credits can't pay"); extra usage on → refuse from 98%; a locked plan is a refusal | |
-| agy | `agy usage --json` | groups of models, each with buckets (`remaining_fraction`, `reset_time`) | `gemini-weekly`, `3p-5h` …, each for its own group of models; the pane shows each group: `Gemini <1% left · 2d \| Claude/GPT 91% left · 5d` | the group descriptions |
+| agy | `agy usage --json` | groups of models, each with buckets (`remaining_fraction`, `reset_time`) | `gemini-weekly`, `3p-5h` …, each for its own group of models; the pane shows the remaining share and reset for Gemini and Claude/GPT on separate rows | the group descriptions |
 | kiro | `kiro-cli chat --no-interactive /usage` (text) | `resets on DATE \| PLAN` and `Credits (X of N covered in plan), P%` | one `monthly` window of P% used; credits beyond the plan unknown → refuse from 98% | — |
 | pi | — | Pi reads no plan limits | "Pi reports no limits"; its routes run only when named, a local one also for light work | — |
 
@@ -526,7 +526,7 @@ an overriding restriction. `a` includes missing and signed-out logins.
 shows a shared Codex ID once. Use ↑/↓ to select, Space to fold or expand, and `a`
 to include older models. In either tab, Enter shows details (including separate
 routes and prices), Esc goes back, and `r` refreshes both tabs. Browsing uses one
-snapshot. On open and refresh, the Hub also asks up to eight configured plain HTTP
+snapshot. On open and refresh, the Hub and the separate tmux HUD pane ask up to eight configured plain HTTP
 loopback endpoints for their model lists in parallel (one second, no key or
 inference). Online means the server listed that ID, not that a run succeeded.
 This check does not change routing's cache or contact other computers.
