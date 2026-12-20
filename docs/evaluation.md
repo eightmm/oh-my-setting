@@ -216,6 +216,16 @@ The retained `oms_agents` declaration is the largest cost. Even the native
 search alone is over 10% of this small standalone request. Disabling it
 would lose discovery; the overhead target is not met.
 
+Checkpoint text is separate. Two identical synthetic Korean controls on
+`42e661b61` appended 0 / 96 / 845 raw compatibility-tokenizer tokens for
+idle, short and crowded cases. The last lost all ten active Slurm IDs at
+the byte boundary. With descriptions shortened only when the note would
+overflow, the three costs were 0 / 152 / 980. The crowded note (3,137 UTF-8
+bytes) kept ten Slurm IDs, five pending patches, three verified check IDs,
+one stale check ID and the stop rule. Ten projections did not duplicate it;
+a branch change removed it. These are fixture costs, not a general token
+limit or a claim that the provider cached a summary.
+
 In an alternating three-arm run with a fixed responder, 50 small edits each
 passed file checks with zero worker starts. Times include fresh Pi startup;
 no generation latency. Counts sum both requests, not outputs or billed usage.

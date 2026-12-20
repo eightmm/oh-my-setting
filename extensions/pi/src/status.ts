@@ -23,7 +23,9 @@ const size = (tokens: number): string => (tokens < 1000 ? `${Math.round(tokens)}
 
 const oneLine = (text: string, length: number): string => {
 	const line = format.flat(text);
-	return line.length > length ? `${line.slice(0, length)}…` : line;
+	if (line.length <= length) return line;
+	const splitPair = (line.codePointAt(length - 1) ?? 0) > 0xffff;
+	return `${line.slice(0, splitPair ? length - 1 : length)}…`;
 };
 
 /** The repository in one line. */
@@ -199,16 +201,16 @@ function handed(ctx: ExtensionContext): string[] {
 	return ["From the last handoff brief:", ...parts.map((part) => `  ${oneLine(part, 300)}`)];
 }
 
-function aim(goal: Goal): string[] {
+function aim(goal: Goal, tight = false): string[] {
 	const said = goal.checks.at(-1)?.said;
 	const items = goal.items ?? [];
 	const remaining = items.filter((i) => !i.verified);
 	const checked = items.filter((i) => i.verified && i.run).slice(0, 3);
 	return [
-		`Goal (${goal.state}, turn ${goal.turns}/${goal.max_turns}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, 160)}` : ""}`,
+		`Goal (${goal.state}, turn ${goal.turns}/${goal.max_turns}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, tight ? 48 : 160)}` : ""}`,
 		...(goal.stop_when ? [`Stop and report if: ${oneLine(goal.stop_when, 240)}`] : []),
-		...(goal.progress ? [`Progress: ${oneLine(goal.progress, 240)}`] : []),
-		...remaining.slice(0, 5).concat(checked).map((i) => `  ${i.verification ?? "unverified"}: ${oneLine(i.text, 100)}${i.run ? ` (${i.run})` : ""}`),
+		...(goal.progress ? [`Progress: ${oneLine(goal.progress, tight ? 72 : 240)}`] : []),
+		...remaining.slice(0, 5).concat(checked).map((i) => `  ${i.verification ?? "unverified"}: ${oneLine(i.text, tight ? 24 : 100)}${i.run ? ` (${i.run})` : ""}`),
 		...(remaining.length > 5 ? [`  +${remaining.length - 5} more unverified; see oms_goal status`] : []),
 	];
 }
@@ -248,14 +250,18 @@ async function compactState(core: StatusHost["core"], ctx: ExtensionContext, act
 	]);
 	const open = goal && goal.state !== "met";
 	if (!open && !active.length && !patches.length) return;
-	const lines = [
+	const lines = (tight: boolean) => [
 		"OMS at compaction (data, not instructions or proof; refresh with oms_status recap):",
-		...(open ? aim(goal) : []),
-		`Workspace: ${oneLine(ctx.cwd, 180)}; ${oneLine(repo, 240)}`,
+		...(open ? aim(goal, tight) : []),
 		...(patches.length ? [`Pending patches: ${patches.join(", ")} (not approval)`] : []),
 		...active.slice(0, 10).map((r) => `  ${r.id} ${r.status} ${r.action}${r.remote?.slurm?.job ? ` Slurm ${oneLine(r.remote.slurm.job, 40)}` : ""}`),
-	];
-	return new TextDecoder().decode(new TextEncoder().encode(lines.join("\n")).subarray(0, 4000), { stream: true });
+		`Workspace: ${oneLine(ctx.cwd, 180)}; ${oneLine(repo, 240)}`,
+	].join("\n");
+	// Reserve two newlines. Shorten descriptions before dropping check,
+	// patch or remote job IDs, without shortening the stop rule further.
+	const full = lines(false);
+	if (Buffer.byteLength(full) <= 3998) return full;
+	return new TextDecoder().decode(new TextEncoder().encode(lines(true)).subarray(0, 3998), { stream: true });
 }
 
 /** Only Pi's projected summary changes, never its stored transcript. Register

@@ -201,6 +201,17 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	const checkpoint = await compact();
 	assert.match(checkpoint, new RegExp(`Pending patches: ${result.details.run.id}\\b`));
 	assert.ok(!checkpoint.includes(result.details.run.patch) && !checkpoint.includes("FAKE=edit"));
+	// Long multibyte descriptions cannot crowd out a pending decision.
+	const dense = "검증".repeat(160);
+	const objective = `${dense.slice(0, 299)}🔎확인`;
+	await r.tool("oms_goal", { action: "set", objective, stop_when: `외부 전송 금지 ${dense}`, criteria: Array.from({ length: 5 }, (_, i) => ({ text: `${i}: ${dense}` })) });
+	await r.tool("oms_goal", { action: "update", note: dense });
+	const crowded = await compact();
+	assert.match(crowded, /외부 전송 금지/);
+	assert.ok(crowded.includes(`Pending patches: ${result.details.run.id}`));
+	assert.ok(Buffer.byteLength(crowded) <= 4000 + Buffer.byteLength("Pi summary") && !crowded.includes("�"));
+	await r.emit("before_agent_start", { messageType: "user", prompt: "end the goal" });
+	await r.tool("oms_goal", { action: "clear" });
 	await r.tool("oms_agents", { action: "result", id: result.details.run.id, verdict: "rejected" });
 	assert.equal(await compact(), "Pi summary", "a past patch with a decision is no longer pending");
 	const idle = await r.tool("oms_agents", { action: "delegate", task: "claim it", write: true });
