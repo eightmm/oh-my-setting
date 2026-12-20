@@ -2628,11 +2628,12 @@ fn individually_green_parts_cannot_offer_a_failing_integration() {
         fs::write(rig.repo.join(".git/info/exclude"), "artifact\n").unwrap();
         let good = check(&mut c, "test -f mine && touch artifact");
         let result = &good["group"]["combined"];
-        assert_eq!(result["verified"]["passed"], true, "{result}");
+        assert_eq!(result["verified"]["passed"], true, "{good}");
+        assert_eq!(result["parts"], json!(["1", "2", "3", "4", "5"]), "{good}");
         let patch = fs::read_to_string(result["patch"].as_str().unwrap()).unwrap();
         assert!(!patch.contains("artifact"));
         for i in 1..=5 {
-            assert!(patch.contains(&format!("file{i}")));
+            assert!(patch.contains(&format!("file{i}")), "{patch}\n{good}");
         }
         let mut apply = json!({"id":good["group"]["id"], "forward":true, "cwd":rig.repo});
         let preview = |c: &mut Client, ask: &Value| {
