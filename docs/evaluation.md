@@ -697,6 +697,36 @@ five rows at `0595f749ebb9` cost 0.23 and 0.25 ms more at the median than
 0.40 to 0.64 and 2.69 to 3.02 ms. The two controls were too variable to infer
 a general speedup.
 
+## Collaboration overhead without inference (2026-12-20)
+
+Two control blocks on `42e661b61c0f`, then one on `71dfa518066e`. Each used
+70 fresh homes and 110 simulated provider invocations. The same fake CLIs
+recorded their prompts and wrote deterministic files. Timing starts before
+Core startup and includes Git isolation, combining and applying to a disposable
+repository, conflict recovery and checking the final files. It excludes process
+teardown and tokenization. Each pair alternated which arm ran first. Numbers
+are medians. Raw tokens use the Qwen compatibility tokenizer on the worker
+prompt(s), **not** the main model, a chat template, reported usage or billing.
+
+| Fixture (per block) | Control ms, twice | Changed ms | Raw tokens, control → changed |
+| --- | ---: | ---: | ---: |
+| Two-file operation, one writer (20) | 257 / 260 | 261 | 150.5 → 100.5 |
+| Disjoint, one writer (10) | 258 / 258 | 261 | 149 → 99 |
+| Disjoint, two writers (10) | 571 / 570 | 570 | 390 → 290 |
+| Shared path, one writer (10) | 256 / 253 | 254 | 148 → 98 |
+| Shared path, two writers then serial repair (10) | 771 / 771 | 772 | 544 → 394 |
+| Independent review, two fixed answers (10) | 411 / 411 | 412 | 481 → 444 |
+
+Each block retained the unrelated tracked edit and untracked file. All ten
+collisions prevented a combined patch; the extra serial repair cost a median
+207 ms in the changed block. All reviews surfaced the three expected differences.
+The 20 two-file operations are repeated structural cases, not 20 distinct
+medium-difficulty engineering problems. Across the block, raw worker prompts
+fell from 20,136 to 15,266 tokens. But the disjoint pair still took 119% longer
+than one writer and used 2.93× the raw tokens. Neither parallel target passed.
+This measures coordination when generation work is negligible, not whether a
+model knows when to delegate or how quickly real workers finish.
+
 ## Timed recovery fixtures (2026-12-20)
 
 The same two harnesses ran once each on `42e661b61c0f` and `78eb0a0784e2`,
