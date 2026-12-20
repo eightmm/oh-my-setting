@@ -127,6 +127,12 @@ somebody has released meanwhile is left alone. If nobody can check it, a job sta
 and `attach` checks again. The same command on the same code is not submitted twice while
 the first one waits or runs, unless you add `--again`.
 
+For a held job on this cluster or an explicit `attach --stop`, a saved number or an
+accounting row alone does not authorize release or cancellation. OMS checks the live
+queue for the job, a submit time and a working directory within the recorded remote
+worktree. Conflicting rows or a working directory outside it (including `--chdir`)
+can prevent control. The queue lookup and the action are not atomic.
+
 These limits stop mistakes. They are no wall: whoever may run commands as you can run
 `sbatch` as well. `on` without `--submit` refuses commands that name `sbatch`, `srun` or
 `salloc`, and Slurm's own limits for your account always count.
@@ -134,7 +140,18 @@ These limits stop mistakes. They are no wall: whoever may run commands as you ca
 OMS looks at its jobs with one connection and one `squeue` per cluster, at most every two minutes
 while any of them lives, once for all sessions, and not at all otherwise. A job `squeue`
 has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
-failed, and while the accounting is out of reach it stays open. Whether a waiting job starts soon is up to Slurm: OMS shows its reason and no guess.
+failed, and while the accounting is out of reach it stays open. For an array, OMS
+remembers observed task indices across restarts, even when the display retains only
+20 rows. A new or duplicate task cannot stand in for a missing one. Even a failed
+task cannot establish that its missing siblings ended. After three uncertain readings
+the result is `lost`, not success. If accounting catches up, `attach` can recover a
+definitive result for the same recorded submission time and working directory.
+Older attempts or missing timestamps don't qualify. This explicit check does not
+resubmit work or replay a scheduled follow-up. To bound memory, OMS cannot
+confirm success for an array above 16,384 tracked tasks or an unreadable range.
+It cannot identify tasks the scheduler never showed. Older records contribute only
+their saved count and whatever task indices they still contain. A nonzero exit or signal contradicts
+`COMPLETED` and counts as failure. OMS shows why a job is waiting, not a start-time guess.
 
 ### All your jobs
 
@@ -214,6 +231,38 @@ oms-v2 bench speed --metric ligands_per_second --kind speed --set gpu_model=A100
   --set gpu_count=1 --set precision=bf16 -- make bench
 ```
 
+For example, “compare the docking results across seeds, but keep different
+budgets apart.” Keep the project's own report and export a small JSON summary.
+Use the fields above for dataset, split, seed, hardware, batch size and evaluation
+budget. Map other settings, such as search method, scoring function, ligand
+count and exhaustiveness, with `--pick` or `--set`. Keep Top-1, Top-5, Top-10,
+RMSD, throughput, runtime and peak memory as separate metric keys, not conditions.
+Name one metric per reading; `--lower` reverses the direction for errors, time or
+memory. A local JSON report may include top-level `experiment_id`,
+`parent_experiment` and `artifact_id` strings. These are references, not
+conditions: the JSON history keeps them without changing the comparison.
+Use public labels of 1–64 ASCII letters, digits, dots, underscores or hyphens,
+starting with a letter or digit. Keep paths, URLs and credentials out. Unusable
+labels are dropped. A local report supplied with `--from` cannot establish
+remote lineage. OMS neither fetches artifacts nor verifies that two producers
+assigned unique IDs. The same pattern
+works for any project with a JSON export. OMS does not import a tracker database,
+interpret arbitrary CSV/Parquet or infer completion from a metric alone. Mark
+intermediate snapshots with top-level `final: false` or `status: "partial"`.
+Running, pending, interrupted, incomplete, failed, cancelled, timeout and
+out-of-memory statuses are also rejected. Other formats need a producer that
+exits nonzero on failure. New failed records retain a category (`command failed`,
+`invalid report` or `missing metric`), not the original output.
+
+For a quality metric with positive whole elapsed seconds, the Pareto line shows
+trade-offs between the number and the time taken. It needs at least two successful
+comparable readings in retained history, with identical recorded conditions,
+including seed, precision, GPU count and GPU model (CPU model for zero GPUs).
+Conflicting Slurm allocations are excluded. Equal points appear once. Of the
+points not beaten on either dimension without losing on the other, it shows the
+first five by duration and counts the rest. These are individual readings, not
+confidence bounds or a claim about unrecorded hardware or runtime settings.
+
 Each earlier run is judged against the new one as `comparable`, `partially_comparable`,
 `incomparable` or `unknown`, and the reasons are listed:
 
@@ -233,8 +282,18 @@ Slurm chose, need a GPU model on both.
 
 The same files under the same conditions are repeats. For this code and for the latest other code
 that can be compared, OMS gives n, mean, median, min, max and standard deviation, and how much
-better or worse the mean is. One run on a side is called one observation. Different seeds are fine
-between means, but flagged when a side has one run. Nothing is said about chance.
+better or worse the mean is. This mean gives each **run** equal weight. Different seeds are
+flagged when a side has only one observation. A partial comparison never claims a record.
+With seed labels, “best so far” ranks individual observations only on known seeds shared by
+both versions. Without seed labels, the original comparison of individual observations remains.
+
+“Did the change help on the same seeds?” For comparable groups with repeats on both sides,
+OMS also averages runs within each known seed, then gives each **shared seed** equal weight.
+It shows this code versus the earlier code and counts better, worse and tied seeds using the
+metric's direction. Differences within floating-point roundoff count as ties. A missing,
+redacted or possibly truncated label cannot establish a pair. Running an easy seed
+more often can raise the overall mean even if every matched seed got worse. Neither comparison
+is a test of statistical significance.
 
 A run read with `--from` whose files are not the ones here now is flagged, and so is a run whose
 commit is unknown. Private files that `on` leaves here, such as `.env`, are no part of the code's

@@ -410,8 +410,22 @@ be observed:
    not `deep`
 4. at least half left in a window that resets within the hour: earlier, also not
    for `deep` work, because what is left expires
+5. only when all those rules tie, compare outcomes for that exact login, model,
+   action and read/write mode over the last 28 days. Every tied candidate needs
+   eight distinct completed runs with a clear verdict or a patch applied in OMS.
+   For this comparison, an effort suffix on a Gemini or versioned Claude slug
+   does not change the model. Dotted and dashed Claude versions and their date
+   stamps follow the served-model check. Provider-qualified names stay distinct.
+   At least 75% accepted ranks before 50–74%, then below 50%. Configured order
+   breaks the remaining ties and wins if anyone lacks evidence. These thresholds
+   are conservative defaults, not a measured prediction of quality.
 
-The run's route records these reasons and why others were skipped. Its
+An explicit verdict takes precedence over patch application for routing.
+A reply, a test failure alone, partial or superseded work, infrastructure failures
+and cancellations do not train this preference. It uses the existing bounded
+usage files, never prompt or source text. It cannot add a provider, change a
+named model, resume elsewhere, turn a paid account into a fallback or override
+eligibility or quota. The run's route records these reasons and why others were skipped. Its
 `candidates` list every login looked at, once each: `chosen`, `fallback`,
 `tried` (ran first and failed) or `skipped`, with its reasons and, for a skip,
 the failure kind: little quota left with the share, a capability the adapter
@@ -455,6 +469,15 @@ all are taken, a run OMS picked it for moves on to its next choice (`limit_reach
 in its attempts) and waits only when it is the last. `[local] auto = false` turns
 the unnamed choice off.
 
+Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
+on loopback only, a worker about to start also checks `/metrics` without a key
+(200 ms limit). A nonempty vLLM waiting queue or KV cache at least 95% full
+sends an automatic choice to the next eligible route. A named server instead
+waits up to 30 seconds, less with a shorter request timeout, then reports the
+limit. Missing or unfamiliar metrics are unknown, not proof of free memory;
+the worker limit still applies. This does not reserve a GPU, stop other work,
+start a server or infer available VRAM from a model's name.
+
 agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
 exists, but Google ranks it beside Neon, not above it, both draw on the same
 quota, and it has no `xhigh`. Name it if you want it.
@@ -494,7 +517,21 @@ nothing decides who is next.
 
 ## How models are shown
 
-`oms-v2 models`, the Hub's models tab, `/oms models` and `oms_status about=models`
+In the Agent Hub, `/oms quota` opens **subscriptions**. Connected accounts appear
+automatically. Codex 개인 and 학교 label the default personal plan and education
+plans without changing login IDs. Each quota group shows its tightest window or
+an overriding restriction. `a` includes missing and signed-out logins.
+
+`/oms models` groups the catalog, marks the current Pi model with `★ Main` and
+shows a shared Codex ID once. Use ↑/↓ to select, Space to fold or expand, and `a`
+to include older models. In either tab, Enter shows details (including separate
+routes and prices), Esc goes back, and `r` refreshes both tabs. Browsing uses one
+snapshot. On open and refresh, the Hub also asks up to eight configured plain HTTP
+loopback endpoints for their model lists in parallel (one second, no key or
+inference). Online means the server listed that ID, not that a run succeeded.
+This check does not change routing's cache or contact other computers.
+
+`oms-v2 models`, account details and `oms_status about=models`
 show each account's models from the core's one view (`models` of
 `providers.list`). It reads the shape of names, never a list of them:
 

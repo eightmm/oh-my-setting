@@ -138,7 +138,7 @@ export function facts(run: Run): string {
 	const told = run.instructions ?? [];
 	const unread = told.filter((t) => t.delivery !== "acknowledged" && t.delivery !== "in_prompt").map((t) => t.delivery);
 	if (unread.length) out.push(`Instructions given while it ran: ${told.length}; not acknowledged by its CLI: ${unread.length} (${[...new Set(unread)].join(", ")}).`);
-	for (const note of run.route.filter((r) => /^(no diff|overlap: |verify did not run|independen|not independent)/.test(r))) out.push(note);
+	for (const note of run.route.filter((r) => /^(no diff|overlap: |verify did not run|independen|not independent|incomplete recording:)/.test(r))) out.push(note);
 	const counts = new Map<string, number>();
 	for (const { severity } of run.findings) counts.set(severity, (counts.get(severity) ?? 0) + 1);
 	if (counts.size) out.push(`Findings, worst first in its report: ${[...counts].map(([s, n]) => `${n} ${s}`).join(", ")}.`);
@@ -272,7 +272,7 @@ export function hidden(shelves: Shelf[] | undefined, how: string): string[] {
 }
 
 /** What OMS can do with it, by level; unsupported is left out, never shown as more. */
-function capabilities(p: Provider): string[] {
+export function capabilities(p: Provider): string[] {
 	const by = new Map<string, string[]>();
 	for (const [name, level] of Object.entries(p.capabilities ?? {})) {
 		if (level !== "unsupported") by.set(level, [...(by.get(level) ?? []), name]);
@@ -313,7 +313,14 @@ export function group({ group: g, runs, comparison }: GroupReport): string {
 	}
 	const combined = g.combined;
 	if (combined) {
-		out.push("", combined.patch ? `${holds(g)} fit together: oms_changes apply ${g.id} adopts them at once.` : "No combined patch.");
+		const apply = combined.verified ? `oms_changes shows whether the check still covers ${g.id}.` : `oms_changes apply ${g.id} adopts them at once.`;
+		out.push("", combined.patch ? `${holds(g)} fit together: ${apply}` : "No combined patch.");
+		if (!combined.patch) out.push(...combined.omitted.map((o) => `Omitted part ${o.part}: ${o.why}`));
+		const check = combined.verified;
+		if (check) {
+			out.push(`Integration check: ${check.passed ? "passed" : check.exit_code === null ? "did not finish" : `failed with exit code ${check.exit_code}`}.`);
+			if (!check.passed && check.tail) out.push(quote(check.tail));
+		}
 		out.push(...combined.conflicts.map((c) => `Conflict: ${c}`), ...combined.notes);
 		if (!combined.patch && runs.some((run) => run.patch)) out.push("Single parts can be adopted by their run ids.");
 	}

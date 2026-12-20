@@ -16,7 +16,7 @@ fn calls(rig: &Rig, start: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_reminder_fires_once_in_its_session_and_one_of_a_session_that_left_goes_to_the_next_here() {
+fn a_reminder_waits_for_its_session_and_only_one_core_delivers_it() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let remind = json!({"session": "s1", "cwd": cwd(&rig), "in_minutes": 30, "remind": "look at the benchmark"});
@@ -32,12 +32,6 @@ fn a_reminder_fires_once_in_its_session_and_one_of_a_session_that_left_goes_to_t
     // Only `schedule.list` says which session a core serves.
     let other = json!({"session": "s9", "cwd": cwd(&rig), "in_minutes": 90, "remind": "x", "dry_run": true});
     c.call("schedule.set", other).unwrap();
-    let open = rig.home.join(".local/state/oms-v2/schedules/open");
-    for entry in std::fs::read_dir(open).unwrap() {
-        let served: Value =
-            serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap();
-        assert_eq!(served["session"], "s1");
-    }
     let fired = c.until(|n| n["method"] == "schedule.fired");
     let (schedule, fire) = (&fired["params"]["schedule"], &fired["params"]["fire"]);
     assert_eq!(
@@ -54,6 +48,26 @@ fn a_reminder_fires_once_in_its_session_and_one_of_a_session_that_left_goes_to_t
     );
     assert_eq!(schedule["do"]["text"], "look at the benchmark");
     let delivered = json!({"id": id, "op": "delivered", "due": fire["due"]});
+    let here = json!({"session": "s1", "cwd": cwd(&rig)});
+    let mut peer = rig.serve();
+    peer.call("schedule.list", here.clone()).unwrap();
+    peer.drain(std::time::Duration::from_millis(500));
+    assert!(
+        peer.notices.iter().all(|n| n["method"] != "schedule.fired"),
+        "two cores sent the same reminder"
+    );
+    assert!(
+        peer.call("schedule.set", delivered.clone()).is_err(),
+        "an observer cannot acknowledge another core's notice"
+    );
+    assert_eq!(rig.schedules()[0]["pending"], json!([fire["due"]]));
+    // The first process died before Pi saved anything. Its successor can take
+    // the outstanding notice, but does not run the schedule again.
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    peer.call("schedule.list", here.clone()).unwrap();
+    assert_eq!(peer.until(|n| n["method"] == "schedule.fired"), fired);
+    let mut c = peer;
     c.call("schedule.set", delivered).unwrap();
     let all = c.call("schedule.list", json!({"all": true})).unwrap();
     let s = &all["schedules"][0];
@@ -65,7 +79,7 @@ fn a_reminder_fires_once_in_its_session_and_one_of_a_session_that_left_goes_to_t
     let one = c.call("schedule.list", json!({"id": id})).unwrap();
     assert_eq!(one["schedules"][0]["history"].as_array().unwrap().len(), 1);
 
-    // Set in a session whose Pi has quit: the next session here hears of it, as data.
+    // Even in the same directory, /new must not consume an earlier session's work.
     let again = json!({"session": "s1", "cwd": cwd(&rig), "in_minutes": 30, "remind": "rerun it"});
     c.call("schedule.set", again).unwrap();
     c.call("shutdown", json!({})).unwrap();
@@ -74,14 +88,13 @@ fn a_reminder_fires_once_in_its_session_and_one_of_a_session_that_left_goes_to_t
     let mut next = rig.serve();
     next.call("schedule.list", json!({"session": "s2", "cwd": cwd(&rig)}))
         .unwrap();
-    let fired = next.until(|n| n["method"] == "schedule.fired");
-    assert_eq!(fired["params"]["earlier"], true);
-    assert_eq!(fired["params"]["schedule"]["do"]["text"], "rerun it");
-    // Another directory does not get it.
+    next.drain(std::time::Duration::from_millis(500));
+    assert!(next.notices.iter().all(|n| n["method"] != "schedule.fired"));
+    // Another directory does not get it, even with the same session id.
     let elsewhere = rig.home.join("bin").display().to_string();
     let mut other = rig.serve();
     other
-        .call("schedule.list", json!({"session": "s3", "cwd": elsewhere}))
+        .call("schedule.list", json!({"session": "s1", "cwd": elsewhere}))
         .unwrap();
     other.drain(std::time::Duration::from_millis(500));
     assert!(
@@ -90,6 +103,10 @@ fn a_reminder_fires_once_in_its_session_and_one_of_a_session_that_left_goes_to_t
             .iter()
             .all(|n| n["method"] != "schedule.fired")
     );
+    next.call("schedule.list", here).unwrap();
+    let fired = next.until(|n| n["method"] == "schedule.fired");
+    assert_eq!(fired["params"]["earlier"], false);
+    assert_eq!(fired["params"]["schedule"]["do"]["text"], "rerun it");
 }
 
 #[test]

@@ -107,6 +107,7 @@ struct Fit {
 #[serde(default, deny_unknown_fields)]
 struct Providers {
     refresh: bool,
+    local_health: bool,
 }
 
 #[derive(Deserialize)]
@@ -556,6 +557,7 @@ impl Server {
             "bash": manager.cfg.bash,
             "notify": manager.cfg.notify,
             "goal_check_sandbox": manager.check_sandbox().await,
+            "batch_verify": true,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
     }
@@ -565,7 +567,10 @@ impl Server {
         Ok(match method {
             "providers.list" => {
                 let p: Providers = parse(params)?;
-                let providers = manager.statuses(&manager.ids(), p.refresh).await;
+                let mut providers = manager.statuses(&manager.ids(), p.refresh).await;
+                if p.local_health {
+                    crate::provider::pi::panel_health(&mut providers).await;
+                }
                 let models = crate::catalog::shelves(&providers, &manager.cfg, crate::now());
                 json!({"providers": providers, "models": models})
             }
@@ -782,15 +787,19 @@ impl Server {
             "history.undo" => json!(manager.revert(&parse(params)?).await?),
             "goal.get" => {
                 let p: GoalGet = parse(params)?;
-                let manager = Arc::clone(manager);
-                blocking(move || {
-                    let goal = goal::get(&manager, &p.session)?;
+                let core = Arc::clone(manager);
+                let (mut goal, elsewhere) = blocking(move || {
+                    let goal = goal::get(&core, &p.session)?;
                     let elsewhere = p
                         .cwd
-                        .is_some_and(|cwd| goal::elsewhere(&manager, &p.session, &cwd));
-                    Ok(json!({"goal": goal, "elsewhere": elsewhere}))
+                        .is_some_and(|cwd| goal::elsewhere(&core, &p.session, &cwd));
+                    Ok((goal, elsewhere))
                 })
-                .await?
+                .await?;
+                if let Some(g) = &mut goal {
+                    goal::refresh(manager, g).await;
+                }
+                json!({"goal": goal, "elsewhere": elsewhere})
             }
             "goal.update" => {
                 let (goal, next) = goal::update(manager, parse(params)?).await?;
@@ -817,22 +826,49 @@ impl Server {
                 let fill = p.prefer.is_some();
                 let query = p.prefer.or(p.query);
                 let work =
-                    move || memory::recall(&store, &place, query.as_deref(), p.obsolete, fill);
-                let mut found = blocking(work).await?;
+                    move || memory::ranked(&store, &place, query.as_deref(), p.obsolete, fill);
+                let (scores, mut found): (Vec<_>, Vec<_>) =
+                    blocking(work).await?.into_iter().unzip();
                 let most = p.limit.unwrap_or(200);
-                let text = memory::lines(&found, most, NOTES);
+                let now = crate::now();
+                let text = memory::lines_at(&found, most, NOTES, now);
                 found.truncate(most);
-                json!({"entries": found, "text": text})
+                let mut assessments = serde_json::Map::new();
+                for (note, relevance) in found.iter().zip(scores) {
+                    let confidence = note.confidence(now);
+                    assessments.insert(
+                        note.id.clone(),
+                        json!({"confidence":confidence,"relevance":relevance}),
+                    );
+                }
+                json!({"entries": found, "text": text, "assessments": assessments})
             }
             "memory.save" => {
+                // Keep Save's strict unknown-field check: the caller cannot supply a commit.
                 let mut params = params;
-                let cwd = params.as_object_mut().and_then(|p| p.remove("cwd"));
-                let cwd: String = parse(cwd.unwrap_or_default())?;
+                let mut take = |key: &str| params.as_object_mut().and_then(|p| p.remove(key));
+                let cwd: String = parse(take("cwd").unwrap_or_default())?;
+                let citation = match (take("related_run"), take("session")) {
+                    (Some(id), Some(session)) => {
+                        Some((parse::<String>(id)?, parse::<String>(session)?))
+                    }
+                    (None, None) => None,
+                    _ => {
+                        return Err(Fault::Params(
+                            "a run reference needs both related_run and session".into(),
+                        ));
+                    }
+                };
                 let note: memory::Save = parse(params)?;
                 let place = memory::Place::of(Path::new(&cwd)).await;
                 let store = manager.store.clone();
                 let work = move || {
-                    let (entry, known) = memory::save(&store, &place, note)?;
+                    let run = citation
+                        .map(|(id, session)| {
+                            memory::citation(&store, Path::new(&cwd), &session, &id)
+                        })
+                        .transpose()?;
+                    let (entry, known) = memory::save_with_run(&store, &place, note, run.as_ref())?;
                     // Only a hint: a note that was kept is never reported as failed.
                     let similar = match known {
                         true => vec![],
@@ -855,7 +891,7 @@ impl Server {
                 let p: Schedules = parse(params)?;
                 // The only place a core learns which session it serves.
                 if let (Some(session), Some(cwd)) = (&p.session, &p.cwd) {
-                    self.client.arrive(&manager.store, session, cwd);
+                    self.client.arrive(session, cwd);
                 }
                 let mut all = schedule::load(&manager.store)?;
                 if let Some(id) = &p.id {
@@ -896,6 +932,7 @@ impl Server {
         let now = crate::now();
         if params.get("id").is_some() {
             let ch: schedule::Change = parse(params)?;
+            self.client.check_receipt(&ch)?;
             let kept = store.clone();
             let s = blocking(move || schedule::update(&kept, &ch, now, &schedule::local_offset))
                 .await?;

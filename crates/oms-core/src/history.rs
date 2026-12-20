@@ -106,6 +106,9 @@ pub struct Outcome {
     pub conflicts: Vec<String>,
     /// The files already are as asked.
     pub already: bool,
+    /// A checked batch may fit but no longer have a check of this combination.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<&'static str>,
     /// Files that came back with the permissions of a new one; Git knows no others.
     pub new_modes: Vec<String>,
 }
@@ -148,10 +151,21 @@ pub struct Request {
 /// Two states of the files and what to call the step between them.
 pub struct Step {
     pub label: String,
+    pub(crate) check: Integration,
     before: String,
     after: String,
     by_tool: HashSet<String>,
     left_out: Vec<String>,
+}
+
+pub(crate) enum Integration {
+    NotRequested,
+    Unproven,
+    Passed {
+        root: PathBuf,
+        head: String,
+        commit: String,
+    },
 }
 
 /// One file that differs between two trees. `name` is quoted as Git prints it,
@@ -573,6 +587,7 @@ impl History {
         })?;
         let by_tool = entry.files.into_iter().filter(|f| f.by_tool);
         Ok(Step {
+            check: Integration::NotRequested,
             label: entry.label,
             before: entry.before,
             after: entry.after,
@@ -596,6 +611,7 @@ impl History {
         workspace::patched(&self.root, &before, patch, &env).await?;
         let after = git(&self.root, &["write-tree"], &env).await?;
         Ok(Step {
+            check: Integration::NotRequested,
             label,
             before,
             after: after.trim().into(),
@@ -636,6 +652,7 @@ impl History {
                 }
             }
         }
+        let total = rows.len();
         rows.retain(|row| {
             if row.submodule() {
                 step.left_out.push(shown(&row.name));
@@ -644,6 +661,9 @@ impl History {
             let asked = files.is_empty() || wanted.iter().any(|w| path.starts_with(w));
             asked && !row.submodule()
         });
+        if rows.len() != total && matches!(step.check, Integration::Passed { .. }) {
+            step.check = Integration::Unproven;
+        }
         Ok(rows)
     }
 
@@ -684,6 +704,32 @@ impl History {
         })
     }
 
+    /// Only a pending forward write of a checked group pays for a full look.
+    /// Compare both ends: the destination may have moved or the patch changed.
+    async fn still_checked(&self, step: &Step) -> bool {
+        let Integration::Passed { root, head, commit } = &step.check else {
+            return matches!(step.check, Integration::NotRequested);
+        };
+        let check = async {
+            if root != &self.root || tree(root, commit).await? != step.after {
+                return Ok(false);
+            }
+            let seen = observe(&self.store, root).await?;
+            Ok::<_, Failure>(
+                !seen.incomplete
+                    && seen.tree.as_ref() == Some(&step.before)
+                    && git(root, &["rev-parse", "--verify", "HEAD"], &[])
+                        .await?
+                        .trim()
+                        == head,
+            )
+        };
+        matches!(
+            tokio::time::timeout(Duration::from_secs(10), check).await,
+            Ok(Ok(true))
+        )
+    }
+
     /// Takes a step back, or puts it in again, if all of it fits the files as
     /// they are now. What was done later in other places stays.
     pub async fn revert(&self, mut step: Step, request: &Request) -> Result<Outcome> {
@@ -711,7 +757,17 @@ impl History {
         let (mut jobs, conflicts) = self.plan(rows, &work.0).await?;
         outcome.conflicts = conflicts;
         outcome.already = outcome.conflicts.is_empty() && jobs.is_empty();
-        if request.dry_run || outcome.already || !outcome.conflicts.is_empty() {
+        if outcome.already || !outcome.conflicts.is_empty() {
+            return Ok(outcome);
+        }
+        if request.forward && !self.still_checked(&step).await {
+            let why = "the integration check does not cover this base and patch; review and check the change again";
+            if !request.dry_run {
+                return Err(Failure::invalid(why));
+            }
+            outcome.review = Some(why);
+        }
+        if request.dry_run {
             return Ok(outcome);
         }
 

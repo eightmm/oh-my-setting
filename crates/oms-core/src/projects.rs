@@ -2,6 +2,7 @@
 //! and run ids only, never a task or what a run said. It reads files and nothing else,
 //! no Git, no SSH and no model, so it can be asked for often.
 use crate::{
+    bench,
     goal::State,
     runs::orphaned,
     store::Store,
@@ -23,6 +24,8 @@ pub const WEEK: i64 = 7 * 86_400;
 pub const DAY: i64 = 86_400;
 /// Run ids given with each count, the newest first.
 const IDS: usize = 3;
+/// Only enrich the first few rows after ranking, regardless of project count.
+const BENCH_TOP: usize = 5;
 /// How long the place of a directory is kept: a new repository or worktree shows within it.
 const KEEP_FOR: Duration = Duration::from_secs(60);
 /// Places kept at most; beyond that the old ones go.
@@ -100,8 +103,9 @@ pub type Place = (PathBuf, Option<PathBuf>);
 type Known = HashMap<PathBuf, (Place, Instant)>;
 
 /// Where a directory belongs: the project's main worktree, and the linked worktree
-/// it is in, if it is in one. Read from `.git` alone, and kept a minute. A path that
-/// is not absolute, as a remote job's project name, is no directory here.
+/// it is in, if it is in one. Read from `.git` and the worktree entry's `gitdir`
+/// alone, and kept a minute. A path that is not absolute, as a remote job's project
+/// name, is no directory here.
 pub fn place(cwd: &Path) -> Place {
     if !cwd.is_absolute() {
         return (cwd.to_path_buf(), None);
@@ -141,15 +145,10 @@ fn find(cwd: &Path) -> Place {
             continue;
         }
         let own = (dir.to_path_buf(), None);
-        // Only the start of a plain file is read: a FIFO or a device is never opened.
-        if !meta.is_file() {
+        let Some(text) = marker(&git, &meta) else {
             return own;
-        }
-        let mut text = Vec::new();
-        let read = fs::File::open(&git).and_then(|f| f.take(GITFILE).read_to_end(&mut text));
-        let text = String::from_utf8_lossy(&text);
-        let line = text.lines().next().and_then(|l| l.strip_prefix("gitdir: "));
-        let (Ok(_), Some(line)) = (read, line) else {
+        };
+        let Some(line) = text.strip_prefix("gitdir: ") else {
             return own;
         };
         // A linked worktree says `gitdir: <common>/worktrees/<name>`, and that is there;
@@ -162,6 +161,18 @@ fn find(cwd: &Path) -> Place {
         let Some(common) = common.filter(|_| target.is_dir()) else {
             return own;
         };
+        // A copied or stale claim must not join a different project's history.
+        // Git's relative backlinks are relative to the administrative directory.
+        let back = target.join("gitdir");
+        let Some(line) = fs::metadata(&back).ok().and_then(|m| marker(&back, &m)) else {
+            return own;
+        };
+        let Ok(here) = fs::canonicalize(dir) else {
+            return own;
+        };
+        if fs::canonicalize(target.join(line)).ok() != Some(here.join(".git")) {
+            return own;
+        }
         let main = match common.file_name() {
             Some(name) if name == ".git" => common.parent().unwrap_or(common),
             _ => common,
@@ -169,6 +180,21 @@ fn find(cwd: &Path) -> Place {
         return (clean(main), Some(dir.to_path_buf()));
     }
     (cwd.to_path_buf(), None)
+}
+
+/// Never open a FIFO or mistake a truncated path for the whole marker.
+fn marker(path: &Path, meta: &fs::Metadata) -> Option<String> {
+    if !meta.is_file() || meta.len() > GITFILE {
+        return None;
+    }
+    let mut text = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(GITFILE + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() as u64 <= GITFILE && text.lines().count() == 1)
+        .then(|| text.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 /// `a/b/../c` as `a/c`, without asking the file system.
@@ -346,20 +372,25 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
             }
         })
         .collect();
-    for p in &mut projects {
-        p.summary = summary(p, now);
-    }
     projects.sort_by_key(|p| {
         (
             std::cmp::Reverse(p.needs_you),
             std::cmp::Reverse(p.active_at),
         )
     });
+    for (i, p) in projects.iter_mut().enumerate() {
+        let bench_at = if i < BENCH_TOP {
+            bench::activity(store, Path::new(&p.root), now - WEEK, now)
+        } else {
+            None
+        };
+        p.summary = summary(p, now, bench_at);
+    }
     projects
 }
 
 /// What waits for the user first, then what goes on, then what is around it.
-fn summary(p: &Project, now: i64) -> String {
+fn summary(p: &Project, now: i64, bench_at: Option<i64>) -> String {
     let n = |count: u32, one: &str, many: &str| match count {
         0 => None,
         1 => Some(format!("1 {one}")),
@@ -377,6 +408,7 @@ fn summary(p: &Project, now: i64) -> String {
         n(p.sessions.len() as u32, "session", "sessions"),
         p.changed_at
             .map(|at| format!("changed {} ago", ago(now - at))),
+        bench_at.map(|at| format!("bench {} ago", ago(now - at))),
         n(p.worktrees, "worktree", "worktrees").map(|w| format!("+{w}")),
     ];
     let parts: Vec<String> = parts.into_iter().flatten().collect();
@@ -496,6 +528,7 @@ mod tests {
         let top = std::env::temp_dir().join(format!("oms-projects-{}", std::process::id()));
         let _ = fs::remove_dir_all(&top);
         let store = Store::open(&top.join("state")).unwrap();
+        let top = top.canonicalize().unwrap();
         let s = |p: &Path| p.display().to_string();
         let repo_at = |dir: &Path| {
             fs::create_dir_all(dir.join(".git/worktrees")).unwrap();
@@ -507,6 +540,14 @@ mod tests {
         let repo = top.join("repo");
         repo_at(&repo);
         fs::create_dir_all(repo.join("src")).unwrap();
+        // Git writes each worktree's `.git` back into the admin directory.
+        let back = |admin: &Path, worktree: &Path| {
+            fs::write(
+                admin.join("gitdir"),
+                format!("{}\n", s(&worktree.join(".git"))),
+            )
+            .unwrap();
+        };
         let tree = top.join("repo-fix");
         fs::create_dir_all(repo.join(".git/worktrees/repo-fix")).unwrap();
         fs::create_dir_all(&tree).unwrap();
@@ -515,11 +556,21 @@ mod tests {
             "gitdir: ../repo/.git/worktrees/repo-fix\n",
         )
         .unwrap();
+        fs::write(
+            repo.join(".git/worktrees/repo-fix/gitdir"),
+            "../../../../repo-fix/.git\n",
+        )
+        .unwrap();
         let other = top.join("repo-two");
         fs::create_dir_all(repo.join(".git/worktrees/two")).unwrap();
         fs::create_dir_all(&other).unwrap();
         let absolute = format!("gitdir: {}\n", s(&repo.join(".git/worktrees/two")));
         fs::write(other.join(".git"), absolute).unwrap();
+        back(&repo.join(".git/worktrees/two"), &other);
+        // A copy of a worktree marker does not transfer its project membership.
+        let stale = top.join("stale");
+        fs::create_dir_all(&stale).unwrap();
+        fs::copy(other.join(".git"), stale.join(".git")).unwrap();
         let gone = top.join("gone");
         fs::create_dir_all(&gone).unwrap();
         let missing = format!("gitdir: {}\n", s(&repo.join(".git/worktrees/gone")));
@@ -538,6 +589,7 @@ mod tests {
         assert_eq!(place(&gone), (gone.clone(), None));
         assert_eq!(place(&module), (module.clone(), None));
         assert_eq!(place(&near), (near.clone(), None));
+        assert_eq!(place(&stale), (stale.clone(), None));
         // A remote job's project name is not looked up below the core's own directory.
         assert_eq!(place(Path::new("repo")), (PathBuf::from("repo"), None));
         // A linked `.git` directory is a repository; a FIFO or a huge `.git` is read no
@@ -711,6 +763,79 @@ mod tests {
         assert_eq!(
             (listed(&s(&repo)), listed(&s(&twin)), listed("repo")),
             (8, 1, 1)
+        );
+        // Same names, distinct histories. Malformed, old and future records
+        // do not replace recent activity. Only its age reaches the summary.
+        let record = |at: i64| {
+            format!(
+                r#"{{"name":"SECRET","metric":"runtime","value":1.0,"lower":false,"command":"SECRET COMMAND","machine":"local","changed":0,"started_at":{at},"secs":1,"exit":0}}"#
+            )
+        };
+        let put = |dir: &Path, data: String| {
+            let key = crate::remote::place("repo", &dir.join(".git"));
+            fs::write(store.bench().join(format!("{key}.jsonl")), data).unwrap();
+        };
+        put(
+            &repo,
+            format!(
+                "{}\n{}\ngarbage\n{}\n",
+                "x".repeat(100_000),
+                record(now - 7200),
+                record(now + 1)
+            ),
+        );
+        put(&twin, record(now - 3 * DAY));
+        let all = overview(&store, &s(&plain), vec![], now);
+        let row = |path: &Path| &all.iter().find(|p| p.root == s(path)).unwrap().summary;
+        assert!(row(&repo).contains("bench 2h ago"));
+        assert!(row(&twin).contains("bench 3d ago"));
+        assert!(!row(Path::new("repo")).contains("bench"));
+        assert!(!serde_json::to_string(&all).unwrap().contains("SECRET"));
+        let activity = || bench::activity(&store, &repo, now - WEEK, now);
+        put(&repo, record(now - WEEK - 1));
+        assert_eq!(activity(), None);
+        put(&repo, format!("{}\n{}", record(now), "x".repeat(100_000)));
+        assert_eq!(activity(), None, "do not read past the tail");
+        let path = |dir: &Path| {
+            store.bench().join(format!(
+                "{}.jsonl",
+                crate::remote::place("repo", &dir.join(".git"))
+            ))
+        };
+        fs::remove_file(path(&repo)).unwrap();
+        std::os::unix::fs::symlink(path(&twin), path(&repo)).unwrap();
+        assert_eq!(activity(), None, "do not follow another project's file");
+        let sessions = (0..BENCH_TOP + 1)
+            .map(|i| {
+                let dir = top.join(format!("rank{i}/repo"));
+                repo_at(&dir);
+                put(&dir, record(now));
+                Session {
+                    name: format!("rank{i}"),
+                    directory: s(&dir),
+                    terminals: 1,
+                    used_at: now - i as i64,
+                }
+            })
+            .collect();
+        let ranked = overview(&store, &s(&plain), sessions, now);
+        assert!(
+            ranked
+                .iter()
+                .take(BENCH_TOP)
+                .any(|p| p.summary.contains("bench"))
+        );
+        assert!(
+            ranked
+                .iter()
+                .skip(BENCH_TOP)
+                .any(|p| p.root.contains("/rank"))
+        );
+        assert!(
+            ranked
+                .iter()
+                .skip(BENCH_TOP)
+                .all(|p| !p.summary.contains("bench"))
         );
         let _ = fs::remove_dir_all(&top);
     }

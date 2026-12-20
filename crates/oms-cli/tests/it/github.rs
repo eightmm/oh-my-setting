@@ -83,6 +83,10 @@ fn checks_count_for_the_commit_here_and_only_in_their_newest_run() {
         |status: &str| json!({"nodes": [{"status": status, "workflowRun": {"event": "push"}}]});
     let mut waits = on(&[done("a", "SUCCESS")]);
     waits["checkSuites"] = suite("IN_PROGRESS");
+    let mut posted = on(&[done("a", "SUCCESS")]);
+    posted["statusCheckRollup"]["state"] = json!("PENDING");
+    let mut truncated = on(&[done("a", "SUCCESS")]);
+    truncated["checkSuites"]["totalCount"] = json!(51);
     let mut many = on(&[done("a", "SUCCESS")]);
     many["statusCheckRollup"]["contexts"]["totalCount"] = json!(150);
     let status =
@@ -91,6 +95,12 @@ fn checks_count_for_the_commit_here_and_only_in_their_newest_run() {
     let again = check("a", "COMPLETED", "SUCCESS", "2026-01-01T01:00:00Z");
     let rerun = check("a", "QUEUED", "", "2026-01-01T02:00:00Z");
     let cut = check("a", "COMPLETED", "CANCELLED", "2025-12-31T00:00:00Z");
+    // Reruns of the same check that ended after the green one, however it ended.
+    let broke = check("a", "COMPLETED", "FAILURE", "2026-01-01T02:00:00Z");
+    let halted = check("a", "COMPLETED", "CANCELLED", "2026-01-01T02:00:00Z");
+    // The same name in a workflow of another event is another check, not a rerun.
+    let mut elsewhere = done("a", "SUCCESS");
+    elsewhere["checkSuite"]["workflowRun"]["event"] = json!("pull_request");
     // Same names, other checks: an app and a status, and two jobs of one workflow.
     let green = json!({"__typename": "StatusContext", "context": "a", "state": "SUCCESS"});
     let namesake = on(&[done("a", "FAILURE"), green]);
@@ -124,9 +134,16 @@ fn checks_count_for_the_commit_here_and_only_in_their_newest_run() {
         ),
         (on(&[done("a", "SUCCESS"), status]), "failed"),
         (on(&[again.clone(), first.clone()]), "passed"),
+        // An old green of the same check masks no newer rerun, in any order.
+        (on(&[again.clone(), rerun.clone()]), "pending"),
+        (on(&[again.clone(), broke]), "failed"),
+        (on(&[again.clone(), halted]), "cancelled"),
         (on(&[rerun, first.clone(), again]), "pending"),
+        (on(&[done("a", "FAILURE"), elsewhere]), "failed"),
         // A job of a running workflow has no check before the one it needs ends.
         (waits, "pending"),
+        (posted, "pending"),
+        (truncated, "unknown"),
         (namesake, "failed"),
         (twins, "failed"),
         (counted, "failed"),
@@ -140,6 +157,122 @@ fn checks_count_for_the_commit_here_and_only_in_their_newest_run() {
         assert_eq!(seen["checks"]["state"], state, "{seen}");
         assert_eq!(!seen["pushed_at"].is_null(), pushed);
         assert_eq!(seen["pull"], Value::Null);
+    }
+}
+
+#[test]
+fn a_ci_goal_rejects_a_dirty_head_and_a_kept_green_after_a_lookup_error() {
+    let rig = rig();
+    let mut c = rig.serve();
+    let start = json!({"session":"ci","op":"start","cwd":rig.repo,"objective":"pass CI","ci":true});
+    // The local revision is known even before the GitHub remote exists.
+    let url = rig.git(&["remote", "get-url", "origin"]);
+    rig.git(&["remote", "remove", "origin"]);
+    c.call("goal.update", start.clone()).unwrap();
+    rig.git(&["remote", "add", "origin", url.trim()]);
+    let settle = json!({"session":"ci","op":"settle","tools":1,"tokens":0});
+    answer(&rig, on(&[done("test", "SUCCESS")]), &[]);
+    assert_eq!(
+        c.call("goal.update", settle.clone()).unwrap()["next"],
+        "continue"
+    );
+    rig.git(&["commit", "--allow-empty", "-qm", "new"]);
+    let local = rig.repo.join("local.rs");
+    fs::write(&local, "change").unwrap();
+    let out = c.call("goal.update", settle.clone()).unwrap();
+    assert_eq!(out["next"], "continue");
+    assert_eq!(out["goal"]["checks"][1]["verification"], "stale");
+    fs::remove_file(local).unwrap();
+    rig.put("gh.fail", "4 please run: gh auth login");
+    assert_eq!(
+        c.call("goal.update", settle.clone()).unwrap()["next"],
+        "continue"
+    );
+    fs::remove_file(rig.home.join("gh.fail")).unwrap();
+    assert_eq!(
+        c.call("goal.update", settle.clone()).unwrap()["next"],
+        "met"
+    );
+    // A known unborn branch is distinct from a failed baseline lookup.
+    rig.git(&["checkout", "--orphan", "initial"]);
+    c.call("goal.update", start).unwrap();
+    rig.git(&["commit", "-qm", "initial"]);
+    answer(&rig, on(&[done("test", "SUCCESS")]), &[]);
+    assert_eq!(
+        c.call("goal.update", settle.clone()).unwrap()["next"],
+        "met"
+    );
+
+    // A legacy CI goal may have no local baseline. Repeating turns cannot
+    // recover that information and a later green isn't proof of new work.
+    let file = rig
+        .home
+        .join(".local/state/oms-v2/cache")
+        .join(oms_core::cache::name("goal", &["ci"]));
+    let mut old: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    old["head"] = Value::Null;
+    old["state"] = json!("active");
+    fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+    let before = calls(&rig);
+    let legacy = c.call("goal.update", settle).unwrap();
+    assert_eq!(legacy["next"], "none");
+    assert_eq!(legacy["goal"]["state"], "paused");
+    assert_eq!(legacy["goal"]["turns"], old["turns"]);
+    assert_eq!(calls(&rig), before);
+}
+
+#[test]
+fn a_ci_schedule_waits_through_a_failed_refresh_instead_of_firing_on_a_retained_failure() {
+    let rig = rig();
+    let mut c = rig.serve();
+    answer(&rig, on(&[done("test", "FAILURE")]), &[]);
+    assert_eq!(
+        ask(&mut c, &rig, true)["reading"]["value"]["checks"]["state"],
+        "failed"
+    );
+    rig.put("gh.fail", "1 error connecting to api.github.com");
+    let kept = ask(&mut c, &rig, true);
+    assert_eq!(kept["reading"]["error"]["kind"], "transport_error");
+    assert_eq!(kept["reading"]["value"]["checks"]["state"], "failed");
+    let plan = json!({"cwd":rig.repo,"session":"s","ci":"failed","remind":"look at the failure"});
+    c.call("schedule.set", plan).unwrap();
+    let tick = || {
+        let out = rig.cli(&["schedule", "tick"]);
+        assert!(out.status.success(), "{out:?}");
+        rig.schedules()[0].clone()
+    };
+    assert_eq!(tick()["fires"], 0, "a retained failure is not a new event");
+    fs::remove_file(rig.home.join("gh.fail")).unwrap();
+    assert_eq!(ask(&mut c, &rig, true)["reading"]["error"], Value::Null);
+    assert_eq!(tick()["fires"], 1);
+    assert_eq!(tick()["fires"], 1, "fire only once");
+}
+
+#[test]
+fn only_fresh_failed_ci_counts_toward_the_repeated_failure_limit() {
+    let rig = rig();
+    let mut c = rig.serve();
+    let start = json!({"session":"ci","op":"start","cwd":rig.repo,"objective":"pass CI","ci":true});
+    c.call("goal.update", start).unwrap();
+    rig.git(&["commit", "--allow-empty", "-qm", "new"]);
+    let settle = json!({"session":"ci","op":"settle","tools":1,"tokens":0,"signature":"same"});
+    let mut look = |check| {
+        answer(&rig, on(&[check]), &[]);
+        c.call("goal.update", settle.clone()).unwrap()
+    };
+    for _ in 0..2 {
+        assert_eq!(look(done("test", "FAILURE"))["next"], "continue");
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            look(check("test", "IN_PROGRESS", "", START))["goal"]["same"],
+            0
+        );
+    }
+    for n in 0..6 {
+        let out = look(done("test", "FAILURE"));
+        assert_eq!(out["goal"]["same"], n);
+        assert_eq!(out["next"], if n == 5 { "stopped" } else { "continue" });
     }
 }
 
@@ -177,8 +310,27 @@ fn a_pull_request_belongs_here_by_commit_or_as_the_open_one_of_this_branch() {
     // Neither the user nor a bot's comment is somebody who waits for an answer.
     assert_eq!(all["pull"]["remarked_at"], Value::Null);
 
+    // A visible green is not proof that the base branch's required check ran.
+    let protected = |name: &str, app: Value, head: &str| {
+        let mut p = pull(5, "OPEN", head);
+        p["baseRef"]["branchProtectionRule"] = json!({"requiresStatusChecks":true,
+            "requiredStatusChecks":[{"context":name,"app":app}]});
+        p
+    };
+    let missing = seen(&[protected("not-posted", Value::Null, "@HERE@")]);
+    assert_eq!(missing["checks"]["state"], "pending", "{missing}");
+    assert_eq!(missing["pull"]["checks"], "pending");
+    let wrong_app = seen(&[protected("a", json!({"slug":"required-app"}), "@HERE@")]);
+    assert_eq!(wrong_app["checks"]["state"], "pending");
+    assert_eq!(
+        seen(&[protected("a", Value::Null, "@HERE@")])["checks"]["state"],
+        "passed"
+    );
+
     // Pushed from elsewhere: its green light is not the light of this commit.
-    let moved = seen(&[pull(5, "OPEN", OTHER)]);
+    let moved = seen(&[protected("not-posted", Value::Null, OTHER)]);
+    assert_eq!(moved["checks"]["state"], "passed");
+    assert_eq!(moved["pull"]["checks"], "pending");
     assert_eq!(of(&moved["pull"]), (json!(5), json!("open"), json!(false)));
     // One that contains this commit among others.
     assert_eq!(seen(&[pull(3, "MERGED", OTHER)])["pull"], Value::Null);

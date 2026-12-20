@@ -497,6 +497,88 @@ fn api_keys_in_the_environment_do_not_reach_workers() {
 }
 
 #[test]
+fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
+    let rig = Rig::new();
+    rig.config("order = [\"codex\", \"claude\"]\n");
+    let plan = || rig.json(&["run", "--dry-run", "compare"])["choices"].take();
+    let initial = plan();
+    assert_eq!(initial[0]["provider"], "codex", "{initial}");
+    assert_eq!(initial[1]["provider"], "claude", "{initial}");
+    let now = oms_core::now();
+    let populate = |n: usize, action: &str, status: &str, at: i64, version: bool| {
+        let mut ledger = String::new();
+        for (i, choice) in initial.as_array().unwrap().iter().enumerate() {
+            let model = if version {
+                choice["model"]["id"].clone()
+            } else {
+                json!("earlier-model")
+            };
+            for k in 0..n {
+                let id = format!("r{i}x{k}");
+                let row = json!({"row":"run","id":id,"provider":choice["provider"],"login":choice["provider"],"model":model,
+                    "action":action,"mode":"read_only","status":status,"created":at-5,"started":at-3,"finished":at,
+                    "fallbacks":0,"patch":false,"input_tokens":0,"output_tokens":0});
+                let verdict = if i == 0 { "rejected" } else { "accepted" };
+                let rated = json!({"row":"verdict","id":id,"verdict":verdict,"at":at});
+                // Recovery can log a run twice, not create another sample.
+                ledger.push_str(&format!("{row}\n{rated}\n{row}\n"));
+            }
+        }
+        rig.put(".local/state/oms-v2/usage/runs.jsonl", &ledger);
+        plan()[0]["provider"].clone()
+    };
+    assert_eq!(populate(7, "ask", "succeeded", now, true), "codex");
+    assert_eq!(populate(8, "review", "succeeded", now, true), "codex");
+    assert_eq!(populate(8, "ask", "cancelled", now, true), "codex");
+    assert_eq!(populate(8, "ask", "failed", now, true), "codex");
+    assert_eq!(
+        populate(8, "ask", "succeeded", now - 60 * 86400, true),
+        "codex"
+    );
+    assert_eq!(populate(8, "ask", "succeeded", now, false), "codex");
+    assert_eq!(populate(8, "ask", "succeeded", now, true), "claude");
+    assert!(plan()[0]["reasons"].to_string().contains("8/8"));
+    let named = rig.json(&["run", "--dry-run", "--provider", "codex", "compare"]);
+    assert_eq!(named["choices"][0]["provider"], "codex");
+    assert!(rig.model_calls().is_empty());
+
+    // AGY's catalog strips the effort from its served slug. A different
+    // version or an ambiguous family alias still isn't the same model.
+    let ledger = ".local/state/oms-v2/usage/runs.jsonl";
+    let original = rig.read(ledger);
+    let agy = Rig::new();
+    agy.config("order = [\"codex\", \"agy\"]\n");
+    agy.program("bin/agy", r#"#!/bin/sh
+case $1 in
+  models) printf 'gemini-9-neon-medium\tNeon\nclaude-sonnet-5-5-medium\tSonnet\n' ;;
+  usage) echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0,"reset_time":"2099-01-01T00:00:00Z"}]},{"buckets":[{"id":"3p-weekly","remaining_fraction":0.8,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}' ;;
+  *) exit 1 ;;
+esac
+"#);
+    let routed = |served: &str| {
+        let rows = original
+            .replace(
+                &initial[1]["model"]["id"].to_string(),
+                &json!(served).to_string(),
+            )
+            .replace("\"claude\"", "\"agy\"");
+        agy.put(ledger, &rows);
+        let mut plan = agy.json(&["run", "--dry-run", "compare"]);
+        assert_eq!(plan["choices"].as_array().unwrap().len(), 2, "{plan}");
+        plan["choices"].take()
+    };
+    let exact = routed("claude-sonnet-5-5");
+    assert_eq!(exact[0]["provider"], "agy", "{exact}");
+    assert_eq!(routed("claude-sonnet-5-4-medium")[0]["provider"], "codex");
+    assert_eq!(routed("sonnet")[0]["provider"], "codex");
+    for served in ["claude-sonnet-5-5-medium", "claude-sonnet-5.5-20261101"] {
+        let choices = routed(served);
+        assert_eq!(choices[0]["provider"], "agy", "{served}");
+        assert!(choices[0]["reasons"].to_string().contains("8/8"));
+    }
+}
+
+#[test]
 fn fallback_follows_provider_trouble_only() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -596,12 +678,22 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     let port = server.local_addr().unwrap().port();
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop = stopped.clone();
+    let loaded = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waiting = loaded.clone();
     std::thread::spawn(move || {
         for mut stream in server.incoming().flatten() {
             use std::io::{Read, Write};
             let mut asked = [0; 1024];
             let _ = stream.read(&mut asked);
-            let body = r#"{"object":"list","data":[{"id":"qwen-9-coder"}]}"#;
+            let body = if asked.starts_with(b"GET /metrics ") {
+                if waiting.load(std::sync::atomic::Ordering::SeqCst) {
+                    "vllm:num_requests_waiting{model_name=\"qwen-9-coder\"} 2.0\n"
+                } else {
+                    "vllm:num_requests_waiting 0\n"
+                }
+            } else {
+                r#"{"object":"list","data":[{"id":"qwen-9-coder"}]}"#
+            };
             let _ = match stop.load(std::sync::atomic::Ordering::SeqCst) {
                 true => write!(stream, "HTTP/1.0 503 Service Unavailable\r\n\r\n"),
                 false => write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}"),
@@ -701,6 +793,18 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     );
 
     let mut c = rig.serve();
+    // The Hub may ask loopback servers for their list, never remote ones.
+    // Listing a model is not evidence of a successful run.
+    let listed = |c: &mut crate::rig::Client, params| {
+        c.call("providers.list", params).unwrap()["providers"][4]["models"].clone()
+    };
+    let plain = listed(&mut c, json!({}));
+    assert!(plain[4]["health"].is_null());
+    let panel = listed(&mut c, json!({"local_health":true}));
+    assert_eq!(panel[4]["health"]["up"], true, "{panel}");
+    assert!(panel[4]["last_verified_at"].is_null());
+    assert!(panel[5]["health"].is_null());
+    assert!(rig.model_calls().is_empty());
     // Picked by OMS, Pi offers only its plans.
     let run = c.finish("look", json!({"provider": "pi"}));
     assert_eq!(run["model"], "github-copilot/claude-sonnet-9", "{run}");
@@ -777,6 +881,40 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     for id in &held {
         assert_eq!(c.wait(id)["status"], "succeeded");
     }
+    // OMS has free slots, but another client has filled the inference queue.
+    let before = rig.model_calls().len();
+    loaded.store(true, std::sync::atomic::Ordering::SeqCst);
+    let held = c.run("only here", named.clone());
+    crate::rig::eventually("named local model waits for the server", || {
+        let seen = c.call("agent.get", json!({"id":held})).unwrap();
+        assert_ne!(seen["run"]["status"], "succeeded", "{seen}");
+        seen["run"]["activity"]
+            .as_str()
+            .is_some_and(|s| s.contains("inference queue"))
+    });
+    c.call("agent.cancel", json!({"id":held})).unwrap();
+    assert_eq!(c.wait(&held)["status"], "cancelled");
+    let mut short = named.clone();
+    short["timeout_secs"] = json!(1);
+    let timed = c.finish("still only here", short);
+    assert_eq!(kind(&timed), "limit_reached", "{timed}");
+    assert!(
+        timed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("inference queue")
+    );
+    assert_eq!(rig.model_calls().len(), before);
+    let passed = c.finish("light work", json!({"profile":"fast"}));
+    assert_eq!(passed["provider"], "codex", "{passed}");
+    assert!(
+        passed["attempts"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("inference queue")
+    );
+    loaded.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(c.finish("local now", named)["provider"], "pi");
     let plan = String::from_utf8(rig.cli(&["run", "--dry-run", "x"]).stdout).unwrap();
     let last = plan
         .lines()
@@ -826,7 +964,10 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     assert_eq!(first["error"]["kind"], "transport_error", "{passed}");
     let said = first["error"]["message"].as_str().unwrap_or_default();
     assert!(said.contains("ollama/qwen-9-coder is down"), "{passed}");
+    let refresh = json!({"local_health":true,"refresh":true});
+    assert_eq!(listed(&mut c, refresh.clone())[4]["health"]["up"], false);
     stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(listed(&mut c, refresh)[4]["health"]["up"], true);
     // The same model at another address has not worked there yet.
     let moved = catalog
         .to_string()

@@ -30,7 +30,54 @@ pub(crate) fn normalize(id: &str) -> String {
     {
         parts.pop();
     }
-    parts.join("-")
+    let name = parts.join("-");
+    // Kiro uses a dotted Claude version where agy uses a dash. Do not
+    // collapse unrelated catalogs, custom model names or arbitrary suffixes.
+    if name.contains('.') && claude_series(&name).is_some() {
+        name.replace('.', "-")
+    } else {
+        name
+    }
+}
+
+fn claude_series(id: &str) -> Option<&str> {
+    let (series, version) = id.strip_prefix("claude-")?.split_once('-')?;
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let plain = version.split_once(['.', '-']).map_or_else(
+        || numeric(version),
+        |(major, minor)| numeric(major) && numeric(minor),
+    );
+    (plain && !series.is_empty() && series.bytes().all(|b| b.is_ascii_alphabetic()))
+        .then_some(series)
+}
+
+/// Match served slugs to catalog choices without pooling different Pi
+/// namespaces, family aliases, custom suffixes or distinct numeric versions.
+pub(crate) fn outcome_key(id: &str) -> String {
+    if !id.contains(['/', '[']) {
+        if id.starts_with("claude-") {
+            let name = normalize(id);
+            if claude_series(&name).is_some() {
+                return name;
+            }
+        } else if id.starts_with("gemini-")
+            && let Some((name, effort)) = id.rsplit_once('-')
+            && EFFORTS.contains(&effort)
+        {
+            return name.to_owned();
+        }
+    }
+    id.to_owned()
+}
+
+/// A selector like `auto` is not an underlying model reported by a CLI.
+pub(crate) fn identity(run: &crate::types::RunRecord) -> Option<String> {
+    let name = normalize(run.served_model.as_deref().or(run.model.as_deref())?);
+    (!matches!(name.as_str(), "" | "auto" | "default" | "unknown")).then_some(name)
+}
+
+pub(crate) fn same_family(a: &str, b: &str) -> bool {
+    claude_series(a).is_some_and(|s| claude_series(b) == Some(s))
 }
 
 pub fn check(requested: &str, served: &str) -> Served {
@@ -67,6 +114,11 @@ mod tests {
     fn effort_suffix_prefix_and_date_do_not_make_another_model() {
         for (asked, got) in [
             ("claude-sonnet-5-5", "claude-sonnet-5-5-low"),
+            ("claude-sonnet-5.5", "claude-sonnet-5-5-medium"),
+            (
+                "anthropic/claude-sonnet-5.5-20261101",
+                "claude-sonnet-5-5-high",
+            ),
             ("gemini-4-neon", "gemini-4-neon-xhigh"),
             ("opus", "claude-opus-5-5-20261101"),
             ("gpt-9-sol", "openai/gpt-9-sol"),
@@ -87,6 +139,28 @@ mod tests {
             Served::OtherVendor
         );
         assert_eq!(check("gpt-9-sol", "openai/gpt-9-luna"), Served::Instead);
+        assert_eq!(
+            check("claude-sonnet-5", "claude-sonnet-5.5"),
+            Served::Instead
+        );
+        assert_eq!(
+            check("claude-sonnet-5.5", "claude-sonnet-5.4"),
+            Served::Instead
+        );
+        assert_ne!(normalize("custom-1.2"), normalize("custom-1-2"));
+        assert_eq!(outcome_key("gemini-9-neon-medium"), "gemini-9-neon");
+        for id in [
+            "custom-high",
+            "vllm/claude-sonnet-5.5",
+            "claude-sonnet-5.5-custom",
+            "claude-sonnet-5.5[1m]",
+        ] {
+            assert_eq!(outcome_key(id), id);
+        }
+        assert_ne!(
+            normalize("claude-sonnet-1.2-test"),
+            normalize("claude-sonnet-1-2-test")
+        );
         assert_eq!(check("grok-4", "xai/grok-4-fast"), Served::Same);
         assert!(note("a", "b", Served::OtherVendor).contains("not a result of a"));
     }

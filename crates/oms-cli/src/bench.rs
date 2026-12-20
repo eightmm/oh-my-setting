@@ -122,10 +122,11 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
                 path.display()
             )),
             // A file here says nothing about which run elsewhere wrote it.
-            _ => bench::meta(path, &metric, &picks)
+            _ => bench::meta(path, &mut record, &picks)
                 .map(|(found, value)| (found, value.filter(|_| args.from.is_none()))),
         }
     });
+    let invalid_meta = matches!(meta, Some(Err(_)));
     let (value, exit, note) = match meta {
         Some(Err(why)) => (None, 1, Some(why)),
         Some(Ok((found, Some(value)))) => {
@@ -140,6 +141,14 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
     };
     record.conditions.extend(set);
     notes.extend(bench::disagreements(&record));
+    record.failure = value.is_none().then(|| {
+        match (record.exit, invalid_meta) {
+            (0, true) => "invalid report",
+            (0, false) => "missing metric",
+            _ => "command failed",
+        }
+        .to_owned()
+    });
     (record.value, record.exit) = (value, exit);
     // The same run read again is no repeat of it.
     let mut earlier = bench::load(&store, &key);
@@ -234,6 +243,10 @@ async fn here(
         name: name.into(),
         metric: metric.into(),
         value: None,
+        failure: None,
+        experiment_id: None,
+        parent_experiment: None,
+        artifact_id: None,
         lower: args.lower,
         command: scrub::redact(scrub::head(&line, 500)).into_owned(),
         machine: "local".into(),
@@ -346,6 +359,10 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         name: name.into(),
         metric: metric.into(),
         value: None,
+        failure: None,
+        experiment_id: None,
+        parent_experiment: None,
+        artifact_id: None,
         lower,
         command: scrub::redact(scrub::head(&r.command, 500)).into_owned(),
         machine: r.machine.clone(),

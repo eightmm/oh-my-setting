@@ -3,9 +3,41 @@
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { delimiter, join } from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as format from "./format.ts";
 import { inTmux, tmux } from "./pane.ts";
 import type { Run } from "./protocol.ts";
+
+export interface Deferred {
+	session: string;
+	leaf: string | null;
+	message: Parameters<ExtensionAPI["sendMessage"]>[0];
+}
+
+/** Pi's nextTurn queue follows tree navigation. Hand a result to it only when
+ * the prompt starts on the owning branch, before Pi consumes that queue. */
+export function nextPrompt(pi: ExtensionAPI, pending: Deferred[]) {
+	pi.on("session_shutdown", ({ reason }) => {
+		if (reason !== "reload") pending.length = 0;
+	});
+	pi.on("before_agent_start", (event, ctx) => {
+		if (!pending.length || event.messageType !== "user") return;
+		const session = ctx.sessionManager.getSessionId();
+		const path = new Set(ctx.sessionManager.getBranch().map((e) => e.id));
+		for (const { session: owner, leaf, message } of pending.splice(0)) {
+			if (owner === session && (!leaf || path.has(leaf))) pi.sendMessage(message, { deliverAs: "nextTurn" });
+			else ctx.ui.notify("A deferred result belongs to another branch. It remains available in OMS.", "info");
+		}
+	});
+	return (ctx: ExtensionContext | undefined, message: Deferred["message"]) => {
+		if (!ctx) return;
+		pending.push({ session: ctx.sessionManager.getSessionId(), leaf: ctx.sessionManager.getLeafId?.() ?? null, message });
+		if (pending.length > 50) {
+			pending.shift();
+			ctx.ui.notify("The oldest deferred result is now available only in OMS.", "warning");
+		}
+	};
+}
 
 /** As `[notify]` in the config says. */
 export interface NotifySettings {

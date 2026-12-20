@@ -4,6 +4,7 @@
 // brief and the `/oms handoff` command takes it when the agent has settled.
 import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { SessionGuard } from "./consent.ts";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import type { Told } from "./jobs.ts";
@@ -21,9 +22,9 @@ const LABELS: Partial<Record<(typeof PARTS)[number], string>> = { remaining: "As
 
 export interface HandoffHost {
 	core: Pick<Core, "call" | "policy">;
-	live: Map<string, Run>;
+	sessionGuard: SessionGuard;
+	onBranch(session: string): Run[];
 	background: Map<string, Told>;
-	owner(run: Run): string | null;
 	/** Makes the results of a run arrive in another session. */
 	give(run: string, session: string): void;
 	/** Keeps news of the agents back until `release`, which may come twice. */
@@ -38,7 +39,8 @@ interface Handed {
 	runs: string[];
 	/** The session it came from. */
 	from: string;
-	release?: () => void;
+	expected?: string;
+	finish?: () => Promise<void>;
 }
 const HANDED = Symbol.for("oms-v2.handed");
 const shelf = globalThis as { [HANDED]?: Handed };
@@ -80,8 +82,9 @@ function pick({ model: current, modelRegistry }: ExtensionContext, wanted: strin
 }
 
 export function handoff(pi: ExtensionAPI, host: HandoffHost) {
-	const { core, live, background } = host;
-	let pending: { brief: string; model: Model } | undefined;
+	const { core, background } = host;
+	let pending: { brief: string; model: Model; here: string; leaf: string | null } | undefined;
+	let receive: ((prompt?: string, model?: Model) => Promise<void>) | undefined;
 	let landing = false;
 	/** The turn has ended, so the command may take the brief. */
 	let settledOnce = false;
@@ -123,14 +126,18 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			model: Type.Optional(Type.String({ description: "provider/id or a unique part" })),
 			fresh: Type.Optional(Type.Boolean()),
 		}),
-		async execute(_id, params, _signal, _onUpdate, ctx) {
+		async execute(_id, params, signal, _onUpdate, ctx) {
 			if (ctx.mode !== "tui" && ctx.mode !== "rpc") {
 				throw new Error(`A handoff needs a running Pi session; this one ends after its answer (${ctx.mode} mode).`);
 			}
 			const long = PARTS.filter((part) => (params[part]?.length ?? 0) > PART);
 			if (long.length) throw new Error(`Too long: ${long.join(", ")}. Keep each part below ${PART} characters.`);
+			const here = ctx.sessionManager.getSessionId();
+			const leaf = ctx.sessionManager.getLeafId?.() ?? null;
+			const current = host.sessionGuard(here, signal);
 			const wanted = params.model?.trim();
 			const model = wanted ? pick(ctx, wanted, await core.policy()) : ctx.model;
+			current();
 			if (!model) throw new Error("No model is selected.");
 			if (params.fresh === false) {
 				if (!wanted) throw new Error("Name a model, or leave out fresh=false for a new session.");
@@ -152,7 +159,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			].join("\n\n");
 			// From here on results wait for the new session; the old one would lose them.
 			host.hold();
-			pending = { brief, model };
+			pending = { brief, model, here, leaf };
 			settledOnce = spoke = false;
 			return {
 				content: [{ type: "text", text: `The new session with ${name(model)} starts when this turn ends. Stop here.` }],
@@ -166,6 +173,12 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 	// Pi starts queued steering and follow-ups in this session after the tool ended the turn.
 	pi.on("message_start", ({ message }) => {
 		if (pending && message.role === "user") spoke = true;
+	});
+
+	// Pi input hooks may consume or rewrite sendUserMessage. Only the actual
+	// prompt, after those hooks and before goal handling, can take ownership.
+	pi.on("before_agent_start", async (event, ctx) => {
+		if (receive) await receive(event.messageType === "user" && !event.images?.length ? event.prompt : undefined, ctx.model);
 	});
 
 	pi.on("agent_start", () => {
@@ -200,14 +213,19 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 		async go(ctx: ExtensionCommandContext): Promise<void> {
 			if (!pending) return ctx.ui.notify("Ask for it in your own words, such as: continue this in a new session.", "info");
 			if (!settledOnce) return ctx.ui.notify("The handoff starts when this turn has ended.", "info");
-			const { brief, model } = pending;
+			const { brief, model, here, leaf } = pending;
 			pending = undefined;
+			const current = host.sessionGuard(here);
 			try {
+				current();
 				// Read when the command actually switches, after the old turn settles.
 				const known = await facts(ctx);
-				const here = ctx.sessionManager.getSessionId();
+				current();
+				if (leaf && !ctx.sessionManager.getBranch().some((entry) => entry.id === leaf)) {
+					return ctx.ui.notify("The branch changed; the handoff was stopped.", "warning");
+				}
 				const file = ctx.sessionManager.getSessionFile();
-				const runs = [...live.values()].filter((r) => background.has(r.id) && host.owner(r) === here);
+				const runs = host.onBranch(here).filter((r) => background.has(r.id));
 				const working = runs.filter((r) => background.get(r.id) !== "advice");
 				// Only words of OMS and of the main model: a worker's text must not pass for the user's.
 				const rows = working.map((r) => `- ${r.id} ${r.action} ${format.who(r)}${r.action === "job" ? "" : `: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`}`);
@@ -226,12 +244,14 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 					// An error that leaves this callback would end Pi.
 					withSession: async (next) => {
 						try {
-							if (!next.model || name(next.model) !== name(model)) {
+							const matched = !!next.model && name(next.model) === name(model);
+							if (!matched) {
 								next.ui.setEditorText(message);
 								return next.ui.notify(`Pi could not switch to ${name(model)}, so nothing was sent. The brief is in the editor.`, "error");
 							}
 							const back = file ? "The earlier session is kept; /resume goes back to it." : "The earlier session was not saved.";
 							next.ui.notify(`New session with ${name(model)}. ${back}`, "info");
+							handed.expected = message;
 							await next.sendUserMessage(message);
 						} catch (error) {
 							try {
@@ -240,7 +260,8 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 								// This session was replaced too.
 							}
 						} finally {
-							handed.release?.();
+							// The destination may already have been replaced too.
+							await handed.finish?.().catch(() => {});
 						}
 					},
 				});
@@ -251,15 +272,37 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			}
 		},
 
-		/** In the new session, before anything is sent: its model and the agents it takes over. Returns the session it came from. */
-		async arrive(ctx: ExtensionContext): Promise<string | undefined> {
+		/** Pi confirms the actual destination model in withSession, after session_start. */
+		async arrive(ctx: ExtensionContext, loadGoal: (from?: string) => Promise<void>): Promise<boolean> {
 			const handed = shelf[HANDED];
 			delete shelf[HANDED];
-			if (!handed) return undefined;
+			if (!handed) return false;
 			const here = ctx.sessionManager.getSessionId();
-			for (const run of handed.runs) host.give(run, here);
-			handed.release = host.release;
-			landing = true;
+			const current = host.sessionGuard(here);
+			receive = async (prompt, model) => {
+				receive = undefined;
+				current();
+				const matched = prompt !== undefined && prompt === handed.expected && model && name(model) === name(handed.model);
+				// A rewritten prompt can run for an entire turn. Its work is not
+				// ours to hold notices behind, even while the goal is loading.
+				if (!matched) host.release();
+				await loadGoal(matched ? handed.from : undefined);
+				current();
+				if (!matched) {
+					if (handed.expected) ctx.ui.notify("The brief did not arrive unchanged on the chosen model. The earlier session keeps its goal and agents.", "warning");
+					return;
+				}
+				for (const run of handed.runs) host.give(run, here);
+				landing = true;
+			};
+			handed.finish = async () => {
+				try {
+					// No prompt at all: initialise the destination as an ordinary session.
+					await receive?.();
+				} finally {
+					host.release();
+				}
+			};
 			const model = ctx.modelRegistry.find(handed.model.provider, handed.model.id);
 			try {
 				// A new session starts with the default model, whatever the last one used.
@@ -268,7 +311,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
 			}
-			return handed.from;
+			return true;
 		},
 	};
 }

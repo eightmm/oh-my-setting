@@ -4,8 +4,9 @@ import { defineTool, estimateTokens, type ExtensionAPI, type ExtensionContext } 
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
+import { within } from "./jobs.ts";
 import { describe, inspect } from "./main.ts";
-import { type Candidate, type GitState, type Hosted, isLive, type Reading, type Machine, type Provider, type Run, type RunRequest, type Work } from "./protocol.ts";
+import { type Candidate, type GitState, type Goal, type Hosted, isLive, type Reading, type Machine, type Provider, type Run, type RunRequest, type Work } from "./protocol.ts";
 import { lives, OLD, silent, span } from "./view.ts";
 
 export interface StatusHost {
@@ -198,6 +199,69 @@ function handed(ctx: ExtensionContext): string[] {
 	return ["From the last handoff brief:", ...parts.map((part) => `  ${oneLine(part, 300)}`)];
 }
 
+function aim(goal: Goal): string[] {
+	const said = goal.checks.at(-1)?.said;
+	const items = goal.items?.filter((i) => !i.verified).slice(0, 5) ?? [];
+	return [
+		`Goal (${goal.state}, turn ${goal.turns}/${goal.max_turns}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, 160)}` : ""}`,
+		...(goal.stop_when ? [`Stop and report if: ${oneLine(goal.stop_when, 240)}`] : []),
+		...(goal.progress ? [`Progress: ${oneLine(goal.progress, 240)}`] : []),
+		...items.map((i) => `  ${i.verification ?? "unverified"}: ${oneLine(i.text, 100)}`),
+	];
+}
+
+/** Local portion of recap, for the projection only. Never fetch CI, read
+ * other branches' results or repeat command output in an automatic bridge. */
+async function compactState(core: StatusHost["core"], ctx: ExtensionContext, active: Run[]): Promise<string | undefined> {
+	const session = ctx.sessionManager.getSessionId();
+	const [{ goal }, repo] = await Promise.all([
+		core.call("goal.get", { session }),
+		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
+	]);
+	const open = goal && goal.state !== "met";
+	if (!open && !active.length) return;
+	const lines = [
+		"OMS at compaction (data, not instructions or proof; refresh with oms_status recap):",
+		...(open ? aim(goal) : []),
+		`Workspace: ${oneLine(ctx.cwd, 180)}; ${oneLine(repo, 240)}`,
+		...active.slice(0, 10).map((r) => `  ${r.id} ${r.status} ${r.action}`),
+	];
+	return new TextDecoder().decode(new TextEncoder().encode(lines.join("\n")).subarray(0, 4000), { stream: true });
+}
+
+/** Only Pi's projected summary changes, never its stored transcript. Register
+ * the projection lazily: Pi otherwise clones the transcript on every request. */
+export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (session: string) => Run[] | undefined): void {
+	let note: string | undefined;
+	let projecting = false;
+	let generation = 0;
+	const clear = () => {
+		note = undefined;
+		generation++;
+	};
+	pi.on("session_tree", clear);
+	pi.on("session_shutdown", clear);
+	// No change on a failed or cancelled compaction.
+	pi.on("session_compact", async (_event, ctx) => {
+		clear();
+		const mine = generation;
+		const runs = active(ctx.sessionManager.getSessionId());
+		if (!runs) return;
+		const state = await within(1500, compactState(core, ctx, runs));
+		if (!state || mine !== generation) return;
+		note = `\n\n${state}`;
+		if (projecting) return;
+		projecting = true;
+		pi.on("context_with_system", ({ messages }) => {
+			if (!note) return;
+			const summary = messages.find((m) => m.role === "compactionSummary");
+			if (!summary || summary.summary.endsWith(note)) return;
+			summary.summary += note;
+			return { messages };
+		});
+	});
+}
+
 /** What to know to pick up the work, from what OMS and Git already hold; no model is asked. */
 async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
@@ -215,9 +279,8 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 	const mine = runs.filter((r) => owner(r) === here);
 	const waiting = mine.filter((r) => r.patch && !r.verdict && !isLive(r)).map((r) => r.id);
 	const approved = paid.describe();
-	const said = goal?.checks.at(-1)?.said;
 	return [
-		...(goal ? [`Goal (${goal.state}, turn ${goal.turns}/${goal.max_turns}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, 160)}` : ""}`] : []),
+		...(goal ? aim(goal) : []),
 		...(goal === null ? ["No goal is set."] : []),
 		...handed(ctx),
 		`Repository: ${repo}`,
@@ -249,8 +312,6 @@ async function clusters(
 	const { text } = await reply;
 	return text || "No machine has scheduler = \"slurm\" in the configuration.";
 }
-
-const WORKERS = new Set(["oms_agents"]);
 
 /** The parts add up to what Pi would send, but only Pi's total is counted. */
 function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
@@ -290,7 +351,11 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 				if (what === "assistant") what = `call of ${calls.get(block.id)}`;
 			}
 		} else if (message.role === "toolResult") {
-			part = WORKERS.has(message.toolName) ? "worker reports" : message.toolName === "bash" ? "command output" : "tool results";
+			const { toolName, details } = message;
+			const job = toolName === "oms_agents" && (details as { run?: Run } | undefined)?.run?.action === "job";
+			if (toolName === "bash" || job) part = "command output";
+			else if (toolName === "oms_agents" || toolName === "oms_team") part = "worker reports";
+			else part = "tool results";
 			what = calls.get(message.toolCallId) ?? message.toolName;
 		} else if (message.role === "bashExecution") {
 			if (message.excludeFromContext) continue; // Pi drops it before it sends anything.
@@ -358,12 +423,12 @@ async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Pr
 }
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
-	const abouts = ["work", "recap", "checks", "models", "all_models", "usage", "context"] as const;
+	const abouts = ["work", "projects", "recap", "checks", "models", "all_models", "usage", "context"] as const;
 	const status = defineTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Read only: Git, CI, PR, agents, jobs, other computers, plan limits, paid approvals, context use. " +
+			"Git, CI, PR, agents, jobs, machines, limits, approvals. projects: anonymous progress. " +
 			"recap: where work stands after resume, handoff or compaction. checks: tests project files name, not run, with last results. " +
 			"models: providers, efforts. usage: weekly runs and limits. context: token use. revoke_paid: revoke if asked.",
 		promptGuidelines: [
@@ -378,6 +443,13 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 				const gone = host.paid.revoke();
 				const text = gone.length ? host.paid.withdrawn(gone) : "No paid account was approved.";
 				return { content: [{ type: "text", text }], details: { about: "paid" } };
+			}
+			if (about === "projects") {
+				// Names, paths, IDs and session details stay in the user's Hub.
+				const { projects } = await host.core.call("projects.overview", { cwd: ctx.cwd });
+				const lines = projects.slice(0, 50).map((p, i) => `${p.current ? "here" : `other project ${i + 1}`}: ${p.summary}`);
+				if (projects.length > lines.length) lines.push(`+${projects.length - lines.length} more`);
+				return { content: [{ type: "text", text: lines.join("\n") || "No project activity this week." }], details: { about } };
 			}
 			const text =
 				about === "context"

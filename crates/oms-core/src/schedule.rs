@@ -12,8 +12,8 @@ use crate::{
     process,
     runs::{Manager, Notice, lock},
     scrub,
-    store::{Store, private_dir, write_atomic},
-    types::{Action, Failure, FailureKind, ProcessId, Result, RunRecord, RunRequest, RunStatus},
+    store::{Store, write_atomic},
+    types::{Action, Failure, FailureKind, Result, RunRecord, RunRequest, RunStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -826,7 +826,8 @@ fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
     let now = seen.now;
     match &s.when {
         When::AfterRun { run } => match (seen.run)(run) {
-            Some(g) if g.live => None,
+            // A dead owner cannot tell us that its worker has stopped.
+            Some(g) if g.live || g.orphan => None,
             Some(_) => Some(now),
             None => {
                 s.end(
@@ -895,12 +896,9 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
             continue;
         }
         let Some(due) = due(s, seen) else { continue };
-        let live = |f: &&Fire| match (f.outcome, &f.run) {
-            (Outcome::Starting, _) => true,
-            (Outcome::Started, Some(run)) => (seen.run)(run).is_some_and(|g| g.live),
-            _ => false,
-        };
-        let busy = s.history.iter().rev().find(live);
+        // settle already read each started run. Its fire remains open until
+        // recovery resolves an orphan, even if the owner is no longer live.
+        let busy = s.history.iter().rev().find(|f| f.open());
         if let Some(busy) = busy {
             let note = Some(format!(
                 "{} still went on",
@@ -1015,16 +1013,19 @@ async fn checks(store: &Store, cwd: &str, commit: &str) -> Option<CheckState> {
     let mut here = github::here(Path::new(cwd)).await.ok()??;
     here.commit = commit.into();
     let reading = github::status(store, &here, false).await.ok()?;
-    Some(reading.value?.checks.state)
+    // A lookup error can carry the previous value for display, not for action.
+    let hosted = reading.value?;
+    (reading.error.is_none() && hosted.commit == commit && hosted.pushed_at.is_some())
+        .then_some(hosted.checks.state)
 }
 
-/// One look: fires what is due, records how earlier fires went. `agents`: whether
-/// this process starts agent work, which only `tick` does. Returns the runs it started.
-pub async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<Vec<String>> {
+/// A tick starts agents and returns their IDs. A session instead reports whether
+/// a detached tick is needed, using the same observations under the book lock.
+async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<String>, bool)> {
     let store = manager.store.clone();
     let all = load(&store)?;
     if all.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     let mut read = HashMap::new();
     for s in all {
@@ -1036,7 +1037,7 @@ pub async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<Vec<String>> {
     }
     let now = crate::now();
     let kept = store.clone();
-    let starts = blocking(move || {
+    let (starts, ready) = blocking(move || {
         let run = |id: &str| going(&kept, id);
         let seen = Seen {
             now,
@@ -1045,7 +1046,10 @@ pub async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<Vec<String>> {
             checks: &read,
             offset: &local_offset,
         };
-        change(&kept, |all| Ok(claim(all, &seen)))
+        change(&kept, |all| {
+            let starts = claim(all, &seen);
+            Ok((starts, !agents && agent_due(all, &seen)))
+        })
     })
     .await?;
     let mut ids = Vec::new();
@@ -1057,7 +1061,7 @@ pub async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<Vec<String>> {
         let store = store.clone();
         blocking(move || started(&store, &start.id, start.due, outcome)).await?;
     }
-    Ok(ids)
+    Ok((ids, ready))
 }
 
 /// The detached look: starts the agent work that is due, and stays while that runs
@@ -1070,7 +1074,7 @@ pub async fn tick(manager: Arc<Manager>) -> Result<()> {
     };
     let mut own: Vec<String> = Vec::new();
     loop {
-        own.extend(pass(&manager, true).await?);
+        own.extend(pass(&manager, true).await?.0);
         own.retain(|id| manager.get(id).is_ok_and(|r| r.status.is_live()));
         if own.is_empty() {
             break;
@@ -1094,12 +1098,9 @@ pub async fn tick(manager: Arc<Manager>) -> Result<()> {
 }
 
 /// Whether agent work is due that this process should hand to a tick.
-fn agent_due(all: &[Schedule], now: i64) -> bool {
-    all.iter().any(|s| {
-        s.state == State::Active
-            && s.agent()
-            && (s.when.event() || s.next_due.is_some_and(|d| d <= now))
-    })
+fn agent_due(all: &mut [Schedule], seen: &Seen) -> bool {
+    all.iter_mut()
+        .any(|s| s.state == State::Active && s.agent() && due(s, seen).is_some())
 }
 
 /// Starts `oms-v2 schedule tick` apart from this process, where no timer does:
@@ -1124,108 +1125,68 @@ fn hand_over() {
 /// Where this core's client works, which its `schedule.*` calls say.
 #[derive(Default)]
 pub struct Client {
-    place: Mutex<Option<(String, String)>>,
-    /// Fires this core has told of, until the place changes.
-    told: Mutex<HashSet<(String, i64)>>,
+    inbox: Mutex<Inbox>,
     wake: Notify,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Open {
-    owner: ProcessId,
-    session: String,
+#[derive(Default)]
+struct Inbox {
+    place: Option<(String, String)>,
+    told: HashSet<(String, i64)>,
 }
 
 impl Client {
-    /// The session in this directory is the one this core serves now; other cores
-    /// see it as open while this process lives.
-    pub fn arrive(&self, store: &Store, session: &str, cwd: &str) {
+    /// Knowing a schedule ID from the Hub is not a delivery receipt.
+    pub(crate) fn check_receipt(&self, change: &Change) -> Result<()> {
+        if change.op == Op::Delivered
+            && let Some(due) = change.due
+            && !lock(&self.inbox).told.contains(&(change.id.clone(), due))
+        {
+            return Err(Failure::invalid(
+                "this core did not deliver that fire to this session",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Only this session in this directory can consume its pending notices.
+    pub fn arrive(&self, session: &str, cwd: &str) {
         let cwd =
             fs::canonicalize(cwd).map_or_else(|_| cwd.to_string(), |p| p.display().to_string());
+        let mut inbox = lock(&self.inbox);
         let place = Some((session.to_string(), cwd));
-        // Asked by a session, the look comes now.
-        if *lock(&self.place) == place {
-            self.wake.notify_one();
-            return;
-        }
-        *lock(&self.place) = place;
-        lock(&self.told).clear();
-        if let Some(owner) = process::identify(std::process::id() as i32) {
-            let dir = store.schedules().join("open");
-            let open = Open {
-                owner,
-                session: session.into(),
-            };
-            if private_dir(&dir).is_ok()
-                && let Ok(bytes) = serde_json::to_vec(&open)
-            {
-                let _ = write_atomic(&dir.join(format!("{}.json", std::process::id())), &bytes);
-            }
+        if inbox.place != place {
+            inbox.place = place;
+            inbox.told.clear();
         }
         self.wake.notify_one();
     }
-}
-
-/// The sessions some live core serves now.
-fn open_sessions(store: &Store) -> HashSet<String> {
-    let dir = store.schedules().join("open");
-    let mut open = HashSet::new();
-    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let found = fs::read(entry.path())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Open>(&b).ok());
-        match found {
-            Some(o) if process::is_alive(&o.owner) => drop(open.insert(o.session)),
-            _ => drop(fs::remove_file(entry.path())),
-        }
-    }
-    open
-}
-
-/// The fires to tell a session: its own, and those of sessions in its directory
-/// that no core serves any more, which say so (`earlier`).
-fn fired<'a>(
-    all: &'a [Schedule],
-    session: &str,
-    cwd: &str,
-    open: &HashSet<String>,
-) -> Vec<(&'a Schedule, &'a Fire, bool)> {
-    let mut out = Vec::new();
-    for s in all {
-        let mine = s.session.as_deref() == Some(session);
-        let left = !mine && s.cwd == cwd && s.session.as_ref().is_none_or(|x| !open.contains(x));
-        if !mine && !left {
-            continue;
-        }
-        for due in &s.pending {
-            if let Some(f) = s.history.iter().rev().find(|f| f.due == *due) {
-                out.push((s, f, !mine));
-            }
-        }
-    }
-    out
-}
-
-/// Takes a fire off what its session has not been told, if it still is: true for
-/// the one who took it.
-fn take(store: &Store, id: &str, due: i64) -> Result<bool> {
-    change(store, |all| {
-        let Some(s) = all.iter_mut().find(|s| s.id == id) else {
-            return Ok(false);
-        };
-        let had = s.pending.contains(&due);
-        s.pending.retain(|d| *d != due);
-        Ok(had)
-    })
 }
 
 /// The core's own look while it serves: reminders and outcomes for its session,
 /// agent work for a tick. It ends with the core.
 pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<Notice>) {
     let store = manager.store.clone();
+    let mut place = None;
+    let mut delivery = None;
     loop {
-        let _ = pass(&manager, false).await;
-        let all = load(&store).unwrap_or_default();
+        let ready = matches!(pass(&manager, false).await, Ok((_, true)));
+        let here = lock(&client.inbox).place.clone();
+        if place != here {
+            delivery = None;
+            place = here;
+        }
+        // One reader of a session's inbox, even across cores. Acquire before
+        // reading pending: the previous owner may just have acknowledged it.
+        if delivery.is_none()
+            && let Some((session, cwd)) = &place
+        {
+            let key = crate::cache::name("schedule", &[session, cwd]);
+            delivery = store.claim_request(&key).ok();
+        }
+        let book = load(&store);
+        let readable = book.is_ok();
+        let all = book.unwrap_or_default();
         let now = crate::now();
         // Arms the timer again after a logout, a stop by hand, or a tick that stopped
         // it as work came; where it cannot, hands what is due to a tick.
@@ -1237,33 +1198,45 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
                 .ok()
                 .flatten()
                 .is_some()
-            && agent_due(&all, now)
+            && ready
         {
             hand_over();
         }
-        let place = lock(&client.place).clone();
-        if let Some((session, cwd)) = place {
-            let open = open_sessions(&store);
-            for (schedule, fire, earlier) in fired(&all, &session, &cwd, &open) {
-                if !lock(&client.told).insert((schedule.id.clone(), fire.due)) {
+        if readable
+            && delivery.is_some()
+            && let Some((session, cwd)) = &place
+        {
+            let mut pending = HashSet::new();
+            for s in &all {
+                if s.session.as_ref() != Some(session) || s.cwd != *cwd {
                     continue;
                 }
-                // Another core in this directory may tell it too: whoever takes it first.
-                let (kept, id, due) = (store.clone(), schedule.id.clone(), fire.due);
-                if earlier
-                    && !blocking(move || take(&kept, &id, due))
-                        .await
-                        .unwrap_or(false)
-                {
-                    continue;
+                for &due in &s.pending {
+                    let Some(fire) = s.history.iter().rev().find(|f| f.due == due) else {
+                        continue;
+                    };
+                    {
+                        let mut inbox = lock(&client.inbox);
+                        if inbox.place != place {
+                            break;
+                        }
+                        let key = (s.id.clone(), due);
+                        pending.insert(key.clone());
+                        if !inbox.told.insert(key) {
+                            continue;
+                        }
+                    }
+                    let notice = Notice::Fired {
+                        schedule: Box::new(s.clone()),
+                        fire: fire.clone(),
+                        earlier: false, // Kept on the wire for older clients.
+                    };
+                    if tx.send(notice).await.is_err() {
+                        return;
+                    }
                 }
-                let notice = Notice::Fired {
-                    schedule: Box::new(schedule.clone()),
-                    fire: fire.clone(),
-                    earlier,
-                };
-                let _ = tx.send(notice).await;
             }
+            lock(&client.inbox).told.retain(|k| pending.contains(k));
         }
         let wait = Duration::from_secs(next_look(&all, now, false));
         tokio::select! {
@@ -1516,6 +1489,62 @@ mod tests {
     }
 
     #[test]
+    fn two_cores_then_a_restart_never_replay_a_claimed_due_time() {
+        let root = std::env::temp_dir().join(format!("oms-v2-claim-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let now = utc("2026-07-01T12:00Z");
+        let work = schedule(
+            Add {
+                cwd: root.display().to_string(),
+                every_minutes: Some(10),
+                task: Some("check CI".into()),
+                ..Add::default()
+            },
+            now,
+        );
+        add(&Store::open(&root).unwrap(), work, true).unwrap();
+        let due = now + 600;
+        let tick = |at| {
+            change(&Store::open(&root).unwrap(), |all| {
+                Ok(look(all, at, &nobody))
+            })
+            .unwrap()
+        };
+        let gate = std::sync::Barrier::new(2);
+        let race = || {
+            gate.wait();
+            tick(due)
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(race);
+            assert_eq!(race().len() + other.join().unwrap().len(), 1);
+        });
+        // The winner died between saving its claim and attaching a run.
+        assert!(tick(due + 1).is_empty());
+        assert!(tick(due + 600).is_empty());
+        assert!(tick(due + LOST + 1).is_empty());
+        let next = tick(due + 1200);
+        assert_eq!((next.len(), next[0].due), (1, due + 1200));
+        let book = load(&Store::open(&root).unwrap()).unwrap();
+        let history: Vec<_> = book[0].history.iter().map(|f| f.outcome).collect();
+        assert_eq!(
+            history,
+            [Outcome::Lost, Outcome::Skipped, Outcome::Starting]
+        );
+        assert!(book[0].pending.contains(&due));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn recovering(_: &str) -> Option<Going> {
+        Some(Going {
+            status: RunStatus::Interrupted,
+            live: false,
+            why: None,
+            orphan: true,
+        })
+    }
+
+    #[test]
     fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
         let now = utc("2026-07-01T12:00Z");
         let add = Add {
@@ -1568,6 +1597,13 @@ mod tests {
             (all[0].history.len(), skips.outcome, skips.count),
             (2, Outcome::Skipped, 58)
         );
+        // Losing the owner is not permission to overlap its unfinished run.
+        let mut pending = all.clone();
+        assert!(
+            look(&mut pending, now + 60 * 600, &recovering).is_empty(),
+            "overlap during recovery"
+        );
+        assert_eq!((pending[0].fires, pending[0].history[1].count), (1, 59));
         let ended = |_: &str| {
             Some(Going {
                 status: RunStatus::Succeeded,
@@ -1576,6 +1612,7 @@ mod tests {
                 orphan: false,
             })
         };
+        assert_eq!(look(&mut pending, now + 61 * 600, &ended).len(), 1);
         assert_eq!(look(&mut all, now + 60 * 600, &ended).len(), 1);
         let s = &all[0];
         assert_eq!(
@@ -1640,6 +1677,38 @@ mod tests {
                 orphan: false,
             })
         };
+        let event = schedule(
+            Add {
+                after_run: Some("r1".into()),
+                task: Some("check the result".into()),
+                ..Add::default()
+            },
+            now,
+        );
+        let mut events = [event];
+        let mut seen = Seen {
+            now,
+            agents: false,
+            run: &going,
+            checks: &HashMap::new(),
+            offset: &new_york,
+        };
+        assert!(
+            !agent_due(&mut events, &seen),
+            "a live run needs no detached tick"
+        );
+        // The owner is gone, but its worker may still be writing. Wait for
+        // recovery to say how it ended before either kind of follow-up.
+        seen.run = &recovering;
+        assert!(
+            !agent_due(&mut events, &seen),
+            "owner loss is not a terminal event"
+        );
+        look(&mut all, now + 90, &recovering);
+        assert_eq!((all[0].fires, all[0].state), (0, State::Active));
+        seen.run = &ended;
+        assert!(agent_due(&mut events, &seen));
+        assert_eq!(events[0].fires, 0, "only the tick can start the work");
         look(&mut all, now + 120, &ended);
         assert_eq!((all[0].fires, all[0].state), (1, State::Done));
         let key = format!(

@@ -34,6 +34,7 @@ function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, 
 		cwd: "/w",
 		session,
 		main: async () => "main m: local",
+		model: () => "openai-codex/gpt-example",
 		goal,
 		theme: { fg: (c: string, t: string) => (tint ? `\u001b[3${c.length % 8}m${t}\u001b[39m` : t), bold: (t: string) => t } as HubHost["theme"],
 		rows: () => rows,
@@ -239,37 +240,147 @@ test("limits and models are fetched once, on demand", async () => {
 	await h.press(TAB as string);
 	assert.match(h.text(), /Nothing went on in any project this week/);
 	await h.press(TAB as string);
+	assert.match(h.text(), /Kiro.*(used up|exhausted)/);
+	assert.doesNotMatch(h.text(), /#0a1b2c3d|a note|\/bin\/kiro/);
+	await h.press(ENTER as string);
+	assert.match(h.text(), /stale/);
 	assert.match(h.text(), /kiro: logged in, subscription \(kiro pro\), left monthly 96%, credits unknown, plan used up[^]*#0a1b2c3d[^]*a note/);
-	await h.press(TAB as string);
+	await h.press(ESC as string, TAB as string);
+	assert.match(h.text(), /Kiro[^]*m1/);
+	await h.press(ENTER as string);
 	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}\[low\] 272k: m1/);
+	await h.press(ESC as string);
 	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);
 	// A core that sends its view of the models: the newest, and `a` for all of them.
 	const shelf = { id: "kiro", lines: ["  m2  low  default", "  +1 older hidden"], all: ["  m2  low  default", "  m1  low"], hidden: 1 };
-	replies["providers.list"] = { providers: [provider], models: [shelf] };
+	replies["providers.list"] = { providers: [{ ...provider, models: [...provider.models, { ...provider.models[0], id: "m2" }] }], models: [shelf] };
+	await h.press("r");
+	assert.deepEqual(h.calls.filter(([m]) => m === "providers.list").at(-1)?.[1], { refresh: true, local_health: true });
+	assert.match(h.text(), /m2/);
+	assert.doesNotMatch(h.text(), /m1/);
 	await h.press("a");
-	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}m1 {2}low\n/);
 	assert.match(h.text(), /a newest only · tab next/);
-	await h.press("a");
+	await h.press(ENTER as string);
+	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}m1 {2}low\n/);
+	await h.press(ESC as string, "a", ENTER as string);
 	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}\+1 older hidden\n[^]*\+1 older hidden: pressing a lists every model; a hidden one still runs when named\./);
+	await h.press(ESC as string);
 	assert.match(h.text(), /a all models · tab next/);
+	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 2, "browsing never runs another probe");
+	h.hub.dispose();
+});
+
+test("panel refresh replaces a failed reading; duplicate shelves never re-pin older models", async () => {
+	const provider = { id: "codex", provider: "codex", program: "codex", auth: "ok", billing: "subscription", models: [{ id: "new" }, { id: "older-id" }], notes: [] };
+	const snapshot = { providers: [provider, { ...provider, id: "second" }], models: [{ id: "codex", lines: ["  new"], all: ["  new", "  older-id"], hidden: 1 }] };
+	const replies: Record<string, unknown> = { "projects.overview": { projects: [] }, "providers.list": snapshot };
+	const h = open([], replies, true);
+	await h.press(TAB as string, TAB as string, TAB as string);
+	assert.doesNotMatch(h.text(), /older-id/);
+	await h.press("a");
+	assert.match(h.text(), /older-id/);
+	for (const w of [25, 34, 48, 68]) assert.ok(h.hub.render(w).every((line) => visibleWidth(line) <= w));
+	replies["providers.list"] = new Error("refresh unavailable");
+	await h.press("r");
+	assert.match(h.text(), /refresh unavailable/);
+	assert.doesNotMatch(h.text(), /older-id/);
+	replies["providers.list"] = { providers: [] };
+	await h.press("r", ENTER as string);
+	assert.match(h.text(), /No connected/);
+	assert.doesNotMatch(h.text(), /refresh unavailable/);
+	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 3);
+	h.hub.dispose();
+});
+
+test("the Hub merges model names, not logins, prices, limits or local health", async () => {
+	const now = Math.floor(Date.now() / 1000);
+	const model = { id: "gpt-example", efforts: ["low", "high"], context_window: 128000 };
+	const week = { id: "weekly", group: null, used_percent: 20, resets_at: now + 7200 };
+	const quota = { windows: [week], overage: "disabled", observed_at: now };
+	const own = { id: "codex", provider: "codex", program: "codex", auth: "ok", plan: "pro", billing: "subscription", state: "available", quota, models: [model], notes: [] };
+	const school = { ...own, id: "second", plan: "edu", state: "exhausted", quota: { ...quota, windows: [week, { ...week, id: "spend_limit", resets_at: null }] }, models: [{ ...model, efforts: ["ultra"] }] };
+	const pi = { ...own, id: "pi", provider: "pi", plan: null, quota: null, models: [
+		{ ...model, id: "openai-codex/gpt-example", billing: "subscription" },
+		{ ...model, id: "vllm/small", billing: "local", health: { checked_at: now, up: true } },
+		{ ...model, id: "vllm/old", billing: "local", health: { checked_at: now - 1000, up: true } },
+		{ ...model, id: "else/gpt-example", billing: "unknown" },
+	] };
+	const offline = { ...own, id: "missing", provider: "claude", auth: "required", models: [] };
+	const agy = { ...own, id: "agy", provider: "agy", plan: null, quota: { ...quota, windows: [
+		{ ...week, group: "gemini", id: "gemini-weekly", used_percent: 99.5 },
+		{ ...week, group: "3p", id: "3p-weekly" }, { ...week, group: "3p", id: "3p-5h", used_percent: 0 },
+	] } };
+	const paid = { ...own, id: "paid", plan: null, billing: "metered", state: "metered", quota: null };
+	const providers = [own, pi, offline, agy, school, paid];
+	const h = open([], { "agent.list": { runs: [] }, "projects.overview": { projects: [] }, "providers.list": { providers } });
+	await h.press(TAB as string, TAB as string);
+	assert.match(h.text(), /개인.*Pro.*80%.*2h/);
+	assert.match(h.text(), /개인.*\n +Codex 학교.*Edu.*spend limit/);
+	assert.match(h.text(), /paid.*paid API/);
+	assert.match(h.text(), /Gemini.*<1%/);
+	assert.match(h.text(), /Claude\/GPT.*80%/);
+	assert.match(h.text(), /small.*online/);
+	assert.match(h.text(34), /학교.*admin cap/);
+	assert.match(h.text(34), /r refresh/);
+	assert.deepEqual(h.calls.find(([m]) => m === "providers.list")?.[1], { local_health: true });
+	assert.match(h.text(), /old.*not checked/);
+	assert.doesNotMatch(h.text(), /missing|login required/);
+	await h.press("a");
+	assert.match(h.text(), /login required/);
+	await h.press(TAB as string);
+	assert.equal(h.text().match(/gpt-example/g)?.length, 1);
+	assert.match(h.text(), /★ Main gpt-example.*mixed billing/);
+	assert.doesNotMatch(h.text(), /can \(|weekly|spend limit/);
+	await h.press(" ");
+	assert.doesNotMatch(h.text(), /gpt-example/);
+	await h.press(" ", DOWN as string, ENTER as string);
+	assert.match(h.text(), /codex: logged in[^]*low[^]*high[^]*128k/);
+	assert.match(h.text(), /second: logged in[^]*ultra/);
+	assert.match(h.text(), /openai-codex\/gpt-example/);
+	assert.match(h.text(), /paid: logged in, metered/);
+	assert.doesNotMatch(h.text(), /else\/gpt-example/);
+	await h.press(ESC as string, UP as string, ENTER as string);
+	assert.doesNotMatch(h.text(), /else\/gpt-example|vllm\//, "the group details cannot pull in unrelated Pi models");
+	await h.press(ESC as string);
+	for (const width of [25, 40, 80]) {
+		assert.match(h.text(width), /models/i);
+		assert.ok(h.hub.render(width).every((line) => visibleWidth(line) <= width));
+	}
+	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);
 	h.hub.dispose();
 });
 
 test("the memory tab lists the notes, marks one obsolete and deletes one only after y", async () => {
-	const note = (id: string, content: string, status = "active") => ({
-		id, scope: "project", kind: "successful_procedure", key: null, content, source: "explicit_user_instruction", status,
+	const note = (id: string, content: string, status = "active", kind = "successful_procedure") => ({
+		id, scope: "project", kind, key: null, content, source: "explicit_user_instruction", status,
 		created_at: 1, last_verified: 1, project: "/w/.git", machine: null, replaces: null,
 	});
-	const h = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "projects.overview": { projects: [] }, "memory.recall": { entries: [note("m1", "Use uv\u001b[2J"), note("m2", "Old way", "obsolete")], text: "" }, "memory.forget": {} });
+	const entries = [note("m1", "Use uv\u001b[2J"), { ...note("m2", "Old way", "obsolete"), superseded_by: "m1" }, { ...note("m3", "Older", "obsolete"), superseded_by: "missing" }];
+	const replies: Record<string, unknown> = { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "projects.overview": { projects: [] }, "memory.recall": { entries, text: "" }, "memory.forget": {} };
+	const h = open([], replies);
+	// An older core sends no assessments: the list stands as it was.
 	await h.press(TAB as string, TAB as string, TAB as string, TAB as string);
-	assert.match(h.text(), /› m1 \[project successful procedure\] Use uv\n {3}m2 [^\n]*Old way \(obsolete\)[^]*o obsolete · x delete/);
-	assert.doesNotMatch(h.text(), /\u001b/);
+	assert.match(h.text(), /› m1 \[project successful procedure\] Use uv\n {3}m2 [^\n]*Old way \(obsolete, see m1\)[^]*Older \(obsolete\)[^]*o obsolete · x delete/);
+	assert.doesNotMatch(h.text(), /\u001b|missing/);
 	await h.press("o", DOWN as string, "x");
 	assert.match(h.text(), /Delete note m2\? y delete/);
 	await h.press("n", "x", "y");
 	const forgets = h.calls.filter(([m]) => m === "memory.forget").map(([, p]) => p);
 	assert.deepEqual(forgets, [{ cwd: "/w", id: "m1" }, { cwd: "/w", id: "m2", delete: true }]);
 	assert.deepEqual(h.calls.find(([m]) => m === "memory.recall")?.[1], { cwd: "/w", obsolete: true });
+	// A core that assesses: its doubt warns before the words, in our fixed text and never its numbers.
+	entries.push(
+		note("m4", "Python 3.11 is here", "active", "environment"),
+		{ ...note("m5", "Build uses make", "active", "fact"), source: "inferred" },
+		note("m6", "Ship on Friday", "active", "decision"),
+	);
+	replies["memory.recall"] = { entries, text: "", assessments: { m4: { confidence: "recheck", relevance: 2 }, m5: { confidence: "inferred", relevance: null }, m6: { confidence: "user_backed", relevance: 1 } } };
+	await h.hub.load();
+	const shown = h.text();
+	assert.match(shown, / m4 \[project environment\] needs recheck Python 3\.11 is here/);
+	assert.match(shown, / m5 \[project fact\] inferred Build uses make/);
+	assert.match(shown, / m6 \[project decision\] Ship on Friday/);
+	assert.doesNotMatch(shown, /relevance|user_backed/);
 	h.hub.dispose();
 });
 
@@ -295,6 +406,8 @@ test("the schedules tab lists them with their last fires, pauses with p and canc
 	assert.deepEqual(sets, [{ id: "s1", op: "pause", approved: true }, { id: "s2", op: "resume", approved: true }, { id: "s2", op: "cancel" }]);
 	assert.deepEqual(h.calls.find(([m]) => m === "schedule.list")?.[1], {});
 	h.hub.dispose();
+	h.hub.handleInput("p");
+	assert.equal(h.calls.filter(([m]) => m === "schedule.set").length, sets.length, "no approval from a disposed overlay");
 });
 
 test("the projects tab shows each project in counts, and enter lists that project's runs alone", async () => {

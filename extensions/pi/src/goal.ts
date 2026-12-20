@@ -6,12 +6,14 @@
 // new one over a paused or stopped one only in a turn the user began.
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { SessionGuard } from "./consent.ts";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import type { Event } from "./notify.ts";
 import type { Goal, GoalOp, Methods, Run } from "./protocol.ts";
 
 export interface GoalHost {
+	sessionGuard: SessionGuard;
 	core: Pick<Core, "call" | "started" | "sandbox">;
 	/** Starts a command as `bash` with background would; nobody is told of its end. */
 	command(ctx: ExtensionContext, line: string, timeout?: number): Promise<Run>;
@@ -46,8 +48,9 @@ export function report(goal: Goal): string {
 	const how = goal.check ? `check: ${goal.check} exits 0` : goal.ci ? "check: the checks of the commit here pass on GitHub" : "";
 	const items = goal.items.map((item, at) => {
 		const mark = item.done ? (item.verified ? "[x]" : "[~]") : "[ ]";
-		const by = item.evidence ? ` (${item.verified ? "verified" : "claimed"}: ${item.evidence})` : "";
-		return `  ${mark} ${at + 1}. ${item.text}${item.command ? ` (run: ${item.command})` : ""}${by}`;
+		const label = item.verified ? "verified" : item.run ? (item.verification ?? "unverified") : "claimed";
+		const by = item.evidence ? ` (${label}: ${item.evidence})` : "";
+		return `  ${mark} ${at + 1}. ${item.text}${item.command ? ` (run: ${item.command})` : ""}${item.worker ? ` (worker: ${item.worker})` : ""}${by}`;
 	});
 	const limits = [
 		`turn ${goal.turns}/${goal.max_turns}`,
@@ -70,7 +73,7 @@ export function report(goal: Goal): string {
 	return format.clean(lines.filter(Boolean).join("\n"));
 }
 
-export function goals(pi: ExtensionAPI, host: GoalHost) {
+export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	const { core } = host;
 	let goal: Goal | undefined;
 	let context: ExtensionContext | undefined;
@@ -113,7 +116,11 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		host.changed();
 	};
 	async function update(op: GoalOp): Promise<Methods["goal.update"][1]> {
-		const reply = await core.call("goal.update", { session: session(), ...op });
+		const owner = session();
+		const current = host.sessionGuard(owner);
+		current();
+		const reply = await core.call("goal.update", { session: owner, ...op });
+		current();
 		show(reply.goal);
 		return reply;
 	}
@@ -211,9 +218,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			said = `${g.check}: ${run.exit_code === null ? run.status : `exit ${run.exit_code}`}`;
 			if (!met && run.summary) checked = run;
 			why = likely(run);
-		} else if (g.ci) {
+		} else if (g.ci && g.head !== null) {
 			const { reading, again_secs } = await core.call("github.status", { cwd: ctx.cwd, refresh: true });
-			const hosted = reading?.value;
+			const hosted = reading?.error ? undefined : reading?.value;
 			const state = hosted?.checks.state;
 			// Past its deadline it is settled as it stands, which ends it.
 			const late = g.deadline !== null && g.deadline * 1000 <= Date.now();
@@ -229,14 +236,15 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			said = !hosted ? (reading?.error?.message ?? "no GitHub repository here") : !hosted.pushed_at ? "this commit is not on GitHub yet" : `CI ${state}${bad ? `: ${bad}` : ""}`;
 		}
 		// Another turn, or a change to the goal, while it was checked.
-		if (turn !== mine || judged === mine || goal?.started_at !== g.started_at || goal.state !== "active" || !ctx.isIdle()) return show(goal);
+		if (turn !== mine || judged === mine || goal?.started_at !== g.started_at || goal.id !== g.id || goal.state !== "active" || !ctx.isIdle()) return show(goal);
 		judged = mine;
 		// The same failure twice is the same result and the same end of the output, timings aside.
 		const signature = `${said}\n${checked?.summary.slice(-500) ?? ""}`.replace(/\d+/g, "#");
-		const { goal: next, next: what } = await update({ op: "settle", tools: turnTools, tokens: turnTokens, continued, ...(proof ? { run: proof } : {}), said, signature });
+		const { goal: next, next: what } = await update({ op: "settle", goal_id: g.id, turn: g.turns, tools: turnTools, tokens: turnTokens, continued, ...(proof ? { run: proof } : {}), said, signature });
 		if (!next) return;
+		if (next.state === "paused") return ctx.ui.notify(`Goal paused: ${next.reason}.`, "warning");
+		if (what === "none") return;
 		if (what !== "continue") tell(next);
-		if (next.state === "paused") return ctx.ui.notify(`Goal paused: ${next.reason}. Resume it in the Agent Hub (/oms) once that is fixed.`, "warning");
 		const last = next.checks.at(-1)?.said;
 		if (what === "continue") {
 			const tail = checked ? `\n${format.quote(checked.summary, checked)}` : "";
@@ -255,6 +263,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	pi.on("before_agent_start", (event) => {
 		turn++;
 		turnTools = turnTokens = 0;
+		if (event.messageType === "user") limited = false;
 		failure = undefined;
 		continued = event.messageType === "custom" && event.message.customType === "oms-goal";
 		unlocked = theirs = event.messageType === "user" && !handed;
@@ -272,6 +281,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 		turnTokens += (message.usage?.input ?? 0) + (message.usage?.output ?? 0);
 		// Pi retries some errors itself; only how the last reply ended counts.
 		failure = message.stopReason === "error" ? (message.errorMessage ?? "an error") : undefined;
+		limited = !!failure && (LIMIT.test(failure) || HARD.test(failure));
 	});
 
 	const tool = defineTool({
@@ -286,7 +296,11 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			action: Type.Unsafe<(typeof ACTIONS)[number]>({ type: "string", enum: ACTIONS }),
 			objective: Type.Optional(Type.String()),
 			check: Type.Optional(Type.String({ description: "Command that exits 0 when done, or ci" })),
-			criteria: Type.Optional(Type.Array(Type.Object({ text: Type.String(), command: Type.Optional(Type.String()) }), { description: "Else: parts to tick" })),
+			criteria: Type.Optional(Type.Array(Type.Object({
+				text: Type.String(),
+				command: Type.Optional(Type.String()),
+				worker: Type.Optional(Type.String({ description: "Required existing worker id: run the command after it succeeds and its patch is integrated" })),
+			}), { description: "Parts to tick" })),
 			stop_when: Type.Optional(Type.String()),
 			turns: Type.Optional(Type.Number()),
 			hours: Type.Optional(Type.Number()),
@@ -298,6 +312,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 			note: Type.Optional(Type.String({ description: "Progress" })),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {
+			const current = host.sessionGuard(ctx.sessionManager.getSessionId(), signal);
+			current();
 			context = ctx;
 			const { action, objective, check, criteria, stop_when, turns, hours, tokens, workers, item, evidence, run, note: words } = params;
 			if (action === "set") {
@@ -308,8 +324,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 				const ci = check?.trim().toLowerCase() === "ci";
 				// The user approves each command as it will run.
 				// An empty command is none.
-				const items = criteria?.map((c) => (c.command ? c : { text: c.text }));
-				const commands = [...(check && !ci ? [`after every turn: ${check}`] : []), ...(items ?? []).flatMap((c) => (c.command ? [`for "${c.text}": ${c.command}`] : []))];
+				const items = criteria?.map((c) => (c.command || c.worker ? c : { text: c.text }));
+				const commands = [...(check && !ci ? [`after every turn: ${check}`] : []), ...(items ?? []).flatMap((c) => (c.command ? [`for "${c.text}"${c.worker ? ` after worker ${c.worker}` : ""}: ${c.command}`] : []))];
 				if (commands.length && !(background && pi.getActiveTools().includes("bash"))) {
 					throw new Error("A goal's commands need OMS's background bash, which is off here (another extension provides bash, or bash = false); check ci, or give criteria without commands.");
 				}
@@ -328,6 +344,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					if (!ctx.hasUI) throw new Error(`A goal's commands need the user's approval, and no question can be shown here: ${nobody}.`);
 					// Why an install or a download in it fails.
 					const boxed = check && !ci && (await core.sandbox()) ? ["The check runs in the OMS sandbox with /bin/sh: no network, empty home."] : [];
+					current();
 					const shown = [...commands, ...boxed].join("\n");
 					if (format.clean(shown) !== shown) throw new Error(`A command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
 					host.tell({
@@ -338,6 +355,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					if (!(await ctx.ui.confirm("Run these commands for the goal?", shown, { signal }))) {
 						throw new Error(`The user did not approve the goal's commands: ${nobody}. Do not ask for them again on your own.`);
 					}
+					current();
 					return start(true);
 				});
 				// A goal set in this turn is not the model's to drop in it.
@@ -349,7 +367,10 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 					await update({ op: "resume", model: true });
 					arm();
 				}
-				if (words) await update({ op: "update", progress: words });
+				if (words) {
+					current();
+					await update({ op: "update", progress: words });
+				}
 			} else if (action === "tick") {
 				if (item === undefined || !evidence) throw new Error("Give item and the evidence: what shows that it is done.");
 				// A command that still runs is waited for; Escape ends the wait.
@@ -361,12 +382,17 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 						signal?.addEventListener("abort", () => fail(new Error("The wait was stopped; nothing was ticked.")), { once: true });
 					});
 				}
+				current();
 				await update({ op: "update", item, evidence, ...(run ? { run } : {}), ...(words ? { progress: words } : {}) });
 			} else if (action === "clear") {
 				await update({ op: "clear", model: true, ...(theirs ? { asked: true } : {}) });
 				halt();
 				return { content: [{ type: "text", text: "The goal is cleared." }], details: {} };
-			} else show((await core.call("goal.get", { session: session() })).goal, note);
+			} else {
+				const reply = await core.call("goal.get", { session: session() });
+				current();
+				show(reply.goal, note);
+			}
 			if (!goal) throw new Error("This session has no goal.");
 			const next =
 				goal.state === "active"
@@ -382,6 +408,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost) {
 	return {
 		tool,
 		declare,
+		limited: () => limited,
 		line: (): string | undefined => (goal ? describe(goal, note) : unreadable),
 
 		/** For the Agent Hub: pause or resume, and stop. */

@@ -78,7 +78,14 @@ export interface Note {
 	project: string | null;
 	machine: string | null;
 	replaces: string | null;
+	superseded_by?: string;
+	updated_at?: number;
+	related_run?: string;
+	related_commit?: string;
 }
+
+/** What the core makes of a note now, by note id in a `memory.recall`; absent from a core built before it was added. */
+export type NoteAssessment = { confidence: "user_backed" | "inferred" | "recheck" | "obsolete"; relevance: number | null };
 
 export const SCHEDULE_STATES = ["active", "paused", "done", "cancelled", "expired", "failed"] as const;
 export const SCHEDULE_OUTCOMES = ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"] as const;
@@ -163,6 +170,14 @@ export interface Paid {
 	cost: string;
 }
 
+interface WorkspacePoint {
+	tree: string;
+	omitted: number;
+	index?: string;
+	head?: string;
+	clean?: boolean;
+}
+
 export interface Run {
 	id: string;
 	action: (typeof RUN_ACTIONS)[number];
@@ -205,8 +220,10 @@ export interface Run {
 	exit_code: number | null;
 	log: string | null;
 	workspace_observation?: {
-		before: { tree: string; omitted: number; head?: string; clean?: boolean } | null;
-		after: { tree: string; omitted: number; head?: string; clean?: boolean } | null;
+		goal_id?: string;
+		ready_workers?: string[];
+		before: WorkspacePoint | null;
+		after: WorkspacePoint | null;
 		machine?: string;
 		environment?: string[];
 	};
@@ -248,7 +265,8 @@ export interface Group {
 		outside: string[];
 	}[];
 	/** A batch's parts put together: `patch` when those that changed files fit, naming every part left out. */
-	combined: { patch: string | null; parts: string[]; omitted: { part: string; why: string }[]; unchanged: string[]; conflicts: string[]; notes: string[] } | null;
+	check_required?: boolean;
+	combined: { verified?: Run["verified"] | null; checked_commit?: string; patch: string | null; parts: string[]; omitted: { part: string; why: string }[]; unchanged: string[]; conflicts: string[]; notes: string[] } | null;
 	notes: string[];
 }
 
@@ -307,11 +325,15 @@ export interface Project {
 }
 
 /** The goal of a session, as the core keeps it. */
+type Verification = "unverified" | "valid" | "stale" | "inconclusive" | "failed";
+
 export interface Goal {
+	id?: string;
 	objective: string;
 	check: string | null;
 	ci: boolean;
-	items: { text: string; command: string | null; done: boolean; evidence: string | null; verified: boolean }[];
+	head?: string | null;
+	items: { text: string; command: string | null; worker?: string; done: boolean; evidence: string | null; verified: boolean; run?: string | null; verification?: Verification }[];
 	stop_when: string | null;
 	cwd: string;
 	state: "active" | "paused" | "met" | "stopped";
@@ -328,7 +350,7 @@ export interface Goal {
 	limits: number;
 	prefix: string | null;
 	check_secs: number;
-	checks: { at: number; said: string; passed: boolean }[];
+	checks: { at: number; said: string; passed: boolean; run?: string | null; verification?: Verification }[];
 	progress: string | null;
 	started_at: number;
 }
@@ -341,7 +363,7 @@ export type GoalOp =
 			check?: string;
 			ci?: boolean;
 			/** A criterion with a command is verified by a run of it; without one it can only be claimed. */
-			criteria?: { text: string; command?: string }[];
+			criteria?: { text: string; command?: string; worker?: string }[];
 			stop_when?: string;
 			turns?: number;
 			tokens?: number;
@@ -362,7 +384,7 @@ export type GoalOp =
 	| { op: "move"; to: string }
 	| { op: "update"; progress?: string; item?: number; evidence?: string; run?: string }
 	/** `run`: the check's run, which the core verifies; CI it reads itself. */
-	| { op: "settle"; tools: number; tokens: number; continued: boolean; run?: string; said: string; signature: string };
+	| { op: "settle"; goal_id?: string; turn?: number; tools: number; tokens: number; continued: boolean; run?: string; said: string; signature: string };
 
 export const EVENT_KINDS = ["status", "activity", "instruction", "recovered", "truncated"] as const;
 
@@ -608,7 +630,7 @@ export interface Candidate {
 
 export interface Methods {
 	/** `models`: each account's models as the core shows them; absent from a core built before it. */
-	"providers.list": [{ refresh?: boolean }, { providers: Provider[]; models?: Shelf[] }];
+	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[] }];
 	/** A dry run: who would run, and why, with no model asked. */
 	"route.resolve": [RunRequest, { candidates: Candidate[] }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
@@ -667,7 +689,7 @@ export interface Methods {
 	"history.show": [{ cwd: string; id: string; files?: string[] }, Pick<Change, "files" | "total" | "left_out"> & { text: string }];
 	"history.undo": [
 		{ cwd: string; id: string; files?: string[]; forward?: boolean; dry_run?: boolean; session?: string },
-		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; new_modes: string[] },
+		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; review?: string; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 	"agent.independent": [{ request: RunRequest; accounts: string[] }, GroupReport];
@@ -676,14 +698,14 @@ export interface Methods {
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
-	/** The notes seen from `cwd`, closest first: only those `query` matches, or those `prefer` matches first. `text` has a line for each that fits. */
-	"memory.recall": [{ cwd: string; query?: string; prefer?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string }];
+	/** The notes seen from `cwd`, closest first: only those `query` matches, or those `prefer` matches first. `text` has a line for each that fits; `assessments` says what the core makes of each, by id. */
+	"memory.recall": [{ cwd: string; query?: string; prefer?: string; obsolete?: boolean; limit?: number }, { entries: Note[]; text: string; assessments?: Record<string, NoteAssessment> }];
 	/**
 	 * `known`: the same note was kept already. `similar`: up to three that share half its words, never a refusal; absent from older cores.
 	 * A new note needs scope, kind and source; a correction (`replace`) keeps those it omits.
 	 */
 	"memory.save": [
-		{ cwd: string; scope?: Note["scope"]; kind?: Note["kind"]; content: string; source?: Note["source"]; key?: string; replace?: string },
+		{ cwd: string; scope?: Note["scope"]; kind?: Note["kind"]; content: string; source?: Note["source"]; key?: string; replace?: string; related_run?: string; session?: string },
 		{ entry: Note; known: boolean; similar?: Note[] },
 	];
 	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];

@@ -1690,18 +1690,24 @@ pub fn claim(run: &RunRecord) -> String {
 /// Whether a verify was made by another than the result's author, by the models
 /// both served: the same model or vendor, or one that is not known, is said so.
 pub(crate) fn independence(author: &RunRecord, checker: &RunRecord) -> String {
-    let model = |r: &RunRecord| {
-        let m = r.served_model.as_deref().or(r.model.as_deref());
-        m.map(crate::served::normalize)
-    };
     let of = &author.id;
+    if let (Some(a), Some(c)) = (
+        crate::served::identity(author),
+        crate::served::identity(checker),
+    ) {
+        if a == c {
+            return format!("not independent: the same model as the author of {of}");
+        }
+        if crate::served::same_family(&a, &c) {
+            return format!(
+                "not independent: same vendor and same model family as the author of {of}"
+            );
+        }
+    }
     match (
         crate::provider::vendor_of(author),
         crate::provider::vendor_of(checker),
     ) {
-        _ if model(author).is_some() && model(author) == model(checker) => {
-            format!("not independent: the same model as the author of {of}")
-        }
         (Some(a), Some(c)) if a == c => {
             format!("not independent: same vendor as the author of {of}")
         }
@@ -2033,6 +2039,7 @@ mod tests {
         (r.status, r.exit_code) = (status, exit);
         let before = WorkspacePoint {
             tree: tree.into(),
+            index: None,
             omitted: 0,
             head: Some("c1".into()),
             clean,
@@ -2337,6 +2344,21 @@ mod tests {
         ] {
             assert_eq!(independence(&author, &checker), said);
         }
+        let agy = worker("rg", "agy", Some("claude-sonnet-5-5-medium"));
+        let kiro = |m| worker("rk", "kiro", Some(m));
+        assert_eq!(
+            independence(&agy, &kiro("claude-sonnet-5.5")),
+            "not independent: the same model as the author of rg"
+        );
+        assert!(independence(&agy, &kiro("claude-sonnet-6.0")).contains("same model family"));
+        assert_eq!(
+            independence(&agy, &kiro("claude-opus-5.5")),
+            "not independent: same vendor as the author of rg"
+        );
+        assert!(
+            independence(&worker("rx", "agy", Some("auto")), &kiro("auto")).contains("unknown")
+        );
+        assert!(independence(&worker("rx", "agy", None), &author).contains("unknown"));
         // OMS's own lines come first; every line the author wrote is marked as its own,
         // so none can pass for OMS's, and its tail is log text.
         let mut author = author;

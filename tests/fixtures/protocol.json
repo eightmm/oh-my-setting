@@ -1,7 +1,7 @@
 {
   "protocol_version": 5,
   "methods": {
-    "initialize": ["bash", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "notify", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
+    "initialize": ["bash", "batch_verify", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "notify", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["models", "providers"],
     "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],
@@ -37,7 +37,7 @@
     "history.undo": ["already", "conflicts", "entry", "files", "left_out", "new_modes", "total"],
     "goal.get": ["elsewhere", "goal"],
     "goal.update": ["goal", "next"],
-    "memory.recall": ["entries", "text"],
+    "memory.recall": ["assessments", "entries", "text"],
     "memory.save": ["entry", "known", "similar"],
     "memory.forget": ["entry"],
     "bench.recent": ["text"],
@@ -60,7 +60,7 @@
     "task", "tools", "usage", "verdict"
   ],
   "group": [
-    "base", "combined", "created_at", "cwd", "finished_at", "id", "kind", "main_provider", "notes", "parts", "root",
+    "base", "check_required", "combined", "created_at", "cwd", "finished_at", "id", "kind", "main_provider", "notes", "parts", "root",
     "session", "status", "task"
   ],
   "project": [
@@ -69,12 +69,12 @@
   "project_counts": ["done", "failed", "patches", "running", "waiting"],
   "usage_summary": ["by", "groups", "quota", "since"],
   "usage_group": [
-    "adopted", "cancelled", "credits", "failed", "fell_back", "input_tokens", "key", "mean_secs", "mean_wait_secs", "median_secs",
+    "adopted", "cancelled", "credits", "failed", "failures", "fell_back", "input_tokens", "key", "mean_secs", "mean_wait_secs", "median_secs",
     "output_tokens", "patches", "runs", "succeeded", "verified"
   ],
   "usage_trend": ["first_at", "first_used", "last_at", "last_used", "login", "readings", "resets_at", "window"],
   "group_part": ["after", "error", "label", "outside", "runs", "scope", "state", "task"],
-  "group_combined": ["conflicts", "notes", "omitted", "parts", "patch", "unchanged"],
+  "group_combined": ["conflicts", "notes", "omitted", "parts", "patch", "unchanged", "verified"],
   "group_comparison": ["answers", "differences", "notes"],
   "group_answer": ["evidence", "label", "model", "run", "same_model_as", "same_vendor_as_caller", "tools"],
   "shelf": ["all", "hidden", "id", "lines"],
@@ -106,7 +106,7 @@
     "reason", "state", "submitted_at", "task"
   ],
   "memory": [
-    "content", "created_at", "id", "key", "kind", "last_verified", "machine", "project", "replaces", "scope", "source", "status"
+    "content", "created_at", "id", "key", "kind", "last_verified", "machine", "project", "replaces", "scope", "source", "status", "updated_at"
   ],
   "fit": ["eligible", "free", "name", "unknown", "why"],
   "error": ["code", "data", "message"],

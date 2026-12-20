@@ -363,6 +363,15 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 		const rows = column({ ...named, runs: [...runs, run(4, { status: "failed", exit_code: 3, finished_at: now })] }, theme, width, 200, now);
 		assert.equal(rows.filter((row) => / · (53s|1m)( exit 3)?$/.test(row)).length, 4, rows.join("\n"));
 	}
+	// On a narrow terminal the head goes first, then the icon; the time and the long exit code stay.
+	const narrow = (width: number) => column({ ...named, runs: [run(4, { status: "failed", exit_code: 12345, finished_at: now })] }, theme, width, 200, now);
+	assert.ok(narrow(20).some((row) => /✗ · 1m exit 12345$/.test(row)), narrow(20).join("\n"));
+	assert.ok(narrow(18).some((row) => /· 1m exit 12345$/.test(row)), narrow(18).join("\n"));
+	for (const width of [20, 18, 14]) {
+		const rows = narrow(width);
+		assert.ok(rows.some((row) => row.endsWith("exit 12345")), rows.join("\n"));
+		for (const row of rows) assert.ok(visibleWidth(row) <= width, `${width}: ${JSON.stringify(row)}`);
+	}
 	const marked: Paint = { fg: (color, text) => `<${color}>${text}</>`, bold: (text) => text };
 	assert.match(column(named, marked, 60, 200, now).join("\n"), /\n <success>✓<\/> <dim>codex gpt-6 · ask<\/> · <muted>1m<\/>\n/);
 	// A low pane above Pi keeps Pi's own line and counts the agents it has no row for.

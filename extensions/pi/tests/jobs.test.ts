@@ -48,6 +48,76 @@ run("commands that end together share one message; success alone starts no turn"
 	assert.equal(r.status.at(-1), undefined);
 });
 
+run("ten actionable completions follow up together without steering a busy turn", async (r) => {
+	r.ctx.isIdle = () => false;
+	const ids = await Promise.all(Array.from({ length: 10 }, (_, i) => start(r, `while [ ! -e ../open ]; do sleep 0.05; done; echo ${i}`, { wake: true })));
+	writeFileSync(join(r.home, "open"), "");
+	await until("the batch", () => r.messages.length > 0);
+	await quiet();
+	assert.equal(r.messages.length, 1);
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.deepEqual(new Set(r.messages[0]?.message.details.runs.map((run: { id: string }) => run.id)), new Set(ids));
+});
+
+run("a billing stop survives reload without a background result buying another turn", async (r) => {
+	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; exit 4", { wake: true });
+	await r.emit("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "429 payment required" } });
+	await r.replace("reload", "session-1");
+	writeFileSync(join(r.home, "open"), "");
+	await until("one deferred failure", () => r.notes.some((n) => n.includes("Held for the next turn")));
+	assert.ok(!r.notes.some((n) => n.includes("succeeded")));
+	await r.replace("reload", "session-1");
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "other" } });
+	assert.equal(r.messages.length, 0, "a custom event cannot consume the failure");
+	await r.emit("before_agent_start", { messageType: "user", prompt: "go on" });
+	assert.equal(r.messages[0]?.message.details.run.id, id);
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
+	await start(r, "true", { wake: true });
+	await until("a new user turn allows follow-ups", () => r.messages.length > 1);
+	assert.deepEqual(r.messages[1]?.options, { deliverAs: "followUp", triggerTurn: true });
+});
+
+run("a job of an abandoned Pi branch does not wake the new branch", async (r) => {
+	let leaf = "first";
+	r.ctx.sessionManager.getLeafId = () => leaf;
+	r.ctx.sessionManager.getBranch = () => [{ id: "root" }, { id: leaf }];
+	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo branch-private", { wake: true });
+	leaf = "other";
+	await r.emit("session_tree", { oldLeafId: "first", newLeafId: leaf });
+	writeFileSync(join(r.home, "open"), "");
+	await until("the job ends", () => r.notes.some((note) => note.includes(id) && note.includes("branch")) || r.messages.length > 0);
+	await quiet();
+	assert.deepEqual([...r.messages], []);
+	assert.ok(!r.notes.some((note) => note.includes("branch-private")));
+	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /branch-private/);
+
+	// Change branches after Pi invokes each tool but before its start RPC can reply.
+	const begin = (tool: string, args: object) => r.tools[tool].execute(tool, { ...args, background: true }, undefined, undefined, r.ctx);
+	const opening = [
+		begin("bash", { command: "echo late-private", wake: true }),
+		begin("oms_agents", { action: "ask", provider: "codex", task: "late answer" }),
+		begin("oms_team", { action: "independent", accounts: ["codex", "claude"], task: "late answers" }),
+	];
+	leaf = "sibling";
+	await r.emit("session_tree", { oldLeafId: "other", newLeafId: leaf });
+	const ids = (await Promise.all(opening)).map((reply) => /\b[rg][a-f0-9]{12,}\b/.exec(body(reply))?.[0]);
+	assert.ok(ids.every(Boolean));
+	await until("all late starts stay on their branch", () => r.messages.length > 0 || ids.every((key) => key && r.notes.some((n) => n.includes(key) && n.includes("branch"))));
+	assert.deepEqual([...r.messages], []);
+	// Advancing on the original branch is not a switch away from it.
+	const same = begin("bash", { command: "echo still-here", wake: true });
+	leaf = "next";
+	r.ctx.sessionManager.getBranch = () => [{ id: "root" }, { id: "sibling" }, { id: leaf }];
+	await r.emit("session_tree", { oldLeafId: "sibling", newLeafId: leaf });
+	await same;
+	await until("same branch message", () => r.messages.length === 1);
+	assert.match(r.messages[0]?.message.content, /still-here/);
+	const moved = begin("bash", { command: "touch must-not-run" });
+	r.ctx.sessionManager.getSessionId = () => "session-2";
+	await assert.rejects(moved, /Session changed/);
+	assert.equal(existsSync(join(r.repo, "must-not-run")), false);
+});
+
 run("work in the tree of a running job is told once per job, and so is its result", async (r) => {
 	const wait = "while [ ! -e ../open ]; do sleep 0.05; done";
 	const first = await start(r, `${wait}; cat a.txt`);
@@ -114,7 +184,7 @@ run("a failure wakes the model, and so does a success it waits for", async (r) =
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
 	await start(r, "echo built", { wake: true });
 	await until("another", () => r.messages.length === 2);
-	assert.deepEqual(r.messages[1]?.options, { deliverAs: "steer", triggerTurn: true });
+	assert.deepEqual(r.messages[1]?.options, { deliverAs: "followUp", triggerTurn: true });
 	await start(r, "sleep 60", { timeout: 0.5 });
 	await until("the timeout", () => r.messages.length === 3);
 	assert.match(r.messages[2]?.message.content, /timed_out[^]*stopped after 1 s[^]*It printed nothing/);
@@ -289,6 +359,7 @@ run("a handoff takes along what runs and what has just ended, and tells each onc
 		await r.replace("new", "session-2");
 		const sendUserMessage = async (text: string) => {
 			brief = text;
+			await r.emit("before_agent_start", { prompt: text, messageType: "user" });
 			await r.emit("agent_start");
 		};
 		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });

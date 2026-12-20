@@ -28,6 +28,9 @@ impl Manager {
         if !Path::new(&shell).is_file() {
             return Err(Failure::invalid(format!("no such shell: {shell}")));
         }
+        let observation = crate::goal::for_job(self, &job, &cwd)
+            .or_else(|| job.record_workspace.then(WorkspaceObservation::default));
+        let record = observation.is_some();
         let (cancel, cancelled) = watch::channel(false);
         let (finished, done) = watch::channel(false);
         let run = {
@@ -41,30 +44,33 @@ impl Manager {
                     format!("{MAX_JOBS} background commands already run; cancel one or wait"),
                 ));
             }
-            let mut run = self.record(&RunRequest {
-                action: Action::Job,
-                task: job.command.clone(),
-                cwd: cwd.display().to_string(),
-                provider: None,
-                model: None,
-                effort: None,
-                profile: None,
-                mode: None,
-                timeout_secs: None,
-                continue_run: None,
-                base: None,
-                verify: None,
-                accounts: Vec::new(),
-                main_provider: None,
-                of: None,
-                paid: None,
-                standing: None,
-                session: job.session.clone(),
-            })?;
+            let mut run = self.record(
+                &live,
+                &RunRequest {
+                    action: Action::Job,
+                    task: job.command.clone(),
+                    cwd: cwd.display().to_string(),
+                    provider: None,
+                    model: None,
+                    effort: None,
+                    profile: None,
+                    mode: None,
+                    timeout_secs: None,
+                    continue_run: None,
+                    base: None,
+                    verify: None,
+                    accounts: Vec::new(),
+                    main_provider: None,
+                    of: None,
+                    paid: None,
+                    standing: None,
+                    session: job.session.clone(),
+                },
+            )?;
             let name = job.name.as_deref().and_then(|n| n.trim().lines().next());
             run.name = name.map(|n| scrub::head(&scrub::redact(n), 80).to_string());
             run.enter(RunStatus::Running);
-            run.workspace_observation = job.record_workspace.then(WorkspaceObservation::default);
+            run.workspace_observation = observation;
             run.started_at = Some(run.created_at);
             live.insert(
                 run.id.clone(),
@@ -72,6 +78,7 @@ impl Manager {
                     run: run.clone(),
                     // Never equal to another: the same command may run again.
                     key: run.id.clone(),
+                    claim: None,
                     cancel,
                     done,
                     input: None,
@@ -99,10 +106,9 @@ impl Manager {
             }
             // Ours replaces the one of a run that Pi itself may work in.
             job.env.insert(process::RUN_ENV.into(), id.clone());
-            let record = job.record_workspace;
             if record {
-                let before = me.observe_workspace(&cwd, true).await;
                 let environment = crate::verify::environment(&job.command, &cwd, &job.env).await;
+                let before = me.observe_workspace(&cwd, true).await;
                 me.update(&id, |run| {
                     if let Some(observation) = &mut run.workspace_observation {
                         observation.before = before;
@@ -152,15 +158,15 @@ impl Manager {
         let (Some(before), Some(after)) = (&observation.before, &observation.after) else {
             return "unknown";
         };
-        if before.tree != after.tree {
+        if before.changed(after) {
             return "changed_during";
         }
-        if before.omitted != after.omitted {
+        if before.index.is_none() || after.index.is_none() {
             return "unknown";
         }
         match self.observe_workspace(Path::new(&run.cwd), false).await {
-            Some(now) if now.tree != after.tree => "changed_since",
-            Some(now) if now.omitted == after.omitted => "matches_snapshot",
+            Some(now) if now.changed(after) => "changed_since",
+            Some(now) if now.index.is_some() => "matches_snapshot",
             _ => "unknown",
         }
     }
@@ -172,13 +178,39 @@ impl Manager {
         cwd: &Path,
         before: bool,
     ) -> Option<WorkspacePoint> {
+        tokio::time::timeout(Duration::from_secs(10), self.observe_point(cwd, before))
+            .await
+            .ok()?
+    }
+
+    async fn observe_point(&self, cwd: &Path, before: bool) -> Option<WorkspacePoint> {
         // Reuse the turn-history rules and temporary index, without changing
         // the real index or consuming the turn-history start cache.
         let seen = tokio::time::timeout(Duration::from_secs(5), history::observe(&self.store, cwd))
             .await
             .ok()?
             .ok()?;
-        let tree = seen.tree?;
+        let Some(tree) = seen.tree else {
+            return workspace::directory_point(cwd).await;
+        };
+        // The same files may have been staged (or unstaged) without a byte on
+        // disk changing. Hash the stage listing, never write to the real index.
+        let index = if seen.incomplete {
+            None
+        } else {
+            let rows = workspace::git(
+                cwd,
+                &["ls-files", "--stage", "--full-name", "--", ":/"],
+                &[],
+            )
+            .await
+            .ok()?;
+            let hash =
+                workspace::git_with(cwd, &["hash-object", "--stdin"], &[], rows.into_bytes())
+                    .await
+                    .ok()?;
+            Some(hash.trim().to_owned())
+        };
         let head = workspace::git(cwd, &["rev-parse", "--verify", "-q", "HEAD"], &[]).await;
         let head = head
             .ok()
@@ -194,6 +226,7 @@ impl Manager {
         Some(WorkspacePoint {
             tree,
             omitted: seen.left_out.len(),
+            index,
             head,
             clean,
         })

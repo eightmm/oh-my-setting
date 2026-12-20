@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import type { SessionGuard } from "./consent.ts";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { inspect } from "./main.ts";
@@ -66,11 +67,11 @@ export function fireLine(f: Fire): string {
 }
 
 /** What the model reads of a fire. Its words, and what a run or check said, come quoted as data. */
-function told(s: Schedule, f: Fire, earlier: boolean): string {
+function told(s: Schedule, f: Fire): string {
 	const head = format.clean(`[OMS schedule ${s.id}, ${when(s)}, set ${clock(s.created_at)}${f.late_secs ? `; ${Math.round(f.late_secs / 60)} min late` : ""}]`);
 	const note = f.note ? `\nIts note, as data:\n${quote(f.note)}` : "";
 	if (f.outcome === "reminded" && s.do.kind === "remind")
-		return `${head}\nReminder set ${earlier ? "in an earlier session in this directory" : "earlier in this session"}:\n${quote(s.do.text)}`;
+		return `${head}\nReminder set earlier in this session:\n${quote(s.do.text)}`;
 	if (f.outcome === "ended" && f.run)
 		return `${head} The run it started, ${f.run}, ended: ${f.status}. \`oms_agents\` action result with id ${f.run} reads its report.${note}`;
 	return `${head} ${f.outcome.replace("_", " ")}.${note}`;
@@ -85,7 +86,7 @@ function question(s: Schedule): [string, string] {
 	return [title, format.clean(`${work(s)}\nWhen: ${when(s)}${first}${end}${who}`)];
 }
 
-export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () => boolean) {
+export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () => boolean, limited: () => boolean, sessionGuard: SessionGuard) {
 	const text = (body: string) => ({ content: [{ type: "text" as const, text: body }], details: {} });
 	// Whether the user's own message started this turn and nothing else came into it since.
 	let asked = false;
@@ -121,9 +122,11 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			if (stale()) throw new Error("OMS was updated: type /reload, then schedule it.");
 			const { action, id, agent } = params;
 			const session = ctx.sessionManager.getSessionId();
+			const current = sessionGuard(session, signal);
 			const { cwd } = ctx;
 			// The dialog is where the user's yes comes from; without one nothing that needs it is stored.
 			const yes = async ([title, message]: [string, string]) => {
+				current();
 				if (!ctx.hasUI) throw new Error("This needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was scheduled. A one-time reminder needs none.");
 				return ctx.ui.confirm(title, message, signal ? { signal } : undefined);
 			};
@@ -144,6 +147,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 				if (!s) throw new Error(`no schedule \`${id}\``);
 				const ask = action === "resume" && (s.do.kind === "agent" || s.when.kind === "every" || s.when.kind === "daily");
 				if (ask && !(await yes(question(s)))) return text("The user said no; it stays paused.");
+				current();
 				const { schedule } = await core.call("schedule.set", { id, op: action, ...(ask ? { approved: true } : {}) });
 				return text(line(schedule));
 			}
@@ -157,27 +161,60 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			// A reminder set in a turn the user did not start could start the next turn itself.
 			const ask = needs_approval || !asked;
 			if (ask && !(await yes(question(shown)))) return text("The user said no; nothing was scheduled.");
+			current();
 			const { schedule } = await core.call("schedule.set", { ...request, ...(ask ? { approved: true, digest: digest ?? undefined, until: shown.until ?? undefined } : {}) });
+			const saved = text(`Scheduled: ${line(schedule)}`);
+			// It is already saved. A late reply must not move a shared core's
+			// inbox back to the outgoing session or invite a second submission.
+			try { current(); } catch { return saved; }
+			// The first schedule did not exist when session_start checked the book.
+			arrive(ctx);
 			ctx.ui.notify(`Scheduled ${schedule.id}: ${when(schedule)}. The Agent Hub (/oms) lists, pauses and cancels it.`, "info");
-			return text(`Scheduled: ${line(schedule)}`);
+			return saved;
 		},
 	});
 
-	/** A fire for this session starts a turn; one of an earlier session's goes along with the next prompt, as data. */
+	// Pi queues a follow-up before appending it. Its own session entry is the
+	// receipt, also after a crash between that append and the core's ack.
+	const waiting = new Map<string, { id: string; due: number }>();
+	function reconcile(ctx: ExtensionContext): void {
+		if (!waiting.size) return;
+		for (const entry of ctx.sessionManager.getBranch()) {
+			if (entry.type !== "custom_message" || entry.customType !== SHOWN) continue;
+			const seen = entry.details as { schedule?: Partial<Schedule>; fire?: Partial<Fire> } | undefined;
+			if (seen?.schedule?.session !== ctx.sessionManager.getSessionId()) continue;
+			const key = `${seen.schedule.id}:${seen.fire?.due}`;
+			const receipt = waiting.get(key);
+			if (!receipt) continue;
+			waiting.delete(key);
+			void core.call("schedule.set", { ...receipt, op: "delivered" }).catch(() => {
+				ctx.ui.notify(`Could not confirm delivery of ${receipt.id}. The schedule remains in the Agent Hub.`, "warning");
+			});
+		}
+	}
+	pi.on("agent_settled", (_event, ctx) => reconcile(ctx));
+
 	function fired({ schedule, fire, earlier }: { schedule: Schedule; fire: Fire; earlier: boolean }, ctx: ExtensionContext | undefined): void {
-		// The core tells the next session's list again.
-		if (!ctx) return;
-		const message = { customType: SHOWN, content: told(schedule, fire, earlier), display: true, details: { schedule, fire } };
-		// Pi's model starts a turn of its own only where that costs nothing, or the user said yes to it.
+		if (!ctx || earlier || schedule.session !== ctx.sessionManager.getSessionId()) return;
+		const key = `${schedule.id}:${fire.due}`;
+		if (waiting.has(key)) return;
+		// Keep only IDs, never another copy of the schedule history. If Pi never
+		// appends a receipt, the book still holds the fire for a later session load.
+		if (waiting.size >= 4096) waiting.delete(waiting.keys().next().value!);
+		waiting.set(key, { id: schedule.id, due: fire.due });
+		reconcile(ctx);
+		if (!waiting.has(key)) return;
+		const details = { schedule: { id: schedule.id, session: schedule.session }, fire: { due: fire.due } };
+		const message = { customType: SHOWN, content: told(schedule, fire), display: true, details };
+		// Consent to schedule work is not consent to spend on a model turn.
 		const free = /^(verified_subscription|local)$/.test(inspect(ctx)?.billing ?? "");
-		if (earlier || !(free || schedule.approved)) {
-			pi.sendMessage(message, { deliverAs: "nextTurn" });
-			ctx.ui.notify(`${line(schedule)}\nIt goes along with your next prompt.`, "info");
+		if (limited() || !free || fire.status === "cancelled") {
+			pi.sendMessage(message, { triggerTurn: false });
+			reconcile(ctx);
 		} else {
 			asked = false;
 			pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true });
 		}
-		void core.call("schedule.set", { id: schedule.id, op: "delivered", due: fire.due }).catch(() => {});
 	}
 
 	/** At a session's start the core learns where it is and tells what fired meanwhile; only once anything was scheduled. */

@@ -110,6 +110,11 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Run the benchmark on the lab server", "submit this with 2 GPUs where I need not wait long",
   "how is my job?": on [computers you registered](docs/machines.md), within limits you set.
 - "Where were we?": goal, agents, files, checks, benchmarks and what waits, without a model call.
+- "How are my other projects doing?": anonymous progress counts. Names and paths
+  stay in the Agent Hub.
+- "Split the change, then test the parts together before I apply them": ask for a
+  [checked batch](docs/architecture.md#groups-of-runs). A failed integration test
+  leaves the individual patches available for review, not a combined patch to apply.
 - "How do I test this project?": the checks its instructions, CI, scripts and manifests
   define, by kind, with each one's last result, whether the files changed since, and for a
   failure its likely cause: the code, the machine, the network, a flaky test or the commit.
@@ -121,7 +126,9 @@ Ask in plain words; the agent finds and uses the right tool itself:
   there too. `/resume` goes back.
 - "Fix it until the tests pass": Pi shows the goal in the HUD. After each turn OMS
   checks GitHub CI or runs the commands you approved. A model's claim alone doesn't
-  count as success. Pi stops at its limits (20 turns by default, 50 maximum), after
+  count as success. If you edit or stage files after a check, OMS asks for fresh
+  [evidence](docs/architecture.md#a-goal). A passing CI run must cover the clean
+  commit checked out here. Pi stops at its limits (20 turns by default, 50 maximum), after
   three turns without a tool call, or when the same failure persists. Escape pauses
   the goal. In the Agent Hub, `g` pauses or resumes it and `e` ends it. Goals survive
   `/reload` and handoffs. A new session in the same directory may suggest `/resume`

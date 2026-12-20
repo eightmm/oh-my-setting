@@ -241,6 +241,7 @@ function verdict(trial: Methods["history.undo"][1], forward: boolean): string {
 	const what = forward ? "apply" : "undo";
 	if (trial.already) return forward ? "The files already have this change." : "The files do not have this change any more.";
 	if (trial.conflicts.length) return `${what} would conflict with later edits in: ${clean(trial.conflicts.join(", "))}`;
+	if (trial.review) return `Cannot apply: ${clean(trial.review)}.`;
 	return `${what} would fit the files as they are now.`;
 }
 

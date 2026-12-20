@@ -4,6 +4,9 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { clean, flat } from "./format.ts";
 import type { Paid, RunRequest } from "./protocol.ts";
 
+/** Capture a tool call's owner; recheck after a wait, before using an answer. */
+export type SessionGuard = (session: string, signal?: AbortSignal) => () => void;
+
 /** A yes to every run on an account, for one session and, if the config says so, some minutes. */
 export interface Approval {
 	session: string;
@@ -88,6 +91,7 @@ export class Consent {
 		start: (request: RunRequest) => Promise<T>,
 		signal?: AbortSignal,
 	): Promise<T> {
+		const session = request.session ?? this.host.session();
 		try {
 			return await start(request);
 		} catch (error) {
@@ -96,9 +100,10 @@ export class Consent {
 			if (!paid) throw error;
 			if (!ctx.hasUI) throw new Error(`${(error as Error).message}. No question can be shown here, which counts as no; the user can agree in Pi's terminal.`);
 			// One dialog at a time: the answer to the first can settle the others.
-			const answer = this.last.then(() => this.ask(ctx, paid, request.task, signal));
+			const answer = this.last.then(() => this.ask(ctx, paid, request.task, session, signal));
 			this.last = answer.catch(() => {});
 			const said = await answer;
+			this.checkSession(session, signal);
 			const { account } = paid;
 			if (said === "no") throw new Error(`The user declined to pay for ${account}, so nothing was started. Do not ask for it again; go on without it.`);
 			if (said === "none") throw new Error(`Nobody answered whether to pay for ${account}, which counts as no, so nothing was started. Do not ask again on your own.`);
@@ -107,7 +112,8 @@ export class Consent {
 			}
 			// A run on the yes to every run is marked, so that the core does not start it once that yes has ended.
 			// The core stops it if the yes is withdrawn before the run starts, even before the core has it.
-			const grant = said === "every" ? this.granted.get(account) : undefined;
+			const grant = said === "every" ? this.active().find(([name]) => name === account)?.[1] : undefined;
+			if (said === "every" && !grant) throw new Error("Approval ended; no paid run started.");
 			const standing = grant && {
 				...(grant.until === undefined ? {} : { until: Math.floor(grant.until) }),
 				...(grant.given === undefined ? {} : { given_ms: Math.floor(grant.given) }),
@@ -116,13 +122,20 @@ export class Consent {
 		}
 	}
 
-	private async ask(ctx: Pick<ExtensionContext, "ui">, paid: Paid, task: string, signal?: AbortSignal): Promise<"every" | "once" | "no" | "none" | "unanswered"> {
+	// A request may wait for the core, another dialog, or the user's answer.
+	private checkSession(session: string | undefined, signal?: AbortSignal): asserts session is string {
 		signal?.throwIfAborted();
+		if (!session || this.host.session() !== session) throw new Error("Session changed; no paid run started.");
+	}
+
+	private async ask(ctx: Pick<ExtensionContext, "ui">, paid: Paid, task: string, session: string | undefined, signal?: AbortSignal): Promise<"every" | "once" | "no" | "none" | "unanswered"> {
+		this.checkSession(session, signal);
 		const { account, provider, model, cost } = paid;
 		if (this.active().some(([name]) => name === account)) return "every";
 		const before = this.refused.get(account);
 		if (before) return before === "no" ? "no" : "unanswered";
 		const minutes = await this.host.minutes();
+		this.checkSession(session, signal);
 		// Each yes names the action: a voice client such as pi-mobile then wants "yes, pay" said, not a bare yes.
 		const once = "Yes, pay for this run";
 		const always = `Yes, pay for every run on ${account} ${minutes ? `for ${minutes} minutes` : "in this session"}`;
@@ -133,10 +146,11 @@ export class Consent {
 		this.host.asking?.(account);
 		// The first option is preselected: a stray Enter must not spend money.
 		const picked = await ctx.ui.select(title, ["No", once, always], { blockedKind: "permission", ...(signal ? { signal } : {}) });
-		signal?.throwIfAborted();
-		const session = this.host.session();
-		if (picked === always && session) this.granted.set(account, { session, given: this.now() * 1000, ...(minutes ? { until: this.now() + minutes * 60 } : {}) });
-		if (picked === always) return session ? "every" : "once";
+		this.checkSession(session, signal);
+		if (picked === always) {
+			this.granted.set(account, { session, given: this.now() * 1000, ...(minutes ? { until: this.now() + minutes * 60 } : {}) });
+			return "every";
+		}
 		if (picked === once) return "once";
 		// Only an answer of the user's own is what they want; anything else is no for now.
 		const said = picked === "No" ? "no" : "none";

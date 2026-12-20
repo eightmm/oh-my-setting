@@ -4,9 +4,10 @@ import { execFile } from "node:child_process";
 import { basename } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Catalog } from "./catalog.ts";
 import { type Core, findCore } from "./core.ts";
 import * as format from "./format.ts";
-import { isLive, type Note, type Patch, type Project, type Run, type Schedule, type TerminalSession } from "./protocol.ts";
+import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession } from "./protocol.ts";
 import { Diff, detail } from "./review.ts";
 import { fireLine, line } from "./schedule.ts";
 import { ICONS } from "./view.ts";
@@ -22,6 +23,7 @@ export interface HubHost {
 	session?: string;
 	/** Pi's own model and who pays for it. */
 	main(): Promise<string | undefined>;
+	model?(): string | undefined;
 	/** OMS's terminal sessions on this computer, for the projects tab. */
 	sessions?(): Promise<TerminalSession[]>;
 	/** The goal of this session, if one is set: pause or resume it, or stop it. */
@@ -54,7 +56,8 @@ export class Hub implements Component {
 	/** Requests acknowledged by the core in this Hub, not terminal outcomes. */
 	private readonly cancelling = new Set<string>();
 	private selected: string | undefined;
-	private pages: Partial<Record<Tab, string>> = {};
+	private catalog: Catalog | undefined;
+	private refreshCatalog = false;
 	/** The models tab lists every model, not the newest of each family. */
 	private all = false;
 	private message = "Loading…";
@@ -77,6 +80,8 @@ export class Hub implements Component {
 	/** Notes kept for this project, this machine and the user, obsolete ones too. */
 	private notes: Note[] = [];
 	private note = 0;
+	/** What the core makes of each note, by id; absent from an older core. */
+	private assessments: Record<string, NoteAssessment> = {};
 	/** The note the next key deletes or keeps. */
 	private deleting: Note | undefined;
 	/** Every schedule that has not ended, or has news for a session. */
@@ -135,15 +140,25 @@ export class Hub implements Component {
 				this.plan = Math.min(this.plan, Math.max(0, this.plans.length - 1));
 				this.message = 'Nothing is scheduled. Ask the agent, such as "check CI every morning".';
 			} else if (this.tab === "memory") {
-				({ entries: this.notes } = await this.host.core.call("memory.recall", { cwd: this.host.cwd, obsolete: true }));
+				const { entries, assessments } = await this.host.core.call("memory.recall", { cwd: this.host.cwd, obsolete: true });
+				this.notes = entries;
+				this.assessments = assessments ?? {};
 				this.note = Math.min(this.note, Math.max(0, this.notes.length - 1));
 				this.message = "No notes. Ask the agent to remember something for later sessions.";
-			} else if (!this.pages[this.tab]) {
-				const { providers, models } = await this.host.core.call("providers.list", {});
+			} else if (!this.catalog || this.refreshCatalog) {
+				const refresh = this.refreshCatalog;
+				this.refreshCatalog = false;
+				this.message = "Loading…";
+				this.catalog = undefined;
+				this.problem = undefined;
+				const params = refresh ? { refresh } : {};
+				const data = await this.host.core.call("providers.list", { ...params, local_health: true }).catch((err: Error) => {
+					// Earlier protocol-5 cores reject new parameters before doing work.
+					if (!err.message.includes("unknown field `local_health`")) throw err;
+					return this.host.core.call("providers.list", params);
+				});
 				const main = await this.host.main();
-				this.pages.providers = [...(main ? [main] : []), ...providers.map((p) => format.provider(p, true))].join("\n");
-				const shown = providers.filter((p) => p.program).map((p) => format.models(p, models, this.all));
-				this.pages.models = [...shown, ...(this.all ? [] : format.hidden(models, "pressing a"))].join("\n");
+				this.catalog = new Catalog(data, main, this.host.model?.(), this.all);
 			}
 		} catch (error) {
 			this.message = this.problem = (error as Error).message;
@@ -308,6 +323,7 @@ export class Hub implements Component {
 	}
 
 	handleInput(data: string): void {
+		if (this.closed) return;
 		this.problem = this.said = undefined;
 		const ending = this.ending;
 		this.ending = false;
@@ -363,6 +379,23 @@ export class Hub implements Component {
 			return this.host.redraw();
 		}
 		const step = key("up", "k") ? -1 : key("down", "j") ? 1 : key("pageUp") ? -this.page : key("pageDown") ? this.page : 0;
+		if (!this.reader && (this.tab === "providers" || this.tab === "models")) {
+			const tab = this.tab;
+			if (key("r")) {
+				this.refreshCatalog = true;
+				void this.load();
+			} else if (step || key("end", "shift+g", "home")) {
+				this.catalog?.move(tab, step || (key("home") ? -Infinity : Infinity));
+			} else if (key("a") || (tab === "models" && key("space"))) {
+				if (tab === "models" && key("a")) this.all = !this.all;
+				this.catalog?.toggle(tab, key("a"));
+			} else if (key("enter")) {
+				const detail = this.catalog?.select(tab);
+				if (detail) this.reader = { run: "", ...detail };
+				this.top = 0;
+				this.follow = false;
+			}
+		}
 		if (key("escape", "q", "ctrl+c")) {
 			if (!this.reader && this.only && this.tab === "agents" && key("escape")) {
 				this.only = undefined;
@@ -372,6 +405,8 @@ export class Hub implements Component {
 			} else if (!this.reader) return this.host.done();
 			this.reader = undefined;
 			this.top = 0;
+		} else if (step && !this.reader && (this.tab === "providers" || this.tab === "models")) {
+			return this.host.redraw();
 		} else if (step && (this.reader || this.tab !== "agents")) {
 			this.top += step;
 			this.follow = false;
@@ -381,11 +416,6 @@ export class Hub implements Component {
 			if (this.current?.patch) void this.load();
 		} else if (key("end", "shift+g")) {
 			this.follow = true;
-		} else if (key("a") && this.tab === "models") {
-			this.all = !this.all;
-			delete this.pages.models;
-			this.top = 0;
-			void this.load();
 		} else if (key("tab") && !this.reader) {
 			this.tab = TABS[(TABS.indexOf(this.tab) + 1) % TABS.length] ?? "agents";
 			this.top = 0;
@@ -438,7 +468,10 @@ export class Hub implements Component {
 	render(width: number): string[] {
 		const { theme } = this.host;
 		const rule = theme.fg("borderMuted", "─".repeat(width));
-		const tabs = TABS.map((t) => (t === this.tab ? theme.bold(theme.fg("accent", t)) : theme.fg("dim", t)));
+		const tabs = TABS.flatMap((t) => {
+			const name = t === "providers" ? "subscriptions" : t;
+			return t === this.tab ? [theme.bold(theme.fg("accent", name))] : width < 68 ? [] : [theme.fg("dim", name)];
+		});
 		const run = this.current;
 		// A patch whose verify command failed is not offered; `a` still applies it. What a
 		// verify of a run wrote is never applied.
@@ -446,7 +479,9 @@ export class Hub implements Component {
 		const keys = this.reader?.diff
 			? `↑↓ scroll · n/p file · ${apply}v verdict · esc back`
 			: this.reader
-				? "↑↓ scroll · end follow · x cancel · esc back"
+				? this.reader.run ? "↑↓ scroll · end follow · x cancel · esc back" : "↑↓ scroll · esc back"
+				: width < 70 && (this.tab === "models" || this.tab === "providers")
+					? width < 34 ? "↵  a  r  tab  esc" : this.tab === "models" ? "↵ info  space  a  r refresh  tab" : "↵ info  a all  r refresh  tab"
 				: this.tab === "agents"
 					? `↑↓ · ${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab projects · esc ${this.only ? "all projects" : "close"}`
 					: this.tab === "projects"
@@ -454,10 +489,10 @@ export class Hub implements Component {
 						: this.tab === "memory"
 						? "↑↓ · o obsolete · x delete · tab next · esc close"
 						: this.tab === "models"
-							? `↑↓ scroll · a ${this.all ? "newest only" : "all models"} · tab next · esc close`
+							? `↑↓ · space fold · enter details · a ${this.all ? "newest only" : "all models"} · tab next · r refresh · esc close`
 						: this.tab === "schedules"
 							? "↑↓ · p pause/resume · x cancel · tab next · esc close"
-						: "↑↓ scroll · tab next · esc close";
+						: "↑↓ · enter details · a all logins · r refresh · tab next · esc close";
 		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
 		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}  ${theme.fg("dim", "g pause/resume · e end")}`, ""] : [];
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
@@ -488,7 +523,7 @@ export class Hub implements Component {
 		if (this.tab === "memory") return this.memory();
 		if (this.tab === "projects") return this.overview(width);
 		if (this.tab === "schedules") return this.schedules(width);
-		if (this.tab !== "agents") return this.scroll(this.pages[this.tab] ?? this.message, width);
+		if (this.tab !== "agents") return this.catalog?.render(this.tab, this.host.theme, width, this.page) ?? [` ${format.flat(this.message)}`];
 		if (!this.runs.length) return [` ${this.host.theme.fg("dim", this.message)}`];
 		const { theme } = this.host;
 		const current = this.current as Run;
@@ -560,8 +595,12 @@ export class Hub implements Component {
 		return this.notes.slice(start, start + size).map((n, i) => {
 			const mark = start + i === this.note ? theme.fg("accent", "›") : " ";
 			const where = `${n.scope} ${n.kind.replace("_", " ")}${n.key ? ` · ${format.clean(n.key)}` : ""}`;
-			const line = ` ${mark} ${n.id} ${theme.fg("muted", `[${where}]`)} ${format.clean(n.content).replace(/\n/g, " ")}`;
-			return n.status === "obsolete" ? theme.fg("dim", `${line} (obsolete)`) : line;
+			const confidence = this.assessments[n.id]?.confidence;
+			const doubt = confidence === "recheck" ? "needs recheck" : confidence === "inferred" ? "inferred" : "";
+			const line = ` ${mark} ${n.id} ${theme.fg("muted", `[${where}]`)}${doubt ? ` ${theme.fg("warning", doubt)}` : ""} ${format.clean(n.content).replace(/\n/g, " ")}`;
+			if (n.status !== "obsolete") return line;
+			const next = n.superseded_by && this.notes.find((entry) => entry.id === n.superseded_by);
+			return theme.fg("dim", `${line} (obsolete${next ? `, see ${format.clean(next.id)}` : ""})`);
 		});
 	}
 
