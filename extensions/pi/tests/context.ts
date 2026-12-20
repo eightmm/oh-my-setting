@@ -1,25 +1,38 @@
-// What OMS adds to each request of Pi's main model: the real Pi, pinned in
-// package.json, sends its first request ("hi") to a local stand-in model, once
-// without the extension and once with it and the core. Pi's built-in tool_search
-// is loaded both times, as in a Pi started without -ne. Run: node tests/context.ts
-//
-// Tokens are characters/4, an estimate: each vendor counts its own way, and no
-// tokenizer is a dependency here. Characters are those of the system prompt,
-// the user message and the tool declarations as sent (JSON).
+// Capture two requests from the pinned Pi, not the tool definitions before Pi
+// prepares them. Only synthetic fixtures. Run `node tests/context.ts` for sizes,
+// or append `--tokenize http://127.0.0.1:8000/tokenize MODEL` for template counts.
+import assert from "node:assert/strict";
 import { type Request, launch, model, rig } from "./rig.ts";
 
 interface Tool {
 	function: { name: string; description: string; parameters: object };
 }
 
-async function first(oms: boolean): Promise<Request> {
+const [, , option, address, id] = process.argv;
+const endpoint = address ? new URL(address) : undefined;
+if (option !== undefined) {
+	assert.equal(option, "--tokenize");
+	assert.ok(id && endpoint && endpoint.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(endpoint.hostname));
+	assert.ok(!endpoint.username && !endpoint.password && endpoint.pathname === "/tokenize" && !endpoint.search && !endpoint.hash);
+}
+
+async function measure(oms: boolean) {
 	const r = rig();
-	const { requests, close } = await model(r.home, () => "ok");
+	let ready = 0;
+	const { requests, close } = await model(r.home, (turn) => {
+		if (turn !== 1) return "ok";
+		ready = performance.now() - start;
+		return [["read", { path: "a.txt" }]];
+	});
+	const start = performance.now();
 	const session = launch(r.repo, ["--model", "local/local", "-e", "builtin:tool-search"], { oms });
 	try {
 		session.send({ id: "1", type: "prompt", message: "hi" });
-		await session.until(/"type":"agent_end"/);
-		return requests[0];
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(requests.length, 2);
+		assert.equal(r.calls().length, 0);
+		assert.ok(JSON.stringify(requests[1].messages.at(-1)).includes("hello"));
+		return { requests, ready, settled: performance.now() - start };
 	} finally {
 		await session.stop();
 		close();
@@ -27,25 +40,96 @@ async function first(oms: boolean): Promise<Request> {
 	}
 }
 
-const tokens = (chars: number) => Math.round(chars / 4);
-const system = (request: Request): string => request.messages[0].content;
-const tools = (request: Request): Tool[] => request.tools ?? [];
-const size = (request: Request) => JSON.stringify(request.messages).length + JSON.stringify(tools(request)).length;
+// The local server applies its own chat template. This is neither billing nor
+// a cache-hit measurement. Do not follow a redirect or save a request body.
+async function size({ messages, tools }: Request): Promise<number> {
+	if (!endpoint) return JSON.stringify(messages).length + JSON.stringify(tools).length;
+	const response = await fetch(endpoint, {
+		method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
+		headers: { "content-type": "application/json" }, body: JSON.stringify({ model: id, messages, tools }),
+	});
+	assert.ok(response.ok, `tokenizer returned ${response.status}`);
+	const result = (await response.json()) as { count: number };
+	assert.ok(Number.isSafeInteger(result.count) && result.count > 0);
+	return result.count;
+}
 
-const alone = await first(false);
-const both = await first(true);
-const before = new Map(tools(alone).map((t) => [t.function.name, JSON.stringify(t).length]));
-const rows: [string, number][] = [
-	["system prompt", system(both).length - system(alone).length],
-	...tools(both).flatMap((t): [string, number][] => {
-		const added = JSON.stringify(t).length - (before.get(t.function.name) ?? 0);
-		return added ? [[before.has(t.function.name) ? `${t.function.name} (its additions)` : t.function.name, added]] : [];
-	}),
-];
-const line = (name: string, chars: number) => `${name.padEnd(28)} ${String(chars).padStart(7)} ${String(tokens(chars)).padStart(7)}`;
-console.log(`${"".padEnd(28)} ${"chars".padStart(7)} ${"tokens".padStart(7)} (chars/4)`);
-console.log(line("Pi alone", size(alone)));
-console.log(line("Pi and OMS", size(both)));
-console.log(line("added by OMS", size(both) - size(alone)));
-for (const [name, chars] of rows) console.log(line(`  ${name}`, chars));
-console.log(`declared tools: ${tools(both).map((t) => t.function.name).join(", ")}`);
+// Both captures come from the same empty fixture: no project rules, skills,
+// worker, memory, history or active goal. Count the framing with the user.
+async function standalone({ messages, tools }: Request) {
+	assert.equal(messages[0].role, "system");
+	assert.equal(messages[1].role, "user");
+	const user = await size({ messages: [messages[1]], tools: [] });
+	const pair = await size({ messages: messages.slice(0, 2), tools: [] });
+	const dialog = await size({ messages, tools: [] });
+	return { userAndFraming: user, system: pair - user, afterUser: dialog - pair, tools: (await size({ messages, tools })) - dialog };
+}
+
+// Split only the *new* descriptions out of the declaration, including those
+// on individual fields. Leave Pi's original bash text and fields in place.
+function withoutNewDescriptions(tool: Tool, previous?: Tool): Tool {
+	const copy = structuredClone(tool);
+	function visit(value: unknown, old: unknown) {
+		if (!value || typeof value !== "object") return;
+		for (const [key, child] of Object.entries(value)) {
+			const prior = old && typeof old === "object" ? Reflect.get(old, key) : undefined;
+			if (key === "description" && typeof child === "string" && prior === undefined) Reflect.deleteProperty(value, key);
+			else visit(child, prior);
+		}
+	}
+	visit(copy, previous);
+	return copy;
+}
+
+// Marginal costs depend on the replacement order and tokenizer boundaries.
+// Reconcile with the actual second arm, including any reordered declarations.
+async function compare(alone: Request, both: Request) {
+	const request = { messages: alone.messages, tools: [...alone.tools] as Tool[] };
+	const before = await size(request);
+	let last = before;
+	const added: Record<string, number> = {};
+	const descriptions: Record<string, number> = {};
+	async function delta(name: string) {
+		const next = await size(request);
+		added[name] = next - last;
+		last = next;
+	}
+	request.messages = [alone.messages[0], ...both.messages.slice(1)];
+	await delta("conversation");
+	const [system, ...rest] = both.messages;
+	const lines: string[] = system.content.split("\n");
+	const guidelines = (line: string) => /oms_|tool_search|background: true/.test(line);
+	request.messages = [{ ...system, content: lines.filter((line) => !guidelines(line)).join("\n") }, ...rest];
+	const withoutRules = await size(request);
+	request.messages = both.messages;
+	await delta("system");
+	const guidelinesWithinSystem = last - withoutRules;
+	for (const tool of both.tools as Tool[]) {
+		const name = tool.function.name;
+		const index = request.tools.findIndex((t) => t.function.name === name);
+		if (index >= 0 && JSON.stringify(request.tools[index]) === JSON.stringify(tool)) continue;
+		const at = index < 0 ? request.tools.length : index;
+		request.tools[at] = withoutNewDescriptions(tool, request.tools[at]);
+		const bare = await size(request);
+		request.tools[at] = tool;
+		await delta(name);
+		descriptions[name] = last - bare;
+	}
+	request.tools = both.tools;
+	await delta("order_or_removed");
+	const base = await standalone(alone);
+	assert.equal(Object.values(base).reduce((a, b) => a + b), before);
+	assert.equal(Object.values(added).reduce((a, b) => a + b), last - before);
+	return { standalone: before, oms: last, overhead: last - before, base, added, includedInAdded: { guidelinesWithinSystem, descriptions } };
+}
+
+const alone = await measure(false);
+const both = await measure(true);
+const timings = ({ ready, settled }: typeof alone) => ({ firstMs: ready, settledMs: settled });
+console.log(JSON.stringify({
+	unit: endpoint ? "chat template tokens" : "JSON UTF-16 units, not tokens", model: id,
+	fixture: { standalone: timings(alone), oms: timings(both) },
+	declared: both.requests[0].tools.map((t: Tool) => t.function.name),
+	first: await compare(alone.requests[0], both.requests[0]),
+	afterRead: await compare(alone.requests[1], both.requests[1]),
+}, null, 2));

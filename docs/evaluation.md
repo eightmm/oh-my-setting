@@ -184,6 +184,89 @@ about 1,500 to 170 MB and a request from 17,800 to 11,900 tokens. Then: the main
 asking for a result that was still being made (four calls, two after the fix); a read-only agy, refused a `find`,
 said the files did not exist; and `/new` switched the advisor off silently.
 
+### Actual request inputs and a rejected deferred-worker trial (2026-12-20)
+
+From `extensions/pi`, `node tests/context.ts` reports JSON UTF-16 lengths,
+**not tokens**. For a local server implementing the matching chat template,
+append `--tokenize http://127.0.0.1:8000/tokenize MODEL`. This opt-in measurement
+sends the two synthetic Pi requests to a loopback tokenizer, not to inference.
+No prompt contents are recorded. Historical character-based figures above are
+not comparable. The regression test bounds the declarations and rules at 3,938
+characters; it does not use that as an estimate of provider usage.
+
+With Pi 1.10.0 and a Qwen4 template, one controlled first request was 1,527
+standalone (23 user and framing, 698 system, 806 tools), 2,659 with OMS.
+A trial deferring `oms_agents` and shortening rules gave 1,526 vs 2,090.
+After a `read` both grew by 39. Relative to the same standalone declarations,
+replace the conversation, system, then tools in wire order. Costs below are
+marginal in that order. Descriptions are **included**, not another cost.
+
+| Extra input | Retained (description subset) | Share | Trial | Why present |
+|---|---:|---:|---:|---|
+| System guidelines | 232 | 20% | 214 | Discovery, status and background behavior |
+| `bash` extensions | 81 (53) | 7% | 66 | Background command and verification options |
+| `oms_agents` | 499 (242) | 44% | 0 | Direct access to a worker |
+| `oms_status` | 158 (73) | 14% | 122 | Direct status without a search |
+| Native `tool_search` | 162 (103) | 14% | 162 | Find deferred tools |
+| Conversation and order | 0 | 0% | 0 | No extra message or tool result in this fixture |
+
+No project rules, skills, notes, checkpoint, worker or goal in the fixture.
+No model-visible HUD, workspace, provider or quota snapshot was observed.
+The retained `oms_agents` declaration is the largest cost. Even the native
+search alone is over 10% of this small standalone request. Disabling it
+would lose discovery; the overhead target is not met.
+
+In an alternating three-arm run with a fixed responder, 50 small edits each
+passed file checks with zero worker starts. Times include fresh Pi startup;
+no generation latency. Counts sum both requests, not outputs or billed usage.
+
+| Arm | Template input median | First request ms median / p95 | Settled ms median / p95 |
+|---|---:|---:|---:|
+| Pi alone | 3,157 | 167.28 / 172.56 | 182.02 / 202.65 |
+| OMS `42e661b61c0f` | 5,421 | 214.05 / 220.52 | 282.05 / 283.68 |
+| Deferred worker and shorter rules | 4,284.5 | 215.63 / 220.24 | 282.15 / 284.40 |
+
+The extra input fell about 50%, but that is still 36% above Pi. Neither time
+improved beyond control variation. In 21 prescribed lookups per OMS arm,
+all expected tools became visible; requests rose from 39 to 42, summed input
+fell from 114,484 to 100,777. This measures availability, **not** spontaneous
+model selection. A separate live baseline stopped 28 of 42 trials at a GPU
+admission check and two at the tool allowlist. Do not infer model quality,
+speed or cache hits from that incomplete comparison.
+
+In four alternating Qwen4 trials of 21 paired requests each (seven tool
+families, Korean and English), only native search could run. The first
+non-search proposal had to name the requested tool and action, alone,
+within four requests. No actual handoff, review or schedule took place.
+Control vs deferred: 13/17, 13/18, 14/18 and 14/18 correct out of 21 per
+arm. The last three are wording changes on the same development prompts,
+not independent holdouts. On the last trial input was 116,932 vs 104,588,
+output 2,344 vs 3,018, requests 36 vs 39. No cache counts were reported.
+All missed the predeclared 20/21 minimum. **Keep direct worker access**;
+the lower token count is an experiment, not a shipped improvement.
+
+### Deterministic log extraction
+
+In a private `output.digest` fixture at three sizes the old reduction kept
+only four of eleven selected records. Seven diagnostics and measurements
+hidden in routine prefixes or overwritten progress were lost. The new
+reduction kept all eleven byte-for-byte at every size, with correct original
+line ranges. Negative controls (unrecognized text, malformed JSON and a diff)
+were unchanged. No inference. Raw Qwen4 compatibility-tokenizer counts are
+neither chat-template totals nor measured savings on a billed request.
+
+| Synthetic bytes | Raw → reduced tokens | Before ms | After ms |
+|---:|---:|---:|---:|
+| 10,000 | 4,129 → 327 | 0.22 / 0.49 | 0.71 / 1.79 |
+| 100,000 | 41,578 → 335 | 2.04 / 3.47 | 4.23 / 4.88 |
+| 1,000,000 | 422,131 → 340 | 19.27 / 28.08 | 9.19 / 16.62 |
+
+Times are median / p95 of 18 warm stdio RPCs per release build and size,
+in alternating blocks after two control blocks. Small logs took longer.
+The 1 MB control median varied from 6.81 to 19.27 ms across phases, so
+this is evidence for retention, not a speedup. These are intentionally
+repetitive test logs; a file of unique data need not compress at all.
+
 ## Plain requests
 
 The user of OMS should not need its commands. Eight requests, in Korean and
