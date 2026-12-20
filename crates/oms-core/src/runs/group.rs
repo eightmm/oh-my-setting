@@ -805,6 +805,22 @@ impl Manager {
         self.end_group(group, cancelled).await;
     }
 
+    /// A prerequisite and a final patch must pass the same admission check.
+    /// A missing record is not a successful part with no changes.
+    fn stack_input(&self, group: &Group, part: &Part) -> std::result::Result<RunRecord, String> {
+        if !part.outside.is_empty() {
+            return Err("changed files outside its scope".into());
+        }
+        let id = part.runs.last().ok_or("it has no run")?;
+        let run = self
+            .get(id)
+            .map_err(|e| format!("its run cannot be read: {}", e.message))?;
+        if group.check_required && !run.verified.as_ref().is_some_and(|v| v.passed) {
+            return Err("its check failed or did not run".into());
+        }
+        Ok(run)
+    }
+
     async fn start_part(
         self: &Arc<Self>,
         group: &mut Group,
@@ -837,11 +853,18 @@ impl Manager {
         }
         if !needed.is_empty() {
             // Its copy starts from the changes of the parts it builds on.
-            let patches: Vec<PathBuf> = needed
-                .iter()
-                .filter_map(|b| group.parts[*b].runs.last())
-                .filter_map(|id| self.get(id).ok()?.patch.map(PathBuf::from))
-                .collect();
+            let mut patches = Vec::new();
+            for &b in &needed {
+                match self.stack_input(group, &group.parts[b]) {
+                    Ok(run) => patches.extend(run.patch.map(PathBuf::from)),
+                    Err(why) => {
+                        let text = format!("part {}: {why}", b + 1);
+                        group.parts[at].state = PartState::Blocked;
+                        group.parts[at].error = Some(Failure::invalid(text));
+                        return;
+                    }
+                }
+            }
             let refs: Vec<&Path> = patches.iter().map(PathBuf::as_path).collect();
             let dir = self.store.group_dir(&group.id);
             let out = dir.join(format!("start-{}.patch", part.label));
@@ -921,18 +944,9 @@ impl Manager {
                 Some(format!("{:?}", part.state).to_lowercase())
             } else if let Some(b) = left.iter().find(|b| needs(&group.parts, at, **b)) {
                 Some(format!("builds on part {}", group.parts[*b].label))
-            } else if !part.outside.is_empty() {
-                // The files are in `outside`; the reason stays short for labels.
-                Some("changed files outside its scope".into())
             } else {
-                match part.runs.last().map(|id| self.get(id)) {
-                    Some(Ok(run))
-                        if group.check_required
-                            && !run.verified.as_ref().is_some_and(|v| v.passed) =>
-                    {
-                        Some("its check failed or did not run".into())
-                    }
-                    Some(Ok(run)) => {
+                match self.stack_input(group, part) {
+                    Ok(run) => {
                         match run.patch {
                             Some(patch) => {
                                 taken.push((at, PathBuf::from(patch), paths(&run.changed_files)))
@@ -941,8 +955,7 @@ impl Manager {
                         }
                         None
                     }
-                    Some(Err(e)) => Some(format!("its run cannot be read: {}", e.message)),
-                    None => Some("it has no run".into()),
+                    Err(why) => Some(why),
                 }
             };
             if let Some(why) = why {

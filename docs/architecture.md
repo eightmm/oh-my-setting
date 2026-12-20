@@ -282,8 +282,9 @@ the others to end and be told; only cancelling the group ends it `cancelled`.
 **A batch** (`batch` with `parts: [{task, scope, after}]`, 2 to 12 of them) writes
 the parts in parallel. The files are taken once, as for a write run, and every
 part's copy starts from them; a part with `after` (numbers of other parts) starts
-once those have succeeded, from their patches put on those files, and is `blocked`
-if one did not succeed or their patches do not fit. Ready parts are all started:
+once those have succeeded, from their patches put on those files. A dependent
+part is `blocked` before dispatch if a prerequisite failed, went outside its scope,
+lacks a passing required check, or cannot be stacked. Independent parts may still run:
 how many work at once is decided by the same places, per-login limits and routing as
 any run, not by a fixed count. `scope` paths (from the caller's directory, inside
 the repository) go into the part's prompt; files changed outside them are named and

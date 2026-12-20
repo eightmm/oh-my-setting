@@ -2573,6 +2573,28 @@ fn individually_green_parts_cannot_offer_a_failing_integration() {
     let rig = Rig::new();
     let mut c = rig.serve();
     fs::write(rig.repo.join("mine"), "unchanged").unwrap();
+    // A failed or unavailable prerequisite check rules its patch out of the
+    // stack. No downstream worker should see that patch, even temporarily.
+    let gated = group(
+        &mut c,
+        "agent.batch",
+        json!({"request":{"action":"delegate","task":"FAKE=put","cwd":rig.repo,"verify":"test ! -f broken"},
+            "tasks":[{"task":"PUT=broken"},{"task":"PUT=dependent","after":[1]},{"task":"PUT=independent"}]}),
+    ).unwrap();
+    let child = &gated["group"]["parts"][1];
+    assert_eq!(child["state"], "blocked", "{child}");
+    assert_eq!(child["runs"], json!([]));
+    assert_eq!(
+        child["error"]["message"],
+        "part 1: its check failed or did not run"
+    );
+    assert_eq!(
+        gated["group"]["parts"][2]["runs"].as_array().unwrap().len(),
+        1
+    );
+    if boundary() {
+        assert_eq!(gated["group"]["combined"]["parts"], json!(["3"]));
+    }
     let check = |c: &mut Client, verify: &str| {
         let request = json!({"action":"delegate","task":"FAKE=put","cwd":rig.repo,"verify":verify});
         let tasks: Vec<_> = (1..=5)
@@ -2756,8 +2778,10 @@ fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_tw
         {"task": "PUT=a.txt one"},
         {"task": "PUT=a.txt two"},
         {"task": "PUT=b PUT=c", "scope": ["b"]},
-        {"task": "FAKE=crash@codex FAKE=crash@claude FAKE=crash@agy FAKE=crash@kiro FAKE=crash@pi", "after": [3]},
+        {"task": "FAKE=crash@codex FAKE=crash@claude FAKE=crash@agy FAKE=crash@kiro FAKE=crash@pi"},
         {"task": "PUT=d", "after": [4]},
+        {"task": "PUT=h", "after": [1, 3]},
+        {"task": "PUT=i", "after": [6]},
     ]);
     let done = group(
         &mut c,
@@ -2767,12 +2791,17 @@ fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_tw
     .unwrap();
     let parts = done["group"]["parts"].as_array().unwrap();
     assert_eq!(parts[2]["outside"], json!(["c"]));
+    // An independent crash is still retried; neither its dependents nor
+    // the parts that would receive out-of-scope changes spend a run.
+    assert_eq!(parts[3]["state"], "failed");
+    assert_eq!(parts[3]["runs"].as_array().unwrap().len(), 2);
+    for part in &parts[4..] {
+        assert_eq!(part["state"], "blocked", "{part}");
+        assert_eq!(part["runs"], json!([]));
+    }
     assert_eq!(
-        (
-            &parts[4]["state"],
-            parts[4]["runs"].as_array().unwrap().len()
-        ),
-        (&json!("blocked"), 0)
+        parts[5]["error"]["message"],
+        "part 3: changed files outside its scope"
     );
     let combined = &done["group"]["combined"];
     assert_eq!(
@@ -2796,7 +2825,9 @@ fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_tw
         [
             "3: changed files outside its scope",
             "4: failed",
-            "5: blocked"
+            "5: blocked",
+            "6: blocked",
+            "7: blocked"
         ]
     );
     assert_eq!(combined["patch"], Value::Null);
