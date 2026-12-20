@@ -703,7 +703,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             };
             if limit {
                 // Each limit in a row waits longer, so a reset that is not one cannot spin.
-                goal.limits += 1;
+                goal.limits = goal.limits.saturating_add(1);
             }
             let floor = BACKOFF[(goal.limits.max(1) as usize - 1).min(BACKOFF.len() - 1)];
             let until = until.map(|at| at.max(now + floor));
@@ -719,7 +719,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             // The turn that met the limit counts, so a plan that never resets as said
             // cannot wake it forever.
             if limit {
-                goal.turns += 1;
+                goal.turns = goal.turns.saturating_add(1);
             }
             if limit && goal.turns >= goal.max_turns {
                 (goal.state, goal.until) = (State::Stopped, None);
@@ -1190,8 +1190,8 @@ fn tick(
 
 /// The fixed rules after a turn of an active goal.
 fn settle(goal: &mut Goal, tools: u32, tokens: u64, continued: bool, met: bool, now: i64) -> Next {
-    goal.turns += 1;
-    goal.tokens += tokens;
+    goal.turns = goal.turns.saturating_add(1);
+    goal.tokens = goal.tokens.saturating_add(tokens);
     let listed = !goal.items.is_empty();
     let verified = goal.items.iter().all(|i| i.done && i.verified);
     // With a separate check, prose items are notes, but a criterion that names
@@ -1207,13 +1207,13 @@ fn settle(goal: &mut Goal, tools: u32, tokens: u64, continued: bool, met: bool, 
         return Next::Met;
     }
     goal.idle = match continued && tools == 0 {
-        true => goal.idle + 1,
+        true => goal.idle.saturating_add(1),
         false => 0,
     };
     let (stop, next) = if goal.idle >= IDLE {
         let why = format!("{IDLE} continuations in a row called no tool");
         (why, Next::Stopped)
-    } else if goal.same + 1 >= SAME_FAILS {
+    } else if goal.same >= SAME_FAILS - 1 {
         let why = format!("the check failed the same way {SAME_FAILS} times in a row");
         (why, Next::Stopped)
     } else if goal.turns >= goal.max_turns {
@@ -1310,6 +1310,15 @@ mod tests {
         let mut g = goal(0);
         assert_eq!(settle(&mut g, 1, 1200, true, false, 0), Next::Capped);
         assert_eq!(g.reason.as_deref(), Some("1200 tokens"));
+
+        // A malformed cost report must not wrap a capped budget back to zero.
+        let mut g = goal(0);
+        g.tokens = 1;
+        assert_eq!(settle(&mut g, 1, u64::MAX, true, false, 0), Next::Capped);
+        assert_eq!(g.tokens, u64::MAX);
+        let mut g = goal(0);
+        g.same = u32::MAX;
+        assert_eq!(settle(&mut g, 1, 1, true, false, 0), Next::Stopped);
 
         let mut g = goal(0);
         g.deadline = Some(100);
