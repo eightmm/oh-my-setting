@@ -64,9 +64,11 @@ static ROUTINE: LazyLock<RegexSet> = LazyLock::new(|| {
         // Packages and images.
         r"^(Get|Hit|Ign):\d+ |^(Selecting previously unselected|Preparing to unpack|Unpacking|Setting up|Processing triggers for) \S",
         r"^[0-9a-f]{12}: (Pulling|Waiting|Verifying|Download|Extracting|Pull complete|Already exists)",
-        // A bar that was drawn as a line of its own.
-        r"^\s*\[?[-=#>█▓▒░━╸ ]{8,}\]?\s*\d{1,3}(\.\d+)?%|^\s*\d{1,3}(\.\d+)?%\s*[\[|]",
     ])
+});
+/// A progress bar, not a test name followed by a percentage.
+static BAR: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(r"^\s*\[?[-=#>█▓▒░━╸ ]{8,}\]?\s*\d{1,3}(\.\d+)?%|^\s*\d{1,3}(\.\d+)?%\s*[\[|]")
 });
 /// One step of many. The first and the last ones of a row stay.
 static STEP: LazyLock<Regex> = LazyLock::new(|| {
@@ -116,6 +118,7 @@ static DIFF: LazyLock<Regex> =
 static FAILED: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
         r"(?i:\b(error|errors|fatal|panicked|exception|segmentation fault|undefined reference|out of memory|killed|failed|failures?|not ok|no such file|command not found|assertion)\b)",
+        r"|(?i:\b(illegal memory access|device.side assert|oom[_ -]?kill\w*|out_of_memory|time limit exceeded)\b)",
         r"|\w(Error|Exception)\b|^E {2,}|\bFAIL\b|^\s*[✖✗×] |^Traceback |^---- .+ ----$",
     ))
 });
@@ -170,11 +173,20 @@ fn side(lines: &[&str], at: usize) -> Option<String> {
     ))
 }
 
+/// An interleaved diagnostic takes precedence over a routine prefix. A bar
+/// can also carry a measurement or checkpoint that must not be overwritten.
+fn significant(line: &str, progress: bool) -> bool {
+    FAILED.is_match(line)
+        || WARNED.is_match(line)
+        || NOT_FINITE.is_match(line)
+        || (progress && MILESTONE.is_match(line))
+}
+
 /// The last state of a line that was drawn several times, and how many went.
 fn settled(line: &str) -> (&str, usize) {
     let body = bare(line);
     match body.rsplit_once('\r') {
-        Some((before, last)) if PROGRESS.is_match(body) => {
+        Some((before, last)) if PROGRESS.is_match(body) && !significant(body, true) => {
             // A final blank only clears the bar.
             let last = match last.trim() {
                 "" => before.rsplit('\r').find(|s| !s.trim().is_empty()),
@@ -225,8 +237,13 @@ fn noise(lines: &[&str]) -> Vec<bool> {
             continue;
         }
         let probe = PROBE_OK.is_match(&plain) && !PROBE_BAD.is_match(&plain);
-        if probe || ROUTINE.is_match(&plain) {
-            noise[at] = true;
+        let bar = plain.contains('%') && BAR.is_match(&plain);
+        if bar || probe || ROUTINE.is_match(&plain) {
+            if significant(&plain, bar) {
+                row(&mut steps, &mut noise);
+            } else {
+                noise[at] = true;
+            }
         } else if is_step(&plain) {
             // A series is made of lines that differ in numbers alone.
             let now = DIGITS.replace_all(&plain, "0");
@@ -634,6 +651,27 @@ mod tests {
             "100%|██████| 300/300 [00:30<00:00, 9.9it/s]\nsaved\n"
         );
         assert_eq!(short.dropped, 301);
+
+        // Cargo and progress prefixes are not evidence of success. Pipes can
+        // interleave another process's stderr, even before a carriage return.
+        let evidence = [
+            "   Compiling mod: src/m.rs:76:3: error: no impl",
+            " 50%|██  | 50/100 train.py:82 CUDA out of memory: 23.75 GiB",
+            " 51%|██  | 51/100 loss=NaN",
+            " 52%|██  | 52/100 slurmstepd: error: Detected 1 oom_kill event",
+            " 53%|██  | 53/100 UserWarning: 24.1 ms at cpu.py:7",
+            " 54%|██  | 54/100 kernel.cu:9: illegal memory access\r55%|██  | 55/100",
+            " 56%|██  | 56/100 eval_loss=0.0381",
+        ];
+        let interleaved = rows(50, "   Compiling dep-§")
+            + &evidence.join("\n")
+            + "\n"
+            + &rows(50, "   Compiling lib-§");
+        let short = reduce(&interleaved);
+        for line in evidence {
+            assert!(short.text.contains(line), "missing {line}: {}", short.text);
+        }
+        assert_eq!(short.dropped, 100);
 
         let warned = "start\n".to_string()
             + &"/x/y.py:3: UserWarning: slow path\n  warnings.warn(text)\n".repeat(80)

@@ -395,8 +395,10 @@ so it stays right when the middle is dropped.
 
 `output.digest` leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
-rows, errors, warnings, non-finite numbers and JSON data stay. It decides by fixed
-patterns, keeps everything else word for word and leaves diffs alone. Long
+rows, recognized errors, warnings and non-finite numbers take precedence over
+routine prefixes, including diagnostics overwritten by a progress bar. Unrecognized
+lines and JSON records stay verbatim. This is a fixed set of patterns, not a
+complete log parser. Diffs are left alone. Long
 foreground output goes through it before it first enters the context, so no
 prompt cache is lost, and the result names the file with the whole.
 
