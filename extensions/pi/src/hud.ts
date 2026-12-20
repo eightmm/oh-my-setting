@@ -89,7 +89,7 @@ export class Hud {
 	private placed: Promise<void> | undefined;
 	private readonly resized = () => {
 		clearTimeout(this.resizing);
-		this.resizing = setTimeout(() => void this.fit(), RESIZE_MS).unref();
+		this.resizing = setTimeout(() => void this.fit(true), RESIZE_MS).unref();
 	};
 
 	constructor(host: HudHost, mode: HudMode) {
@@ -135,6 +135,8 @@ export class Hud {
 	/** `keep` leaves the pane to the next session in this Pi. */
 	stop(keep: boolean): void {
 		this.reading++;
+		this.view.providers = undefined;
+		this.view.problem = undefined;
 		for (const timer of this.timers.splice(0)) clearInterval(timer);
 		clearInterval(this.tick);
 		clearTimeout(this.git.timer);
@@ -182,7 +184,7 @@ export class Hud {
 	}
 
 	/** Opens, moves or closes the pane for the size and shape of the room it has. */
-	private async fit(): Promise<void> {
+	private async fit(resized = false): Promise<void> {
 		if (!this.ctx) return;
 		this.pane ??= shelf[PANES];
 		delete shelf[PANES];
@@ -228,6 +230,9 @@ export class Hud {
 			opening.window = found.height;
 			this.pane = opening;
 			opening.open(to).then(this.resized, () => opening.close(false));
+			// Startup already requests a snapshot after placement. A compact-to-pane
+			// resize needs one too: the compact widget never probes local models.
+			if (resized) void this.limits();
 		} else if (pane.area !== now && found.at) {
 			// In the same area another size or side is the user's choice. A height the user
 			// dragged it to stays in another window, as far as Pi keeps its lines.
@@ -328,7 +333,7 @@ export class Hud {
 			this.view.problem = undefined;
 		} catch (error) {
 			if (reading !== this.reading) return;
-			this.view.providers = undefined;
+			// Retain the account names, but never present a failed refresh as current.
 			this.view.problem = `limits: ${(error as Error).message}`;
 		}
 		this.paint();

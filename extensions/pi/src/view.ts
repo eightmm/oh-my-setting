@@ -135,15 +135,15 @@ export function accounts(providers: Provider[]) {
 }
 
 /** The pane and the Hub use the same active window and refusal rules. */
-export function balance(p: Provider, group: string | undefined, theme: Paint, room: number, now: number): string {
+export function balance(p: Provider, group: string, theme: Paint, room: number, now: number): string {
 	if (!p.program) return theme.fg("dim", "not installed");
 	if (p.auth !== "ok") return theme.fg("warning", p.auth === "required" ? "login required" : "login unknown");
 	if (p.billing === "metered") return theme.fg("warning", "paid API");
 	if (p.billing === "unknown") return theme.fg("dim", "billing unknown");
 	const q = p.quota;
 	const open = (q?.windows ?? []).filter((w) => !w.resets_at || w.resets_at > now);
-	const windows = open.filter((w) => group === undefined || (w.group ?? "") === group);
-	const refused = open.filter((w) => group === undefined || !w.group || w.group === group).map((w) => refusal(w.id)).find(Boolean);
+	const windows = open.filter((w) => (w.group ?? "") === group);
+	const refused = open.filter((w) => !w.group || w.group === group).map((w) => refusal(w.id)).find(Boolean);
 	const w = fullest(windows.filter((w) => !refusal(w.id)));
 	const spend = open.some((w) => w.id === "spend_limit");
 	const block = spend ? "spend limit reached" : refused?.short ?? (p.state === "exhausted" ? "used up" : "");
@@ -253,6 +253,7 @@ export function quota(p: Provider, theme: Paint, now: number, bar = true, used =
 function limitRows(view: View, theme: Paint, inner: number, now: number, room: number): string[] {
 	if (!view.providers) return [theme.fg("muted", truncateToWidth(flat(view.problem ?? "loading…"), inner, "…"))];
 	const billing = view.billing ? [theme.fg(view.billing.ok ? "warning" : "error", flat(view.billing.text))] : [];
+	if (view.problem) billing.push(theme.fg("warning", flat(view.problem)));
 	const providers = view.providers.filter((p) => connected(p) || view.using.includes(p.id));
 	const hasCodex = providers.some((p) => p.provider === "codex" && connected(p) && p.billing === "subscription");
 	const pad = Math.max(6, Math.min(18, Math.floor(inner / 2)));
@@ -268,7 +269,7 @@ function limitRows(view: View, theme: Paint, inner: number, now: number, room: n
 			for (const m of p.models) {
 				const route = flat(m.quota_group || m.id.split("/")[0] || p.id);
 				if (m.billing === "local") {
-					const state = recentHealth(m, now);
+					const state = view.problem ? undefined : recentHealth(m, now);
 					const status = !state ? theme.fg("muted", "not checked") : state.up ? theme.fg("success", "● online") : theme.fg("error", "○ offline");
 					const ctx = m.context_window;
 					const size = ctx ? ` · ${ctx % 1024 ? ctx : `${ctx / 1024}K`}` : "";
@@ -289,12 +290,14 @@ function limitRows(view: View, theme: Paint, inner: number, now: number, room: n
 			continue;
 		}
 		const windows = p.quota?.windows ?? [];
-		const groups = windows.length && windows.every((w) => w.group) ? [...new Set(windows.map((w) => w.group!))] : [undefined];
+		const groups = new Set(windows.map((w) => w.group ?? ""));
+		if (!groups.size) groups.add("");
+		const reading = view.problem ? { ...p, state: "quota_stale" as const } : p;
 		for (const g of groups) {
-			const name = g ? `${p.provider === "agy" ? "AGY" : title} · ${named(flat(g))}` : title;
-			const text = balance(p, g, theme, inner - pad - 1 - visibleWidth(mark), now) + mark;
+			const name = g ? `${p.id === "agy" ? "AGY" : title} · ${named(flat(g))}` : title;
+			const text = balance(reading, g, theme, inner - pad - 1 - visibleWidth(mark), now) + mark;
 			let quiet: string | undefined;
-			if (!used && connected(p) && p.billing === "subscription" && !stale(p, now)) {
+			if (!used && connected(p) && p.billing === "subscription" && !stale(reading, now)) {
 				if (!windows.length && p.provider === "pi") quiet = "no limits reported";
 				else if (windows.length && p.state === "available" && windows.every((w) => w.used_percent === 0 && !refusal(w.id) && (!w.resets_at || w.resets_at > now))) quiet = "100% left";
 			}
@@ -594,7 +597,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	const telling = (view.providers ?? []).filter((p) => p.program && (p.provider !== "pi" || p.quota || p.auth === "required"));
 	const sorted = narrow ? [...telling].sort((a, b) => tightest(a) - tightest(b)) : telling;
 	let shares = sorted.map((p) => quota(p, theme, now, !narrow, view.using.includes(p.id)));
-	if (!view.providers) shares = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];
+	if (!view.providers || view.problem) shares = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];
 	else if (shares.length) shares[0] = `${theme.fg("dim", "limits")} ${shares[0]}`;
 	if (view.billing) shares.unshift(theme.fg(view.billing.ok ? "warning" : "error", flat(view.billing.text)));
 	const changes = [...work(view.git, theme), ...hosted(view.hosted, theme)].join(SEP);

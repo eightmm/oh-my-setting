@@ -429,6 +429,12 @@ test("the fixed pane separates logins, binding groups and recently listed local 
 	assert.match(text(), /\n +local\n +qwen4 +● online · 256K\n +other +○ offline/);
 	assert.doesNotMatch(text(), /unconnected|openai-codex|80%|Pi reports/);
 	for (const at of [now - 1, now + 600]) assert.match(text(at), /qwen4 +not checked/);
+	view.problem = "limits: connection lost";
+	assert.match(text(), /connection lost[^]*개인.*stale[^]*학교.*spend limit reached[^]*qwen4 +not checked/);
+	assert.doesNotMatch(text(), /online|97%/);
+	view.problem = undefined;
+	view.providers = [provider("claude", [["weekly", null, 20, now + 86400], ["fable-weekly", "fable", 98, now + 3600]])];
+	assert.match(text(), /Claude +█.*80%.*week 24h.*\n +Claude · Fable +█.*2%.*week 1h/);
 	view.providers = [pi];
 	assert.match(text(), /openai-codex +no quota data/);
 	personal.quota!.kept = true;
