@@ -401,6 +401,48 @@ fn the_tick_keeps_ownership_through_book_contention_and_another_immediate_reques
 }
 
 #[test]
+fn a_woken_tick_finishes_its_workers_durable_write_before_retiring() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    c.approved(&json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":30,
+        "task":"FAKE=gate", "provider":"codex"}));
+    c.call("shutdown", json!({})).unwrap();
+    rig.due(2);
+    let mut tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    eventually("one gated worker", || rig.model_calls().len() == 1);
+    let fire = &rig.schedules()[0]["history"][0];
+    let id = fire["run"].as_str().unwrap();
+    let run = format!(".local/state/oms-v2/runs/{id}");
+    let events = format!("{run}/events.jsonl");
+    let path = rig.home.join(&events);
+    std::fs::rename(&path, path.with_extension("kept")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    rig.put("open", "");
+    eventually(
+        "the terminal status is visible before the log retry",
+        || {
+            rig.read(&format!("{run}/run.json"))
+                .contains("\"succeeded\"")
+        },
+    );
+    // A concurrent tick wakes the owner in the middle of persistence.
+    // Seeing a terminal status is not the same as finishing the worker.
+    rig.put(".local/state/oms-v2/schedules/wake", "");
+    eventually("owner made another pass", || {
+        rig.schedules()[0]["history"][0]["outcome"] == "ended"
+    });
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::rename(path.with_extension("kept"), &path).unwrap();
+    assert!(tick.wait().unwrap().success());
+    assert!(
+        rig.read(&events).contains("\"succeeded\""),
+        "lost the terminal event"
+    );
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
 fn identical_schedules_due_together_never_share_a_run_or_its_cancellation() {
     let rig = Rig::new();
     rig.put("no-systemd", "");

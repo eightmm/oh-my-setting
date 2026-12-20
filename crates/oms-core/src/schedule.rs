@@ -1154,12 +1154,19 @@ pub async fn tick(manager: Arc<Manager>) -> Result<()> {
         let _ = fs::File::create_new(&wake);
         return Ok(());
     };
-    let mut own: Vec<String> = Vec::new();
+    let mut waits = tokio::task::JoinSet::new();
     loop {
         let _ = fs::remove_file(&wake);
-        own.extend(pass(&manager, true).await?.0);
-        own.retain(|id| manager.get(id).is_ok_and(|r| r.status.is_live()));
-        if own.is_empty() {
+        // A terminal status can precede the last durable write. Only retire
+        // waiters before a pass, so it reconciles every completion we consume.
+        while waits.try_join_next().is_some() {}
+        for id in pass(&manager, true).await?.0 {
+            let manager = manager.clone();
+            waits.spawn(async move {
+                let _ = manager.wait(&id).await;
+            });
+        }
+        if waits.is_empty() {
             // A one-shot can be saved after our last pass. Its new tick might
             // already have yielded to us. Give up ownership under the same
             // lock as add(), so either we see it or its tick can take over.
@@ -1176,17 +1183,6 @@ pub async fn tick(manager: Arc<Manager>) -> Result<()> {
             drop(turn);
             break;
         }
-        let (tx, mut rx) = mpsc::channel::<()>(own.len());
-        let waits: Vec<_> = own
-            .iter()
-            .map(|id| {
-                let (manager, id, tx) = (manager.clone(), id.clone(), tx.clone());
-                tokio::spawn(async move {
-                    let _ = manager.wait(&id).await;
-                    let _ = tx.send(()).await;
-                })
-            })
-            .collect();
         // While we own a live run, look only for a wake hint, not the whole
         // schedule, CI or the run list. No timer at all after the last run.
         let notified = async {
@@ -1198,11 +1194,10 @@ pub async fn tick(manager: Arc<Manager>) -> Result<()> {
             }
         };
         tokio::select! {
-            _ = rx.recv() => (),
+            _ = waits.join_next() => (),
             () = notified => (),
             () = tokio::time::sleep(Duration::from_secs(PASS)) => (),
         }
-        waits.iter().for_each(tokio::task::JoinHandle::abort);
     }
     settled(&manager.store);
     Ok(())

@@ -1185,9 +1185,10 @@ Who looks:
   again, and what fell due meanwhile fires once, late. OMS passes `systemd-run` the worker
   base (`billing::unit_env`) without proxy settings, which can carry credentials. It passes
   no `pass_env`, login, metered key or `BASH_ENV`. This does not change the user manager's
-  own environment or the proxy settings for direct handovers. The tick
-  runs one at a time, stays while the runs it started go on, looking again meanwhile, and
-  stops the timer once no agent work is scheduled. With nothing due it ends before it reads a
+  own environment or the proxy settings for direct handovers. One tick owns dispatch.
+  It keeps waiting through a wake-up even if a worker's terminal status is already
+  visible: the event log can still be retrying a write. After its workers finish it
+  checks the book again and stops the timer once no agent work is scheduled. With nothing due it ends before it reads a
   config, a login or GitHub; it stops the timer under the book's lock. Whether the timer runs
   is asked of `systemctl --user is-active` each time, and an open Pi's core arms it again
   while agent work is scheduled, after a logout, a stop by hand or a tick that stopped it as
