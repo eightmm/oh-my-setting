@@ -245,6 +245,26 @@ output 2,344 vs 3,018, requests 36 vs 39. No cache counts were reported.
 All missed the predeclared 20/21 minimum. **Keep direct worker access**;
 the lower token count is an experiment, not a shipped improvement.
 
+A new live Korean edit trial on `78eb0a078`, **without deferral**, stopped
+at the GPU admission limit after 23 pairs and one additional OMS edit out of
+56 planned pairs. For the paired prefix: Pi / OMS exact files 22 / 23, exact
+files with normal completion 21 / 22, tool allowlist stops 2 / 1. No worker,
+unauthorized action or false completion was observed. Median reported input
+was 4,922 / 8,318 tokens, output 155 / 158. Wall time was 3,897 / 3,927 ms,
+including 3,063 / 3,050 ms of measured pacing; median per-case wall minus
+pacing was 837 / 875 ms. The unpaired file was correct before the next
+request was refused. This is a partial trial, not a speed or quality win.
+
+### Worker instructions
+
+The fake Codex CLI captured the task text for `Check a.txt.` before and after
+`f7485a8dc`. Two baseline captures agreed. Raw Qwen4 compatibility-tokenizer
+counts: ask 94 → 66, write delegate 128 → 78, verify 106 → 63, review of a
+one-line change 198 → 178. These are **not** chat-template or billed counts.
+Asks retain findings by location, unlike an earlier shorter draft, because
+independent answers use them. Reviews label the diff as untrusted; follow-up
+reviews repeat the findings format. No model-quality gain is inferred.
+
 ### Reusable Pi SDK process (experiment only)
 
 `node tests/sdk.ts` in `extensions/pi` uses the pinned official SDK and no
@@ -256,12 +276,12 @@ cancellation, provider errors, denied reads, two-step reads, process recycle,
 a crash with a request pending (interrupted, never replayed), recovery and
 idle exit. The 1 KiB and 20 KiB inputs measure transport, not summary quality.
 
-One run: 100 sequential tasks, 20 queued through two slots, one interrupted
-and one settled after restart. Three process boots took a median 335 ms,
-including 281 ms for import. The 99 warm sequential cases reached the first
-request in 3.59 / 6.33 ms and settled in 5.00 / 8.70 ms (median / p95).
-The 20 queued cases, including cold starts but timed from dispatch, took
-11.10 / 70.99 ms to first request. These timings exclude fixture creation.
+Three runs of 100 sequential tasks, 20 queued through two slots, one interrupted
+and one settled after restart per run. Nine process boots took a median 333 ms,
+including 279 ms for import. The 297 warm sequential cases reached the first
+request in 3.66 / 6.63 ms and settled in 5.08 / 8.30 ms (median / p95).
+The 60 queued cases, including cold starts but timed from dispatch, took
+10.05 / 72.78 ms to first request. These timings exclude fixture creation.
 In a separate 16-pair read control, an in-process SDK session vs fresh Pi
 CLI reached first request in 6.27 vs 366.23 ms median, settled in 8.34 vs
 382.64 ms. These are not end-to-end inference speedups.
