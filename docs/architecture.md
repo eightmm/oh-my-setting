@@ -706,6 +706,14 @@ check (a command, or CI) or criteria, one of which it needs, when to give up, th
 limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
 `agent.run` enforces for the session), the last 10 check results and the model's
 progress.
+
+Two Pi clients can share a session. Pi binds progress, criterion updates, stop,
+resume and cleanup to the goal ID it saw. Under the goals lock the core rejects
+stale requests, including cleanup of a stopped goal after a peer restarted it
+with a fresh budget. The Hub's cleanup of an unreadable goal is refused if it
+has become readable. Older callers that omit these guards do not gain this
+protection; after upgrading, reload the extension and use the matching core.
+
 A criterion is `{text, command, worker}`, the last two optional. For example,
 “wait for this worker and check the integrated fix” names the existing worker's
 run ID **and** a command. The worker must belong to this session and directory,

@@ -349,6 +349,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			current();
 			context = ctx;
 			const { action, objective, check, criteria, stop_when, turns, hours, tokens, workers, item, evidence, run, note: words } = params;
+			// Capture before waiting: another Pi may replace this session's goal.
+			const target = goal?.id;
+			if (action !== "set" && action !== "status" && !target) throw new Error(unreadable ?? "Check the current goal with oms_goal status before changing it.");
 			if (action === "set") {
 				if (!objective) throw new Error("Give the objective.");
 				// It runs after every turn as a background command would, so only where those run.
@@ -403,7 +406,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				}
 				if (words) {
 					current();
-					await update({ op: "update", progress: words });
+					await update({ op: "update", goal_id: target, progress: words });
 				}
 			} else if (action === "tick") {
 				if (item === undefined || !evidence) throw new Error("Give item and the evidence: what shows that it is done.");
@@ -417,9 +420,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 					});
 				}
 				current();
-				await update({ op: "update", item, evidence, ...(run ? { run } : {}), ...(words ? { progress: words } : {}) });
+				await update({ op: "update", goal_id: target, item, evidence, ...(run ? { run } : {}), ...(words ? { progress: words } : {}) });
 			} else if (action === "clear") {
-				await update({ op: "clear", model: true, ...(theirs ? { asked: true } : {}) });
+				await update({ op: "clear", goal_id: target, model: true, ...(theirs ? { asked: true } : {}) });
 				halt();
 				return { content: [{ type: "text", text: "The goal is cleared." }], details: {} };
 			} else {
@@ -449,16 +452,16 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		async toggle(): Promise<void> {
 			if (goal?.state === "active") await pause("paused in the Agent Hub");
 			else if (goal) {
-				const { goal: g } = await update({ op: "resume" });
+				const { goal: g } = await update({ op: "resume", goal_id: goal.id });
 				arm();
 				if (g && context?.isIdle()) say(`goal: resumed; ${toward(g)}`, true);
 			}
 		},
 		async stop(): Promise<void> {
 			halt();
-			if (goal) await update({ op: "stop", reason: "stopped in the Agent Hub" });
+			if (goal) await update({ op: "stop", goal_id: goal.id, reason: "stopped in the Agent Hub" });
 			else if (unreadable) {
-				await update({ op: "clear" });
+				await update({ op: "clear", unreadable_only: true });
 				unreadable = undefined;
 				host.changed();
 			}
@@ -516,7 +519,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		async settled(ctx: ExtensionContext, aborted: boolean): Promise<void> {
 			context = ctx;
 			// An ended goal stays until the user's next request has ended, so the Hub can still resume it.
-			if ((goal?.state === "met" || goal?.state === "stopped") && !continued) return void (await update({ op: "clear" }).catch(() => show(undefined)));
+			if ((goal?.state === "met" || goal?.state === "stopped") && !continued && goal.id) return void (await update({ op: "clear", goal_id: goal.id }).catch(() => show(undefined)));
 			if (goal?.state !== "active") return;
 			const mine = turn;
 			try {
@@ -524,7 +527,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				const why = failure && format.clean(failure).replace(/\s+/g, " ").slice(0, 200);
 				// What says when to try again is a limit, whatever else it names.
 				if (why && HARD.test(why) && !AGAIN.test(why)) {
-					tell((await update({ op: "stop", reason: why })).goal);
+					tell((await update({ op: "stop", goal_id: goal.id, reason: why })).goal);
 					return ctx.ui.notify(`Goal stopped: ${why}.`, "warning");
 				}
 				if (why) return tell(await pause(why, LIMIT.test(why)));

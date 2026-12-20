@@ -347,6 +347,41 @@ fn a_goal_never_drops_a_criterion_or_continues_the_same_turn_twice() {
     assert_eq!(late["next"], "none");
     assert_eq!(late["goal"]["turns"], 0);
     assert!(self::start(&mut b, &rig, "true", guard).is_err());
+    // A delayed progress update, hard limit or end-of-turn cleanup must
+    // not act on the replacement, even if it reuses the same objective.
+    for mut op in [
+        json!({"op":"update","progress":"earlier"}),
+        json!({"op":"update","item":1,"evidence":"earlier"}),
+        json!({"op":"stop","reason":"earlier"}),
+        json!({"op":"clear"}),
+    ] {
+        op["session"] = json!("shared");
+        op["goal_id"] = goal["id"].clone();
+        let err = b.call("goal.update", op).unwrap_err();
+        assert!(
+            err["message"].as_str().unwrap().contains("goal changed"),
+            "{err}"
+        );
+        let current = a.call("goal.get", json!({"session":"shared"})).unwrap();
+        assert_eq!(current["goal"], late["goal"]);
+    }
+    let repaired = b
+        .call(
+            "goal.update",
+            json!({"op":"clear","session":"shared","unreadable_only":true}),
+        )
+        .unwrap_err();
+    assert!(
+        repaired["message"]
+            .as_str()
+            .unwrap()
+            .contains("readable again")
+    );
+    b.call(
+        "goal.update",
+        json!({"op":"clear","session":"shared","goal_id":late["goal"]["id"]}),
+    )
+    .unwrap();
 }
 
 #[test]

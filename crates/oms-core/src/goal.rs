@@ -227,10 +227,16 @@ pub enum Op {
         turn: Option<u32>,
     },
     /// Ends it, not met.
-    Stop { reason: String },
+    Stop {
+        goal_id: Option<String>,
+        reason: String,
+    },
     /// `model`: the model asks, which a paused or stopped goal refuses, and an active
     /// one unless `asked`: the user asked in a new message.
     Clear {
+        goal_id: Option<String>,
+        #[serde(default)]
+        unreadable_only: bool,
         #[serde(default)]
         model: bool,
         #[serde(default)]
@@ -241,6 +247,7 @@ pub enum Op {
     /// Progress in the model's words, and or a criterion, counted from 1, ticked
     /// with evidence; `run`, the id of a run of its command, verifies it.
     Update {
+        goal_id: Option<String>,
         progress: Option<String>,
         item: Option<usize>,
         evidence: Option<String>,
@@ -568,9 +575,21 @@ fn new_id() -> String {
 fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal>, Next)> {
     let session = request.session.as_str();
     let found = get(manager, session);
+    let current = found.as_ref().ok().and_then(Option::as_ref);
+    // A peer may have replaced this session's goal while Pi waited for a
+    // job or finished a turn. Never direct those requests at its successor.
+    if let Op::Clear { goal_id, .. } | Op::Stop { goal_id, .. } | Op::Update { goal_id, .. } =
+        &request.op
+        && let Some(id) = goal_id
+        && current.is_none_or(|g| g.id != *id)
+    {
+        return Err(Failure::invalid(
+            "the goal changed or cannot be read; check its current state",
+        ));
+    }
     // The owner of a running check can be another core. A cancellation
     // request must stay scoped to this goal, session and local job.
-    let cancel = found.as_ref().ok().and_then(Option::as_ref).and_then(|g| {
+    let cancel = current.and_then(|g| {
         let id = g.check_run.as_ref()?;
         Some((g.id.clone(), id.clone()))
     });
@@ -832,7 +851,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             (goal.state, goal.reason, goal.until) = (State::Active, None, None);
             Some(goal)
         }
-        Op::Stop { reason } => {
+        Op::Stop { reason, .. } => {
             let mut goal = found?.ok_or_else(none)?;
             if goal.state != State::Met {
                 goal.state = State::Stopped;
@@ -840,7 +859,17 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             }
             Some(goal)
         }
-        Op::Clear { model, asked } => {
+        Op::Clear {
+            model,
+            asked,
+            unreadable_only,
+            ..
+        } => {
+            if unreadable_only && current.is_some() {
+                return Err(Failure::invalid(
+                    "the goal is readable again; check it before clearing",
+                ));
+            }
             // The user can clear even a file that cannot be read; the model cannot.
             let state = match found {
                 Ok(goal) => goal.map(|g| g.state),
@@ -893,6 +922,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             item,
             evidence,
             run,
+            ..
         } => {
             let mut goal = found?.ok_or_else(none)?;
             if goal.state != State::Active {

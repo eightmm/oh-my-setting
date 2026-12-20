@@ -1729,6 +1729,19 @@ test("a delayed reset timer cannot resume a goal stopped in another Pi", async (
 		await Promise.resolve(resume.result).catch(() => undefined);
 		assert.equal((await peer.call("goal.get", { session })).goal?.state, "stopped");
 		assert.equal(r.messages.length, 0);
+		// Pi has seen the end. While it handles the next user turn, a peer
+		// resumes the goal with a fresh budget and identity in this session.
+		assert.match(body(await r.tool("oms_goal", { action: "status" })), /stopped/);
+		const { goal: replacement } = await peer.call("goal.update", { session, op: "resume" });
+		assert.ok(replacement?.id);
+		await r.emit("before_agent_start", { messageType: "user", prompt: "something else" });
+		await assert.rejects(r.tool("oms_goal", { action: "update", note: "old progress" }), /goal changed/);
+		await r.emit("agent_settled", { aborted: false });
+		const cleanup = calls.mock.calls.find((c) => c.arguments[0] === "goal.update" && "op" in c.arguments[1] && c.arguments[1].op === "clear");
+		assert.ok(cleanup);
+		await Promise.resolve(cleanup.result).catch(() => undefined);
+		assert.deepEqual((await peer.call("goal.get", { session })).goal, replacement);
+		assert.equal(r.messages.length, 0);
 	} finally {
 		await peer.close();
 		await r.close();

@@ -383,10 +383,10 @@ export type GoalOp =
 	| { op: "pause"; goal_id?: string; turn?: number; reason: string; limit?: boolean; until?: number; main_provider?: string }
 	| { op: "resume"; model?: boolean; goal_id?: string; turn?: number }
 	/** `asked`: the user began this turn, so the model may end an active goal. */
-	| { op: "clear"; model?: boolean; asked?: boolean }
-	| { op: "stop"; reason: string }
+	| { op: "clear"; goal_id?: string; unreadable_only?: boolean; model?: boolean; asked?: boolean }
+	| { op: "stop"; goal_id?: string; reason: string }
 	| { op: "move"; to: string }
-	| { op: "update"; progress?: string; item?: number; evidence?: string; run?: string }
+	| { op: "update"; goal_id?: string; progress?: string; item?: number; evidence?: string; run?: string }
 	/** `run`: the check's run, which the core verifies; CI it reads itself. */
 	| { op: "settle"; goal_id?: string; turn?: number; tools: number; tokens: number; continued: boolean; run?: string; said: string; signature: string };
 
