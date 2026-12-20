@@ -543,6 +543,25 @@ fn a_result_carries_summary_findings_evidence_and_usage() {
         (&run["usage"]["credits"], &run["model"]),
         (&json!(0.5), &json!("claude-sonnet-9"))
     );
+    // Dry runs expose only matching action/mode costs. They don't dispatch,
+    // transfer a task, or turn a small history into a prediction.
+    let n = rig.model_calls().len();
+    for action in ["ask", "delegate"] {
+        let request = json!({"provider":"codex", "action":action, "task":"", "cwd":rig.repo});
+        let dry = c.call("route.resolve", request).unwrap();
+        let reasons = dry["candidates"][0]["reasons"].to_string();
+        assert_eq!(dry["candidates"][0]["provider"], "codex");
+        if action == "ask" {
+            assert!(reasons.contains("28d: n=1 (small sample)"), "{reasons}");
+            assert!(
+                reasons.contains("median input 10 tokens (1 reported)"),
+                "{reasons}"
+            );
+        } else {
+            assert!(reasons.contains("28d: no samples"), "{reasons}");
+        }
+    }
+    assert_eq!(rig.model_calls().len(), n);
     // Only models behind a subscription login are offered through Pi.
     let paid = c.try_run(
         "look",

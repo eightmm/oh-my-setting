@@ -669,6 +669,8 @@ run("the status names what waits, other sessions and what fills the context", as
 	assert.match(models, /\n {2}claude skipped: claude needs a login/);
 	assert.match(models, /\n {2}kiro skipped: kiro is not in `order`/);
 	assert.match(models, /\nwrite delegates, where they differ:\n {2}codex gpt-9-sol chosen: /);
+	assert.match(models, /codex gpt-9-sol fallback: [^\n]*28d: no samples/);
+	assert.match(models, /codex gpt-9-sol chosen: [^\n]*28d: n=1 \(small sample\)[^\n]*median input 10 tokens/);
 	// What ended, as OMS counted it, apart from what providers said of their plans.
 	const usage = body(await r.tool("oms_status", { about: "usage" }));
 	assert.match(usage, /^Runs that ended in the last 7 days, by model, as OMS recorded them:\n- \w+\/[^:]+: 1 run, 1 succeeded, 0 failed, 0 cancelled[^\n]*1 patch, none judged or applied yet/);

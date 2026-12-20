@@ -442,7 +442,9 @@ async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Pr
 	out.push("Routing now, a dry run:", "read-only asks:");
 	if (typeof read === "string") out.push(`  ${read}`);
 	else out.push(...capped(format.why(read)));
-	const same = (c: Candidate) => typeof read !== "string" && read.some((r) => r.provider === c.provider && r.outcome === c.outcome && r.model === c.model);
+	// The same model can have very different costs for asks and writes.
+	const same = (c: Candidate) => typeof read !== "string" && read.some((r) => r.provider === c.provider && r.outcome === c.outcome && r.model === c.model
+		&& r.effort === c.effort && r.reasons.length === c.reasons.length && r.reasons.every((s, i) => s === c.reasons[i]));
 	if (typeof write === "string") out.push(`write delegates: ${write}`);
 	else {
 		const changed = write.filter((c) => !same(c));

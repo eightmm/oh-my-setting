@@ -306,6 +306,69 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdi
     })
 }
 
+/// Measurements for an explicit dry run only. Include unsuccessful requests
+/// and time spent queued or trying fallbacks. The ledger knows the final login,
+/// not the cost of individual attempts or subsequent integration work.
+#[derive(Default)]
+struct Cost {
+    elapsed: Vec<u64>,
+    input: Vec<u64>,
+    unsuccessful: usize,
+}
+
+impl Cost {
+    fn describe(mut self) -> String {
+        let n = self.elapsed.len();
+        let median = |v: &mut [u64]| {
+            v.sort_unstable();
+            v[(v.len() - 1) / 2].midpoint(v[v.len() / 2])
+        };
+        let caution = if n < 8 { " (small sample)" } else { "" };
+        let seconds = median(&mut self.elapsed);
+        let input = match self.input.len() {
+            0 => "input unknown".into(),
+            count => format!(
+                "median input {} tokens ({count} reported)",
+                median(&mut self.input)
+            ),
+        };
+        format!(
+            "28d: n={n}{caution}, {} unsuccessful, median wall {seconds}s, {input}",
+            self.unsuccessful
+        )
+    }
+}
+
+pub(crate) fn costs(
+    store: &Store,
+    action: Action,
+    mode: Mode,
+) -> HashMap<(String, String), String> {
+    let mut costs = HashMap::new();
+    let now = crate::now();
+    for (r, _, _) in history(store, now - 4 * WEEK) {
+        if r.action != action
+            || r.mode != mode
+            || r.status.is_live()
+            || r.finished > now
+            || r.created < 0
+            || r.finished < r.created
+        {
+            continue;
+        }
+        let Some(model) = r.model else { continue };
+        let key = (r.login, crate::served::outcome_key(&model));
+        let cost = costs.entry(key).or_insert_with(Cost::default);
+        cost.elapsed.push((r.finished - r.created) as u64);
+        cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
+        // Older rows used zero for an absent provider report.
+        if r.input_tokens != 0 {
+            cost.input.push(r.input_tokens);
+        }
+    }
+    costs.into_iter().map(|(k, c)| (k, c.describe())).collect()
+}
+
 /// A reply alone is no evidence. Only explicit decisions or actual patch
 /// adoption count; a failed check may be infrastructure, not model quality.
 pub(crate) fn outcomes(
@@ -638,6 +701,29 @@ mod tests {
         let across = summary(&store, WEEK, By::Provider);
         assert_eq!(across.groups[0].runs, 2);
         assert_eq!(across.groups[1].median_secs, Some(4));
+
+        // Time covers the whole request, not just execution. Duplicate IDs,
+        // future observations and unknown token counts cannot bias the medians.
+        let costs_for = || costs(&store, Action::Delegate, Mode::Write);
+        let key = ("codex-work".to_string(), "gpt-x".to_string());
+        assert_eq!(
+            costs_for()[&key],
+            "28d: n=2 (small sample), 2 unsuccessful, median wall 30s, median input 10 tokens (2 reported)"
+        );
+        let mut sample = run.clone();
+        sample.provider = Some("other".into());
+        sample.usage = None;
+        sample.id = "unreported".into();
+        ran(&store, &sample, "other");
+        sample.id = "future".into();
+        sample.finished_at = Some(now + WEEK);
+        ran(&store, &sample, "other");
+        let other = ("other".to_string(), "gpt-x".to_string());
+        assert_eq!(
+            costs_for()[&other],
+            "28d: n=1 (small sample), 1 unsuccessful, median wall 30s, input unknown"
+        );
+        assert!(costs(&store, Action::Delegate, Mode::ReadOnly).is_empty());
 
         // A missing kind differs from a recorded Unknown. Neither cancellations
         // nor successful runs contribute to the total, even after recovery.

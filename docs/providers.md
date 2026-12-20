@@ -442,6 +442,18 @@ model on your computers may take the run. `oms-v2 run
 without asking a model; the Hub's report shows it for a run. Small tasks need
 no worker at all; the tool text tells the main model so.
 
+A dry run also reports observed **cost**, not a recommendation. For each
+eligible choice it matches the final login, model, action and read/write mode
+in the last 28 days. It gives the sample size, unsuccessful count (including
+cancellations), median seconds from request to finish including queueing and
+fallbacks, and median input tokens where reported. Zero on old rows cannot be
+distinguished from missing usage, so only positive counts enter that median.
+Fewer than eight runs are flagged as a small sample. Different tasks, machine
+loads and cache policies can be mixed. These figures neither change the route
+nor predict quality or price. Add the main session's preparation, integration,
+rework and verification costs when deciding whether delegation is worthwhile.
+Actual worker starts do not scan the ledger again for this explanation.
+
 ### Models on your computers
 
 A model that Pi reaches on this computer or on one in `own_hosts` costs nothing and

@@ -893,7 +893,26 @@ impl Manager {
             _ => Ok(None),
         };
         let size = diff.map(|d| d.map_or(0, |d| d.len())).ok();
-        self.route_sized(&req, size).await
+        let (mut plan, statuses) = self.route_sized(&req, size).await?;
+        // The dry run explains observed costs only after eligibility and
+        // ranking. Actual starts call route_sized directly and pay no extra scan.
+        let store = self.store.clone();
+        let costs =
+            crate::blocking(move || Ok(crate::usage::costs(&store, req.action, req.mode())))
+                .await?;
+        for choice in &mut plan.choices {
+            let key = (
+                choice.provider.clone(),
+                crate::served::outcome_key(&choice.model.id),
+            );
+            choice.reasons.push(
+                costs
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| "28d: no samples".into()),
+            );
+        }
+        Ok((plan, statuses))
     }
 
     /// `diff`: bytes of the diff a review carries.
