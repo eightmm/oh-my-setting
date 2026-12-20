@@ -134,9 +134,8 @@ export class Hud {
 
 	/** `keep` leaves the pane to the next session in this Pi. */
 	stop(keep: boolean): void {
+		// Switching modes reuses this HUD. Keep its last snapshot, not late replies.
 		this.reading++;
-		this.view.providers = undefined;
-		this.view.problem = undefined;
 		for (const timer of this.timers.splice(0)) clearInterval(timer);
 		clearInterval(this.tick);
 		clearTimeout(this.git.timer);
