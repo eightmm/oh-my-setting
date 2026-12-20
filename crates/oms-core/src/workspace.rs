@@ -49,7 +49,10 @@ pub(crate) const PATCH: [&str; 7] = [
 
 impl WorkspacePoint {
     pub(crate) fn changed(&self, other: &Self) -> bool {
-        self.tree != other.tree || self.head != other.head || self.index != other.index
+        self.tree != other.tree
+            || self.head != other.head
+            || self.branch != other.branch
+            || self.index != other.index
     }
 }
 
@@ -141,6 +144,7 @@ pub(crate) async fn directory_point(cwd: &Path) -> Option<WorkspacePoint> {
     Some(WorkspacePoint {
         tree: tree.trim().into(),
         index: Some("directory".into()),
+        branch: None,
         head: None,
         omitted: 0,
         clean: false,

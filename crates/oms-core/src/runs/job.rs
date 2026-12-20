@@ -262,11 +262,35 @@ impl Manager {
                     .ok()?;
             Some(hash.trim().to_owned())
         };
-        let head = workspace::git(cwd, &["rev-parse", "--verify", "-q", "HEAD"], &[]).await;
-        let head = head
-            .ok()
-            .map(|h| h.trim().to_string())
-            .filter(|h| !h.is_empty());
+        // A check can depend on the branch even at the same commit. Ask
+        // for both in one process; detached checkouts report literal HEAD.
+        let refs = workspace::git(
+            cwd,
+            &[
+                "rev-parse",
+                "--revs-only",
+                "HEAD",
+                "--symbolic-full-name",
+                "HEAD",
+            ],
+            &[],
+        )
+        .await
+        .ok()?;
+        let (head, branch) = if refs.is_empty() {
+            // No commit yet: rev-parse has no object to name.
+            let name = workspace::git(cwd, &["symbolic-ref", "HEAD"], &[])
+                .await
+                .ok()?;
+            (None, name.trim_end_matches('\n').to_owned())
+        } else {
+            let (oid, name) = refs.trim_end_matches('\n').split_once('\n')?;
+            (Some(oid.to_owned()), name.to_owned())
+        };
+        if branch.contains(['\n', '\u{fffd}']) || !(branch == "HEAD" || branch.starts_with("refs/"))
+        {
+            return None;
+        }
         // Only ignored files may differ: a new file is as much a change as an edit.
         let mut clean = false;
         if before && head.is_some() {
@@ -278,6 +302,7 @@ impl Manager {
             tree,
             omitted: seen.left_out.len(),
             index,
+            branch: Some(Instruction::digest(&branch)),
             head,
             clean,
         })

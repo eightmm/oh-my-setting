@@ -745,9 +745,12 @@ a separate check, that check **and** every criterion with a command must pass;
 prose items are notes. Use a command that checks the integrated files for a required
 patch, not a worker's exit code or a reviewer's claim.
 
-The core binds a matching job to the active goal at launch. It compares HEAD,
-the staging area and the working tree (including untracked inputs) before and
-after the command and again at completion. Ignored build products do not count.
+The core binds a matching job to the active goal at launch. It compares the
+commit, branch fingerprint (including detached HEAD), staging area and working
+tree (including untracked inputs) before and after the command and again at
+completion. A check may depend on the branch even when the commit is unchanged.
+Older Git snapshots without that fingerprint need a fresh check. Ignored build
+products do not count.
 An edit during the check, an incomplete snapshot or a dirty submodule makes proof
 `inconclusive`; an edit afterwards makes it `stale`. An unsuccessful run is
 `failed`, and a claim or an older run without the binding is `unverified`.

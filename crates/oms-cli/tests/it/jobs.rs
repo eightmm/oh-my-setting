@@ -232,6 +232,8 @@ fn a_goal_needs_the_checked_workspace_at_completion() {
     for change in [
         "same size",
         "stage only",
+        "same commit on a different branch",
+        "detach at the same commit",
         "new file",
         "empty commit",
         "delete",
@@ -243,6 +245,12 @@ fn a_goal_needs_the_checked_workspace_at_completion() {
             "same size" => edit("HELLO\n"),
             "stage only" => {
                 rig.git(&["add", "a.txt"]);
+            }
+            "same commit on a different branch" => {
+                rig.git(&["checkout", "-qb", "other-branch"]);
+            }
+            "detach at the same commit" => {
+                rig.git(&["checkout", "-q", "--detach"]);
             }
             "new file" => fs::write(rig.repo.join("Cargo.lock"), "v1").unwrap(),
             "empty commit" => {
@@ -282,6 +290,15 @@ fn a_goal_needs_the_checked_workspace_at_completion() {
         c.call("goal.update", settle(&passed)).unwrap()["next"],
         "continue"
     );
+    c.call("goal.update", json!({"session":"proof","op":"clear"}))
+        .unwrap();
+    let switch = "git checkout -qb moved-during-check";
+    c.call("goal.update", start(switch)).unwrap();
+    let changed = finish(&mut c, &rig, switch, session.clone());
+    assert_eq!(changed["status"], "succeeded");
+    let out = c.call("goal.update", settle(&changed)).unwrap();
+    assert_eq!(out["next"], "continue");
+    assert_eq!(out["goal"]["checks"][0]["verification"], "inconclusive");
     c.call("goal.update", json!({"session":"proof","op":"clear"}))
         .unwrap();
     let writes = "printf changed > a.txt";

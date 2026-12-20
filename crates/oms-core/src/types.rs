@@ -345,6 +345,9 @@ pub struct WorkspacePoint {
     /// Identity of the staging area, absent on old or incomplete observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
+    /// Fingerprint of the symbolic ref or detached HEAD, absent outside Git and on old records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// The commit checked out; the tree holds the files as they were, changes included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,

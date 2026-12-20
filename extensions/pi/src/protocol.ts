@@ -174,6 +174,7 @@ interface WorkspacePoint {
 	tree: string;
 	omitted: number;
 	index?: string;
+	branch?: string;
 	head?: string;
 	clean?: boolean;
 }

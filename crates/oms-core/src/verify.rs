@@ -2054,6 +2054,7 @@ mod tests {
             index: None,
             omitted: 0,
             head: Some("c1".into()),
+            branch: None,
             clean,
         };
         r.workspace_observation = Some(WorkspaceObservation {
