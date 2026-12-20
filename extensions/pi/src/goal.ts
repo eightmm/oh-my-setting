@@ -10,7 +10,7 @@ import type { SessionGuard } from "./consent.ts";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import type { Event } from "./notify.ts";
-import type { CheckTurn, Goal, GoalOp, Methods, Run } from "./protocol.ts";
+import { type CheckTurn, type Goal, type GoalOp, isLive, type Methods, type Run } from "./protocol.ts";
 
 export interface GoalHost {
 	sessionGuard: SessionGuard;
@@ -92,7 +92,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	/** The turn whose result was settled: idle() and settled() can both ask for it. */
 	let judged: number | undefined;
 	/** The check command running now. */
-	let job: string | undefined;
+	let job: { id: string; session: string; goal_id: string; turn: number } | undefined;
 	/** The user began this turn, so the model may set a goal over a paused or stopped one. */
 	let unlocked = false;
 	/** The user began this turn, so the model may end an active goal. */
@@ -150,7 +150,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 
 	/** Stops a check that runs, whose result nobody waits for any more. */
 	const halt = () => {
-		if (job) void core.call("agent.cancel", { id: job }).catch(() => {});
+		if (job) void core.call("agent.cancel", { id: job.id }).catch(() => {});
 		job = undefined;
 	};
 	/** A paused goal goes on at the reset of its plan, while this session is open. */
@@ -211,7 +211,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	}
 	async function check(ctx: ExtensionContext, mine: number): Promise<void> {
 		const g = goal;
-		if (!g || judged === mine) return;
+		if (g?.state !== "active" || judged === mine) return;
 		let said = "";
 		let checked: Run | undefined;
 		let proof: string | undefined;
@@ -224,11 +224,22 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			if ((pi.getSettings().shellCommandPrefix || null) !== (g.prefix || null)) {
 				return tell(await pause("the approved check changed (shell prefix); restore the setting before resuming or set a new goal"));
 			}
+			const owner = session();
+			const current = host.sessionGuard(owner);
 			const started = await host.command(ctx, g.check, { id: g.id, turn: g.turns }, Math.max(1, Math.ceil(Math.min(g.check_secs || 1800, left))));
-			job = started.id;
+			current();
+			// job.start returns the initial running snapshot for new checks.
+			// A terminal receipt belongs to an earlier client or turn.
+			if (!isLive(started)) {
+				if (goal?.id === g.id && goal.turns === g.turns && goal.state === "active") tell(await pause(`check ${started.id} belongs to an earlier turn; inspect it before resuming`));
+				return;
+			}
+			job = { id: started.id, session: owner, goal_id: g.id, turn: g.turns };
+			if (turn !== mine) halt();
 			const { run } = await core.call("agent.wait", { id: started.id }).finally(() => {
-				if (job === started.id) job = undefined;
+				if (job?.id === started.id) job = undefined;
 			});
+			current();
 			// The core decides from the run itself; this only picks what the model is shown.
 			proof = run.id;
 			const met = run.status === "succeeded" && run.exit_code === 0;
@@ -253,7 +264,11 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			said = !hosted ? (reading?.error?.message ?? "no GitHub repository here") : !hosted.pushed_at ? "this commit is not on GitHub yet" : `CI ${state}${bad ? `: ${bad}` : ""}`;
 		}
 		// Another turn, or a change to the goal, while it was checked.
-		if (turn !== mine || judged === mine || goal?.started_at !== g.started_at || goal.id !== g.id || goal.state !== "active" || !ctx.isIdle()) return show(goal);
+		if (judged === mine || goal?.started_at !== g.started_at || goal.id !== g.id || goal.turns !== g.turns || goal.state !== "active") return show(goal);
+		if (turn !== mine || !ctx.isIdle() || ctx.hasPendingMessages()) {
+			if (proof) return tell(await pause(`check ${proof} interrupted by another turn; inspect it before resuming`));
+			return show(goal);
+		}
 		judged = mine;
 		// The same failure twice is the same result and the same end of the output, timings aside.
 		const signature = `${said}\n${checked?.summary.slice(-500) ?? ""}`.replace(/\d+/g, "#");
@@ -278,6 +293,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	}
 
 	pi.on("before_agent_start", (event) => {
+		if (job) halt();
 		turn++;
 		turnTools = turnTokens = 0;
 		if (event.messageType === "user") limited = false;
@@ -483,10 +499,17 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			} else arm();
 		},
 
-		leave(): void {
+		async leave(): Promise<void> {
 			clearTimeout(timer);
+			const check = job;
 			halt();
 			context = undefined;
+			if (check) {
+				// The UI has retired. Only this session's original reservation
+				// can be paused; never update the incoming UI or start a turn.
+				const { id, ...owner } = check;
+				await core.call("goal.update", { ...owner, op: "pause", reason: `check ${id} interrupted when Pi left; inspect it before resuming` }).catch(() => {});
+			}
 		},
 
 		/** The agent has settled: go on toward the goal, if it is safe to. */

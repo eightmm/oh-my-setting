@@ -386,6 +386,33 @@ fn an_automatic_goal_check_must_still_be_authorized_before_it_starts() {
     assert!(start(&mut reopened, &rig, &exact, req).is_err());
     assert_eq!(rig.read("checks"), "x");
 
+    // The workspace is still identical, but pausing retired this receipt.
+    // Even a legacy settlement with no turn must not finish the next one.
+    let id = &resumed["goal"]["id"];
+    let req = json!({"session":"auto", "goal_check":{"id":id,"turn":0}});
+    let passed = finish(&mut reopened, &rig, &exact, req);
+    assert_eq!(passed["exit_code"], 0);
+    b.call(
+        "goal.update",
+        json!({"session":"auto","op":"pause","reason":"inspect"}),
+    )
+    .unwrap();
+    let after = b
+        .call("goal.update", json!({"session":"auto","op":"resume"}))
+        .unwrap();
+    assert_eq!(after["goal"]["turns"], 1);
+    for legacy in [true, false] {
+        let mut settle =
+            json!({"session":"auto","op":"settle","run":passed["id"],"tools":1,"tokens":2});
+        if !legacy {
+            settle["goal_id"] = id.clone();
+            settle["turn"] = json!(1);
+        }
+        let old = reopened.call("goal.update", settle).unwrap();
+        assert_eq!(old["next"], "none", "{old}");
+        assert_eq!(old["goal"], after["goal"]);
+    }
+
     // A second client may stop it, not adopt a live check as its own or
     // discharge an outstanding receipt with an unrelated settlement.
     let slow = "printf ready > ../ready; exec sleep 15";

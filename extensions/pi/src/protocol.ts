@@ -221,6 +221,7 @@ export interface Run {
 	log: string | null;
 	workspace_observation?: {
 		goal_id?: string;
+		goal_turn?: number;
 		ready_workers?: string[];
 		before: WorkspacePoint | null;
 		after: WorkspacePoint | null;

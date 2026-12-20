@@ -933,19 +933,30 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             if outdated(&goal, goal_id.as_deref(), turn) {
                 return Ok((Some(goal), Next::None));
             }
-            if let Some(id) = &goal.check_run {
-                // Never advance past an outstanding check on another client's
-                // empty or unrelated settlement, or while the command runs.
-                if run.as_ref() != Some(id)
-                    || receipt(manager, session, &goal, id)?.status.is_live()
-                {
+            let found = if let Some(id) = &goal.check_run {
+                // Never advance past another client's unrelated or live check.
+                if run.as_ref() != Some(id) {
                     return Ok((Some(goal), Next::None));
                 }
-                goal.check_run = None;
+                let checked = receipt(manager, session, &goal, id)?;
+                if checked.status.is_live() {
+                    return Ok((Some(goal), Next::None));
+                }
+                Some(Ok(checked))
+            } else {
+                run.as_deref().map(|id| manager.get(id))
+            };
+            // A legacy caller may omit the turn, or a stale client may put
+            // the current turn on a receipt retired by a pause.
+            if let Some(Ok(r)) = &found
+                && let Some(t) = r.workspace_observation.as_ref().and_then(|o| o.goal_turn)
+                && (t != goal.turns || goal.check_run != run)
+            {
+                return Ok((Some(goal), Next::None));
             }
+            goal.check_run = None;
             goal.limits = 0;
             let mut said = scrub::head(&scrub::redact(&said), 300).to_string();
-            let found = run.as_deref().map(|id| manager.get(id));
             // No later turn can recover a missing baseline or the original
             // shell prefix. Preserve the goal for the user without spending one.
             let pause = match (&goal.check, &found) {
@@ -1177,6 +1188,7 @@ pub(crate) fn for_job(
         .collect();
     Some(WorkspaceObservation {
         goal_id: Some(goal.id),
+        goal_turn: job.goal_check.as_ref().map(|check| check.turn),
         ready_workers,
         ..Default::default()
     })

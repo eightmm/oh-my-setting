@@ -753,7 +753,11 @@ the core checks the active goal, session, directory, exact command including
 prefix, turn and remaining budget. It reserves `check_run` under the goals lock
 before spawning, then checks again after preparing the workspace and sandbox.
 A competing client cannot take over a live check. A retry after completion
-returns the same run for settlement, not a second execution. If the reserved
+returns the same receipt, not a second execution. Pi pauses for inspection if
+it gets an already finished receipt instead of starting its own check, or if
+another turn or a session change interrupts the check. A new automatic check's
+workspace observation records its reserved turn: a later turn cannot claim
+that result, even with identical files and a legacy settlement. If the reserved
 record is lost or belongs to another session, recovery pauses: inspect the
 workspace and end the goal rather than assuming it never ran. A handoff leaves
 an unsettled check with its original owner. An unrelated settlement cannot

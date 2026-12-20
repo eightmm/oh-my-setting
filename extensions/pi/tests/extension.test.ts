@@ -1649,6 +1649,53 @@ run("a goal check cannot be approved for another session or after cancellation",
 	await assert.rejects(r.tool("oms_goal", { action: "status" }), /no goal/);
 });
 
+for (const interruption of ["next turn", "reload", "earlier receipt"]) {
+	run(`a check overtaken by ${interruption} cannot settle a later turn`, async (r) => {
+		r.ctx.mode = "rpc";
+		r.ctx.isIdle = () => true;
+		r.ctx.hasPendingMessages = () => false;
+		r.ctx.hasUI = true;
+		r.ctx.ui.confirm = async () => true;
+		const check = "echo once >> attempts; while [ ! -f released ]; do sleep 0.02; done; exit 1";
+		const session = r.ctx.sessionManager.getSessionId();
+		const peer = new Core({ onNotice() {}, onLost() {}, onRecovered() {} });
+		try {
+			await r.tool("oms_goal", { action: "set", objective: "test interruption", check });
+			const { goal } = await peer.call("goal.get", { session });
+			assert.ok(goal?.id);
+			if (interruption === "earlier receipt") {
+				writeFileSync(join(r.repo, "released"), "");
+				const { run } = await peer.call("job.start", { command: check, cwd: r.repo, session, env: {}, goal_check: { id: goal.id, turn: 0 } });
+				assert.equal((await peer.call("agent.wait", { id: run.id })).run.status, "failed");
+			} else {
+				await goalTurn(r, 1);
+				await until("the check", () => existsSync(join(r.repo, "attempts")));
+				if (interruption === "reload") {
+					await r.replace("reload", session);
+					await r.tool("oms_goal", { action: "status" });
+				}
+				writeFileSync(join(r.repo, "released"), "");
+			}
+			writeFileSync(join(r.repo, "a.txt"), "new work");
+			await goalTurn(r, 1);
+			const read = async () => (await peer.call("goal.get", { session })).goal;
+			let latest = await read();
+			for (let i = 0; i < 100 && latest?.state === "active" && !latest.turns; i++) {
+				await new Promise((done) => setTimeout(done, 20));
+				latest = await read();
+			}
+			assert.equal(latest?.state, "paused");
+			assert.equal(latest.turns, 1);
+			assert.deepEqual(latest.checks, []);
+			assert.match(latest.reason ?? "", /interrupted|earlier turn/);
+			assert.equal(readFileSync(join(r.repo, "attempts"), "utf8"), "once\n");
+			assert.equal(r.messages.length, 0);
+		} finally {
+			await peer.close();
+		}
+	});
+}
+
 test("a delayed reset timer cannot resume a goal stopped in another Pi", async (t) => {
 	const r = rig();
 	const peer = new Core({ onNotice() {}, onLost() {}, onRecovered() {} });

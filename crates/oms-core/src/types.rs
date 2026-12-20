@@ -322,6 +322,9 @@ pub struct WorkspaceObservation {
     /// Only a check selected when this goal was active can prove it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal_id: Option<String>,
+    /// An automatic check is evidence only for its reserved turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_turn: Option<u32>,
     /// Required goal workers known to have succeeded before the check began.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ready_workers: Vec<String>,
