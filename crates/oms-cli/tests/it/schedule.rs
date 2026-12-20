@@ -117,6 +117,20 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
         "OPENAI_API_KEY".into(),
         ["sk", "proj", "abcdefghijklmnop"].join("-"),
     ));
+    // A proxy URL can include credentials. Only use synthetic values here.
+    let proxy = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
+    ];
+    for name in proxy {
+        rig.env.push((name.into(), "proxy.invalid".into()));
+    }
     let mut c = rig.serve();
     let ask = json!({"session": "s1", "cwd": cwd(&rig), "every_minutes": 60, "task": "check the nightly run", "provider": "codex"});
     let refused = c.call("schedule.set", ask.clone()).unwrap_err();
@@ -184,8 +198,17 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
         .filter_map(|w| w.strip_prefix("--setenv="))
     {
         assert!(!set.contains('='), "{set}");
+        assert!(!proxy.contains(&set), "unexpected --setenv={set}");
     }
     let env = rig.read("timer.env");
+    for name in proxy {
+        assert!(
+            !env.lines()
+                .any(|line| line.starts_with(&format!("{name}="))),
+            "{name}"
+        );
+    }
+    assert!(!env.contains("proxy.invalid") && !armed[0].contains("proxy.invalid"));
     assert!(env.contains("HOME=") && env.contains("PATH="));
     assert!(
         !env.contains("BASH_ENV") && !env.contains("OPENAI_API_KEY"),

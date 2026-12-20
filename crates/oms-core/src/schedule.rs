@@ -1484,7 +1484,10 @@ pub fn arm(store: &Store) -> Option<String> {
         return None;
     }
     let exe = program()?;
-    let env = billing::unit_env(process::own_env().into_iter());
+    let mut env = billing::unit_env(process::own_env().into_iter());
+    // Proxy URLs can contain credentials. Unlike a direct handover, systemd
+    // retains the values of --setenv names in the transient unit.
+    env.retain(|(name, _)| !name.ends_with("_PROXY") && !name.ends_with("_proxy"));
     let start = || {
         let mut run = Command::new("systemd-run");
         run.env_clear().envs(env.iter().cloned());

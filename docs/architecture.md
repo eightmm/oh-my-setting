@@ -1178,8 +1178,10 @@ Who looks:
   transient systemd user timer, `oms-v2-schedule-<hash of the state directory>`, with
   `--collect`, which runs the tick 30 seconds after the last one ended. Nothing is installed:
   systemd forgets it at a reboot, and at logout unless the user lingers; the next core arms it
-  again, and what fell due meanwhile fires once, late. Its environment is the base every
-  worker gets (`billing::unit_env`): no `pass_env`, login, metered key or `BASH_ENV`. The tick
+  again, and what fell due meanwhile fires once, late. OMS passes `systemd-run` the worker
+  base (`billing::unit_env`) without proxy settings, which can carry credentials. It passes
+  no `pass_env`, login, metered key or `BASH_ENV`. This does not change the user manager's
+  own environment or the proxy settings for direct handovers. The tick
   runs one at a time, stays while the runs it started go on, looking again meanwhile, and
   stops the timer once no agent work is scheduled. With nothing due it ends before it reads a
   config, a login or GitHub; it stops the timer under the book's lock. Whether the timer runs
