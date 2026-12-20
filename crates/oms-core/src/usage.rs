@@ -57,6 +57,8 @@ struct Ran {
     patch: bool,
     input_tokens: u64,
     output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached_tokens: Option<u64>,
     credits: Option<f64>,
 }
 
@@ -155,6 +157,9 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         patch: run.patch.is_some(),
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
+        cached_tokens: (1..=usage.input_tokens)
+            .contains(&usage.cached_tokens)
+            .then_some(usage.cached_tokens),
         credits: usage.credits,
     });
     record(store, &row);
@@ -258,6 +263,9 @@ pub struct Group {
     pub patches: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Positive provider cache reads, included in input. Missing or zero
+    /// cannot establish whether a provider reports cache usage at all.
+    pub cached_tokens: Option<u64>,
     pub credits: Option<f64>,
 }
 
@@ -462,8 +470,11 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
                 g.adopted.yes += u32::from(taken || applied);
             }
         }
-        g.input_tokens += r.input_tokens;
-        g.output_tokens += r.output_tokens;
+        g.input_tokens = g.input_tokens.saturating_add(r.input_tokens);
+        g.output_tokens = g.output_tokens.saturating_add(r.output_tokens);
+        if let Some(read) = r.cached_tokens.filter(|n| (1..=r.input_tokens).contains(n)) {
+            g.cached_tokens = Some(g.cached_tokens.unwrap_or_default().saturating_add(read));
+        }
         if let Some(c) = r.credits {
             *g.credits.get_or_insert(0.0) += c;
         }
@@ -565,11 +576,14 @@ pub fn text(s: &Summary) -> String {
             let s = if g.patches == 1 { "" } else { "es" };
             parts.push(format!("{} patch{s}, {adopted}", g.patches));
         }
-        if g.input_tokens + g.output_tokens > 0 {
+        if g.input_tokens > 0 || g.output_tokens > 0 {
             parts.push(format!(
                 "{} tokens in, {} out as providers reported",
                 g.input_tokens, g.output_tokens
             ));
+            if let Some(read) = g.cached_tokens {
+                parts.push(format!("{read} input tokens reported read from cache"));
+            }
         }
         if let Some(c) = g.credits {
             parts.push(format!("{c:.1} credits as reported"));
@@ -626,7 +640,7 @@ mod tests {
         run.usage = Some(Usage {
             input_tokens: 10,
             output_tokens: 5,
-            cached_tokens: 0,
+            cached_tokens: 4,
             credits: None,
         });
         ran(&store, &run, "codex");
@@ -646,6 +660,7 @@ mod tests {
         assert_eq!(g.adopted, Share { of: 1, yes: 1 });
         assert_eq!((g.input_tokens, g.output_tokens), (10, 5));
         assert_eq!(g.median_secs, Some(30));
+        assert_eq!(g.cached_tokens, Some(4), "a duplicate must not count twice");
         // A live run is not written.
         let mut live = run.clone();
         live.status = RunStatus::Running;
@@ -655,14 +670,19 @@ mod tests {
         let mut other = run.clone();
         other.id = "r2".into();
         other.started_at = Some(now - 10);
+        // A record without cache evidence stays compatible with older ledgers.
+        other.usage.as_mut().unwrap().cached_tokens = 0;
         ran(&store, &other, "codex");
         let two = &summary(&store, WEEK, By::Login).groups[0];
+        assert_eq!(two.cached_tokens, Some(4));
         assert_eq!((two.median_secs, two.mean_wait_secs), (Some(20), Some(10)));
         other.provider = Some("pi".into());
         other.started_at = None;
+        other.usage.as_mut().unwrap().cached_tokens = 11;
         ran(&store, &other, "pi");
         let queued = &summary(&store, WEEK, By::Login).groups[1];
         assert_eq!((queued.median_secs, queued.mean_wait_secs), (None, None));
+        assert_eq!(queued.cached_tokens, None, "cannot exceed input");
         // Quota rows only on change.
         let mut q = crate::quota::Quota {
             windows: vec![crate::quota::Window {

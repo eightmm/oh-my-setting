@@ -633,6 +633,8 @@ export interface Candidate {
 
 export interface UsageGroup {
 	key: string;
+	/** Positive reported reads already included in input; absent on older cores. */
+	cached_tokens?: number | null;
 	runs: number;
 	succeeded: number;
 	median_secs: number | null;

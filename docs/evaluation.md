@@ -117,7 +117,7 @@ went; one came that names each tool `tool_search` loads with the word that finds
 alone, since a search for a name finds all of them by "oms"), `bash` 69, `oms_agents`
 404, `oms_status` 107, `tool_search` 141. With machines it is 909. A tool that
 `tool_search` loads costs one more model call and adds its declaration to the later
-requests of that branch, whose cached prefix a provider then reads anew once:
+requests of that branch. This changes the prefix; cache reuse depends on the provider:
 `oms_changes` 183 tokens, `oms_handoff` 243, `oms_machines` 167. With both of the first
 two loaded a request carries 1,319, a little more than before. Without `tool_search`
 (`pi -ne`) they are declared from the start: 1,102 tokens without machines, 1,270 with
@@ -215,6 +215,15 @@ No model-visible HUD, workspace, provider or quota snapshot was observed.
 The retained `oms_agents` declaration is the largest cost. Even the native
 search alone is over 10% of this small standalone request. Disabling it
 would lose discovery; the overhead target is not met.
+
+In a repeat with the retained declarations, the serialized tools and prior
+messages matched byte for byte across `read` in both arms (`stableAfterRead`
+in `tests/context.ts`). Template input was 1,527 → 2,659 on the first call
+and 1,566 → 2,698 on the second, still **+1,132 per call**. This fixture
+does not measure cache hits. In a separate spot check of seven actual worker
+runs, Codex (three), Claude (three) and AGY (one) all reported positive cache
+reads. Different tasks and multiple calls per run preclude a before/after or
+billing comparison. No hits were inferred for a provider that did not say.
 
 Checkpoint text is separate. Two identical synthetic Korean controls on
 `42e661b61` appended 0 / 96 / 845 raw compatibility-tokenizer tokens for

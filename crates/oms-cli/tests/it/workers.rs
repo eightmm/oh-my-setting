@@ -543,6 +543,25 @@ fn a_result_carries_summary_findings_evidence_and_usage() {
         (&run["usage"]["credits"], &run["model"]),
         (&json!(0.5), &json!("claude-sonnet-9"))
     );
+    // A read from cache is part of input, not extra input. Kiro's credit
+    // report is not a zero-token or zero-cache measurement.
+    let history = c.call("usage.summary", json!({"by":"login"})).unwrap();
+    let groups = history["summary"]["groups"].as_array().unwrap();
+    for login in ["codex", "claude", "agy", "kiro"] {
+        let entry = groups.iter().find(|g| g["key"] == login).unwrap();
+        if login == "kiro" {
+            assert!(entry["cached_tokens"].is_null());
+        } else {
+            assert_eq!(entry["cached_tokens"], 4, "{entry}");
+            assert_eq!(entry["input_tokens"], 10);
+        }
+    }
+    assert!(
+        history["text"]
+            .as_str()
+            .unwrap()
+            .contains("4 input tokens reported read from cache")
+    );
     // Dry runs expose only matching action/mode costs. They don't dispatch,
     // transfer a task, or turn a small history into a prediction.
     let n = rig.model_calls().len();

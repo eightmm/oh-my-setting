@@ -424,6 +424,15 @@ logins offering the same model. Each key is `login/full-model-id`, ending in
 worker actions and measures execution time from start, excluding queue time.
 A successful exit is not a review verdict or an adopted patch.
 
+`usage.summary` reports `cached_tokens` **within** input, not in addition to
+it. Codex includes reads in input; Claude reports reads and creation separately,
+AGY separates reads, and Pi separates reads and writes. OMS normalizes those
+counts on ingestion. Kiro credit reports carry no token evidence. Only positive
+read counts no larger than input enter the ledger. A group without such a
+reading has `null`, not a measured zero. Older rows still contribute their
+original totals, so the reported cache subset may be incomplete. A run may span
+several attempts: do not interpret these figures as a per-login bill.
+
 `oms_status` with `about: "recap"` tells where the work stands, to pick it up after `/resume`,
 a handoff, another model or a compaction. It is made of what is already kept and asks no
 model: the session's goal, where the core keeps one (its objective, state, turns and last

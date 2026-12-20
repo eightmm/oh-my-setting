@@ -32,7 +32,15 @@ async function measure(oms: boolean) {
 		assert.equal(requests.length, 2);
 		assert.equal(r.calls().length, 0);
 		assert.ok(JSON.stringify(requests[1].messages.at(-1)).includes("hello"));
-		return { requests, ready, settled: performance.now() - start };
+		const settled = performance.now() - start;
+		// Compare the serialized order seen by the fixture, not merely sets
+		// of names. A stable prefix is not evidence of a provider cache hit.
+		const [first, next] = requests;
+		const stableAfterRead = {
+			tools: JSON.stringify(first.tools) === JSON.stringify(next.tools),
+			messages: JSON.stringify(first.messages) === JSON.stringify(next.messages.slice(0, first.messages.length)),
+		};
+		return { requests, ready, settled, stableAfterRead };
 	} finally {
 		await session.stop();
 		close();
@@ -129,6 +137,7 @@ const timings = ({ ready, settled }: typeof alone) => ({ firstMs: ready, settled
 console.log(JSON.stringify({
 	unit: endpoint ? "chat template tokens" : "JSON UTF-16 units, not tokens", model: id,
 	fixture: { standalone: timings(alone), oms: timings(both) },
+	stableAfterRead: { standalone: alone.stableAfterRead, oms: both.stableAfterRead },
 	declared: both.requests[0].tools.map((t: Tool) => t.function.name),
 	first: await compare(alone.requests[0], both.requests[0]),
 	afterRead: await compare(alone.requests[1], both.requests[1]),
