@@ -2569,6 +2569,82 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
 }
 
 #[test]
+fn an_active_group_keeps_its_record_and_parts_past_keep_runs() {
+    let rig = Rig::new();
+    rig.config("[limits]\nkeep_runs = 1\n");
+    let mut c = rig.serve();
+    let groups = rig.home.join(".local/state/oms-v2/groups");
+    let runs = rig.home.join(".local/state/oms-v2/runs");
+    let request = json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo});
+    // One part ends with its patch while the other waits at its gate.
+    let started = c
+        .call(
+            "agent.batch",
+            json!({"request": request, "tasks": [{"task": "PUT=x/one"}, {"task": "FAKE=gate"}]}),
+        )
+        .unwrap();
+    let id = started["group"]["id"].clone();
+    let group_of =
+        |c: &mut Client| c.call("agent.group", json!({"id": id})).unwrap()["group"].clone();
+    eventually("one part ends at the gate of the other", || {
+        let parts = group_of(&mut c)["parts"].as_array().unwrap().clone();
+        parts[0]["state"] == json!("succeeded") && parts[1]["state"] == json!("running")
+    });
+    let member = group_of(&mut c)["parts"][0]["runs"][0].clone();
+    // Force pruning from a different core; wait for its post-pruning notice.
+    let mut peer = rig.serve();
+    let second = group(
+        &mut peer,
+        "agent.batch",
+        json!({"request": request, "tasks": [{"task": "PUT=y"}, {"task": "PUT=z"}]}),
+    )
+    .unwrap();
+    peer.until(|n| {
+        n["method"] == "agent.group_finished" && n["params"]["group"]["id"] == second["group"]["id"]
+    });
+    // The first group's record and its part's patch stay, however few runs
+    // stay: its combined change is not made yet.
+    assert!(
+        groups
+            .join(id.as_str().unwrap())
+            .join("group.json")
+            .exists()
+    );
+    let kept = c.call("agent.get", json!({"id": &member})).unwrap()["run"].take();
+    assert_eq!(kept["status"], "succeeded");
+    assert!(Path::new(kept["patch"].as_str().unwrap()).is_file());
+    // With the gate open the group combines what its parts kept, and the
+    // combined patch applies.
+    rig.put("open", "");
+    let done = c
+        .call("agent.group", json!({"id": &id, "wait": true}))
+        .unwrap();
+    let combined = &done["group"]["combined"];
+    assert_eq!(combined["parts"], json!(["1"]), "{combined}");
+    let applied = c.call(
+        "history.undo",
+        json!({"id": &id, "forward": true, "cwd": rig.repo}),
+    );
+    assert_eq!(applied.unwrap()["entry"]["of"], id);
+    assert!(rig.repo.join("x/one").is_file());
+    // After completion neither the group nor its member is pinned forever.
+    let third = group(
+        &mut peer,
+        "agent.batch",
+        json!({"request": request, "tasks": [{"task": "PUT=w"}, {"task": "PUT=v"}]}),
+    )
+    .unwrap();
+    let third = third["group"]["id"].as_str().unwrap().to_string();
+    peer.until(|n| n["method"] == "agent.group_finished" && n["params"]["group"]["id"] == third);
+    let left: Vec<_> = fs::read_dir(&groups)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(left, vec![third], "the ended groups are pruned");
+    assert!(!runs.join(member.as_str().unwrap()).exists());
+}
+
+#[test]
 fn individually_green_parts_cannot_offer_a_failing_integration() {
     let rig = Rig::new();
     let mut c = rig.serve();

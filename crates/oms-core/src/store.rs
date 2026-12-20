@@ -177,6 +177,29 @@ impl Store {
             Err(Failure::invalid(format!("unknown group `{id}`")))
         }
     }
+    /// An exclusive driver survives until the final save attempt. Older groups
+    /// have no lock file; waiters still use the recorded owner for those.
+    pub(crate) fn group_driven(&self, id: &str) -> Result<Option<bool>> {
+        if !id.starts_with('g') || !plain_id(id) {
+            return Err(Failure::invalid("invalid group id"));
+        }
+        let driver = match fs::File::open(self.group_dir(id).join("driver.lock")) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        match driver.try_lock_shared() {
+            Ok(()) => Ok(Some(false)),
+            Err(fs::TryLockError::WouldBlock) => Ok(Some(true)),
+            Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        }
+    }
+
+    /// Never discard parts when storage cannot tell us if the driver is live.
+    fn keep_group(&self, id: &str) -> bool {
+        !matches!(self.group_driven(id), Ok(Some(false) | None))
+    }
+
     /// Keeps the groups made last, as `prune` keeps runs.
     pub fn prune_groups(&self, keep: usize) {
         let Ok(dirs) = fs::read_dir(self.root.join("groups")) else {
@@ -187,6 +210,10 @@ impl Store {
             .collect();
         ids.sort_unstable_by(|a, b| b.cmp(a));
         for id in ids.iter().skip(keep) {
+            // Between allocation and the first save there may not be a lock yet.
+            if !self.group_dir(id).join("group.json").is_file() || self.keep_group(id) {
+                continue;
+            }
             let _ = fs::remove_dir_all(self.group_dir(id));
         }
     }
@@ -542,6 +569,16 @@ impl Store {
         if runs.len() <= keep {
             return;
         }
+        // A completed part may still be needed for a dependency or for
+        // combination. Probe once per group, only on the pruning path.
+        let mut keep_groups = std::collections::HashMap::new();
+        runs.retain(|r| {
+            !r.group.as_ref().is_some_and(|id| {
+                *keep_groups
+                    .entry(id.clone())
+                    .or_insert_with(|| self.keep_group(id))
+            })
+        });
         // The records count in seconds, in which many short runs can end.
         runs.sort_by_cached_key(|r| {
             let saved = fs::metadata(self.dir(&r.id).join("run.json"));

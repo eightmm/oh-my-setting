@@ -262,6 +262,9 @@ One call of `oms_team` can start several runs that belong together; the core dri
 the group in `state/groups/<id>/` (ids begin with `g`, the last `keep_runs` are kept).
 Each member is an ordinary run with `group` set, routed and billed as any other.
 The driver holds `driver.lock` from before publication through the last save.
+While it holds the lock, pruning leaves both the group and its finished members
+alone: a later part may still need their patches. They become eligible for
+normal cleanup after the driver releases the lock.
 If the final write fails, only the write is retried (after 1, 2 and 4 seconds),
 never the workers or their checks. No completion notice goes out on permanent
 failure. A waiter in this or another core rechecks the record after the lock is

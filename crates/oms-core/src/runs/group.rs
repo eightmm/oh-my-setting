@@ -13,7 +13,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{File, TryLockError},
+    fs::File,
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -1197,25 +1197,16 @@ impl Manager {
                 return Ok(report);
             }
             // Older records have no driver lock and retain PID-based waiting.
-            let driver = File::open(self.store.group_dir(id).join("driver.lock"));
-            match driver {
-                Ok(driver) => match driver.try_lock_shared() {
-                    Ok(()) => {
-                        // A successful final save may have raced the earlier read.
-                        let report = self.group(id).await?;
-                        if report.group.status != GroupStatus::Running {
-                            return Ok(report);
-                        }
-                        return Err(Failure::new(
-                            FailureKind::Unknown,
-                            format!("group {id}: driver ended without saving its final record"),
-                        ));
-                    }
-                    Err(TryLockError::WouldBlock) => {}
-                    Err(TryLockError::Error(e)) => return Err(e.into()),
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
+            if self.store.group_driven(id)? == Some(false) {
+                // A successful final save may have raced the earlier read.
+                let report = self.group(id).await?;
+                if report.group.status != GroupStatus::Running {
+                    return Ok(report);
+                }
+                return Err(Failure::new(
+                    FailureKind::Unknown,
+                    format!("group {id}: driver ended without saving its final record"),
+                ));
             }
             let interval = Duration::from_millis(250);
             if let Some(mut stop) = local {
