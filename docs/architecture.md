@@ -421,7 +421,11 @@ for the commit, this session's running, failed and finished agents and jobs (a f
 patches and paid approvals that wait for the user, and the last record of each benchmark.
 The full recap is on demand. After a successful Pi compaction, a local checkpoint
 of up to 4,000 UTF-8 bytes can accompany the projected summary: goal, stop rule,
-progress, criteria still open, workspace and up to ten live runs of this branch.
+progress, open criteria and up to three checked criteria with run IDs, workspace,
+and up to ten live runs of this branch (including Slurm IDs where known). It
+also names up to five pending patches. Only results on this branch nominate
+patches; the core must still list each in this session without a verdict.
+A verification by-product is not an adoptable patch. No patch text is copied.
 It does not call a model or GitHub, start a turn, or change the saved summary.
 A failed compaction leaves the previous note alone. Changing branches or closing
 the session drops even a note still being prepared. It is a snapshot, not proof.

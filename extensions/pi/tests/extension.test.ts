@@ -188,6 +188,21 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	assert.ok(!tried.details.next_actions.some((n: { tool: string }) => n.tool === "oms_changes"));
 	assert.match(body(await r.tool("oms_changes", { id: tried.details.id })), /tried\.txt/);
 	await assert.rejects(r.tool("oms_changes", { id: tried.details.id, action: "apply" }), /a by-product of the check/);
+	// A patch is a pending decision on the branch where it was returned.
+	// A historical tool result alone is not evidence that it is still pending.
+	const pending = { type: "message", message: { role: "toolResult", toolName: "oms_agents", details: result.details } };
+	const compact = async () => {
+		await r.emit("session_compact", { compactionEntry: { id: "c" } });
+		const messages = [{ role: "compactionSummary", summary: "Pi summary" }];
+		return (await r.emit("context_with_system", { messages }))?.messages[0].summary ?? "Pi summary";
+	};
+	assert.equal(await compact(), "Pi summary", "not on this branch");
+	r.ctx.sessionManager.getBranch = () => [pending];
+	const checkpoint = await compact();
+	assert.match(checkpoint, new RegExp(`Pending patches: ${result.details.run.id}\\b`));
+	assert.ok(!checkpoint.includes(result.details.run.patch) && !checkpoint.includes("FAKE=edit"));
+	await r.tool("oms_agents", { action: "result", id: result.details.run.id, verdict: "rejected" });
+	assert.equal(await compact(), "Pi summary", "a past patch with a decision is no longer pending");
 	const idle = await r.tool("oms_agents", { action: "delegate", task: "claim it", write: true });
 	assert.match(body(idle), /No file was changed/);
 	// Its verify command runs code the worker wrote, so only in the OMS sandbox, in the copy.
@@ -1833,7 +1848,14 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	await until("the next turn", () => said().length === 1);
 	assert.match(said()[0] ?? "", /^goal: not met yet; continue toward: notes and a review\. Turn 2 of at most 20\. Criteria not verified: write the notes \(test -f notes\.md\); run each command in the background and tick it with oms_goal and the run's id\.$/);
 	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 1, evidence: "notes.md exists", run: id }), /is no run of `test -f notes\.md`/);
+	const checkpoint = async () => {
+		await r.emit("session_compact", { compactionEntry: { id: "c" } });
+		const messages = [{ role: "compactionSummary", summary: "Pi summary" }];
+		return (await r.emit("context_with_system", { messages }))?.messages[0].summary ?? "";
+	};
+	assert.match(await checkpoint(), new RegExp(`valid: get a review .*${id}`));
 	writeFileSync(join(r.repo, "notes.md"), "");
+	assert.match(await checkpoint(), new RegExp(`stale: get a review .*${id}`));
 	// Adding the notes invalidates the earlier review. Status must say why
 	// even before the next automatic settle; both checks must now be fresh.
 	assert.match(body(await r.tool("oms_goal", { action: "status" })), /get a review .*\(stale: it passed/);
