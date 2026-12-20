@@ -5,7 +5,7 @@
 use crate::{
     quota::Quota,
     store::Store,
-    types::{Action, FailureKind, Mode, RunRecord, RunStatus, Verdict},
+    types::{Action, FailureKind, Mode, RunRecord, RunStatus, Usage, Verdict},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -476,7 +476,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
             g.cached_tokens = Some(g.cached_tokens.unwrap_or_default().saturating_add(read));
         }
         if let Some(c) = r.credits {
-            *g.credits.get_or_insert(0.0) += c;
+            g.credits = Usage::add_credits(g.credits, c);
         }
     }
     let mean = |v: &[i64]| (!v.is_empty()).then(|| v.iter().sum::<i64>() / v.len() as i64);
@@ -612,7 +612,7 @@ pub fn text(s: &Summary) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Failure, Usage};
+    use crate::types::Failure;
 
     #[test]
     fn the_ledger_keeps_counts_not_words_and_rotates_at_its_cap() {
@@ -641,7 +641,7 @@ mod tests {
             input_tokens: 10,
             output_tokens: 5,
             cached_tokens: 4,
-            credits: None,
+            credits: Some(f64::MAX),
         });
         ran(&store, &run, "codex");
         // A run settled twice counts once.
@@ -675,6 +675,7 @@ mod tests {
         ran(&store, &other, "codex");
         let two = &summary(&store, WEEK, By::Login).groups[0];
         assert_eq!(two.cached_tokens, Some(4));
+        assert_eq!(two.credits, Some(f64::MAX));
         assert_eq!((two.median_secs, two.mean_wait_secs), (Some(20), Some(10)));
         other.provider = Some("pi".into());
         other.started_at = None;

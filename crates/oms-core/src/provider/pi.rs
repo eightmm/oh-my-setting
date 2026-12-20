@@ -139,7 +139,9 @@ pub fn events(row: &Value) -> Vec<Event> {
             if let Some(usage) = message.get("usage") {
                 let cached = count(usage, "cacheRead");
                 out.push(Event::Usage(Usage {
-                    input_tokens: count(usage, "input") + count(usage, "cacheWrite") + cached,
+                    input_tokens: count(usage, "input")
+                        .saturating_add(count(usage, "cacheWrite"))
+                        .saturating_add(cached),
                     output_tokens: count(usage, "output"),
                     cached_tokens: cached,
                     ..Usage::default()

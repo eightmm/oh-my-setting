@@ -83,11 +83,13 @@ pub fn events(row: &Value) -> Vec<Event> {
         }
         "turn.completed" => {
             let usage = row.get("usage").cloned().unwrap_or_default();
+            let input = count(&usage, "input_tokens");
+            let cached = count(&usage, "cached_input_tokens");
             vec![
                 Event::Usage(Usage {
-                    input_tokens: count(&usage, "input_tokens"),
+                    input_tokens: input,
                     output_tokens: count(&usage, "output_tokens"),
-                    cached_tokens: count(&usage, "cached_input_tokens"),
+                    cached_tokens: if cached <= input { cached } else { 0 },
                     ..Usage::default()
                 }),
                 Event::Done(None),
