@@ -553,6 +553,13 @@ loopback endpoints for their model lists in parallel (one second, no key or
 inference). Online means the server listed that ID, not that a run succeeded.
 This check does not change routing's cache or contact other computers.
 
+Opening a model's details reads 28 days of local run history once per snapshot.
+Each login and full model ID has its own success count, median execution time
+(excluding queue time), verify results and patch decisions where available.
+Adoption includes partial acceptance. These counts describe past runs, not a
+quality rating or permission to use a model. No samples means unknown. With an
+older core that cannot group by route, details omit the history.
+
 `oms-v2 models`, account details and `oms_status about=models`
 show each account's models from the core's one view (`models` of
 `providers.list`). It reads the shape of names, never a list of them:

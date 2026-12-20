@@ -2,14 +2,14 @@
 // logins: limits, billing and model capabilities always belong to a route.
 import { visibleWidth } from "@earendil-works/pi-tui";
 import * as fmt from "./format.ts";
-import type { Methods, Provider } from "./protocol.ts";
+import type { Methods, Provider, UsageGroup } from "./protocol.ts";
 import { accounts, balance, brand, connected, middle, named, type Paint, recentHealth, stale } from "./view.ts";
 
 type Snapshot = Methods["providers.list"][1];
 type Model = Provider["models"][number];
 type Route = { p: Provider; m: Model };
 type Tab = "providers" | "models";
-type Row = { title: string; group?: string; info(): string; paint(theme: Paint, width: number): string };
+type Row = { title: string; group?: string; model?: boolean; info(usage?: UsageGroup[]): string; paint(theme: Paint, width: number): string };
 const pad = (s: string, width: number) => middle(s, width) + " ".repeat(Math.max(0, width - visibleWidth(s)));
 
 const column = (width: number) => Math.max(8, Math.min(25, Math.floor(width * 0.52)));
@@ -24,7 +24,7 @@ function subscriptions(providers: Provider[]): Row[] {
 	const rows: Row[] = [];
 	for (const { p, title } of accounts(providers)) {
 		const add = (title: string, value: (theme: Paint, room: number) => string, m?: Model) => {
-			rows.push({ title, info: () => m ? details({ p, m }) : warning(p) + fmt.provider(p, true), paint(theme, width) {
+			rows.push({ title, model: !!m, info: (usage) => m ? details({ p, m }, usage) : warning(p) + fmt.provider(p, true), paint(theme, width) {
 				const size = column(width);
 				const short = width < 50 ? title.replace("Antigravity · ", "AGY · ") : title;
 				return `${pad(short, size)}  ${value(theme, width - size - 2)}`;
@@ -52,13 +52,24 @@ function subscriptions(providers: Provider[]): Row[] {
 	return rows;
 }
 
-function details({ p, m }: Route): string {
+function history({ p, m }: Route, usage?: UsageGroup[]): string[] {
+	if (!usage) return [];
+	const row = usage.find((g) => g.key === `${p.id}/${m.id}`);
+	if (!row?.runs) return ["28d history unknown"];
+	const median = row.median_secs === null ? "unknown" : `${row.median_secs}s`;
+	return [[`28d · ${row.runs} run${row.runs === 1 ? "" : "s"} · success ${row.succeeded}/${row.runs} · median run ${median}`,
+		...(row.verified.of ? [`verified ${row.verified.yes}/${row.verified.of}`] : []),
+		...(row.adopted.of ? [`adopted ${row.adopted.yes}/${row.adopted.of}`] : []),
+	].join(" · ")];
+}
+
+function details({ p, m }: Route, usage?: UsageGroup[]): string {
 	const billing = m.billing ?? p.billing;
 	const context = m.context_window ? ` · ${Math.round(m.context_window / 1000)}k context` : "";
 	const effort = m.efforts.join(" ") || "no effort setting";
 	const seen = recentHealth(m);
 	const state = billing === "local" ? [seen ? seen.up ? "online" : `offline: ${seen.why ?? "no answer"}` : "not checked"] : [];
-	return fmt.clean([warning(p) + fmt.provider(p), `${m.id} · ${billing}`, ...state, `${effort}${context}`, ...fmt.capabilities(p), ...p.notes].join("\n"));
+	return fmt.clean([warning(p) + fmt.provider(p), `${m.id} · ${billing}`, ...state, `${effort}${context}`, ...history({ p, m }, usage), ...fmt.capabilities(p), ...p.notes].join("\n"));
 }
 
 interface Group {
@@ -143,7 +154,7 @@ export class Catalog {
 				const title = fmt.flat(id);
 				const bills = new Set(model.routes.map(({ p, m }) => m.billing ?? p.billing));
 				const cost = bills.size > 1 ? " · mixed billing" : bills.has("metered") ? " · paid API" : bills.has("unknown") ? " · billing unknown" : "";
-				rows.push({ title, group: name, info: () => model.routes.map(details).join("\n\n"), paint: (t) =>
+				rows.push({ title, group: name, model: true, info: (usage) => model.routes.map((route) => details(route, usage)).join("\n\n"), paint: (t) =>
 					`  ${model.main ? t.fg("accent", "★ Main ") : ""}${title}${cost ? t.fg("warning", cost) : ""}` });
 			}
 		}
@@ -155,8 +166,7 @@ export class Catalog {
 	}
 
 	select(tab: Tab) {
-		const row = this.rows[tab][this.index[tab]];
-		return row && { title: row.title, text: row.info() };
+		return this.rows[tab][this.index[tab]];
 	}
 
 	toggle(tab: Tab, all: boolean) {

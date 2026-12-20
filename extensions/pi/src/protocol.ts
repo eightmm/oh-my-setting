@@ -631,6 +631,15 @@ export interface Candidate {
 	reasons: string[];
 }
 
+export interface UsageGroup {
+	key: string;
+	runs: number;
+	succeeded: number;
+	median_secs: number | null;
+	verified: { yes: number; of: number };
+	adopted: { yes: number; of: number };
+}
+
 export interface Methods {
 	/** `models`: each account's models as the core shows them; absent from a core built before it. */
 	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[] }];
@@ -715,7 +724,7 @@ export interface Methods {
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
 	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
-	"usage.summary": [{ since_secs?: number; by?: "provider" | "login" | "model" | "action" }, { summary: unknown; text: string }];
+	"usage.summary": [{ since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
 	/** The checks the project's files name, none run; `text` frames them for the model. */
 	"verify.discover": [{ cwd: string }, { checks: Check[]; skipped: string[]; text: string }];
 	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */

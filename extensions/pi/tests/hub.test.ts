@@ -312,7 +312,21 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 	] } };
 	const paid = { ...own, id: "paid", plan: null, billing: "metered", state: "metered", quota: null };
 	const providers = [own, pi, offline, agy, school, paid];
-	const h = open([], { "agent.list": { runs: [] }, "projects.overview": { projects: [] }, "providers.list": { providers } });
+	const group = (key: string, runs: number, succeeded: number, median_secs: number | null) => ({
+		key, runs, succeeded, median_secs, verified: { yes: 0, of: 0 }, adopted: { yes: 0, of: 0 },
+	});
+	const usage = { summary: { by: "route", groups: [
+		{ ...group("codex/gpt-example", 5, 4, 12), verified: { yes: 1, of: 2 }, adopted: { yes: 0, of: 1 } },
+		group("second/gpt-example", 3, 1, null),
+		group("pi/openai-codex/gpt-example", 7, 6, 20),
+		group("pi/gpt-example", 99, 99, 99),
+	] }, text: "" };
+	const delayed = Promise.withResolvers<typeof usage>();
+	const replies: Record<string, unknown> = { "agent.list": { runs: [] }, "projects.overview": { projects: [] }, "providers.list": { providers }, "usage.summary": delayed.promise };
+	const h = open([], replies);
+	const reads = () => h.calls.filter(([m]) => m === "usage.summary");
+	await h.settle();
+	assert.equal(reads().length, 0);
 	await h.press(TAB as string, TAB as string);
 	assert.match(h.text(), /개인.*Pro.*80%.*2h/);
 	assert.match(h.text(), /개인.*\n +Codex 학교.*Edu.*spend limit/);
@@ -331,6 +345,10 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 	assert.equal(h.text().match(/gpt-example/g)?.length, 1);
 	assert.match(h.text(), /★ Main gpt-example.*mixed billing/);
 	assert.doesNotMatch(h.text(), /can \(|weekly|spend limit/);
+	assert.equal(reads().length, 0);
+	await h.press(ENTER as string);
+	assert.equal(reads().length, 0, "group details do not fetch usage");
+	await h.press(ESC as string);
 	await h.press(" ");
 	assert.doesNotMatch(h.text(), /gpt-example/);
 	await h.press(" ", DOWN as string, ENTER as string);
@@ -339,14 +357,39 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 	assert.match(h.text(), /openai-codex\/gpt-example/);
 	assert.match(h.text(), /paid: logged in, metered/);
 	assert.doesNotMatch(h.text(), /else\/gpt-example/);
+	assert.deepEqual(reads(), [["usage.summary", { by: "route", since_secs: 2419200 }]]);
+	assert.doesNotMatch(h.text(), /28d/);
 	await h.press(ESC as string, UP as string, ENTER as string);
+	delayed.resolve(usage);
+	await h.settle();
+	assert.doesNotMatch(h.text(), /28d/, "a late response cannot replace group details");
 	assert.doesNotMatch(h.text(), /else\/gpt-example|vllm\//, "the group details cannot pull in unrelated Pi models");
+	await h.press(ESC as string, DOWN as string, ENTER as string);
+	assert.match(h.text(), /codex: logged in[^]*28d · 5 runs · success 4\/5 · median run 12s · verified 1\/2 · adopted 0\/1/);
+	assert.match(h.text(), /pi: logged in[^]*28d · 7 runs · success 6\/7 · median run 20s/);
+	assert.match(h.text(), /second: logged in[^]*28d · 3 runs · success 1\/3 · median run unknown/);
+	assert.match(h.text(), /paid: logged in[^]*28d history unknown/);
+	assert.doesNotMatch(h.text(), /99 runs|verified 0\/0|adopted 0\/0/);
 	await h.press(ESC as string);
 	for (const width of [25, 40, 80]) {
 		assert.match(h.text(width), /models/i);
 		assert.ok(h.hub.render(width).every((line) => visibleWidth(line) <= width));
 	}
+	assert.equal(reads().length, 1, "reopening and painting use the same snapshot");
 	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);
+	replies["usage.summary"] = new Error("unknown method");
+	await h.press("r");
+	assert.equal(reads().length, 1, "refresh itself does not load history");
+	await h.press(DOWN as string, ENTER as string);
+	assert.match(h.text(), /codex: logged in[^]*paid: logged in, metered/);
+	assert.doesNotMatch(h.text(), /28d|unknown method/);
+	await h.press(ESC as string, ENTER as string);
+	assert.equal(reads().length, 2, "even an unsupported RPC is tried only once per snapshot");
+	// A provider/model total is not the history of one of its logins.
+	replies["usage.summary"] = { summary: { ...usage.summary, by: "model" }, text: "" };
+	await h.press(ESC as string, "r", DOWN as string, ENTER as string);
+	assert.equal(reads().length, 3);
+	assert.doesNotMatch(h.text(), /28d/);
 	h.hub.dispose();
 });
 
