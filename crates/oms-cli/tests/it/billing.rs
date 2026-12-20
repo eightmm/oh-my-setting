@@ -472,6 +472,22 @@ fn metered_and_unknown_billing_are_never_used_by_default() {
         assert_eq!(error["data"]["kind"], "billing_blocked", "{provider}");
     }
     assert_eq!(rig.model_calls().len(), 1);
+
+    // A listed AGY model and a success envelope do not establish a plan
+    // when the binding bucket cannot be read. No earlier snapshot here.
+    let fresh = Rig::new();
+    fresh.put(
+        "agy.usage",
+        &json!({"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+            {"id":"gemini-weekly","remaining_fraction":1.0},
+            {"id":"gemini-5h","remaining_fraction":null}
+        ]}]}}})
+        .to_string(),
+    );
+    let mut client = fresh.serve();
+    let refused = client.try_run("x", json!({"provider":"agy"})).unwrap_err();
+    assert_eq!(refused["data"]["kind"], "billing_blocked", "{refused}");
+    assert!(fresh.model_calls().is_empty());
 }
 
 #[test]
@@ -1244,6 +1260,24 @@ fn two_subscriptions_of_one_provider_work_side_by_side() {
     assert_eq!(c.finish("more", next)["provider"], "codex");
     let wrong = json!({"continue_run": first["id"], "provider": "codex-work"});
     assert!(c.try_run("more", wrong).is_err());
+
+    // One model, separate histories. Inspecting them is local to the ledger.
+    let before = rig.read("calls");
+    let routes = c
+        .call("usage.summary", json!({"by":"route", "since_secs":2419200}))
+        .unwrap();
+    let cli = rig.json(&["status", "--usage", "--by", "route", "--days", "28"]);
+    assert_eq!(routes["summary"]["groups"], cli["groups"]);
+    let rows = cli["groups"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (login, count) in [("codex", 2), ("codex-work", 3)] {
+        let key = format!("{login}/gpt-9-sol");
+        let row = rows.iter().find(|r| r["key"] == key).unwrap();
+        assert_eq!(row["runs"], count);
+        assert_eq!(row["succeeded"], count);
+        assert!(row["median_secs"].is_u64());
+    }
+    assert_eq!(rig.read("calls"), before);
 
     // What denies a provider denies each account of it.
     rig.put("repo/.oms-v2.toml", "deny_providers = [\"codex\"]");

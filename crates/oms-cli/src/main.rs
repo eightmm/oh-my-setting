@@ -317,6 +317,7 @@ enum Grouping {
     Provider,
     Login,
     Model,
+    Route,
     Action,
 }
 #[derive(Clone, Copy, ValueEnum)]
@@ -1294,6 +1295,7 @@ fn usage(json: bool, by: Grouping, days: u16) -> Result<ExitCode> {
         Grouping::Provider => By::Provider,
         Grouping::Login => By::Login,
         Grouping::Model => By::Model,
+        Grouping::Route => By::Route,
         Grouping::Action => By::Action,
     };
     let summary = oms_core::usage::summary(&store, i64::from(days) * 86_400, by);

@@ -781,8 +781,13 @@ fn elsewhere<'a>(
         return None;
     }
     let now = crate::now();
-    let used = |g: Option<&str>| quota.fullest(g, now).map_or(0.0, |w| w.used_percent);
-    if used(Some(group)) < SPENT {
+    let used = |g: &str| {
+        quota
+            .fullest(Some(g), now)
+            .filter(|w| w.group.as_deref() == Some(g))
+            .map(|w| w.used_percent)
+    };
+    if used(group)? < SPENT {
         return None;
     }
     // Opus for the deepest work, otherwise the cheaper Sonnet.
@@ -795,8 +800,11 @@ fn elsewhere<'a>(
         .models
         .iter()
         .filter(|m| usable(m))
-        .filter(|m| m.quota_group.as_deref().is_some_and(|g| g != group))
-        .filter(|m| used(m.quota_group.as_deref()) < SPENT)
+        .filter(|m| {
+            m.quota_group
+                .as_deref()
+                .is_some_and(|g| g != group && used(g).is_some_and(|n| n < SPENT))
+        })
         .min_by_key(|m| !m.id.contains(prefer))
 }
 
@@ -1444,6 +1452,17 @@ mod tests {
         let spent = agy_only(&ask, agy_with_groups(100.0, 9.0));
         assert_eq!(spent.choices[0].model.id, "claude-sonnet-5-5");
         assert_eq!(spent.choices[0].effort.as_deref(), Some("medium"));
+        // An absent or expired third-party reading is not evidence of room.
+        for absent in [true, false] {
+            let mut partial = agy_with_groups(96.0, 0.0);
+            let quota = partial.quota.as_mut().unwrap();
+            if absent {
+                quota.windows.pop();
+            } else {
+                quota.windows[1].resets_at = Some(crate::now() - 1);
+            }
+            assert_eq!(agy_only(&ask, partial).choices[0].model.id, "gemini-4-neon");
+        }
         // Both spent: nothing else to turn to, so Gemini stays the pick.
         let both = go(
             &Want {

@@ -504,7 +504,9 @@ agy's own `3p` allowance also covers its Claude models (Opus, Sonnet), with
 buckets apart from Gemini's. Automatic choice takes Gemini first; once Gemini's
 group is at 95% used or more and `3p` has room, agy's Claude model stands in
 (Opus for deep work, otherwise Sonnet, at the catalog's default effort), and the
-run's route says why. For reviews these count as Anthropic, so a Claude main
+run's route says why. A missing or expired reading for the other group is not
+spare capacity. A malformed bucket or remaining fraction outside [0, 1]
+cannot confirm a subscription. For reviews these count as Anthropic, so a Claude main
 model ranks them below another vendor. Argon and the orchestrators stay out of
 automatic choice. Naming a model still works as before.
 

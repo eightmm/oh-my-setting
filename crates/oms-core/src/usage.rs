@@ -223,6 +223,8 @@ pub enum By {
     Provider,
     Login,
     Model,
+    /// Exact login and full model ID, not the shared provider or vendor.
+    Route,
     Action,
 }
 
@@ -403,12 +405,19 @@ pub(crate) fn outcomes(
 }
 
 pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
-    let since = crate::now() - since_secs.clamp(60, LONGEST);
+    let now = crate::now();
+    let since = now - since_secs.clamp(60, LONGEST);
     let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
     for (r, verdict, applied) in history(store, since) {
+        if r.finished > now || r.status.is_live() {
+            continue;
+        }
         let key = match by {
             By::Provider => r.provider,
             By::Login => r.login,
+            // Login IDs cannot contain '/'. Never attribute an unnamed model
+            // to a real model called `default`.
+            By::Route => format!("{}/{}", r.login, r.model.as_deref().unwrap_or_default()),
             By::Model => format!("{}/{}", r.provider, r.model.as_deref().unwrap_or("default")),
             By::Action => serde_json::to_value(r.action)
                 .ok()
@@ -431,7 +440,10 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
             }
         }
         g.fell_back += u32::from(r.fallbacks > 0);
-        if let Some(started) = r.started {
+        if let Some(started) = r.started
+            && r.created >= 0
+            && (r.created..=r.finished).contains(&started)
+        {
             took.push(r.finished - started);
             *waited += started - r.created;
         }
@@ -472,7 +484,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
         .collect();
     let mut trends: BTreeMap<(String, String), Trend> = BTreeMap::new();
     rows(&place(store, "quota.jsonl"), |r: Reading| {
-        if r.at < since {
+        if r.at < since || r.at > now {
             return;
         }
         let t = trends
@@ -724,6 +736,21 @@ mod tests {
             "28d: n=1 (small sample), 1 unsuccessful, median wall 30s, input unknown"
         );
         assert!(costs(&store, Action::Delegate, Mode::ReadOnly).is_empty());
+        // No model, a model literally called default and a qualified Pi
+        // model are three routes. A reversed clock cannot time one.
+        sample.finished_at = Some(now);
+        sample.started_at = Some(now + 1);
+        for model in ["", "default", "vllm/small"] {
+            sample.id = format!("case-{model}");
+            sample.model = (!model.is_empty()).then(|| model.to_string());
+            ran(&store, &sample, "other");
+        }
+        let by_route = summary(&store, WEEK, By::Route);
+        for key in ["other/", "other/default", "other/vllm/small", "other/gpt-x"] {
+            let row = by_route.groups.iter().find(|r| r.key == key).unwrap();
+            assert_eq!(row.runs, 1);
+            assert_eq!(row.median_secs, (key == "other/gpt-x").then_some(30));
+        }
 
         // A missing kind differs from a recorded Unknown. Neither cancellations
         // nor successful runs contribute to the total, even after recovery.

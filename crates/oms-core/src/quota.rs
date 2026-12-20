@@ -215,23 +215,27 @@ pub fn codex(result: &Value) -> Option<Quota> {
 /// `agy usage --json`, which says nothing about credits.
 pub fn agy(usage: &Value) -> Option<Quota> {
     let groups = usage.pointer("/command/data/groups")?.as_array()?;
-    let windows: Vec<_> = groups
-        .iter()
-        .filter_map(|g| g.get("buckets")?.as_array())
-        .flatten()
-        .filter_map(|bucket| {
-            let id = bucket.get("id")?.as_str()?;
-            Some(Window {
+    // A discarded bucket could be the binding limit. Never certify a plan
+    // from the remaining windows of a malformed reading.
+    let mut windows = Vec::new();
+    for group in groups {
+        for bucket in group.get("buckets")?.as_array()? {
+            let id = bucket.get("id")?.as_str()?.trim();
+            let left = bucket.get("remaining_fraction")?.as_f64()?;
+            if id.is_empty() || !(0.0..=1.0).contains(&left) {
+                return None;
+            }
+            windows.push(Window {
                 id: id.into(),
                 group: id.rsplit_once('-').map(|(group, _)| group.to_string()),
-                used_percent: 100.0 * (1.0 - bucket.get("remaining_fraction")?.as_f64()?),
+                used_percent: 100.0 * (1.0 - left),
                 resets_at: bucket
                     .get("reset_time")
                     .and_then(Value::as_str)
                     .and_then(epoch),
-            })
-        })
-        .collect();
+            });
+        }
+    }
     (!windows.is_empty()).then(|| Quota {
         windows,
         overage: Overage::Unknown,
@@ -498,6 +502,12 @@ mod tests {
         };
         assert_eq!((used("gemini"), used("3p")), (100.0, 10.0));
         assert_eq!(quota.overage, Overage::Unknown);
+        // Never infer a healthy allowance from just the surviving bucket.
+        for bad in [json!(1.2), json!(-0.1), json!(null)] {
+            let mut partial = row.clone();
+            partial["command"]["data"]["groups"][0]["buckets"][0]["remaining_fraction"] = bad;
+            assert!(agy(&partial).is_none());
+        }
     }
 
     #[test]

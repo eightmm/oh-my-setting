@@ -135,6 +135,9 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
                     "entitlement: agy reports quota groups ({}) and no tier",
                     names.join(", ")
                 ));
+            } else {
+                s.notes
+                    .push("usage: no valid allowance reading; subscription not confirmed".into());
             }
         }
         Ok(row) => s
