@@ -3032,6 +3032,79 @@ fn a_cancelled_group_stops_every_run_and_one_left_by_its_core_says_so() {
 }
 
 #[test]
+fn a_group_final_save_failure_ends_local_and_foreign_waits_without_a_finished_notice() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Restore<'a>(&'a Path, fs::Permissions);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, self.1.clone());
+        }
+    }
+
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let mut peer = rig.serve();
+    let ask = json!({"action":"ask", "task":"FAKE=gate", "cwd":rig.repo});
+    let started = c
+        .call(
+            "agent.independent",
+            json!({"request":ask, "accounts":["codex","claude"]}),
+        )
+        .unwrap();
+    let id = started["group"]["id"].as_str().unwrap();
+    let dir = rig.home.join(".local/state/oms-v2/groups").join(id);
+    let saved = dir.join("group.json");
+    let before = fs::read(&saved).unwrap();
+    let wait = json!({"id":id, "wait":true});
+    let local = c.send("agent.group", wait.clone());
+    let foreign = peer.send("agent.group", wait.clone());
+    // Both cores must recognize the live driver before the workers are released.
+    assert_eq!(
+        peer.call("agent.group", json!({"id":id})).unwrap()["group"]["status"],
+        "running"
+    );
+    let restore = Restore(&dir, fs::metadata(&dir).unwrap().permissions());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    // A privileged test runner can bypass directory permissions.
+    if fs::write(dir.join("probe"), "").is_ok() {
+        drop(restore);
+        rig.put("open", "");
+        return;
+    }
+    rig.put("open", "");
+    // Keep group.json readable but prevent its atomic replacement. The runs
+    // themselves can finish and the owning core stays alive throughout.
+    for run in started["runs"].as_array().unwrap() {
+        let run = c.wait(run["id"].as_str().unwrap());
+        assert_eq!(run["status"], "succeeded", "{run}");
+    }
+    for reply in [c.reply(local.into()), peer.reply(foreign.into())] {
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("without saving its final record")),
+            "{reply}"
+        );
+    }
+    drop(restore);
+    assert_eq!(fs::read(&saved).unwrap(), before);
+    // A later waiter must also get an error even though the owner is alive.
+    let error = c.call("agent.group", wait).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("without saving its final record")
+    );
+    assert!(
+        !c.notices
+            .iter()
+            .any(|n| n["method"] == "agent.group_finished")
+    );
+    assert_eq!(rig.model_calls().len(), 2);
+}
+
+#[test]
 fn an_end_that_cannot_be_logged_is_tried_again_before_anyone_hears_of_it() {
     let rig = Rig::new();
     let mut c = rig.serve();

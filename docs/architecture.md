@@ -261,6 +261,13 @@ discarded, and the end in the log or its absence.
 One call of `oms_team` can start several runs that belong together; the core drives them and keeps
 the group in `state/groups/<id>/` (ids begin with `g`, the last `keep_runs` are kept).
 Each member is an ordinary run with `group` set, routed and billed as any other.
+The driver holds `driver.lock` from before publication through the last save.
+If the final write fails, only the write is retried (after 1, 2 and 4 seconds),
+never the workers or their checks. No completion notice goes out on permanent
+failure. A waiter in this or another core rechecks the record after the lock is
+released and reports an unknown result if it still says running in a live core.
+Inspect the individual runs before repeating anything. Older groups without a
+driver lock keep their process-based checks.
 
 **Independent answers** (`independent` with 2 to 5 `accounts`, `review` for a review)
 ask each named account the same question alone. Each is a named-provider run: an

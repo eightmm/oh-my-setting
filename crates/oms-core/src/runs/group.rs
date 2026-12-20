@@ -13,6 +13,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::{File, TryLockError},
     path::{Component, Path, PathBuf},
     sync::{
         Arc,
@@ -430,6 +431,14 @@ impl Manager {
         crate::store::write_atomic(&file, &text)
     }
 
+    /// A driver holds this until its last save attempt. The file persists so
+    /// a reader can distinguish a departed driver from one in another live core.
+    fn group_driver(&self, id: &str) -> Result<File> {
+        self.store
+            .lock(&format!("groups/{id}/driver.lock"))?
+            .ok_or_else(|| Failure::invalid(format!("group {id} already has a driver")))
+    }
+
     fn load_group(&self, id: &str) -> Result<Group> {
         let text = std::fs::read(self.store.group_file(id)?)?;
         serde_json::from_slice(&text)
@@ -525,6 +534,7 @@ impl Manager {
             &req,
             accounts.iter().enumerate().map(part).collect(),
         )?;
+        let driver = self.group_driver(&group.id)?;
         self.save_group(&group)?;
         for (at, account) in accounts.iter().enumerate() {
             let mut one = req.clone();
@@ -550,7 +560,10 @@ impl Manager {
         let (me, id) = (self.clone(), group.id.clone());
         let (stop, stopped) = watch::channel(false);
         lock(&self.groups).insert(id.clone(), stop);
-        tokio::spawn(async move { me.answers(group, stopped).await });
+        tokio::spawn(async move {
+            let _driver = driver;
+            me.answers(group, stopped).await;
+        });
         self.group(&id).await
     }
 
@@ -576,12 +589,28 @@ impl Manager {
             GroupStatus::Done
         };
         group.finished_at = Some(crate::now());
-        if let Err(e) = self.save_group(&group) {
-            eprintln!("oms-v2: cannot save group {}: {e}", group.id);
+        // Retry only persistence, never the work that produced this record.
+        let mut saved = false;
+        for delay in [0, 1000, 2000, 4000] {
+            if delay != 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+            match self.save_group(&group) {
+                Ok(()) => {
+                    saved = true;
+                    break;
+                }
+                Err(e) => eprintln!("oms-v2: cannot save group {}: {e}", group.id),
+            }
         }
         lock(&self.groups).remove(&group.id);
+        if !saved {
+            return;
+        }
         self.store.prune_groups(self.cfg.limits.keep_runs);
-        if let (Some(tx), Ok(report)) = (&self.notices, self.group(&group.id).await) {
+        if let (Some(tx), Ok(report)) = (&self.notices, self.group(&group.id).await)
+            && report.group.status != GroupStatus::Running
+        {
             let _ = tx
                 .send(Notice::GroupFinished {
                     report: Box::new(report),
@@ -697,11 +726,15 @@ impl Manager {
                 }
             }
         }
+        let driver = self.group_driver(&group.id)?;
         self.save_group(&group)?;
         let (me, id) = (self.clone(), group.id.clone());
         let (stop, stopped) = watch::channel(false);
         lock(&self.groups).insert(id.clone(), stop);
-        tokio::spawn(async move { me.drive_batch(group, req, order, stopped).await });
+        tokio::spawn(async move {
+            let _driver = driver;
+            me.drive_batch(group, req, order, stopped).await;
+        });
         self.group(&id).await
     }
 
@@ -1157,11 +1190,32 @@ impl Manager {
     pub async fn wait_group(&self, id: &str) -> Result<Report> {
         loop {
             // Subscribe before reading: end_group drops the sole sender
-            // after saving. A cancellation is a wake, not proof of completion.
+            // after its save attempts. A wake is not proof of completion.
             let local = lock(&self.groups).get(id).map(watch::Sender::subscribe);
             let report = self.group(id).await?;
             if report.group.status != GroupStatus::Running {
                 return Ok(report);
+            }
+            // Older records have no driver lock and retain PID-based waiting.
+            let driver = File::open(self.store.group_dir(id).join("driver.lock"));
+            match driver {
+                Ok(driver) => match driver.try_lock_shared() {
+                    Ok(()) => {
+                        // A successful final save may have raced the earlier read.
+                        let report = self.group(id).await?;
+                        if report.group.status != GroupStatus::Running {
+                            return Ok(report);
+                        }
+                        return Err(Failure::new(
+                            FailureKind::Unknown,
+                            format!("group {id}: driver ended without saving its final record"),
+                        ));
+                    }
+                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::Error(e)) => return Err(e.into()),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
             }
             let interval = Duration::from_millis(250);
             if let Some(mut stop) = local {
