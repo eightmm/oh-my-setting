@@ -1279,8 +1279,19 @@ impl Manager {
         self: &Arc<Self>,
         req: RunRequest,
         linked: oneshot::Receiver<()>,
-    ) -> Result<Started> {
-        self.launch(req, None, None, Some(linked)).await
+    ) -> Result<RunRecord> {
+        let started = self.launch(req, None, None, Some(linked)).await?;
+        // A second schedule must not gain cancellation rights to the first.
+        if started.duplicate {
+            return Err(Failure::new(
+                FailureKind::LimitReached,
+                format!(
+                    "an identical request in this session already has run {}; this fire started nothing",
+                    started.run.id
+                ),
+            ));
+        }
+        Ok(started.run)
     }
 
     /// `parked`: since when, and how often, it waited for a reset before a restart.

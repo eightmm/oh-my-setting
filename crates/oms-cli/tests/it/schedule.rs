@@ -401,6 +401,53 @@ fn the_tick_keeps_ownership_through_book_contention_and_another_immediate_reques
 }
 
 #[test]
+fn identical_schedules_due_together_never_share_a_run_or_its_cancellation() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    let ask = json!({"session":"s1", "cwd":cwd(&rig), "every_minutes":60,
+        "task":"FAKE=gate the same work", "provider":"codex"});
+    let first = c.approved(&ask)["id"].clone();
+    let second = c.approved(&ask)["id"].clone();
+    assert_ne!(first, second);
+    rig.due(5);
+    // Keep the first run live while the tick tries the second fire.
+    let tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    eventually("both claims resolved", || {
+        rig.schedules().iter().all(|s| {
+            matches!(
+                s["history"][0]["outcome"].as_str(),
+                Some("started" | "refused")
+            )
+        })
+    });
+    let all = rig.schedules();
+    let refused = all.iter().find(|s| s["history"][0]["outcome"] == "refused");
+    if let Some(s) = refused {
+        c.call("schedule.set", json!({"id":s["id"], "op":"cancel"}))
+            .unwrap();
+    }
+    // Cancelling the refused schedule must not touch the owner's run.
+    rig.put("open", "");
+    assert!(tick.wait_with_output().unwrap().status.success());
+    let refused = &refused.expect("one fire must refuse the duplicate")["history"][0];
+    assert!(refused["run"].is_null());
+    assert!(
+        refused["note"]
+            .as_str()
+            .unwrap()
+            .contains("started nothing")
+    );
+    let book = rig.schedules();
+    let owner = book
+        .iter()
+        .find(|s| s["history"][0]["outcome"] == "ended")
+        .unwrap();
+    assert_eq!(owner["history"][0]["status"], "succeeded");
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
 fn cancelling_during_the_provider_probe_never_dispatches_a_claimed_fire() {
     let rig = Rig::new();
     rig.put("no-systemd", "");

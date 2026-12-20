@@ -1127,10 +1127,7 @@ async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<String>, bool
     let mut ids = Vec::new();
     for start in starts {
         let (release, linked) = oneshot::channel();
-        let outcome = manager
-            .scheduled(start.request, linked)
-            .await
-            .map(|s| s.run);
+        let outcome = manager.scheduled(start.request, linked).await;
         if let Ok(run) = &outcome {
             ids.push(run.id.clone());
         }

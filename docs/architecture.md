@@ -1163,7 +1163,10 @@ While the tick probes eligibility, even a one-shot can still be cancelled by sch
 The tick rechecks the claim under the book lock and saves the run ID **before** releasing
 new model work. A lost claim, cancellation or failed write withholds that release. If the
 tick dies between saving and release, consult the run record; never replay the fire. Once
-linked, stop the worker by run ID. While the preceding run is starting, running or awaiting
+linked, stop the worker by run ID. If a second schedule would share an identical live
+request in that session, its fire is refused without linking the other schedule's run.
+Ordinary duplicate `agent.run` calls can still share a result.
+While the preceding run is starting, running or awaiting
 recovery after losing its owner, the next one is skipped and recorded; skips in a
 row are one entry with a count. Each schedule
 keeps its last 50 fires, protecting live runs and the pending list (up to 20 due times
