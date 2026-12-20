@@ -94,15 +94,73 @@ export function label(w: Window): string {
 }
 
 /** What is left of one window: the share, coloured, and a word for whoever does not see colour. */
-function share(w: Window, theme: Paint, pad = 0): { rest: number; text: string } {
+function share(w: Window, theme: Paint): { rest: number; text: string } {
 	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
 	const word = rest === 0 ? "used up" : rest <= 10 ? "low" : "";
 	// "left", since a bare share reads as the share used.
-	const amount = rest === 0 ? "" : theme.fg(level(rest), `${left(w.used_percent).padStart(pad)} left`);
+	const amount = rest === 0 ? "" : theme.fg(level(rest), `${left(w.used_percent)} left`);
 	return { rest, text: [amount, word && theme.fg("error", word)].filter(Boolean).join(SEP) };
 }
 
-export const fullest = (all: Window[]) => all.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
+const fullest = (all: Window[]) => all.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
+
+export const connected = (p: Provider) => !!p.program && p.auth === "ok";
+export const brand = (id: string) => id === "agy" ? "Antigravity" : named(flat(id));
+export const stale = (p: Provider, now = Date.now() / 1000) => p.state === "quota_stale" || !!p.quota && (p.quota.kept || now - p.quota.observed_at > OLD);
+
+function account(p: Provider): string {
+	const tier = flat(p.plan ?? "").toLowerCase().replace(`${p.provider} `, "");
+	if (p.provider === "codex" && tier === "edu") return "Codex 학교 · Edu";
+	if (p.id === "codex" && (tier === "pro" || tier === "plus")) return `Codex 개인 · ${named(tier)}`;
+	const name = p.id === p.provider ? brand(p.provider) : flat(p.id);
+	return tier && tier !== "tier not reported" ? `${name} · ${named(tier)}` : name;
+}
+
+/** Keep logins of the same CLI together, without making their labels into IDs. */
+export function accounts(providers: Provider[]) {
+	const groups = new Map<string, { p: Provider; title: string }[]>();
+	const seen = new Set<string>();
+	const repeated = new Set<string>();
+	for (const p of providers) {
+		const title = account(p);
+		if (seen.has(title)) repeated.add(title);
+		seen.add(title);
+		const group = groups.get(p.provider) ?? [];
+		group.push({ p, title });
+		groups.set(p.provider, group);
+	}
+	const rows = [...groups.values()].flat();
+	for (const row of rows) if (repeated.has(row.title)) row.title = `${flat(row.p.id)} · ${row.title}`;
+	return rows;
+}
+
+/** The pane and the Hub use the same active window and refusal rules. */
+export function balance(p: Provider, group: string | undefined, theme: Paint, room: number, now: number): string {
+	if (!p.program) return theme.fg("dim", "not installed");
+	if (p.auth !== "ok") return theme.fg("warning", p.auth === "required" ? "login required" : "login unknown");
+	if (p.billing === "metered") return theme.fg("warning", "paid API");
+	if (p.billing === "unknown") return theme.fg("dim", "billing unknown");
+	const q = p.quota;
+	const open = (q?.windows ?? []).filter((w) => !w.resets_at || w.resets_at > now);
+	const windows = open.filter((w) => group === undefined || (w.group ?? "") === group);
+	const refused = open.filter((w) => group === undefined || !w.group || w.group === group).map((w) => refusal(w.id)).find(Boolean);
+	const w = fullest(windows.filter((w) => !refusal(w.id)));
+	const spend = open.some((w) => w.id === "spend_limit");
+	const block = spend ? "spend limit reached" : refused?.short ?? (p.state === "exhausted" ? "used up" : "");
+	if (stale(p, now)) return theme.fg("warning", `stale${block ? ` · ${block}` : ""}`);
+	if (spend) return theme.fg("error", room >= 19 ? block : "admin cap");
+	if (block && (!w || w.used_percent < 100)) return theme.fg("error", block);
+	if (!w) return theme.fg("dim", q?.windows.length ? "reset · refresh" : p.provider === "pi" ? "no limits reported" : "limits unknown");
+	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
+	const color = p.state === "unknown" || p.state === "quota_unknown" ? "dim" : level(rest);
+	const size = room >= 27 ? 10 : room >= 19 ? 5 : 0;
+	const n = Math.min(size, Math.max(rest > 0 ? 1 : 0, Math.floor(rest * size / 100)));
+	const bar = size ? `${theme.fg(color, "█".repeat(n))}${theme.fg("dim", "░".repeat(size - n))}  ` : "";
+	const period = group ? label({ ...w, group: null, id: w.id.replace(`${group}-`, "") }) : label(w);
+	const reset = until(w.resets_at, now);
+	const when = room >= visibleWidth(bar + period + reset) + 6 ? period + reset : reset.trim();
+	return `${bar}${theme.fg(color, left(w.used_percent).padStart(4))}  ${theme.fg("muted", when)}`;
+}
 
 /** One account in one row: the limit that binds first, or why there is none. */
 interface Limit {
@@ -111,18 +169,16 @@ interface Limit {
 	text: string;
 	/** Shorter, for a row of several accounts with nothing to tell. */
 	quiet?: string;
-	/** The share left of the binding limit; unknown sorts last. */
-	rest: number;
 }
 
-/** `table` right-aligns the share, for rows below each other. */
-function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boolean, table = false): Limit {
+/** The compact widget and text status keep their single-line diagnostics. */
+function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boolean): Limit {
 	const name = middle(flat(p.id), 16);
 	const mark = used ? theme.fg("accent", " · in use") : "";
-	const only = (color: "warning" | "muted", text: string, quiet?: string): Limit => ({ name, text: theme.fg(color, text) + mark, rest: 101, ...(quiet && !used ? { quiet } : {}) });
+	const only = (color: "warning" | "muted", text: string): Limit => ({ name, text: theme.fg(color, text) + mark });
 	if (p.auth === "required") return only("warning", "login required");
 	if (p.billing === "metered") return only("warning", "paid API");
-	if (!p.quota?.windows.length) return p.provider === "pi" ? only("muted", "Pi reports no limits", "no limits reported") : only("muted", "limits unknown", "unknown");
+	if (!p.quota?.windows.length) return p.provider === "pi" ? only("muted", "Pi reports no limits") : only("muted", "limits unknown");
 	const age = now - p.quota.observed_at;
 	// Also a recent reading that stands in for one that failed says how old it is.
 	const old = age > OLD || p.quota.kept ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.max(1, Math.round(age / 60))}m` : `${Math.round(age / 3600)}h`} ago`) : "";
@@ -131,15 +187,14 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 	const refused = open.map((r) => refusal(r.id)).find(Boolean);
 	if (refused) {
 		const empty = bar ? `${theme.fg("dim", "░".repeat(BAR))} ` : "";
-		return { name, text: empty + theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark, rest: 0 };
+		return { name, text: empty + theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark };
 	}
 	const w = fullest(open);
-	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark, rest: 101 };
+	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark };
 	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
 	// Never empty for a little left, nor full for a little used.
 	const full = Math.min(BAR, Math.max(rest > 0 ? 1 : 0, Math.round((rest / 100) * BAR)));
 	const blocks = bar ? `${theme.fg(level(rest), "█".repeat(full))}${theme.fg("dim", "░".repeat(BAR - full))} ` : "";
-	const healthy = rest === 100 && !old ? `${left(w.used_percent)} left` : undefined;
 	// Limits that each cover a group of models, as agy's: one part a group, the tightest first.
 	const groups = open.every((x) => x.group) ? [...new Set(open.map((x) => x.group as string))] : [];
 	if (groups.length > 1) {
@@ -153,32 +208,29 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 				return `${group} ${text}${theme.fg("muted", until(x.resets_at, now) && `${SEP}${until(x.resets_at, now).trim()}`)}`;
 			});
 		const text = bar ? parts.join(theme.fg("muted", " | ")) : theme.fg(level(rest), parts.join(SEP));
-		return { name, text: blocks + text + old + mark, rest, ...(healthy && !used ? { quiet: healthy } : {}) };
+		return { name, text: blocks + text + old + mark };
 	}
-	const amount = share(w, theme, table ? 4 : 0).text;
+	const amount = share(w, theme).text;
 	const tail = theme.fg("muted", `${SEP}${[label(w), until(w.resets_at, now).trim()].filter(Boolean).join(SEP)}`);
-	return { name, text: blocks + amount + tail + old + mark, rest, ...(healthy && !used ? { quiet: healthy } : {}) };
+	return { name, text: blocks + amount + tail + old + mark };
 }
 
 /**
  * Pi reaches models through plan logins, other logins, API keys and endpoints of the
  * user's own: a row for each provider in it, by how it is paid. Pi reads no plan limits.
  */
-function routes(p: Provider, theme: Paint, used: boolean): Limit[] {
+function routes(p: Provider, theme: Paint, used: boolean, now: number): Limit[] {
 	const first = new Map<string, Provider["models"][number]>();
 	for (const m of p.models) if (!first.has(m.quota_group ?? "")) first.set(m.quota_group ?? "", m);
 	return [...first].map(([group, m], at) => {
-		const row = (color: "muted" | "warning" | "success", text: string, quiet?: string): Limit => ({
+		const row = (color: "muted" | "warning" | "success", text: string): Limit => ({
 			name: middle(flat(group || p.id), 16),
 			text: theme.fg(color, text) + (used && !at ? theme.fg("accent", " · in use") : ""),
-			rest: 101,
-			...(quiet && !used ? { quiet } : {}),
 		});
 		const model = middle(flat(m.id.slice(group.length + 1) || m.id), 20);
-		if (m.billing === "subscription") return row("success", "available · Pi reports no limits", "available");
+		if (m.billing === "subscription") return row("success", "available · Pi reports no limits");
 		if (m.billing === "metered") return row("warning", "paid API");
-		// The last look at its server, which only routing makes, at most once a minute; an old one says nothing.
-		const fresh = recentHealth(m);
+		const fresh = recentHealth(m, now);
 		const answered = fresh ? (fresh.up ? "up" : "down") : "not checked";
 		if (m.billing === "local") return row("muted", `${m.execution_location === "remote" ? "remote" : "local"} · ${model} · ${answered}`);
 		return row("muted", "billing unknown · only by name");
@@ -191,16 +243,9 @@ export function recentHealth(m: Provider["models"][number], now = Date.now() / 1
 
 const routed = (p: Provider) => p.provider === "pi" && p.auth === "ok" && p.models.some((m) => m.billing);
 
-/** The accounts with a program, each with its binding limit. */
-function limits(view: View, theme: Paint, now: number, bar: boolean, table: boolean): Limit[] {
-	return (view.providers ?? [])
-		.filter((p) => p.program)
-		.flatMap((p) => (routed(p) ? routes(p, theme, view.using.includes(p.id)) : [limit(p, theme, now, bar, view.using.includes(p.id), table)]));
-}
-
 /** One account's limits as a line of text, as `oms_status` and the tests read it. */
 export function quota(p: Provider, theme: Paint, now: number, bar = true, used = false): string {
-	const rows = routed(p) ? routes(p, theme, used) : [limit(p, theme, now, bar, used)];
+	const rows = routed(p) ? routes(p, theme, used, now) : [limit(p, theme, now, bar, used)];
 	return rows.map(({ name, text }) => `${theme.bold(name)} ${text}`).join(SEP);
 }
 
@@ -208,9 +253,59 @@ export function quota(p: Provider, theme: Paint, now: number, bar = true, used =
 function limitRows(view: View, theme: Paint, inner: number, now: number, room: number): string[] {
 	if (!view.providers) return [theme.fg("muted", truncateToWidth(flat(view.problem ?? "loading…"), inner, "…"))];
 	const billing = view.billing ? [theme.fg(view.billing.ok ? "warning" : "error", flat(view.billing.text))] : [];
-	let all = limits(view, theme, now, inner >= 40, true);
-	const pad = Math.max(0, ...all.map((a) => visibleWidth(a.name)));
-	const row = (a: Limit) => `${a.name}${" ".repeat(Math.max(1, pad + 1 - visibleWidth(a.name)))}${a.text}`;
+	const providers = view.providers.filter((p) => connected(p) || view.using.includes(p.id));
+	const hasCodex = providers.some((p) => p.provider === "codex" && connected(p) && p.billing === "subscription");
+	const pad = Math.max(6, Math.min(18, Math.floor(inner / 2)));
+	let all: Limit[] = [];
+	const extra: Limit[] = [];
+	const local: Limit[] = [];
+	const remote: Limit[] = [];
+	for (const { p, title } of accounts(providers)) {
+		const used = view.using.includes(p.id);
+		const mark = used ? theme.fg("accent", " · in use") : "";
+		if (routed(p)) {
+			const seen = new Set<string>();
+			for (const m of p.models) {
+				const route = flat(m.quota_group || m.id.split("/")[0] || p.id);
+				if (m.billing === "local") {
+					const state = recentHealth(m, now);
+					const status = !state ? theme.fg("muted", "not checked") : state.up ? theme.fg("success", "● online") : theme.fg("error", "○ offline");
+					const ctx = m.context_window;
+					const size = ctx ? ` · ${ctx % 1024 ? ctx : `${ctx / 1024}K`}` : "";
+					const name = flat(m.id.slice(m.id.indexOf("/") + 1));
+					const rows = m.execution_location === "remote" ? remote : local;
+					rows.push({ name, text: status + theme.fg("muted", size) + mark });
+					continue;
+				}
+				// A second account's allowance must never be inferred from a Pi login.
+				if (hasCodex && !used && m.billing === "subscription" && route === "openai-codex") continue;
+				const key = `${route}:${m.billing}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				const plan = m.billing === "subscription";
+				const label = plan ? "no quota data" : m.billing === "metered" ? "paid API" : "billing unknown";
+				extra.push({ name: route, text: theme.fg(plan ? "muted" : "warning", label) + mark });
+			}
+			continue;
+		}
+		const windows = p.quota?.windows ?? [];
+		const groups = windows.length && windows.every((w) => w.group) ? [...new Set(windows.map((w) => w.group!))] : [undefined];
+		for (const g of groups) {
+			const name = g ? `${p.provider === "agy" ? "AGY" : title} · ${named(flat(g))}` : title;
+			const text = balance(p, g, theme, inner - pad - 1 - visibleWidth(mark), now) + mark;
+			let quiet: string | undefined;
+			if (!used && connected(p) && p.billing === "subscription" && !stale(p, now)) {
+				if (!windows.length && p.provider === "pi") quiet = "no limits reported";
+				else if (windows.length && p.state === "available" && windows.every((w) => w.used_percent === 0 && !refusal(w.id) && (!w.resets_at || w.resets_at > now))) quiet = "100% left";
+			}
+			all.push({ name, text, quiet });
+		}
+	}
+	all.push(...extra);
+	const row = (a: Limit) => {
+		const name = middle(a.name, pad);
+		return `${name}${" ".repeat(Math.max(1, pad + 1 - visibleWidth(name)))}${a.text}`;
+	};
 	const space = Math.max(1, room - billing.length);
 	let calm = "";
 	if (all.length > space) {
@@ -222,6 +317,12 @@ function limitRows(view: View, theme: Paint, inner: number, now: number, room: n
 		}
 	}
 	const rows = [...billing, ...all.map(row), ...(calm ? [calm] : [])];
+	const deviceRows = (rows: Limit[]) => rows.length ? rows.length + 1 : 0;
+	if (rows.length + deviceRows(local) + deviceRows(remote) <= room) {
+		rows.push(...titled("local", local.map(row), theme), ...titled("remote", remote.map(row), theme));
+	} else {
+		rows.push(...local.map((r) => row({ ...r, name: `local · ${r.name}` })), ...remote.map((r) => row({ ...r, name: `remote · ${r.name}` })));
+	}
 	if (rows.length > room) rows.splice(room - 1, Number.POSITIVE_INFINITY, theme.fg("muted", `+${rows.length - room + 1} more · /oms quota`));
 	return rows;
 }
@@ -525,7 +626,7 @@ const titled = (name: string, rows: string[], theme: Paint): string[] => (rows.l
 function parts(view: View, theme: Paint, inner: number, now: number, height: number) {
 	return {
 		work: titled("work", workRows(view, theme, inner), theme),
-		limits: titled("limits", limitRows(view, theme, inner, now, Math.max(1, height - 1)), theme),
+		limits: titled("subscriptions", limitRows(view, theme, inner, now, Math.max(1, height - 1)), theme),
 		now: titled("now", nowRows(view, theme, inner, now, height - 1), theme),
 	};
 }

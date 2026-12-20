@@ -80,6 +80,18 @@ export function findCore(): string {
 	return existsSync(installed) ? installed : "oms-v2";
 }
 
+/** The Hub and the tmux pane may ask for keyless loopback model listings. */
+export async function panelSnapshot(core: Pick<Core, "call">, refresh = false) {
+	const params = refresh ? { refresh } : {};
+	try {
+		return await core.call("providers.list", { ...params, local_health: true });
+	} catch (error) {
+		// Earlier protocol-5 cores reject new parameters before doing work.
+		if (!(error instanceof Error) || !error.message.includes("unknown field `local_health`")) throw error;
+		return core.call("providers.list", params);
+	}
+}
+
 export class Core {
 	private options: CoreOptions;
 	private connecting: Promise<Connection> | undefined;

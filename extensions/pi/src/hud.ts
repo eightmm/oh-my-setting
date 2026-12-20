@@ -2,7 +2,7 @@
 // the core's cache and Git is read after something may have changed a file.
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
-import type { Core } from "./core.ts";
+import { type Core, panelSnapshot } from "./core.ts";
 import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
 import { above, area, inTmux, type Look, mouseBack, mouseOn, Pane, place, tmuxColour } from "./pane.ts";
@@ -75,6 +75,7 @@ export class Hud {
 	private shut = false;
 	private readonly view: View;
 	private timers: NodeJS.Timeout[] = [];
+	private reading = 0;
 	private tick: NodeJS.Timeout | undefined;
 	private git: { timer?: NodeJS.Timeout; busy: boolean; again: boolean; next: number } = { busy: false, again: false, next: 0 };
 	/** What GitHub was asked about last, and how often. */
@@ -133,6 +134,7 @@ export class Hud {
 
 	/** `keep` leaves the pane to the next session in this Pi. */
 	stop(keep: boolean): void {
+		this.reading++;
 		for (const timer of this.timers.splice(0)) clearInterval(timer);
 		clearInterval(this.tick);
 		clearTimeout(this.git.timer);
@@ -314,10 +316,19 @@ export class Hud {
 
 	async limits(): Promise<void> {
 		if (!this.shown) return;
+		const reading = ++this.reading;
 		try {
-			this.view.providers = (await this.host.core.call("providers.list", {})).providers;
+			// Only the pane shows local models. Never ask a server on a paint tick.
+			await this.placed;
+			if (reading !== this.reading) return;
+			const core = this.host.core;
+			const data = await (this.pane ? panelSnapshot(core) : core.call("providers.list", {}));
+			if (reading !== this.reading) return;
+			this.view.providers = data.providers;
 			this.view.problem = undefined;
 		} catch (error) {
+			if (reading !== this.reading) return;
+			this.view.providers = undefined;
 			this.view.problem = `limits: ${(error as Error).message}`;
 		}
 		this.paint();

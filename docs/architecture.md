@@ -542,8 +542,12 @@ UTF-8 and whatever was cut are listed as left out. `node_modules`, `fixtures`, `
 ## The HUD
 
 `hud.ts` collects, `view.ts` turns the same state into the lines above the input
-or the pane. It costs no model call and no extra provider call: limits come from the
-core's cache, Git is read after a tool, a turn or a run may have changed files
+or the pane. Redrawing makes no model or provider calls. The pane asks for
+limits and keyless loopback model listings in one `providers.list` snapshot at
+startup, every five minutes and when work settles. A local indicator means the
+server recently listed the exact model, not that inference succeeded. Its context
+size comes from Pi. The compact widget requests no local probe.
+Git is read after a tool, a turn or a run may have changed files
 and once a minute, and only running work redraws each second. Nothing of it
 enters the conversation. The goal is the first sentence of the request (or its
 `Goal:` line, as a handoff brief has); a reply that only says to go on ("계속", "yes",
@@ -553,8 +557,11 @@ the new goal; beside it stands what runs now as a program and its target (`ssh �
 knows one.
 
 The pane has three parts under one-word names: work (repository, branch, changes, checks),
-limits (one row per account: the limit that binds first, in plain words such as
-`Fable · week`), and now. Now starts with paid approvals and what needs you, which a low
+subscriptions (connected logins together, percentage remaining and reset time,
+separate rows for independent quota groups, then local and remote models), and
+now. The pane omits the redundant Pi Codex plan line when a Codex subscription
+is shown; `/oms quota` keeps each login and its own details. Now starts with
+paid approvals and what needs you, which a low
 pane keeps. Then comes Pi's own agent, `main` and what it does or how long it has been
 idle, with the goal below; its model and effort are in Pi's footer. Under an `agents` line follow the runs it started: running ones first, then those
 that ended in the last five minutes (dim when they went well). Each shows its provider, the

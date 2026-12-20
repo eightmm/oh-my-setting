@@ -5,7 +5,7 @@ import { basename } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Catalog } from "./catalog.ts";
-import { type Core, findCore } from "./core.ts";
+import { type Core, findCore, panelSnapshot } from "./core.ts";
 import * as format from "./format.ts";
 import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession } from "./protocol.ts";
 import { Diff, detail } from "./review.ts";
@@ -151,12 +151,7 @@ export class Hub implements Component {
 				this.message = "Loading…";
 				this.catalog = undefined;
 				this.problem = undefined;
-				const params = refresh ? { refresh } : {};
-				const data = await this.host.core.call("providers.list", { ...params, local_health: true }).catch((err: Error) => {
-					// Earlier protocol-5 cores reject new parameters before doing work.
-					if (!err.message.includes("unknown field `local_health`")) throw err;
-					return this.host.core.call("providers.list", params);
-				});
+				const data = await panelSnapshot(this.host.core, refresh);
 				const main = await this.host.main();
 				this.catalog = new Catalog(data, main, this.host.model?.(), this.all);
 			}

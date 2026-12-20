@@ -110,7 +110,7 @@ test("usage never hides what the agents did, in any layout or width", () => {
 	}
 	for (const width of [40, 60]) {
 		const side = column(view, theme, width, 14, now).join("\n");
-		if (/limits/.test(side)) assert.match(side, /1 failed/, `column ${width}: ${side}`);
+		if (/subscriptions/.test(side)) assert.match(side, /1 failed/, `column ${width}: ${side}`);
 	}
 	// So the test is never empty: what the agents did and the limits both stand.
 	const wide = compact(view, theme, 120, now).join("\n");
@@ -216,16 +216,17 @@ test("what is not known is said and no number stands in for it", () => {
 		"github-copilot available · Pi reports no limits · minimax billing unknown · only by name · deepinfra paid API · ollama local · qwen-9-cod…struct-q4 · not checked · lab remote · qwen-9-big · not checked",
 	);
 	const rows = column({ ...heavy(), attention: [], providers: [pi] }, theme, 60, 200, now).join("\n");
-	assert.match(rows, /\n limits\n github-copilot +available · Pi reports no limits\n minimax +billing unknown · only by name\n deepinfra +paid API\n ollama +local · [^\n]+\n lab +remote · qwen-9-big · not checked$/);
+	assert.match(rows, /\n subscriptions\n github-copilot +no quota data\n minimax +billing unknown\n deepinfra +paid API/);
+	assert.match(rows, /\n local\n [^\n]*qwen-9[^\n]*not checked\n remote\n [^\n]*qwen-9-big +not checked$/);
 	const loading = compact({ ...heavy(), providers: undefined, attention: [] }, theme, 80, now).join("\n");
 	assert.match(loading, /limits: loading/);
 	assert.match(compact({ ...heavy(), providers: undefined, problem: "limits: core stopped", attention: [] }, theme, 80, now).join("\n"), /core stopped/);
 	assert.doesNotMatch(compact({ ...heavy(), providers: [provider("agy", [["w", null, 5, null]], { program: null })], attention: [] }, theme, 200, now).join("\n"), /agy/);
 	// Who pays for Pi's own model is said only when it is news, and then in the limits.
 	const billed = { ...heavy(), attention: [], billing: { text: "Pi's model: billing unknown", ok: true } };
-	assert.match(column(billed, theme, 60, 200, now).join("\n"), /\n limits\n Pi's model: billing unknown\n/);
+	assert.match(column(billed, theme, 60, 200, now).join("\n"), /\n subscriptions\n Pi's model: billing unknown\n/);
 	assert.match(compact(billed, theme, 200, now).join("\n"), /Pi's model: billing unknown/);
-	assert.doesNotMatch(column(heavy(), theme, 60, 200, now).join("\n"), /billing|subscription/);
+	assert.doesNotMatch(column(heavy(), theme, 60, 200, now).join("\n"), /billing|subscription\b/);
 });
 
 test("a repository is shown as it is", () => {
@@ -336,7 +337,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.match(low.join("\n"), /needs you/, "what needs the user comes before the plans");
 	const tall = column(view, theme, 38, 200, now).join("\n");
 	assert.doesNotMatch(tall, /shows the rest/);
-	assert.match(tall, /^ now\n needs you · [^]*\n main · 한글 · 명령어 · 12s\n goal [^]*\n agents · 6 running · 4 failed\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n limits\n /);
+	assert.match(tall, /^ now\n needs you · [^]*\n main · 한글 · 명령어 · 12s\n goal [^]*\n agents · 6 running · 4 failed\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n subscriptions\n /);
 	// As many agents as there are rows for, the rest counted with where to see them; without a request or runs "now" says only that nothing runs.
 	const many = { ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) };
 	const twelve = column(many, theme, 38, 200, now).join("\n");
@@ -393,10 +394,10 @@ test("above Pi the parts stand side by side, each in its place and within the si
 		}
 	}
 	const at = (v: View, width: number, title: string) => visibleWidth((band(v, theme, width, 20, now)[0] ?? "").split(` ${title}`)[0] ?? "");
-	assert.equal(at(view, 140, "limits"), 39);
-	assert.equal(at({ ...view, runs: [], objective: undefined, doing: undefined, attention: [], git: undefined, hosted: undefined }, 140, "limits"), 39, "nothing jumps when work ends");
-	assert.match(band(view, theme, 140, 20, now)[0] ?? "", /^ work +limits +now$/);
-	assert.match(band(view, theme, 80, 9, now)[0] ?? "", /^ now +limits$/);
+	assert.equal(at(view, 140, "subscriptions"), 39);
+	assert.equal(at({ ...view, runs: [], objective: undefined, doing: undefined, attention: [], git: undefined, hosted: undefined }, 140, "subscriptions"), 39, "nothing jumps when work ends");
+	assert.match(band(view, theme, 140, 20, now)[0] ?? "", /^ work +subscriptions +now$/);
+	assert.match(band(view, theme, 80, 9, now)[0] ?? "", /^ now +subscriptions$/);
 	// One row an account, names in a column.
 	const rows = band({ ...view, attention: [] }, theme, 140, 12, now).map((line) => / (계정-\S+) +[█░]/.exec(line)?.[1]).filter(Boolean);
 	assert.deepEqual(rows, ["계정-a", "계정-b", "계정-c", "계정-d", "계정-e"]);
@@ -404,11 +405,35 @@ test("above Pi the parts stand side by side, each in its place and within the si
 	const plans = [["codex", 88], ["claude", 79], ["agy", 50], ["kiro", 0], ["zed", 0]].map(([id, used]) => provider(id as string, [["weekly", null, used as number, null]]));
 	const many = { ...view, attention: [], runs: [], elsewhere: undefined, using: ["zed"], providers: [...plans, provider("pi")] };
 	const low = band(many, theme, 140, 6, now).join("\n");
-	assert.match(low, /\n.* {2}kiro 100% left · pi no limits reported/);
+	assert.match(low, /\n.* {2}Kiro 100% left · Pi no limits reported/);
 	assert.doesNotMatch(low, /more/);
-	assert.match(low, / zed +█████ 100% left · week · in use/, "one in use is told");
-	assert.doesNotMatch(band(many, theme, 140, 20, now).join("\n"), /· pi no limits reported/);
+	assert.match(low, / Zed +█+ +100% +week.*in use/, "one in use is told");
+	assert.doesNotMatch(band(many, theme, 140, 20, now).join("\n"), /· Pi no limits reported/);
 	assert.deepEqual(band(view, theme, 60, 20, now), column(view, theme, 60, 20, now));
+});
+
+test("the fixed pane separates logins, binding groups and recently listed local models", () => {
+	const personal = provider("codex", [["weekly", null, 3, now + 7 * 86400]], { plan: "pro" });
+	const school = provider("work", [["weekly", null, 20, now + 86400], ["spend_limit", null, 100, null]], { provider: "codex", plan: "edu", state: "exhausted" });
+	const agy = provider("agy", [["gemini-weekly", "gemini", 99.5, now + 7200], ["3p-5h", "3p", 0, null], ["3p-weekly", "3p", 32, now + 3 * 86400]]);
+	const model = { efforts: [], default_effort: null, context_window: 262144 };
+	const pi = provider("pi", undefined, { models: [
+		{ ...model, id: "openai-codex/gpt", quota_group: "openai-codex", billing: "subscription" },
+		{ ...model, id: "vllm/qwen4", quota_group: "vllm", billing: "local", execution_location: "local", health: { up: true, checked_at: now } },
+		{ ...model, id: "vllm/other", quota_group: "vllm", billing: "local", execution_location: "local", health: { up: false, checked_at: now } },
+	] });
+	const view: View = { cwd: "/w", runs: [], attention: [], using: [], providers: [personal, agy, pi, school, provider("unconnected", undefined, { auth: "required" })] };
+	const text = (at = now, width = 140) => band(view, theme, width, 16, at).join("\n");
+	assert.match(text(), /Codex 개인 · Pro +█+░ +97% +week 7d.*\n +Codex 학교 · Edu +spend limit reached/);
+	assert.match(text(), /AGY · Gemini .*<1%.*2h\n +AGY · Claude\/GPT .*68%.*3d/);
+	assert.match(text(), /\n +local\n +qwen4 +● online · 256K\n +other +○ offline/);
+	assert.doesNotMatch(text(), /unconnected|openai-codex|80%|Pi reports/);
+	for (const at of [now - 1, now + 600]) assert.match(text(at), /qwen4 +not checked/);
+	view.providers = [pi];
+	assert.match(text(), /openai-codex +no quota data/);
+	personal.quota!.kept = true;
+	view.providers = [personal, school];
+	assert.match(text(now, 108), /개인.*stale.*\n.*학교.*admin cap/);
 });
 
 test("a long request shows as a short goal, with what happens now, and nothing made up", () => {
