@@ -674,6 +674,37 @@ fn num(x: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').into()
 }
 
+fn median(sorted: &[f64]) -> f64 {
+    let mid = sorted.len() / 2;
+    if sorted.len().is_multiple_of(2) {
+        sorted[mid - 1].midpoint(sorted[mid])
+    } else {
+        sorted[mid]
+    }
+}
+
+/// Sample spread for at least two observations. Divide before accumulating
+/// with hypot: even when every square overflows the SD may be representable.
+fn sample_sd(values: &[f64], center: f64) -> String {
+    if values.iter().all(|&x| x == values[0]) {
+        return "0".into();
+    }
+    let divisor = ((values.len() - 1) as f64).sqrt();
+    let sd = values.iter().fold(0.0_f64, |norm, &x| {
+        let d = x - center;
+        norm.hypot(if d.is_finite() {
+            d / divisor
+        } else {
+            x / divisor - center / divisor
+        })
+    });
+    if sd.is_finite() {
+        num(sd)
+    } else {
+        "out of range".into()
+    }
+}
+
 /// Of runs under the same conditions; no claim about chance.
 fn describe(values: &[f64]) -> String {
     let n = values.len();
@@ -683,23 +714,13 @@ fn describe(values: &[f64]) -> String {
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
     let mean = mean(values);
-    let median = match n % 2 {
-        1 => sorted[n / 2],
-        _ => sorted[n / 2 - 1].midpoint(sorted[n / 2]),
-    };
-    let var = values.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (n - 1) as f64;
-    // What rounding leaves of equal values is no spread.
-    let sd = match var.sqrt() {
-        sd if sd <= mean.abs() * 1e-9 => 0.0,
-        sd => sd,
-    };
     format!(
         "n={n}, mean {}, median {}, min {}, max {}, sd {}",
         num(mean),
-        num(median),
+        num(median(&sorted)),
         num(sorted[0]),
         num(sorted[n - 1]),
-        num(sd)
+        sample_sd(values, mean)
     )
 }
 
@@ -735,12 +756,52 @@ fn by_seed<'a>(runs: &[(f64, &'a Record)]) -> BTreeMap<Option<&'a String>, Vec<f
     groups
 }
 
+/// Signed differences retain the original units and direction. Bound the
+/// displayed list, not the sample; an overflowing pair must not be dropped.
+fn paired(pairs: &[(&str, f64)], lower: bool) -> String {
+    let direction = if lower { "lower" } else { "higher" };
+    let head = format!("\npaired differences (this code - the last, {direction} is better)");
+    if pairs.iter().any(|(_, d)| !d.is_finite()) {
+        return format!("{head}: difference out of range");
+    }
+    let signed = |v| {
+        if v > 0.0 {
+            format!("+{}", num(v))
+        } else {
+            num(v)
+        }
+    };
+    let mut shown: Vec<_> = pairs
+        .iter()
+        .take(10)
+        .map(|(seed, d)| format!("seed {seed} {}", signed(*d)))
+        .collect();
+    let n = pairs.len();
+    if n > shown.len() {
+        shown.push(format!("+{} more", n - shown.len()));
+    }
+    let mut values: Vec<_> = pairs.iter().map(|p| p.1).collect();
+    let center = mean(&values);
+    values.sort_by(f64::total_cmp);
+    let mut text = format!(
+        "{head}: {}; count {n}, mean {}, median {}",
+        shown.join(", "),
+        signed(center),
+        signed(median(&values))
+    );
+    if n > 1 {
+        text.push_str(&format!(", sample sd {}", sample_sd(&values, center)));
+    }
+    text
+}
+
 /// Compare the same seeds once each, even when their repetition counts differ.
 fn matched_seeds(
     ours: &BTreeMap<Option<&String>, Vec<f64>>,
     theirs: &BTreeMap<Option<&String>, Vec<f64>>,
-    better: impl Fn(f64, f64) -> bool,
+    lower: bool,
 ) -> String {
+    let mut pairs = Vec::new();
     let mut wins = 0;
     let mut losses = 0;
     let (mut current, mut previous) = (Vec::new(), Vec::new());
@@ -750,9 +811,16 @@ fn matched_seeds(
         // Don't call (0.1 + 0.2) / 2 a win over 0.15. Bound roundoff
         // relative to the values, not a fixed tolerance in metric units.
         let tolerance = f64::EPSILON * (values.len() + before.len()) as f64;
-        if (a - b).abs() > a.abs().max(b.abs()) * tolerance {
-            wins += usize::from(better(a, b));
-            losses += usize::from(better(b, a));
+        let difference = if (a - b).abs() > a.abs().max(b.abs()) * tolerance {
+            let won = (a < b) == lower;
+            wins += usize::from(won);
+            losses += usize::from(!won);
+            a - b
+        } else {
+            0.0
+        };
+        if let Some(label) = seed {
+            pairs.push((label.as_str(), difference));
         }
         current.push(a);
         previous.push(b);
@@ -761,9 +829,10 @@ fn matched_seeds(
     let noun = if n == 1 { "seed" } else { "seeds" };
     let tied = n - wins - losses;
     format!(
-        "\n{n} matched {noun}: {} vs {}, {wins} better, {losses} worse, {tied} tied (this code vs the last)",
+        "\n{n} matched {noun}: {} vs {}, {wins} better, {losses} worse, {tied} tied (this code vs the last){}",
         num(mean(&current)),
         num(mean(&previous)),
+        paired(&pairs, lower),
     )
 }
 
@@ -919,16 +988,23 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
             level = PartiallyComparable;
             why.push("no matched seeds".into());
         } else if !single {
-            matched = matched_seeds(&shared, &baseline, better);
+            matched = matched_seeds(&shared, &baseline, now.lower);
         }
     }
     let how = match ma {
         v if v == mb => "the same as".to_string(),
         v => {
             let word = if better(v, mb) { "better" } else { "worse" };
-            match mb {
-                0.0 => format!("{word} than"),
-                _ => format!("{:.1}% {word} than", (v - mb).abs() / mb.abs() * 100.0),
+            let delta = (v - mb).abs();
+            let percent = if delta.is_finite() {
+                delta / mb.abs()
+            } else {
+                (v / mb - 1.0).abs()
+            } * 100.0;
+            if percent.is_finite() {
+                format!("{percent:.1}% {word} than")
+            } else {
+                format!("{word} than")
             }
         }
     };
@@ -1413,6 +1489,8 @@ mod tests {
             "b 91 at bbbbbbbb, pooled mean 90.333 of 3 runs of this code: 11.5% better than the last \
              (mean 81 of 2 runs at aaaaaaaa), best so far 92 at bbbbbbbb\ncomparable\n\
              2 matched seeds: 90 vs 81, 2 better, 0 worse, 0 tied (this code vs the last)\n\
+             paired differences (this code - the last, higher is better): seed 1 +8, seed 2 +10; \
+             count 2, mean +9, median +9, sample sd 1.414\n\
              this code: n=3, mean 90.333, median 91, min 88, max 92, sd 2.082; \
              aaaaaaaa: n=2, mean 81, median 81, min 80, max 82, sd 1.414; \
              no test of chance was made"
@@ -1471,7 +1549,14 @@ mod tests {
         for r in &mut repeats {
             r.lower = true;
         }
-        assert!(summary(&repeats).contains("2 matched seeds: 50 vs 51, 2 better, 0 worse"));
+        let text = summary(&repeats);
+        assert!(text.contains("2 matched seeds: 50 vs 51, 2 better, 0 worse"));
+        assert!(
+            text.contains(
+                "lower is better): seed 1 -1, seed 2 -1; count 2, mean -1, median -1, sample sd 0\n"
+            ),
+            "{text}"
+        );
         repeats[4].value = Some(12.0);
         assert!(summary(&repeats).contains("1 better, 0 worse, 1 tied"));
         for r in &mut repeats[4..] {
@@ -1568,6 +1653,80 @@ mod tests {
             text.contains("this code: n=251") && text.contains("aaaaaaaa: n=250"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn paired_differences_include_only_successful_shared_seeds() {
+        let at = |v, tree: &str, seed: &str| with(None, v, tree, &[("seed", seed)]);
+        let records = [
+            at(1.0, "old", "1"),
+            at(5.0, "old", "2"),
+            at(7.0, "old", "3"),
+            Record {
+                exit: 3,
+                ..at(1000.0, "new", "2")
+            },
+            Record {
+                value: None,
+                failure: Some("invalid report".into()),
+                ..at(0.0, "new", "3")
+            },
+            at(4.0, "new", "1"),
+        ];
+        let text = compare(&records, &at(100.0, "new", "9"));
+        assert!(
+            text.contains("seed 1 +3; count 1, mean +3, median +3\n")
+                && !text.contains("sample sd"),
+            "{text}"
+        );
+        let records = [
+            at(10.0, "old", "1"),
+            at(10.0, "old", "2"),
+            at(10.0, "old", "3"),
+            at(8.0, "new", "1"),
+            at(10.0, "new", "2"),
+        ];
+        let text = compare(&records, &at(17.0, "new", "3"));
+        assert!(
+            text.contains(
+                "seed 1 -2, seed 2 0, seed 3 +7; count 3, mean +1.667, median 0, sample sd 4.726"
+            ),
+            "{text}"
+        );
+        let many: Vec<_> = (0..12)
+            .flat_map(|i| {
+                let seed = format!("{i:02}");
+                [at(1.0, "old", &seed), at(2.0, "new", &seed)]
+            })
+            .collect();
+        assert!(
+            compare(&many[..23], &many[23])
+                .contains("seed 09 +1, +2 more; count 12, mean +1, median +1, sample sd 0")
+        );
+    }
+
+    #[test]
+    fn finite_observations_do_not_print_infinite_percentages_or_spreads() {
+        let at = |v, tree: &str, seed: &str| with(None, v, tree, &[("seed", seed)]);
+        let huge = [
+            at(-f64::MAX, "old", "1"),
+            at(0.0, "old", "2"),
+            at(f64::MAX, "new", "1"),
+        ];
+        let text = compare(&huge, &at(1.0, "new", "2"));
+        assert!(
+            !text.contains("inf") && text.contains("difference out of range"),
+            "{text}"
+        );
+        let text = compare(&[at(-f64::MAX, "old", "1")], &at(f64::MAX, "new", "1"));
+        assert!(text.contains("200.0% better"), "{text}");
+        let text = compare(
+            &[at(f64::MIN_POSITIVE, "old", "1")],
+            &at(f64::MAX, "new", "1"),
+        );
+        assert!(!text.contains("inf%"), "{text}");
+        assert!(!describe(&[1e200, -1e200]).contains("inf"));
+        assert!(describe(&[1e12, 1e12 + 1.0]).ends_with("sd 0.707"));
     }
 
     #[test]

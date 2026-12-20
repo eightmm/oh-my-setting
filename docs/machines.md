@@ -290,7 +290,11 @@ both versions. Without seed labels, the original comparison of individual observ
 “Did the change help on the same seeds?” For comparable groups with repeats on both sides,
 OMS also averages runs within each known seed, then gives each **shared seed** equal weight.
 It shows this code versus the earlier code and counts better, worse and tied seeds using the
-metric's direction. Differences within floating-point roundoff count as ties. A missing,
+metric's direction. Signed differences are **current minus previous**, in the original
+units even when smaller is better. The first ten seed differences are listed; the count,
+mean, median and sample standard deviation (at least two pairs) use all pairs. Differences
+within floating-point roundoff count as zero. If even one difference is out of range,
+OMS withholds the difference summary rather than discarding that seed. A missing,
 redacted or possibly truncated label cannot establish a pair. Running an easy seed
 more often can raise the overall mean even if every matched seed got worse. Neither comparison
 is a test of statistical significance.
