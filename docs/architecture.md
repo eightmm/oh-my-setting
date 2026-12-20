@@ -742,10 +742,17 @@ prefix, turn and remaining budget. It reserves `check_run` under the goals lock
 before spawning, then checks again after preparing the workspace and sandbox.
 A competing client cannot take over a live check. A retry after completion
 returns the same run for settlement, not a second execution. If the reserved
-record is lost, inspect the workspace and end the goal rather than assuming it
-never ran. An unrelated settlement cannot advance a reserved turn. Ordinary
-background jobs have no such reservation and may be deliberately repeated.
-A legacy settlement that reports a changed prefix pauses for the user.
+record is lost or belongs to another session, recovery pauses: inspect the
+workspace and end the goal rather than assuming it never ran. A handoff leaves
+an unsettled check with its original owner. An unrelated settlement cannot
+advance a reserved turn. Ordinary background jobs have no such reservation and
+may be deliberately repeated.
+
+When Pi detects a changed shell prefix, it pauses the matching goal and turn.
+Pausing during a check retires that turn; resuming waits for the old job to
+end, without counting its cancellation as a failed test. Resuming a **stopped**
+goal grants a new budget with a new ID: late results for the previous turn
+zero cannot finish it. Check evidence from that budget needs fresh runs.
 The extension's own reading only words its message. Only an active goal takes ticks and
 progress. These rules
 stop an overeager model, not a hostile one that can write to the state folder. A goal

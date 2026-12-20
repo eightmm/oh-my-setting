@@ -184,7 +184,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		const minutes = Number(AGAIN.exec(failure ?? "")?.[1]);
 		const until = limit && minutes >= 0 ? Math.round(Date.now() / 1000 + minutes * 60) : undefined;
 		const main = context?.model ? `${context.model.provider}/${context.model.id}` : undefined;
-		const { goal: g } = await update({ op: "pause", reason, ...(limit ? { limit, ...(until ? { until } : {}), ...(main ? { main_provider: main } : {}) } : {}) });
+		const { goal: g } = await update({ op: "pause", ...(goal?.id ? { goal_id: goal.id, turn: goal.turns } : {}), reason, ...(limit ? { limit, ...(until ? { until } : {}), ...(main ? { main_provider: main } : {}) } : {}) });
 		halt();
 		arm();
 		if (g?.state === "paused") context?.ui.notify(`goal paused: ${g.reason}${g.until ? `; it goes on at ${format.clock(g.until)}` : ""}.`, "warning");
@@ -221,6 +221,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			// A check that hangs ends by its limit, or with the goal's time.
 			const left = g.deadline === null ? Number.POSITIVE_INFINITY : g.deadline - Date.now() / 1000;
 			if (!g.id) throw new Error("Cannot identify this goal. Reload OMS before running its check.");
+			if ((pi.getSettings().shellCommandPrefix || null) !== (g.prefix || null)) {
+				return tell(await pause("the approved check changed (shell prefix); restore the setting before resuming or set a new goal"));
+			}
 			const started = await host.command(ctx, g.check, { id: g.id, turn: g.turns }, Math.max(1, Math.ceil(Math.min(g.check_secs || 1800, left))));
 			job = started.id;
 			const { run } = await core.call("agent.wait", { id: started.id }).finally(() => {
@@ -459,6 +462,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				if (from) {
 					await core.call("goal.update", { session: from, op: "move", to: session() }).catch((error: Error) => {
 						// The core keeps the new session from setting another until the user asks.
+						if (/unsettled goal check/.test(error.message)) return ctx.ui.notify(`${format.clean(error.message)}. Use /resume to go back.`, "warning");
 						if (!/stays until the user/.test(error.message)) return;
 						ctx.ui.notify("The paused goal stays in the earlier session; /resume goes back to it, where the Agent Hub resumes or ends it.", "info");
 					});

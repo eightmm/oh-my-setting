@@ -1914,7 +1914,10 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	assert.equal(existsSync(drift), false, "a changed shell prefix never runs before checking consent");
 	assert.equal(existsSync(outside), false);
 	assert.deepEqual(asked, [`Run these commands for the goal?\nshell prefix: set -e\nafter every turn: touch ${outside}`]);
+	assert.match(body(await r.tool("oms_goal", { action: "status" })), /paused .*shell prefix/);
 	r.settings.shellCommandPrefix = "set -e";
+	await inHub(r, "g");
+	await until("the explicit resume", () => said().at(-1)?.startsWith("goal: resumed") === true);
 	await goalTurn(r, 1);
 	await until("the check", () => existsSync(outside));
 });

@@ -379,7 +379,7 @@ export type GoalOp =
 			/** Pi's shell prefix, a line before each command of its bash. */
 			prefix?: string;
 	  }
-	| { op: "pause"; reason: string; limit?: boolean; until?: number; main_provider?: string }
+	| { op: "pause"; goal_id?: string; turn?: number; reason: string; limit?: boolean; until?: number; main_provider?: string }
 	| { op: "resume"; model?: boolean; goal_id?: string; turn?: number }
 	/** `asked`: the user began this turn, so the model may end an active goal. */
 	| { op: "clear"; model?: boolean; asked?: boolean }

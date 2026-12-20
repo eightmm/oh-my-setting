@@ -32,9 +32,12 @@ impl Manager {
             let guard = self.store.hold("goals.lock", "is updating a goal")?;
             let goal = crate::goal::automatic(self, &job, &cwd, expected)?;
             if let Some(id) = &goal.check_run {
-                let run = self.get(id).map_err(|_| Failure::invalid(format!(
-                    "the check was reserved as {id} but its result is unknown; not running it again"
-                )))?;
+                let run = crate::goal::receipt(
+                    self,
+                    job.session.as_deref().expect("checked session"),
+                    &goal,
+                    id,
+                )?;
                 if run.status.is_live() {
                     return Err(Failure::invalid(format!(
                         "the goal check is already running as {id}"
@@ -299,7 +302,10 @@ impl Manager {
         // Snapshotting or preparing the sandbox may have taken seconds. The
         // user could have stopped the goal in another client meanwhile.
         let limit = if let Some(expected) = &job.goal_check {
-            let goal = crate::goal::automatic(self, &job, &cwd, expected).map_err(|e| (None, e))?;
+            let goal = crate::goal::automatic(self, &job, &cwd, expected).map_err(|e| {
+                // Consent was withdrawn during preparation, not a failing test.
+                (None, Failure::new(FailureKind::Cancelled, e.message))
+            })?;
             let now = crate::now();
             if goal.check_run.as_deref() != Some(id) || goal.deadline.is_some_and(|at| at <= now) {
                 return Err((
@@ -348,6 +354,12 @@ impl Manager {
             last: None,
             told: None,
         };
+        if *cancelled.borrow() || self.store.cancel_requested(id) {
+            return Err((
+                None,
+                Failure::new(FailureKind::Cancelled, "cancelled before launch"),
+            ));
+        }
         let exit = process::stream(
             spec,
             None,

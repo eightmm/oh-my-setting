@@ -374,6 +374,15 @@ fn an_automatic_goal_check_must_still_be_authorized_before_it_starts() {
         json!({"session":"auto", "op":"stop", "reason":"user stopped"}),
     )
     .unwrap();
+    assert!(start(&mut reopened, &rig, &exact, req.clone()).is_err());
+    let resumed = b
+        .call("goal.update", json!({"session":"auto","op":"resume"}))
+        .unwrap();
+    let stale_pause = b.call("goal.update", json!({"session":"auto","op":"pause","goal_id":goal["id"],"turn":0,"reason":"earlier client"})).unwrap();
+    assert_eq!(stale_pause["goal"]["state"], "active");
+    let late = reopened.call("goal.update", json!({"session":"auto","op":"settle","run":passed["id"],"goal_id":goal["id"],"turn":0,"tools":1,"tokens":4})).unwrap();
+    assert_eq!(late["next"], "none", "{late}");
+    assert_ne!(resumed["goal"]["id"], goal["id"]);
     assert!(start(&mut reopened, &rig, &exact, req).is_err());
     assert_eq!(rig.read("checks"), "x");
 
@@ -408,6 +417,99 @@ fn an_automatic_goal_check_must_still_be_authorized_before_it_starts() {
     .unwrap();
     let ended = reopened.wait(run["id"].as_str().unwrap());
     assert_eq!(ended["status"], "cancelled", "{ended}");
+}
+
+#[test]
+fn an_unsettled_check_belongs_to_its_session_and_a_pause_retires_its_turn() {
+    let rig = Rig::new();
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let slow = "printf ready > ../ready; exec sleep 15";
+    let g = a.call("goal.update", json!({"op":"start","session":"owner","cwd":rig.repo,"objective":"pause","approved":true,"check":slow})).unwrap()["goal"].take();
+    let guard = json!({"session":"owner","goal_check":{"id":g["id"],"turn":0}});
+    let check = start(&mut a, &rig, slow, guard.clone()).unwrap();
+    eventually("the check runs", || rig.home.join("ready").exists());
+    let move_goal = json!({"op":"move","session":"owner","to":"other"});
+    assert!(b.call("goal.update", move_goal.clone()).is_err());
+    b.call(
+        "goal.update",
+        json!({"op":"pause","session":"owner","reason":"user paused"}),
+    )
+    .unwrap();
+    assert_eq!(a.wait(check["id"].as_str().unwrap())["status"], "cancelled");
+    let delayed = a
+        .call(
+            "goal.update",
+            json!({"session":"owner","op":"pause","limit":true,"until":1,"reason":"late reset"}),
+        )
+        .unwrap();
+    assert_eq!(delayed["goal"]["reason"], "user paused");
+    assert!(delayed["goal"]["until"].is_null());
+    assert!(b.call("goal.update", move_goal.clone()).is_err());
+    let resumed = b
+        .call("goal.update", json!({"session":"owner","op":"resume"}))
+        .unwrap()["goal"]
+        .take();
+    assert_eq!(resumed["turns"], 1, "{resumed}");
+    assert!(resumed["check_run"].is_null());
+    assert!(start(&mut a, &rig, slow, guard).is_err());
+    assert_eq!(resumed["checks"], json!([]));
+    b.call("goal.update", move_goal).unwrap();
+    let next = start(
+        &mut b,
+        &rig,
+        slow,
+        json!({"session":"other","goal_check":{"id":g["id"],"turn":1}}),
+    )
+    .unwrap();
+    assert_ne!(next["id"], check["id"]);
+    b.call(
+        "goal.update",
+        json!({"session":"other","op":"stop","reason":"finished"}),
+    )
+    .unwrap();
+    assert_eq!(b.wait(next["id"].as_str().unwrap())["status"], "cancelled");
+}
+
+#[test]
+fn a_missing_automatic_check_needs_inspection_not_another_try() {
+    let rig = Rig::new();
+    let mut a = rig.serve();
+    let command = "printf x >> ../checks";
+    let mut g = a.call("goal.update", json!({"session":"lost","op":"start","cwd":rig.repo,"objective":"once","approved":true,"check":command})).unwrap()["goal"].take();
+    let request = json!({"session":"lost","goal_check":{"id":g["id"],"turn":0}});
+    let file = rig
+        .home
+        .join(".local/state/oms-v2/cache")
+        .join(oms_core::cache::name("goal", &["lost"]));
+    g.as_object_mut().unwrap().remove("check_secs");
+    fs::write(&file, serde_json::to_vec(&g).unwrap()).unwrap();
+    let old = a.call("goal.get", json!({"session":"lost"})).unwrap();
+    assert!(old["goal"]["check_secs"].as_u64().unwrap() > 1);
+    let run = finish(&mut a, &rig, command, request.clone());
+    drop(a);
+    fs::remove_file(
+        rig.home
+            .join(".local/state/oms-v2/runs")
+            .join(run["id"].as_str().unwrap())
+            .join("run.json"),
+    )
+    .unwrap();
+    let mut b = rig.serve();
+    let refused = start(&mut b, &rig, command, request).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("not running it again")
+    );
+    let paused = b.call("goal.get", json!({"session":"lost"})).unwrap();
+    assert_eq!(paused["goal"]["state"], "paused");
+    assert!(
+        b.call("goal.update", json!({"session":"lost","op":"resume"}))
+            .is_err()
+    );
+    assert_eq!(rig.read("checks"), "x");
 }
 
 #[test]
