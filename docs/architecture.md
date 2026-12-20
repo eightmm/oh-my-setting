@@ -75,6 +75,12 @@ hold the same for other clients: of `oms_agents` the `id`, `state`, `next_action
 (`state`, or the `about` read). Long output stays behind an offset: `result`
 pages a report by 24,000 characters and a transcript by the core's byte offsets.
 
+A worker gets the assigned question, not the main conversation. Asks and
+reviews request findings by location so independent answers can be compared.
+A delegate instead reports results, checks and limits; a verifier tests the
+claim, including relevant boundary cases, without repairing it. Neither a
+worker's conclusion nor a quoted check is verification evidence by itself.
+
 `node tests/context.ts` in `extensions/pi` measures what OMS adds to each request
 ([numbers](evaluation.md#what-each-request-carries)); a test fails if the text of these
 tools and their rules grows.
