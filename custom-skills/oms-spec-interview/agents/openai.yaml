@@ -1,4 +1,0 @@
-interface:
-  display_name: "Spec Interview"
-  short_description: "Resolve material choices when needed"
-  default_prompt: "Use $oms-spec-interview to inspect evidence, continue authorized clear bounded work, and ask only about unresolved material choices."

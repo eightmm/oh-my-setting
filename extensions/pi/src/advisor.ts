@@ -1,0 +1,73 @@
+// Decides whether another model should look at what a turn changed. It compares
+// the files themselves, so shell commands, formatters, generators, Git and other
+// extensions count, and changes from before the turn do not.
+import type { Changes } from "./protocol.ts";
+
+export const MODES = ["off", "manual", "smart", "always"] as const;
+export type Mode = (typeof MODES)[number];
+
+/** Files where a second opinion rarely pays. */
+const PROSE = /\.(md|mdx|txt|rst|adoc|lock|svg|png|jpe?g|gif|pdf)$|(^|\/)(LICENSE|CHANGELOG)[^/]*$|[-.]lock\.(json|ya?ml)$/i;
+const CHECK = /\b(test|tests|pytest|jest|vitest|tox|ctest|clippy|check|lint|typecheck|tsc|mypy)\b/;
+const ASKED = /\breview|검토|리뷰/i;
+/** Below this many lines in one or two files a change counts as small. */
+const LINES = 30;
+const FILES = 3;
+
+export type Look = (since?: string) => Promise<Changes>;
+export type Verdict = { base: string; why: string; run: boolean };
+
+export class Advisor {
+	mode: Mode = "off";
+	prompt = "";
+	/** The last change seen, reviewed or not, for `/oms advisor now`. */
+	last: string | undefined;
+	private before: string | undefined;
+	private failed = false;
+	private readonly seen = new Set<string>();
+
+	set(mode: Mode): void {
+		this.mode = mode;
+		this.before = undefined;
+	}
+
+	async begin(look: Look, prompt?: string): Promise<void> {
+		if (prompt !== undefined) this.prompt = prompt;
+		this.failed = false;
+		this.before = undefined;
+		if (this.mode !== "off") this.before = (await look()).tree ?? undefined;
+	}
+
+	/** A check that failed on the way hints at logic that was not obvious. */
+	ran(tool: string, input: unknown, isError: boolean): void {
+		const command = (input as { command?: unknown } | undefined)?.command;
+		if (isError && tool === "bash" && typeof command === "string" && CHECK.test(command)) this.failed = true;
+	}
+
+	async settle(look: Look): Promise<Verdict | undefined> {
+		const { before } = this;
+		this.before = undefined;
+		if (!before) return undefined;
+		const { tree, files } = await look(before);
+		if (!tree || tree === before) return undefined;
+		const base = `${before}..${tree}`;
+		this.last = base;
+		if (this.seen.has(base)) return undefined;
+		const why = this.mode === "always" ? "every change" : this.reason(files);
+		if (!why) return undefined;
+		const run = this.mode !== "manual";
+		if (run) this.seen.add(base);
+		return { base, why, run };
+	}
+
+	/** What makes a change worth a review. Layout and prose alone never do. */
+	private reason(files: Changes["files"]): string | undefined {
+		const code = files.filter((f) => !PROSE.test(f.path));
+		if (!code.length) return undefined;
+		const lines = code.reduce((sum, f) => sum + (f.added ?? 0) + (f.deleted ?? 0), 0);
+		if (ASKED.test(this.prompt)) return "the request mentions a review";
+		if (this.failed) return "a check failed on the way";
+		if (code.length >= FILES) return `${code.length} code files changed`;
+		return lines >= LINES ? `${lines} lines of code changed` : undefined;
+	}
+}

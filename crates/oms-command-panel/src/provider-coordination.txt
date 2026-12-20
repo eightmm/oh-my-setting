@@ -1,1 +1,0 @@
-You can work directly and use native tools or subagents within the authorized scope. Keep assigned paths, permissions, worktree isolation, user model choice, account and spend limits. No transfer of ownership, approvals or publication rights. Use oms list to discover tools. Report evidence, blockers and actual model if known, otherwise unknown.

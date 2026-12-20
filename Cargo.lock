@@ -3,18 +3,6 @@
 version = 4
 
 [[package]]
-name = "ahash"
-version = "0.8.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
-dependencies = [
- "cfg-if",
- "once_cell",
- "version_check",
- "zerocopy",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -24,45 +12,54 @@ dependencies = [
 ]
 
 [[package]]
-name = "arrayvec"
-version = "0.7.8"
+name = "anstream"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
-
-[[package]]
-name = "attribute-derive"
-version = "0.11.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d2f9ef7a68684657ce9da341c934c73b63df7a3585a61e366d84c84ed5d3d167"
+checksum = "85c097ce94629611e0a15ef1078a2fe2ce3b4a0f4b44708e85eeb09dd5f188eb"
 dependencies = [
- "attribute-derive-macro",
- "manyhow",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
+ "anstyle",
+ "anstyle-parse",
+ "anstyle-query",
+ "anstyle-wincon",
+ "colorchoice",
+ "is_terminal_polyfill",
+ "utf8parse",
 ]
 
 [[package]]
-name = "attribute-derive-macro"
-version = "0.11.0"
+name = "anstyle"
+version = "1.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300d426e5e73549125bb8e4649bdd5508f82c94ddf898fb0517246e71dfb8e98"
+checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
+
+[[package]]
+name = "anstyle-parse"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0571a23d2188b4aae7adc1df454cc81d6232cf37674fa717ac119f6c74d0dc1"
 dependencies = [
- "collection_literals",
- "interpolator",
- "manyhow",
- "proc-macro-utils",
- "proc-macro2",
- "quote",
- "quote-use",
- "syn 3.0.10",
+ "utf8parse",
 ]
 
 [[package]]
-name = "autocfg"
-version = "1.5.1"
+name = "anstyle-query"
+version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
+dependencies = [
+ "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "anstyle-wincon"
+version = "3.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
+dependencies = [
+ "anstyle",
+ "once_cell_polyfill",
+ "windows-sys 0.101.0",
+]
 
 [[package]]
 name = "bitflags"
@@ -71,155 +68,62 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "block-buffer"
-version = "0.10.4"
+name = "bytes"
+version = "1.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
+checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+
+[[package]]
+name = "clap"
+version = "4.6.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50066ca966813ca8957ee15361752f19424a8ff620dbe9c8993d9f99d99b04b3"
 dependencies = [
- "generic-array",
+ "clap_builder",
+ "clap_derive",
 ]
 
 [[package]]
-name = "bstr"
-version = "1.13.1"
+name = "clap_builder"
+version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bb31b46c14244e20ee9984b11bf5c992b91fb6939fea616e3512c8baecdbe5f"
+checksum = "a0ed97c96ef4efb3cc84e09fa388df4463e7cc3224ec38d7b1d9e45749333590"
 dependencies = [
- "memchr",
- "serde_core",
+ "anstream",
+ "anstyle",
+ "clap_lex",
+ "strsim",
 ]
 
 [[package]]
-name = "castaway"
-version = "0.2.4"
+name = "clap_derive"
+version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dec551ab6e7578819132c713a93c022a05d60159dc86e7a7050223577484c55a"
+checksum = "b4c174f11f949b9ca8c60580925e282b9cbd5454750e506f08648b2038080cd7"
 dependencies = [
- "rustversion",
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
-name = "cc"
-version = "1.11.2"
+name = "clap_lex"
+version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33ef9e3e8154a45c7a95cff4c1299702106ad94062d7bb85fdc5d3a5afd91d45"
-dependencies = [
- "find-msvc-tools",
- "shlex 2.0.1",
-]
+checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
-name = "cfg-if"
-version = "1.0.5"
+name = "colorchoice"
+version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
+checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
-name = "cfg_aliases"
-version = "0.2.2"
+name = "deranged"
+version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
-
-[[package]]
-name = "chacha20"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.3.1",
- "rand_core",
-]
-
-[[package]]
-name = "char_str"
-version = "0.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9cba78a5abb515610e10af297615434b019755b5d7be14e559ff5340dff50c4"
-dependencies = [
- "castaway",
- "get-size2",
- "itoa",
- "ryu",
-]
-
-[[package]]
-name = "chrono"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
-name = "collection_literals"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2550f75b8cfac212855f6b1885455df8eaee8fe8e246b647d69146142e016084"
-
-[[package]]
-name = "compact_str"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "79fcda08c33bb58b97008b2cdada6622500e949e060f5913361763121abd2416"
-dependencies = [
- "castaway",
- "cfg-if",
- "itoa",
- "static_assertions",
- "zmij",
-]
-
-[[package]]
-name = "cpufeatures"
-version = "0.2.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "cpufeatures"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "crypto-common"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "78c8292055d1c1df0cce5d180393dc8cce0abec0a7102adb6c7b1eef6016d60a"
-dependencies = [
- "generic-array",
- "typenum",
-]
-
-[[package]]
-name = "digest"
-version = "0.10.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9ed9a281f7bc9b7576e61468ba615a66a5c8cfdff42420a70aa82701a3b1e292"
-dependencies = [
- "block-buffer",
- "crypto-common",
-]
-
-[[package]]
-name = "drop_bomb"
-version = "0.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9bda8e21c04aca2ae33ffc2fd8c23134f3cac46db123ba97bd9d3f3b8a4a85e1"
-
-[[package]]
-name = "either"
-version = "1.19.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 
 [[package]]
 name = "equivalent"
@@ -234,97 +138,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys",
-]
-
-[[package]]
-name = "fallible-iterator"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
-
-[[package]]
-name = "fallible-streaming-iterator"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
-
-[[package]]
-name = "fastrand"
-version = "2.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
-
-[[package]]
-name = "find-msvc-tools"
-version = "0.1.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
-
-[[package]]
-name = "foldhash"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
-
-[[package]]
-name = "generic-array"
-version = "0.14.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "85649ca51fd72272d7821adaf274ad91c288277713d9c18820d8499a7ff69e9a"
-dependencies = [
- "typenum",
- "version_check",
-]
-
-[[package]]
-name = "get-size-derive2"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28f0daa179069133df60523e0f59d0a6bd2d3db9ccae01b630896d269c4a802e"
-dependencies = [
- "attribute-derive",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "get-size2"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "050a5d07359ebfac7f0b74916d94cfa30575e45fdc7e9bfbb0f76d5d4203325a"
-dependencies = [
- "compact_str",
- "get-size-derive2",
- "hashbrown 0.17.1",
- "ordermap",
- "smallvec",
- "thin-vec",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "hashbrown"
-version = "0.14.5"
+version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
-dependencies = [
- "ahash",
-]
-
-[[package]]
-name = "hashbrown"
-version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
-
-[[package]]
-name = "hashlink"
-version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ba4ff7128dee98c7dc9794b6a411377e1404dba1c97deb8d1a55297bd25d8af"
-dependencies = [
- "hashbrown 0.14.5",
-]
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "heck"
@@ -334,40 +155,19 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "indexmap"
-version = "2.14.2"
+version = "2.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
- "hashbrown 0.17.1",
+ "hashbrown",
 ]
 
 [[package]]
-name = "interpolator"
-version = "0.5.0"
+name = "is_terminal_polyfill"
+version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71dd52191aae121e8611f1e8dc3e324dd0dd1dee1e6dd91d10ee07a3cfb4d9d8"
-
-[[package]]
-name = "is-macro"
-version = "0.3.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8267aa6001e25494f3015f9663bbd88a18240c74483afa5f0934a1b3e4c388e9"
-dependencies = [
- "heck",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "itertools"
-version = "0.15.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
-dependencies = [
- "either",
-]
+checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "itoa"
@@ -382,972 +182,75 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
-name = "libsqlite3-sys"
-version = "0.30.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e99fb7a497b1e3339bc746195567ed8d3e24945ecd636e3619d20b9de9e9149"
-dependencies = [
- "cc",
- "pkg-config",
- "vcpkg",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
-name = "manyhow"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1704b073316272a6785b70599f91f73b49022c2e290b065591ee6b9109ed8c7"
-dependencies = [
- "manyhow-macros",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "manyhow-macros"
-version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31601db71f1f5fb6f831a18aa3052d13a62528ee4f2cba7e8c9a5e258d953725"
-dependencies = [
- "proc-macro-utils",
- "proc-macro2",
- "quote",
-]
-
-[[package]]
 name = "memchr"
-version = "2.8.3"
+version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "nix"
-version = "0.31.3"
+name = "mio"
+version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+checksum = "2cdc282e00476816b4c0672d24e3cbf09caf9fef4916d8910fd9ffcefaebdc0b"
 dependencies = [
- "bitflags",
- "cfg-if",
- "cfg_aliases",
  "libc",
+ "wasi",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "num-bigint"
-version = "0.4.6"
+name = "num-conv"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5e44f723f1133c9deac646763579fdb3ac745e418f2a7af9cd0c431da1f20b9"
+checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
+
+[[package]]
+name = "oms-cli"
+version = "2.0.0-alpha.1"
 dependencies = [
- "num-integer",
- "num-traits",
+ "clap",
+ "oms-core",
+ "rustix",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
-name = "num-integer"
-version = "0.1.47"
+name = "oms-core"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "regex",
+ "rustix",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "toml",
+]
+
+[[package]]
+name = "once_cell_polyfill"
+version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ce2d95d4b3734dc35aa2f45e1aa22cd416814592a4f9d9205e11affd5b8e10b"
-dependencies = [
- "num-traits",
-]
+checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "num-traits"
+name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
-dependencies = [
- "autocfg",
-]
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
-name = "oms"
-version = "0.1.0"
-dependencies = [
- "nix",
- "oms-bootstrap",
- "oms-command-autonomy",
- "oms-command-experiment",
- "oms-command-failure",
- "oms-command-graph",
- "oms-command-hooks",
- "oms-command-input",
- "oms-command-intake",
- "oms-command-job-digest",
- "oms-command-journal",
- "oms-command-landing",
- "oms-command-lifecycle",
- "oms-command-memory",
- "oms-command-operations",
- "oms-command-panel",
- "oms-command-peer",
- "oms-command-plan",
- "oms-command-providers-skills",
- "oms-command-room",
- "oms-command-runs",
- "oms-command-slurm-lint",
- "oms-command-slurm-submit",
- "oms-command-state",
- "oms-command-task",
- "oms-command-telemetry",
- "oms-context",
- "oms-context-report",
- "oms-context-source",
- "oms-json",
- "oms-lock",
- "oms-mcp-server",
- "oms-panel-core",
- "oms-reference",
- "oms-runtime",
- "oms-safe-fs",
- "oms-supervisor",
- "rustix",
- "serde_json",
- "sha2",
- "signal-hook",
- "unicode-general-category",
- "users",
-]
-
-[[package]]
-name = "oms-bootstrap"
-version = "0.1.0"
-dependencies = [
- "oms-context",
- "oms-reference",
- "oms-safe-fs",
- "rustix",
- "sha2",
-]
-
-[[package]]
-name = "oms-command-autonomy"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-operations",
- "oms-command-plan",
- "oms-command-room",
- "oms-command-task",
- "oms-command-telemetry",
- "oms-context",
- "oms-contract-markdown",
- "oms-github",
- "oms-json",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "oms-supervisor",
- "regex",
- "rustix",
- "serde_json",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-command-experiment"
-version = "0.1.0"
-dependencies = [
- "oms-context",
- "oms-experiment",
- "users",
-]
-
-[[package]]
-name = "oms-command-failure"
-version = "0.1.0"
-dependencies = [
- "oms-failure",
- "oms-json",
- "users",
-]
-
-[[package]]
-name = "oms-command-graph"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-journal",
- "oms-command-operations",
- "oms-command-plan",
- "oms-command-task",
- "oms-context",
- "oms-context-source",
- "oms-graph",
- "oms-graph-python",
- "oms-graph-resolve",
- "oms-graph-shell",
- "oms-json",
- "oms-lock",
- "oms-runtime",
- "oms-safe-fs",
- "oms-scrub",
- "regex",
- "rusqlite",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "oms-command-hooks"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-journal",
- "oms-command-landing",
- "oms-command-lifecycle",
- "oms-command-memory",
- "oms-command-operations",
- "oms-command-peer",
- "oms-command-plan",
- "oms-command-room",
- "oms-command-runs",
- "oms-command-state",
- "oms-command-task",
- "oms-command-telemetry",
- "oms-context",
- "oms-contract-markdown",
- "oms-json",
- "oms-lock",
- "oms-reference",
- "oms-safe-fs",
- "oms-scrub",
- "oms-toml",
- "oms-work-inspect",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "shlex 1.3.0",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-command-input"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-context",
- "oms-json",
- "oms-safe-fs",
- "regex",
- "rustix",
- "sha2",
-]
-
-[[package]]
-name = "oms-command-intake"
-version = "0.1.0"
-dependencies = [
- "oms-command-room",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "rustix",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "oms-command-job-digest"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "nix",
- "regex",
- "serde_json",
-]
-
-[[package]]
-name = "oms-command-journal"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-memory",
- "oms-context",
- "oms-json",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "regex",
- "rusqlite",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "users",
-]
-
-[[package]]
-name = "oms-command-landing"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-operations",
- "oms-command-plan",
- "oms-command-task",
- "oms-context",
- "oms-contract-markdown",
- "oms-github",
- "oms-json",
- "oms-lock",
- "oms-reference",
- "oms-safe-fs",
- "oms-scrub",
- "oms-supervisor",
- "oms-work-inspect",
- "regex",
- "rustix",
- "sha2",
-]
-
-[[package]]
-name = "oms-command-lifecycle"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-bootstrap",
- "oms-command-failure",
- "oms-command-memory",
- "oms-command-operations",
- "oms-command-plan",
- "oms-command-providers-skills",
- "oms-command-telemetry",
- "oms-context",
- "oms-json",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "oms-supervisor",
- "oms-toml",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "oms-command-memory"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-context",
- "oms-github",
- "oms-json",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "regex",
- "rusqlite",
- "rustix",
- "serde_json",
- "sha2",
- "unicode-normalization",
-]
-
-[[package]]
-name = "oms-command-operations"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-context",
- "oms-context-source",
- "oms-json",
- "oms-safe-fs",
- "oms-scrub",
- "regex",
- "rustix",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-command-panel"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-graph",
- "oms-command-operations",
- "oms-command-peer",
- "oms-command-plan",
- "oms-command-room",
- "oms-json",
- "oms-lock",
- "oms-panel-core",
- "oms-safe-fs",
- "oms-scrub",
- "oms-toml",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-command-peer"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-autonomy",
- "oms-command-graph",
- "oms-command-memory",
- "oms-command-operations",
- "oms-command-plan",
- "oms-command-room",
- "oms-command-task",
- "oms-command-telemetry",
- "oms-context",
- "oms-contract-markdown",
- "oms-json",
- "oms-lock",
- "oms-output",
- "oms-runtime",
- "oms-safe-fs",
- "oms-scrub",
- "oms-supervisor",
- "oms-toml",
- "oms-work-inspect",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "oms-command-plan"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-context",
- "oms-contract-markdown",
- "oms-github",
- "oms-json",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "oms-supervisor",
- "regex",
- "rustix",
- "sha2",
- "shlex 1.3.0",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-command-providers-skills"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-memory",
- "oms-command-operations",
- "oms-context",
- "oms-contract-markdown",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "regex",
- "rustix",
- "serde_json",
- "sha2",
- "shlex 1.3.0",
-]
-
-[[package]]
-name = "oms-command-room"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-context",
- "oms-contract-markdown",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "regex",
- "rustix",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-command-runs"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "nix",
- "oms-context",
- "oms-experiment",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "regex",
- "rustix",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-command-slurm-lint"
-version = "0.1.0"
-dependencies = [
- "num-bigint",
- "shlex 1.3.0",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-command-slurm-submit"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-slurm-lint",
- "oms-context",
- "oms-json",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "regex",
- "rustix",
- "sha2",
-]
-
-[[package]]
-name = "oms-command-state"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-journal",
- "oms-command-memory",
- "oms-command-operations",
- "oms-command-plan",
- "oms-command-room",
- "oms-command-runs",
- "oms-command-task",
- "oms-command-telemetry",
- "oms-context",
- "oms-contract-markdown",
- "oms-failure",
- "oms-json",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "oms-work-inspect",
- "regex",
- "rusqlite",
- "rustix",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "oms-command-task"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-context",
- "oms-contract-markdown",
- "oms-github",
- "oms-lock",
- "oms-safe-fs",
- "oms-scrub",
- "oms-work-inspect",
- "regex",
- "rustix",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-command-telemetry"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-context",
- "oms-json",
- "oms-lock",
- "oms-safe-fs",
- "oms-supervisor",
- "regex",
- "rustix",
- "sha2",
-]
-
-[[package]]
-name = "oms-context"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-context-report"
-version = "0.1.0"
-dependencies = [
- "serde_json",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-context-session"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-context",
- "oms-json",
- "regex",
- "serde_json",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-context-source"
-version = "0.1.0"
-dependencies = [
- "oms-context-session",
- "rustix",
- "serde_json",
-]
-
-[[package]]
-name = "oms-contract-markdown"
-version = "0.1.0"
-dependencies = [
- "regex",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-experiment"
-version = "0.1.0"
-dependencies = [
- "oms-context",
- "oms-json",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-failure"
-version = "0.1.0"
-dependencies = [
- "oms-json",
- "regex",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-github"
-version = "0.1.0"
-dependencies = [
- "oms-json",
-]
-
-[[package]]
-name = "oms-graph"
-version = "0.1.0"
-dependencies = [
- "oms-graph-python",
- "oms-graph-shell",
- "regex",
- "serde_json",
-]
-
-[[package]]
-name = "oms-graph-python"
-version = "0.1.0"
-dependencies = [
- "nix",
- "ruff_python_ast",
- "ruff_python_parser",
- "ruff_source_file",
- "ruff_text_size",
- "serde",
- "serde_json",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-graph-resolve"
-version = "0.1.0"
-dependencies = [
- "serde_json",
-]
-
-[[package]]
-name = "oms-graph-shell"
-version = "0.1.0"
-dependencies = [
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "oms-json"
-version = "0.1.0"
-dependencies = [
- "ryu",
- "sha2",
-]
-
-[[package]]
-name = "oms-lock"
-version = "0.1.0"
-dependencies = [
- "rustix",
-]
-
-[[package]]
-name = "oms-mcp-server"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-operations",
- "oms-command-plan",
- "oms-context",
- "oms-output",
- "oms-output-capture",
- "oms-reference",
- "oms-safe-fs",
- "oms-scrub",
- "regex",
- "rustix",
- "ryu",
- "serde_json",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-migrate"
-version = "0.1.0"
-dependencies = [
- "oms-toml",
-]
-
-[[package]]
-name = "oms-output"
-version = "0.1.0"
-dependencies = [
- "oms-json",
- "oms-output-capture",
- "oms-safe-fs",
- "regex",
- "serde",
- "serde_json",
- "sha2",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-output-capture"
-version = "0.1.0"
-dependencies = [
- "oms-context",
- "oms-safe-fs",
- "serde_json",
- "sha2",
-]
-
-[[package]]
-name = "oms-panel-core"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-failure",
- "oms-command-operations",
- "oms-command-peer",
- "oms-command-plan",
- "oms-command-room",
- "oms-command-task",
- "oms-command-telemetry",
- "oms-context",
- "oms-contract-markdown",
- "oms-json",
- "oms-lock",
- "oms-reference",
- "oms-safe-fs",
- "oms-scrub",
- "oms-supervisor",
- "oms-work-inspect",
- "regex",
- "rustix",
- "serde",
- "serde_json",
- "sha2",
- "shlex 1.3.0",
- "unicode-general-category",
-]
-
-[[package]]
-name = "oms-reference"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "nix",
- "oms-command-operations",
- "oms-command-task",
- "oms-lock",
- "oms-safe-fs",
- "proc_pidinfo",
- "rustix",
- "sha2",
-]
-
-[[package]]
-name = "oms-runtime"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-experiment",
- "oms-command-failure",
- "oms-command-plan",
- "oms-command-runs",
- "oms-command-telemetry",
- "oms-context",
- "oms-context-report",
- "oms-context-source",
- "oms-contract-markdown",
- "oms-experiment",
- "oms-failure",
- "oms-json",
- "oms-lock",
- "oms-safe-fs",
- "oms-supervisor",
- "oms-work-inspect",
- "regex",
- "rustix",
- "serde_json",
-]
-
-[[package]]
-name = "oms-safe-fs"
-version = "0.1.0"
-dependencies = [
- "rustix",
-]
-
-[[package]]
-name = "oms-scrub"
-version = "0.1.0"
-dependencies = [
- "aho-corasick",
- "regex",
-]
-
-[[package]]
-name = "oms-supervisor"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-command-operations",
- "regex",
- "rustix",
- "sha2",
- "users",
-]
-
-[[package]]
-name = "oms-toml"
-version = "0.1.0"
-
-[[package]]
-name = "oms-work-inspect"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "oms-context",
- "serde_json",
- "unicode-general-category",
-]
-
-[[package]]
-name = "once_cell"
-version = "1.21.4"
+name = "powerfmt"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "ordermap"
-version = "1.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16a756ddcdeb6c0efc8927bdf0ed112885815a35ba350472a467be5104f01ca1"
-dependencies = [
- "indexmap",
-]
-
-[[package]]
-name = "phf"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "010378780309880b08997fae13be7834dba947d36393bd372f2b1556deb2a2f6"
-dependencies = [
- "phf_shared",
-]
-
-[[package]]
-name = "phf_codegen"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41b585a510fb76fdebead6897982ef2a03a21d8e6cbcca904999742a4afc6ffe"
-dependencies = [
- "phf_generator",
- "phf_shared",
-]
-
-[[package]]
-name = "phf_generator"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aeb62e0959d5a1bebc965f4d15d9e2b7cea002b6b0f5ba8cde6cc26738467100"
-dependencies = [
- "fastrand",
- "phf_shared",
-]
-
-[[package]]
-name = "phf_shared"
-version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89"
-dependencies = [
- "siphasher",
-]
-
-[[package]]
-name = "pkg-config"
-version = "0.3.34"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
-
-[[package]]
-name = "proc-macro-utils"
-version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eeaf08a13de400bc215877b5bdc088f241b12eb42f0a548d3390dc1c56bb7071"
-dependencies = [
- "proc-macro2",
- "quote",
- "smallvec",
-]
+checksum = "4a6394b9e965e73d0a289ee54f589087e2c676aedf60885baf52c76b771e4958"
 
 [[package]]
 name = "proc-macro2"
@@ -1356,15 +259,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "proc_pidinfo"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29492a7b48a00ab80202528e235d2f80a04ccff3747540b4ec6881f2f2bc42d1"
-dependencies = [
- "libc",
 ]
 
 [[package]]
@@ -1377,48 +271,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "quote-use"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48356e493823dc3c1d7e9fc7b3ff204ecec48afbdd718fc4134091b88eb63f3d"
-dependencies = [
- "quote",
- "quote-use-macros",
-]
-
-[[package]]
-name = "quote-use-macros"
-version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cf1c5de6a7cc231c71e03c77aa4c7019097859ea7029156b54d2894a8430704"
-dependencies = [
- "proc-macro-utils",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
-name = "rand"
-version = "0.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65c9fb96cbc91e3478eaae79a69fcd3f1ae4ad052e471fe6732fff548984b4af"
-dependencies = [
- "chacha20",
- "rand_core",
-]
-
-[[package]]
-name = "rand_core"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
-
-[[package]]
 name = "regex"
-version = "1.13.1"
+version = "1.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f020237b6c8eed93db2e2cb53c00c60a8e1bc73da7d073199a1180401450218d"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -1428,9 +284,9 @@ dependencies = [
 
 [[package]]
 name = "regex-automata"
-version = "0.4.18"
+version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ad8553b9b26413251cbf30e620595c7a41b3887f03da04579c0e6b0d6a06b4b2"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -1439,121 +295,9 @@ dependencies = [
 
 [[package]]
 name = "regex-syntax"
-version = "0.8.11"
+version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
-
-[[package]]
-name = "ruff_python_ast"
-version = "0.0.21"
-source = "git+https://github.com/astral-sh/ruff?rev=05cdc36a45a29e078c2af9358969d0f576408bef#05cdc36a45a29e078c2af9358969d0f576408bef"
-dependencies = [
- "aho-corasick",
- "arrayvec",
- "bitflags",
- "char_str",
- "compact_str",
- "get-size2",
- "is-macro",
- "memchr",
- "ruff_python_trivia",
- "ruff_source_file",
- "ruff_text_size",
- "rustc-hash",
- "thin-vec",
- "thiserror",
-]
-
-[[package]]
-name = "ruff_python_parser"
-version = "0.0.21"
-source = "git+https://github.com/astral-sh/ruff?rev=05cdc36a45a29e078c2af9358969d0f576408bef#05cdc36a45a29e078c2af9358969d0f576408bef"
-dependencies = [
- "bitflags",
- "bstr",
- "drop_bomb",
- "get-size2",
- "hashbrown 0.17.1",
- "memchr",
- "ruff_python_ast",
- "ruff_python_trivia",
- "ruff_text_size",
- "ruff_unicode_names2",
- "rustc-hash",
- "static_assertions",
- "thin-vec",
- "unicode-ident",
- "unicode-normalization",
-]
-
-[[package]]
-name = "ruff_python_trivia"
-version = "0.0.21"
-source = "git+https://github.com/astral-sh/ruff?rev=05cdc36a45a29e078c2af9358969d0f576408bef#05cdc36a45a29e078c2af9358969d0f576408bef"
-dependencies = [
- "itertools",
- "memchr",
- "ruff_source_file",
- "ruff_text_size",
- "rustc-hash",
- "unicode-ident",
- "unicode-normalization",
-]
-
-[[package]]
-name = "ruff_source_file"
-version = "0.0.21"
-source = "git+https://github.com/astral-sh/ruff?rev=05cdc36a45a29e078c2af9358969d0f576408bef#05cdc36a45a29e078c2af9358969d0f576408bef"
-dependencies = [
- "memchr",
- "ruff_text_size",
-]
-
-[[package]]
-name = "ruff_text_size"
-version = "0.0.21"
-source = "git+https://github.com/astral-sh/ruff?rev=05cdc36a45a29e078c2af9358969d0f576408bef#05cdc36a45a29e078c2af9358969d0f576408bef"
-dependencies = [
- "get-size2",
-]
-
-[[package]]
-name = "ruff_unicode_names2"
-version = "0.0.21"
-source = "git+https://github.com/astral-sh/ruff?rev=05cdc36a45a29e078c2af9358969d0f576408bef#05cdc36a45a29e078c2af9358969d0f576408bef"
-dependencies = [
- "phf",
- "ruff_unicode_names2_generator",
-]
-
-[[package]]
-name = "ruff_unicode_names2_generator"
-version = "0.0.21"
-source = "git+https://github.com/astral-sh/ruff?rev=05cdc36a45a29e078c2af9358969d0f576408bef#05cdc36a45a29e078c2af9358969d0f576408bef"
-dependencies = [
- "phf_codegen",
- "rand",
-]
-
-[[package]]
-name = "rusqlite"
-version = "0.32.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7753b721174eb8ff87a9a0e799e2d7bc3749323e773db92e0984debb00019d6e"
-dependencies = [
- "bitflags",
- "fallible-iterator",
- "fallible-streaming-iterator",
- "hashlink",
- "libsqlite3-sys",
- "smallvec",
-]
-
-[[package]]
-name = "rustc-hash"
-version = "2.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b1e7f9a428571be2dc5bc0505c13fb6bf936822b894ec87abf8a08a4e51742d"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rustix"
@@ -1565,26 +309,14 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
-name = "rustversion"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "ryu"
-version = "1.0.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
-
-[[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -1592,32 +324,30 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn",
 ]
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
- "foldhash",
- "indexmap",
  "itoa",
  "memchr",
  "serde",
@@ -1626,76 +356,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha2"
-version = "0.10.9"
+name = "serde_spanned"
+version = "1.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "digest",
-]
-
-[[package]]
-name = "shlex"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
-
-[[package]]
-name = "shlex"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "signal-hook"
-version = "0.3.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
-dependencies = [
- "libc",
- "signal-hook-registry",
+ "serde_core",
 ]
 
 [[package]]
 name = "signal-hook-registry"
-version = "1.4.8"
+version = "1.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4db69cba1110affc0e9f7bcd48bbf87b3f4fc7c61fc9155afd4c469eb3d6c1b"
+checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
  "errno",
  "libc",
 ]
 
 [[package]]
-name = "siphasher"
-version = "1.0.4"
+name = "strsim"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
-
-[[package]]
-name = "smallvec"
-version = "1.16.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
-
-[[package]]
-name = "static_assertions"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
-
-[[package]]
-name = "syn"
-version = "2.0.119"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297"
-dependencies = [
- "proc-macro2",
- "quote",
- "unicode-ident",
-]
+checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "syn"
@@ -1709,48 +392,99 @@ dependencies = [
 ]
 
 [[package]]
-name = "thin-vec"
-version = "0.2.21"
+name = "time"
+version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6a4b9ba8738cb4a4f399d37e266becfd475e75eb73425b87a05a2f2039ba63e"
-
-[[package]]
-name = "thiserror"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "cdb87b95ec50ddfa440816d227a17b2ccbdda963a316a727fda0fc4334f7d134"
 dependencies = [
- "thiserror-impl",
+ "deranged",
+ "num-conv",
+ "powerfmt",
+ "serde_core",
+ "time-core",
+ "time-macros",
 ]
 
 [[package]]
-name = "thiserror-impl"
-version = "2.0.21"
+name = "time-core"
+version = "0.1.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "9e1c906769ad99c88eaa54e728060edef082f8e358ff32030cb7c7d315e81109"
+
+[[package]]
+name = "time-macros"
+version = "0.2.32"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e689342a48d2ea927c87ea50cabf8594854bf940e9310208848d680d668ed85"
+dependencies = [
+ "num-conv",
+ "time-core",
+]
+
+[[package]]
+name = "tokio"
+version = "1.54.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
+dependencies = [
+ "bytes",
+ "libc",
+ "mio",
+ "pin-project-lite",
+ "signal-hook-registry",
+ "tokio-macros",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 3.0.10",
+ "syn",
 ]
 
 [[package]]
-name = "tinyvec"
-version = "1.13.3"
+name = "toml"
+version = "1.2.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
 
 [[package]]
-name = "typenum"
-version = "1.20.1"
+name = "toml_datetime"
+version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
-name = "unicode-general-category"
-version = "0.6.0"
+name = "toml_parser"
+version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2281c8c1d221438e373249e065ca4989c4c36952c211ff21a0ee91c44a3869e7"
+checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
+dependencies = [
+ "winnow",
+]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "unicode-ident"
@@ -1759,34 +493,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
-name = "unicode-normalization"
-version = "0.1.26"
+name = "utf8parse"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
-dependencies = [
- "tinyvec",
-]
+checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
-name = "users"
-version = "0.11.0"
+name = "wasi"
+version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24cc0f6d6f267b73e5a2cadf007ba8f9bc39c6a6f9666f8cf25ea809a153b032"
-dependencies = [
- "libc",
-]
-
-[[package]]
-name = "vcpkg"
-version = "0.2.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
-
-[[package]]
-name = "version_check"
-version = "0.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
 
 [[package]]
 name = "windows-link"
@@ -1795,33 +511,34 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5"
 
 [[package]]
+name = "windows-link"
+version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4e57b2aae53a240c62b65069a63eaf8d5fa747f5d0d8e670c5210a98847bce4"
+
+[[package]]
 name = "windows-sys"
 version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc"
 dependencies = [
- "windows-link",
+ "windows-link 0.2.1",
 ]
 
 [[package]]
-name = "zerocopy"
-version = "0.8.63"
+name = "windows-sys"
+version = "0.101.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5fe1f8f1b06191a00962174c61aa5005e0bb391a6d80d07e24d115c01a92ed8"
+checksum = "eed2df9f5f458664c87437f6758f0d93085b06433bf66b2b84c23c19f3d2012c"
 dependencies = [
- "zerocopy-derive",
+ "windows-link 0.101.0",
 ]
 
 [[package]]
-name = "zerocopy-derive"
-version = "0.8.63"
+name = "winnow"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "863ad3ac83293fb4d740aedbfdc9240dd8d1a50c1099acd76ce80ce7c7230c7f"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 
 [[package]]
 name = "zmij"

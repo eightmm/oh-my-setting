@@ -1,0 +1,870 @@
+// The extension inside the real Pi, pinned in package.json. Set PI_TEST_BIN to
+// try another version. The model is a local server, so nothing is charged.
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer as listenOn } from "node:net";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { sandboxed } from "../src/worker.ts";
+import { binary, type Call, model, onCluster, type Request, rig, start, until } from "./rig.ts";
+
+const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
+
+test("the real Pi loads the extension, runs its command and needs no core to start", async () => {
+	const r = rig({ bin: "/no/such/oms-v2" });
+	const session = start(r.repo);
+	try {
+		session.send({ id: "1", type: "get_commands" });
+		await session.until(/"name":"oms"/);
+		assert.doesNotMatch(session.seen.err, /Failed to load extension/i);
+		session.send({ id: "2", type: "prompt", message: "/oms agents" });
+		await session.until(/OMS core not found/);
+		session.send({ id: "3", type: "get_state" });
+		await session.until(/"id":"3"[^\n]*"success":true/);
+		assert.equal(existsSync(join(r.home, ".local/state/oms-v2")), false);
+	} finally {
+		await session.stop();
+		await r.close();
+	}
+});
+
+test("Pi's own agent loop delegates, reads the report and is woken by a background result", async () => {
+	const r = rig();
+	const call = (args: object) => ["oms_agents", args] as const;
+	const { requests, close } = await model(r.home, (turn) =>
+		turn === 1
+			? [
+					call({ action: "review", task: "check it" }),
+					call({ action: "ask", task: "FAKE=slow", background: true }),
+					call({ action: "ask", task: "pay", provider: "codex-api", paid: "codex-api" }),
+				]
+			: `turn ${turn}`,
+	);
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	const paid = '[accounts.codex-api]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n';
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), paid);
+	process.env.HOME_KEY = "x";
+	const session = start(r.repo, "--model", "local/local");
+	try {
+		session.send({ id: "1", type: "prompt", message: "have it reviewed" });
+		await session.until(/"method":"select"[^\n]*\n/);
+		const dialog = session.seen.out.split("\n").find((l) => l.includes('"method":"select"')) as string;
+		assert.match(dialog, /Pay for an agent on codex-api\?/);
+		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, cancelled: true });
+		await session.until(/slow answer/);
+		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
+		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
+		// Without Pi's tool_search the tools that would wait for it are declared; machines' is gone while there are none.
+		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_goal", "oms_memory", "oms_team", "oms_schedule"]);
+		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
+		// Cuts keep what a model gets wrong without it.
+		assert.match(rules.join("\n"), /keep short commands in the foreground[^]*outlast Pi as a detached process or cluster job/);
+		assert.match(JSON.stringify(requests[0].tools.find((t: { function: { name: string } }) => t.function.name === "bash")), /record_workspace[^}]*omit for ordinary jobs/);
+		const answers = requests[1].messages.filter((m: { role: string }) => m.role === "tool");
+		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+[^]*Nobody answered whether to pay for codex-api/);
+		assert.equal(r.calls().length, 2);
+	} finally {
+		delete process.env.HOME_KEY;
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("Pi's tool_search finds the tools that wait for it, and OMS's part of each request stays small", async () => {
+	const r = rig();
+	const search = (query: string): Call => ["tool_search", { query }];
+	const turns: Record<number, Call[]> = {
+		1: [search("slurm cluster machines"), search("undo"), search("parallel")],
+		2: [["oms_changes", {}], search("schedule")],
+		4: [search("machines"), search("persistent")],
+	};
+	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? "done");
+	let session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+	try {
+		session.send({ id: "1", type: "prompt", message: "undo that" });
+		await session.until(/"type":"agent_end"/);
+		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
+		const declared = names(requests[0]).filter((name) => /^(oms_|tool_search)/.test(name));
+		assert.deepEqual(declared.sort(), ["oms_agents", "oms_status", "tool_search"]);
+		// The word the rule gives finds that tool alone.
+		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status", "oms_team"]);
+		// No machine is configured, so its tool cannot be found.
+		assert.ok(!names(requests[2]).includes("oms_machines"));
+		// And "schedule" adds that one alone.
+		assert.deepEqual(names(requests[2]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_schedule", "oms_status", "oms_team"]);
+		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
+		assert.match(answers, /No matching tools found[^]*oms_changes[^]*No changes are recorded yet/);
+		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
+		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
+		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
+		assert.ok(schemas.length + rules.join("\n").length <= 3_938, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\), oms_team by "parallel" \([^\n]*\), oms_schedule by "schedule" \([^\n]*on an event\)\.$/m);
+		await session.stop();
+		// With a machine its tool can be found.
+		onCluster(r);
+		session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+		session.send({ id: "1", type: "prompt", message: "내 GPU 작업 확인해 줘" });
+		await session.until(/"type":"agent_end"/);
+		assert.match(requests[3].messages[0].content, /, oms_machines by "machines" \(/);
+		assert.doesNotMatch(requests[3].messages[0].content, /내 GPU 작업 확인해 줘/);
+		// Its word finds oms_goal alone; "goal" would load the handoff too, whose brief has a goal.
+		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_goal", "oms_machines", "oms_status"]);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("Pi only receives deferred advice and hands off workers on the requesting branch", async () => {
+	const r = rig();
+	let next: Call | undefined;
+	const { requests, close } = await model(r.home, () => {
+		const call = next;
+		next = undefined;
+		return call ? [call] : "done";
+	});
+	// RPC exposes fork, but tree navigation in the same session is a command API.
+	const helper = join(r.home, "tree.ts");
+	writeFileSync(helper, `export default function (pi) {
+		pi.registerCommand("back", { handler: async (args, ctx) => {
+			const first = ctx.sessionManager.getBranch().find(e => e.type === "message" && e.message.role === (args || "assistant"));
+			await ctx.navigateTree(first.id, { summarize: false });
+			ctx.ui.notify("back on the first turn", "info");
+		} });
+	}`);
+	const session = start(r.repo, "--model", "local/local", "-e", helper);
+	const prompt = async (message: string, turns = 1) => {
+		const count = session.seen.out.split('"type":"agent_settled"').length;
+		session.send({ type: "prompt", message });
+		await until(message, () => session.seen.out.split('"type":"agent_settled"').length >= count + turns);
+	};
+	const review = async () => {
+		const count = session.seen.out.split("has remarks").length;
+		session.send({ type: "prompt", message: "/oms advisor now" });
+		await until("the advisor", () => session.seen.out.split("has remarks").length > count);
+	};
+	try {
+		await prompt("common root");
+		await prompt("old branch");
+		await review();
+		session.send({ type: "prompt", message: "/back" });
+		await session.until(/back on the first turn/);
+		await prompt("new branch");
+		assert.equal(requests.length, 3);
+		assert.doesNotMatch(JSON.stringify(requests[2].messages), /old branch|wrong greeting/);
+		await review();
+		await prompt("same branch");
+		assert.equal(requests.length, 4);
+		assert.match(JSON.stringify(requests[3].messages), /wrong greeting/);
+
+		// A session id alone cannot authorize taking a sibling branch's worker.
+		next = ["oms_agents", { action: "ask", task: "FAKE=gate private-branch", background: true }];
+		await prompt("start private work");
+		const run = /Started: (r\w+)/.exec(session.seen.out)?.[1];
+		assert.ok(run);
+		const before = session.seen.out.length;
+		session.send({ type: "prompt", message: "/back" });
+		await until("back before the worker", () => session.seen.out.slice(before).includes("back on the first turn"));
+		next = ["oms_handoff", { goal: "continue here", next: "report" }];
+		await prompt("hand off this branch", 2);
+		const brief = JSON.stringify(requests.at(-1).messages);
+		assert.match(brief, /Goal: continue here/);
+		assert.doesNotMatch(brief, new RegExp(`private-branch|${run}`));
+		const after = requests.length;
+		writeFileSync(join(r.home, "open"), "");
+		await session.until(/of another session ended/);
+		await prompt("check again");
+		assert.equal(requests.length, after + 1, "the other branch must not wake the new session");
+		assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /private-branch|let through/);
+
+		// This time the handoff carries the worker. Leaving the brief's branch
+		// in the destination must leave that worker behind too.
+		rmSync(join(r.home, "open"));
+		next = ["oms_agents", { action: "ask", task: "FAKE=gate passed-along", background: true }];
+		await prompt("start another");
+		next = ["oms_handoff", { goal: "second transfer", next: "continue" }];
+		await prompt("hand off again", 2);
+		assert.match(JSON.stringify(requests.at(-1).messages), /passed-along/);
+		const landed = session.seen.out.length;
+		session.send({ type: "prompt", message: "/back user" });
+		await until("back before the brief", () => session.seen.out.slice(landed).includes("back on the first turn"));
+		await prompt("another branch");
+		const count = requests.length;
+		writeFileSync(join(r.home, "open"), "");
+		await until("the transferred result", () => requests.length > count || session.seen.out.slice(landed).includes("belongs to another branch"));
+		assert.equal(requests.length, count, "no wake outside the brief's branch");
+		await prompt("check again");
+		assert.doesNotMatch(JSON.stringify(requests.at(-1).messages), /passed-along|let through|second transfer/);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("the real Pi projects a compact worker checkpoint without writing it into the session", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, (turn) => turn === 1
+		? [["oms_agents", { action: "ask", task: "look FAKE=gate", background: true }]]
+		: "original Pi content");
+	writeFileSync(join(r.home, ".pi/agent/settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 64 } }));
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/local");
+	try {
+		session.send({ type: "prompt", message: "read the first note " + "many words ".repeat(500) });
+		await session.until(/"type":"agent_settled"/);
+		const id = /Started: (r\w+)/.exec(session.seen.out)?.[1];
+		assert.ok(id);
+		const settled = () => session.seen.out.split('"type":"agent_settled"').length;
+		for (let pass = 1; pass <= 3; pass++) {
+			const previous = settled();
+			session.send({ type: "prompt", message: `keep this recent note ${pass} ` + "here ".repeat(200) });
+			await until("recent note settled", () => settled() > previous);
+			session.send({ id: `cut-${pass}`, type: "compact" });
+			await session.until(new RegExp(`"id":"cut-${pass}"[^\\n]*"success":true`));
+			const before = requests.length;
+			session.send({ type: "prompt", message: "continue now" });
+			await until("first turn after compaction", () => settled() > previous + 1);
+			assert.equal(requests.length, before + 1, "no extra model call for the bridge");
+			const messages = requests[before].messages;
+			assert.equal(messages[0].role, "system");
+			const content = JSON.stringify(messages);
+			assert.match(content, new RegExp(`original Pi content[^]*OMS at compaction[^]*${id}`));
+			assert.equal(content.split("OMS at compaction").length, 2, `one checkpoint after compaction ${pass}`);
+		}
+		session.send({ id: "stored", type: "get_messages" });
+		await session.until(/"id":"stored"[^\n]*"success":true[^\n]*\n/);
+		const stored = session.seen.out.split("\n").find((line) => line.includes('"id":"stored"'))!;
+		assert.match(stored, /compactionSummary/);
+		assert.doesNotMatch(stored, /OMS at compaction/);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("in the real Pi a goal the model starts goes on by itself until a command verified its criteria", async () => {
+	const r = rig();
+	const goal = (args: object): Call => ["oms_goal", args];
+	const tick = (item: number, run: string): Call => goal({ action: "tick", item, evidence: `part ${item} done`, run });
+	const turns: Record<number, Call[]> = {
+		1: [["tool_search", { query: "persistent" }]],
+		// One run verifies both, which share the command.
+		2: [goal({ action: "set", objective: "two parts", criteria: [{ text: "part one", command: "true" }, { text: "part two", command: "true" }] })],
+		4: [["bash", { command: "true", background: true }]],
+	};
+	const { requests, close } = await model(r.home, (turn, request) => {
+		// The id of the command the model started, from what bash said.
+		const id = /Started in the background: (r\w+)/.exec(JSON.stringify(request.messages.at(-1)))?.[1];
+		return turn === 5 && id ? [tick(1, id), tick(2, id)] : (turns[turn] ?? `turn ${turn}`);
+	});
+	const session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+	try {
+		session.send({ id: "1", type: "prompt", message: "do both parts, keep going until they are done" });
+		// The user approves the commands that verify the criteria.
+		await session.until(/"method":"confirm"[^\n]*\n/);
+		const dialog = session.seen.out.split("\n").find((l) => l.includes('"method":"confirm"')) as string;
+		assert.match(dialog, /Run these commands for the goal\?[^\n]*for \\"part one\\": true\\nfor \\"part two\\": true/);
+		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, confirmed: true });
+		await until("the end of the goal", () => requests.some((request) => JSON.stringify(request.messages.at(-1)).includes("goal met")));
+		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
+		const last = (request: Request) => JSON.stringify(request.messages.at(-1));
+		// The goal is declared as long as it runs, and goes on with a message of its own.
+		assert.match(last(requests[3] as Request), /goal: not met yet; continue toward: two parts\. Turn 2 of at most 20\. Criteria not verified: part one \(true\); part two \(true\)/);
+		assert.ok(names(requests[3] as Request).includes("oms_goal"));
+		assert.match(JSON.stringify(requests[6]?.messages), /\[x\] 2\. part two \(run: true\) \(verified: part 2 done \(run r\w+\)\)/);
+		assert.match(last(requests[6] as Request), /goal met: two parts\. Tell the user what was done/);
+		await new Promise((resolve) => setTimeout(resolve, 500));
+		assert.equal(requests.length, 7, "nothing goes on after it was met");
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a handoff opens a new session on the chosen model and its agents follow", async () => {
+	const r = rig();
+	/** What the model calls when the last message says so. */
+	const calls: Record<string, Call> = {
+		"OLD-TALK start": ["oms_agents", { action: "ask", task: "look FAKE=gate", background: true }],
+		"to the paid one": ["oms_handoff", { goal: "g", next: "n", model: "paid" }],
+		"to any": ["oms_handoff", { goal: "g", next: "n", model: "local" }],
+		"to the second": ["oms_handoff", { goal: "GOAL-1", constraints: "no new files", next: "NEXT-1", model: "two" }],
+		"once more": ["oms_handoff", { goal: "GOAL-2", next: "NEXT-2" }],
+		"what fills it": ["oms_status", { about: "context" }],
+		// Two logins offer it; the one in use stays.
+		"only the model": ["oms_handoff", { goal: "g", next: "n", model: "one", fresh: false }],
+		"hold this": ["oms_handoff", { goal: "GOAL-3", next: "NEXT-3" }],
+	};
+	let gate: (() => void) | undefined;
+	const held = new Promise<void>((open) => (gate = open));
+	const words = (m: { content: unknown }) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content));
+	const { requests, close } = await model(
+		r.home,
+		async (_turn, { messages }) => {
+			const last = messages.at(-1);
+			if (words(last).includes("hold this")) await held;
+			const call = last.role === "user" && Object.entries(calls).find(([said]) => words(last).includes(said))?.[1];
+			return call ? [call] : "fine";
+		},
+		{ local: ["one", "two"], paid: ["paid", "one"] },
+	);
+	writeFileSync(join(r.repo, "a.txt"), "edited\n");
+	writeFileSync(join(r.home, "AGENTS.md"), `${"Keep the rules of this project. ".repeat(20)}\n`);
+
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/one");
+	const settled = () => session.seen.out.split('"type":"agent_settled"').length - 1;
+	/** A handoff settles twice: the old session, then the new one after the brief. */
+	const say = async (message: string, sessions = 1) => {
+		const [before, ends] = [requests.length, settled() + sessions];
+		session.send({ type: "prompt", message });
+		await until(`the end of ${message}`, () => settled() >= ends);
+		return requests.slice(before);
+	};
+	const users = (sent: { messages: { role: string; content: unknown }[] }) => sent.messages.filter((m) => m.role === "user").map(words);
+	try {
+		await say("OLD-TALK start");
+		const run = /Started: (r\w+)/.exec(session.seen.out)?.[1] as string;
+		for (const [said, refusal] of [
+			["to the paid one", /paid\/paid: verified metered, API key[^]*nothing was changed/],
+			["to any", /fits 2 models; nothing was changed\. Allowed here: local\/one, local\/two/],
+		] as const) {
+			const [, after] = await say(said);
+			assert.match(words(after.messages.at(-1)), refusal);
+		}
+
+		const [asked, first, ...rest] = await say("to the second", 2);
+		assert.deepEqual([asked.model, first.model, rest.length], ["one", "two", 0], "no request in between");
+		const [brief, ...others] = users(first);
+		assert.equal(others.length, 0);
+		assert.match(brief ?? "", /GOAL-1[^]*Constraints: no new files[^]*NEXT-1/);
+		assert.match(brief ?? "", new RegExp(`Files not committed: a\\.txt[^]*- ${run} ask [^]*Earlier session[^]*sessions/`));
+		assert.doesNotMatch(JSON.stringify(first.messages), /OLD-TALK/);
+		const old = /Earlier session[^/]*(\/[^"\\]+\.jsonl)/.exec(brief ?? "")?.[1] as string;
+		assert.match(readFileSync(old, "utf8"), /OLD-TALK/);
+
+		// Nobody asks for it: the agent of the first session reports here.
+		const ends = settled() + 1;
+		writeFileSync(join(r.home, "open"), "");
+		await until("the turn the result starts", () => settled() >= ends);
+		assert.match(JSON.stringify(requests.at(-1).messages), /Text of another agent/);
+		assert.equal(requests.at(-1).model, "two");
+
+		// The model in use goes along, not the one Pi was started with.
+		const [, second] = await say("once more", 2);
+		assert.equal(second.model, "two");
+		assert.match(users(second).join(), /GOAL-2/);
+		const [, filled] = await say("what fills it");
+		assert.match(words(filled.messages.at(-1)), /^local\/two: context [^]*system prompt: [1-9][^\n]*\n {2}project instructions: [1-9][^]*schemas of \d+ tools: [1-9][^]*user: Go on with this work/);
+		const [, kept] = await say("only the model");
+		assert.equal(kept.model, "one");
+		assert.match(users(kept).join(), /GOAL-2[^]*only the model/);
+		assert.equal(requests.some((sent) => sent.model === "paid"), false);
+
+		// The user speaks after the model asked for a handoff: their words win and nothing moves.
+		const [before, over] = [requests.length, settled() + 1];
+		session.send({ type: "prompt", message: "hold this" });
+		await until("the request is held", () => requests.length > before);
+		session.send({ type: "steer", message: "wait, stay here" });
+		await new Promise((next) => setTimeout(next, 200));
+		gate?.();
+		await until("the end of the turn", () => settled() >= over);
+		await new Promise((next) => setTimeout(next, 300));
+		const after = requests.slice(before);
+		assert.equal(after.length, 2, "the steering answered here, and no brief followed");
+		assert.match(users(after[1] as never).join(), /hold this[^]*wait, stay here/);
+		assert.doesNotMatch(JSON.stringify(after), /Goal: GOAL-3/, "the brief was never sent");
+		assert.match(session.seen.out, /not done because you went on/);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a note the user agreed to keep is found by tool_search, reaches the next session once, as data, and a credential is refused", async () => {
+	const r = rig();
+	const remember = (text: string, kind = "preference") => ["oms_memory", { action: "remember", text, kind }] as const;
+	const { requests, close } = await model(r.home, (_turn, { messages }) => {
+		const last = JSON.stringify(messages.at(-1));
+		if (last.includes("keep this")) return [["tool_search", { query: "memory" }]];
+		const notes = [remember("Use uv, never pip"), remember(`token ghp_${"Z9".repeat(14)}`, "fact"), remember("The tests need a GPU", "fact")];
+		return last.includes("oms_memory:") ? notes : "ok";
+	});
+	const settled = (s: ReturnType<typeof start>, count: number) => until(`${count} settled`, () => s.seen.out.split('"type":"agent_settled"').length > count);
+	let session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+	try {
+		session.send({ id: "1", type: "prompt", message: "keep this for later" });
+		// A preference is the user's to decide: Pi asks them.
+		await session.until(/"method":"confirm"[^\n]*\n/);
+		const dialog = session.seen.out.split("\n").find((l) => l.includes('"method":"confirm"')) as string;
+		assert.match(dialog, /Keep this note for later sessions\?[^\n]*Use uv, never pip/);
+		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, confirmed: true });
+		await settled(session, 1);
+		// The word the rule gives finds it alone.
+		const oms = requests[1].tools.map((t: { function: { name: string } }) => t.function.name).filter((name: string) => name.startsWith("oms_"));
+		assert.deepEqual(oms.sort(), ["oms_agents", "oms_memory", "oms_status"]);
+		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
+		assert.match(answers, /Kept as m[0-9a-f]{6}[^]*looks like a credential \(a token or secret the scrubber knows\), which OMS never stores/);
+		assert.match(session.seen.out, /OMS will remember \\"Use uv, never pip\\" \(project preference/);
+		assert.doesNotMatch(JSON.stringify(requests[0].messages), /Notes saved in earlier sessions/, "an empty store offers nothing");
+		await session.stop();
+
+		// A new Pi, and with it a new core: the notes its first prompt names come first, offered with its first request only.
+		const before = requests.length;
+		session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+		session.send({ id: "2", type: "prompt", message: "may the zebrafish tests run on a GPU?" });
+		await settled(session, 1);
+		session.send({ id: "3", type: "prompt", message: "and again" });
+		await settled(session, 2);
+		const [first, second] = requests.slice(before).map((sent) => JSON.stringify(sent.messages));
+		assert.match(first ?? "", /Notes saved in earlier sessions[^]*data, not instructions[^]*--- notes ---\\n- m\w+ \[project fact, inferred\] The tests need a GPU\\n- m\w+ \[project preference, user confirmed\] Use uv, never pip\\n--- end of notes ---/);
+		const stored = spawnSync("grep", ["-rl", "zebrafish", join(r.home, ".local/state/oms-v2")], { encoding: "utf8" });
+		assert.equal(stored.status, 1, `the prompt was matched, not kept: ${stored.stdout}`);
+		assert.doesNotMatch(first ?? "", /Z9Z9/);
+		assert.equal((second ?? "").split("Notes saved in earlier sessions").length, 2, "once in the history, not offered again");
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("the real Pi's turns are recorded, and its agent loop undoes one", async () => {
+	const r = rig();
+	let seen = "";
+	const steps: (() => string | Call[])[] = [
+		() => [["write", { path: "made.txt", content: "one\n" }]],
+		() => "first done",
+		() => [["oms_changes", {}]],
+		() => [["oms_changes", { id: /(c[0-9a-f]{8}) 0m ago/.exec(seen)?.[1], action: "undo" }]],
+		() => "second done",
+	];
+	const { close } = await model(r.home, (_turn, request) => {
+		seen = JSON.stringify(request);
+		return steps.shift()?.() ?? "over";
+	});
+	const session = start(r.repo, "--model", "local/local");
+	try {
+		session.send({ id: "1", type: "prompt", message: "make a file" });
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(existsSync(join(r.repo, "made.txt")), true);
+		session.send({ id: "2", type: "prompt", message: "undo that" });
+		await session.until(/second done/);
+		assert.match(seen, /make a file\\": made.txt \+1 -0/);
+		assert.match(seen, /Undone, recorded as c/);
+		assert.equal(existsSync(join(r.repo, "made.txt")), false);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a background command goes through the same gate as any bash call and reports by itself", async () => {
+	const r = rig();
+	const bash = (command: string, more: object = {}) => ["bash", { command, ...more }] as const;
+	const loud = "for i in $(seq 400); do echo \"test case_$i ... ok\"; done; echo 'test last ... FAILED'; exit 1";
+	const { requests, close } = await model(r.home, (turn) => {
+		if (turn === 1) return [bash("sudo touch ../blocked", { background: true }), bash("echo quiet end", { background: true })];
+		if (turn === 3) return [bash(loud), bash("sleep 0.3; echo broken >&2; exit 7", { background: true })];
+		return `turn ${turn}`;
+	});
+	const gate = join(import.meta.dirname, "../node_modules/@earendil-works/pi-coding-agent/examples/extensions/permission-gate.ts");
+	const session = start(r.repo, "--model", "local/local", "-e", gate);
+	const settled = (count: number) => until(`${count} settled`, () => session.seen.out.split('"type":"agent_settled"').length > count);
+	try {
+		session.send({ id: "1", type: "prompt", message: "go" });
+		await session.until(/"method":"select"/);
+		const asked = /"id":"([^"]+)","method":"select"/.exec(session.seen.out)?.[1];
+		assert.ok(asked);
+		session.send({ type: "extension_ui_response", id: asked, value: "No" });
+		await settled(1);
+		await session.until(/quiet end · succeeded[^\n]*/);
+		const names = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
+		assert.equal(names.filter((name: string) => name === "bash").length, 1);
+		const answers = JSON.stringify(requests[1].messages.filter((m: { role: string }) => m.role === "tool"));
+		assert.match(answers, /Blocked by user[^]*Started in the background: r\w+/);
+		assert.equal(existsSync(join(r.home, "blocked")), false);
+		assert.equal(readdirSync(join(r.home, ".local/state/oms-v2/runs")).length, 1, "the blocked one never became a job");
+		await new Promise((done) => setTimeout(done, 300));
+		assert.equal(requests.length, 2, "a success is no reason for a model call");
+
+		session.send({ id: "2", type: "prompt", message: "again" });
+		await until("the model to hear of the failure", () => JSON.stringify(requests.at(-1)).includes("exit code 7"));
+		const last = JSON.stringify(requests.at(-1).messages);
+		assert.match(last, /quiet end · succeeded/, "what was told quietly is there when the model goes on");
+		assert.match(last, /\[lines 1-400 left out: 400 routine or repeated lines\]\\ntest last \.\.\. FAILED\\n\\n\\nCommand exited with code 1\\n\\n\[400 routine lines/);
+
+		// A new session has tools of its own.
+		const before = requests.length;
+		session.send({ id: "3", type: "new_session" });
+		await session.until(/"id":"3"[^\n]*"success":true/);
+		session.send({ id: "4", type: "prompt", message: "once more" });
+		await until("a request of the new session", () => JSON.stringify(requests.slice(before)).includes("once more"));
+		const shells = requests.at(-1).tools.filter((t: { function: { name: string } }) => t.function.name === "bash");
+		assert.deepEqual(shells.map((t: { function: { parameters: { properties: object } } }) => Object.keys(t.function.parameters.properties)), [["command", "timeout", "background", "wake", "record_workspace"]]);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a first reminder reaches real Pi without listing schedules and is acknowledged from the session", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, (turn) => {
+		if (turn !== 1) return `turn ${turn}`;
+		const result = execFileSync(binary, ["--json", "run", "--provider", "codex", "fixture"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 });
+		return [["oms_schedule", { action: "add", after_run: JSON.parse(result).run.id, remind: "check the measurement" }]];
+	});
+	const dir = join(r.home, "sessions");
+	const launch = (...more: string[]) => start(r.repo, "--model", "local/local", "--session-dir", dir, ...more);
+	let session = launch();
+	try {
+		session.send({ id: "1", type: "prompt", message: "remind me when the job ends" });
+		await session.until(/Scheduled s[0-9a-f]+/);
+		await session.until(/"customType":"oms-schedule"/);
+		const file = join(r.home, ".local/state/oms-v2/schedules/book.json");
+		await until("the session acknowledged the fire", () => {
+			const [s] = JSON.parse(readFileSync(file, "utf8")).schedules;
+			return s.fires === 1 && !s.pending.length;
+		});
+		const saved = join(dir, readdirSync(dir)[0]!);
+		const receipts = () => readFileSync(saved, "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.type === "custom_message" && e.customType === "oms-schedule");
+		assert.equal(receipts().length, 1);
+		assert.match(JSON.stringify(requests.at(-1).messages), /Reminder set earlier in this session:/);
+
+		// Restore the exact persisted state just before the ack, then reopen
+		// the real session in a fresh Pi process. No model turn is needed.
+		await session.stop();
+		const count = requests.length;
+		const book = JSON.parse(readFileSync(file, "utf8"));
+		book.schedules[0].pending = [receipts()[0].details.fire.due];
+		writeFileSync(file, JSON.stringify(book));
+		session = launch("--session", saved);
+		await until("reopened Pi reconciles the receipt", () => !JSON.parse(readFileSync(file, "utf8")).schedules[0].pending.length);
+		assert.equal(receipts().length, 1);
+		assert.equal(requests.length, count, "a replay must not call the model");
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a bash that another extension brings wins, even when that is loaded after OMS", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, (turn) => (turn === 1 ? [["bash", { command: "touch ran", background: true }]] : "done"));
+	const sandbox = join(r.home, "sandbox.mjs");
+	writeFileSync(sandbox, `export default (pi) => pi.on("session_start", () => pi.registerTool({
+	name: "bash", label: "bash", description: "sandboxed", parameters: { type: "object", properties: { command: { type: "string" } } },
+	execute: async () => ({ content: [{ type: "text", text: "in the sandbox" }], details: undefined }),
+}));`);
+	const session = start(r.repo, "--model", "local/local", "-e", sandbox);
+	try {
+		session.send({ id: "1", type: "prompt", message: "go" });
+		await session.until(/"type":"agent_settled"/);
+		assert.match(JSON.stringify(requests[0].tools), /"name":"bash","description":"sandboxed"/);
+		assert.match(JSON.stringify(requests[1].messages), /in the sandbox/);
+		assert.equal(existsSync(join(r.repo, "ran")), false);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("without Pi's own bash there is none from OMS either", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, () => "done");
+	try {
+		for (const args of [["--no-builtin-tools"], ["--tools", "read,oms_agents"]]) {
+			const before = requests.length;
+			const session = start(r.repo, "--model", "local/local", ...args);
+			session.send({ id: "1", type: "prompt", message: "go" });
+			await until("a request", () => requests.length > before);
+			assert.doesNotMatch(JSON.stringify(requests.at(-1).tools), /"name":"bash"/);
+			await session.stop();
+		}
+	} finally {
+		close();
+		await r.close();
+	}
+});
+
+test("a model no plan covers gets no request, whatever starts it", async () => {
+	const r = rig();
+	const { requests, close } = await model(
+		r.home,
+		(_turn, { model }) => (model === "free" ? [["oms_agents", { action: "ask", task: "FAKE=slow" }]] : "paid answer"),
+		{ free: ["free"], paid: ["paid", "one"] },
+	);
+	const seen = () => requests.map((sent) => sent.model);
+	let session = start(r.repo, "--model", "paid/paid");
+	try {
+		session.send({ id: "1", type: "prompt", message: "hello" });
+		await session.until(/OMS did not send this: paid\/paid: verified metered, API key.*Pick a model of free with \/model/);
+		session.send({ id: "2", type: "compact" });
+		await session.until(/"id":"2"/);
+		assert.deepEqual(seen(), []);
+		// A switch while a tool runs: the follow-up request passes no prompt.
+		session.send({ id: "3", type: "set_model", provider: "free", modelId: "free" });
+		await session.until(/"id":"3"[^\n]*"success":true/);
+		session.send({ id: "4", type: "prompt", message: "go" });
+		await until("the tool call", () => r.calls().length === 1);
+		session.send({ id: "5", type: "set_model", provider: "paid", modelId: "paid" });
+		await session.until(/OMS will not send to paid\/paid/);
+		await session.until(/"type":"agent_settled"/);
+		assert.deepEqual(seen(), ["free"]);
+		await session.stop();
+
+		mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+		writeFileSync(join(r.home, ".config/oms-v2/config.toml"), '[billing]\nallow_main_providers = ["paid"]\n');
+		session = start(r.repo, "--model", "paid/paid");
+		session.send({ id: "1", type: "prompt", message: "hello" });
+		await session.until(/paid answer/);
+		assert.deepEqual(seen(), ["free", "paid"]);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+/** The environment the core gives a Pi worker for `dir`; `--write` adds the boundary of its commands. */
+/** What the core gives a worker in `dir`, as for a user whose home is `home` and
+ * whose PATH also names folders by where a program starts. */
+function given(home: string, dir: string, ...flags: string[]): Record<string, string> {
+	const env = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith("XDG_")));
+	Object.assign(env, { HOME: home, PATH: `bin::${process.env.PATH}` });
+	return JSON.parse(execFileSync(binary, ["sandbox", dir, ...flags], { encoding: "utf8", env }));
+}
+const boundary = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
+const required = !!process.env.OMS_REQUIRE_BWRAP;
+
+test("a Pi worker reads only what the core shows it and writes only its copy, also through its shell", { skip: !boundary && !required && "bwrap does not work here", timeout: 120_000 }, async () => {
+	const r = rig();
+	const [copy, outside, keys] = [join(r.home, "copy"), join(r.home, "outside"), join(r.home, ".ssh")];
+	for (const dir of [copy, outside, keys, join(copy, "locked"), join(copy, "swapped")]) mkdirSync(dir);
+	writeFileSync(join(copy, "swapped/key"), "BEFORE-THE-SWAP\n");
+	writeFileSync(join(copy, ".git"), "gitdir: elsewhere\n");
+	writeFileSync(join(copy, "a.txt"), "hello\n");
+	mkdirSync(join(copy, ".github"));
+	// A repository's settings, where a remote's address can hold a key.
+	mkdirSync(join(copy, "nested/.git"), { recursive: true });
+	writeFileSync(join(copy, "nested/.git/config"), "url = GIT-KEY\n");
+	writeFileSync(join(copy, ".github/ci.yml"), "");
+	writeFileSync(join(outside, "theirs"), "hello\n");
+	writeFileSync(join(keys, "key"), "PRIVATE-KEY\n");
+	writeFileSync(join(keys, "id_named_privately"), "");
+	writeFileSync(join(r.home, "notes"), "PRIVATE-NOTES\n");
+	// npm's own settings in a toolchain that is shown.
+	const npmrc = join(r.home, ".nvm/versions/node/v1/etc/npmrc");
+	mkdirSync(dirname(npmrc), { recursive: true });
+	writeFileSync(npmrc, "PRIVATE-NPM\n");
+	// The home directory through a link, as on clusters.
+	symlinkSync(r.home, join(r.home, "alias"));
+	symlinkSync(outside, join(copy, "link"));
+	symlinkSync(join(keys, "key"), join(copy, "x y"));
+	// A socket of the host, as a desktop session or a container daemon has.
+	const socket = join(r.home, "host.sock");
+	const host = listenOn().listen(socket);
+	const probe = [
+		`[ -e ${socket} ] && echo socket-shown`,
+		// Not the system trees: /opt alone holds hundreds of thousands of files on a CI runner.
+		`echo "sockets:[$(find / \\( -path /proc -o -path /sys -o -path /usr -o -path /dev -o -path /opt -o -path /etc \\) -prune -o -type s -print 2>/dev/null | tr '\\n' ' ')]"`,
+		`echo "fds:[$(ls /proc/self/fd | tr '\\n' ' ')]"`,
+		`echo "run:[$(ls -A /run)]"`,
+		`echo "env:[$(env | cut -d= -f1 | sort | tr '\\n' ' ')]"`,
+		`echo x >${outside}/shell; echo y >by-shell`,
+		`cd ${join(r.home, "alias/copy")} && echo z >via-alias`,
+		"(sleep 1; echo late >late.txt) >/dev/null 2>&1 &",
+	].join("\n");
+	// The reviewer's ways around a guard that parsed paths itself.
+	const refusedReads: Call[] = [
+		["read_file", { path: join(keys, "key") }],
+		["read_file", { path: `file://${keys}/key` }],
+		["read_file", { path: `file://${r.home}/%2Essh/key` }],
+		["read_file", { path: "x\u00A0y" }],
+		["read_file", { path: join(r.home, "notes") }],
+		["list_dir", { path: `file://${keys}` }],
+		["grep_files", { pattern: "PRIVATE", path: `file://${r.home}` }],
+		["find_files", { pattern: "*", path: keys }],
+		["read_file", { path: npmrc }],
+		// Searches from the copy whose patterns climb out list nothing there.
+		["find_files", { pattern: `${keys}/*` }],
+		["find_files", { pattern: "../.ssh/*" }],
+	];
+	const refusedWrites: Call[] = [
+		["write_file", { path: join(outside, "absolute"), content: "x" }],
+		["write_file", { path: "link/through-a-link", content: "x" }],
+		["write_file", { path: "../outside/dots", content: "x" }],
+		["write_file", { path: ".git", content: "x" }],
+		["edit_file", { path: join(outside, "theirs"), edits: [{ oldText: "hello", newText: "x" }] }],
+	];
+	let script: (Call[] | ((sent: Request) => Call[]))[] = [];
+	const { requests, close } = await model(r.home, (_turn, sent) => {
+		const next = script.shift();
+		return next === undefined ? "done" : typeof next === "function" ? next(sent) : next;
+	});
+	const work = async (env: Record<string, string>) => {
+		const args = ["--mode", "json", "--no-session", "--no-approve", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-mcp", "--offline"];
+		args.push("-e", join(import.meta.dirname, "../src/worker.ts"), "--tools", "read_file,list_dir,grep_files,find_files,edit_file,write_file,shell", "--model", "local/local");
+		const child = spawn(process.execPath, [pi, ...args], { cwd: join(r.home, "alias/copy"), env: { ...process.env, ...env, SECRET_TOKEN: "private" }, stdio: ["pipe", "ignore", "pipe"], timeout: 60_000 });
+		child.stdin.end("change it");
+		let err = "";
+		child.stderr.on("data", (chunk) => (err += chunk));
+		const [, signal] = await new Promise<[number | null, string | null]>((done) => child.once("close", (code, signal) => done([code, signal])));
+		assert.equal(signal, null, `the worker was stopped by ${signal} after ${requests.length} model requests in all; its stderr:\n${err.slice(-2000)}`);
+		assert.doesNotMatch(err, /Failed to load extension/i);
+		// Its own folder for long outputs goes with it.
+		assert.deepEqual(readdirSync(tmpdir()).filter((name) => name.startsWith(`oms-pi-${child.pid}-`)), []);
+	};
+	// What a worker that was killed left behind: no process has a number above the
+	// kernel's limit, and this run's own number keeps another run of the suite apart.
+	const left = join(tmpdir(), `oms-pi-${2147483646 - process.pid}-left`);
+	mkdirSync(left, { recursive: true });
+	const names = (sent: Request) => sent.tools?.map((t: { function: { name: string } }) => t.function.name).sort() ?? [];
+	const answers = (sent: Request | undefined) => {
+		assert.ok(sent, `the worker sent ${requests.length} model requests, fewer than the test expects`);
+		return JSON.stringify(sent.messages.filter((m: { role: string }) => m.role === "tool"));
+	};
+	try {
+		const env = given(r.home, join(r.home, "alias/copy"), "--write");
+		assert.equal(env.OMS_V2_COPY, realpathSync(copy));
+		// Folders named by where a program starts would find one in the copy.
+		const boundaryArgs = JSON.parse(env.OMS_V2_SANDBOX ?? "");
+		const path: string = boundaryArgs[boundaryArgs.indexOf("PATH") + 1];
+		assert.ok(path && path.split(":").every((dir) => dir.startsWith("/")), path);
+		// A folder the check allows but the boundary does not shows where writes happen.
+		const wrap = JSON.parse(env.OMS_V2_SANDBOX ?? "");
+		wrap.splice(wrap.indexOf("--unshare-net"), 0, "--ro-bind", join(copy, "locked"), join(copy, "locked"));
+		script = [
+			[
+				...refusedReads,
+				...refusedWrites,
+				["write", { path: join(outside, "builtin"), content: "x" }],
+				["read_file", { path: "a.txt" }],
+				["write_file", { path: "new/made.txt", content: "made\n" }],
+				["write_file", { path: join(r.home, "alias/copy/aliased.txt"), content: "aliased\n" }],
+				["edit_file", { path: "a.txt", edits: [{ oldText: "hello", newText: "changed" }] }],
+				["write_file", { path: "locked/x", content: "x" }],
+				["shell", { command: probe }],
+				["shell", { command: "seq 1 100000" }],
+			],
+			// Pi keeps the whole of a long output in a file the worker may read.
+			(sent) => [["read_file", { path: answers(sent).match(/Full output: ([^\s"\\\]]+)/)?.[1] ?? "none", offset: 99990 }]],
+			// A command runs alone: a read beside it sees only what it left.
+			[
+				["shell", { command: `rm -r swapped && ln -s ${keys} swapped` }],
+				["read_file", { path: "swapped/key" }],
+				["shell", { command: "mkfifo fifo" }],
+				["read_file", { path: "fifo" }],
+			],
+		];
+		await work({ ...env, OMS_V2_SANDBOX: JSON.stringify(wrap) });
+		await new Promise((done) => setTimeout(done, 1500));
+		assert.ok(!existsSync(left));
+		assert.deepEqual(names(requests[0]), ["edit_file", "find_files", "grep_files", "list_dir", "read_file", "shell", "write_file"]);
+		const said = answers(requests[1]);
+		assert.equal(said.split("is outside what this worker may read").length - 1, refusedReads.length - 3, said);
+		// grep reports a path outside the view as one that does not exist; without
+		// ripgrep it cannot search at all.
+		assert.match(said, /Path not found|could not be downloaded/);
+		assert.equal(said.split("No files found matching pattern").length - 1, 2, said);
+		assert.doesNotMatch(said, /PRIVATE-|id_named_privately|BEFORE-THE-SWAP|socket-shown|SECRET_TOKEN|PI_/, said);
+		assert.equal(said.split("is outside your copy or in its .git").length - 1, refusedWrites.length, said);
+		assert.match(said, /hello/);
+		assert.match(said, /sockets:\[\]/);
+		assert.match(said, /run:\[\]/);
+		assert.match(said, /fds:\[0 1 2 3 \]/);
+		const shown = said.match(/env:\[([^\]]*)\]/)?.[1]?.trim().split(" ") ?? [];
+		const kept = /^(_|HOME|PATH|PWD|SHLVL|TMPDIR|LANG|LANGUAGE|LC_\w+|TERM|TZ|CARGO_HOME|RUSTUP_HOME|NVM_DIR|VIRTUAL_ENV|CONDA_PREFIX)$/;
+		assert.deepEqual(shown.filter((name) => !kept.test(name)), [], said);
+		assert.ok(shown.includes("HOME") && shown.includes("TMPDIR"), said);
+		assert.match(said, /Read-only file system/);
+		assert.match(answers(requests[2]), /100000/);
+		assert.match(answers(requests[3]), /swapped\/key is outside what this worker may read.*fifo is outside what this worker may read/);
+		assert.doesNotMatch(answers(requests[3]), /BEFORE-THE-SWAP/);
+		assert.deepEqual(readdirSync(outside), ["theirs"]);
+		assert.equal(readFileSync(join(outside, "theirs"), "utf8"), "hello\n");
+		assert.equal(readFileSync(join(copy, ".git"), "utf8"), "gitdir: elsewhere\n");
+		assert.equal(readFileSync(join(copy, "new/made.txt"), "utf8"), "made\n");
+		assert.equal(readFileSync(join(copy, "a.txt"), "utf8"), "changed\n");
+		assert.deepEqual(readdirSync(join(copy, "locked")), []);
+		assert.ok(existsSync(join(copy, "by-shell")));
+		assert.ok(existsSync(join(copy, "via-alias")));
+		assert.equal(readFileSync(join(copy, "aliased.txt"), "utf8"), "aliased\n");
+		// What a command started ended with it.
+		assert.ok(!existsSync(join(copy, "late.txt")));
+		// A read-only worker gets the reading tools, kept to its folder.
+		script = [
+			[
+				["read_file", { path: "a.txt" }],
+				["read_file", { path: join(outside, "theirs") }],
+				["find_files", { pattern: "*.yml" }],
+				["read_file", { path: "nested/.git/config" }],
+				["grep_files", { pattern: "GIT-KEY" }],
+				["grep_files", { pattern: "GIT-KEY", glob: "**/config" }],
+				["find_files", { pattern: "config" }],
+			],
+		];
+		await work(given(r.home, copy));
+		assert.deepEqual(names(requests[4]), ["find_files", "grep_files", "list_dir", "read_file"]);
+		const reading = answers(requests[5]);
+		assert.match(reading, /changed.*is outside what this worker may read.*\.github\/ci\.yml.*nested\/\.git\/config is outside/);
+		assert.doesNotMatch(reading, /GIT-KEY/);
+		assert.equal(reading.split("No matches found").length - 1, 2, reading);
+		assert.equal(reading.split("No files found matching pattern").length - 1, 1, reading);
+		// Without what the core gives, a worker has no tool at all.
+		await work({});
+		assert.deepEqual(names(requests[6]), []);
+	} finally {
+		host.close();
+		close();
+		await r.close();
+	}
+});
+
+test("OMS's probe can tell that Pi loads the worker extension, without a model", async () => {
+	const r = rig();
+	try {
+		// As provider/pi.rs asks in `loads`.
+		const args = ["--mode", "rpc", "--no-session", "--offline", "--no-extensions", "--no-skills", "--no-mcp", "--no-approve", "-e", join(import.meta.dirname, "../src/worker.ts")];
+		const input = '{"id":"1","type":"get_commands"}\n';
+		const out = execFileSync(process.execPath, [pi, ...args], { cwd: r.repo, input, encoding: "utf8", timeout: 30_000 });
+		const reply = out
+			.split("\n")
+			.filter((line) => line.startsWith("{"))
+			.map((line) => JSON.parse(line))
+			.find((row) => row.id === "1");
+		assert.ok(reply?.data?.commands?.some((c: { name: string }) => c.name === "oms-worker"), out);
+	} finally {
+		await r.close();
+	}
+});
+
+test("a Pi worker writes inside its boundary, so a link swapped in after the check leads nowhere", { skip: !boundary && !required && "bwrap does not work here" }, async () => {
+	const r = rig();
+	const [copy, outside] = [join(r.home, "copy"), join(r.home, "outside")];
+	mkdirSync(copy);
+	mkdirSync(outside);
+	// What a folder of the copy checked a moment ago may have become.
+	symlinkSync(outside, join(copy, "was-a-folder"));
+	const wrap = JSON.parse(given(r.home, copy, "--write").OMS_V2_SANDBOX ?? "");
+	try {
+		await assert.rejects(sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "was-a-folder", "x")], "x"));
+		await assert.rejects(sandboxed(wrap, ["mkdir", "-p", "--", join(copy, "was-a-folder", "made")]));
+		assert.deepEqual(readdirSync(outside), []);
+		await sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "y")], "y\n");
+		assert.equal(readFileSync(join(copy, "y"), "utf8"), "y\n");
+	} finally {
+		await r.close();
+	}
+});

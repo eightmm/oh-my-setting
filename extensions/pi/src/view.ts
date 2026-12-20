@@ -1,0 +1,668 @@
+// What the HUD shows, as lines of text. Nothing here reads or starts anything:
+// the same state gives the lines above the editor and the side pane.
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { clean, clock, flat, left, refusal, seconds, until, who } from "./format.ts";
+import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
+
+export type Paint = Pick<Theme, "fg" | "bold">;
+type Window = NonNullable<Provider["quota"]>["windows"][number];
+
+export interface View {
+	cwd: string;
+	/** null when Git gave no answer. */
+	git?: GitState | null;
+	hosted?: Hosted | null;
+	/** Who pays for Pi's own model, only when that is news: not a known plan or a local model. */
+	billing?: { text: string; ok: boolean };
+	/** When the main agent last ended a turn, in seconds since the epoch. */
+	settled?: number;
+	/** The user's request; the HUD shows its first line. */
+	objective?: string;
+	/** The goal of the session (`oms_goal`), in a few words; it takes the request's place. */
+	goal?: string;
+	/** What the main agent does now (a tool and its first argument), and since when. */
+	doing?: { text: string; at: number };
+	/** Accounts the user agreed to pay every run on, with how long. */
+	paid?: string[];
+	providers?: Provider[];
+	/** Accounts the user switched to. */
+	using: string[];
+	runs: Run[];
+	/** What runs, or has just ended, on other computers, and those computers. */
+	elsewhere?: { work: Work[]; machines: Machine[] };
+	/** Things only the user can settle. */
+	attention: string[];
+	problem?: string;
+}
+
+const BAR = 5;
+const GAP = "   ";
+const SEP = " · ";
+/** Older readings say how old they are, in seconds. */
+export const OLD = 1800;
+/** Below this width every line costs more than it tells. */
+export const NARROW = 80;
+
+/** Icons differ in shape too, so nothing rests on colour alone. */
+export const ICONS: Record<Run["status"], [string, "accent" | "success" | "error" | "warning" | "muted"]> = {
+	queued: ["○", "muted"],
+	waiting: ["◌", "muted"],
+	starting: ["◔", "accent"],
+	running: ["●", "accent"],
+	succeeded: ["✓", "success"],
+	failed: ["✗", "error"],
+	timed_out: ["⏱", "warning"],
+	cancelled: ["■", "warning"],
+	interrupted: ["!", "warning"],
+	orphaned: ["?", "warning"],
+};
+
+/** Cuts the middle out: the ends of branch and model names tell them apart. */
+export function middle(text: string, max: number): string {
+	const wide = visibleWidth(text);
+	if (wide <= max) return text;
+	const head = Math.ceil((max - 1) / 2);
+	const tail = Math.max(0, max - 1 - head);
+	return `${sliceByColumn(text, 0, head, true)}…${sliceByColumn(text, wide - tail, tail, true)}`;
+}
+
+export function span(total: number): string {
+	const s = Math.max(0, Math.round(total));
+	if (s < 60) return `${s}s`;
+	const minutes = Math.floor(s / 60);
+	return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+type Level = "success" | "warning" | "error";
+/** Green while plenty is left, yellow at a quarter, red at a tenth: colour only for state. */
+export const level = (rest: number): Level => (rest <= 10 ? "error" : rest <= 25 ? "warning" : "success");
+
+const SPANS: Record<string, string> = { weekly: "week", monthly: "month", daily: "day" };
+const GROUPS: Record<string, string> = { "3p": "Claude/GPT", gemini: "Gemini" };
+
+/** A group of models in plain words: a one-word family reads as a name; a model slug stays as it is. */
+export const named = (group: string): string => GROUPS[group.toLowerCase()] ?? (/^[a-z]+$/.test(group) ? group[0]?.toUpperCase() + group.slice(1) : group);
+
+/** A limit's name in plain words: `fable-weekly` is "Fable · week", `3p-weekly` "Claude/GPT · week". */
+export function label(w: Window): string {
+	const id = flat(w.id);
+	const group = w.group && id.startsWith(`${flat(w.group)}-`) ? flat(w.group) : null;
+	const span = group ? id.slice(group.length + 1) : id;
+	const said = SPANS[span] ?? span;
+	return group ? `${named(group)} · ${said}` : said;
+}
+
+/** What is left of one window: the share, coloured, and a word for whoever does not see colour. */
+function share(w: Window, theme: Paint): { rest: number; text: string } {
+	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
+	const word = rest === 0 ? "used up" : rest <= 10 ? "low" : "";
+	// "left", since a bare share reads as the share used.
+	const amount = rest === 0 ? "" : theme.fg(level(rest), `${left(w.used_percent)} left`);
+	return { rest, text: [amount, word && theme.fg("error", word)].filter(Boolean).join(SEP) };
+}
+
+const fullest = (all: Window[]) => all.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
+
+export const connected = (p: Provider) => !!p.program && p.auth === "ok";
+export const brand = (id: string) => id === "agy" ? "Antigravity" : named(flat(id));
+export const stale = (p: Provider, now = Date.now() / 1000) => p.state === "quota_stale" || !!p.quota && (p.quota.kept || now - p.quota.observed_at > OLD);
+
+function account(p: Provider): string {
+	const tier = flat(p.plan ?? "").toLowerCase().replace(`${p.provider} `, "");
+	if (p.provider === "codex" && tier === "edu") return "Codex 학교 · Edu";
+	if (p.id === "codex" && (tier === "pro" || tier === "plus")) return `Codex 개인 · ${named(tier)}`;
+	const name = p.id === p.provider ? brand(p.provider) : flat(p.id);
+	return tier && tier !== "tier not reported" ? `${name} · ${named(tier)}` : name;
+}
+
+/** Keep logins of the same CLI together, without making their labels into IDs. */
+export function accounts(providers: Provider[]) {
+	const groups = new Map<string, { p: Provider; title: string }[]>();
+	const seen = new Set<string>();
+	const repeated = new Set<string>();
+	for (const p of providers) {
+		const title = account(p);
+		if (seen.has(title)) repeated.add(title);
+		seen.add(title);
+		const group = groups.get(p.provider) ?? [];
+		group.push({ p, title });
+		groups.set(p.provider, group);
+	}
+	const rows = [...groups.values()].flat();
+	for (const row of rows) if (repeated.has(row.title)) row.title = `${flat(row.p.id)} · ${row.title}`;
+	return rows;
+}
+
+/** The pane and the Hub use the same active window and refusal rules. */
+export function balance(p: Provider, group: string, theme: Paint, room: number, now: number): string {
+	if (!p.program) return theme.fg("dim", "not installed");
+	if (p.auth !== "ok") return theme.fg("warning", p.auth === "required" ? "login required" : "login unknown");
+	if (p.billing === "metered") return theme.fg("warning", "paid API");
+	if (p.billing === "unknown") return theme.fg("dim", "billing unknown");
+	const q = p.quota;
+	const open = (q?.windows ?? []).filter((w) => !w.resets_at || w.resets_at > now);
+	const windows = open.filter((w) => (w.group ?? "") === group);
+	const refused = open.filter((w) => !w.group || w.group === group).map((w) => refusal(w.id)).find(Boolean);
+	const w = fullest(windows.filter((w) => !refusal(w.id)));
+	const spend = open.some((w) => w.id === "spend_limit");
+	const block = spend ? "spend limit reached" : refused?.short ?? (p.state === "exhausted" ? "used up" : "");
+	if (stale(p, now)) return theme.fg("warning", `stale${block ? ` · ${block}` : ""}`);
+	if (spend) return theme.fg("error", room >= 19 ? block : "admin cap");
+	if (block && (!w || w.used_percent < 100)) return theme.fg("error", block);
+	if (!w) return theme.fg("dim", q?.windows.length ? "reset · refresh" : p.provider === "pi" ? "no limits reported" : "limits unknown");
+	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
+	const color = p.state === "unknown" || p.state === "quota_unknown" ? "dim" : level(rest);
+	const size = room >= 27 ? 10 : room >= 19 ? 5 : 0;
+	const n = Math.min(size, Math.max(rest > 0 ? 1 : 0, Math.floor(rest * size / 100)));
+	const bar = size ? `${theme.fg(color, "█".repeat(n))}${theme.fg("dim", "░".repeat(size - n))}  ` : "";
+	const period = group ? label({ ...w, group: null, id: w.id.replace(`${group}-`, "") }) : label(w);
+	const reset = until(w.resets_at, now);
+	const when = room >= visibleWidth(bar + period + reset) + 6 ? period + reset : reset.trim();
+	return `${bar}${theme.fg(color, left(w.used_percent).padStart(4))}  ${theme.fg("muted", when)}`;
+}
+
+/** One account in one row: the limit that binds first, or why there is none. */
+interface Limit {
+	name: string;
+	/** After the name. */
+	text: string;
+	/** Shorter, for a row of several accounts with nothing to tell. */
+	quiet?: string;
+}
+
+/** The compact widget and text status keep their single-line diagnostics. */
+function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boolean): Limit {
+	const name = middle(flat(p.id), 16);
+	const mark = used ? theme.fg("accent", " · in use") : "";
+	const only = (color: "warning" | "muted", text: string): Limit => ({ name, text: theme.fg(color, text) + mark });
+	if (p.auth === "required") return only("warning", "login required");
+	if (p.billing === "metered") return only("warning", "paid API");
+	if (!p.quota?.windows.length) return p.provider === "pi" ? only("muted", "Pi reports no limits") : only("muted", "limits unknown");
+	const age = now - p.quota.observed_at;
+	// Also a recent reading that stands in for one that failed says how old it is.
+	const old = age > OLD || p.quota.kept ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.max(1, Math.round(age / 60))}m` : `${Math.round(age / 3600)}h`} ago`) : "";
+	// After its reset a window says nothing until the next reading.
+	const open = p.quota.windows.filter((w) => !(w.resets_at && w.resets_at <= now));
+	const refused = open.map((r) => refusal(r.id)).find(Boolean);
+	if (refused) {
+		const empty = bar ? `${theme.fg("dim", "░".repeat(BAR))} ` : "";
+		return { name, text: empty + theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark };
+	}
+	const w = fullest(open);
+	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark };
+	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
+	// Never empty for a little left, nor full for a little used.
+	const full = Math.min(BAR, Math.max(rest > 0 ? 1 : 0, Math.round((rest / 100) * BAR)));
+	const blocks = bar ? `${theme.fg(level(rest), "█".repeat(full))}${theme.fg("dim", "░".repeat(BAR - full))} ` : "";
+	// Limits that each cover a group of models, as agy's: one part a group, the tightest first.
+	const groups = open.every((x) => x.group) ? [...new Set(open.map((x) => x.group as string))] : [];
+	if (groups.length > 1) {
+		const parts = groups
+			.map((g) => fullest(open.filter((x) => x.group === g)) as Window)
+			.sort((a, b) => b.used_percent - a.used_percent)
+			.map((x) => {
+				const group = named(x.group as string);
+				const { rest, text } = share(x, theme);
+				if (!bar) return `${group[0]} ${rest === 0 ? "0%" : left(x.used_percent)}`;
+				return `${group} ${text}${theme.fg("muted", until(x.resets_at, now) && `${SEP}${until(x.resets_at, now).trim()}`)}`;
+			});
+		const text = bar ? parts.join(theme.fg("muted", " | ")) : theme.fg(level(rest), parts.join(SEP));
+		return { name, text: blocks + text + old + mark };
+	}
+	const amount = share(w, theme).text;
+	const tail = theme.fg("muted", `${SEP}${[label(w), until(w.resets_at, now).trim()].filter(Boolean).join(SEP)}`);
+	return { name, text: blocks + amount + tail + old + mark };
+}
+
+/**
+ * Pi reaches models through plan logins, other logins, API keys and endpoints of the
+ * user's own: a row for each provider in it, by how it is paid. Pi reads no plan limits.
+ */
+function routes(p: Provider, theme: Paint, used: boolean, now: number): Limit[] {
+	const first = new Map<string, Provider["models"][number]>();
+	for (const m of p.models) if (!first.has(m.quota_group ?? "")) first.set(m.quota_group ?? "", m);
+	return [...first].map(([group, m], at) => {
+		const row = (color: "muted" | "warning" | "success", text: string): Limit => ({
+			name: middle(flat(group || p.id), 16),
+			text: theme.fg(color, text) + (used && !at ? theme.fg("accent", " · in use") : ""),
+		});
+		const model = middle(flat(m.id.slice(group.length + 1) || m.id), 20);
+		if (m.billing === "subscription") return row("success", "available · Pi reports no limits");
+		if (m.billing === "metered") return row("warning", "paid API");
+		const fresh = recentHealth(m, now);
+		const answered = fresh ? (fresh.up ? "up" : "down") : "not checked";
+		if (m.billing === "local") return row("muted", `${m.execution_location === "remote" ? "remote" : "local"} · ${model} · ${answered}`);
+		return row("muted", "billing unknown · only by name");
+	});
+}
+
+export function recentHealth(m: Provider["models"][number], now = Date.now() / 1000) {
+	return m.health && now >= m.health.checked_at && now - m.health.checked_at < 600 ? m.health : undefined;
+}
+
+const routed = (p: Provider) => p.provider === "pi" && p.auth === "ok" && p.models.some((m) => m.billing);
+
+/** One account's limits as a line of text, as `oms_status` and the tests read it. */
+export function quota(p: Provider, theme: Paint, now: number, bar = true, used = false): string {
+	const rows = routed(p) ? routes(p, theme, used, now) : [limit(p, theme, now, bar, used)];
+	return rows.map(({ name, text }) => `${theme.bold(name)} ${text}`).join(SEP);
+}
+
+/** Rows of the limits part: one per account, names in a column, in at most `room` rows. */
+function limitRows(view: View, theme: Paint, inner: number, now: number, room: number): string[] {
+	if (!view.providers) return [theme.fg("muted", truncateToWidth(flat(view.problem ?? "loading…"), inner, "…"))];
+	const billing = view.billing ? [theme.fg(view.billing.ok ? "warning" : "error", flat(view.billing.text))] : [];
+	if (view.problem) billing.push(theme.fg("warning", flat(view.problem)));
+	const providers = view.providers.filter((p) => connected(p) || view.using.includes(p.id));
+	const hasCodex = providers.some((p) => p.provider === "codex" && connected(p) && p.billing === "subscription");
+	const pad = Math.max(6, Math.min(18, Math.floor(inner / 2)));
+	let all: Limit[] = [];
+	const extra: Limit[] = [];
+	const local: Limit[] = [];
+	const remote: Limit[] = [];
+	for (const { p, title } of accounts(providers)) {
+		const used = view.using.includes(p.id);
+		const mark = used ? theme.fg("accent", " · in use") : "";
+		if (routed(p)) {
+			const seen = new Set<string>();
+			for (const m of p.models) {
+				const route = flat(m.quota_group || m.id.split("/")[0] || p.id);
+				if (m.billing === "local") {
+					const state = view.problem ? undefined : recentHealth(m, now);
+					const status = !state ? theme.fg("muted", "not checked") : state.up ? theme.fg("success", "● online") : theme.fg("error", "○ offline");
+					const ctx = m.context_window;
+					const size = ctx ? ` · ${ctx % 1024 ? ctx : `${ctx / 1024}K`}` : "";
+					const name = flat(m.id.slice(m.id.indexOf("/") + 1));
+					const rows = m.execution_location === "remote" ? remote : local;
+					rows.push({ name, text: status + theme.fg("muted", size) + mark });
+					continue;
+				}
+				// A second account's allowance must never be inferred from a Pi login.
+				if (hasCodex && !used && m.billing === "subscription" && route === "openai-codex") continue;
+				const key = `${route}:${m.billing}`;
+				if (seen.has(key)) continue;
+				seen.add(key);
+				const plan = m.billing === "subscription";
+				const label = plan ? "no quota data" : m.billing === "metered" ? "paid API" : "billing unknown";
+				extra.push({ name: route, text: theme.fg(plan ? "muted" : "warning", label) + mark });
+			}
+			continue;
+		}
+		const windows = p.quota?.windows ?? [];
+		const groups = new Set(windows.map((w) => w.group ?? ""));
+		if (!groups.size) groups.add("");
+		const reading = view.problem ? { ...p, state: "quota_stale" as const } : p;
+		for (const g of groups) {
+			const name = g ? `${p.id === "agy" ? "AGY" : title} · ${named(flat(g))}` : title;
+			const text = balance(reading, g, theme, inner - pad - 1 - visibleWidth(mark), now) + mark;
+			let quiet: string | undefined;
+			if (!used && connected(p) && p.billing === "subscription" && !stale(reading, now)) {
+				if (!windows.length && p.provider === "pi") quiet = "no limits reported";
+				else if (windows.length && p.state === "available" && windows.every((w) => w.used_percent === 0 && !refusal(w.id) && (!w.resets_at || w.resets_at > now))) quiet = "100% left";
+			}
+			all.push({ name, text, quiet });
+		}
+	}
+	all.push(...extra);
+	const row = (a: Limit) => {
+		const name = middle(a.name, pad);
+		return `${name}${" ".repeat(Math.max(1, pad + 1 - visibleWidth(name)))}${a.text}`;
+	};
+	const space = Math.max(1, room - billing.length);
+	let calm = "";
+	if (all.length > space) {
+		// Accounts with nothing to tell share one row.
+		const quiet = all.filter((a) => a.quiet);
+		if (quiet.length > 1) {
+			all = all.filter((a) => !a.quiet);
+			calm = theme.fg("muted", quiet.map((a) => `${a.name} ${a.quiet}`).join(" · "));
+		}
+	}
+	const rows = [...billing, ...all.map(row), ...(calm ? [calm] : [])];
+	const deviceRows = (rows: Limit[]) => rows.length ? rows.length + 1 : 0;
+	if (rows.length + deviceRows(local) + deviceRows(remote) <= room) {
+		rows.push(...titled("local", local.map(row), theme), ...titled("remote", remote.map(row), theme));
+	} else {
+		rows.push(...local.map((r) => row({ ...r, name: `local · ${r.name}` })), ...remote.map((r) => row({ ...r, name: `remote · ${r.name}` })));
+	}
+	if (rows.length > room) rows.splice(room - 1, Number.POSITIVE_INFINITY, theme.fg("muted", `+${rows.length - room + 1} more · /oms quota`));
+	return rows;
+}
+
+/** Uncommitted work and the distance to the upstream; nothing when all is even. */
+export function work(git: GitState | null | undefined, theme: Paint): string[] {
+	if (!git?.name) return [];
+	const files = git.changed ? `${git.changed} ${git.changed === 1 ? "file" : "files"}${git.added || git.deleted ? ` +${git.added} −${git.deleted}` : ""}` : "";
+	const parts = [
+		git.conflicts ? theme.fg("error", `✗ ${git.conflicts} in conflict`) : "",
+		files,
+		git.untracked ? `${git.untracked} new` : "",
+		git.staged ? `${git.staged} staged` : "",
+		[git.ahead ? `↑${git.ahead}` : "", git.behind ? theme.fg("warning", `↓${git.behind}`) : ""].filter(Boolean).join(" "),
+	];
+	return parts.filter(Boolean);
+}
+
+/** The checks of the commit here and its pull request; nothing while there is neither. */
+export function hosted(on: Hosted | null | undefined, theme: Paint): string[] {
+	const out: string[] = [];
+	if (!on) return out;
+	const { pull } = on;
+	if (pull) {
+		// Its state is told when it is not simply open, its green light only for this very commit.
+		const state = pull.state === "open" ? (pull.here ? "" : ` at ${flat(pull.commit).slice(0, 8)}, not here`) : ` ${pull.state}`;
+		out.push(`PR #${pull.number}${theme.fg(pull.state === "merged" ? "success" : "muted", state)}`);
+	}
+	const { state, passed, failed, pending, cancelled, skipped } = on.checks;
+	const all = passed + failed + pending + cancelled + skipped;
+	const late = pending ? theme.fg("muted", `, ${pending} running`) : "";
+	if (state === "failed") out.push(theme.fg("error", `✗ CI ${failed} of ${all} failed`) + late);
+	else if (state === "pending") out.push(theme.fg("accent", `● CI ${pending} of ${all} running`));
+	else if (state === "cancelled") out.push(theme.fg("warning", `■ CI ${cancelled} cancelled`));
+	else if (state === "passed") out.push(theme.fg("success", `✓ CI ${all}/${all}`));
+	else if (state === "skipped") out.push(theme.fg("muted", "CI skipped"));
+	else if (pull && on.pushed_at) out.push(theme.fg("muted", state === "no_checks" ? "no checks" : "CI unknown"));
+	if (!pull || pull.state === "merged" || pull.state === "closed") return out;
+	if (pull.review === "changes_requested") out.push(theme.fg("error", "changes requested"));
+	if (pull.review === "approved") out.push(theme.fg("success", "approved"));
+	if (pull.unresolved) out.push(theme.fg("warning", `${pull.unresolved} open ${pull.unresolved === 1 ? "remark" : "remarks"}`));
+	if (pull.merge === "dirty") out.push(theme.fg("error", `conflicts with ${middle(flat(pull.base), 20)}`));
+	return out;
+}
+
+/** Rows of the work part: where, what changed, what the checks say. */
+function workRows(view: View, theme: Paint, inner: number): string[] {
+	const { git } = view;
+	if (!git?.name) return [theme.fg("muted", git ? "not a Git repository" : git === null ? "Git state unknown" : "…")];
+	const where = git.branch ? `${flat(git.branch)} ${theme.fg("muted", flat(git.commit ?? "no commit"))}` : `detached ${flat(git.commit ?? "")}`.trim();
+	const name = middle(flat(git.name), Math.max(8, Math.floor(inner / 2)));
+	const head = `${theme.bold(name)}${theme.fg("muted", SEP)}${where}`;
+	return [truncateToWidth(head, inner, "…"), ...(git.linked ? [theme.fg("muted", "linked worktree")] : []), ...flow(work(git, theme), inner, Number.POSITIVE_INFINITY, SEP), ...flow(hosted(view.hosted, theme), inner, Number.POSITIVE_INFINITY, SEP)];
+}
+
+/** Steps before the command itself, and words in front of a program. */
+const SETUP = new Set(["cd", "set", "export", "source", ".", "true", "pushd", "popd", "ulimit", "umask"]);
+const BEFORE = new Set(["env", "sudo", "time", "nohup", "command", "exec", "nice", "timeout"]);
+
+/** A shell command as program and target, from its words alone: `ssh -o X=1 lab …` is "ssh · lab". */
+export function command(line: string): string {
+	for (const part of line.split(/&&|\|\||[;|&\n]/)) {
+		const words = part.trim().split(/\s+/).filter(Boolean);
+		// Its options too, as `sudo -n`.
+		let before = false;
+		while (words[0] && (/^\w+=/.test(words[0]) || BEFORE.has(words[0]) || /^\d+$/.test(words[0]) || (before && words[0].startsWith("-")))) {
+			before ||= BEFORE.has(words[0]);
+			words.shift();
+		}
+		const head = words[0];
+		if (!head || SETUP.has(head)) continue;
+		const program = head.split("/").pop() || head;
+		const target = words.slice(1).find((w) => !w.startsWith("-") && !/^[\w.-]+=/.test(w) && !/^[<>]/.test(w));
+		const plain = target?.replace(/^['"(]+/, "").split(/['"\s)]/)[0]?.split("/").filter(Boolean).pop();
+		return truncateToWidth(plain ? `${program}${SEP}${plain}` : program, 40, "…");
+	}
+	return "";
+}
+
+/** What the main agent does in a few words, never its whole call. */
+export function activity(text: string): string {
+	const [tool = "", ...rest] = flat(text).split(" ");
+	const about = rest.join(" ");
+	if (tool === "bash") return command(about) || "bash";
+	const name = tool.replace(/^oms_/, "");
+	if (!about) return name;
+	// A path by its file name; other text by its first words.
+	const what = /^[^\s]*[/.][^\s]*$/.test(about) ? (about.split("/").filter(Boolean).pop() ?? about) : about.split(" ").slice(0, 4).join(" ");
+	return truncateToWidth(`${name}${SEP}${what}`, 40, "…");
+}
+
+/**
+ * One run: who does it with which model (the one that answered, else the one chosen),
+ * what kind of work, and for how long. The time and an exit code always stay; the
+ * rest is cut to `width`. Ended ones that went well are dim.
+ */
+function agent(run: Run, theme: Paint, now: number, width: number): string {
+	const [icon, color] = ICONS[run.status];
+	const time = span(seconds(run, now));
+	const exit = run.exit_code ? ` exit ${run.exit_code}` : "";
+	const done = theme.fg("muted", time) + (exit ? theme.fg("error", exit) : "");
+	const room = width - visibleWidth(`${icon} ${SEP}${time}${exit}`);
+	// Keep the exit code even when the pane has no room for a task name.
+	if (room < 1) {
+		if (room >= -1) return `${theme.fg(color, icon)}${SEP}${done}`;
+		if (visibleWidth(`${SEP}${time}${exit}`) <= width) return `${SEP}${done}`;
+		return visibleWidth(time + exit) <= width ? done : theme.fg(color, exit.trim() || time);
+	}
+	const head = (text: string) => truncateToWidth(text, room, "…");
+	if (run.action === "job" || run.action === "remote") return `${theme.fg(color, icon)} ${head(`${run.action} ${flat(who(run))}`)}${SEP}${done}`;
+	const model = run.served_model ?? run.model;
+	const words = flat(run.task).split(" ").slice(0, 3).join(" ");
+	const parked = run.resume_at && isLive(run) ? `waiting for reset ${clock(run.resume_at, now)}` : "";
+	const kind = parked || (run.action === "delegate" && words ? truncateToWidth(words, 24, "…") : run.action);
+	const by = flat(run.provider ?? "…");
+	// A model of another vendor than asked for shows as such, and is never calm.
+	const short = model ? `${run.served_mismatch ? "≠" : ""}${middle(flat(model), 24)}` : "";
+	// One colour per piece: a colour inside another ends both.
+	const calm = !isLive(run) && (run.status === "succeeded" || run.status === "cancelled") && !run.served_mismatch;
+	const row = calm
+		? theme.fg("dim", head([by, short].filter(Boolean).join(" ") + SEP + kind))
+		: head(`${by}${short ? ` ${theme.fg("dim", short)}` : ""}${SEP}${kind}`);
+	return `${theme.fg(color, icon)} ${row}${SEP}${done}`;
+}
+
+export const lives = ({ progress }: Work): boolean => progress.state === "running" || progress.state === "unknown";
+
+/** A machine that does not answer says nothing about what runs there. */
+export function silent(work: Work, machines: Machine[]): string {
+	const state = machines.find((m) => m.name === work.machine)?.state;
+	return state && !["available", "registered"].includes(state) && lives(work) ? state.replace("_", " ") : "";
+}
+
+/** What a run on another computer amounts to, in the words of a run. */
+function fate(work: Work, machines: Machine[]): Run["status"] {
+	const waits = work.slurm && (work.slurm.held || /^\d* ?(PENDING|REQUEUED|on hold)/.test(work.slurm.state));
+	if (silent(work, machines)) return "interrupted";
+	if (!lives(work)) return work.progress.state === "ended" && work.progress.code === 0 ? "succeeded" : "failed";
+	return waits ? "queued" : "running";
+}
+
+/** One command or job on another computer; its state is the last one that was seen. */
+function away(work: Work, machines: Machine[], theme: Paint, now: number): string {
+	const { progress, slurm } = work;
+	const quiet = silent(work, machines);
+	const waits = slurm && (slurm.held || /^\d* ?(PENDING|REQUEUED|on hold)/.test(slurm.state));
+	const failed = !lives(work) && !(progress.state === "ended" && progress.code === 0);
+	const [icon, color] = ICONS[fate(work, machines)];
+	const what = slurm ? `job ${flat(slurm.job ?? "?")}` : truncateToWidth(flat(work.command), 24, "…");
+	const reason = slurm?.rows.find((row) => row.reason)?.reason;
+	const said = slurm ? flat(`${slurm.held ? "on hold" : slurm.state.toLowerCase()}${waits && reason ? ` (${reason})` : ""}`) : failed ? (progress.state === "ended" ? `exit ${progress.code}` : progress.state) : "";
+	const gpus = slurm?.rows.length === 1 && slurm.rows[0]?.gpus ? `${slurm.rows[0].gpus} GPU` : "";
+	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span((lives(work) ? now : work.seen_at) - work.started_at);
+	const tail = [said && theme.fg(failed ? "error" : "muted", truncateToWidth(said, 40, "…")), gpus, theme.fg(quiet ? "warning" : "muted", age)];
+	return [theme.fg(color, icon), middle(flat(work.machine), 16), what, ...tail].filter(Boolean).join(" ");
+}
+
+/**
+ * The goal in a few words: what a "Goal:" line says, as a handoff brief has
+ * one, or else the first sentence of the first line, without Markdown marks.
+ */
+export function goal(text: string): string {
+	const lines = clean(text).split("\n").map((line) => line.trim()).filter(Boolean);
+	const named = lines.slice(0, 40).find((line) => /^goal:\s*\S/i.test(line));
+	const first = (named?.replace(/^goal:\s*/i, "") ?? lines[0] ?? "").replace(/^(#+|>|[-*+]|\d+[.)])\s+/, "").replace(/\*\*|__|`/g, "");
+	const sentence = /^.+?[.!?。](?=\s|$)/u.exec(first)?.[0] ?? first;
+	return flat(sentence.length >= 12 ? sentence : first);
+}
+
+/** Puts parts side by side as long as they fit, and counts those that found no line. */
+function flow(parts: string[], width: number, max = Number.POSITIVE_INFINITY, gap = GAP): string[] {
+	const lines: string[] = [];
+	const all = parts.filter(Boolean);
+	for (const [at, part] of all.entries()) {
+		const last = lines.at(-1);
+		if (last !== undefined && visibleWidth(last) + visibleWidth(gap) + visibleWidth(part) <= width) {
+			lines[lines.length - 1] = last + gap + part;
+		} else if (lines.length < max) lines.push(part);
+		else {
+			const more = ` +${all.length - at} more`;
+			lines[lines.length - 1] = truncateToWidth(last ?? "", width - more.length, "…") + more;
+			break;
+		}
+	}
+	return lines;
+}
+
+/** What spends money or waits for the user: first wherever "now" goes. */
+function urgent(view: View, theme: Paint, inner: number): string[] {
+	const out: string[] = [];
+	const wrap = (text: string, max: number) => {
+		const all = wrapTextWithAnsi(text, inner);
+		const some = all.slice(0, max);
+		if (all.length > max) some.push(`${truncateToWidth(some.pop() ?? "", inner - 1, "")}…`);
+		out.push(...some);
+	};
+	// Ahead of what needs the user: a low pane cuts what comes later, and this spends money without a question.
+	if (view.paid?.length) wrap(theme.fg("warning", `$ pays for ${flat(view.paid.join(", "))}; /oms paid off`), 2);
+	for (const text of view.attention.slice(0, 3)) wrap(theme.fg("error", `needs you${SEP}${flat(text)}`), 2);
+	return out;
+}
+
+/** Pi's own agent: what it does now and for how long, or how long it has been idle. Pi's footer shows its model. */
+function mainRow(view: View, theme: Paint, now: number): string {
+	const doing = view.doing
+		? `${activity(view.doing.text)}${theme.fg("muted", `${SEP}${span(now - view.doing.at)}`)}`
+		: theme.fg("muted", `idle${view.settled ? `${SEP}${span(now - view.settled)}` : ""}`);
+	return `${theme.fg("dim", "main")}${SEP}${doing}`;
+}
+
+/** Runs here and on other computers, by how they stand: running, done, failed. */
+function tally(view: View): [number, number, number] {
+	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
+	const all = [...view.runs.map((run) => run.status), ...afar.map((work) => fate(work, machines))];
+	const live = all.filter((status) => isLive({ status })).length;
+	const done = all.filter((s) => s === "succeeded" || s === "cancelled").length;
+	return [live, done, all.length - live - done];
+}
+
+function agentsTitle(view: View, theme: Paint): string {
+	const [live, done, failed] = tally(view);
+	return theme.fg("dim", ["agents", live && `${live} running`, failed && `${failed} failed`, done && `${done} done`].filter(Boolean).join(SEP));
+}
+
+/**
+ * Rows of the now part: what spends money or needs the user, then Pi's own agent and
+ * its goal, then the agents it started, running ones first; `room` rows at most.
+ */
+function nowRows(view: View, theme: Paint, inner: number, now: number, room = Number.POSITIVE_INFINITY): string[] {
+	const out = urgent(view, theme, inner);
+	const fit = (text: string) => truncateToWidth(text, inner, "…");
+	out.push(fit(mainRow(view, theme, now)));
+	if (view.goal) out.push(fit(`${theme.fg("dim", "goal")}${SEP}${flat(view.goal)}`));
+	else if (view.objective) out.push(fit(`${theme.fg("dim", "goal")} ${goal(view.objective)}`));
+	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
+	// As many as the pane has rows for; a pane is never as high as this.
+	const rows = [...view.runs.slice(0, 50).map((run) => agent(run, theme, now, inner)), ...afar.slice(0, 50).map((work) => away(work, machines, theme, now))];
+	if (!rows.length) return out;
+	const total = view.runs.length + afar.length;
+	// The title and one row at least; the rest is counted where it finds no room.
+	const space = room - out.length - 1;
+	const all = rows.length + (total > rows.length ? 1 : 0) <= space;
+	const shown = all ? rows : rows.slice(0, Math.max(1, space - 1));
+	out.push(agentsTitle(view, theme), ...shown.map(fit));
+	if (shown.length < total) out.push(theme.fg("muted", `+${total - shown.length} more · /oms agents`));
+	return out;
+}
+
+/** The share left of an account's tightest window; unknown sorts last. */
+const tightest = (p: Provider) => 100 - Math.max(-1, ...(p.quota?.windows ?? []).map((w) => w.used_percent));
+
+/**
+ * Lines above the editor. Pi's footer below it already has path, branch, model
+ * and context. Two lines at most on a narrow screen, four on any.
+ */
+export function compact(view: View, theme: Paint, width: number, now: number, minimal = false): string[] {
+	const narrow = width < NARROW;
+	const alerts = view.attention.map((text) => theme.fg("error", `! ${flat(text)}`));
+	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
+	// The pane lists the agents; here they are counted.
+	const [agents, done, failed] = tally({ ...view, elsewhere: undefined });
+	const running = [
+		agents ? theme.fg("accent", `● agents ${agents} running`) : "",
+		failed ? theme.fg("error", `✗ ${failed} failed`) : "",
+		done ? theme.fg("success", `✓ ${done} done`) : "",
+		...afar.map((work) => away(work, machines, theme, now)),
+	];
+	// Without limits or a problem there is nothing to say here.
+	const telling = (view.providers ?? []).filter((p) => p.program && (p.provider !== "pi" || p.quota || p.auth === "required"));
+	const sorted = narrow ? [...telling].sort((a, b) => tightest(a) - tightest(b)) : telling;
+	let shares = sorted.map((p) => quota(p, theme, now, !narrow, view.using.includes(p.id)));
+	if (!view.providers || view.problem) shares = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];
+	else if (shares.length) shares[0] = `${theme.fg("dim", "limits")} ${shares[0]}`;
+	if (view.billing) shares.unshift(theme.fg(view.billing.ok ? "warning" : "error", flat(view.billing.text)));
+	const changes = [...work(view.git, theme), ...hosted(view.hosted, theme)].join(SEP);
+	const paid = view.paid?.length ? theme.fg("warning", `$ ${flat(view.paid.join(", "))}`) : "";
+	let lines: string[];
+	if (minimal || narrow) {
+		const live = agents + afar.filter(lives).length;
+		const busy = minimal || live > 2 || failed
+			? [failed ? theme.fg("error", `✗ ${failed}`) : "", live ? theme.fg("accent", `● ${live} running`) : "", done ? theme.fg("success", `✓ ${done}`) : ""]
+			: running;
+		const first = [...alerts, paid, ...busy, changes];
+		lines = minimal ? flow([...first, ...shares], width, 1) : [...flow(first, width, 1), ...flow(shares, width, 1)];
+	} else {
+		const most = alerts.length ? 1 : 2;
+		// The goal and what happens now, one line, while there is a request.
+		const aim = view.goal || view.objective
+			? [`${theme.fg("accent", "▸")} ${view.goal ? `goal${SEP}${flat(view.goal)}` : goal(view.objective ?? "")}${view.doing ? theme.fg("muted", `${SEP}${activity(view.doing.text)}`) : ""}`]
+			: [];
+		const room = 4 - most - alerts.slice(0, 1).length - aim.length;
+		lines = [...alerts.slice(0, 1), ...aim, ...flow([paid, changes, ...running], width, most), ...flow(shares, width, room)];
+	}
+	return lines.map((line) => truncateToWidth(line, width));
+}
+
+/** A part under its dim one-word name; a part with nothing to say has none. */
+const titled = (name: string, rows: string[], theme: Paint): string[] => (rows.length ? [theme.fg("dim", name), ...rows] : []);
+
+/** The three parts, each a list of rows that fit `inner`. */
+function parts(view: View, theme: Paint, inner: number, now: number, height: number) {
+	return {
+		work: titled("work", workRows(view, theme, inner), theme),
+		limits: titled("subscriptions", limitRows(view, theme, inner, now, Math.max(1, height - 1)), theme),
+		now: titled("now", nowRows(view, theme, inner, now, height - 1), theme),
+	};
+}
+
+/** Parts below each other, cut where the pane ends. */
+function stack(groups: string[][], theme: Paint, height: number): string[] {
+	const out = groups.filter((part) => part.length).flatMap((part, at) => (at ? ["", ...part] : part));
+	if (out.length > height) out.splice(height - 1, Number.POSITIVE_INFINITY, theme.fg("muted", "… /oms shows the rest"));
+	return out;
+}
+
+/** The pane beside Pi: what happens first, because a low terminal cuts off its end. */
+export function column(view: View, theme: Paint, width: number, height: number, now: number): string[] {
+	const inner = width - 2;
+	const { work, limits, now: doing } = parts(view, theme, inner, now, height);
+	return stack([doing, work, limits], theme, height).map((line) => ` ${truncateToWidth(line, inner)}`);
+}
+
+/** A share of the width for each column, so that none jumps when another grows or empties. */
+const SHARES: Record<2 | 3, number[]> = { 2: [0.5, 0.5], 3: [0.28, 0.36, 0.36] };
+
+/** The pane above Pi: the same parts side by side. */
+export function band(view: View, theme: Paint, width: number, height: number, now: number): string[] {
+	const count = width >= 108 ? 3 : width >= 76 ? 2 : 1;
+	if (count === 1) return column(view, theme, width, height, now);
+	const widths = SHARES[count].map((share, at, all) => (at === all.length - 1 ? width - all.slice(0, -1).reduce((sum, s) => sum + Math.floor(width * s), 0) : Math.floor(width * share)));
+	const built = widths.map((w) => parts(view, theme, w - 2, now, height));
+	const groups = count === 3 ? [[built[0]?.work], [built[1]?.limits], [built[2]?.now]] : [[built[0]?.now, built[0]?.work], [built[1]?.limits]];
+	const columns = groups.map((group) => stack(group.map((g) => g ?? []), theme, height));
+	return Array.from({ length: Math.max(...columns.map((lines) => lines.length)) }, (_, row) =>
+		columns.map((lines, at) => ` ${truncateToWidth(lines[row] ?? "", (widths[at] ?? 2) - 2, "…", true)} `).join("").trimEnd(),
+	);
+}
+
+/** The rows the pane above Pi needs to show it all at this width. */
+export const needed = (view: View, theme: Paint, width: number, now: number): number => band(view, theme, width, Number.MAX_SAFE_INTEGER, now).length;

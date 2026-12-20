@@ -1,0 +1,671 @@
+# Providers
+
+Checked on 2026-12-17 with codex 0.178.0, claude 2.1.351, agy 1.5.32,
+kiro-cli 3.11.1 and pi 1.10.0, Pi's write run on 2026-12-18 with the boundary
+described below. "Live" means a real model call was made.
+A write check also tried to write outside the copy, and a cancel check stopped
+the run while its shell tool was working and looked for survivors.
+
+| | codex | claude | agy | kiro | pi |
+|---|---|---|---|---|---|
+| Plan | ChatGPT | Claude | Google AI | Kiro | logins made in Pi |
+| Picked automatically | yes | yes | yes | no | no |
+| Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only, kept to an allowlist |
+| Apps, plugins, MCP, hooks closed by | feature switches | tool list, empty settings | deny rule | untrusted workspace, denied approvals | start options |
+| Write run | yes | yes | yes | no | where bwrap works |
+| Instruction during a run | no | yes | no | no | no |
+| Models from | `debug models` | control stream | `models` | `--list-models` | RPC `get_available_models` |
+| Limits from | app server | control stream, no prompt; else the last run | `usage` | `/usage` | nowhere |
+| Live: read-only | yes | yes | yes | yes | yes |
+| Live: write, escape blocked | yes | yes | yes | – | yes |
+| Live: cancel, nothing left | yes | yes | yes | no | – |
+| Live: follow-up | yes | yes | yes | yes | – |
+
+**Capabilities.** Each provider's status carries `capabilities`: what OMS does
+with it through its adapter, which can be less than its CLI offers. The table is
+`provider/caps.rs`. A level is `supported`, `unsupported` (OMS does not do it
+with this provider), `experimental` (through an interface its CLI calls
+experimental), `unknown`, `unavailable` (the CLI or its login is missing, or a
+requirement on this machine is not met) or `verified`: supported and shown working
+by a run of the installed version. A run shows only what it does itself: streaming,
+usage reporting, a write that changed files, a resumed session. Read only and
+cancel are restrictions on the run, and a receipt for an instruction does not
+show that the turn used it, so these are never verified. A later run that fails
+at it (a stream OMS cannot read, a result without usage) takes it back, a run of
+a CLI that changed after it was read records nothing, and a new version starts
+over at `supported`. Pi's `write` and `sandbox` are `unavailable` where its probe
+cannot build the boundary below. OMS decides by `write`, `session_resume`, `live_steering` and
+`queued_followup`; the others are informational. `oms_status about=models` and
+`oms-v2 doctor` show them.
+
+**Kiro** is used only when you name it. Its
+[FAQ](https://kiro.dev/faq/) allows Kiro CLI and software development
+automation, but forbids "third-party automation harnesses … that route requests
+outside of Kiro's native interfaces". OMS starts the official CLI unchanged, yet
+the text does not name this case, so automatic use is your decision: add
+`"kiro"` to `order`. Its catalog has no effort levels, so an effort is refused.
+
+**agy** accepts use as a subagent of another harness in its unmodified form
+([FAQ](https://antigravity.google/docs/faq)). **Claude** runs through its own
+CLI; Pi's Anthropic login is not used as a worker.
+
+**Pi runs** inside a boundary from OMS, because it has none of its own: its
+working folder "does not prevent commands from accessing other paths". The
+boundary is an allowlist, the way Claude's headless worker cannot read outside
+its working folder (no one can approve that): what is not named does not exist
+for the worker.
+
+- Every Pi run, read-only or write, loads `src/worker.ts` of the installed
+  extension with `-e`; the other start options stay, and the Pi you use never
+  loads that file. Its tools are `read_file`, `list_dir`, `grep_files`,
+  `find_files`, and for a write run `edit_file`, `write_file` and `shell`: not
+  Pi's names, so a Pi that failed to load it has no tool at all. The probe asks
+  Pi, without a model, whether the file loads; if not, Pi does not run.
+- The reading tools take the path Pi itself resolved (`file://` addresses,
+  `~`, look-alike spaces and all), follow its links once, and refuse it unless
+  it lies in the run's folder (the repository, or the copy), the system
+  (`/usr`, `/etc`, `/opt` and the like), the toolchains of the home directory
+  (`~/.cargo/bin`, `~/.cargo/registry`, `~/.cargo/git`, `~/.rustup`,
+  `~/.nvm/versions` without npm's own `etc/npmrc`, `~/.local/bin`,
+  `~/.local/share/pnpm`) or `sandbox_read`. They refuse Git's own files (any
+  path through a `.git` folder), whose settings can hold a key, and a search of
+  a folder leaves them out; they refuse pipes and devices, which would hold a
+  tool forever. So no login of Pi, Codex, Claude or `gh`, no `~/.ssh`, and no
+  file the copy left out can be read. Pi's own file for a long command's whole
+  output is in a folder of the worker's own.
+- `sandbox_read` leaves out `/`, the home directory and its parents, `/tmp`,
+  folders under `/run`, `/proc`, `/sys` and `/dev`, and any folder that holds
+  or lies in a login (`~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.aws`,
+  `~/.config/gh`, `~/.pi`, `~/.codex`, `~/.claude`), even one named outright
+  or reached through a link; Pi's status names each.
+- `edit_file` and `write_file` refuse a target whose real path is outside the
+  copy or in its `.git`, then write under bwrap, so a link swapped in after
+  that check meets a read-only view. Where the copy is reached through a link,
+  as where the home directory is one, it is checked by its real path and shown
+  at both.
+- `shell` runs each command under bwrap, in the same view: the system and
+  toolchains read-only, the copy writable but not its `.git`, of the
+  repository only what `git status`, `diff` and `log` read (`HEAD`, `objects`,
+  `refs`, `packed-refs`, `shallow`, `info` and the copy's own entry), with its
+  settings (`config`, `config.worktree`) cut to `[core]` and `[extensions]`,
+  an empty home, `/tmp`, `/run` and `/etc/ssl/private`, a fresh `/dev`, no network, and only
+  `PATH` (without folders named by where a program starts), `HOME`, `TMPDIR`,
+  the locale, `TERM`, `TZ` and the toolchains' own variables; keys, even those
+  `pass_env` gives Pi, stay out. A seccomp filter refuses every socket but
+  the network's (`AF_INET`, `AF_INET6`, `AF_NETLINK`), which bwrap leaves
+  empty, so no Unix socket of the host is reachable, even one in a folder that
+  is shown, nor a vsock service of a virtual machine's host; pairs of
+  connected sockets still work. It refuses new user namespaces, which would
+  lift the rest (`clone3` reports itself missing, so C libraries use `clone`,
+  which is checked), the kernel's key store, which holds the session's keys,
+  io_uring, which would go around the filter, BPF programs, performance
+  counters and `userfaultfd`, and kills 32-bit programs. The shell that starts
+  bwrap has an empty environment and closes files a parent process leaked; no
+  worker gets `BASH_ENV`, `ENV` or an exported Bash function (see Billing),
+  which Pi's shell would run before the boundary. A program that needs a Unix socket of its
+  own, as Python's `multiprocessing` can, fails there. It runs alone, never beside another tool, and what it starts ends
+  with it.
+- The probe runs the real boundary once: the copy must be writable, a folder
+  outside it not, `/run` empty, only the loopback device there, and the filter
+  set. Where that fails (no bwrap or one older than 0.5, as on Ubuntu 20.04,
+  macOS, a computer other than x86_64 or aarch64, user namespaces refused, as
+  by AppArmor on newer Ubuntu or on many clusters, no absolute `HOME`) Pi stays
+  read-only, and a write run is refused with the reason. A write run uses the
+  bwrap the probe found.
+- Every worker, of any CLI, and every Git command of the core get a `PATH`
+  without empty or relative folders, which would find a program in the copy.
+- A new `.pyc` or `.pyo` in `__pycache__` or beside its `.py` source is
+  treated as possible generated output, even after `git add`. OMS compares
+  with the worker's starting snapshot, not just the index. Existing files,
+  including untracked user inputs in that snapshot, remain eligible for edits.
+  Suspected additions that would enter the patch are kept separately, not
+  silently discarded, and prevent automatic inclusion in a combined batch.
+- What a write run leaves out of its patch (files Git ignores, refuses or
+  converts, suspected bytecode and repositories) moves next to the patch, in the run's
+  `left-out` folder, readable only by the user, and the copy is removed: a repository the worker made in
+  it would apply its own settings, and run their programs, when the user ran
+  `git` there. In that folder each `.git` becomes `.git.left-out`, as does the
+  `HEAD` of a folder laid out as a bare repository (names compared without
+  case); one that cannot take that name, because the worker made it a folder
+  already, is deleted. A `.git` at the top leads nowhere, so Git there stops
+  instead. If a move or either step fails, the copy stays and is named instead.
+
+**Instructions during a run.** Only Claude's headless input takes one that the
+running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has
+`steer`, but OMS starts `codex exec` and `pi --mode json`, which read one task.
+agy's stream input runs a turn per message, no more than a follow-up; its ACP
+server has no steering either. For Kiro it is unknown. For these the instruction
+is `unsupported`, and Pi's extension starts it as a follow-up that waits for the
+run, or it is refused for a write run, whose copy does not outlive it. Claude
+reports `command_lifecycle` `queued` for a message with a `uuid` once it has
+taken it in for a turn, even while that turn still waits for its API (seen with
+2.1.352); that is when an instruction counts as `acknowledged`, which does not
+say that the work used it. A live haiku run did use one.
+
+**Persistent workers are deferred.** Two protocols would let a run take
+instructions and stay resumable, but each loses a guard that the one-shot
+adapters keep, so OMS does not use them yet:
+
+- `codex app-server` (0.178.0) has `thread/start`, `turn/steer` and
+  `turn/interrupt`, but none of `codex exec`'s `--ignore-user-config` and
+  `--ignore-rules`. The user's configuration then applies to the worker: MCP
+  servers (`-c mcp_servers={}` did not remove them in a test with a scratch
+  configuration), its notify program, hooks, model providers and execpolicy
+  rules. It becomes usable once app-server can ignore the user's configuration
+  and rules, or a thread can start from a clean configuration instead of one
+  merged onto the user's.
+- `agy acp` (1.6.0) has `session/new`, `session/load`, `session/prompt` and
+  `session/cancel`, and takes `--sandbox`, but not `--settings`. Its sessions
+  set only `model`, `thought_level` and `mode` (`default`, `accept-edits`,
+  `auto`, `plan`). That loses `useG1Credits: false`, so AI credits could be
+  spent, and the deny rules of a read-only run, so read only would rest on the
+  user's own settings. It becomes usable once ACP takes settings, or at least a
+  credits switch and permission rules per session.
+
+Until then live steering is Claude's only, and codex, agy and kiro take a
+follow-up that waits for the run (`queued_followup`).
+
+## Billing
+
+- A worker inherits a short allowlist of variables. API keys, endpoints and cloud
+  switches are dropped even if `pass_env` names them, except the key of the
+  worker's own [account](#several-accounts), and a login variable goes
+  only to the CLI it belongs to. So are `BASH_ENV`, `ENV` and exported Bash
+  functions, which a worker's shell would run first. `oms-v2 doctor` lists what was kept back.
+- `subscription` runs. `metered` and `unknown` are refused, in fallback too.
+  `local`, a model on a computer of yours that Pi reaches, runs when it is named,
+  and for light work also unnamed ([models on your computers](#models-on-your-computers)).
+- A plan login and its remaining quota are separate questions, and so are
+  credits. Status shows each one, or says that it is not known.
+
+| | Beyond the plan | What OMS does |
+|---|---|---|
+| codex | pays from credits silently; no switch per run | refuses from 98%, and while limits cannot be read; reads them every 60 s during a run and stops it |
+| claude | pays if extra usage is on | refuses from 98% unless extra usage is off; stops when the stream reports overage |
+| agy | pays if AI credits are on | runs with `useG1Credits: false`, its official switch, so up to 100% |
+| kiro | not reported | refuses from 98% |
+| pi | accounts, limits and credits are not reported | runs when you name it, and says so in the route |
+
+**What each provider reports and how OMS reads it.** All of it is read without a model
+call. Percentages in the pane and in status are the share *left* ("8% left · week · 3d").
+
+| | Asked with | What comes back | What OMS makes of it | Not read |
+|---|---|---|---|---|
+| codex | `codex app-server`: `account/rateLimits/read` | `primary`/`secondary` windows (`usedPercent`, `windowDurationMins`, `resetsAt`), limits of single models in `rateLimitsByLimitId`, a member's own cap `individualLimit` (`remainingPercent`, `resetsAt`), `credits.hasCredits`/`unlimited`, `spendControlReached`, `ordinaryUsageAllowed`, `rateLimitReachedType`, `planType` | one window per entry, named by its length (`5h`, `weekly`), and `individual` for a capped member; credits on → refuse from 98%; the refusals below | credit balance |
+| claude | `claude -p` control request `get_usage` | `rate_limits.limits[]` (`kind`, `percent_precise`, `resets_at`, model `scope`, `is_active`), `locked_reason`, `extra_usage.is_enabled`, `credits_can_pay`, `spend_limit_reached` | `weekly`, `5h`, and `<model>-weekly` for a limit of one model; one that is not active is left out only while extra usage cannot pay (off, or at its spend limit, which also adds the note "extra usage spend limit reached: credits can't pay"); extra usage on → refuse from 98%; a locked plan is a refusal | |
+| agy | `agy usage --json` | groups of models, each with buckets (`remaining_fraction`, `reset_time`) | `gemini-weekly`, `3p-5h` …, each for its own group of models; the pane shows the remaining share and reset for Gemini and Claude/GPT on separate rows | the group descriptions |
+| kiro | `kiro-cli chat --no-interactive /usage` (text) | `resets on DATE \| PLAN` and `Credits (X of N covered in plan), P%` | one `monthly` window of P% used; credits beyond the plan unknown → refuse from 98% | — |
+| pi | — | Pi reads no plan limits | "Pi reports no limits"; its routes run only when named, a local one also for light work | — |
+
+A reading that fails says why in the provider's notes, such as Codex's own `failed to
+fetch codex rate limits`; how long the last good one stands in is under
+[How long a reading lives](#billing).
+
+**Refusals beside the limits.** Codex can refuse plan use while its 5-hour and weekly
+windows have room. OMS refuses then too, because it cannot tell whether a run would
+spend the workspace's credits or fail, and names the cause instead of a window:
+
+| Codex reports | Shown as | Ends |
+|---|---|---|
+| `spendControlReached` | workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply | when the admin raises it; no reset time is known |
+| `ordinaryUsageAllowed: false` | plan usage not allowed now; only credits would run | unknown |
+| `rateLimitReachedType`, such as `workspace_member_credits_depleted` | limit reached, in Codex's words | unknown |
+| a member's `individualLimit` without its `remainingPercent` | member cap unread: the cap may be spent | unknown |
+| Claude's `locked_reason`, on any limit, of any kind | plan locked, with its reason where it is text | unknown |
+
+Neither borrows the reset of another window, and neither expires by itself: it holds
+until a later reading no longer reports it.
+
+**What this cannot promise.** 98% is a margin, not a limit: percentages are
+rounded, arrive late, and one long request can use more than 2%. What was used
+before a stop is spent, possibly from credits. Only the provider's own account
+settings rule that out. With `strict_no_overage = true` OMS runs nothing unless
+the provider shows a current quota and credits that are off; that refuses Pi,
+Kiro and any account that holds credits.
+
+When Claude's stream says that its usage limit refused a request (`rate_limit_event`
+with status `rejected`, or `system/api_retry` with `usage_limit`), the run's
+`quota_exhausted` failure carries `resets_at`, the reset in Unix seconds. Other
+providers do not say it in their stream, so it is absent there.
+
+**How long a reading lives.** A login, its plan limits and its models are read by
+starting the provider's CLI. A session keeps a reading for 5 minutes (15 seconds when
+billing is unclear; while the limits keep failing to be read, 15 seconds, then 60, then
+5 minutes), forgets it when a run of that provider ends, and reads again at
+once for `refresh` (`oms-v2 status`; Pi's own panels do not send it) and before a run starts. The limits' reset time is
+checked against the clock at every look. Sessions of one user share the readings of a
+settled subscription login (`cache/`, private files): one of them starts the CLI, the
+others take its answer for at most 5 minutes, so more sessions start no more CLIs. A
+reading is shared only with a session with the same login, program (path, size, build
+time), configuration directory, billing settings and `oms-v2` version, whatever project,
+shell or terminal each runs in (directory, tmux, ssh, locale, virtual environment); a login
+with a key or any credential in the environment is never shared. Missing, metered or unclear logins
+are shared for 15 seconds only. A run still reads fresh before it starts, so billing
+checks are as strict as without sharing; what sharing can show is the state of up to
+5 minutes ago, also after a new login or logout in another terminal. Commands such as
+`oms-v2 status` always ask the CLIs themselves and keep what they read, for the sessions
+and for `oms-v2 doctor`, which only shows the last reading. The file holds what `providers.list` shows, without
+notes that contain an address. A reading takes at most 15 seconds (Kiro, whose `/usage`
+opens a chat: 25), and one that fails, by time or because the limits could not be read,
+is tried once more, so at most twice that, waiting for another session included. After
+that the last good reading stands in for up to 15 minutes from when it was read: it is
+shown with its age ("read 4m ago") and the note "this reading failed (…); the one from
+4m ago stands", and runs are judged on it with the usual margins, but start only where
+use since then cannot have moved silently to credits: credits known to be off (agy's
+runs switch them off themselves); for Kiro, which never says, at most 80% used; with `allow_credit_overage`, always. Otherwise
+the reading is shown and no run starts on it, and a Codex account shows billing unknown, as
+for any Codex reading without limits. A login that now says
+it is logged out or metered is a new reading, not a failure. Older than 15 minutes, the
+account is shown as unknown with the note, such as "its CLI did not answer within 15 s",
+and a run is judged as for any login whose billing is unknown; `oms-v2 doctor` still
+shows the last reading, and `oms-v2 doctor --deep` waits for each login as long as its
+reading may take.
+
+### Paid runs
+
+An account in the config is not consent to spend money on a run. Who pays is
+settled in this order, and the first rule that says no ends it:
+
+| Login | Allowed at all by | Named | Picked by OMS |
+|---|---|---|---|
+| a plan | always | runs | runs |
+| an `[accounts]` key | its own `metered = true`, whatever `subscription_only` says, or the two switches below | asks you | never |
+| a CLI's own login with a key | `subscription_only = false` and `allow_metered_api = true` together | asks you | never |
+| who pays is unknown | `subscription_only = false` | asks you | never |
+
+- `strict_no_overage = true` refuses all but the first row.
+- **Asking.** In Pi a dialog names the account, the model and the task: no, this
+  run, or every run on this account in this session. `paid_approval_minutes` ends
+  that sooner; `/reload` keeps it, while `/new`, `/resume`, `/fork` and a handoff
+  do not, and say so. The HUD and "how is everything going?" show it; `/oms paid
+  off`, or asking the agent, withdraws it. Runs on that yes that still wait, for a
+  place or for an earlier run, never start once it is withdrawn, over or left with
+  another session; runs already started go on. After a no, the model cannot ask
+  again until you write something. A question that gets no answer is a no as well,
+  and the model is told it went unanswered: closed, aborted, or shown on a client that cannot answer it
+  (pi-mobile shows this one on the phone; dialogs of the Agent Hub stay in the
+  terminal). Each yes says "pay", so pi-mobile's voice mode wants "yes, pay" rather
+  than a bare yes; but there the voice model passes the answer on, so do not approve
+  paid runs by voice: tap or use the terminal. `oms-v2 run` asks on a terminal. A follow-up is asked for like any other
+  run. Without anyone to ask, as in `pi -p`, the run is refused; `oms-v2 run --paid`
+  is for your own scripts.
+- `require_paid_confirmation = false` takes the question away: "asks you" becomes
+  "runs". The last two rows may then also be OMS's first choice, and its
+  fallback with `allow_paid_fallback = true`. An `[accounts]` key never is.
+- `allow_credit_overage` is another matter: it lets a plan spend its credits.
+- **What this cannot stop.** The main model has a shell. It could add `--paid`,
+  which `run --help` lists, change the config, fake a terminal, talk to
+  `oms-v2 serve` itself, or call a paid API without OMS. Keep a key
+  out of the environment Pi starts in if that worries you, and set a limit with
+  the provider.
+
+### Several accounts
+
+Every provider can have more logins next to the one its CLI uses by itself: other
+subscriptions, or API keys. Each gets a name in `config.toml`:
+
+```toml
+[accounts.codex-work]              # another subscription
+provider = "codex"
+
+[accounts.claude-api]              # an API key
+provider = "claude"
+key_env = "WORK_ANTHROPIC_KEY"     # the variable that holds the key, not the key
+metered = true                     # allow paid use of this account, after a question
+
+[accounts.router]                  # a key for one of Pi's providers
+provider = "pi"
+pi_provider = "openrouter"
+key_env = "WORK_OPENROUTER_KEY"
+key_as = "OPENROUTER_API_KEY"      # the name Pi knows it by, if another
+metered = true
+```
+
+`oms-v2 cli codex-work login` logs in (`auth login` for claude and
+`auth login PROVIDER` for pi); `oms-v2 cli codex-work` opens that CLI as that
+account. Restart OMS after a change of the file.
+
+- **Use.** The name works wherever a provider's does: `--provider codex-work`, in
+  a request to the main model, in `order`. `/oms use codex-work` in Pi puts it in
+  the place of `codex` until Pi quits, and `/oms use codex` goes back. Each
+  account has its own limits, places and failure record; a follow-up stays with
+  the account that holds the session. `deny_providers` covers every account of a
+  provider.
+- **Directory.** A login lives in its own directory,
+  `~/.local/state/oms-v2/accounts/NAME`, or in an existing one given as `home`.
+  For Pi keys kept in `models.json` or `auth.json`, set `home = "~/.pi/agent"`.
+- **Keys.** OMS hands a key only to a worker of its account and removes it from
+  everything it records. The CLI gets it as an environment variable, so programs
+  that this worker starts can read it. A paid account runs only when a request names it and
+  [you agree](#paid-runs), never from `order`, as a fallback or through `/oms use`.
+  OMS sees no spending for keys; set a limit with the provider.
+- **No rotation.** OMS uses two subscriptions of one provider in turn only if you
+  put both in `order`. Whether that is allowed is up to the provider's terms.
+
+| | Login directory | Key |
+|---|---|---|
+| codex | `CODEX_HOME` | `CODEX_API_KEY`; a wrong key shows in the first run only |
+| claude | `CLAUDE_CONFIG_DIR` | `ANTHROPIC_API_KEY` |
+| kiro | `XDG_DATA_HOME`, which tools the worker runs see as well | `KIRO_API_KEY`, which OMS treats as paid even if a plan covers it |
+| agy | `HOME`, so its worker also misses your Git, SSH and toolchain settings | none; use Pi with `pi_provider = "google"` |
+| pi | `PI_CODING_AGENT_DIR` | the variable of each provider |
+
+Checked with empty directories: each CLI kept the accounts apart. A false key
+reached OpenAI, Anthropic and, through Pi, Google, which refused it; Kiro lists no
+models for one. A second real login and a paid run were not tried.
+
+`home` under `[providers.codex]` replaces the CLI's own login instead of adding one.
+
+### Pi's providers
+
+Pi reaches models through logins of its own, API keys and custom providers in its
+`models.json`. OMS asks Pi which models it can use now (RPC `get_available_models`,
+offline) and, for each provider among them, which kind of credential it has
+(`auth check --no-refresh`); it reads no credential and calls no model. Each model gets
+its class, its maker (`vendor`) where the id tells it, and where it computes
+(`execution_location`):
+
+| Class | What | Runs |
+|---|---|---|
+| `subscription` | a sign-in Pi documents as a plan, at that plan's own address | also picked by OMS, where `[providers.pi]` lists name fragments |
+| `unknown` | another sign-in, such as OpenAI's at api.openai.com (an API organization may pay for it per token, which OMS cannot tell), or a plan sign-in sent to another address | only when named, with `subscription_only = false`, as a paid run |
+| `metered` | an API key | only when named, as a [paid run](#paid-runs) |
+| `local` | an `http(s)` endpoint on this computer (`localhost` or a loopback address such as `127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`; `0.0.0.0` is not one) or on one listed in `own_hosts`, by exact name; an address with `\` or another sign a URL parser could read otherwise is `cloud` | when named, and for light work once it has worked ([below](#models-on-your-computers)) |
+
+```toml
+[providers.pi]
+own_hosts = ["gpu-box"]             # computers of yours that serve models to Pi
+```
+
+Pi's Anthropic sign-in is not used for workers: Anthropic keeps plan logins in its own
+client, and `claude` is there. A Google sign-in in Pi that does not work concerns Pi
+alone; agy has its own. One model through several routes stays several routes, each
+with its own account and limits; `vendor` says that they are one model. Each model
+also carries `last_verified_at`, when a run of that account on it last succeeded,
+taken from the run records. In the pane each provider in Pi has a row, such as
+`github-copilot  available · Pi reports no limits` or `ollama  local · qwen… · up` (`down`,
+or `not checked` before routing has looked at its server).
+
+### Pi's own model
+
+Workers are checked by the core. The main model belongs to Pi, so the extension
+checks it, from the kind of login only. `/oms quota` shows the result:
+
+| | |
+|---|---|
+| `verified subscription` | a plan login of a provider Pi documents as one; sent |
+| `local` | an endpoint on this machine; sent |
+| `verified metered` | an API key, or a Claude login, which Anthropic bills per token in Pi; stopped |
+| `unknown billing` | virtual models, unknown logins (OpenAI's sign-in at api.openai.com among them), keys that may belong to a plan; stopped |
+
+Pi cannot refuse a model switch, so the request is stopped before it is sent:
+prompts, follow-ups, retries, compaction and cache warming. Not covered: Pi
+without this extension, calls other extensions make on their own, and credits a
+plan may spend by itself. Name a provider in `allow_main_providers` to use it
+anyway; workers stay on subscriptions.
+
+## How one is chosen
+
+A provider or model you name is used or refused, never replaced. Otherwise the
+first one in `order` that can do the job is taken, moved down or up by what can
+be observed:
+
+1. failed twice in the last ten minutes: last
+2. for opinions, reviews and checks, same vendor as the main model: later
+3. little of its plan left: later, from 90% used, or from 70% for work that is
+   not `deep`
+4. at least half left in a window that resets within the hour: earlier, also not
+   for `deep` work, because what is left expires
+5. only when all those rules tie, compare outcomes for that exact login, model,
+   action and read/write mode over the last 28 days. Every tied candidate needs
+   eight distinct completed runs with a clear verdict or a patch applied in OMS.
+   For this comparison, an effort suffix on a Gemini or versioned Claude slug
+   does not change the model. Dotted and dashed Claude versions and their date
+   stamps follow the served-model check. Provider-qualified names stay distinct.
+   At least 75% accepted ranks before 50–74%, then below 50%. Configured order
+   breaks the remaining ties and wins if anyone lacks evidence. These thresholds
+   are conservative defaults, not a measured prediction of quality.
+
+An explicit verdict takes precedence over patch application for routing.
+A reply, a test failure alone, partial or superseded work, infrastructure failures
+and cancellations do not train this preference. It uses the existing bounded
+usage files, never prompt or source text. It cannot add a provider, change a
+named model, resume elsewhere, turn a paid account into a fallback or override
+eligibility or quota. The run's route records these reasons and why others were skipped. Its
+`candidates` list every login looked at, once each: `chosen`, `fallback`,
+`tried` (ran first and failed) or `skipped`, with its reasons and, for a skip,
+the failure kind: little quota left with the share, a capability the adapter
+lacks (`write` for Kiro), a missing login, a paid account, or a login outside
+`order` (Kiro and Pi by default), which is never read for it; Pi is read when a
+model on your computers may take the run. `oms-v2 run
+--dry-run`, `route.resolve` and `oms_status about=models` show the same list
+without asking a model; the Hub's report shows it for a run. Small tasks need
+no worker at all; the tool text tells the main model so.
+
+A dry run also reports observed **cost**, not a recommendation. For each
+eligible choice it matches the final login, model, action and read/write mode
+in the last 28 days. It gives the sample size, unsuccessful count (including
+cancellations), median seconds from request to finish including queueing and
+fallbacks, and median input tokens where reported. Zero on old rows cannot be
+distinguished from missing usage, so only positive counts enter that median.
+Fewer than eight runs are flagged as a small sample. Different tasks, machine
+loads and cache policies can be mixed. These figures neither change the route
+nor predict quality or price. Add the main session's preparation, integration,
+rework and verification costs when deciding whether delegation is worthwhile.
+Actual worker starts do not scan the ledger again for this explanation.
+
+### Models on your computers
+
+A model that Pi reaches on this computer or on one in `own_hosts` costs nothing and
+uses no plan, so OMS also picks it unnamed, through Pi's own login, when all of
+these hold:
+
+- its server lists it: `GET {baseUrl}/models` answers within 1 s in all, over plain
+  HTTP and without a key, in at most 256 KiB. This computer is reached without a name
+  lookup. The answer holds for 60 s for every session; only routing asks, never the
+  HUD, and OMS never starts or stops the server. The address OMS keeps and shows has
+  no user name, password, query or fragment.
+- a run on it at the same address has succeeded before (`last_verified_at`): name it
+  once to start, and again after its `baseUrl` changes.
+- the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless
+  it asks for `deep`, or a subtask or write run of the `fast` profile. `deep` work,
+  verification and larger reviews stay on the plans.
+- the task and diff, at about 4 characters a token, take at most half of its
+  context window; the rest is for its instructions, what it reads and its answer.
+
+For `fast` work it ranks first; for other light work it is the fallback after the
+plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands
+the run to it instead of a wait for a reset. A recent failure moves it last like any other, and
+`on_quota_exhausted = "stop"` still stops. The route says why, as `local: up,
+verified 2h ago, a read-only question`, or why not, as `local models:
+vllm/qwen4: down (connection refused)`. Before the run starts on it, OMS asks the
+server again, and one that is down by then is passed over with `transport_error`. A failed run falls back as usual and is
+recorded. Its server takes `[local] workers` runs at once (4 unless set), named or
+not, since it is usually one GPU; `localhost`, `127.0.0.1` and `[::1]` on one port
+are one server. These runs do not count against Pi's `max_provider_workers`. When
+all are taken, a run OMS picked it for moves on to its next choice (`limit_reached`
+in its attempts) and waits only when it is the last. `[local] auto = false` turns
+the unnamed choice off.
+
+Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
+on loopback only, a worker about to start also checks `/metrics` without a key
+(200 ms limit). A nonempty vLLM waiting queue, a running request gauge at or
+above `[local] workers`, or KV cache at least 95% full sends an automatic
+choice to the next eligible route. Each gauge is checked separately, without
+adding OMS slots to requests that may already include those workers. A named server instead
+waits up to 30 seconds, less with a shorter request timeout, then reports the
+limit. Missing or unfamiliar metrics are unknown, not proof of free memory;
+the worker limit still applies. This does not reserve a GPU, stop other work,
+start a server or infer available VRAM from a model's name.
+
+agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
+exists, but Google ranks it beside Neon, not above it, both draw on the same
+quota, and it has no `xhigh`. Name it if you want it.
+
+agy's own `3p` allowance also covers its Claude models (Opus, Sonnet), with
+buckets apart from Gemini's. Automatic choice takes Gemini first; once Gemini's
+group is at 95% used or more and `3p` has room, agy's Claude model stands in
+(Opus for deep work, otherwise Sonnet, at the catalog's default effort), and the
+run's route says why. A missing or expired reading for the other group is not
+spare capacity. A malformed bucket or remaining fraction outside [0, 1]
+cannot confirm a subscription. For reviews these count as Anthropic, so a Claude main
+model ranks them below another vendor. Argon and the orchestrators stay out of
+automatic choice. Naming a model still works as before.
+
+agy's allowance and login are its own entitlement. `agy usage --json` names
+groups of models (Gemini; Claude and GPT) with a weekly and a five-hour limit and
+says no tier, so OMS shows the plan as "tier not reported" and never as Ultra or
+Pro. A Google AI Ultra login elsewhere (Gemini web, Pi) has nothing to do with
+it, and OMS never copies agy's credentials into Pi. Each model's quota group is
+the one whose usage listing names it; the model-id prefix only stands in when
+usage says nothing.
+
+agy reports the model it served, with an effort suffix (`claude-sonnet-5-5-low`).
+OMS strips the suffix, a `provider/` prefix and a date stamp, then compares with
+the model it asked for. The same model says nothing. Another model of the same
+vendor adds a note ("served X instead of Y") to the run record and result. A model
+of another vendor (asked for Gemini, served Claude) sets `served_mismatch`, is
+said plainly in the result, shows as `≠model` in the Agent Hub, and does not clear
+the provider's recent failures. If you named the model, the run fails with
+`model_substituted` and keeps the text; without a named model it stays a success of
+what ran, never of Gemini. The check applies to every provider that reports a served model.
+
+Efforts come from each CLI's own catalog, per model. An effort a model lacks is
+an error. Pi would lower it silently, so OMS asks Pi for its model map first.
+
+Places are file locks that the kernel frees when a session ends or dies, so a
+crash leaves none behind. A run that finds all of them taken waits and says so;
+nothing decides who is next.
+
+## How models are shown
+
+In the Agent Hub, `/oms quota` opens **subscriptions**. Connected accounts appear
+automatically. Codex 개인 and 학교 label the default personal plan and education
+plans without changing login IDs. Each quota group shows its tightest window or
+an overriding restriction. `a` includes missing and signed-out logins.
+
+`/oms models` groups the catalog, marks the current Pi model with `★ Main` and
+shows a shared Codex ID once. Use ↑/↓ to select, Space to fold or expand, and `a`
+to include older models. In either tab, Enter shows details (including separate
+routes and prices), Esc goes back, and `r` refreshes both tabs. Browsing uses one
+snapshot. On open and refresh, the Hub and the separate tmux HUD pane ask up to eight configured plain HTTP
+loopback endpoints for their model lists in parallel (one second, no key or
+inference). Online means the server listed that ID, not that a run succeeded.
+This check does not change routing's cache or contact other computers.
+
+Opening a model's details reads 28 days of local run history once per snapshot.
+Each login and full model ID has its own success count, median execution time
+(excluding queue time), verify results and patch decisions where available.
+Adoption includes partial acceptance. These counts describe past runs, not a
+quality rating or permission to use a model. No samples means unknown. With an
+older core that cannot group by route, details omit the history.
+
+`oms-v2 models`, account details and `oms_status about=models`
+show each account's models from the core's one view (`models` of
+`providers.list`). It reads the shape of names, never a list of them:
+
+- The family of a model is its name without version numbers and date:
+  `gpt-9.2-sol`, `gpt-9.1-sol` and `gpt-9-sol` are one family. Only the newest of
+  each family is shown.
+- A dated snapshot (`…-2026-01-02`, `…-20260102`) goes behind the same name
+  without the date. A variant `<name>-<word>` (`-healthcare`, `-mini`) goes behind
+  `<name>` and is named on its row as `+healthcare`.
+- What automatic routing picks on that account for each profile by its settings
+  stays, marked `default` (an ask's profile), `fast` or `deep`; a spent plan keeps
+  these marks. So does a model that a run of that account last succeeded on in the
+  past 30 days, as far as the kept run records go (`used 3d ago`). A model on this
+  computer is marked `local`, and `only when named` where routing runs it only then.
+- An account that needs a login, or is a metered API key, is one line with its
+  count. So is a group of Pi's models paid for otherwise than the account, such as
+  an API key Pi found: `openai (billing unknown): 45 models, run only when named`.
+- An account that shows the same models as an earlier one says `same as codex`,
+  or `same models as codex, but:` with the rows whose efforts differ.
+- Each account ends with `+N older hidden`, and the view with how to list them
+  all: `oms-v2 models --all`, `/oms models all`, the Hub's `a`, or
+  `oms_status about=all_models`.
+
+Nothing is taken out of routing: a hidden model still runs when a request names
+it, and `oms-v2 --json models` keeps the whole catalog.
+
+## Settings
+
+`~/.config/oms-v2/config.toml`, all optional; these are the defaults:
+
+```toml
+order = ["codex", "claude", "agy"]
+pass_env = []                       # more variables for workers, `NAME` or `PREFIX*`
+sandbox_read = []                   # more folders Pi workers may read, such as a Python environment
+tmux = true                         # open Pi inside tmux, so that it outlives its terminal
+bash = true                         # background commands and shorter output in Pi; false leaves its bash alone
+
+[hud]                               # or only `hud = "auto"`
+mode = "auto"                       # or "compact", "minimal", "sidebar", "off"
+height = "auto"                     # the pane above Pi follows its content; or 2 to 60 rows
+mouse = true                        # mouse in OMS's own tmux server: drag the pane's border; false leaves tmux's setting
+
+[notify]
+desktop = false                     # also tell the desktop when long work ends or waits for you
+via = "auto"                        # notify-send with a local display, else the terminal; or "terminal", "notify-send"
+
+[billing]
+subscription_only = true
+allow_metered_api = false           # needs subscription_only = false as well
+allow_paid_fallback = false
+require_paid_confirmation = true    # ask before each run that may be paid per use
+paid_approval_minutes = 0           # how long "every run on this account" holds; 0: the session
+allow_credit_overage = false
+strict_no_overage = false           # run only where nothing beyond the plan can be spent
+allow_main_providers = []           # Pi providers the main model may use anyway
+on_quota_exhausted = "switch_or_stop" # to another subscription; or "stop"
+overage_margin_percent = 2.0
+recheck_secs = 60                   # limits during a run, where the stream lacks them
+
+[limits]
+max_parallel_workers = 3            # per Pi session
+max_global_workers = 6              # over all sessions of this user
+max_provider_workers = 3            # over all sessions, for one account
+max_nested_depth = 1
+max_fallbacks = 2
+timeout_secs = 1800                 # an agent run, a verify command, a goal's check
+keep_runs = 200
+
+[goal]
+check_sandbox = true                # a goal's check: no network, an empty home
+
+[local]
+auto = true                         # models on your computers also for light work, unnamed
+workers = 4                         # runs at once on one server of yours
+
+[providers.agy]                     # name fragments, matched against the catalog
+fast = ["hydrogen"]
+balanced = ["neon"]
+deep = ["neon"]
+exclude = ["argon", "orchestrator"]                 # never automatic, still usable by name
+```
+
+A repository can only narrow this, in `.oms-v2.toml`:
+
+```toml
+deny_providers = ["agy", "kiro"]    # or one login of Pi: "pi/xai"
+```
+
+Files in nested directories add to it and cannot take anything back. `codex` and
+`agy` also cover the same vendor's login in Pi. An unknown name or a file that
+cannot be read refuses every run there, so a typo does not open the project.
+
+## Advisor
+
+`/oms advisor MODE` applies to the Pi session. The files before and after a turn
+are compared, so edits by a shell command, a formatter, a generator or Git count,
+and work that was already there does not.
+
+- `off`: the default.
+- `manual`: says when a change is worth a review. `/oms advisor now` asks for one.
+- `smart`: reviews code when a check failed on the way, the request mentions a
+  review, at least 3 code files or 30 lines changed. Prose, lock files and layout
+  do not count. It cannot tell that a short change is numerically delicate; use
+  `now` for that.
+- `always`: reviews every turn that changed a file.
+
+The same change is reviewed once. Advice waits for your next prompt and starts no
+turn of its own, so it cannot trigger another review.

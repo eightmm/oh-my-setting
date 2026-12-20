@@ -1,0 +1,140 @@
+{
+  "protocol_version": 5,
+  "methods": {
+    "initialize": ["bash", "batch_verify", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "notify", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
+    "providers.list": ["models", "providers"],
+    "route.resolve": ["candidates", "choices", "excluded"],
+    "agent.run": ["duplicate", "run"],
+    "agent.wait": ["run"],
+    "agent.list": ["runs"],
+    "agent.get": ["run"],
+    "agent.result": ["run", "text"],
+    "agent.output": ["next", "text"],
+    "agent.events": ["events", "seq"],
+    "agent.patch": ["cut", "files", "text"],
+    "agent.steer": ["delivery", "duplicate", "run", "why"],
+    "agent.cancel": ["run"],
+    "agent.withdraw": ["runs"],
+    "agent.verdict": ["run"],
+    "agent.independent": ["comparison", "group", "runs"],
+    "agent.batch": ["comparison", "group", "runs"],
+    "agent.group": ["comparison", "group", "runs"],
+    "projects.overview": ["projects"],
+    "usage.summary": ["summary", "text"],
+    "job.start": ["run"],
+    "output.digest": ["dropped", "text"],
+    "workspace.changes": ["files", "tree"],
+    "workspace.status": [
+      "added", "ahead", "behind", "branch", "changed", "commit", "conflicts", "deleted", "linked", "name", "staged", "untracked"
+    ],
+    "github.status": ["again_secs", "reading"],
+    "machines.status": ["again_secs", "machines", "work"],
+    "machines.jobs": ["clusters", "jobs", "text"],
+    "machines.fit": ["machines", "text"],
+    "history.list": ["entries", "root"],
+    "history.record": ["entry", "files", "tree"],
+    "history.show": ["files", "left_out", "text", "total"],
+    "history.undo": ["already", "conflicts", "entry", "files", "left_out", "new_modes", "total"],
+    "goal.get": ["elsewhere", "goal"],
+    "goal.update": ["goal", "next"],
+    "memory.recall": ["assessments", "entries", "text"],
+    "memory.save": ["entry", "known", "similar"],
+    "memory.forget": ["entry"],
+    "bench.recent": ["text"],
+    "verify.discover": ["checks", "skipped", "text"],
+    "schedule.set": ["digest", "needs_approval", "schedule"],
+    "schedule.list": ["schedules", "timer"],
+    "shutdown": []
+  },
+  "notifications": {
+    "agent.started": ["run"],
+    "agent.progress": ["activity", "id", "resume_at", "seq", "status"],
+    "agent.finished": ["run"],
+    "agent.group_finished": ["comparison", "group", "runs"],
+    "schedule.fired": ["earlier", "fire", "schedule"]
+  },
+  "run": [
+    "action", "activity", "attempts", "candidates", "changed_files", "created_at", "cwd", "effort", "error",
+    "evidence", "exit_code", "findings", "finished_at", "group", "id", "instructions", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
+    "provider_session", "root", "route", "served_mismatch", "served_model", "served_note", "seq", "session", "started_at", "status", "summary",
+    "task", "tools", "usage", "verdict"
+  ],
+  "group": [
+    "base", "check_required", "combined", "created_at", "cwd", "finished_at", "id", "kind", "main_provider", "notes", "parts", "root",
+    "session", "status", "task"
+  ],
+  "project": [
+    "changed_at", "changes", "counts", "current", "goals", "ids", "name", "needs_you", "root", "sessions", "summary"
+  ],
+  "project_counts": ["done", "failed", "patches", "running", "waiting"],
+  "usage_summary": ["by", "groups", "quota", "since"],
+  "usage_group": [
+    "adopted", "cached_tokens", "cancelled", "credits", "failed", "failures", "fell_back", "input_tokens", "key", "mean_secs", "mean_wait_secs", "median_secs",
+    "output_tokens", "patches", "runs", "succeeded", "verified"
+  ],
+  "usage_trend": ["first_at", "first_used", "last_at", "last_used", "login", "readings", "resets_at", "window"],
+  "group_part": ["after", "error", "label", "outside", "runs", "scope", "state", "task"],
+  "group_combined": ["conflicts", "notes", "omitted", "parts", "patch", "unchanged", "verified"],
+  "group_comparison": ["answers", "differences", "notes"],
+  "group_answer": ["evidence", "label", "model", "run", "same_model_as", "same_vendor_as_caller", "tools"],
+  "shelf": ["all", "hidden", "id", "lines"],
+  "provider": [
+    "account", "auth", "auth_method", "billing", "capabilities", "checked_at", "id", "models", "models_source", "notes",
+    "plan", "program", "provider", "quota", "sandbox", "state", "transport", "vendor", "version"
+  ],
+  "change": [
+    "after", "at", "before", "files", "gone", "id", "kind", "label", "left_out", "of", "session", "total"
+  ],
+  "hosted": ["checks", "commit", "pull", "pushed_at", "repo"],
+  "checks": ["bad", "cancelled", "failed", "passed", "pending", "skipped", "state", "unseen"],
+  "pull": [
+    "base", "checks", "commit", "here", "merge", "merged_as", "number", "remarked_at", "repo", "review", "state", "title",
+    "unresolved", "url"
+  ],
+  "machine": ["last", "name", "network", "notes", "role", "scheduler", "state", "submit", "until", "uses"],
+  "work": [
+    "changed", "changed_there", "command", "commit", "computer", "directory", "head", "id", "machine", "place", "progress", "project",
+    "seen_at", "slurm", "started_at"
+  ],
+  "job": [
+    "account", "cpus", "directory", "elapsed", "exit", "gpu_type", "gpus", "id", "limit", "memory", "name", "nodes", "output", "partition",
+    "reason", "state", "submitted_at", "task"
+  ],
+  "cluster": ["accounting", "detail", "name", "observed_at", "status"],
+  "cluster_job": [
+    "elapsed", "exit", "gpu_type", "gpus", "id", "left", "machine", "name", "oms", "output", "part", "partition", "phase",
+    "reason", "state", "submitted_at", "task"
+  ],
+  "memory": [
+    "content", "created_at", "id", "key", "kind", "last_verified", "machine", "project", "replaces", "scope", "source", "status", "updated_at"
+  ],
+  "fit": ["eligible", "free", "name", "unknown", "why"],
+  "error": ["code", "data", "message"],
+  "event_kinds": ["status", "activity", "instruction", "recovered", "truncated"],
+  "run_status": [
+    "queued", "waiting", "starting", "running", "succeeded", "failed", "timed_out", "cancelled", "interrupted", "orphaned"
+  ],
+  "deliveries": ["queued", "in_prompt", "sent", "acknowledged", "rejected", "unsupported"],
+  "actions": ["ask", "delegate", "review", "verify"],
+  "run_actions": ["ask", "delegate", "review", "verify", "job", "remote"],
+  "remote_run": ["remote"],
+  "verdicts": ["accepted", "partially_accepted", "rejected", "superseded"],
+  "memory_scopes": ["user", "machine", "project", "task", "experiment"],
+  "memory_kinds": ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"],
+  "memory_sources": ["explicit_user_instruction", "user_confirmed", "inferred"],
+  "verify_check": ["command", "declared", "dir", "kind", "last", "last_seconds", "scope", "sources"],
+  "verify_result": ["cause", "command", "commit", "cwd", "environment", "evidence", "exit_code", "finished_at", "log", "machine", "run", "started_at", "state", "summary", "tree"],
+  "check_kinds": ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"],
+  "check_scopes": ["affected", "full"],
+  "result_states": ["passed", "failed", "blocked", "inconclusive", "stale"],
+  "failure_cause": ["cause", "evidence"],
+  "failure_causes": ["code", "environment", "dependency", "network", "resources", "timeout", "flaky", "pre_existing", "unknown"],
+  "schedule": [
+    "approved", "created_at", "cwd", "do", "ended_at", "fires", "history", "id", "next_due",
+    "pending", "schema", "session", "state", "until", "when", "why"
+  ],
+  "schedule_saved_warning": ["digest", "needs_approval", "note", "schedule"],
+  "schedule_fire": ["at", "count", "due", "late_secs", "note", "outcome", "run", "status"],
+  "schedule_states": ["active", "paused", "done", "cancelled", "expired", "failed"],
+  "schedule_outcomes": ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"]
+}

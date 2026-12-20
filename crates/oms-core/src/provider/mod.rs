@@ -1,0 +1,866 @@
+//! One file per official agent CLI: how to probe it, how to start a worker and
+//! how to read its event stream. Adding a provider touches only this directory.
+use crate::{
+    billing,
+    config::{Config, Login, Paths},
+    process::{self, Spec},
+    quota::Quota,
+    types::{Failure, FailureKind, Mode, Result, Usage},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    ffi::OsString,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+mod agy;
+mod caps;
+mod claude;
+mod codex;
+mod kiro;
+pub mod pi;
+
+pub use caps::{Capabilities, Capability, Support};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Codex,
+    Claude,
+    Agy,
+    Kiro,
+    Pi,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    Subscription,
+    Metered,
+    Unknown,
+    /// An endpoint on this computer or on one the user named: nobody bills it.
+    Local,
+}
+
+/// Where a model computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Location {
+    /// The vendor's or a service's servers.
+    Cloud,
+    /// This computer.
+    Local,
+    /// Another computer the user named in `own_hosts`.
+    Remote,
+}
+
+/// Where a provider stands before a run. Whether more than the plan can be spent
+/// is a separate question; see [`crate::quota::Overage`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// A plan login with a current reading below its limit.
+    Available,
+    /// A plan login; the last reading is too old to say what is left.
+    QuotaStale,
+    /// A plan login that shows no limits.
+    QuotaUnknown,
+    Exhausted,
+    Metered,
+    /// No login, or one that cannot be tied to a plan.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Auth {
+    Ok,
+    Required,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelInfo {
+    pub id: String,
+    /// Empty when the provider does not say.
+    pub efforts: Vec<String>,
+    pub default_effort: Option<String>,
+    pub quota_group: Option<String>,
+    /// Tokens, where the catalog says so.
+    pub context_window: Option<u64>,
+    /// Who made the model, the same through every route to it; unknown stays empty.
+    #[serde(default)]
+    pub vendor: Option<String>,
+    /// Who pays for it, where an account reaches models that are paid for in more than
+    /// one way, as Pi does. Empty for the account's own billing.
+    #[serde(default)]
+    pub billing: Option<Billing>,
+    #[serde(default)]
+    pub execution_location: Option<Location>,
+    /// When a run of this account on this model last succeeded, from the run records.
+    #[serde(default)]
+    pub last_verified_at: Option<i64>,
+    /// For a model on a computer of the user's: the address its server answers at,
+    /// without a user name or password.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// For a model on a computer of the user's: whether its server listed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<Health>,
+}
+
+/// What `GET {endpoint}/models` said about a model; no model is called.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Health {
+    pub up: bool,
+    /// Why it is down, such as `connection refused`, or what it listed instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub checked_at: i64,
+}
+
+impl ModelInfo {
+    pub fn named(id: impl Into<String>) -> Self {
+        let id = id.into();
+        Self {
+            vendor: vendor(&id).map(Into::into),
+            id,
+            efforts: Vec::new(),
+            default_effort: None,
+            quota_group: None,
+            context_window: None,
+            billing: None,
+            execution_location: None,
+            last_verified_at: None,
+            endpoint: None,
+            health: None,
+        }
+    }
+}
+
+/// The vendor behind a harness, provider or model id, to tell opinions apart and to
+/// group the routes to one model.
+pub fn vendor(id: &str) -> Option<&'static str> {
+    let id = id.to_ascii_lowercase();
+    let named = |words: &[&str]| words.iter().any(|w| id.contains(w));
+    match () {
+        () if named(&["openai", "codex", "gpt"]) => Some("openai"),
+        () if named(&["anthropic", "claude"]) => Some("anthropic"),
+        () if named(&["google", "agy", "gemini"]) => Some("google"),
+        () => None,
+    }
+}
+
+/// A login label is not evidence of which vendor served a model. Only the
+/// built-in single-vendor CLIs can stand in for a missing model name.
+pub fn vendor_of(run: &crate::types::RunRecord) -> Option<&'static str> {
+    let model = run.served_model.as_deref().or(run.model.as_deref());
+    model.and_then(vendor).or(match run.provider.as_deref() {
+        Some("codex") => Some("openai"),
+        Some("claude") => Some("anthropic"),
+        _ => None,
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Status {
+    /// The account, which for a CLI's own login is the provider.
+    pub id: String,
+    /// The CLI behind it.
+    pub provider: String,
+    pub vendor: String,
+    pub transport: String,
+    pub program: Option<PathBuf>,
+    pub version: Option<String>,
+    pub auth: Auth,
+    pub auth_method: Option<String>,
+    pub plan: Option<String>,
+    /// Tells two accounts apart without naming either.
+    pub account: Option<String>,
+    pub billing: Billing,
+    /// What the login and the limits allow now, for the model with most left.
+    pub state: State,
+    pub models: Vec<ModelInfo>,
+    pub models_source: String,
+    pub quota: Option<Quota>,
+    pub capabilities: Capabilities,
+    /// The bwrap that the probe found to confine write runs, for a CLI that has
+    /// no sandbox of its own.
+    #[serde(default)]
+    pub sandbox: Option<PathBuf>,
+    pub notes: Vec<String>,
+    pub checked_at: i64,
+    /// When this process read it, to the instant; `checked_at` counts whole seconds.
+    #[serde(skip)]
+    pub read: Option<std::time::Instant>,
+    /// Why the limits could not be read, where asking for them failed; not where the
+    /// provider has none to report.
+    #[serde(skip)]
+    pub unread: Option<String>,
+}
+
+impl Status {
+    pub fn new(id: &str, vendor: &str) -> Self {
+        Self {
+            id: id.into(),
+            provider: id.into(),
+            vendor: vendor.into(),
+            transport: "official_cli".into(),
+            program: None,
+            version: None,
+            auth: Auth::Unknown,
+            auth_method: None,
+            plan: None,
+            account: None,
+            state: State::Unknown,
+            billing: Billing::Unknown,
+            models: Vec::new(),
+            models_source: "unknown".into(),
+            quota: None,
+            capabilities: Capabilities::default(),
+            sandbox: None,
+            notes: Vec::new(),
+            checked_at: crate::now(),
+            read: None,
+            unread: None,
+        }
+    }
+    pub fn installed(&self) -> bool {
+        self.program.is_some()
+    }
+    /// A reading kept after one that failed.
+    pub fn standing_in(&self) -> bool {
+        self.quota.as_ref().is_some_and(|q| q.kept)
+    }
+    /// The note for limits that could not be read, kept to tell a failure from none.
+    pub fn unread(&mut self, why: String) {
+        self.notes.push(why.clone());
+        self.unread = Some(why);
+    }
+}
+
+/// A run after routing: everything an adapter needs to build its command.
+pub struct Job<'a> {
+    pub program: &'a Path,
+    pub prompt: &'a str,
+    pub model: &'a ModelInfo,
+    pub effort: Option<&'a str>,
+    pub mode: Mode,
+    pub resume: Option<&'a str>,
+    pub cfg: &'a Config,
+    pub paths: &'a Paths,
+    /// Where the worker starts: the repository, or in a write run its copy.
+    pub cwd: &'a Path,
+    /// The disposable copy of a write run.
+    pub copy: Option<&'a Path>,
+    /// The bwrap that confines a write run, from the probe.
+    pub sandbox: Option<&'a Path>,
+}
+
+pub struct Command {
+    pub args: Vec<OsString>,
+    pub stdin: Vec<u8>,
+    /// Added to the worker's environment.
+    pub env: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Session(String),
+    Served(String),
+    /// Assistant text so far; the last one stands in when a run is cut short.
+    Text(String),
+    /// A streamed fragment of the current text.
+    Delta(String),
+    Tool {
+        name: String,
+        detail: String,
+        failed: bool,
+    },
+    Usage(Usage),
+    /// The account is now paying beyond its plan.
+    Overage,
+    /// The worker received the instruction with this id.
+    Received(String),
+    /// The account's usage limit refused a request; it resets at these Unix seconds.
+    Resets(i64),
+    /// The provider's own end marker, with the final text when it carries one.
+    Done(Option<String>),
+    Error(Failure),
+}
+
+impl Kind {
+    pub const ALL: [Kind; 5] = [Kind::Codex, Kind::Claude, Kind::Agy, Kind::Kiro, Kind::Pi];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+            Self::Kiro => "kiro",
+            Self::Pi => "pi",
+        }
+    }
+    /// The longest one reading may take, all its questions together. Kiro's `/usage`
+    /// opens a chat, which takes longer while the computer is busy.
+    pub fn probe_limit(self) -> std::time::Duration {
+        // For tests that wait for CLIs that never answer.
+        let set = std::env::var("OMS_V2_PROBE_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok());
+        std::time::Duration::from_secs(
+            set.map(|s| s.clamp(1, 60))
+                .unwrap_or(if self == Self::Kiro { 25 } else { 15 }),
+        )
+    }
+    /// Whether its limits say if credits pay beyond the plan; agy and Kiro never do.
+    pub fn reports_overage(self) -> bool {
+        matches!(self, Self::Codex | Self::Claude)
+    }
+    /// The longest a reading may take: two tries.
+    pub fn read_limit(self) -> std::time::Duration {
+        2 * self.probe_limit() + std::time::Duration::from_millis(500)
+    }
+    fn program(self) -> &'static str {
+        match self {
+            Self::Kiro => "kiro-cli",
+            other => other.id(),
+        }
+    }
+    pub fn parse(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.id() == id)
+    }
+    /// Kiro and Pi serve many vendors; there the model id tells which.
+    pub fn vendor(self) -> &'static str {
+        match self {
+            Self::Codex => "openai",
+            Self::Claude => "anthropic",
+            Self::Agy => "google",
+            Self::Kiro | Self::Pi => "multiple",
+        }
+    }
+
+    pub fn command(self, job: &Job<'_>) -> Command {
+        match self {
+            Self::Codex => codex::command(job),
+            Self::Claude => claude::command(job),
+            Self::Agy => agy::command(job),
+            Self::Kiro => kiro::command(job),
+            Self::Pi => pi::command(job),
+        }
+    }
+
+    /// Another instruction for a working process, in the form it reads from
+    /// stdin, carrying `id` where the CLI reports receipt. None for a CLI that
+    /// reads one task, or a message only after it has ended the turn before; that
+    /// is no more than a follow-up.
+    pub fn message(self, text: &str, id: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Claude => Some(claude::message(text, Some(id))),
+            _ => None,
+        }
+    }
+
+    /// Events of one stdout line. Unknown shapes yield nothing, so a newer CLI
+    /// that adds event types keeps working.
+    pub fn events(self, row: &Value) -> Vec<Event> {
+        match self {
+            Self::Codex => codex::events(row),
+            Self::Claude => claude::events(row),
+            Self::Agy => agy::events(row),
+            Self::Kiro => kiro::events(row),
+            Self::Pi => pi::events(row),
+        }
+    }
+
+    /// Decides where this CLI keeps its login. agy and Kiro have no variable of
+    /// their own for that; `docs/providers.md` says what else moves with it.
+    pub fn home_env(self) -> &'static str {
+        match self {
+            Self::Codex => "CODEX_HOME",
+            Self::Claude => "CLAUDE_CONFIG_DIR",
+            Self::Pi => "PI_CODING_AGENT_DIR",
+            Self::Agy => "HOME",
+            Self::Kiro => "XDG_DATA_HOME",
+        }
+    }
+    /// The variable this CLI takes a key from. Pi has one for each provider.
+    pub fn key_env(self) -> Option<&'static str> {
+        match self {
+            Self::Codex => Some("CODEX_API_KEY"),
+            Self::Claude => Some("ANTHROPIC_API_KEY"),
+            Self::Kiro => Some("KIRO_API_KEY"),
+            Self::Agy | Self::Pi => None,
+        }
+    }
+    fn login_words(self) -> &'static str {
+        match self {
+            Self::Claude => "auth login",
+            Self::Pi => "auth login PROVIDER",
+            _ => "login",
+        }
+    }
+    pub fn find(self, cfg: &Config) -> Option<PathBuf> {
+        find_program(cfg.provider(self.id()).program, self.program())
+    }
+
+    /// Only the limits, for a look during a run. None when they cannot be read
+    /// or this provider tells a run about them itself.
+    pub async fn limits(
+        login: &Login,
+        cfg: &Config,
+        paths: &Paths,
+        program: &Path,
+    ) -> Option<Quota> {
+        let probe = Probe {
+            login,
+            cfg,
+            paths,
+            program: program.into(),
+        };
+        match login.kind {
+            Self::Codex => codex::limits(&probe).await,
+            _ => None,
+        }
+    }
+
+    /// Reads installation, login, catalog and quota. Never calls a model.
+    pub async fn probe(login: &Login, cfg: &Config, paths: &Paths) -> Status {
+        let kind = login.kind;
+        let mut status = Status {
+            provider: kind.id().into(),
+            capabilities: Capabilities::of(kind),
+            ..Status::new(&login.id, kind.vendor())
+        };
+        // The user's word counts even where the CLI cannot be asked.
+        let marked = login.account.metered;
+        if marked {
+            status.billing = Billing::Metered;
+        }
+        let Some(program) = kind.find(cfg) else {
+            status.notes.push("not installed".into());
+            status.capabilities.unavailable();
+            return status;
+        };
+        status.program = Some(program.clone());
+        if let Some(name) = &login.account.key_env
+            && std::env::var_os(name).is_none_or(|key| key.is_empty())
+        {
+            status.auth = Auth::Required;
+            status.notes.push(format!("{name} is not set"));
+            status.capabilities.unavailable();
+            return status;
+        }
+        let probe = Probe {
+            login,
+            cfg,
+            paths,
+            program,
+        };
+        status.version = probe
+            .text(&["--version"])
+            .await
+            .ok()
+            .and_then(|t| t.lines().next().map(|l| l.trim().to_string()));
+        match kind {
+            Self::Codex => codex::probe(&probe, &mut status).await,
+            Self::Claude => claude::probe(&probe, &mut status).await,
+            Self::Agy => agy::probe(&probe, &mut status).await,
+            Self::Kiro => kiro::probe(&probe, &mut status).await,
+            Self::Pi => pi::probe(&probe, &mut status).await,
+        }
+        // A CLI of one vendor runs that vendor's models on its servers, unless the id says otherwise.
+        for model in &mut status.models {
+            model.vendor = model
+                .vendor
+                .take()
+                .or_else(|| vendor(kind.vendor()).map(Into::into));
+            if kind != Self::Pi {
+                model.execution_location = Some(Location::Cloud);
+            }
+        }
+        // `pass_env` can hand a CLI's own login a key as well. Codex answers for
+        // the login then, but runs on the key.
+        let key = kind.key_env().is_some_and(|key| {
+            let env = probe.spec(&[]).env;
+            env.iter().any(|(name, v)| name == key && !v.is_empty())
+        });
+        // Whatever the CLI says: only a login can count as a subscription. A key
+        // account stays paid when its probe failed; the key is what is used.
+        let keyed = login.account.key_env.is_some() && status.auth != Auth::Required;
+        if marked || keyed || key && status.auth == Auth::Ok {
+            status.billing = Billing::Metered;
+        }
+        if status.auth == Auth::Required {
+            status.capabilities.unavailable();
+        }
+        if login.own() && login.account.key_env.is_none() && status.auth == Auth::Required {
+            let (id, how) = (&login.id, kind.login_words());
+            status
+                .notes
+                .push(format!("to log in: oms-v2 cli {id} {how}"));
+        }
+        status.checked_at = crate::now();
+        status
+    }
+}
+
+pub fn find_program(configured: Option<PathBuf>, name: &str) -> Option<PathBuf> {
+    if let Some(path) = configured {
+        return is_executable(&path).then_some(path);
+    }
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(name))
+        .find(|path| is_executable(path))
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+pub struct Probe<'a> {
+    pub login: &'a Login,
+    pub cfg: &'a Config,
+    pub paths: &'a Paths,
+    pub program: PathBuf,
+}
+
+impl Probe<'_> {
+    pub fn spec(&self, args: &[&str]) -> Spec {
+        Spec {
+            program: self.program.clone(),
+            args: args.iter().map(OsString::from).collect(),
+            env: billing::worker_env(self.cfg, self.login, process::own_env().into_iter()),
+            merged: false,
+            // A neutral directory, so no project settings apply.
+            cwd: self.paths.state.clone(),
+            stdin: Vec::new(),
+            hold_stdin: false,
+            timeout: Duration::from_secs(25),
+        }
+    }
+    pub async fn text(&self, args: &[&str]) -> Result<String> {
+        let (code, out, err) = process::capture(self.spec(args)).await?;
+        if code == 0 {
+            Ok(out)
+        } else {
+            let why = if err.trim().is_empty() { &out } else { &err };
+            Err(classify(why, code))
+        }
+    }
+    pub async fn json(&self, args: &[&str]) -> Result<Value> {
+        let text = self.text(args).await?;
+        serde_json::from_str(&text)
+            .map_err(|e| Failure::new(FailureKind::MalformedOutput, e.to_string()))
+    }
+    /// Sends `input` to a CLI that keeps talking and collects `N` replies.
+    /// `pick` turns an output row into the reply's position and body.
+    pub async fn ask<const N: usize>(
+        &self,
+        args: &[&str],
+        input: &str,
+        pick: impl Fn(&Value) -> Option<(usize, Value)>,
+    ) -> Result<[Value; N]> {
+        let mut spec = self.spec(args);
+        (spec.hold_stdin, spec.stdin) = (true, input.into());
+        let (_keep, cancel) = tokio::sync::watch::channel(false);
+        let mut replies = [const { None::<Value> }; N];
+        let mut helper = None;
+        let exit = process::run(
+            spec,
+            cancel,
+            |id| helper = Some(process::Helper::new(&id)),
+            |line| {
+                if let Ok(row) = serde_json::from_str::<Value>(line)
+                    && let Some((at, body)) = pick(&row)
+                    && let Some(slot) = replies.get_mut(at)
+                {
+                    *slot = Some(body);
+                }
+                replies.iter().any(Option::is_none)
+            },
+        )
+        .await?;
+        drop(helper);
+        if replies.iter().any(Option::is_none) {
+            return Err(classify(&exit.stderr, 1));
+        }
+        Ok(replies.map(Option::unwrap_or_default))
+    }
+}
+
+/// A short stand-in for an account id, which itself is never kept.
+pub fn fingerprint(id: &str) -> Option<String> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    id.hash(&mut hasher);
+    (!id.is_empty()).then(|| format!("{:08x}", hasher.finish() as u32))
+}
+
+/// Sorts a provider's diagnostic text. The text itself is always kept, so a
+/// wrong or missing class still leaves the reader the real message.
+pub fn classify(text: &str, code: i32) -> Failure {
+    use FailureKind::*;
+    const RULES: &[(FailureKind, &[&str])] = &[
+        // The provider declined the content; asking another one is not our call.
+        (PermissionDenied, &["flagged for", "usage polic"]),
+        (
+            UnsupportedModel,
+            &[
+                "invalid model",
+                "unknown model",
+                "model_not_found",
+                "not recognized as a known model",
+                "model is not supported",
+                "issue with the selected model",
+            ],
+        ),
+        (
+            QuotaExhausted,
+            &[
+                "usage limit",
+                "quota",
+                "resource_exhausted",
+                "limit reached",
+                "hit your limit",
+                "credits_required",
+                "out of credits",
+            ],
+        ),
+        (
+            RateLimited,
+            &[
+                "rate limit",
+                "rate_limit",
+                "too many requests",
+                "status 429",
+                "overloaded",
+            ],
+        ),
+        (
+            AuthRequired,
+            &[
+                "not logged in",
+                "please run /login",
+                "log in",
+                "sign in",
+                "signing in",
+                "refresh token",
+                "unauthorized",
+                "authentication",
+                "invalid api key",
+                "api key not valid",
+                "token expired",
+                "status 401",
+            ],
+        ),
+        (
+            PermissionDenied,
+            &[
+                "permission denied",
+                "not permitted",
+                "forbidden",
+                "status 403",
+            ],
+        ),
+        (
+            TransportError,
+            &[
+                "stream disconnected",
+                "connection",
+                "network",
+                "econnre",
+                "enotfound",
+                "etimedout",
+                "bad gateway",
+                "service unavailable",
+                "internal server error",
+            ],
+        ),
+    ];
+    let lower = text.to_lowercase();
+    let kind = RULES
+        .iter()
+        .find(|(_, words)| words.iter().any(|w| lower.contains(w)))
+        .map_or(
+            if code == 0 { Unknown } else { ProviderCrashed },
+            |(k, _)| *k,
+        );
+    // Cut last: half a key is no longer recognised as one.
+    let text = crate::scrub::redact(text.trim());
+    let message = if text.is_empty() {
+        format!("exit code {code} without a message")
+    } else {
+        crate::scrub::tail(&text, 1200).into()
+    };
+    Failure::new(kind, message)
+}
+
+fn text<'a>(row: &'a Value, key: &str) -> &'a str {
+    row.get(key).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn count(row: &Value, key: &str) -> u64 {
+    row.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// The most telling argument of a tool call, for one-line activity display.
+fn brief(input: &Value) -> String {
+    const KEYS: &[&str] = &[
+        "command",
+        "CommandLine",
+        "file_path",
+        "path",
+        "Path",
+        "pattern",
+        "query",
+        "url",
+    ];
+    let value = KEYS
+        .iter()
+        .find_map(|k| input.get(k).and_then(Value::as_str))
+        .unwrap_or_default();
+    let line = value.lines().next().unwrap_or_default();
+    crate::scrub::head(line, 160).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_usage_reports_preserve_valid_counts() {
+        for (kind, row, cached) in [
+            (
+                Kind::Claude,
+                serde_json::json!({"type":"result","subtype":"success","usage":{
+                "input_tokens":u64::MAX,"cache_creation_input_tokens":1,"cache_read_input_tokens":2,"output_tokens":7}}),
+                2,
+            ),
+            (
+                Kind::Agy,
+                serde_json::json!({"event":"result","result":{"status":"SUCCESS","usage":{
+                "input_tokens":u64::MAX,"cache_read_tokens":2,"output_tokens":7}}}),
+                2,
+            ),
+            (
+                Kind::Pi,
+                serde_json::json!({"type":"message_end","message":{"role":"assistant","usage":{
+                "input":u64::MAX,"cacheWrite":1,"cacheRead":2,"output":7}}}),
+                2,
+            ),
+            (
+                Kind::Codex,
+                serde_json::json!({"type":"turn.completed","usage":{
+                "input_tokens":-1,"cached_input_tokens":2,"output_tokens":7}}),
+                0,
+            ),
+        ] {
+            let events = kind.events(&row);
+            let usage = events
+                .iter()
+                .find_map(|event| match event {
+                    Event::Usage(usage) => Some(usage),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{kind:?} usage missing"));
+            assert_eq!(
+                usage.input_tokens,
+                if kind == Kind::Codex { 0 } else { u64::MAX }
+            );
+            assert_eq!(usage.cached_tokens, cached);
+            assert_eq!(usage.output_tokens, 7);
+        }
+    }
+
+    #[test]
+    fn malformed_credit_reports_preserve_finite_nonnegative_values() {
+        let row = |values| serde_json::json!({"type":"metadata","data":{"meteringUsage":values}});
+        let invalid = serde_json::json!([
+            {"unit":"credit","value":-1.0},
+            {"unit":"credit","value":"bad"}
+        ]);
+        assert!(Kind::Kiro.events(&row(invalid)).is_empty());
+        let values = serde_json::json!([
+            {"unit":"credit","value":f64::MAX},
+            {"unit":"credit","value":f64::MAX},
+            {"unit":"credit","value":-1.0}
+        ]);
+        assert!(matches!(
+            Kind::Kiro.events(&row(values)).as_slice(),
+            [Event::Usage(usage)] if usage.credits == Some(f64::MAX)
+        ));
+    }
+
+    #[test]
+    fn diagnostics_are_classified_and_kept() {
+        for (text, kind) in [
+            (
+                "model no-such-model is not recognized as a known model",
+                FailureKind::UnsupportedModel,
+            ),
+            ("You've hit your usage limit.", FailureKind::QuotaExhausted),
+            (
+                "HTTP status 429 Too Many Requests",
+                FailureKind::RateLimited,
+            ),
+            (
+                "Not logged in · Please run /login",
+                FailureKind::AuthRequired,
+            ),
+            (
+                "stream disconnected before completion",
+                FailureKind::TransportError,
+            ),
+            (
+                "OAuth refresh failed (401): Could not validate your refresh token.",
+                FailureKind::AuthRequired,
+            ),
+            (
+                "This content was flagged for possible risk.",
+                FailureKind::PermissionDenied,
+            ),
+            ("segfault", FailureKind::ProviderCrashed),
+        ] {
+            let failure = classify(text, 1);
+            assert_eq!((failure.kind, failure.message.as_str()), (kind, text));
+        }
+    }
+
+    /// Every captured live stream must decode to a session, text and an end.
+    #[test]
+    fn captured_streams_decode() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/streams");
+        for kind in Kind::ALL {
+            let file = dir.join(format!("{}.jsonl", kind.id()));
+            let raw = std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{file:?}: {e}"));
+            let events: Vec<_> = raw
+                .lines()
+                .flat_map(|l| kind.events(&serde_json::from_str(l).unwrap()))
+                .collect();
+            let has = |f: fn(&Event) -> bool| events.iter().any(f);
+            assert!(has(|e| matches!(e, Event::Session(_))), "{kind:?} session");
+            assert!(has(|e| matches!(e, Event::Tool { .. })), "{kind:?} tool");
+            assert!(
+                has(|e| matches!(e, Event::Usage(u) if u.output_tokens > 0 || u.credits.is_some())),
+                "{kind:?} usage"
+            );
+            assert!(
+                !has(|e| matches!(e, Event::Error(_) | Event::Overage)),
+                "{kind:?} error"
+            );
+            assert!(
+                matches!(events.last(), Some(Event::Done(_))),
+                "{kind:?} end"
+            );
+            let last = events.iter().rev().find_map(|e| match e {
+                Event::Done(Some(t)) | Event::Text(t) => Some(t),
+                _ => None,
+            });
+            assert!(last.unwrap().contains("a.txt: hello"), "{kind:?} text");
+        }
+    }
+}

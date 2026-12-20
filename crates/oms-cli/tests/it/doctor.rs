@@ -1,0 +1,618 @@
+//! The Tools part of `doctor`, with stand-ins for every program it asks.
+use crate::rig::{Rig, alive, eventually};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+fn stub(rig: &Rig, name: &str, body: &str) {
+    let text = format!("#!/bin/sh\necho \"{name} $*\" >>\"$HOME/probes\"\n{body}\n");
+    rig.program(&format!("bin/{name}"), &text);
+}
+
+/// PATH holds the stand-ins and a few plain tools: no real pi, gh, ssh, tailscale or Slurm.
+fn rigged() -> Rig {
+    let mut rig = Rig::new();
+    for tool in [
+        "cat", "sed", "tr", "sleep", "date", "mkdir", "rm", "mv", "head", "tail", "grep", "cp",
+        "dirname", "basename", "sort", "wc", "env", "sh",
+    ] {
+        let _ =
+            std::os::unix::fs::symlink(format!("/usr/bin/{tool}"), rig.home.join("bin").join(tool));
+    }
+    rig.env
+        .push(("PATH".into(), rig.home.join("bin").display().to_string()));
+    stub(
+        &rig,
+        "pi",
+        r#"case "$*" in
+--version) cat "$HOME/pi.version" 2>/dev/null || echo 1.10.0 ;;
+"--help --offline") [ ! -f "$HOME/pi.silent" ] || exit 1; [ ! -f "$HOME/pi.broken" ] || echo 'Error: Failed to load extension "x": boom' >&2 ;;
+esac"#,
+    );
+    stub(&rig, "tmux", "echo tmux 3.4");
+    stub(&rig, "git", "echo git version 2.43.0");
+    stub(&rig, "ssh", "echo OpenSSH_9.6p1 Ubuntu >&2");
+    stub(&rig, "squeue", "echo slurm 23.11.4");
+    stub(&rig, "rust-analyzer", "");
+    stub(
+        &rig,
+        "gh",
+        r#"case "$*" in
+--version) echo gh version 2.108.0 ;;
+"auth token") [ -f "$HOME/gh.out" ] && exit 1; echo gho_NotForTheScreen99 ;;
+esac"#,
+    );
+    stub(
+        &rig,
+        "tailscale",
+        r#"case "$*" in
+version) echo 1.2.3 ;;
+"status --json --peers=false")
+    echo '{"BackendState":"NeedsLogin","AuthURL":"https://login.example.invalid/SecretLink","User":{"LoginName":"someone@example.invalid"}}' ;;
+esac"#,
+    );
+    let share = rig.home.join(".local/share/oms-v2/pi");
+    fs::create_dir_all(share.join("src")).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    rig.put(
+        ".local/share/oms-v2/pi/package.json",
+        &format!(r#"{{"version":"{version}"}}"#),
+    );
+    rig.put(
+        ".local/share/oms-v2/pi/src/protocol.ts",
+        &format!(
+            "export const PROTOCOL_VERSION = {};\n",
+            oms_core::PROTOCOL_VERSION
+        ),
+    );
+    let settings = format!(
+        r#"{{"packages":["{}","npm:@ian-pascoe/pi-lsp@0.15.6","npm:pi-mobile@0.3.0"]}}"#,
+        share.display()
+    );
+    rig.put(".pi/agent/settings.json", &settings);
+    for (name, version) in [("@ian-pascoe/pi-lsp", "0.15.6"), ("pi-mobile", "0.3.0")] {
+        let file = format!(".pi/agent/npm/node_modules/{name}/package.json");
+        rig.put(&file, &format!(r#"{{"version":"{version}"}}"#));
+    }
+    rig.put(
+        ".local/state/oms-v2/packages",
+        "npm:@ian-pascoe/pi-lsp@0.15.6\n",
+    );
+    rig
+}
+
+fn lines(rig: &Rig) -> Vec<String> {
+    checked(rig, &[])
+}
+fn deep(rig: &Rig) -> Vec<String> {
+    checked(rig, &["--deep"])
+}
+fn checked(rig: &Rig, args: &[&str]) -> Vec<String> {
+    let out = rig.cli(&[&["doctor"], args].concat());
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8(out.stdout).unwrap();
+    text.split("\nTools\n")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .map(Into::into)
+        .collect()
+}
+fn line_of<'a>(all: &'a [String], name: &str) -> Option<&'a str> {
+    all.iter().find(|l| l.starts_with(name)).map(String::as_str)
+}
+fn line<'a>(all: &'a [String], name: &str) -> &'a str {
+    all.iter()
+        .find(|l| l.starts_with(name))
+        .unwrap_or_else(|| panic!("{name}: {all:?}"))
+}
+
+#[test]
+fn doctor_names_what_runs_beside_oms_and_keeps_secrets_off_the_screen() {
+    let rig = rigged();
+    // Quick and local: neither Pi's extensions nor the providers' CLIs are asked.
+    let all = lines(&rig);
+    assert!(line(&all, "Pi extensions").contains("not checked"));
+    assert!(!rig.read("probes").contains("pi --help"));
+    assert_eq!(rig.read("calls"), "");
+    let all = deep(&rig);
+    let seen = |name: &str, words: &[&str]| {
+        let l = line(&all, name);
+        assert!(words.iter().all(|w| l.contains(w)), "{l}");
+    };
+    seen("Pi ", &["ready", "1.10.0"]);
+    seen("Pi extensions", &["ready"]);
+    // The version is longer than the others and still stands apart from the note.
+    let version = format!(
+        " {} protocol {}",
+        env!("CARGO_PKG_VERSION"),
+        oms_core::PROTOCOL_VERSION
+    );
+    seen("OMS extension", &["ready", &version]);
+    seen("Pi lsp", &["ready", "0.15.6", "installed by OMS"]);
+    seen(
+        "Pi mobile",
+        &["unsupported version", "0.3.0", "tested with 0.4.0", "yours"],
+    );
+    seen("tmux", &["ready", "3.4"]);
+    seen("git", &["ready", "2.43.0"]);
+    seen("ssh", &["ready", "9.6"]);
+    seen("gh", &["ready", "2.108.0"]);
+    seen("tailscale", &["login required", "1.2.3", "tailscale up"]);
+    seen("Slurm", &["ready", "23.11.4"]);
+    seen("language servers", &["ready", "rust-analyzer"]);
+    let everything = [
+        String::from_utf8(rig.cli(&["doctor", "--deep"]).stdout).unwrap(),
+        rig.json(&["doctor", "--deep"]).to_string(),
+    ];
+    for text in everything {
+        for secret in ["NotForTheScreen", "SecretLink", "someone@"] {
+            assert!(!text.contains(secret), "{secret}");
+        }
+    }
+    let tools = rig.json(&["doctor"])["tools"].clone();
+    assert!(
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "Pi" && t["state"] == "ready")
+    );
+    assert_eq!(rig.json(&["status"]).get("tools"), None::<&Value>);
+    assert_eq!(rig.model_calls(), [""; 0]);
+}
+
+#[test]
+fn doctor_says_what_is_wrong_and_never_fails_for_a_missing_tool() {
+    let rig = rigged();
+    rig.put("pi.broken", "");
+    rig.put(
+        ".local/share/oms-v2/pi/src/protocol.ts",
+        "export const PROTOCOL_VERSION = 1;\n",
+    );
+    for name in ["tmux", "gh", "tailscale", "squeue", "rust-analyzer"] {
+        rig.uninstall(name);
+    }
+    rig.put(
+        ".pi/agent/settings.json",
+        r#"{"packages":["npm:pi-mobile@0.4.0"]}"#,
+    );
+    let all = deep(&rig);
+    assert!(line(&all, "Pi extensions").contains("conflict"));
+    assert!(line(&all, "Pi extensions").contains("Pi does not start"));
+    assert!(line(&all, "Pi extensions").contains("boom"));
+    assert!(line(&all, "OMS extension").contains("unsupported version"));
+    assert!(line(&all, "OMS extension").contains("protocol 1; oms-v2 is"));
+    assert!(line(&all, "Pi lsp").contains("available"));
+    assert!(
+        line(&all, "Pi mobile").contains("0.4.0"),
+        "settings name it, its files are those of 0.3.0"
+    );
+    assert!(line(&all, "tmux").contains("not installed"));
+    assert!(line(&all, "tailscale").contains("not installed"));
+}
+
+#[test]
+fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
+    let mut rig = rigged();
+    let share = rig
+        .home
+        .join(".local/share/oms-v2/pi")
+        .display()
+        .to_string();
+    rig.put("gh.out", "");
+    rig.put("pi.silent", "");
+    let off = format!(
+        r#"{{"packages":[{{"source":"{share}","extensions":[]}},"npm: pi-mobile@https://example.invalid/a.tgz"]}}"#
+    );
+    rig.put(".pi/agent/settings.json", &off);
+    let all = deep(&rig);
+    assert!(line(&all, "OMS extension").contains("disabled"));
+    assert!(line(&all, "Pi mobile").contains("yours"));
+    assert!(line(&all, "Pi extensions").contains("does not answer"));
+    assert!(line(&all, "gh").contains("login required"));
+
+    rig.put(".pi/agent/settings.json", "{ // mine\n}");
+    rig.put("pi.version", "1.9.12");
+    let all = deep(&rig);
+    assert!(line(&all, "Pi settings").contains("cannot read settings.json"));
+    assert!(line(&all, "Pi ").contains("unsupported version"));
+    assert!(!all.iter().any(|l| l.contains("install it: scripts")));
+
+    rig.put(
+        "else/settings.json",
+        r#"{"packages":["npm:pi-mobile@1.0.0"]}"#,
+    );
+    rig.env
+        .push(("PI_CODING_AGENT_DIR".into(), "~/else".into()));
+    assert!(line(&deep(&rig), "Pi mobile").contains("its files are missing"));
+}
+
+#[test]
+fn a_probe_that_hangs_does_not_hang_doctor() {
+    let rig = rigged();
+    stub(&rig, "ssh", "sleep 60");
+    stub(&rig, "gh", "sleep 60");
+    let start = Instant::now();
+    let all = lines(&rig);
+    assert!(start.elapsed().as_millis() < 3000, "{:?}", start.elapsed());
+    assert!(line(&all, "ssh").contains("timed out"));
+    assert!(line(&all, "tmux").contains("ready"), "the others are shown");
+    let tools = rig.json(&["doctor"])["tools"].clone();
+    let ssh = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ssh");
+    assert_eq!(ssh.unwrap()["ms"], 700);
+    let start = Instant::now();
+    let all = deep(&rig);
+    assert!(start.elapsed().as_secs() < 20);
+    assert!(line(&all, "ssh").contains("does not answer"));
+    assert!(line(&all, "gh").contains("does not answer"));
+    let probes = fs::read_to_string(rig.home.join("probes")).unwrap();
+    assert!(!probes.contains("gh auth token"), "asked again: {probes}");
+}
+
+#[test]
+fn doctor_compares_the_installed_revisions_with_every_running_core() {
+    let mut rig = rigged();
+    // A core of the build under test, which is not the installed file, in a pane of our tmux.
+    let uid = rustix::process::getuid().as_raw();
+    rig.put(&format!("tmux-{uid}/oms-v2"), "");
+    let tmux = format!("{}/tmux-{uid}/oms-v2,1,0", rig.home.display());
+    rig.env
+        .extend([("TMUX".into(), tmux), ("TMUX_PANE".into(), "%7".into())]);
+    let core = rig.serve();
+    rig.env.truncate(rig.env.len() - 2);
+    let name = format!("core {} ", core.child.id());
+    // Read, never run: what is installed only says what it is, as a build does in its file.
+    let installed = |revision: &str| {
+        let text = format!(
+            "#!/bin/sh\necho ran >\"$HOME/ran\"\n\0oms-v2 build 2.0.0-alpha.1 {revision}\0\n"
+        );
+        rig.program(".local/bin/oms-v2", &text);
+    };
+    installed("0123456789ab");
+    rig.put(".local/share/oms-v2/pi/revision", "0123456789ab\n");
+    stub(
+        &rig,
+        "tmux",
+        r#"case "$*" in
+*list-panes*) [ ! -f "$HOME/tmux.stuck" ] || exec sleep 60; echo "%7 work" ;;
+*) echo tmux 3.4 ;;
+esac"#,
+    );
+    let all = deep(&rig);
+    let (version, this) = (env!("CARGO_PKG_VERSION"), oms_core::REVISION);
+    let oms = line(&all, "oms-v2 ");
+    assert!(
+        oms.contains("ready") && oms.contains("revision 0123456789ab"),
+        "{oms}"
+    );
+    assert!(
+        oms.contains(&format!("this command is {version} {this}")),
+        "{oms}"
+    );
+    let extension = line(&all, "OMS extension");
+    assert!(extension.contains("ready") && extension.contains("revision 0123456789ab"));
+    let older = line(&all, &name);
+    assert!(
+        older.contains("outdated") && older.contains("/reload"),
+        "{older}"
+    );
+    assert!(older.contains(&format!("revision {this}")), "{older}");
+    assert!(
+        older.contains(&format!(" in {}", rig.repo.display())),
+        "{older}"
+    );
+    assert!(older.contains("session work"), "{older}");
+    assert!(
+        !rig.home.join("ran").exists(),
+        "doctor ran the installed file"
+    );
+
+    rig.put(".local/share/oms-v2/pi/revision", "fedcba987654\n");
+    let extension = deep(&rig);
+    let extension = line(&extension, "OMS extension");
+    assert!(extension.contains("mismatch"), "{extension}");
+    assert!(
+        extension.contains("run scripts/install.sh --pi"),
+        "{extension}"
+    );
+    installed(this);
+    let current = deep(&rig);
+    let current = line(&current, &name);
+    assert!(
+        current.contains("ready") && !current.contains("/reload"),
+        "{current}"
+    );
+
+    // A tmux server that does not answer costs its bound, and hides nothing else.
+    rig.put("tmux.stuck", "");
+    let start = Instant::now();
+    let all = lines(&rig);
+    assert!(start.elapsed().as_millis() < 3000, "{:?}", start.elapsed());
+    let row = line(&all, &name);
+    assert!(row.contains("ready") && !row.contains("session"), "{row}");
+    drop(core);
+
+    // A core whose file was replaced since it started is older, whatever it says.
+    let file = rig.copy_of_oms("old/oms-v2");
+    let env = rig.command();
+    let env = env.get_envs().filter_map(|(k, v)| Some((k, v?)));
+    let mut old = std::process::Command::new(&file);
+    old.arg("serve")
+        .env_clear()
+        .envs(env)
+        .current_dir(&rig.repo);
+    let mut old = old.stdin(std::process::Stdio::piped()).spawn().unwrap();
+    let name = format!("core {} ", old.id());
+    crate::rig::eventually("it runs", || line_of(&deep(&rig), &name).is_some());
+    fs::remove_file(&file).unwrap();
+    let replaced = deep(&rig);
+    let replaced = line(&replaced, &name);
+    assert!(
+        replaced.contains("outdated") && replaced.contains(&format!("revision {this}")),
+        "{replaced}"
+    );
+    old.kill().unwrap();
+    old.wait().unwrap();
+}
+
+/// Every provider CLI as a stand-in that never answers and has a child of its own.
+/// Returns the file where each writes its own and its child's process id.
+fn hanging(rig: &Rig) -> std::path::PathBuf {
+    let pids = rig.home.join("pids");
+    let body = format!(
+        "echo $$ >>'{0}'\nsleep 300 &\necho $! >>'{0}'\nwait",
+        pids.display()
+    );
+    for name in ["codex", "claude", "agy", "kiro-cli", "pi"] {
+        stub(rig, name, &body);
+    }
+    pids
+}
+
+fn left(pids: &std::path::Path) -> Vec<String> {
+    let all = fs::read_to_string(pids).unwrap_or_default();
+    all.lines().filter(|p| alive(p)).map(Into::into).collect()
+}
+
+#[test]
+fn status_ends_within_its_bound_when_no_cli_answers_and_leaves_none_running() {
+    let mut rig = Rig::new();
+    rig.env.push(("OMS_V2_PROBE_SECS".into(), "3".into()));
+    let pids = hanging(&rig);
+    let start = Instant::now();
+    let shown = String::from_utf8(rig.cli(&["status"]).stdout).unwrap();
+    // Each gets a second try.
+    assert!(
+        start.elapsed() < Duration::from_secs(12),
+        "{:?}",
+        start.elapsed()
+    );
+    let late = shown
+        .matches("note: its CLI did not answer within 3 s")
+        .count();
+    assert_eq!(late, 5, "{shown}");
+    eventually("no probe is left", || left(&pids).is_empty());
+}
+
+#[test]
+fn a_stop_signal_ends_the_probes_of_a_command_and_of_the_core() {
+    use std::os::unix::process::ExitStatusExt;
+    let rig = Rig::new();
+    let pids = hanging(&rig);
+    let started = || {
+        fs::read_to_string(&pids)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let term = |pid: u32| {
+        let sent = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+        assert!(sent.unwrap().success());
+    };
+    let mut status = rig.command();
+    status
+        .arg("status")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut status = status.spawn().unwrap();
+    // Each of the five asks for its version first.
+    eventually("the probes run", || started() >= 10);
+    term(status.id());
+    let ended = status.wait().unwrap();
+    assert_eq!(ended.code().or(ended.signal().map(|s| 128 + s)), Some(143));
+    eventually("no probe of status is left", || left(&pids).is_empty());
+    fs::remove_file(&pids).unwrap();
+    // The core, asked by a session.
+    let mut core = rig.serve();
+    core.send("providers.list", json!({"refresh": true}));
+    eventually("the core's probes run", || started() >= 10);
+    term(core.child.id());
+    assert!(core.child.wait().unwrap().success());
+    eventually("no probe of the core is left", || left(&pids).is_empty());
+}
+
+#[test]
+fn a_cli_that_stops_answering_leaves_its_last_reading_standing_for_a_while() {
+    let mut rig = Rig::new();
+    rig.env.push(("OMS_V2_PROBE_SECS".into(), "3".into()));
+    let first = rig.json(&["status"]);
+    let claude = |all: &Value| {
+        let rows = all["providers"].as_array().unwrap();
+        rows.iter().find(|p| p["id"] == "claude").unwrap().clone()
+    };
+    assert_eq!(claude(&first)["auth"], "ok", "{first}");
+    rig.put("hang.claude", "");
+    let start = Instant::now();
+    let late = claude(&rig.json(&["status"]));
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
+    let notes = late["notes"].to_string();
+    let said = "this reading failed (its CLI did not answer within 3 s); the one from";
+    assert!(notes.contains(said), "{late}");
+    assert_eq!(
+        (&late["auth"], &late["state"]),
+        (&json!("ok"), &json!("available"))
+    );
+    eventually("no probe is left", || {
+        left(&rig.home.join("hung")).is_empty()
+    });
+    // `doctor` shows what was read before; nothing new was kept.
+    let kept = claude(&rig.json(&["doctor"]));
+    assert_eq!(kept["auth"], "ok", "{kept}");
+    assert!(kept["checked_at"].as_i64() > Some(0), "{kept}");
+    assert_eq!(kept["checked_at"], claude(&first)["checked_at"], "{kept}");
+    // After 15 minutes it says nothing; a session takes that without asking again.
+    rig.age("claude", 901);
+    let mut core = rig.serve();
+    let all = core.call("providers.list", json!({})).unwrap();
+    let late = claude(&all);
+    assert_ne!(late["auth"], "ok", "{late}");
+    assert!(
+        late["notes"]
+            .to_string()
+            .contains("did not answer within 3 s"),
+        "{late}"
+    );
+}
+
+fn send(signal: &str, pid: u32) {
+    let sent = Command::new("kill")
+        .args([signal, &pid.to_string()])
+        .status();
+    assert!(sent.unwrap().success());
+}
+
+/// The one run's record, once it has a worker.
+fn the_run(rig: &Rig) -> Option<Value> {
+    let runs = rig.home.join(".local/state/oms-v2/runs");
+    let one = fs::read_dir(runs).ok()?.flatten().next()?;
+    serde_json::from_slice(&fs::read(one.path().join("run.json")).ok()?).ok()
+}
+
+#[test]
+fn a_command_that_waits_for_the_stop_signal_ends_its_own_way() {
+    for signal in ["-INT", "-TERM"] {
+        let rig = Rig::new();
+        let mut run = rig.command();
+        run.args(["run", "--provider", "codex", "FAKE=gate hello"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let run = run.spawn().unwrap();
+        let worker = || the_run(&rig)?["child"]["pid"].as_i64();
+        eventually("the worker runs", || worker().is_some());
+        let worker = worker().unwrap().to_string();
+        send(signal, run.id());
+        let out = run.wait_with_output().unwrap();
+        let shown = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(130), "{signal}: {shown}");
+        assert!(shown.contains("cancelled"), "{signal}: {shown}");
+        assert!(!alive(&worker), "{signal}: the worker is left");
+        assert_eq!(the_run(&rig).unwrap()["status"], "cancelled", "{signal}");
+    }
+    // What `bench` measures goes with it.
+    let rig = Rig::new();
+    let mut bench = rig.command();
+    bench
+        .args([
+            "bench",
+            "speed",
+            "--metric",
+            "rate",
+            "--",
+            "echo $$ >pid; exec sleep 77",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let bench = bench.spawn().unwrap();
+    let measured = || fs::read_to_string(rig.repo.join("pid")).unwrap_or_default();
+    eventually("the command runs", || !measured().is_empty());
+    send("-TERM", bench.id());
+    let out = bench.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(130));
+    eventually("the command is gone", || !alive(&measured()));
+}
+
+#[test]
+fn doctor_says_per_provider_what_worked_what_failed_and_where_a_failure_goes() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let run = c.finish("FAKE=auth@codex x", json!({}));
+    assert_eq!(run["provider"], "claude", "{run}");
+    let why = run["candidates"].as_array().unwrap().iter();
+    let why: Vec<_> = why
+        .map(|c| (c["provider"].clone(), c["outcome"].clone()))
+        .collect();
+    assert_eq!(
+        why[..2],
+        [
+            (json!("codex"), json!("tried")),
+            (json!("claude"), json!("chosen"))
+        ]
+    );
+    drop(c);
+    let (before, models) = (rig.read("calls"), rig.model_calls().len());
+    let out = rig.cli(&["doctor"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    // A provider's line and the indented lines under it.
+    let said = |id: &str| {
+        let mut rest = text
+            .lines()
+            .skip_while(|l| !l.starts_with(&format!("{id} ")));
+        let head = rest.next().unwrap_or_default();
+        let under = rest.take_while(|l| l.starts_with(' '));
+        [head]
+            .into_iter()
+            .chain(under)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let codex = said("codex");
+    assert!(
+        codex.contains("version codex 9.9.9: no run seen working on it yet"),
+        "{text}"
+    );
+    // However long ago, in whatever unit the span uses.
+    assert!(
+        codex.contains("no success recorded; last failure "),
+        "{codex}"
+    );
+    assert!(
+        codex.contains(" ago: auth_required: Not logged in"),
+        "{codex}"
+    );
+    assert!(codex.contains("a read-only ask goes here; if it fails: claude, then agy"));
+    let claude = said("claude");
+    assert!(
+        claude.contains("version claude 9.9.9: runs seen working on it"),
+        "{text}"
+    );
+    assert!(claude.contains("3 models; limits readable"));
+    assert!(claude.contains("last success ") && claude.contains(" ago; no failure recorded"));
+    assert!(claude.contains("a read-only ask comes here as a fallback; if it fails: agy"));
+    let kiro = "a read-only ask skips it: kiro is not in `order`, so it runs only when named";
+    assert!(said("kiro").contains(kiro), "{text}");
+    let all = rig.json(&["doctor"])["compatibility"].clone();
+    assert_eq!(
+        all[0]["last_failure"]["error"]["kind"], "auth_required",
+        "{all}"
+    );
+    assert_eq!(all[1]["verified_version"], "claude 9.9.9");
+    assert_eq!(all[1]["routing"]["if_it_fails"], json!(["agy"]));
+    // Read from records and the readings a session kept: no provider CLI was
+    // started, only Pi's version for the Tools part.
+    let calls = rig.read("calls").replace("pi --version\n", "");
+    assert_eq!((calls, rig.model_calls().len()), (before, models));
+}

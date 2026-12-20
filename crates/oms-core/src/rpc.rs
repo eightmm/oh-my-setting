@@ -1,0 +1,1045 @@
+//! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
+//! methods; `tests/fixtures/protocol.json` is the contract both sides test.
+use crate::{
+    PROTOCOL_VERSION, VERSION, bench, blocking, cluster, digest, github, goal, machines, memory,
+    process::Lines,
+    projects, remote,
+    runs::{Manager, Notice, Report, Task},
+    schedule,
+    store::{PAGE, PART},
+    types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
+    verify, workspace,
+};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use std::{path::Path, sync::Arc};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{Semaphore, mpsc},
+};
+
+pub const METHODS: &[&str] = &[
+    "initialize",
+    "providers.list",
+    "route.resolve",
+    "agent.run",
+    "agent.wait",
+    "agent.list",
+    "agent.get",
+    "agent.result",
+    "agent.output",
+    "agent.events",
+    "agent.patch",
+    "agent.steer",
+    "agent.cancel",
+    "agent.withdraw",
+    "agent.verdict",
+    "agent.independent",
+    "agent.batch",
+    "agent.group",
+    "projects.overview",
+    "usage.summary",
+    "job.start",
+    "output.digest",
+    "workspace.changes",
+    "workspace.status",
+    "github.status",
+    "machines.status",
+    "machines.jobs",
+    "machines.fit",
+    "history.list",
+    "history.record",
+    "history.show",
+    "history.undo",
+    "goal.get",
+    "goal.update",
+    "memory.recall",
+    "memory.save",
+    "memory.forget",
+    "bench.recent",
+    "verify.discover",
+    "schedule.set",
+    "schedule.list",
+    "shutdown",
+];
+
+/// Messages waiting for a slow reader. Progress is dropped beyond this;
+/// replies and results wait.
+const OUTBOX: usize = 256;
+/// Requests answered at once. More are refused, so that input is always read
+/// and a cancel always gets through.
+const CONCURRENT: usize = 64;
+/// How long an agent waits for each cluster.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+/// How long the first answer waits for the work of a lost core.
+const RECOVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Initialize {
+    protocol_version: u32,
+    #[allow(dead_code)] // Accepted so that a client can name itself in captures.
+    client: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Mine {
+    machine: Option<String>,
+    #[serde(default)]
+    failed: bool,
+    since_secs: Option<i64>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fit {
+    gpus: u64,
+    gpu_type: Option<String>,
+    hours: Option<u64>,
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Providers {
+    refresh: bool,
+    local_health: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Since {
+    cwd: String,
+    since: Option<String>,
+    /// A look for a background command, which starts no turn.
+    #[serde(default)]
+    job: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Place {
+    cwd: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hosted {
+    cwd: String,
+    /// For a question of the user: not older than now.
+    #[serde(default)]
+    refresh: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct List {
+    session: Option<String>,
+    /// Only runs of the project that holds this directory.
+    cwd: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overview {
+    cwd: String,
+    #[serde(default)]
+    sessions: Vec<projects::Session>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageAsk {
+    #[serde(default = "week")]
+    since_secs: i64,
+    #[serde(default)]
+    by: crate::usage::By,
+}
+
+fn week() -> i64 {
+    crate::usage::WEEK
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Id {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Independent {
+    request: RunRequest,
+    accounts: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    request: RunRequest,
+    tasks: Vec<Task>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GroupAsk {
+    id: String,
+    #[serde(default)]
+    wait: bool,
+    #[serde(default)]
+    cancel: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Withdraw {
+    session: String,
+    account: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResultRequest {
+    id: String,
+    #[serde(default)]
+    check_workspace: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Output {
+    id: String,
+    offset: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Events {
+    id: String,
+    /// Entries after this `seq`; all of them without it.
+    after: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Long {
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GoalGet {
+    session: String,
+    /// Where the session works, to hear of an active goal another session has there.
+    cwd: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Steer {
+    id: String,
+    text: String,
+    /// The same key is delivered once.
+    key: Option<String>,
+    /// The caller's session; a run of another session is not told.
+    session: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Judge {
+    id: String,
+    verdict: Verdict,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Recall {
+    cwd: String,
+    query: Option<String>,
+    #[serde(default)]
+    obsolete: bool,
+    /// Words whose notes come first, all others after them: an older core ignores it
+    /// and offers the closest, as before.
+    prefer: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Schedules {
+    session: Option<String>,
+    cwd: Option<String>,
+    /// Ended ones too.
+    all: bool,
+    /// This one alone, with all its fires.
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Forget {
+    cwd: String,
+    id: String,
+    #[serde(default)]
+    delete: bool,
+}
+
+/// Characters of the notes in one answer.
+const NOTES: usize = 4000;
+
+enum Fault {
+    Params(String),
+    Failed(Failure),
+}
+
+impl From<Failure> for Fault {
+    fn from(failure: Failure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+/// A group as clients see it, its runs as `view` shows them.
+fn report(report: &Report) -> Value {
+    let mut group = serde_json::to_value(&report.group).unwrap_or_default();
+    if let Some(map) = group.as_object_mut() {
+        map.remove("owner");
+    }
+    json!({
+        "group": group,
+        "runs": report.runs.iter().map(view).collect::<Vec<_>>(),
+        "comparison": report.comparison,
+    })
+}
+
+/// A run as clients see it: process identities stay inside the core.
+pub fn view(run: &RunRecord) -> Value {
+    let mut row = serde_json::to_value(run).unwrap_or_default();
+    if let Some(map) = row.as_object_mut() {
+        map.remove("owner");
+        map.remove("child");
+        map.insert("task".into(), crate::scrub::head(&run.task, 400).into());
+    }
+    row
+}
+
+fn notification(notice: Notice) -> Value {
+    let (method, params) = match notice {
+        Notice::Started { run } => ("agent.started", json!({"run": view(&run)})),
+        Notice::Progress {
+            id,
+            activity,
+            status,
+            resume_at,
+            seq,
+        } => (
+            "agent.progress",
+            json!({"id": id, "activity": activity, "status": status, "resume_at": resume_at, "seq": seq}),
+        ),
+        Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
+        Notice::GroupFinished { report: done } => ("agent.group_finished", report(&done)),
+        Notice::Fired {
+            schedule,
+            fire,
+            earlier,
+        } => (
+            "schedule.fired",
+            json!({"schedule": schedule, "fire": fire, "earlier": earlier}),
+        ),
+    };
+    json!({"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+/// Serves one client until it disconnects, asks for shutdown or `stop` fires,
+/// then cancels what is still running.
+pub async fn serve(
+    mut input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin + Send + 'static,
+    stop: impl Future<Output = ()>,
+) -> Result<()> {
+    let (out, mut outbox) = mpsc::channel::<Value>(OUTBOX);
+    let (notify, mut notices) = mpsc::channel::<Notice>(OUTBOX);
+    let writer = tokio::spawn(async move {
+        loop {
+            let row = tokio::select! {
+                row = outbox.recv() => match row {
+                    Some(row) => row,
+                    None => break,
+                },
+                Some(notice) = notices.recv() => notification(notice),
+            };
+            let mut line = row.to_string();
+            line.push('\n');
+            if output.write_all(line.as_bytes()).await.is_err() || output.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let server = Arc::new(Server {
+        // A broken config is reported to the client by `initialize`.
+        manager: Manager::open(Some(notify.clone())),
+        out,
+        slots: Arc::new(Semaphore::new(CONCURRENT)),
+        client: Default::default(),
+        notify,
+        watching: std::sync::Mutex::default(),
+    });
+    let mut lines = Lines::default();
+    let mut chunk = vec![0u8; 32 * 1024];
+    let mut ready = false;
+    let read = async {
+        loop {
+            let n = input.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            let mut rows = Vec::new();
+            let dropped = lines.dropped;
+            lines.push(&chunk[..n], &mut |line| {
+                rows.push(line.to_string());
+                true
+            });
+            if lines.dropped > dropped {
+                server
+                    .reply(Value::Null, error(-32700, "message too large", None))
+                    .await;
+            }
+            for row in rows.iter().filter(|r| !r.trim().is_empty()) {
+                let Ok(row) = serde_json::from_str::<Value>(row) else {
+                    server
+                        .reply(Value::Null, error(-32700, "parse error", None))
+                        .await;
+                    continue;
+                };
+                let id = row.get("id").cloned().unwrap_or_default();
+                let method = row.get("method").and_then(Value::as_str).map(String::from);
+                let params = row.get("params").cloned().unwrap_or_else(|| json!({}));
+                let body = match method.as_deref() {
+                    _ if row.get("jsonrpc") != Some(&json!("2.0")) => {
+                        error(-32600, "expected jsonrpc 2.0", None)
+                    }
+                    None => error(-32600, "missing method", None),
+                    Some("initialize") => match server.initialize(params).await {
+                        Ok(value) => {
+                            ready = true;
+                            json!({"result": value})
+                        }
+                        Err(fault) => fault.body(),
+                    },
+                    Some(name) if !METHODS.contains(&name) => {
+                        error(-32601, &format!("unknown method `{name}`"), None)
+                    }
+                    Some("shutdown") => {
+                        server.reply(id, json!({"result": {}})).await;
+                        return;
+                    }
+                    Some(_) if !ready => error(-32600, "call initialize first", None),
+                    // Quick, and the way out when every slot waits for a run.
+                    Some(name @ "agent.cancel") => match server.call(name, params).await {
+                        Ok(value) => json!({"result": value}),
+                        Err(fault) => fault.body(),
+                    },
+                    Some(name) => {
+                        let Ok(permit) = server.slots.clone().try_acquire_owned() else {
+                            let text = format!("{CONCURRENT} requests are already open");
+                            let busy = Failure::new(FailureKind::LimitReached, text);
+                            server.reply(id, Fault::Failed(busy).body()).await;
+                            continue;
+                        };
+                        let (server, name) = (server.clone(), name.to_string());
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let body = match server.call(&name, params).await {
+                                Ok(value) => json!({"result": value}),
+                                Err(fault) => fault.body(),
+                            };
+                            server.reply(id, body).await;
+                        });
+                        continue;
+                    }
+                };
+                server.reply(id, body).await;
+            }
+        }
+    };
+    // Raced as a whole: not even a reply to a stuck client may delay a stop.
+    tokio::select! {
+        () = read => {}
+        () = stop => {}
+        () = server.out.closed() => {}
+    }
+    if let Some(watch) = server.watching.lock().ok().and_then(|mut w| w.take()) {
+        watch.abort();
+    }
+    if let Ok(manager) = &server.manager {
+        manager.shutdown().await;
+    }
+    drop(server);
+    // Pending replies get a moment; a client that stopped reading gets none.
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(500), writer).await;
+    Ok(())
+}
+
+struct Server {
+    manager: Result<Arc<Manager>>,
+    out: mpsc::Sender<Value>,
+    slots: Arc<Semaphore>,
+    /// Where the client works, for the schedules' look.
+    client: Arc<schedule::Client>,
+    notify: mpsc::Sender<Notice>,
+    watching: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Server {
+    async fn reply(&self, id: Value, body: Value) {
+        let mut row = json!({"jsonrpc": "2.0", "id": id});
+        if let (Some(row), Value::Object(body)) = (row.as_object_mut(), body) {
+            row.extend(body);
+        }
+        let _ = self.out.send(row).await;
+    }
+
+    async fn initialize(&self, params: Value) -> std::result::Result<Value, Fault> {
+        let asked: Initialize = parse(params)?;
+        if asked.protocol_version != PROTOCOL_VERSION {
+            let what = if asked.protocol_version < PROTOCOL_VERSION {
+                "OMS was updated: run /reload in Pi"
+            } else {
+                "the oms-v2 command is older than its Pi extension: install OMS again"
+            };
+            return Err(Fault::Failed(Failure::invalid(format!(
+                "{what} (protocol {} is not supported, this core speaks {PROTOCOL_VERSION})",
+                asked.protocol_version
+            ))));
+        }
+        let manager = self.manager.as_ref().map_err(Clone::clone)?;
+        let (recovered, settled) = manager.recover()?;
+        // A large copy of a lost worker must not keep Pi waiting.
+        if let Ok(done) = tokio::time::timeout(RECOVERY, settled).await {
+            done.map_err(std::io::Error::from)
+                .map_err(Failure::from)??;
+        }
+        if let Ok(mut watching) = self.watching.lock()
+            && watching.is_none()
+        {
+            let (manager, client) = (manager.clone(), self.client.clone());
+            *watching = Some(tokio::spawn(schedule::watch(
+                manager.clone(),
+                client,
+                self.notify.clone(),
+            )));
+            // After a reboot the timer is gone; agent work that is due fires late, once.
+            tokio::task::spawn_blocking(move || schedule::rearm(&manager.store));
+        }
+        Ok(json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "version": VERSION,
+            "revision": crate::build().1,
+            "methods": METHODS,
+            "providers": manager.ids(),
+            "limits": manager.cfg.limits,
+            // Only Pi knows its own model and login, so it applies this itself.
+            "main_policy": {
+                "subscription_only": manager.cfg.billing.subscription_only,
+                "metered_allowed": manager.cfg.metered_allowed(),
+                "allow_main_providers": manager.cfg.billing.allow_main_providers,
+            },
+            "recovered": recovered,
+            "hud": manager.cfg.hud.mode,
+            "hud_height": manager.cfg.hud.height,
+            "hud_mouse": manager.cfg.hud.mouse,
+            "bash": manager.cfg.bash,
+            "notify": manager.cfg.notify,
+            "goal_check_sandbox": manager.check_sandbox().await,
+            "batch_verify": true,
+            "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
+        }))
+    }
+
+    async fn call(&self, method: &str, params: Value) -> std::result::Result<Value, Fault> {
+        let manager = self.manager.as_ref().map_err(Clone::clone)?;
+        Ok(match method {
+            "providers.list" => {
+                let p: Providers = parse(params)?;
+                let mut providers = manager.statuses(&manager.ids(), p.refresh).await;
+                if p.local_health {
+                    crate::provider::pi::panel_health(&mut providers).await;
+                }
+                let models = crate::catalog::shelves(&providers, &manager.cfg, crate::now());
+                json!({"providers": providers, "models": models})
+            }
+            "route.resolve" => {
+                let req: RunRequest = parse(params)?;
+                manager.route(&req).await?.0.json()
+            }
+            "agent.run" => {
+                let req: RunRequest = parse(params)?;
+                let started = manager.start(req).await?;
+                json!({"run": view(&started.run), "duplicate": started.duplicate})
+            }
+            "agent.wait" => {
+                let p: Id = parse(params)?;
+                json!({"run": view(&manager.wait(&p.id).await?)})
+            }
+            "agent.list" => {
+                let p: List = parse(params)?;
+                let runs = manager.list_in(
+                    p.session.as_deref(),
+                    p.cwd.as_deref(),
+                    p.limit.unwrap_or(50),
+                )?;
+                json!({"runs": runs.iter().map(view).collect::<Vec<_>>()})
+            }
+            "agent.get" => {
+                let p: Id = parse(params)?;
+                json!({"run": view(&manager.get(&p.id)?)})
+            }
+            "agent.result" => {
+                let p: ResultRequest = parse(params)?;
+                let text = manager.store.result(&p.id)?;
+                let run = manager.get(&p.id)?;
+                let mut result = json!({"run": view(&run), "text": text});
+                // What the verifies that checked it found out of their records.
+                let checks: Vec<Value> = run
+                    .checked_by
+                    .iter()
+                    .filter_map(|id| manager.get(id).ok())
+                    .map(|r| {
+                        let said = |n: &&String| {
+                            n.starts_with("independen") || n.starts_with("not independent")
+                        };
+                        json!({
+                            "id": r.id,
+                            "provider": r.provider,
+                            "model": r.served_model.or(r.model),
+                            "status": r.status,
+                            "independence": r.route.iter().find(said),
+                        })
+                    })
+                    .collect();
+                if !checks.is_empty() {
+                    result["checked_by"] = json!(checks);
+                }
+                if p.check_workspace {
+                    result["workspace_comparison"] =
+                        json!(manager.compare_job_workspace(&run).await);
+                }
+                result
+            }
+            "agent.output" => {
+                let p: Output = parse(params)?;
+                // Whoever reads on shows all of it, or `next` would be wrong.
+                let limit = if p.offset.is_some() { PART } else { PAGE };
+                let (text, next) = manager.store.transcript(&p.id, p.offset, limit)?;
+                json!({"text": text, "next": next})
+            }
+            "agent.events" => {
+                let p: Events = parse(params)?;
+                let limit = p.limit.unwrap_or(200).clamp(1, 1000);
+                let (events, seq) = manager.events(&p.id, p.after.unwrap_or(0), limit)?;
+                json!({"events": events, "seq": seq})
+            }
+            "agent.patch" => {
+                let p: Id = parse(params)?;
+                json!(manager.patch(&p.id).await?)
+            }
+            "agent.steer" => {
+                let p: Steer = parse(params)?;
+                let (key, session) = (p.key.as_deref(), p.session.as_deref());
+                let steered = manager.steer(&p.id, &p.text, key, session).await?;
+                json!({"run": view(&steered.run), "delivery": steered.delivery,
+                    "why": steered.why, "duplicate": steered.duplicate})
+            }
+            "agent.cancel" => {
+                let p: Id = parse(params)?;
+                json!({"run": view(&manager.cancel(&p.id)?)})
+            }
+            "agent.withdraw" => {
+                let p: Withdraw = parse(params)?;
+                let runs = manager.withdraw(&p.session, p.account.as_deref());
+                json!({"runs": runs.iter().map(view).collect::<Vec<_>>()})
+            }
+            "agent.verdict" => {
+                let p: Judge = parse(params)?;
+                json!({"run": view(&manager.judge(&p.id, p.verdict)?)})
+            }
+            "agent.independent" => {
+                let p: Independent = parse(params)?;
+                report(&manager.independent(p.request, p.accounts).await?)
+            }
+            "agent.batch" => {
+                let p: Batch = parse(params)?;
+                report(&manager.batch(p.request, p.tasks).await?)
+            }
+            "agent.group" => {
+                let p: GroupAsk = parse(params)?;
+                report(&match (p.cancel, p.wait) {
+                    (true, _) => manager.cancel_group(&p.id).await?,
+                    (_, true) => manager.wait_group(&p.id).await?,
+                    _ => manager.group(&p.id).await?,
+                })
+            }
+            "projects.overview" => {
+                let p: Overview = parse(params)?;
+                let store = manager.store.clone();
+                let work = move || Ok(projects::overview(&store, &p.cwd, p.sessions, crate::now()));
+                json!({"projects": blocking(work).await?})
+            }
+            "usage.summary" => {
+                let p: UsageAsk = parse(params)?;
+                let store = manager.store.clone();
+                let work = move || {
+                    let summary = crate::usage::summary(&store, p.since_secs, p.by);
+                    Ok((crate::usage::text(&summary), summary))
+                };
+                let (text, summary) = blocking(work).await?;
+                json!({"summary": summary, "text": text})
+            }
+            "job.start" => {
+                let p: JobRequest = parse(params)?;
+                json!({"run": view(&manager.start_job(p)?)})
+            }
+            "output.digest" => {
+                let p: Long = parse(params)?;
+                let work = move || digest::Output::new(&p.text).reduced();
+                let short = tokio::task::spawn_blocking(work).await;
+                let short = short.map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
+                json!({"text": short.text, "dropped": short.dropped})
+            }
+            "workspace.changes" => {
+                let p: Since = parse(params)?;
+                json!(manager.changes(&p.cwd, p.since.as_deref(), !p.job).await?)
+            }
+            "workspace.status" => {
+                let p: Place = parse(params)?;
+                json!(workspace::overview(Path::new(&p.cwd)).await?)
+            }
+            "github.status" => {
+                let p: Hosted = parse(params)?;
+                let Some(here) = github::here(Path::new(&p.cwd)).await? else {
+                    return Ok(json!({"reading": null, "again_secs": null}));
+                };
+                let r = github::status(&manager.store, &here, p.refresh).await?;
+                let again = r.retry_secs();
+                let again = again.or_else(|| r.value.as_ref()?.again(crate::now()));
+                json!({
+                    "reading": {"observed_at": r.observed_at, "value": r.value, "error": r.error},
+                    "again_secs": again
+                })
+            }
+            "machines.status" => {
+                let p: Hosted = parse(params)?;
+                let (store, cfg) = (&manager.store, &manager.cfg);
+                let project = workspace::project(Path::new(&p.cwd)).await;
+                let project = project.map_or(String::new(), |(name, _)| name);
+                if cfg.machines.is_empty() {
+                    return Ok(json!({"machines": [], "work": [], "again_secs": null}));
+                }
+                let (work, again) = remote::work(store, cfg, &project, p.refresh).await;
+                let started = work.iter().map(|r| r.machine.clone()).collect();
+                let all = machines::list(store, cfg, Some(&project), &started).await;
+                json!({"machines": all, "work": work, "again_secs": again})
+            }
+            "machines.jobs" => {
+                let p: Mine = parse(params)?;
+                let ask = cluster::Ask {
+                    machine: p.machine.as_deref(),
+                    since: p.since_secs.unwrap_or(cluster::DAY),
+                    refresh: p.refresh,
+                    wait: WAIT,
+                    now: false,
+                };
+                let all = cluster::jobs(&manager.store, &manager.cfg, &ask).await?;
+                let text = all.lines(p.failed, 25).join("\n");
+                json!({"clusters": all.clusters, "jobs": all.jobs, "text": text})
+            }
+            "machines.fit" => {
+                let p: Fit = parse(params)?;
+                let want = cluster::Want {
+                    gpus: p.gpus,
+                    gpu_type: p.gpu_type,
+                    hours: p.hours,
+                };
+                let (store, cfg) = (&manager.store, &manager.cfg);
+                let ask = cluster::Ask {
+                    machine: None,
+                    since: cluster::DAY,
+                    refresh: p.refresh,
+                    wait: WAIT,
+                    now: false,
+                };
+                let all = cluster::fit(store, cfg, &want, &ask).await;
+                let text = cluster::verdicts(&want, &all).join("\n");
+                json!({"machines": all, "text": text})
+            }
+            "history.list" => {
+                let p: Place = parse(params)?;
+                json!(manager.history_list(&p.cwd).await?)
+            }
+            "history.record" => json!(manager.record_turn(&parse(params)?).await?),
+            "history.show" => json!(manager.show_change(&parse(params)?).await?),
+            "history.undo" => json!(manager.revert(&parse(params)?).await?),
+            "goal.get" => {
+                let p: GoalGet = parse(params)?;
+                let core = Arc::clone(manager);
+                let (mut goal, elsewhere) = blocking(move || {
+                    let goal = goal::get(&core, &p.session)?;
+                    let elsewhere = p
+                        .cwd
+                        .is_some_and(|cwd| goal::elsewhere(&core, &p.session, &cwd));
+                    Ok((goal, elsewhere))
+                })
+                .await?;
+                if let Some(g) = &mut goal {
+                    goal::refresh(manager, g).await;
+                }
+                json!({"goal": goal, "elsewhere": elsewhere})
+            }
+            "goal.update" => {
+                let (goal, next) = goal::update(manager, parse(params)?).await?;
+                json!({"goal": goal, "next": next})
+            }
+            "bench.recent" => {
+                let p: Place = parse(params)?;
+                let Ok((_, key)) = bench::project(Path::new(&p.cwd)).await else {
+                    return Ok(json!({"text": ""}));
+                };
+                let all = bench::load(&manager.store, &key);
+                json!({"text": bench::recent(&all, crate::now(), 5).join("\n")})
+            }
+            "verify.discover" => {
+                let p: Place = parse(params)?;
+                let found = verify::discover(&manager.store, Path::new(&p.cwd)).await?;
+                let text = verify::text(&found, crate::now());
+                json!({"checks": found.checks, "skipped": found.skipped, "text": text})
+            }
+            "memory.recall" => {
+                let p: Recall = parse(params)?;
+                let place = memory::Place::of(Path::new(&p.cwd)).await;
+                let store = manager.store.clone();
+                let fill = p.prefer.is_some();
+                let query = p.prefer.or(p.query);
+                let work =
+                    move || memory::ranked(&store, &place, query.as_deref(), p.obsolete, fill);
+                let (scores, mut found): (Vec<_>, Vec<_>) =
+                    blocking(work).await?.into_iter().unzip();
+                let most = p.limit.unwrap_or(200);
+                let now = crate::now();
+                let text = memory::lines_at(&found, most, NOTES, now);
+                found.truncate(most);
+                let mut assessments = serde_json::Map::new();
+                for (note, relevance) in found.iter().zip(scores) {
+                    let confidence = note.confidence(now);
+                    assessments.insert(
+                        note.id.clone(),
+                        json!({"confidence":confidence,"relevance":relevance}),
+                    );
+                }
+                json!({"entries": found, "text": text, "assessments": assessments})
+            }
+            "memory.save" => {
+                // Keep Save's strict unknown-field check: the caller cannot supply a commit.
+                let mut params = params;
+                let mut take = |key: &str| params.as_object_mut().and_then(|p| p.remove(key));
+                let cwd: String = parse(take("cwd").unwrap_or_default())?;
+                let citation = match (take("related_run"), take("session")) {
+                    (Some(id), Some(session)) => {
+                        Some((parse::<String>(id)?, parse::<String>(session)?))
+                    }
+                    (None, None) => None,
+                    _ => {
+                        return Err(Fault::Params(
+                            "a run reference needs both related_run and session".into(),
+                        ));
+                    }
+                };
+                let note: memory::Save = parse(params)?;
+                let place = memory::Place::of(Path::new(&cwd)).await;
+                let store = manager.store.clone();
+                let work = move || {
+                    let run = citation
+                        .map(|(id, session)| {
+                            memory::citation(&store, Path::new(&cwd), &session, &id)
+                        })
+                        .transpose()?;
+                    let (entry, known) = memory::save_with_run(&store, &place, note, run.as_ref())?;
+                    // Only a hint: a note that was kept is never reported as failed.
+                    let similar = match known {
+                        true => vec![],
+                        false => memory::similar(&store, &place, &entry).unwrap_or_default(),
+                    };
+                    Ok((entry, known, similar))
+                };
+                let (entry, known, similar) = blocking(work).await?;
+                json!({"entry": entry, "known": known, "similar": similar})
+            }
+            "memory.forget" => {
+                let p: Forget = parse(params)?;
+                let place = memory::Place::of(Path::new(&p.cwd)).await;
+                let store = manager.store.clone();
+                let work = move || memory::forget(&store, &place, &p.id, p.delete);
+                json!({"entry": blocking(work).await?})
+            }
+            "schedule.set" => self.schedule_set(manager, params).await?,
+            "schedule.list" => {
+                let p: Schedules = parse(params)?;
+                // The only place a core learns which session it serves.
+                if let (Some(session), Some(cwd)) = (&p.session, &p.cwd) {
+                    self.client.arrive(session, cwd);
+                }
+                let mut all = schedule::load(&manager.store)?;
+                if let Some(id) = &p.id {
+                    all.retain(|s| &s.id == id);
+                    if all.is_empty() {
+                        return Err(Failure::invalid(format!("no schedule `{id}`")).into());
+                    }
+                } else {
+                    all.retain(|s| {
+                        p.all
+                            || matches!(s.state, schedule::State::Active | schedule::State::Paused)
+                            || s.open()
+                            || !s.pending.is_empty()
+                    });
+                    for s in &mut all {
+                        let over = s.history.len().saturating_sub(5);
+                        s.history.drain(..over);
+                    }
+                }
+                let store = manager.store.clone();
+                let timer = blocking(move || Ok(schedule::timer(&store))).await?;
+                json!({"schedules": all, "timer": timer})
+            }
+            other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
+        })
+    }
+}
+
+impl Server {
+    /// A new schedule, or a change to one named by `id`. A schedule that starts
+    /// agents or repeats is stored only with `approved`, the user's yes to exactly
+    /// what `dry_run` returned.
+    async fn schedule_set(
+        &self,
+        manager: &Arc<Manager>,
+        params: Value,
+    ) -> std::result::Result<Value, Fault> {
+        let store = manager.store.clone();
+        let now = crate::now();
+        if params.get("id").is_some() {
+            let ch: schedule::Change = parse(params)?;
+            self.client.check_receipt(&ch)?;
+            let kept = store.clone();
+            let s = blocking(move || schedule::update(&kept, &ch, now, &schedule::local_offset))
+                .await?;
+            if s.state == schedule::State::Active {
+                blocking(move || {
+                    schedule::rearm(&store);
+                    Ok(())
+                })
+                .await?;
+            }
+            return Ok(json!({"schedule": s, "needs_approval": false, "digest": null}));
+        }
+        let add: schedule::Add = parse(params)?;
+        let immediate = add.in_minutes == Some(0);
+        let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
+        let mut facts = schedule::Facts::default();
+        if let Some(run) = &add.after_run {
+            store
+                .load(run)
+                .map_err(|_| Failure::invalid(format!("no run `{run}` to wait for")))?;
+        }
+        if add.ci.is_some() {
+            let here = github::here(Path::new(&add.cwd)).await?;
+            let here = here
+                .ok_or_else(|| Failure::invalid("no commit here that Git would push to GitHub"))?;
+            facts.commit = Some(here.commit);
+        }
+        let (approved, dry_run, given) = (add.approved, add.dry_run, add.digest.clone());
+        let planned =
+            blocking(move || schedule::plan(add, facts, now, &schedule::local_offset)).await?;
+        let needs = planned.needs_approval();
+        let digest = schedule::digest(&request, &planned);
+        if dry_run {
+            let digest = if needs {
+                self.client.preview(&planned.id, &digest)?
+            } else {
+                digest
+            };
+            return Ok(json!({"schedule": planned, "needs_approval": needs, "digest": digest}));
+        }
+        let kept = store.clone();
+        let (s, receipt) = if needs && approved {
+            let given = given.ok_or_else(|| Failure::invalid("missing schedule confirmation"))?;
+            let client = self.client.clone();
+            blocking(move || {
+                let s = client.confirm(&kept, planned, &given, &digest)?;
+                Ok((s, given))
+            })
+            .await?
+        } else {
+            // A one-time reminder can also have a dialog in an agent turn.
+            if approved && given.as_deref() != Some(digest.as_str()) {
+                return Err(Failure::invalid(
+                    "the user's yes was to another schedule; show them this one first",
+                )
+                .into());
+            }
+            (
+                blocking(move || schedule::add(&kept, planned, approved)).await?,
+                digest,
+            )
+        };
+        let mut result = json!({"schedule": s, "needs_approval": needs, "digest": receipt});
+        if immediate {
+            // The book is the receipt. Do not depend on a later schedule.list or
+            // an open stdio client to start the one-shot tick. Its lock and the
+            // per-fire claim also cover a concurrent timer or a lost reply.
+            if s.state == schedule::State::Active
+                && let Err(e) = schedule::hand_over()
+            {
+                result["note"] = json!(format!(
+                    "Saved, but could not launch the tick: {e}. Check this schedule, do not submit again."
+                ));
+            }
+        } else if s.state == schedule::State::Active
+            && matches!(s.action, schedule::Do::Agent { .. })
+        {
+            blocking(move || Ok(schedule::arm(&store))).await?;
+        }
+        Ok(result)
+    }
+}
+
+impl Fault {
+    fn body(self) -> Value {
+        match self {
+            Self::Params(message) => error(-32602, &message, None),
+            Self::Failed(f) => {
+                let mut data = json!({"kind": f.kind});
+                if let Some(paid) = &f.paid {
+                    data["paid"] = json!(paid);
+                }
+                error(-32000, &f.message, Some(data))
+            }
+        }
+    }
+}
+
+fn parse<T: DeserializeOwned>(params: Value) -> std::result::Result<T, Fault> {
+    serde_json::from_value(params).map_err(|e| Fault::Params(e.to_string()))
+}
+
+fn error(code: i32, message: &str, data: Option<Value>) -> Value {
+    let mut body = json!({"code": code, "message": message});
+    if let Some(data) = data {
+        body["data"] = data;
+    }
+    json!({"error": body})
+}

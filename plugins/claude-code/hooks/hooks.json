@@ -1,4 +1,0 @@
-{
-  "description": "The oms-panel hooks module: a read-only pane over oms state dashboard --json",
-  "modules": ["./register.js"]
-}

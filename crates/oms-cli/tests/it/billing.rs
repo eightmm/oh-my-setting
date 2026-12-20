@@ -1,0 +1,2079 @@
+//! What may run at all: login, billing source, quota and fallback.
+use crate::rig::Rig;
+use serde_json::{Value, json};
+use std::fs;
+
+fn kind(run: &Value) -> &str {
+    run["error"]["kind"].as_str().unwrap_or("none")
+}
+
+#[test]
+fn looking_around_never_calls_a_model() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    c.call("providers.list", json!({"refresh": true})).unwrap();
+    for args in [
+        &["status"][..],
+        &["doctor"],
+        &["models"],
+        &["agents"],
+        &["run", "--dry-run", "x"],
+    ] {
+        assert!(rig.cli(args).status.success(), "{args:?}");
+    }
+    assert!(rig.read("calls").contains("codex app-server"));
+    assert_eq!(rig.model_calls(), [""; 0]);
+}
+
+#[test]
+fn missing_and_logged_out_providers_are_reported_and_skipped() {
+    let rig = Rig::new();
+    rig.uninstall("codex");
+    rig.uninstall("pi");
+    rig.put(
+        "claude.auth",
+        r#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#,
+    );
+    let status = rig.json(&["status"]);
+    assert_eq!(status["providers"][0]["program"], Value::Null);
+    assert_eq!(status["providers"][1]["auth"], "required");
+    let mut c = rig.serve();
+    assert_eq!(c.finish("x", json!({}))["provider"], "agy");
+    for (provider, expected) in [("codex", "not_installed"), ("claude", "auth_required")] {
+        let error = c.try_run("x", json!({"provider": provider})).unwrap_err();
+        assert_eq!(error["data"]["kind"], expected);
+    }
+}
+
+#[test]
+fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
+    let rig = Rig::new();
+    let limits = |used: u32, credits: bool| {
+        format!(
+            r#"{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":{used},
+            "windowDurationMins":10080,"resetsAt":4102444800}},"credits":{{"hasCredits":{credits}}}}}}}}}"#
+        )
+        .replace('\n', "")
+    };
+    rig.put("codex.limits", &limits(100, false));
+    assert_eq!(rig.json(&["run", "x"])["run"]["provider"], "claude");
+    let out = rig.cli(&["run", "--provider", "codex", "x"]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("quota_exhausted"),
+        "{out:?}"
+    );
+    // A workspace's spend control is named as such, without a reset of the plan's windows.
+    let spent = limits(20, true).replace(r#""credits""#, r#""spendControlReached":true,"credits""#);
+    rig.put("codex.limits", &spent);
+    let out = rig.cli(&["run", "--provider", "codex", "x"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("workspace spend limit is reached"), "{said}");
+    assert!(!said.contains("resets in"), "{said}");
+    let status = rig.cli(&["status"]);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        text.contains("weekly 80%") && text.contains("spend_limit blocked"),
+        "{text}"
+    );
+    assert!(!text.contains("spend_limit 0%"));
+    let usage = rig.json(&["status", "--usage"]);
+    assert!(!usage["quota"].to_string().contains("spend_limit"));
+
+    // With credits on the account the plan limit alone would not stop the CLI.
+    rig.put("codex.limits", &limits(99, true));
+    assert_eq!(rig.json(&["run", "y"])["run"]["provider"], "claude");
+    rig.put("codex.limits", &limits(99, false));
+    let run = rig.json(&["run", "--provider", "codex", "z"]);
+    assert_eq!(run["run"]["status"], "succeeded");
+    assert!(
+        rig.model_calls()[..2]
+            .iter()
+            .all(|c| c.starts_with("claude"))
+    );
+
+    rig.put("codex.limits", &limits(100, true));
+    rig.config("[billing]\non_quota_exhausted = \"stop\"\n");
+    let out = rig.cli(&["run", "w"]);
+    assert!(!out.status.success());
+    assert_eq!(rig.model_calls().len(), 3);
+    // A read that fails is tried once more; then the last good reading stands for 15
+    // minutes, saying so, and is judged as before: this one is spent.
+    rig.put("codex.limits", &limits(100, false));
+    rig.json(&["status", "--json"]);
+    let servers = || rig.read("calls").matches("codex app-server").count();
+    let before = servers();
+    rig.put(
+        "codex.limits",
+        r#"{"id":3,"error":{"code":-32603,"message":"failed to fetch codex rate limits: error sending request"}}"#,
+    );
+    let codex = &rig.json(&["status", "--json"])["providers"][0];
+    assert_eq!(servers() - before, 2);
+    assert_eq!(
+        (&codex["billing"], &codex["state"]),
+        (&json!("subscription"), &json!("exhausted"))
+    );
+    let notes = codex["notes"].to_string();
+    let said =
+        "this reading failed (plan limits could not be read: failed to fetch codex rate limits";
+    assert!(
+        notes.contains(said) && notes.contains("ago stands"),
+        "{notes}"
+    );
+    let out = rig.cli(&["run", "--provider", "codex", "v"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("quota_exhausted"));
+    // Older, it is no proof of a covered run.
+    rig.age("codex", 901);
+    rig.put("codex.limits", r#"{"id":3,"result":{}}"#);
+    let out = rig.cli(&["run", "--provider", "codex", "v"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(said.contains("billing_blocked"), "{said}");
+    let codex = &rig.json(&["status", "--json"])["providers"][0];
+    assert_eq!(
+        (&codex["billing"], &codex["quota"]),
+        (&json!("unknown"), &Value::Null)
+    );
+    assert!(
+        codex["notes"]
+            .to_string()
+            .contains("plan limits could not be read")
+    );
+    // Claude's extra usage at its own spend limit pays for nothing more.
+    rig.put(
+        "claude.usage",
+        r#"{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"extra_usage":{"is_enabled":true,"spend_limit_reached":true},"limits":[{"kind":"weekly_all","percent":20,"resets_at":"2099-01-01T00:00:00Z"}]}}}}"#,
+    );
+    let claude = &rig.json(&["status", "--json"])["providers"][1];
+    assert_eq!(claude["quota"]["overage"], "disabled");
+    let notes = claude["notes"].to_string();
+    assert!(
+        notes.contains("extra usage spend limit reached: credits can't pay"),
+        "{notes}"
+    );
+    // The same holds when the limit is only met during the run.
+    rig.put("codex.limits", &limits(10, false));
+    let run = rig.json(&["run", "FAKE=quota@codex"]);
+    assert_eq!(run["run"]["error"]["kind"], "quota_exhausted");
+    assert_eq!(rig.model_calls().len(), 4);
+    // One that resets soon holds the run until then, and the CLI says so.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let soon = now.unwrap().as_secs() + 7;
+    rig.put(
+        "codex.limits",
+        &limits(100, false).replace("4102444800", &soon.to_string()),
+    );
+    let out = rig.cli(&["run", "--provider", "codex", "u"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && said.contains("waits for its plan to reset in "),
+        "{out:?}"
+    );
+    assert_eq!(rig.model_calls().len(), 5);
+    // Where OMS may switch, and another account is logged out, the login the user
+    // can give is the answer, not a reset to wait for.
+    rig.config("");
+    for name in ["agy", "kiro-cli", "pi"] {
+        rig.uninstall(name);
+    }
+    rig.put(
+        "claude.auth",
+        r#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#,
+    );
+    let hour = soon + 3600;
+    rig.put(
+        "codex.limits",
+        &limits(100, false).replace("4102444800", &hour.to_string()),
+    );
+    let out = rig.cli(&["run", "u"]);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && said.contains("auth_required") && !said.contains("waits"),
+        "{out:?}"
+    );
+    assert_eq!(rig.model_calls().len(), 5);
+}
+
+#[test]
+fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
+    let rig = Rig::new();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let limits = |used: u32, at: u64| {
+        format!(
+            r#"{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":{used},"windowDurationMins":300,"resetsAt":{at}}},"credits":{{"hasCredits":false}}}}}}}}"#
+        )
+    };
+    let mut c = rig.serve();
+    // A follow-up that its run's last tokens left without a plan: beyond a day it fails.
+    let first = c.run("look FAKE=gate", json!({"provider": "codex"}));
+    let late = c.run("and why?", json!({"continue_run": first}));
+    crate::rig::eventually("the first one is up", || rig.model_calls().len() == 1);
+    rig.put("codex.limits", &limits(100, now + 2 * 86400));
+    rig.put("open", "");
+    let late = c.wait(&late);
+    assert_eq!(late["error"]["kind"], "quota_exhausted");
+    assert!(
+        late["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("after the 24 h"),
+        "{late}"
+    );
+    // So does a new request, at once.
+    let refused = c.try_run("look", json!({"provider": "codex"})).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("after the 24 h"),
+        "{refused}"
+    );
+    // Within it the run waits, takes no place meanwhile, and the plan is read again.
+    fs::remove_file(rig.home.join("open")).unwrap();
+    rig.put("codex.limits", &limits(10, now + 3600));
+    // A refusal does not throw away a reading that is seconds old.
+    c.call("providers.list", json!({"refresh": true})).unwrap();
+    let first = c.run("look again FAKE=gate", json!({"provider": "codex"}));
+    let next = c.run("and then?", json!({"continue_run": first}));
+    let dropped = c.run("and else?", json!({"continue_run": first}));
+    crate::rig::eventually("the second one is up", || rig.model_calls().len() == 2);
+    let clock = || {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        at.unwrap().as_secs()
+    };
+    let soon = clock() + 10;
+    rig.put("codex.limits", &limits(100, soon));
+    rig.put("open", "");
+    let parked = c.until(|n| n["params"]["id"] == next && !n["params"]["resume_at"].is_null());
+    assert_eq!(
+        (
+            &parked["params"]["resume_at"],
+            &parked["params"]["activity"],
+            &parked["params"]["status"]
+        ),
+        (&json!(soon), &json!("waiting for reset"), &json!("waiting"))
+    );
+    assert_eq!(
+        c.call("agent.get", json!({"id": next})).unwrap()["run"]["status"],
+        "waiting"
+    );
+    // One that waits can be cancelled.
+    c.until(|n| n["params"]["id"] == dropped && !n["params"]["resume_at"].is_null());
+    // A new request waits too, instead of failing at once.
+    let fresh = c.run("look later", json!({"provider": "codex"}));
+    c.until(|n| n["params"]["id"] == fresh && !n["params"]["resume_at"].is_null());
+    c.call("agent.cancel", json!({"id": dropped})).unwrap();
+    let gone = c.wait(&dropped);
+    assert_eq!(
+        (&gone["status"], &gone["resume_at"]),
+        (&json!("cancelled"), &Value::Null)
+    );
+    assert!(clock() < soon);
+    assert_eq!(
+        c.finish("meanwhile", json!({"provider": "claude"}))["status"],
+        "succeeded"
+    );
+    // A core that ends meanwhile leaves the waiting run interrupted, and the next
+    // core starts it again to wait on.
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let mut c = rig.serve();
+    let mut again = |id: &str| {
+        let old = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+        assert_eq!(
+            (&old["status"], &old["resume_at"]),
+            (&json!("interrupted"), &Value::Null)
+        );
+        let route = old["route"].to_string();
+        let new = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+        assert!(new.starts_with('r') && new != id, "{route}");
+        new
+    };
+    let (next, fresh) = (again(&next), again(&fresh));
+    // It waits on with the count of its waits so far.
+    let kept = rig
+        .home
+        .join(".local/state/oms-v2/runs")
+        .join(&next)
+        .join("request.json");
+    crate::rig::eventually("it waits again", || {
+        fs::read_to_string(&kept).is_ok_and(|t| t.contains("\"parks\":2"))
+    });
+    // A goal paused on the plan behind Pi's own model waits for the same reset, but
+    // at least a minute, and longer for each limit in a row.
+    let cwd = rig.repo.display().to_string();
+    let set = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "done", "criteria": [{"text": "it"}]});
+    c.call("goal.update", set).unwrap();
+    let pause = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "main_provider": "openai-codex/gpt-9-sol"});
+    let paused = c.call("goal.update", pause).unwrap()["goal"].take();
+    let until = paused["until"].as_u64().unwrap();
+    assert_eq!(paused["state"], "paused");
+    assert!((clock() + 55..=clock() + 60).contains(&until), "{paused}");
+    let resume = json!({"session": "s1", "op": "resume", "model": true});
+    let early = c.call("goal.update", resume.clone()).unwrap_err();
+    assert!(
+        early["message"]
+            .as_str()
+            .unwrap()
+            .contains("goes on by itself")
+    );
+    // A reset already past is no reason to go on at once either.
+    let again = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "until": clock() - 100});
+    let longer = c.call("goal.update", again).unwrap()["goal"].take();
+    assert!(
+        longer["until"].as_u64().unwrap() >= clock() + 295,
+        "{longer}"
+    );
+    let run = c.wait(&next);
+    assert_eq!(
+        (&run["status"], &run["provider"], &run["resume_at"]),
+        (&json!("succeeded"), &json!("codex"), &Value::Null)
+    );
+    assert_eq!(c.wait(&fresh)["status"], "succeeded");
+    assert_eq!(rig.model_calls().len(), 5);
+    // Once that time has passed, the model may go on with it.
+    let file = rig
+        .home
+        .join(".local/state/oms-v2/cache")
+        .join(oms_core::cache::name("goal", &["s1"]));
+    let mut kept: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    kept["until"] = json!(clock() - 1);
+    fs::write(&file, kept.to_string()).unwrap();
+    let resumed = c.call("goal.update", resume).unwrap();
+    assert_eq!(resumed["goal"]["state"], "active");
+    // A reset that is not known, or too far, leaves the goal to the user.
+    let pause = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "main_provider": "anthropic/claude-9"});
+    let paused = c.call("goal.update", pause).unwrap();
+    assert_eq!(paused["goal"]["until"], Value::Null);
+    assert!(
+        paused["goal"]["reason"]
+            .as_str()
+            .unwrap()
+            .ends_with("when its plan resets is not known")
+    );
+    // A turn that meets the limit counts, so the last one allowed ends the goal.
+    let set = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "done", "criteria": [{"text": "it"}], "turns": 1, "replace": true});
+    c.call("goal.update", set).unwrap();
+    let pause = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "until": soon});
+    let ended = c.call("goal.update", pause).unwrap();
+    assert_eq!(
+        (
+            &ended["goal"]["state"],
+            &ended["goal"]["reason"],
+            &ended["goal"]["until"]
+        ),
+        (&json!("stopped"), &json!("1 turns"), &Value::Null)
+    );
+}
+
+#[test]
+fn a_reading_that_stands_in_routes_only_where_credits_cannot_take_over() {
+    let rig = Rig::new();
+    let status = |id: &str| {
+        let all = rig.json(&["status", "--json"])["providers"].clone();
+        let all = all.as_array().unwrap().iter();
+        all.into_iter().find(|p| p["id"] == id).unwrap().clone()
+    };
+    let routes = |id: &str| {
+        let named = rig.cli(&["run", "--dry-run", "--provider", id, "u"]);
+        let plan = rig.json(&["run", "--dry-run", "--json", "u"]);
+        // Unnamed, one that does not route is passed over.
+        let listed = plan["choices"].as_array().unwrap().iter();
+        let listed = listed.into_iter().any(|c| c["provider"] == id);
+        let ok = named.status.success();
+        let blocked = String::from_utf8_lossy(&named.stderr).contains("billing_blocked");
+        assert!(ok || blocked && !listed, "{named:?} {plan}");
+        ok
+    };
+    let flag = |name: &str, on: bool| match on {
+        true => rig.put(name, ""),
+        false => fs::remove_file(rig.home.join(name)).unwrap_or_default(),
+    };
+    // Codex: only with credits known off. Its guard keeps billing unknown otherwise.
+    let failed =
+        r#"{"id":3,"error":{"code":-32603,"message":"failed to fetch codex rate limits"}}"#;
+    for (credits, ok, billing) in [
+        (r#","credits":{"hasCredits":true}"#, false, "unknown"),
+        ("", false, "unknown"),
+        (r#","credits":{"hasCredits":false}"#, true, "subscription"),
+    ] {
+        let limits = format!(
+            r#"{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":50,"resetsAt":4102444800}}{credits}}}}}}}"#
+        );
+        rig.put("codex.limits", &limits);
+        assert!(routes("codex"), "{limits}");
+        rig.put("codex.limits", failed);
+        let codex = status("codex");
+        assert_eq!(
+            (&codex["quota"]["kept"], &codex["billing"]),
+            (&json!(true), &json!(billing)),
+            "{limits}"
+        );
+        assert_eq!(routes("codex"), ok, "{limits}");
+    }
+    // Claude without a word on extra usage: shown, not routed.
+    rig.put(
+        "claude.usage",
+        r#"{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"limits":[{"kind":"weekly_all","percent":20,"resets_at":"2099-01-01T00:00:00Z"}]}}}}"#,
+    );
+    assert!(routes("claude"));
+    flag("claude.unread", true);
+    assert_eq!(status("claude")["quota"]["kept"], true);
+    assert!(!routes("claude"));
+    // Logged out meanwhile: a new reading, nothing kept.
+    rig.put("claude.auth", r#"{"loggedIn":false}"#);
+    let claude = status("claude");
+    assert_eq!(
+        (&claude["auth"], &claude["quota"]),
+        (&json!("required"), &Value::Null),
+        "{claude}"
+    );
+    assert!(
+        !claude["notes"].to_string().contains("ago stands"),
+        "{claude}"
+    );
+    // Kiro never says whether credits pay: up to 80% used it routes.
+    let kiro = |used: u32| {
+        format!(
+            r#"{{"type":"runFinished","data":{{"status":"success","finalText":"Estimated Usage | resets on 2099-01-01 | KIRO PRO\nCredits ({used}.00 of 100 covered in plan), {used}.0%"}}}}"#
+        )
+    };
+    for (used, ok) in [(50, true), (90, false)] {
+        flag("kiro.unread", false);
+        rig.put("kiro.usage", &kiro(used));
+        assert!(routes("kiro"), "{used}");
+        flag("kiro.unread", true);
+        let kept = status("kiro");
+        assert_eq!(
+            (&kept["quota"]["kept"], &kept["billing"]),
+            (&json!(true), &json!("subscription")),
+            "{kept}"
+        );
+        assert_eq!(routes("kiro"), ok, "{used}");
+    }
+}
+
+#[test]
+fn metered_and_unknown_billing_are_never_used_by_default() {
+    let rig = Rig::new();
+    rig.put(
+        "codex.account",
+        r#"{"id":2,"result":{"account":{"type":"apiKey"}}}"#,
+    );
+    rig.put(
+        "claude.auth",
+        r#"{"loggedIn":true,"authMethod":"oddity","apiProvider":"firstParty"}"#,
+    );
+    let mut c = rig.serve();
+    assert_eq!(c.finish("x", json!({}))["provider"], "agy");
+    for provider in ["codex", "claude"] {
+        let error = c.try_run("x", json!({"provider": provider})).unwrap_err();
+        assert_eq!(error["data"]["kind"], "billing_blocked", "{provider}");
+    }
+    assert_eq!(rig.model_calls().len(), 1);
+
+    // A listed AGY model and a success envelope do not establish a plan
+    // when the binding bucket cannot be read. No earlier snapshot here.
+    let fresh = Rig::new();
+    fresh.put(
+        "agy.usage",
+        &json!({"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[
+            {"id":"gemini-weekly","remaining_fraction":1.0},
+            {"id":"gemini-5h","remaining_fraction":null}
+        ]}]}}})
+        .to_string(),
+    );
+    let mut client = fresh.serve();
+    let refused = client.try_run("x", json!({"provider":"agy"})).unwrap_err();
+    assert_eq!(refused["data"]["kind"], "billing_blocked", "{refused}");
+    assert!(fresh.model_calls().is_empty());
+}
+
+#[test]
+fn api_keys_in_the_environment_do_not_reach_workers() {
+    let mut rig = Rig::new();
+    for key in [
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "ANTHROPIC_BASE_URL",
+        "UNRELATED",
+    ] {
+        rig.env.push((key.into(), "do-not-use".into()));
+    }
+    rig.env.push(("LANG".into(), "C.UTF-8".into()));
+    let mut c = rig.serve();
+    for provider in ["codex", "claude", "agy"] {
+        c.finish("x", json!({"provider": provider}));
+        let env = rig.read(&format!("env.{provider}"));
+        assert!(!env.contains("do-not-use"), "{env}");
+        assert!(env.contains("LANG=C.UTF-8") && env.contains("OMS_V2_DEPTH=1"));
+    }
+}
+
+#[test]
+fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
+    let rig = Rig::new();
+    rig.config("order = [\"codex\", \"claude\"]\n");
+    let plan = || rig.json(&["run", "--dry-run", "compare"])["choices"].take();
+    let initial = plan();
+    assert_eq!(initial[0]["provider"], "codex", "{initial}");
+    assert_eq!(initial[1]["provider"], "claude", "{initial}");
+    let now = oms_core::now();
+    let populate = |n: usize, action: &str, status: &str, at: i64, version: bool| {
+        let mut ledger = String::new();
+        for (i, choice) in initial.as_array().unwrap().iter().enumerate() {
+            let model = if version {
+                choice["model"]["id"].clone()
+            } else {
+                json!("earlier-model")
+            };
+            for k in 0..n {
+                let id = format!("r{i}x{k}");
+                let row = json!({"row":"run","id":id,"provider":choice["provider"],"login":choice["provider"],"model":model,
+                    "action":action,"mode":"read_only","status":status,"created":at-5,"started":at-3,"finished":at,
+                    "fallbacks":0,"patch":false,"input_tokens":0,"output_tokens":0});
+                let verdict = if i == 0 { "rejected" } else { "accepted" };
+                let rated = json!({"row":"verdict","id":id,"verdict":verdict,"at":at});
+                // Recovery can log a run twice, not create another sample.
+                ledger.push_str(&format!("{row}\n{rated}\n{row}\n"));
+            }
+        }
+        rig.put(".local/state/oms-v2/usage/runs.jsonl", &ledger);
+        plan()[0]["provider"].clone()
+    };
+    assert_eq!(populate(7, "ask", "succeeded", now, true), "codex");
+    assert_eq!(populate(8, "review", "succeeded", now, true), "codex");
+    assert_eq!(populate(8, "ask", "cancelled", now, true), "codex");
+    assert_eq!(populate(8, "ask", "failed", now, true), "codex");
+    assert_eq!(
+        populate(8, "ask", "succeeded", now - 60 * 86400, true),
+        "codex"
+    );
+    assert_eq!(populate(8, "ask", "succeeded", now, false), "codex");
+    assert_eq!(populate(8, "ask", "succeeded", now, true), "claude");
+    assert!(plan()[0]["reasons"].to_string().contains("8/8"));
+    let named = rig.json(&["run", "--dry-run", "--provider", "codex", "compare"]);
+    assert_eq!(named["choices"][0]["provider"], "codex");
+    assert!(rig.model_calls().is_empty());
+
+    // AGY's catalog strips the effort from its served slug. A different
+    // version or an ambiguous family alias still isn't the same model.
+    let ledger = ".local/state/oms-v2/usage/runs.jsonl";
+    let original = rig.read(ledger);
+    let agy = Rig::new();
+    agy.config("order = [\"codex\", \"agy\"]\n");
+    agy.program("bin/agy", r#"#!/bin/sh
+case $1 in
+  models) printf 'gemini-9-neon-medium\tNeon\nclaude-sonnet-5-5-medium\tSonnet\n' ;;
+  usage) echo '{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0,"reset_time":"2099-01-01T00:00:00Z"}]},{"buckets":[{"id":"3p-weekly","remaining_fraction":0.8,"reset_time":"2099-01-01T00:00:00Z"}]}]}}}' ;;
+  *) exit 1 ;;
+esac
+"#);
+    let routed = |served: &str| {
+        let rows = original
+            .replace(
+                &initial[1]["model"]["id"].to_string(),
+                &json!(served).to_string(),
+            )
+            .replace("\"claude\"", "\"agy\"");
+        agy.put(ledger, &rows);
+        let mut plan = agy.json(&["run", "--dry-run", "compare"]);
+        assert_eq!(plan["choices"].as_array().unwrap().len(), 2, "{plan}");
+        plan["choices"].take()
+    };
+    let exact = routed("claude-sonnet-5-5");
+    assert_eq!(exact[0]["provider"], "agy", "{exact}");
+    assert_eq!(routed("claude-sonnet-5-4-medium")[0]["provider"], "codex");
+    assert_eq!(routed("sonnet")[0]["provider"], "codex");
+    for served in ["claude-sonnet-5-5-medium", "claude-sonnet-5.5-20261101"] {
+        let choices = routed(served);
+        assert_eq!(choices[0]["provider"], "agy", "{served}");
+        assert!(choices[0]["reasons"].to_string().contains("8/8"));
+    }
+}
+
+#[test]
+fn fallback_follows_provider_trouble_only() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let run = c.finish("FAKE=quota@codex", json!({}));
+    assert_eq!(
+        (&run["provider"], &run["status"]),
+        (&json!("claude"), &json!("succeeded"))
+    );
+    assert_eq!(run["attempts"][0]["error"]["kind"], "quota_exhausted");
+    // The first attempt's leftovers do not describe the second.
+    assert_eq!(run["provider_session"], "s-claude");
+
+    let run = c.finish("x FAKE=quota@codex", json!({"provider": "codex"}));
+    assert_eq!(
+        (kind(&run), &run["attempts"]),
+        ("quota_exhausted", &json!([]))
+    );
+    let run = c.finish("FAKE=crash@codex", json!({}));
+    assert_eq!(
+        (kind(&run), &run["provider"]),
+        ("provider_crashed", &json!("codex"))
+    );
+    let run = c.finish("FAKE=editquota@codex", json!({"mode": "write"}));
+    assert_eq!(
+        (kind(&run), &run["provider"]),
+        ("quota_exhausted", &json!("codex"))
+    );
+    assert_eq!(run["changed_files"], json!(["M\ta.txt"]));
+}
+
+#[test]
+fn a_fallback_that_filled_up_meanwhile_is_passed_over() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=gatequota@codex", json!({}));
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    let full = r#"{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"limits":[{"kind":"weekly_all","percent":100,"resets_at":"2099-01-01T00:00:00Z"}]}}}}"#;
+    rig.put("claude.usage", full);
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!((&run["provider"], kind(&run)), (&json!("agy"), "none"));
+    let tried: Vec<_> = (0..2).map(|i| &run["attempts"][i]["provider"]).collect();
+    assert_eq!(tried, ["codex", "claude"]);
+}
+
+#[test]
+fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
+    let rig = Rig::new();
+    let models = rig.json(&["models", "pi"])[0]["models"].clone();
+    assert_eq!(models.as_array().unwrap().len(), 1, "{models}");
+    assert_eq!(models[0]["efforts"], json!(["low", "medium", "high"]));
+    assert_eq!(models[0]["context_window"], 272000);
+    let wanted = [
+        "run",
+        "--provider",
+        "pi",
+        "--model",
+        "openai-codex/gpt-9-luna",
+    ];
+    let out = rig.cli(&[&wanted[..], &["--effort", "max", "x"]].concat());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported_effort"));
+    // `openai` takes keys and sign-ins at one address; a sign-in there may be billed per
+    // token to an API organization, so neither is known to be a plan.
+    rig.put(
+        "pi.models",
+        r#"{"id":"1","data":{"models":[{"provider":"openai","id":"gpt-9-sol","baseUrl":"https://api.openai.com/v1"}]}}"#,
+    );
+    for (kind, billing) in [("api_key", "metered"), ("oauth", "unknown")] {
+        rig.put(
+            "pi.openai",
+            &format!(r#"{{"status":"ready","authType":"{kind}"}}"#),
+        );
+        let found = rig.json(&["models", "pi"])[0]["models"].clone();
+        assert_eq!(found[0]["billing"], billing, "{kind}: {found}");
+    }
+    let pi = &rig.json(&["status"])["providers"][4];
+    assert!(pi["notes"].to_string().contains("api.openai.com"), "{pi}");
+    // A plan login sent elsewhere is shown, but as a login of unknown billing.
+    rig.put(
+        "pi.models",
+        r#"{"id":"1","data":{"models":[{"provider":"openai-codex","id":"gpt-9-luna","baseUrl":"https://proxy.test","reasoning":true}]}}"#,
+    );
+    let pi = &rig.json(&["status"])["providers"][4];
+    assert_eq!(pi["models"][0]["billing"], "unknown", "{pi}");
+    assert_eq!(
+        (&pi["billing"], &pi["state"]),
+        (&json!("unknown"), &json!("unknown"))
+    );
+    assert!(pi["notes"].to_string().contains("another endpoint"), "{pi}");
+}
+
+#[test]
+fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
+    let rig = Rig::new();
+    // A server of the user's that lists its model, as `GET /v1/models` does, until it stops.
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = stopped.clone();
+    let loaded = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let waiting = loaded.clone();
+    std::thread::spawn(move || {
+        for mut stream in server.incoming().flatten() {
+            use std::io::{Read, Write};
+            let mut asked = [0; 1024];
+            let _ = stream.read(&mut asked);
+            let body = if asked.starts_with(b"GET /metrics ") {
+                match waiting.load(std::sync::atomic::Ordering::SeqCst) {
+                    1 => "vllm:num_requests_waiting{model_name=\"qwen-9-coder\"} 2.0\n",
+                    2 => "vllm:num_requests_waiting 0\nvllm:num_requests_running{engine=\"0\"} 2\n",
+                    _ => "vllm:num_requests_waiting 0\nvllm:num_requests_running 1\n",
+                }
+            } else {
+                r#"{"object":"list","data":[{"id":"qwen-9-coder"}]}"#
+            };
+            let _ = match stop.load(std::sync::atomic::Ordering::SeqCst) {
+                true => write!(stream, "HTTP/1.0 503 Service Unavailable\r\n\r\n"),
+                false => write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}"),
+            };
+        }
+    });
+    // Fragments that match a route of each kind before the plan.
+    let first = r#"["m-9", "opus", "any", "qwen", "sonnet"]"#;
+    let fragments = format!("fast = {first}\nbalanced = {first}\ndeep = {first}");
+    rig.config(&format!(
+        "[providers.pi]\nown_hosts = [\"gpu-box\"]\n{fragments}\n[local]\nworkers = 2\n"
+    ));
+    let row = |provider: &str, id: &str, url: &str| json!({"provider": provider, "id": id, "baseUrl": url, "reasoning": true, "contextWindow": 32768});
+    let catalog = json!({"id": "1", "data": {"models": [
+        row("openai-codex", "gpt-9-luna", "https://chatgpt.com/backend-api"),
+        row("github-copilot", "claude-sonnet-9", "https://api.individual.githubcopilot.com"),
+        row("minimax", "m-9", "https://api.minimax.test"),
+        row("anthropic", "claude-opus-9", "https://api.anthropic.com"),
+        row("deepinfra", "any/model", "https://api.deepinfra.test"),
+        row("ollama", "qwen-9-coder", &format!("http://127.0.0.1:{port}/v1")),
+        row("lab", "qwen-9-big", "http://gpu-box:8000/v1"),
+        row("google-ai-ultra", "gemini-9-neon", "https://generativelanguage.googleapis.com"),
+    ]}});
+    rig.put("pi.models", &catalog.to_string());
+    for (provider, kind) in [
+        ("github-copilot", "oauth"),
+        ("minimax", "oauth"),
+        ("anthropic", "oauth"),
+        ("deepinfra", "api_key"),
+    ] {
+        let ready = json!({"status": "ready", "authType": kind});
+        rig.put(&format!("pi.auth.{provider}"), &ready.to_string());
+    }
+    let pi = rig.json(&["status"])["providers"][4].clone();
+    let seen: Vec<_> = pi["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let id = m["id"].as_str().unwrap();
+            let (billing, at) = (&m["billing"], &m["execution_location"]);
+            format!(
+                "{id} {} {} {}",
+                billing.as_str().unwrap(),
+                at.as_str().unwrap(),
+                m["vendor"]
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            "openai-codex/gpt-9-luna subscription cloud \"openai\"",
+            "github-copilot/claude-sonnet-9 subscription cloud \"anthropic\"",
+            "minimax/m-9 unknown cloud null",
+            "deepinfra/any/model metered cloud null",
+            "ollama/qwen-9-coder local local null",
+            "lab/qwen-9-big local remote null",
+        ],
+        "{pi}"
+    );
+    assert_eq!(
+        (&pi["billing"], &pi["auth"]),
+        (&json!("subscription"), &json!("ok"))
+    );
+    let notes = pi["notes"].to_string();
+    // A failed Google login in Pi is Pi's alone; agy has its own.
+    assert!(
+        notes.contains("no login for google-ai-ultra in Pi"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("billing unknown, so they run only when named: minimax"),
+        "{notes}"
+    );
+    // Anthropic's terms keep its plan logins in its own client.
+    assert!(
+        notes.contains("Pi's Anthropic login is not used for workers"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("OMS also picks it for light work while its server answers: ollama, lab"),
+        "{notes}"
+    );
+    let agy = &rig.json(&["status"])["providers"][2];
+    assert_eq!(
+        (&agy["id"], &agy["auth"]),
+        (&json!("agy"), &json!("ok")),
+        "{agy}"
+    );
+    // Endpoints of the user's own need no login, so Pi is not asked about them.
+    let calls = rig.read("calls");
+    assert!(calls.contains("auth check --provider minimax"), "{calls}");
+    assert!(
+        !calls.contains("--provider ollama") && !calls.contains("--provider lab"),
+        "{calls}"
+    );
+
+    let mut c = rig.serve();
+    // The Hub may ask loopback servers for their list, never remote ones.
+    // Listing a model is not evidence of a successful run.
+    let listed = |c: &mut crate::rig::Client, params| {
+        c.call("providers.list", params).unwrap()["providers"][4]["models"].clone()
+    };
+    let plain = listed(&mut c, json!({}));
+    assert!(plain[4]["health"].is_null());
+    let panel = listed(&mut c, json!({"local_health":true}));
+    assert_eq!(panel[4]["health"]["up"], true, "{panel}");
+    assert!(panel[4]["last_verified_at"].is_null());
+    assert!(panel[5]["health"].is_null());
+    assert!(rig.model_calls().is_empty());
+    // Picked by OMS, Pi offers only its plans.
+    let run = c.finish("look", json!({"provider": "pi"}));
+    assert_eq!(run["model"], "github-copilot/claude-sonnet-9", "{run}");
+    assert!(
+        rig.read("calls")
+            .contains("--model github-copilot/claude-sonnet-9")
+    );
+    // Named, a model on a computer of the user's runs, and one of unknown billing does not.
+    let local = c.finish(
+        "look",
+        json!({"provider": "pi", "model": "ollama/qwen-9-coder"}),
+    );
+    assert_eq!(local["status"], "succeeded", "{local}");
+    let unknown = c.try_run("look", json!({"provider": "pi", "model": "minimax/m-9"}));
+    assert_eq!(unknown.unwrap_err()["data"]["kind"], "billing_blocked");
+    // The last success of each route is known from the run records, with no call.
+    let models = rig.json(&["models", "pi"])[0]["models"].clone();
+    let verified = |id: &str| {
+        models
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["id"] == id)
+            .unwrap()["last_verified_at"]
+            .clone()
+    };
+    assert!(verified("ollama/qwen-9-coder").is_i64(), "{models}");
+    assert_eq!(verified("minimax/m-9"), Value::Null);
+    // Having worked, and listed by its server, it takes fast work unnamed, and
+    // other light work when the plans cannot.
+    let fast = c.finish("look", json!({"profile": "fast"}));
+    assert_eq!(
+        (&fast["provider"], &fast["model"]),
+        (&json!("pi"), &json!("ollama/qwen-9-coder")),
+        "{fast}"
+    );
+    let route = fast["route"].to_string();
+    assert!(route.contains("local: up, verified"), "{route}");
+    // A local run whose failure lets another try passes the run on, and says why.
+    let failed = c.finish("FAKE=quota@pi", json!({"profile": "fast"}));
+    assert_eq!(failed["status"], "succeeded", "{failed}");
+    assert_ne!(failed["provider"], "pi", "{failed}");
+    let first = &failed["attempts"][0];
+    assert_eq!(
+        (&first["provider"], &first["model"]),
+        (&json!("pi"), &json!("ollama/qwen-9-coder")),
+        "{failed}"
+    );
+    // Its server takes two runs at once, named or not: it is usually one GPU.
+    let calls = || {
+        rig.model_calls()
+            .iter()
+            .filter(|c| c.contains("qwen-9-coder"))
+            .count()
+    };
+    let before = calls();
+    let named = json!({"provider": "pi", "model": "ollama/qwen-9-coder"});
+    let mut held: Vec<_> = (0..2)
+        .map(|i| c.run(&format!("FAKE=gate {i}"), named.clone()))
+        .collect();
+    crate::rig::eventually("two run on it", || calls() - before == 2);
+    // Picked by OMS, it does not wait while another can take the run.
+    let passed = c.finish("look past", json!({"profile": "fast"}));
+    assert_eq!(passed["provider"], "codex", "{passed}");
+    assert_eq!(
+        passed["attempts"][0]["error"]["kind"], "limit_reached",
+        "{passed}"
+    );
+    // Named, it waits.
+    held.push(c.run("FAKE=gate 2", named.clone()));
+    let third = c.until(|n| n.to_string().contains("2 runs use the server of"));
+    assert_eq!(calls() - before, 2, "{third}");
+    rig.put("open", "");
+    for id in &held {
+        assert_eq!(c.wait(id)["status"], "succeeded");
+    }
+    // OMS has free slots, but another client has filled the inference queue.
+    let before = rig.model_calls().len();
+    loaded.store(1, std::sync::atomic::Ordering::SeqCst);
+    let held = c.run("only here", named.clone());
+    crate::rig::eventually("named local model waits for the server", || {
+        let seen = c.call("agent.get", json!({"id":held})).unwrap();
+        assert_ne!(seen["run"]["status"], "succeeded", "{seen}");
+        seen["run"]["activity"]
+            .as_str()
+            .is_some_and(|s| s.contains("inference queue"))
+    });
+    c.call("agent.cancel", json!({"id":held})).unwrap();
+    assert_eq!(c.wait(&held)["status"], "cancelled");
+    let mut short = named.clone();
+    short["timeout_secs"] = json!(1);
+    let timed = c.finish("still only here", short);
+    assert_eq!(kind(&timed), "limit_reached", "{timed}");
+    assert!(
+        timed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("inference queue")
+    );
+    assert_eq!(rig.model_calls().len(), before);
+    let passed = c.finish("light work", json!({"profile":"fast"}));
+    assert_eq!(passed["provider"], "codex", "{passed}");
+    assert!(
+        passed["attempts"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("inference queue")
+    );
+    // Two active generations can fill this server even with no queue.
+    loaded.store(2, std::sync::atomic::Ordering::SeqCst);
+    let local_before = calls();
+    let busy = c.finish("another light task", json!({"profile":"fast"}));
+    assert_eq!(busy["provider"], "codex", "{busy}");
+    assert!(
+        busy["attempts"][0]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("active generation")
+    );
+    assert_eq!(calls(), local_before);
+    loaded.store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(c.finish("local now", named)["provider"], "pi");
+    let plan = String::from_utf8(rig.cli(&["run", "--dry-run", "x"]).stdout).unwrap();
+    let last = plan
+        .lines()
+        .rfind(|l| l.contains(" chosen: ") || l.contains(" fallback: "))
+        .unwrap_or_default();
+    assert!(
+        last.starts_with("pi ollama/qwen-9-coder") && last.contains("fallback"),
+        "{plan}"
+    );
+    let review = rig.cli(&[
+        "run",
+        "--dry-run",
+        "--profile",
+        "deep",
+        "--action",
+        "review",
+        "x",
+    ]);
+    let review = String::from_utf8(review.stdout).unwrap();
+    assert!(
+        review.contains("pi skipped: local models: deep work stays"),
+        "{review}"
+    );
+    let fast = || {
+        String::from_utf8(
+            rig.cli(&["run", "--dry-run", "--profile", "fast", "x"])
+                .stdout,
+        )
+    };
+    // Off: as before.
+    let config = rig.read(".config/oms-v2/config.toml");
+    assert!(fast().unwrap().contains("local: up"));
+    rig.config(&config.replace("workers = 2", "workers = 2\nauto = false"));
+    assert!(!fast().unwrap().contains("local"));
+    let mut off = rig.serve();
+    let run = off.finish("look", json!({"profile": "fast"}));
+    assert_eq!(run["provider"], "codex", "{run}");
+    assert_eq!(run["attempts"], json!([]), "{run}");
+    rig.config(&config);
+    // A server that stopped after routing last asked it is passed over at the start.
+    assert!(fast().unwrap().starts_with("pi ollama/qwen-9-coder"));
+    stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+    let passed = c.finish("look", json!({"profile": "fast"}));
+    assert_eq!(passed["provider"], "codex", "{passed}");
+    let first = &passed["attempts"][0];
+    assert_eq!(first["provider"], "pi", "{passed}");
+    assert_eq!(first["error"]["kind"], "transport_error", "{passed}");
+    let said = first["error"]["message"].as_str().unwrap_or_default();
+    assert!(said.contains("ollama/qwen-9-coder is down"), "{passed}");
+    let refresh = json!({"local_health":true,"refresh":true});
+    assert_eq!(listed(&mut c, refresh.clone())[4]["health"]["up"], false);
+    stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(listed(&mut c, refresh)[4]["health"]["up"], true);
+    // The same model at another address has not worked there yet.
+    let moved = catalog
+        .to_string()
+        .replace(&format!("127.0.0.1:{port}"), &format!("localhost:{port}"));
+    rig.put("pi.models", &moved);
+    c.call("providers.list", json!({"refresh": true})).unwrap();
+    let models = rig.json(&["models", "pi"])[0]["models"].clone();
+    let at = models
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == "ollama/qwen-9-coder");
+    assert_eq!(at.unwrap()["last_verified_at"], Value::Null, "{models}");
+    let plan = fast().unwrap();
+    assert!(plan.starts_with("codex"), "{plan}");
+}
+
+#[test]
+fn a_run_stops_when_the_account_starts_to_pay_extra() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let run = c.finish("FAKE=overage", json!({"provider": "claude"}));
+    assert_eq!(kind(&run), "quota_exhausted");
+    assert!(
+        run["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("beyond its plan")
+    );
+    assert!(run["finished_at"].as_i64().unwrap() - run["started_at"].as_i64().unwrap() < 10);
+}
+
+#[test]
+fn unsupported_choices_are_refused_before_any_call() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    for (extra, expected) in [
+        (
+            json!({"provider": "codex", "model": "gpt-9-hidden"}),
+            "unsupported_model",
+        ),
+        (
+            json!({"provider": "codex", "model": "gpt-9-luna", "effort": "high"}),
+            "unsupported_effort",
+        ),
+        (json!({"model": "gpt-9-luna"}), "invalid_request"),
+        (json!({"provider": "nobody"}), "invalid_request"),
+        (json!({"cwd": "/no/such/dir"}), "invalid_request"),
+    ] {
+        assert_eq!(c.try_run("x", extra).unwrap_err()["data"]["kind"], expected);
+    }
+    assert!(rig.model_calls().is_empty());
+    let run = c.finish(
+        "x",
+        json!({"provider": "codex", "model": "gpt-9-sol", "effort": "low"}),
+    );
+    assert_eq!(
+        (&run["model"], &run["effort"]),
+        (&json!("gpt-9-sol"), &json!("low"))
+    );
+    // An excluded model is never chosen, but may be named.
+    assert_eq!(
+        c.finish("x", json!({"provider": "agy"}))["model"],
+        "gemini-9-neon"
+    );
+    let run = c.finish("x", json!({"provider": "agy", "model": "gemini-9-argon"}));
+    assert_eq!(run["status"], "succeeded");
+}
+
+#[test]
+fn a_project_can_keep_a_provider_out_and_nothing_below_lets_it_in() {
+    let rig = Rig::new();
+    let file = rig.repo.join(".oms-v2.toml");
+    fs::write(&file, "deny_providers = [\"codex\", \"agy\"]\n").unwrap();
+    fs::create_dir(rig.repo.join("sub")).unwrap();
+    let nested = rig.repo.join("sub/.oms-v2.toml");
+    fs::write(&nested, "deny_providers = []\n").unwrap();
+    let sub = rig.repo.join("sub").display().to_string();
+    let mut c = rig.serve();
+    assert_eq!(c.finish("x", json!({"cwd": sub}))["provider"], "claude");
+    let pi = json!({"cwd": sub, "provider": "pi", "model": "openai-codex/gpt-9-luna"});
+    for denied in [json!({"cwd": sub, "provider": "agy"}), pi.clone()] {
+        let error = c.try_run("x", denied).unwrap_err();
+        assert_eq!(error["data"]["kind"], "permission_denied");
+    }
+    // What cannot be understood is refused, not skipped.
+    for text in [
+        &b"deny_providers = [\"antigravity\"]"[..],
+        b"# \xff",
+        b"deny = []",
+    ] {
+        fs::write(&nested, text).unwrap();
+        let error = c.try_run("x", json!({"cwd": sub})).unwrap_err();
+        assert_eq!(error["data"]["kind"], "invalid_request");
+    }
+    fs::remove_file(nested).unwrap();
+    fs::write(&file, "deny_providers = [\"pi/openai-codex\"]\n").unwrap();
+    let error = c.try_run("x", pi).unwrap_err();
+    assert_eq!(error["data"]["kind"], "permission_denied");
+    assert_eq!(c.finish("x", json!({"cwd": sub}))["provider"], "codex");
+}
+
+#[test]
+fn a_plan_that_runs_out_during_a_run_stops_it_and_keeps_the_work() {
+    let rig = Rig::new();
+    let limits = |used: u32, credits: bool| {
+        format!(
+            r#"{{"id":3,"result":{{"accountId":"acct-secret","rateLimits":{{"primary":{{"usedPercent":{used},"windowDurationMins":10080,"resetsAt":4102444800}},"credits":{{"hasCredits":{credits}}}}}}}}}"#
+        )
+    };
+    rig.config("[billing]\nrecheck_secs = 1\n");
+    rig.put("codex.limits", &limits(97, true));
+    let mut c = rig.serve();
+    let wanted = json!({"provider": "codex", "mode": "write"});
+    let (a, b) = (
+        c.run("FAKE=editgate", wanted.clone()),
+        c.run("y FAKE=editgate", wanted),
+    );
+    crate::rig::eventually("both are at work", || {
+        rig.read("edited").lines().count() == 2
+    });
+    rig.put("codex.limits", &limits(98, true));
+    for id in [a, b] {
+        let run = c.wait(&id);
+        assert_eq!(kind(&run), "quota_exhausted", "{run}");
+        let text = run["error"]["message"].as_str().unwrap();
+        assert!(
+            text.contains("98.0%") && text.contains("may include credits"),
+            "{text}"
+        );
+        assert_eq!(run["changed_files"], json!(["M\ta.txt"]));
+    }
+    // Read the ledger before status asks the CLI again. Both workers saw the same change.
+    let usage = rig.json(&["status", "--usage"]);
+    let week = usage["quota"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["login"] == "codex" && r["window"] == "weekly")
+        .unwrap();
+    assert_eq!(week["first_used"], 97.0);
+    assert_eq!(week["last_used"], 98.0);
+    assert_eq!(week["readings"], 2);
+    // The account is told apart, never named.
+    let status = rig.json(&["status"]);
+    assert_eq!(status["providers"][0]["account"].as_str().unwrap().len(), 8);
+    assert!(!status.to_string().contains("acct-secret"));
+}
+
+#[test]
+fn pi_runs_without_the_limits_of_another_tool() {
+    let rig = Rig::new();
+    let run = rig.json(&[
+        "run",
+        "--provider",
+        "pi",
+        "--model",
+        "openai-codex/gpt-9-luna",
+        "x",
+    ]);
+    assert!(
+        run["run"]["route"].to_string().contains("quota unknown"),
+        "{run}"
+    );
+    let calls = rig.read("calls");
+    assert!(!calls.lines().any(|l| l.starts_with("codex ")), "{calls}");
+    let status = rig.json(&["status"]);
+    assert_eq!(status["providers"][4]["quota"], Value::Null);
+    assert_eq!(status["providers"][4]["state"], "quota_unknown");
+    rig.config("[billing]\nstrict_no_overage = true\n");
+    let out = rig.cli(&[
+        "run",
+        "--provider",
+        "pi",
+        "--model",
+        "openai-codex/gpt-9-luna",
+        "x",
+    ]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("strict_no_overage"),
+        "{out:?}"
+    );
+    assert_eq!(rig.json(&["run", "x"])["run"]["provider"], "codex");
+}
+
+#[test]
+fn a_usage_based_workspace_is_not_a_plan() {
+    let rig = Rig::new();
+    let row = r#"{"id":2,"result":{"account":{"type":"chatgpt","planType":"enterprise_cbp_usage_based"}}}"#;
+    rig.put("codex.account", row);
+    let out = rig.cli(&["run", "--provider", "codex", "x"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("billing_blocked"));
+}
+
+#[test]
+fn a_second_login_is_used_by_probe_and_run() {
+    let rig = Rig::new();
+    fs::create_dir(rig.home.join("second")).unwrap();
+    rig.config("[providers.codex]\nhome = \"~/second\"\n");
+    rig.json(&["run", "--provider", "codex", "x"]);
+    let home = format!("CODEX_HOME={}", rig.home.join("second").display());
+    assert!(rig.read("env.codex").contains(&home));
+    for (text, said) in [
+        ("[providers.codex]\nhome = \"~/none\"\n", "no directory"),
+        (
+            "[accounts.x]\nprovider = \"codex\"\nkey = \"sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaa\"\n",
+            "unknown field",
+        ),
+        (
+            "[billing]\nstrict_no_overage = true\nallow_credit_overage = true\n",
+            "exclude",
+        ),
+    ] {
+        rig.config(text);
+        let out = rig.cli(&["status"]);
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(said),
+            "{out:?}"
+        );
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("aaaaaaaa"));
+    }
+}
+
+const ACCOUNTS: &str = r#"
+[accounts.codex-work]
+provider = "codex"
+[accounts.claude-api]
+provider = "claude"
+key_env = "MY_KEY"
+metered = true
+[accounts.claude-off]
+provider = "claude"
+key_env = "MY_KEY"
+[accounts.codex-api]
+provider = "codex"
+key_env = "MY_KEY"
+metered = true
+[accounts.router]
+provider = "pi"
+pi_provider = "openrouter"
+key_env = "ROUTER_WORK"
+key_as = "OPENROUTER_API_KEY"
+metered = true
+[accounts.kiro-api]
+provider = "kiro"
+key_env = "MY_KEY"
+metered = true
+"#;
+const KEY: &str = "not-a-real-key-1234";
+
+#[test]
+fn two_subscriptions_of_one_provider_work_side_by_side() {
+    let rig = Rig::new();
+    rig.config(&format!("order = [\"codex\", \"codex-work\"]\n{ACCOUNTS}"));
+    let home = rig.home.join(".local/state/oms-v2/accounts/codex-work");
+    let home = format!("CODEX_HOME={}", home.display());
+    let mut c = rig.serve();
+    let first = c.finish("x", json!({}));
+    assert_eq!(first["provider"], "codex");
+    assert!(!rig.read("env.codex").contains("CODEX_HOME"));
+    let second = c.finish("x", json!({"provider": "codex-work"}));
+    assert_eq!(second["status"], "succeeded");
+    assert_eq!(second["provider"], "codex-work");
+    assert!(rig.read("env.codex").contains(&home));
+
+    // Switched: requests that name the provider, and automatic ones, follow.
+    for (task, named) in [("y", json!({})), ("z", json!({"provider": "codex"}))] {
+        let mut extra = named;
+        extra["accounts"] = json!(["codex-work"]);
+        assert_eq!(c.finish(task, extra)["provider"], "codex-work");
+    }
+    // A follow-up stays with the account that holds the session.
+    let next = json!({"continue_run": first["id"], "accounts": ["codex-work"]});
+    assert_eq!(c.finish("more", next)["provider"], "codex");
+    let wrong = json!({"continue_run": first["id"], "provider": "codex-work"});
+    assert!(c.try_run("more", wrong).is_err());
+
+    // One model, separate histories. Inspecting them is local to the ledger.
+    let before = rig.read("calls");
+    let routes = c
+        .call("usage.summary", json!({"by":"route", "since_secs":2419200}))
+        .unwrap();
+    let cli = rig.json(&["status", "--usage", "--by", "route", "--days", "28"]);
+    assert_eq!(routes["summary"]["groups"], cli["groups"]);
+    let rows = cli["groups"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (login, count) in [("codex", 2), ("codex-work", 3)] {
+        let key = format!("{login}/gpt-9-sol");
+        let row = rows.iter().find(|r| r["key"] == key).unwrap();
+        assert_eq!(row["runs"], count);
+        assert_eq!(row["succeeded"], count);
+        assert!(row["median_secs"].is_u64());
+    }
+    assert_eq!(rig.read("calls"), before);
+
+    // What denies a provider denies each account of it.
+    rig.put("repo/.oms-v2.toml", "deny_providers = [\"codex\"]");
+    let error = c
+        .try_run("x", json!({"provider": "codex-work"}))
+        .unwrap_err();
+    assert_eq!(error["data"]["kind"], "permission_denied");
+}
+
+#[test]
+fn a_key_is_paid_for_only_when_its_account_is_named() {
+    let mut rig = Rig::new();
+    let order = "order = [\"claude-api\", \"codex\"]\npass_env = [\"*\"]\n";
+    rig.config(&format!("{order}{ACCOUNTS}"));
+    let unset = rig.json(&["status"]);
+    let find = |status: &Value, id: &str| {
+        let all = status["providers"].as_array().unwrap().iter();
+        all.clone().find(|p| p["id"] == id).unwrap().clone()
+    };
+    assert_eq!(find(&unset, "claude-api")["auth"], "required");
+    assert_eq!(find(&unset, "claude-api")["notes"][0], "MY_KEY is not set");
+
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.env.push(("ROUTER_WORK".into(), KEY.into()));
+    let status = rig.json(&["status"]);
+    for id in [
+        "claude-api",
+        "claude-off",
+        "codex-api",
+        "router",
+        "kiro-api",
+    ] {
+        assert_eq!(find(&status, id)["billing"], "metered", "{id}");
+    }
+    assert_eq!(find(&status, "claude")["billing"], "subscription");
+
+    let mut c = rig.serve();
+    // Automatic routing passes it by, even at the head of `order`.
+    let auto = c.finish("x", json!({}));
+    assert_eq!(auto["provider"], "codex");
+    assert!(auto["route"].to_string().contains("only when it is named"));
+    // Why each login ran or not is on the record, logins outside `order` too.
+    let why = |id: &str| {
+        let all = auto["candidates"].as_array().unwrap().iter();
+        all.clone().find(|c| c["provider"] == id).unwrap().clone()
+    };
+    assert_eq!(why("codex")["outcome"], "chosen", "{auto}");
+    assert_eq!(why("claude-api")["kind"], "billing_blocked");
+    let paid = "codex-api is a paid account, which runs only when it is named";
+    assert_eq!(why("codex-api")["reasons"], json!([paid]));
+    let unlisted = "claude is not in `order`, so it runs only when named";
+    assert_eq!(why("claude")["reasons"], json!([unlisted]));
+    assert!(!auto["route"].to_string().contains("not in `order`"));
+    // So does a switch, which would make every later request a paid one.
+    for (extra, said) in [
+        (
+            json!({"accounts": ["claude-api"], "provider": "claude"}),
+            "only when it is named",
+        ),
+        (json!({"provider": "claude-off"}), "metered = true"),
+    ] {
+        let error = c.try_run("x", extra).unwrap_err();
+        assert_eq!(error["data"]["kind"], "billing_blocked");
+        assert!(error["message"].as_str().unwrap().contains(said), "{error}");
+    }
+    assert!(!rig.model_calls().iter().any(|l| l.starts_with("claude")));
+
+    for (id, program, name) in [
+        ("claude-api", "claude", "ANTHROPIC_API_KEY"),
+        ("codex-api", "codex", "CODEX_API_KEY"),
+        ("router", "pi", "OPENROUTER_API_KEY"),
+        ("codex", "codex", ""),
+        ("claude", "claude", ""),
+    ] {
+        let mut extra = json!({"provider": id});
+        if !name.is_empty() {
+            extra["paid"] = json!(id);
+        }
+        if id == "router" {
+            extra["model"] = json!("openrouter/any/model");
+        }
+        let run = c.finish("x", extra);
+        assert_eq!(run["status"], "succeeded", "{run}");
+        let env = rig.read(&format!("env.{program}"));
+        let with: Vec<_> = env.lines().filter(|l| l.contains(KEY)).collect();
+        let expected = (!name.is_empty()).then(|| format!("{name}={KEY}"));
+        assert_eq!(with, expected.iter().collect::<Vec<_>>(), "{id}");
+    }
+    // A worker that prints its key puts it in no record, log or answer.
+    rig.put("secret", KEY);
+    let paid = |id: &str| json!({"provider": id, "paid": id});
+    let run = c.finish("FAKE=secret", paid("claude-api"));
+    assert_eq!(run["summary"], "found [redacted]");
+    let run = c.finish("FAKE=secret", paid("codex-api"));
+    assert!(!run.to_string().contains(KEY));
+    drop(c);
+    for args in [
+        &["--json", "doctor"][..],
+        &["doctor"],
+        &["--json", "agents"],
+    ] {
+        let out = rig.cli(args);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains(KEY));
+    }
+    let state = rig.home.join(".local/state/oms-v2");
+    let found = std::process::Command::new("grep")
+        .args(["-rl", KEY])
+        .arg(state)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&found.stdout), "");
+}
+
+#[test]
+fn naming_a_paid_account_is_not_the_users_consent() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(ACCOUNTS);
+    let mut c = rig.serve();
+    let wanted = json!({"provider": "codex-api", "model": "gpt-9-sol"});
+    let error = c.try_run("x", wanted.clone()).unwrap_err();
+    assert_eq!(
+        error["data"],
+        json!({"kind": "billing_blocked", "paid": {"account": "codex-api", "provider": "codex",
+            "model": "gpt-9-sol", "cost": "paid per use"}})
+    );
+    let with = |paid: &str| {
+        let mut extra = wanted.clone();
+        extra["paid"] = json!(paid);
+        extra
+    };
+    // Consent for one account is none for another.
+    assert!(c.try_run("x", with("claude-api")).is_err());
+    // A request that cannot run is not worth a question.
+    let mut bad = wanted.clone();
+    bad["effort"] = json!("ultra");
+    let error = c.try_run("x", bad).unwrap_err();
+    assert_eq!(error["data"], json!({"kind": "unsupported_effort"}));
+    assert_eq!(rig.model_calls(), [""; 0]);
+
+    let first = c.finish("x", with("codex-api"));
+    assert_eq!(first["status"], "succeeded", "{first}");
+    let route = first["route"].as_array().unwrap();
+    assert!(route.contains(&json!("paid per use")), "{first}");
+    // A follow-up is another paid run, though it names no account.
+    let next = json!({"continue_run": first["id"]});
+    let error = c.try_run("more", next.clone()).unwrap_err();
+    assert_eq!(error["data"]["paid"]["account"], "codex-api");
+    let mut next = next;
+    next["paid"] = json!("codex-api");
+    assert_eq!(c.finish("more", next)["status"], "succeeded");
+    assert_eq!(rig.model_calls().len(), 2);
+
+    let run = ["run", "--provider", "codex-api", "y"];
+    let out = rig.cli(&run);
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && said.contains("billing_blocked"));
+    assert!(said.contains("the user agrees") && !said.contains("--paid"));
+    // Looking at the route is free and says what it would cost.
+    let plan = rig.cli(&["run", "--dry-run", "--provider", "codex-api", "y"]);
+    assert!(String::from_utf8_lossy(&plan.stdout).contains("paid per use"));
+    assert_eq!(rig.model_calls().len(), 2);
+    let out = rig.cli(&[&run[..], &["--paid"]].concat());
+    assert!(out.status.success(), "{out:?}");
+
+    rig.config(&format!(
+        "[billing]\nrequire_paid_confirmation = false\n{ACCOUNTS}"
+    ));
+    assert!(rig.cli(&run).status.success());
+    assert_eq!(rig.model_calls().len(), 4);
+}
+
+#[test]
+fn a_yes_to_every_run_that_ends_starts_nothing_that_still_waits() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(&format!("[limits]\nmax_provider_workers = 1\n{ACCOUNTS}"));
+    let mut c = rig.serve();
+    let paid = json!({"provider": "codex-api", "paid": "codex-api", "session": "s1"});
+    let mut every = paid.clone();
+    every["standing"] = json!({});
+    let first = c.run("FAKE=gate", every.clone());
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    // Behind it: on the same yes for a place and after the run itself, on a yes
+    // to this run alone, and on a yes of another session.
+    let waits = c.run("waits", every.clone());
+    c.until(|n| n.to_string().contains("all places for codex-api"));
+    let mut after = every.clone();
+    after["continue_run"] = json!(first);
+    let follows = c.run("follows", after);
+    let own = c.run("own", paid);
+    let mut other = every.clone();
+    other["session"] = json!("s2");
+    let elsewhere = c.run("elsewhere", other);
+    let ms = || {
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        since.unwrap().as_millis() as i64
+    };
+    let given = ms();
+    let stopped = c.call(
+        "agent.withdraw",
+        json!({"session": "s1", "account": "codex-api"}),
+    );
+    let mut ids: Vec<_> = stopped.unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].clone())
+        .collect();
+    ids.sort_by_key(|id| id.to_string());
+    let mut want = vec![json!(waits), json!(follows)];
+    want.sort_by_key(|id| id.to_string());
+    assert_eq!(ids, want);
+    // A yes that ended while the run waited.
+    let mut ended = every.clone();
+    ended["standing"]["until"] = json!(oms_core::now());
+    let late = c.run("late", ended);
+    rig.put("open", "");
+    for id in [&first, &own, &elsewhere] {
+        assert_eq!(c.wait(id)["status"], "succeeded", "{id}");
+    }
+    for (id, why) in [
+        (&waits, "withdrew"),
+        (&follows, "withdrew"),
+        (&late, "ended before"),
+    ] {
+        let run = c.wait(id);
+        assert_eq!(kind(&run), "billing_blocked", "{run}");
+        assert!(
+            run["error"]["message"].as_str().unwrap().contains(why),
+            "{run}"
+        );
+        assert_eq!(run["started_at"], Value::Null, "{run}");
+        let started =
+            |n: &Value| n["method"] == "agent.started" && n["params"]["run"]["id"] == json!(id);
+        assert!(!c.notices.iter().any(started), "{run}");
+    }
+    assert_eq!(rig.model_calls().len(), 3);
+    // Sent on the yes before the withdrawal, and taken on after it: it never starts,
+    // however late it comes. A yes given after the withdrawal holds.
+    for (task, at, status) in [
+        ("sent before", given, "failed"),
+        ("new yes", ms(), "succeeded"),
+    ] {
+        let mut run = every.clone();
+        run["standing"]["given_ms"] = json!(at);
+        let run = c.finish(task, run);
+        assert_eq!(run["status"], status, "{run}");
+        assert_eq!(run["started_at"].is_null(), status == "failed", "{run}");
+    }
+    assert_eq!(rig.model_calls().len(), 4);
+}
+
+#[test]
+fn a_login_that_becomes_paid_while_a_run_waits_is_not_used() {
+    let rig = Rig::new();
+    rig.config(
+        "[billing]\nsubscription_only = false\nallow_metered_api = true\n\
+         [limits]\nmax_provider_workers = 1\n",
+    );
+    let mut c = rig.serve();
+    let first = c.run("FAKE=gate", json!({"provider": "codex"}));
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    let second = c.run("second", json!({"provider": "codex"}));
+    c.until(|n| n.to_string().contains("all places for codex"));
+    rig.put(
+        "codex.account",
+        r#"{"id":2,"result":{"account":{"type":"apiKey"}}}"#,
+    );
+    rig.put("open", "");
+    assert_eq!(c.wait(&first)["status"], "succeeded");
+    let run = c.wait(&second);
+    assert_eq!(kind(&run), "billing_blocked", "{run}");
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+/// A plan login that turns into an API key after OMS last looked.
+fn turns_into_a_key(rig: &Rig) {
+    rig.put(
+        "codex.account",
+        r#"{"id":2,"result":{"account":{"type":"apiKey"}}}"#,
+    );
+}
+
+#[test]
+fn a_login_that_became_a_key_since_the_last_look_is_not_used() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    // The reading is cached for minutes, as the Pi panel's refresh leaves it.
+    c.call("providers.list", json!({})).unwrap();
+    turns_into_a_key(&rig);
+    let id = c.run("x", json!({"provider": "codex"}));
+    assert_eq!(kind(&c.wait(&id)), "billing_blocked");
+    assert_eq!(rig.model_calls(), [""; 0]);
+
+    // The same while the run waits for a place held by another provider.
+    rig.put(
+        "codex.account",
+        r#"{"id":2,"result":{"account":{"type":"chatgpt","planType":"pro"}}}"#,
+    );
+    rig.config("[limits]\nmax_parallel_workers = 1\n");
+    // A key reading is shared for 15 s only; this session starts later than that.
+    let _ = fs::remove_dir_all(rig.home.join(".local/state/oms-v2/cache"));
+    let mut c = rig.serve();
+    let held = c.run("FAKE=gate", json!({"provider": "claude"}));
+    crate::rig::eventually("claude works", || rig.model_calls().len() == 1);
+    let queued = c.run("second", json!({"provider": "codex"}));
+    c.call("providers.list", json!({})).unwrap();
+    turns_into_a_key(&rig);
+    rig.put("open", "");
+    assert_eq!(c.wait(&held)["status"], "succeeded");
+    assert_eq!(kind(&c.wait(&queued)), "billing_blocked");
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn a_probe_that_fails_does_not_make_a_key_account_free_to_pick() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(
+        "order = [\"codex-api\", \"agy\"]\n[billing]\nsubscription_only = false\n\
+         require_paid_confirmation = false\n\
+         [accounts.codex-api]\nprovider = \"codex\"\nkey_env = \"MY_KEY\"\n",
+    );
+    rig.put("codex.account", r#"{"id":9,"result":{}}"#);
+    let mut c = rig.serve();
+    let run = c.finish("x", json!({}));
+    assert_eq!(run["provider"], "agy", "{run}");
+    let error = c.try_run("x", json!({"provider": "codex-api"}));
+    assert!(error.is_err(), "{error:?}");
+    assert!(!rig.model_calls().iter().any(|l| l.starts_with("codex")));
+}
+
+#[test]
+fn a_paid_account_is_not_asked_about_when_nothing_new_would_run() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(ACCOUNTS);
+    let mut c = rig.serve();
+    let paid = json!({"provider": "codex-api", "paid": "codex-api"});
+    // An identical request joins the run that works.
+    let id = c.run("same FAKE=slow", paid.clone());
+    let twin = c.try_run("same FAKE=slow", json!({"provider": "codex-api"}));
+    assert_eq!(twin.unwrap()["run"]["id"], json!(id));
+    c.wait(&id);
+    for _ in 0..2 {
+        assert_eq!(c.finish("FAKE=crash", paid.clone())["status"], "failed");
+    }
+    // No question that ends in a refusal: the limit comes first, with or without consent.
+    for extra in [json!({"provider": "codex-api"}), paid] {
+        let error = c.try_run("FAKE=crash", extra).unwrap_err();
+        assert_eq!(error["data"]["kind"], "limit_reached", "{error}");
+    }
+}
+
+#[test]
+fn consent_without_a_named_provider_counts_nowhere() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(&format!(
+        "order = [\"codex\"]\n[billing]\nsubscription_only = false\nallow_metered_api = true\n\
+         [limits]\nmax_provider_workers = 1\n{ACCOUNTS}"
+    ));
+    let mut c = rig.serve();
+    let first = c.run("FAKE=gate", json!({"provider": "codex"}));
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    let second = c.run("second", json!({"paid": "codex"}));
+    c.until(|n| n.to_string().contains("all places for codex"));
+    turns_into_a_key(&rig);
+    rig.put("open", "");
+    assert_eq!(c.wait(&first)["status"], "succeeded");
+    let run = c.wait(&second);
+    assert_eq!(kind(&run), "billing_blocked", "{run}");
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn a_paid_account_without_a_key_variable_opens_its_cli_only_on_a_terminal() {
+    let rig = Rig::new();
+    rig.put("acc/.keep", "");
+    rig.config("[accounts.codex-home]\nprovider = \"codex\"\nhome = \"~/acc\"\nmetered = true\n");
+    let out = rig.cli(&["cli", "codex-home", "exec", "x"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("paid per use"),
+        "{out:?}"
+    );
+    assert_eq!(rig.model_calls(), [""; 0]);
+}
+
+#[test]
+fn a_key_passed_on_to_a_plan_login_makes_it_a_paid_one() {
+    let mut rig = Rig::new();
+    rig.env.push(("CODEX_API_KEY".into(), KEY.into()));
+    let billing = |rig: &Rig| rig.json(&["status"])["providers"][0]["billing"].clone();
+    // Kept from workers, it changes nothing.
+    assert_eq!(billing(&rig), "subscription");
+    rig.config(
+        "pass_env = [\"CODEX_API_KEY\"]\n\
+         [billing]\nsubscription_only = false\nallow_metered_api = true\n",
+    );
+    assert_eq!(billing(&rig), "metered");
+    let mut c = rig.serve();
+    assert_eq!(c.finish("x", json!({}))["provider"], "claude");
+    let error = c.try_run("x", json!({"provider": "codex"})).unwrap_err();
+    assert_eq!(error["data"]["paid"]["account"], "codex");
+}
+
+#[test]
+fn a_providers_own_cli_opens_as_an_account() {
+    let mut rig = Rig::new();
+    rig.config(ACCOUNTS);
+    let shim = "#!/bin/sh\necho \"$0 $*\"\nenv\n";
+    for name in ["codex", "claude"] {
+        rig.uninstall(name);
+        rig.program(&format!("bin/{name}"), shim);
+    }
+    let shown = |rig: &Rig, args: &[&str]| {
+        let out = rig.cli(args);
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    rig.env.push(("OPENAI_API_KEY".into(), "stray".into()));
+    rig.env.push(("EDITOR".into(), "vi".into()));
+    let work = shown(&rig, &["cli", "codex-work", "login", "--device-auth"]);
+    assert!(work.contains("codex login --device-auth"), "{work}");
+    assert!(work.contains("accounts/codex-work") && work.contains("EDITOR=vi"));
+    assert!(!work.contains("stray"));
+    // The login a CLI has by itself runs as if OMS were not there.
+    let plain = shown(&rig, &["cli", "codex", "login"]);
+    assert!(plain.contains("stray") && !plain.contains("CODEX_HOME"));
+
+    assert!(!rig.cli(&["cli", "claude-api"]).status.success());
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    // An agent's shell has no terminal, and its user has not agreed to anything.
+    let out = rig.cli(&["cli", "claude-api", "-p", "x"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("billing_blocked"));
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    let off = "[billing]\nrequire_paid_confirmation = false\n";
+    rig.config(&format!("{off}{ACCOUNTS}"));
+    let paid = shown(&rig, &["cli", "claude-api", "-p", "x"]);
+    assert!(paid.contains(&format!("ANTHROPIC_API_KEY={KEY}")));
+    assert!(!paid.contains("MY_KEY="));
+}
+
+#[test]
+fn a_broken_config_is_an_error_everywhere() {
+    let rig = Rig::new();
+    rig.config("[billing]\nallow_metered = true\n");
+    let out = rig.cli(&["status"]);
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("allow_metered"),
+        "{out:?}"
+    );
+    let mut c = rig.serve_raw();
+    let error = c
+        .call("initialize", json!({"protocol_version": 5}))
+        .unwrap_err();
+    assert!(error["message"].as_str().unwrap().contains("allow_metered"));
+}
+
+#[test]
+fn only_the_v2_namespace_is_written() {
+    let rig = Rig::new();
+    for old in [
+        ".oms/state.json",
+        ".config/oms/config.toml",
+        ".local/state/oms/x",
+    ] {
+        rig.put(old, "v1");
+    }
+    rig.json(&["run", "x"]);
+    for old in [
+        ".oms/state.json",
+        ".config/oms/config.toml",
+        ".local/state/oms/x",
+    ] {
+        assert_eq!(rig.read(old), "v1");
+    }
+    let state: Vec<_> = fs::read_dir(rig.home.join(".local/state"))
+        .unwrap()
+        .collect();
+    assert_eq!(state.len(), 2);
+    assert_eq!(rig.git(&["status", "--porcelain"]), "");
+}
+
+/// Starts of provider CLIs so far; no run was made, so every line is a probe.
+fn probes(rig: &Rig) -> usize {
+    rig.read("calls").lines().count()
+}
+
+/// Every core asks at once for the providers; returns the starts it took.
+fn ask_together(rig: &Rig, cores: &mut [crate::rig::Client], refresh: bool) -> usize {
+    let before = probes(rig);
+    let ids: Vec<_> = (cores.iter_mut())
+        .map(|c| c.send("providers.list", json!({"refresh": refresh})))
+        .collect();
+    for (c, id) in cores.iter_mut().zip(ids) {
+        c.reply(json!(id));
+    }
+    probes(rig) - before
+}
+
+#[test]
+fn sessions_share_what_one_of_them_read_about_the_providers() {
+    let alone = Rig::new();
+    let one = ask_together(&alone, &mut [alone.serve()], false);
+    assert!(one > 0);
+
+    // Each from a login of its own, as over ssh.
+    let mut rig = Rig::new();
+    let mut cores = Vec::new();
+    for login in 0..4 {
+        rig.env.push(("XDG_SESSION_ID".into(), login.to_string()));
+        cores.push(rig.serve());
+    }
+    let at_once = ask_together(&rig, &mut cores, false);
+    assert_eq!(at_once, one, "four sessions cost what one costs");
+    // Within the freshness time nothing is started again, by anyone.
+    assert_eq!(ask_together(&rig, &mut cores, false), 0);
+    // `refresh` asks at once; a reading begun before the question does not answer it,
+    // so the cores that ask a moment apart may each cause a probe, but not all of them.
+    let asked = ask_together(&rig, &mut cores, true);
+    assert!((one..one * 3).contains(&asked), "{asked}");
+    // A session with other billing settings is not given the reading of these.
+    rig.config("[billing]\nallow_credit_overage = true\n");
+    let mut other = [rig.serve()];
+    assert!(ask_together(&rig, &mut other, false) > 0);
+
+    // What only the project, the shell or the terminal differ in is the same login:
+    // sessions in other directories, inside tmux or not, over ssh or not, share.
+    let mut rig = Rig::new();
+    rig.config("pass_env = [\"SSH_*\"]\n");
+    let shells: [&[(&str, &str)]; 3] = [
+        &[("SHLVL", "1"), ("LANG", "C.UTF-8")],
+        &[
+            ("TMUX", "/tmp/tmux-1/oms-v2,7,0"),
+            ("TMUX_PANE", "%3"),
+            ("SHLVL", "3"),
+            ("_", "/usr/bin/oms-v2"),
+            ("OLDPWD", "/"),
+            ("WINDOWID", "41"),
+            ("COLUMNS", "120"),
+            ("LS_COLORS", "di=01;34"),
+            ("TERM_PROGRAM", "tmux"),
+            ("LC_TERMINAL", "iTerm2"),
+            ("VIRTUAL_ENV", "/w/venv"),
+        ],
+        &[
+            ("SSH_CLIENT", "192.0.2.1 50000 22"),
+            ("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22"),
+            ("SSH_TTY", "/dev/pts/9"),
+            ("SSH_AUTH_SOCK", "/tmp/ssh-x/agent.1"),
+            ("LC_TERMINAL", "other"),
+            ("LC_TERMINAL_VERSION", "3.5"),
+            ("LANG", "ko_KR.UTF-8"),
+            ("CONDA_PREFIX", "/w/conda"),
+            ("OMS_V2_DEPTH", "1"),
+        ],
+    ];
+    let mut cores = Vec::new();
+    for (n, vars) in shells.iter().enumerate() {
+        let (repo, env) = (rig.repo.clone(), rig.env.len());
+        rig.repo = rig.home.join(format!("project{n}"));
+        std::fs::create_dir_all(&rig.repo).unwrap();
+        let pwd = rig.repo.display().to_string();
+        rig.env.push(("PWD".into(), pwd));
+        rig.env
+            .extend(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+        cores.push(rig.serve());
+        (rig.repo, _) = (repo, rig.env.truncate(env));
+    }
+    let three = ask_together(&rig, &mut cores, false);
+    assert_eq!(
+        three, one,
+        "three sessions in three terminals cost what one costs"
+    );
+    // So does `doctor` in a login terminal of its own.
+    let mut doctor = rig.command();
+    doctor.arg("doctor").current_dir(&rig.home);
+    doctor.envs([
+        ("LC_TERMINAL", "x"),
+        ("SSH_TTY", "/dev/pts/1"),
+        ("SHLVL", "1"),
+    ]);
+    let shown = String::from_utf8(doctor.output().unwrap().stdout).unwrap();
+    assert!(
+        shown.contains("min ago") && !shown.contains("not read yet"),
+        "{shown}"
+    );
+    // `status` asks anew whatever is kept, and `doctor`, from another terminal, shows
+    // what it read without asking.
+    let alone = Rig::new();
+    let oms = |vars: &[(&str, &str)], verb: &str| {
+        let out = alone
+            .command()
+            .arg(verb)
+            .envs(vars.iter().copied())
+            .output();
+        String::from_utf8(out.unwrap().stdout).unwrap()
+    };
+    let shell = [
+        ("TMUX", "/tmp/tmux-1/default,7,0"),
+        ("LC_TERMINAL", "x"),
+        ("USER", "someone"),
+    ];
+    assert!(oms(&shell, "doctor").contains("not read yet"));
+    oms(&shell, "status");
+    let asked = probes(&alone);
+    assert!(asked > 0);
+    oms(&shell, "status");
+    assert!(probes(&alone) > asked, "status asks anew");
+    let asked = probes(&alone);
+    // A login shell hands on the same variables in another order: HOME comes last here.
+    let doctor = std::process::Command::new("env")
+        .env_clear()
+        .envs(
+            alone
+                .command()
+                .get_envs()
+                .filter_map(|(k, v)| Some((k, v?)))
+                .filter(|(k, _)| *k != "HOME"),
+        )
+        .envs([
+            ("SSH_TTY", "/dev/pts/2"),
+            ("LANG", "C.UTF-8"),
+            ("USER", "someone"),
+        ])
+        .arg(format!("HOME={}", alone.home.display()))
+        .args([env!("CARGO_BIN_EXE_oms-v2"), "doctor"])
+        .current_dir(&alone.home)
+        .output();
+    let read = String::from_utf8(doctor.unwrap().stdout).unwrap();
+    assert!(
+        read.contains("min ago") && !read.contains("not read yet"),
+        "{read}"
+    );
+    // Only its own look at Pi as a tool.
+    let calls = alone.read("calls");
+    let new: Vec<_> = calls.lines().skip(asked).collect();
+    assert_eq!(new, ["pi --version"]);
+    // Another CODEX_HOME is another login, of codex only.
+    let codex = rig.home.join("other-codex").display().to_string();
+    rig.env.push(("CODEX_HOME".into(), codex));
+    let before = rig.read("calls").lines().count();
+    let mut apart = [rig.serve()];
+    assert!(ask_together(&rig, &mut apart, false) > 0);
+    let calls = rig.read("calls");
+    let new: Vec<_> = calls.lines().skip(before).collect();
+    assert!(new.iter().all(|l| l.starts_with("codex")), "{new:?}");
+}
+
+#[test]
+fn a_group_keeps_the_billing_rules_of_each_run() {
+    let rig = Rig::new();
+    rig.put(
+        "codex.account",
+        r#"{"id":2,"result":{"account":{"type":"apiKey"}}}"#,
+    );
+    let mut c = rig.serve();
+    let ask = json!({"action": "ask", "task": "x", "cwd": rig.repo});
+    let params = json!({"request": ask, "accounts": ["codex", "agy"]});
+    let done = crate::workers::group(&mut c, "agent.independent", params).unwrap();
+    // The paid account is refused and nothing stands in for it.
+    let parts = &done["group"]["parts"];
+    assert_eq!(parts[0]["error"]["kind"], "billing_blocked", "{done}");
+    assert_eq!(parts[0]["runs"], json!([]));
+    // A named account without a model never gets an excluded one.
+    assert_eq!(done["runs"][0]["model"], "gemini-9-neon");
+    let write =
+        json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo, "provider": "codex"});
+    let tasks = json!([{"task": "PUT=a"}, {"task": "PUT=b"}]);
+    let done = crate::workers::group(
+        &mut c,
+        "agent.batch",
+        json!({"request": write, "tasks": tasks}),
+    )
+    .unwrap();
+    for part in done["group"]["parts"].as_array().unwrap() {
+        assert_eq!(
+            (kind(part), &part["runs"]),
+            ("billing_blocked", &json!([])),
+            "{done}"
+        );
+    }
+    assert_eq!(done["group"]["combined"]["patch"], Value::Null);
+    // A yes to pay is for one run alone: a group that brings one is refused whole.
+    let mut paid = json!({"action": "ask", "task": "x", "cwd": rig.repo, "paid": "codex"});
+    let accounts = json!(["codex", "claude"]);
+    let mut standing = write.clone();
+    standing["paid"] = json!("codex");
+    standing["standing"] = json!({});
+    for (method, params) in [
+        (
+            "agent.independent",
+            json!({"request": paid.clone(), "accounts": accounts}),
+        ),
+        ("agent.batch", json!({"request": standing, "tasks": tasks})),
+    ] {
+        let refused = c.call(method, params).unwrap_err();
+        assert_eq!(
+            refused["data"]["kind"], "billing_blocked",
+            "{method}: {refused}"
+        );
+    }
+    paid.as_object_mut().unwrap().remove("paid");
+    paid["standing"] = json!({});
+    let refused = c.call(
+        "agent.independent",
+        json!({"request": paid, "accounts": ["agy", "claude"]}),
+    );
+    assert_eq!(refused.unwrap_err()["data"]["kind"], "billing_blocked");
+    assert_eq!(rig.model_calls().len(), 1, "only agy answered");
+}
+
+#[test]
+fn the_model_view_keeps_the_newest_of_each_family_and_a_hidden_model_still_runs() {
+    let rig = Rig::new();
+    let levels = r#"[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]"#;
+    let slugs = [
+        "gpt-9.2-sol",
+        "gpt-9.2-sol-healthcare",
+        "gpt-9.1-sol",
+        "gpt-9-luna",
+        "gpt-8-luna",
+        "gpt-9-astra",
+        "gpt-9-astra-2026-01-02",
+    ];
+    let models: Vec<String> = slugs
+        .iter()
+        .map(|s| {
+            format!(r#"{{"slug":"{s}","visibility":"list","supported_reasoning_levels":{levels}}}"#)
+        })
+        .collect();
+    rig.put(
+        "codex.models",
+        &format!(r#"{{"models":[{}]}}"#, models.join(",")),
+    );
+    let text = |args: &[&str]| String::from_utf8(rig.cli(args).stdout).unwrap();
+    let view = text(&["models", "codex"]);
+    let rows: Vec<_> = view.lines().skip(1).take(4).collect();
+    let words = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert_eq!(
+        rows.iter().map(|l| words(l)).collect::<Vec<_>>(),
+        [
+            "gpt-9.2-sol low…high default, +healthcare",
+            "gpt-9-luna low…high fast",
+            "gpt-9-astra low…high deep",
+            "+3 older hidden",
+        ],
+        "{view}"
+    );
+    assert!(
+        view.contains("+3 older hidden: `oms-v2 models --all`"),
+        "{view}"
+    );
+    let all = text(&["models", "codex", "--all"]);
+    assert_eq!(all.lines().count(), 1 + slugs.len(), "{all}");
+    assert!(!all.contains("hidden"), "{all}");
+    // The server sends the same view beside the catalog, which stays whole.
+    let mut c = rig.serve();
+    let listed = c.call("providers.list", json!({})).unwrap();
+    let codex = |v: &Value| {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "codex")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(
+        codex(&listed["providers"])["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        slugs.len()
+    );
+    assert_eq!(codex(&listed["models"])["hidden"], 3);
+    // Hidden is only out of sight: named, it runs.
+    let run = c.finish("x", json!({"provider": "codex", "model": "gpt-9.1-sol"}));
+    assert_eq!(
+        (run["status"].as_str(), run["model"].as_str()),
+        (Some("succeeded"), Some("gpt-9.1-sol")),
+        "{run}"
+    );
+}

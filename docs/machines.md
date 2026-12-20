@@ -1,0 +1,344 @@
+# Your other computers
+
+OMS, the project and every login stay on your workstation. A server or cluster needs only
+Linux, `ssh`, `bash` and Git; nothing of OMS is installed there. (From a laptop or phone you log in
+to the workstation instead: [README](../README.md#from-your-other-devices).)
+
+## Registering one
+
+In `~/.config/oms-v2/config.toml`, any number of them:
+
+```toml
+[machines.lab]                    # the name you and the agent use
+host = "lab"                      # what you would give to ssh; the name above when left out
+role = "slurm-login"              # workstation, development, slurm-login or compute
+scheduler = "slurm"
+root = "~"                        # OMS keeps its copies in ROOT/.oms-v2
+data = "~/data"                   # becomes $OMS_DATA of every command
+scratch = "/scratch/me"           # becomes $OMS_SCRATCH
+setup = "module load cuda"        # runs before every command, also Slurm's
+tailscale = "lab"                 # its name there, to show whether it is online
+notes = "A100s; long queue on weekdays"
+until = "2027-03-31"              # nothing new is started after this day
+enabled = true
+
+[machines.lab.submit]             # without this table OMS submits no job there
+max_gpus = 4                      # all jobs of OMS there together
+max_hours = 24                    # each
+max_jobs = 4                      # at once; every task of an array counts
+partitions = ["gpu"]              # any when left out
+account = "mylab"
+
+[projects.my-repo]                # by the name of the repository's directory
+train = "lab"
+benchmark = "local"
+```
+
+Logins are `ssh`'s business: host, user, key and jump host belong in `~/.ssh/config`. OMS asks for
+no password, stores none, and cannot use a machine that wants a one-time code each time. Only
+machines listed here are ever contacted; OMS looks at no other device of your Tailscale network.
+
+A project keeps its code off some or all of them in its `.oms-v2.toml`:
+`deny_machines = ["lab"]` or `["*"]`.
+
+## Running something there
+
+```bash
+oms-v2 machines                        # what is registered, its state, what runs there
+oms-v2 machines lab                    # connects: room, tools, free GPUs by partition
+oms-v2 on lab -- make test             # runs there, output and exit code come back
+oms-v2 on lab --in ~/work/x -- ls      # in a directory that is there already, sends no code
+oms-v2 on lab --submit -- --gpus=2 --time=4:00:00 train.sh     # what follows goes to sbatch
+oms-v2 attach m6b1f…                   # waits for it, also after the connection broke
+oms-v2 attach m6b1f… --get results     # fetches files into a new directory here
+oms-v2 attach m6b1f… --stop            # ends exactly this command or job
+oms-v2 attach m6b1f… --forget          # drops only the record here
+```
+
+In Pi you just say so; the agent finds the machines, limits and commands in `oms_machines`.
+
+**The code is the code here, as it is now.** Uncommitted changes are put into a commit of
+their own, which no branch sees, and sent straight to the machine with Git. It runs in a clean copy of
+that commit, so nobody's working tree there is touched and the record says which code ran.
+New files Git does not ignore go along; those that look private, such as `.env`, stay and are
+named. Data, environments and everything ignored stay where they are: use `$OMS_DATA`.
+Submodules arrive empty and Git LFS files as pointers. The code goes over SSH to your machine only,
+never through a hosting service.
+
+Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
+not finished with, whose output was not read here yet, or that holds a changed file or a new one
+Git does not ignore, is never given to another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
+`target/` or `__pycache__`, so builds go on where they stopped; the code is sent only once, and
+Git's objects are shared by all copies of a project, the files of each copy are not. As in any
+checkout, a later run of the same commit may overwrite results that the project writes to an
+ignored directory: keep those in `$OMS_SCRATCH` or in a directory named after `$OMS_RUN`. Before a new
+copy is begun, OMS checks that the disk there has room for it.
+
+Nothing there is ever deleted by itself, since your results may lie beside the code:
+
+```bash
+oms-v2 storage [--machine lab] [--project P] [--size]   # each copy: commit, age, who used it, how that stands
+oms-v2 cleanup [--machine lab] [--project P] [--size]   # which copies may go, and why each other one stays
+oms-v2 cleanup --yes                                    # removes those, and says which it removed
+```
+
+A copy may go only if OMS made it, its files are exactly those of its commit, and every run that
+used it has ended and its output was read here (`on` or `attach` to its end; `attach --stop` shows
+no output, so `attach` it once more). One that holds only ignored files is kept and shown as such,
+with its size under `--size`, for you to decide. A job has ended when Slurm no longer lists it, so
+a requeued job keeps its copy; while the queue cannot be read, every copy with a job is kept. A job
+that Slurm started again after its output was read, as when it was requeued, counts as unread
+until you `attach` it again: `attach` and `jobs` follow it anew while it waits or runs, `attach`
+shows how its last run ended, and once it has ended the accounting (`sacct`) says when it last
+started and was last submitted (a requeue submits it anew). A start counts as after the read when
+it is no more than ten seconds before the moment Slurm was asked for what was read. That moment is
+the clock of the login node OMS reaches, the start the controller's: OMS assumes the two differ by
+less than ten seconds (a wider gap can let a copy go too early), and a slow connection does not
+matter. An output read before OMS kept that moment counts as unread until it is read again; if its
+run's record is gone, so that it cannot be, `attach ID --forget` says that the read was complete and
+lets the copy go (a later submit still keeps it). For the few minutes Slurm still
+lists a job that ended, the queue names that submit first; until the accounting has recorded the
+new run, a last row `REQUEUED` counts as run again too. If Slurm cannot be asked, `attach` says that what it shows may be of an earlier run, and
+that does not count as read. While the accounting does not answer,
+such a copy is kept; where it is switched off, nothing can tell, and the read counts. A run
+still running or waiting, one whose state nobody can tell, a copy whose files Git cannot list
+within a minute, a run started from another computer, results, checkpoints, edits, whatever OMS
+did not make there, your own directories and a machine that cannot be reached are always kept,
+and the same holds for giving a copy to another run. Just before it removes a copy, the machine checks its runs,
+its commit and its files again under the lock that every start takes there, so a start and a
+removal never meet; removing is Git's `worktree remove`, and the commits stay in the repository
+there. Where that lock holds only on one computer (Lustre with `localflock`, NFS with
+`local_lock`), starts and cleanups through different login nodes do not exclude each other: run
+`cleanup` through the login node you start from.
+
+**A broken connection is not a failure.** A command goes on there without the connection, and
+`on` and `attach` take up the output where it stopped. If nobody can tell how something stands, OMS says
+that. It never starts it again, here or on another machine.
+
+## Slurm
+
+OMS was tried with Slurm 21.08, 23.11 and 24.11; before 20.02 `squeue` lacks a field it needs.
+
+A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its options
+(`#SBATCH` lines too), compares it with `[machines.NAME.submit]`, and then releases it. One
+over a limit is cancelled before it starts, with the reason. That, and a job that
+`--clusters` sent to another cluster, is all OMS cancels without being asked; a job that
+somebody has released meanwhile is left alone. If nobody can check it, a job stays on hold
+and `attach` checks again. The same command on the same code is not submitted twice while
+the first one waits or runs, unless you add `--again`.
+
+For a held job on this cluster or an explicit `attach --stop`, a saved number or an
+accounting row alone does not authorize release or cancellation. OMS checks the live
+queue for the job, a submit time and a working directory within the recorded remote
+worktree. Conflicting rows or a working directory outside it (including `--chdir`)
+can prevent control. The queue lookup and the action are not atomic.
+
+These limits stop mistakes. They are no wall: whoever may run commands as you can run
+`sbatch` as well. `on` without `--submit` refuses commands that name `sbatch`, `srun` or
+`salloc`, and Slurm's own limits for your account always count.
+
+OMS looks at its jobs with one connection and one `squeue` per cluster, at most every two minutes
+while any of them lives, once for all sessions, and not at all otherwise. A job `squeue`
+has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
+failed, and while the accounting is out of reach it stays open. For an array, OMS
+remembers observed task indices across restarts, even when the display retains only
+20 rows. A new or duplicate task cannot stand in for a missing one. Even a failed
+task cannot establish that its missing siblings ended. After three uncertain readings
+the result is `lost`, not success. If accounting catches up, `attach` can recover a
+definitive result for the same recorded submission time and working directory.
+Older attempts or missing timestamps don't qualify. This explicit check does not
+resubmit work or replay a scheduled follow-up. To bound memory, OMS cannot
+confirm success for an array above 16,384 tracked tasks or an unreadable range.
+It cannot identify tasks the scheduler never showed. Older records contribute only
+their saved count and whatever task indices they still contain. A nonzero exit or signal contradicts
+`COMPLETED` and counts as failure. OMS shows why a job is waiting, not a start-time guess.
+
+### All your jobs
+
+```bash
+oms-v2 jobs                            # every Slurm machine: what runs, waits, and ended in 24 h
+oms-v2 jobs --machine lab --failed --since 7d
+oms-v2 jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
+```
+
+These are all of your own jobs (`squeue --me`, and `sacct` for no more than the last 7 days),
+also those that OMS did not submit, by machine and number: the same number on two clusters is two
+jobs. OMS only reads them. It never cancels, holds, releases, requeues or submits a job it did not
+submit, and never takes one over. A job of OMS shows its OMS id, but only while Slurm shows it
+in the directory it was submitted from and not submitted before OMS began it: Slurm gives a number
+again once its job is gone. `attach --stop` cancels nothing else, and nothing after the job ended. Only the queue names a job's log
+file, and only for a few minutes after its end; a cluster without accounting shows no ended jobs and
+says so.
+
+All machines are asked at once, each for at most 20 seconds (15 for the agent): the rest is shown
+while one is slow, with what it said last. An unreachable machine says nothing about its jobs.
+`oms-v2 jobs` always asks anew, also a machine that failed a moment ago. What it reads, the agent
+shares with every session for a minute (15 seconds when the agent is asked), and the agent leaves a
+machine that failed alone for one to fifteen minutes. `--since` counts in whole hours. Nothing asks
+by itself: no HUD frame and no timer, only you or the agent, through `oms_machines` with `clusters`. An `until` that is over, or
+`enabled = false`, keeps a machine out of both views.
+
+`--gpus` ranks candidates, not reservations. Machines ruled out by
+`[machines.NAME.submit]` or existing OMS allocations are not contacted.
+A job must fit one permitted partition at the requested GPU type and time
+limit. OMS does not add up overlapping partitions or treat different models
+on one node as the same GPU. It lists potential fits first, then unknowns,
+then exclusions. Within a tier it prefers enough observed free GPUs, then
+more free GPUs and finally the machine name. A busy partition may still fit
+later. Check the single-node count if the job cannot span nodes.
+
+A missing reading, incomplete job array, or unverified allocation on a
+configured account cannot establish eligibility. The free count is conservative
+when usage cannot be attributed to a model. A queue snapshot does not predict
+wait time or establish GPU memory, RAM, dataset or environment compatibility.
+Slurm decides when a job starts. This lookup submits and cancels nothing.
+
+Where something runs decides how long it lives:
+
+| | ends with |
+|---|---|
+| Pi's `bash` | the command |
+| `bash` with `background` | Pi |
+| the same with Pi in tmux | Pi or the workstation, not the terminal |
+| `on` | the machine's restart |
+| `on --submit` | Slurm |
+
+## Comparing runs
+
+`bench` ties a number to the code that gave it and sets it beside the earlier ones:
+
+```bash
+oms-v2 bench throughput --metric ligands_per_second -- make bench   # runs here, records, compares
+oms-v2 bench loss --metric loss --lower --from m6b1f…                # a command or job that ended elsewhere
+oms-v2 bench throughput        # the records, newest last; --json too
+oms-v2 bench                   # every benchmark of this project, with its latest value
+```
+
+The output goes through as it is, and the exit code is the command's. The number is the last one
+after the name, as in `name: 12.5`, `name = 12.5`, `name 12.5` or `"name": 12.5`. Without one, or
+with `nan` or `inf`, nothing is compared and the exit code is 1. A failed command is recorded
+without a value. Each record holds the repository, the command, when it started, the machine and
+computer, the directory there and the Slurm job, the commit with the number of files that differ
+from it, and the tree of the files as they were. `--from` reads the end
+of the output as `attach` does; a job that left no output file says so.
+
+Conditions are optional. `--set KEY=VALUE` gives them by hand, and `--meta FILE` reads a JSON
+file the command writes once it has ended. That file can hold the metric, at the top or under
+`metrics`; its number is used before the output's. OMS reads these conditions at these paths only,
+since a metric at the top may share a condition's name: `dataset.name`, `dataset.version`,
+`dataset.split`, `dataset.fingerprint`, `hardware.gpu_model`, `hardware.gpu_count`,
+`hardware.cpu_model`, `runtime.cuda`, `runtime.driver`, `runtime.precision`, `configuration.seed`,
+`configuration.batch_size` and `configuration.evaluation_budget`. `--pick KEY=a.b.c` takes any
+other field. Values are compared as text, with case ignored. A file that is empty or cut off, has
+`NaN` in the metric or a condition, or that the run did not write (its time, size and inode are
+as before), gives no value, no conditions and exit code 1. With `--from`, fetch the file first with
+`attach ID --get PATH`; only its conditions count then, since OMS cannot tell which run wrote it.
+Reading the same run again replaces its record.
+
+```bash
+oms-v2 bench docking --metric auc --kind quality --meta out/results.json -- python eval.py  # out/ is ignored by Git
+oms-v2 bench speed --metric ligands_per_second --kind speed --set gpu_model=A100 \
+  --set gpu_count=1 --set precision=bf16 -- make bench
+```
+
+For example, “compare the docking results across seeds, but keep different
+budgets apart.” Keep the project's own report and export a small JSON summary.
+Use the fields above for dataset, split, seed, hardware, batch size and evaluation
+budget. Map other settings, such as search method, scoring function, ligand
+count and exhaustiveness, with `--pick` or `--set`. Keep Top-1, Top-5, Top-10,
+RMSD, throughput, runtime and peak memory as separate metric keys, not conditions.
+Name one metric per reading; `--lower` reverses the direction for errors, time or
+memory. A local JSON report may include top-level `experiment_id`,
+`parent_experiment` and `artifact_id` strings. These are references, not
+conditions: the JSON history keeps them without changing the comparison.
+Use public labels of 1–64 ASCII letters, digits, dots, underscores or hyphens,
+starting with a letter or digit. Keep paths, URLs and credentials out. Unusable
+labels are dropped. A local report supplied with `--from` cannot establish
+remote lineage. OMS neither fetches artifacts nor verifies that two producers
+assigned unique IDs. The same pattern
+works for any project with a JSON export. OMS does not import a tracker database,
+interpret arbitrary CSV/Parquet or infer completion from a metric alone. Mark
+intermediate snapshots with top-level `final: false` or `status: "partial"`.
+Running, pending, interrupted, incomplete, failed, cancelled, timeout and
+out-of-memory statuses are also rejected. Other formats need a producer that
+exits nonzero on failure. New failed records retain a category (`command failed`,
+`invalid report` or `missing metric`), not the original output.
+
+For a quality metric with positive whole elapsed seconds, the Pareto line shows
+trade-offs between the number and the time taken. It needs at least two successful
+comparable readings in retained history, with identical recorded conditions,
+including seed, precision, GPU count and GPU model (CPU model for zero GPUs).
+Conflicting Slurm allocations are excluded. Equal points appear once. Of the
+points not beaten on either dimension without losing on the other, it shows the
+first five by duration and counts the rest. These are individual readings, not
+confidence bounds or a claim about unrecorded hardware or runtime settings.
+
+Each earlier run is judged against the new one as `comparable`, `partially_comparable`,
+`incomparable` or `unknown`, and the reasons are listed:
+
+| `--kind` | must be the same | ignored |
+|---|---|---|
+| `speed` | GPU model and count, precision; with `gpu_count=0` the CPU model. A batch size or CPU model counts when either side has it | the machine |
+| `quality` | dataset, its version and split, evaluation budget. A fingerprint counts when either side has it | GPUs, CPU, CUDA, driver, the machine |
+| none | every condition either side has, the machine and the computer | |
+
+A missing required condition makes the result `unknown`, never the same.
+That includes `unknown`, `n/a`, `?`, redacted values and values near the
+record limit, even if both sides show the same text. An optional condition
+with such a value allows at most a partial comparison. A redacted or possibly
+truncated command cannot establish a match either. A UTF-8 prefix may end
+three bytes short of the cut, so the last four sizes up to the 200-byte
+condition and 500-byte command limits are ambiguous. Use short identifiers
+and commands when you need matched repeats.
+
+For a job read with `--from`,
+the GPU count and kind Slurm gave it on its compute nodes, as `a100`, stand for `gpu_count` and
+`gpu_model` when none is given, never what the login node has. Rows of the job that disagree leave
+them unknown. A value given with `--set` or `--meta` wins, and one that differs from Slurm's is
+named. Any other condition that differs makes the result `partially_comparable`. Runs with no kind
+and no conditions need the same command, machine and computer, as before; two jobs, whose computer
+Slurm chose, need a GPU model on both.
+
+The same files under the same conditions are repeats. For this code and for the latest other code
+that can be compared, OMS gives n, mean, median, min, max and standard deviation, and how much
+better or worse the mean is. This mean gives each **run** equal weight. Different seeds are
+flagged when a side has only one observation. A partial comparison never claims a record.
+With seed labels, “best so far” ranks individual observations only on known seeds shared by
+both versions. Without seed labels, the original comparison of individual observations remains.
+
+“Did the change help on the same seeds?” For comparable groups with repeats on both sides,
+OMS also averages runs within each known seed, then gives each **shared seed** equal weight.
+It shows this code versus the earlier code and counts better, worse and tied seeds using the
+metric's direction. Signed differences are **current minus previous**, in the original
+units even when smaller is better. The first ten seed differences are listed; the count,
+mean, median and sample standard deviation (at least two pairs) use all pairs. Differences
+within floating-point roundoff count as zero. If even one difference is out of range,
+OMS withholds the difference summary rather than discarding that seed. A missing,
+redacted or possibly truncated label cannot establish a pair. Running an easy seed
+more often can raise the overall mean even if every matched seed got worse.
+
+With 6–100 shared seeds OMS also reports a two-sided, distribution-free confidence
+interval for the **median paired difference**, not the pooled mean or the probability
+of a win. Coverage is at least 95% if the recorded seed differences are independent,
+representative draws from the same population. OMS cannot establish this: seed labels
+are exact strings, not proof of independence. Don't interpret the interval that way
+for hand-picked seeds or repeated looks chosen by their results. The endpoints are
+the k-th smallest and k-th largest differences, with the largest k satisfying
+`40 × sum(binomial(n, i), i = 0..k−1) ≤ 2^n`. Fewer than six pairs cannot meet the
+coverage bound; above 100 the exact integer calculation is omitted, not subsampled.
+
+A run read with `--from` whose files are not the ones here now is flagged, and so is a run whose
+commit is unknown. Private files that `on` leaves here, such as `.env`, are no part of the code's
+identity. The listing marks the runs of the files here now. Keep result files ignored by Git: any
+other untracked file in the repository is part of the code's identity.
+
+## States
+
+| | |
+|---|---|
+| `registered` | nobody has connected yet |
+| `available` | the last connection worked |
+| `offline` | Tailscale does not see it |
+| `unreachable`, `login_required` | what `ssh` said last |
+| `expired`, `disabled` | `until` is over, `enabled = false`: nothing new starts, what runs can still be followed |
+| `archived` | no longer in the configuration; the records of what ran there stay |

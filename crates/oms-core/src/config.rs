@@ -1,0 +1,919 @@
+use crate::{
+    provider::Kind,
+    types::{Failure, Profile, Result},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+/// Every V2 path lives under its own `oms-v2` namespace; V1 state is never read.
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub config: PathBuf,
+    pub state: PathBuf,
+    /// Where the installer puts the Pi extension.
+    pub data: PathBuf,
+}
+
+impl Paths {
+    pub fn from_env() -> Result<Self> {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let base = |var: &str, fallback: &str| -> Result<PathBuf> {
+            // XDG requires absolute paths; a relative value is ignored.
+            std::env::var_os(var)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .or_else(|| home.as_ref().map(|h| h.join(fallback)))
+                .map(|p| p.join("oms-v2"))
+                .ok_or_else(|| Failure::invalid(format!("set HOME or {var}")))
+        };
+        Ok(Self {
+            config: base("XDG_CONFIG_HOME", ".config")?,
+            state: base("XDG_STATE_HOME", ".local/state")?,
+            data: base("XDG_DATA_HOME", ".local/share")?,
+        })
+    }
+    pub fn config_file(&self) -> PathBuf {
+        self.config.join("config.toml")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnExhausted {
+    SwitchOrStop,
+    Stop,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Billing {
+    pub subscription_only: bool,
+    pub allow_metered_api: bool,
+    pub allow_paid_fallback: bool,
+    /// Nothing that may be paid per use runs without the user's yes to that run.
+    pub require_paid_confirmation: bool,
+    /// How long a yes to every run on an account holds in Pi; 0 is until the session ends.
+    pub paid_approval_minutes: u64,
+    pub allow_credit_overage: bool,
+    /// Run only where the provider shows that nothing beyond the plan can be spent.
+    pub strict_no_overage: bool,
+    /// Pi providers the main model may use although no plan covers them.
+    pub allow_main_providers: Vec<String>,
+    pub on_quota_exhausted: OnExhausted,
+    /// Stop this many percent early when a provider would spend credits next.
+    pub overage_margin_percent: f64,
+    /// How often a run looks at limits its provider does not announce.
+    pub recheck_secs: u64,
+    /// Set by [`Config::never_paying`], never by a file: nothing may be paid, whatever
+    /// an account says.
+    #[serde(skip)]
+    pub never_pay: bool,
+}
+
+impl Default for Billing {
+    fn default() -> Self {
+        Self {
+            subscription_only: true,
+            allow_metered_api: false,
+            allow_paid_fallback: false,
+            require_paid_confirmation: true,
+            paid_approval_minutes: 0,
+            allow_credit_overage: false,
+            strict_no_overage: false,
+            allow_main_providers: Vec::new(),
+            on_quota_exhausted: OnExhausted::SwitchOrStop,
+            overage_margin_percent: 2.0,
+            recheck_secs: 60,
+            never_pay: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub max_parallel_workers: usize,
+    /// Over all sessions of this user.
+    pub max_global_workers: usize,
+    /// Over all sessions, for one provider.
+    pub max_provider_workers: usize,
+    pub max_nested_depth: u32,
+    pub max_fallbacks: usize,
+    pub timeout_secs: u64,
+    pub keep_runs: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_parallel_workers: 3,
+            max_global_workers: 6,
+            max_provider_workers: 3,
+            max_nested_depth: 1,
+            max_fallbacks: 2,
+            timeout_secs: 1800,
+            keep_runs: 200,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Provider {
+    pub enabled: Option<bool>,
+    pub program: Option<PathBuf>,
+    /// The CLI's own configuration directory, to use another login of yours.
+    pub home: Option<PathBuf>,
+    /// Model name fragments, best first, matched against the live catalog.
+    pub fast: Option<Vec<String>>,
+    pub balanced: Option<Vec<String>>,
+    pub deep: Option<Vec<String>>,
+    /// Fragments that automatic routing never picks; explicit requests still may.
+    pub exclude: Option<Vec<String>>,
+    /// For Pi: host names of computers of yours that serve models to it, as custom
+    /// providers. Nobody bills those, like those on this computer.
+    pub own_hosts: Option<Vec<String>>,
+}
+
+impl Provider {
+    pub fn fragments(&self, profile: Profile) -> &[String] {
+        match profile {
+            Profile::Fast => &self.fast,
+            Profile::Balanced => &self.balanced,
+            Profile::Deep => &self.deep,
+        }
+        .as_deref()
+        .unwrap_or_default()
+    }
+}
+
+/// Another login of a provider: a second subscription, or an API key.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Account {
+    pub provider: String,
+    /// Where the CLI keeps this login; one that OMS makes when left out.
+    pub home: Option<PathBuf>,
+    /// The variable that holds the key, never the key itself.
+    pub key_env: Option<String>,
+    /// The name Pi knows the key by, when `key_env` is another one.
+    pub key_as: Option<String>,
+    /// The one provider inside Pi that this account stands for.
+    pub pi_provider: Option<String>,
+    /// Allows paid use of this account, and only when it is named. Each run still
+    /// needs the user's yes; see `require_paid_confirmation`.
+    pub metered: bool,
+}
+
+/// One login OMS can start a worker with. Its id is what requests name; for the
+/// login a CLI has by itself that is the provider's own id.
+#[derive(Clone, Debug)]
+pub struct Login {
+    pub id: String,
+    pub kind: Kind,
+    pub account: Account,
+}
+
+impl Login {
+    /// Whether it comes from `[accounts]`.
+    pub fn own(&self) -> bool {
+        self.id != self.kind.id()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Role {
+    Workstation,
+    #[default]
+    Development,
+    /// Where jobs are handed to a scheduler, not where they compute.
+    SlurmLogin,
+    Compute,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scheduler {
+    Slurm,
+}
+
+/// What jobs submitted by OMS may use on one cluster, counted over all that wait or run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Submit {
+    pub max_gpus: u64,
+    /// The time limit of one job.
+    pub max_hours: u64,
+    #[serde(default = "few")]
+    pub max_jobs: u64,
+    /// Any when empty.
+    #[serde(default)]
+    pub partitions: Vec<String>,
+    /// What every job is charged to.
+    pub account: Option<String>,
+}
+
+fn few() -> u64 {
+    4
+}
+
+/// A computer the user may run work on. How to reach it and as whom is in the
+/// user's own `ssh` configuration; nothing secret belongs here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Machine {
+    /// The name `ssh` knows it by; the machine's own name when left out.
+    pub host: Option<String>,
+    pub role: Role,
+    pub scheduler: Option<Scheduler>,
+    /// OMS keeps its copies of projects in `.oms-v2` below this directory.
+    pub root: String,
+    /// Named to commands as `$OMS_DATA` and `$OMS_SCRATCH`.
+    pub data: Option<String>,
+    pub scratch: Option<String>,
+    /// Lets OMS submit jobs there, within these limits. Without it, it submits none.
+    pub submit: Option<Submit>,
+    /// Shell lines that prepare the environment of every command.
+    pub setup: Option<String>,
+    /// Its name or address in Tailscale, to know whether it is online.
+    pub tailscale: Option<String>,
+    /// What the main agent should know about it.
+    pub notes: Option<String>,
+    pub enabled: bool,
+    /// The last day it may be used, as `2026-12-31`.
+    pub until: Option<String>,
+}
+
+impl Default for Machine {
+    fn default() -> Self {
+        Self {
+            host: None,
+            role: Role::default(),
+            scheduler: None,
+            root: "~".into(),
+            data: None,
+            scratch: None,
+            submit: None,
+            setup: None,
+            tailscale: None,
+            notes: None,
+            enabled: true,
+            until: None,
+        }
+    }
+}
+
+impl Machine {
+    pub fn host<'a>(&'a self, name: &'a str) -> &'a str {
+        self.host.as_deref().unwrap_or(name)
+    }
+    /// Over once the last day has ended everywhere on earth.
+    pub fn expired(&self, now: i64) -> bool {
+        let until = self.until.as_deref().and_then(last_day);
+        until.is_some_and(|end| now > end + 12 * 3600)
+    }
+}
+
+/// When a day ends in UTC.
+fn last_day(text: &str) -> Option<i64> {
+    let midnight = crate::quota::epoch(&format!("{text}T00:00:00Z"))?;
+    Some(midnight + 24 * 3600)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hud {
+    Auto,
+    Compact,
+    Minimal,
+    Sidebar,
+    Off,
+}
+
+/// The height of the pane above Pi: its content's, or as many rows as given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Height {
+    Rows(u16),
+    Word(Follow),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Follow {
+    Auto,
+}
+
+/// `hud = "auto"` names only the mode; a `[hud]` table can say more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HudSettings {
+    pub mode: Hud,
+    pub height: Height,
+    /// Mouse mode in OMS's own tmux server, so that the pane's border can be dragged;
+    /// `false` leaves tmux's setting alone.
+    pub mouse: bool,
+}
+
+impl Default for HudSettings {
+    fn default() -> Self {
+        Self {
+            mode: Hud::Auto,
+            height: Height::Word(Follow::Auto),
+            mouse: true,
+        }
+    }
+}
+
+fn hud_settings<'de, D: serde::Deserializer<'de>>(
+    from: D,
+) -> std::result::Result<HudSettings, D::Error> {
+    use serde::de::{IntoDeserializer, MapAccess, Visitor, value::MapAccessDeserializer};
+    struct Either;
+    impl<'de> Visitor<'de> for Either {
+        type Value = HudSettings;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a mode such as \"auto\", or a table with mode, height and mouse")
+        }
+        fn visit_str<E: serde::de::Error>(self, mode: &str) -> std::result::Result<Self::Value, E> {
+            let mode = Hud::deserialize(mode.into_deserializer())?;
+            Ok(HudSettings {
+                mode,
+                ..HudSettings::default()
+            })
+        }
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            map: M,
+        ) -> std::result::Result<Self::Value, M::Error> {
+            HudSettings::deserialize(MapAccessDeserializer::new(map))
+        }
+    }
+    from.deserialize_any(Either)
+}
+
+/// Where Pi tells the user that long work ended or waits for them, besides its own
+/// notices. Off unless asked for: a notice on the desktop goes where others may see it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Notify {
+    pub desktop: bool,
+    pub via: Via,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Via {
+    /// `notify-send` on a computer with a display of its own, the terminal otherwise.
+    #[default]
+    Auto,
+    /// An escape sequence that the terminal turns into a notice (OSC 9 or 777).
+    Terminal,
+    NotifySend,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GoalSettings {
+    /// Run a goal's check in the OMS sandbox where it can be made: no network, an
+    /// empty home. The user approves the command either way.
+    pub check_sandbox: bool,
+}
+
+impl Default for GoalSettings {
+    fn default() -> Self {
+        Self {
+            check_sandbox: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LocalSettings {
+    /// Let OMS pick a model on a computer of the user's for light work, once a run
+    /// on it has succeeded and while its server answers.
+    pub auto: bool,
+    /// Runs one server of the user's takes at once, named or not.
+    pub workers: usize,
+}
+
+impl Default for LocalSettings {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            workers: 4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub billing: Billing,
+    pub limits: Limits,
+    /// Automatic routing order. A provider left out is used only when named.
+    pub order: Vec<String>,
+    /// Extra environment variables workers may see, with an optional `*` suffix.
+    pub pass_env: Vec<String>,
+    /// Folders a worker without a sandbox of its own (Pi) may read besides its
+    /// own, the system and the usual toolchains, such as a Python environment.
+    /// Absolute, or under `~/`.
+    pub sandbox_read: Vec<String>,
+    /// Open Pi inside tmux, so that it outlives its terminal.
+    pub tmux: bool,
+    /// How Pi shows the workspace when it starts.
+    #[serde(deserialize_with = "hud_settings")]
+    pub hud: HudSettings,
+    /// Let Pi's `bash` run commands in the background and shorten long output.
+    pub bash: bool,
+    pub notify: Notify,
+    pub goal: GoalSettings,
+    pub local: LocalSettings,
+    pub providers: BTreeMap<String, Provider>,
+    pub accounts: BTreeMap<String, Account>,
+    pub machines: BTreeMap<String, Machine>,
+    /// For a repository's directory name, what is done on which machine, such as
+    /// `benchmark = "lab"`. The word `local` stands for this computer.
+    pub projects: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            billing: Billing::default(),
+            limits: Limits::default(),
+            order: ["codex", "claude", "agy"].map(String::from).to_vec(),
+            pass_env: Vec::new(),
+            sandbox_read: Vec::new(),
+            tmux: true,
+            hud: HudSettings::default(),
+            bash: true,
+            notify: Notify::default(),
+            goal: GoalSettings::default(),
+            local: LocalSettings::default(),
+            providers: BTreeMap::new(),
+            accounts: BTreeMap::new(),
+            machines: BTreeMap::new(),
+            projects: BTreeMap::new(),
+        }
+    }
+}
+
+impl Config {
+    pub fn load(paths: &Paths) -> Result<Self> {
+        let file = paths.config_file();
+        match std::fs::read_to_string(&file) {
+            Ok(text) => toml::from_str::<Self>(&text)
+                .map_err(|e| e.to_string())
+                .and_then(|cfg| cfg.checked(&paths.state))
+                // The message quotes the file, where a key may have been pasted.
+                .map_err(|e| {
+                    let text = format!("{}: {e}", file.display());
+                    Failure::invalid(crate::scrub::redact(&text))
+                }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(Failure::invalid(format!("{}: {e}", file.display()))),
+        }
+    }
+
+    fn checked(mut self, state: &Path) -> std::result::Result<Self, String> {
+        if self.billing.strict_no_overage && self.billing.allow_credit_overage {
+            return Err("strict_no_overage and allow_credit_overage exclude each other".into());
+        }
+        if !(1..=64).contains(&self.local.workers) {
+            return Err("local.workers: 1 to 64 runs per server".into());
+        }
+        if let Height::Rows(rows) = self.hud.height
+            && !(2..=60).contains(&rows)
+        {
+            return Err("hud.height: \"auto\" or 2 to 60 rows".into());
+        }
+        for (id, provider) in &mut self.providers {
+            if Kind::parse(id).is_none() {
+                return Err(format!("providers.{id}: unknown provider"));
+            }
+            if let Some(home) = &mut provider.home {
+                settle(home).map_err(|e| format!("providers.{id}.home: {e}"))?;
+            }
+        }
+        for (id, account) in &mut self.accounts {
+            let wrong = |e: &str| Err(format!("accounts.{id}: {e}"));
+            // It names files, and a provider's own id must keep its meaning.
+            let taken = Kind::parse(id).is_some() || id == "all";
+            if taken || !is_word(id, |c| c.is_ascii_lowercase() || c == '-') {
+                return wrong(
+                    "use lower-case letters, digits and `-`, and no provider's name or `all`",
+                );
+            }
+            let Some(kind) = Kind::parse(&account.provider) else {
+                return wrong("set `provider` to codex, claude, agy, kiro or pi");
+            };
+            for name in [&account.key_env, &account.key_as].into_iter().flatten() {
+                // Not repeated: it may be the key itself.
+                if !is_word(name, |c| c.is_ascii_uppercase() || c == '_') {
+                    return wrong("key_env and key_as take the name of a variable, not a key");
+                }
+            }
+            match (kind, &account.key_env) {
+                (Kind::Agy, Some(_)) => {
+                    return wrong(
+                        "agy has no key login; use provider = \"pi\" with pi_provider = \"google\"",
+                    );
+                }
+                (Kind::Pi, Some(_)) if account.pi_provider.is_none() => {
+                    return wrong("set pi_provider to the provider in Pi that the key is for");
+                }
+                (Kind::Pi, _) => {}
+                _ if account.pi_provider.is_some() || account.key_as.is_some() => {
+                    return wrong("pi_provider and key_as belong to provider = \"pi\"");
+                }
+                _ => {}
+            }
+            match &mut account.home {
+                Some(home) => settle(home).map_err(|e| format!("accounts.{id}.home: {e}"))?,
+                None => {
+                    let home = state.join("accounts").join(id);
+                    crate::store::private_dir(&home).map_err(|e| format!("accounts.{id}: {e}"))?;
+                    account.home = Some(home);
+                }
+            }
+        }
+        for (id, machine) in &self.machines {
+            machine_of(id, machine).map_err(|e| format!("machines.{id}: {e}"))?;
+        }
+        for (project, uses) in &self.projects {
+            let known = |m: &&String| *m != "local" && !self.machines.contains_key(*m);
+            if let Some(wrong) = uses.values().find(known) {
+                return Err(format!("projects.{project}: no machine `{wrong}`"));
+            }
+        }
+        Ok(self)
+    }
+
+    /// Every login, the CLIs' own ones first.
+    pub fn logins(&self) -> Vec<Login> {
+        let own = Kind::ALL.into_iter().map(|kind| Login {
+            id: kind.id().into(),
+            kind,
+            account: Account {
+                provider: kind.id().into(),
+                home: self.provider(kind.id()).home,
+                ..Account::default()
+            },
+        });
+        let more = self.accounts.iter().filter_map(|(id, account)| {
+            Some(Login {
+                id: id.clone(),
+                kind: Kind::parse(&account.provider)?,
+                account: account.clone(),
+            })
+        });
+        own.chain(more).collect()
+    }
+
+    pub fn login(&self, id: &str) -> Result<Login> {
+        let mut all = self.logins();
+        match all.iter().position(|l| l.id == id) {
+            Some(at) => Ok(all.swap_remove(at)),
+            None => {
+                let known: Vec<_> = all.iter().map(|l| l.id.as_str()).collect();
+                Err(Failure::invalid(format!(
+                    "unknown provider `{id}`; use one of {}. A login inside Pi is provider `pi` \
+                     with a model like `openai-codex/gpt-6-sol`",
+                    known.join(", ")
+                )))
+            }
+        }
+    }
+
+    /// Whether runs of this login may be paid per use.
+    pub fn may_pay(&self, id: &str) -> bool {
+        !self.billing.never_pay
+            && (self.metered_allowed() || self.accounts.get(id).is_some_and(|a| a.metered))
+    }
+
+    /// User settings over the built-in preference table.
+    pub fn provider(&self, id: &str) -> Provider {
+        let words = |list: &[&str]| Some(list.iter().map(|s| s.to_string()).collect());
+        let (fast, balanced, deep, exclude) = match id {
+            "codex" => (
+                words(&["luna"]),
+                words(&["sol", "terra"]),
+                words(&["astra"]),
+                None,
+            ),
+            "claude" | "kiro" => (
+                words(&["haiku"]),
+                words(&["sonnet"]),
+                words(&["opus"]),
+                None,
+            ),
+            "agy" => (
+                words(&["hydrogen"]),
+                words(&["neon"]),
+                words(&["neon"]),
+                words(&["argon", "orchestrator"]),
+            ),
+            _ => (None, None, None, None),
+        };
+        let user = self.providers.get(id).cloned().unwrap_or_default();
+        Provider {
+            enabled: user.enabled.or(Some(true)),
+            program: user.program,
+            home: user.home,
+            fast: user.fast.or(fast),
+            balanced: user.balanced.or(balanced),
+            deep: user.deep.or(deep),
+            exclude: user.exclude.or(exclude),
+            own_hosts: user.own_hosts,
+        }
+    }
+
+    pub fn metered_allowed(&self) -> bool {
+        !self.billing.subscription_only && self.billing.allow_metered_api
+    }
+
+    /// For work that starts while nobody watches, such as a schedule's: subscriptions
+    /// only, whatever this config would otherwise allow to be paid.
+    pub fn never_paying(&mut self) {
+        let b = &mut self.billing;
+        b.subscription_only = true;
+        b.allow_metered_api = false;
+        b.allow_paid_fallback = false;
+        b.require_paid_confirmation = true;
+        b.allow_credit_overage = false;
+        b.never_pay = true;
+    }
+}
+
+fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {
+    let name = |c: char| c.is_ascii_lowercase() || c == '-' || c == '_';
+    if id == "local" || id.starts_with('-') || !is_word(id, name) {
+        return Err("use lower-case letters, digits, `-` and `_`, and not `local`".into());
+    }
+    // `ssh` would read a leading `-` as an option.
+    let host = machine.host(id);
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._@-".contains(c);
+    if host.starts_with('-') || !is_word(host, plain) {
+        return Err("host takes a name from your ssh configuration".into());
+    }
+    for (what, path) in [
+        ("root", Some(&machine.root)),
+        ("data", machine.data.as_ref()),
+        ("scratch", machine.scratch.as_ref()),
+    ] {
+        let Some(path) = path else { continue };
+        let from = path == "~" || path.starts_with("~/") || path.starts_with('/');
+        if !from || path.contains(char::is_control) {
+            return Err(format!("{what} takes a path that starts with `/` or `~/`"));
+        }
+    }
+    if machine.submit.is_some() && machine.scheduler.is_none() {
+        return Err("submit needs scheduler = \"slurm\"".into());
+    }
+    if machine.tailscale.as_deref() == Some("") {
+        return Err("tailscale takes a name or an address".into());
+    }
+    if machine
+        .until
+        .as_deref()
+        .is_some_and(|d| last_day(d).is_none())
+    {
+        return Err("until takes a day such as 2026-12-31".into());
+    }
+    Ok(())
+}
+
+fn is_word(text: &str, also: impl Fn(char) -> bool) -> bool {
+    !text.is_empty() && text.len() <= 64 && text.chars().all(|c| c.is_ascii_digit() || also(c))
+}
+
+/// Resolves `~`. A missing directory would be created by the CLI and look like a
+/// fresh, empty login.
+fn settle(home: &mut PathBuf) -> std::result::Result<(), String> {
+    if let (Ok(rest), Some(user)) = (home.strip_prefix("~"), std::env::var_os("HOME")) {
+        *home = Path::new(&user).join(rest);
+    }
+    if home.is_absolute() && home.is_dir() {
+        Ok(())
+    } else {
+        Err(format!("no directory at {}", home.display()))
+    }
+}
+
+/// `.oms-v2.toml` in a repository. It comes with the code, so it may only narrow
+/// what the user allowed, for example to keep a sensitive project off a provider.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Project {
+    pub deny_providers: Vec<String>,
+    /// Machines this code may not be sent to; `*` for all of them.
+    pub deny_machines: Vec<String>,
+}
+
+impl Project {
+    /// Every file up to the repository root counts, so a nested one cannot lift
+    /// what an outer one denies. One that cannot be used is an error: a typo must
+    /// not open the project.
+    pub fn load(cwd: &Path) -> Result<Self> {
+        let mut all = Self::default();
+        for dir in cwd.ancestors() {
+            let file = dir.join(".oms-v2.toml");
+            let wrong = |e: String| Failure::invalid(format!("{}: {e}", file.display()));
+            match std::fs::read_to_string(&file) {
+                Ok(text) => {
+                    let found: Self = toml::from_str(&text).map_err(|e| wrong(e.to_string()))?;
+                    for name in &found.deny_providers {
+                        let pi = name.strip_prefix("pi/").is_some_and(|p| !p.is_empty());
+                        if !pi && Kind::parse(name).is_none() {
+                            let known = Kind::ALL.map(Kind::id).join(", ");
+                            return Err(wrong(format!(
+                                "unknown provider `{name}`; use one of {known} or `pi/<provider>`"
+                            )));
+                        }
+                    }
+                    all.deny_providers.extend(found.deny_providers);
+                    all.deny_machines.extend(found.deny_machines);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(wrong(e.to_string())),
+            }
+            if dir.join(".git").exists() {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    /// Whether the code may not go to this machine.
+    pub fn bars(&self, machine: &str) -> bool {
+        self.deny_machines.iter().any(|m| m == "*" || m == machine)
+    }
+
+    /// Whether the code may not go to this model, whatever the account. Pi reaches some vendors whose
+    /// own CLI may be denied; that counts as well.
+    pub fn denies(&self, provider: &str, model: &str) -> bool {
+        let inner = model.split('/').next().unwrap_or_default();
+        self.deny_providers.iter().any(|name| {
+            name == provider
+                || provider == "pi"
+                    && (name.strip_prefix("pi/") == Some(inner)
+                        || matches!(
+                            (name.as_str(), inner),
+                            ("codex", "openai-codex" | "openai")
+                                | ("claude", "anthropic")
+                                | ("agy", "google-ai-ultra" | "google" | "google-vertex")
+                        ))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_subscription_only_and_user_values_override_one_field() {
+        let cfg: Config = toml::from_str("[providers.agy]\nfast = [\"carbon\"]").unwrap();
+        assert!(cfg.billing.subscription_only && !cfg.metered_allowed());
+        let agy = cfg.provider("agy");
+        assert_eq!(agy.fragments(Profile::Fast), ["carbon"]);
+        assert_eq!(agy.fragments(Profile::Deep), ["neon"]);
+        assert_eq!(agy.exclude.unwrap(), ["argon", "orchestrator"]);
+        for workers in [0, 65] {
+            let cfg: Config = toml::from_str(&format!("[local]\nworkers = {workers}")).unwrap();
+            assert!(
+                cfg.checked(Path::new("."))
+                    .unwrap_err()
+                    .contains("local.workers")
+            );
+        }
+    }
+
+    #[test]
+    fn the_documented_defaults_are_the_real_ones() {
+        let docs = include_str!("../../../docs/providers.md");
+        let block = |after: &str| -> Config {
+            let rest = docs.split(after).nth(1).unwrap();
+            let block = rest.split("```toml\n").nth(1).unwrap();
+            toml::from_str(block.split("```").next().unwrap()).unwrap()
+        };
+        assert_eq!(block("### Several accounts\n").accounts.len(), 3);
+        let shown = block("## Settings\n");
+        let mut real = Config::default();
+        let agy = Provider {
+            enabled: None,
+            ..real.provider("agy")
+        };
+        real.providers.insert("agy".into(), agy);
+        let json = |c: &Config| serde_json::to_value(c).unwrap();
+        assert_eq!(json(&shown), json(&real));
+    }
+
+    #[test]
+    fn an_account_that_cannot_work_is_refused_without_repeating_a_key() {
+        let state = std::env::temp_dir().join(format!("oms-v2-accounts-{}", std::process::id()));
+        let load = |text: &str| toml::from_str::<Config>(text).unwrap().checked(&state);
+        for (text, said) in [
+            (
+                "[accounts.codex]\nprovider = \"codex\"",
+                "no provider's name",
+            ),
+            ("[accounts.all]\nprovider = \"codex\"", "or `all`"),
+            ("[accounts.\"../x\"]\nprovider = \"codex\"", "lower-case"),
+            ("[accounts.a]\nhome = \"/\"", "set `provider`"),
+            (
+                "[accounts.a]\nprovider = \"codex\"\nhome = \"/none\"",
+                "no directory",
+            ),
+            (
+                "[accounts.a]\nprovider = \"claude\"\nkey_env = \"sk-12\"",
+                "not a key",
+            ),
+            (
+                "[accounts.a]\nprovider = \"agy\"\nkey_env = \"K\"",
+                "pi_provider",
+            ),
+            (
+                "[accounts.a]\nprovider = \"pi\"\nkey_env = \"K\"",
+                "set pi_provider",
+            ),
+            (
+                "[accounts.a]\nprovider = \"kiro\"\npi_provider = \"x\"",
+                "belong to",
+            ),
+        ] {
+            let error = load(text).unwrap_err();
+            assert!(error.contains(said) && !error.contains("sk-12"), "{error}");
+        }
+        // Left out, the directory is made, for this user only.
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = load("[accounts.work]\nprovider = \"codex\"").unwrap();
+        let home = cfg.login("work").unwrap().account.home.unwrap();
+        assert_eq!(home, state.join("accounts/work"));
+        let mode = home.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn metered_use_needs_both_switches() {
+        let cfg: Config = toml::from_str("[billing]\nallow_metered_api = true").unwrap();
+        assert!(!cfg.metered_allowed());
+        let cfg: Config =
+            toml::from_str("[billing]\nallow_metered_api = true\nsubscription_only = false")
+                .unwrap();
+        assert!(cfg.metered_allowed());
+    }
+
+    #[test]
+    fn a_misspelled_key_is_an_error_not_a_silent_default() {
+        assert!(toml::from_str::<Config>("[billing]\nsubscripton_only = false").is_err());
+        assert!(toml::from_str::<Config>("[hud]\nheigth = 9").is_err());
+    }
+
+    #[test]
+    fn desktop_notices_are_off_unless_asked_for() {
+        let notify = |text: &str| toml::from_str::<Config>(text).map(|c| c.notify);
+        assert_eq!(notify("").unwrap(), Notify::default());
+        assert!(!Notify::default().desktop);
+        let on = notify("[notify]\ndesktop = true\nvia = \"notify-send\"").unwrap();
+        assert_eq!((on.desktop, on.via), (true, Via::NotifySend));
+        assert!(notify("[notify]\nvia = \"mail\"").is_err());
+        assert!(notify("[notify]\ndesktp = true").is_err());
+    }
+
+    #[test]
+    fn the_hud_is_a_mode_or_a_table() {
+        let hud = |text: &str| toml::from_str::<Config>(text).map(|c| c.hud);
+        let given = HudSettings {
+            mode: Hud::Sidebar,
+            ..HudSettings::default()
+        };
+        assert_eq!(hud("hud = \"sidebar\"").unwrap(), given);
+        assert_eq!(hud("[hud]\nmode = \"sidebar\"").unwrap(), given);
+        let table = hud("[hud]\nheight = 12\nmouse = false").unwrap();
+        assert_eq!(
+            (table.mode, table.height, table.mouse),
+            (Hud::Auto, Height::Rows(12), false)
+        );
+        assert_eq!(
+            hud("[hud]\nheight = \"auto\"").unwrap().height,
+            Height::Word(Follow::Auto)
+        );
+        assert!(hud("hud = \"tall\"").is_err() && hud("[hud]\nheight = \"tall\"").is_err());
+        let state = std::env::temp_dir();
+        let checked = |text: &str| toml::from_str::<Config>(text).unwrap().checked(&state);
+        assert!(
+            checked("[hud]\nheight = 1")
+                .unwrap_err()
+                .contains("2 to 60")
+        );
+        assert!(checked("[hud]\nheight = 60").is_ok());
+    }
+}

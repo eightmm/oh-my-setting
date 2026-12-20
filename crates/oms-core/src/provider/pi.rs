@@ -1,0 +1,1022 @@
+//! Pi as a worker harness over the subscriptions it supports natively. Model
+//! ids are `<pi provider>/<model>`, for example `openai-codex/gpt-6-luna`.
+use super::*;
+
+/// Account sign-ins that Pi documents as subscription plans, with the endpoint
+/// each belongs to. Anthropic is left out on purpose: its terms keep plan logins
+/// inside its own client. So is `openai`: a sign-in at api.openai.com can be billed
+/// per token to an API organization, and nothing tells which.
+const PLANS: &[(&str, &str)] = &[
+    ("openai-codex", "chatgpt.com"),
+    ("google-ai-ultra", "generativelanguage.googleapis.com"),
+    ("github-copilot", "githubcopilot.com"),
+    ("kimi-coding", "api.kimi.com"),
+    ("meta", "api.meta.ai"),
+    ("xai", "api.x.ai"),
+];
+
+/// A worker's tools are those of `worker.ts`, under names that are not Pi's
+/// own: were that file not loaded, it would have no tool at all.
+const READ_TOOLS: &str = "read_file,list_dir,grep_files,find_files";
+const WRITE_TOOLS: &str = "read_file,list_dir,grep_files,find_files,edit_file,write_file,shell";
+
+/// The extension that keeps a worker's tools in its folder. The Pi you use never
+/// loads it.
+pub fn worker(paths: &Paths) -> PathBuf {
+    paths.data.join("pi/src/worker.ts")
+}
+
+/// What `worker.ts` gets: the folders its tools may read, `dir` first, files in
+/// them it may not, ripgrep, and for a write run, confined by `bwrap`, the copy
+/// and the boundary of its commands, whose filter lives in `state`.
+pub fn worker_env(
+    cfg: &Config,
+    state: &Path,
+    dir: &Path,
+    bwrap: Option<&Path>,
+) -> Vec<(String, String)> {
+    // A path that is not text leaves a value empty, and the extension then no tool.
+    fn json(value: &impl serde::Serialize) -> String {
+        serde_json::to_string(value).unwrap_or_default()
+    }
+    // Writes are checked against real paths, as on a cluster whose home is a link.
+    let named = dir;
+    let dir = &std::fs::canonicalize(dir).unwrap_or_else(|_| dir.into());
+    let home = crate::sandbox::home();
+    let readable = crate::sandbox::readable(home.as_deref(), &cfg.sandbox_read);
+    let read: Vec<&Path> = std::iter::once(dir.as_path())
+        .chain(readable.iter().map(PathBuf::as_path))
+        .collect();
+    let hidden = crate::sandbox::hidden(home.as_deref());
+    let mut env = vec![
+        ("OMS_V2_READ".to_string(), json(&read)),
+        ("OMS_V2_HIDE".to_string(), json(&hidden)),
+    ];
+    if let Some(rg) = find_program(None, "rg") {
+        env.push(("OMS_V2_RG".into(), rg.display().to_string()));
+    }
+    let filter = crate::sandbox::filter_file(state).ok();
+    if let (Some(bwrap), Some(home), Some(filter)) = (bwrap, &home, filter) {
+        let shown = crate::sandbox::env();
+        let wrap = crate::sandbox::wrap(bwrap, &filter, named, home, &readable, &shown);
+        env.push(("OMS_V2_COPY".into(), dir.display().to_string()));
+        env.push((crate::sandbox::SANDBOX_ENV.into(), json(&wrap)));
+    }
+    env
+}
+
+pub fn command(job: &Job<'_>) -> Command {
+    let mut args: Vec<OsString> = [
+        "--mode",
+        "json",
+        "--no-session",
+        "--no-approve",
+        "--no-extensions",
+        "--no-skills",
+        "--no-prompt-templates",
+        "--no-mcp",
+    ]
+    .map(Into::into)
+    .into();
+    let bwrap = match (job.mode, job.copy) {
+        (Mode::Write, Some(_)) => job.sandbox,
+        _ => None,
+    };
+    let env = worker_env(
+        job.cfg,
+        &job.paths.state,
+        job.copy.unwrap_or(job.cwd),
+        bwrap,
+    );
+    // What the extension registers follows what it was given.
+    let tools = if env
+        .iter()
+        .any(|(name, _)| name == crate::sandbox::SANDBOX_ENV)
+    {
+        WRITE_TOOLS
+    } else {
+        READ_TOOLS
+    };
+    args.extend(["-e".into(), worker(job.paths).into_os_string()]);
+    args.extend(["--tools", tools].map(OsString::from));
+    args.extend(["--model", &job.model.id].map(OsString::from));
+    if let Some(effort) = job.effort {
+        args.extend(["--thinking", effort].map(OsString::from));
+    }
+    Command {
+        args,
+        stdin: job.prompt.as_bytes().to_vec(),
+        env,
+    }
+}
+
+pub fn events(row: &Value) -> Vec<Event> {
+    match text(row, "type") {
+        "session" => vec![Event::Session(text(row, "id").into())],
+        "tool_execution_start" => vec![Event::Tool {
+            name: text(row, "toolName").into(),
+            detail: brief(row.get("args").unwrap_or(&Value::Null)),
+            failed: false,
+        }],
+        "message_end" => {
+            let Some(message) = row
+                .get("message")
+                .filter(|m| text(m, "role") == "assistant")
+            else {
+                return vec![];
+            };
+            let mut out = vec![Event::Served(text(message, "model").into())];
+            let parts = message.get("content").and_then(Value::as_array);
+            let body: String = parts
+                .into_iter()
+                .flatten()
+                .filter(|p| text(p, "type") == "text")
+                .map(|p| text(p, "text"))
+                .collect();
+            if !body.is_empty() {
+                out.push(Event::Text(body));
+            }
+            if let Some(usage) = message.get("usage") {
+                let cached = count(usage, "cacheRead");
+                out.push(Event::Usage(Usage {
+                    input_tokens: count(usage, "input")
+                        .saturating_add(count(usage, "cacheWrite"))
+                        .saturating_add(cached),
+                    output_tokens: count(usage, "output"),
+                    cached_tokens: cached,
+                    ..Usage::default()
+                }));
+            }
+            if text(message, "stopReason") == "error" {
+                out.push(Event::Error(classify(text(message, "errorMessage"), 1)));
+            }
+            out
+        }
+        "agent_settled" if row.get("aborted") != Some(&Value::Bool(true)) => {
+            vec![Event::Done(None)]
+        }
+        _ => vec![],
+    }
+}
+
+pub async fn probe(p: &Probe<'_>, s: &mut Status) {
+    s.transport = "pi_native".into();
+    // Pi has no sandbox of its own: its tools get one from OMS.
+    if let Err(why) = loads(p).await {
+        s.capabilities.unavailable();
+        s.notes.push(format!("cannot run here: {why}"));
+    } else {
+        let home = crate::sandbox::home();
+        for why in crate::sandbox::refused(&p.cfg.sandbox_read, home.as_deref()) {
+            s.notes.push(format!("sandbox_read leaves out {why}"));
+        }
+        match crate::sandbox::check(&p.paths.state, home.as_deref(), &p.cfg.sandbox_read).await {
+            Ok(bwrap) => s.sandbox = Some(bwrap),
+            Err(why) => {
+                s.capabilities.set(Capability::Write, Support::Unavailable);
+                s.capabilities
+                    .set(Capability::Sandbox, Support::Unavailable);
+                s.notes.push(format!("read-only here: {why}"));
+            }
+        }
+    }
+    let only = p.login.account.pi_provider.as_deref();
+    s.models_source = "pi get_available_models".into();
+    let rows = catalog(p).await.unwrap_or_else(|e| {
+        s.notes.push(format!("model catalog: {e}"));
+        Vec::new()
+    });
+    let rows: Vec<_> = rows
+        .iter()
+        .filter(|row| only.is_none_or(|only| text(row, "provider") == only))
+        .collect();
+    let own = p.cfg.provider("pi").own_hosts.unwrap_or_default();
+    let place = |row: &Value| location(text(row, "baseUrl"), &own);
+    // Providers with a login or a custom provider in Pi; one asked for by name even without models.
+    let mut names: Vec<&str> = only.into_iter().collect();
+    for row in &rows {
+        let name = text(row, "provider");
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.len() > MAX_PROVIDERS {
+        s.notes.push(format!(
+            "Pi has {} providers; the first {MAX_PROVIDERS} are shown",
+            names.len()
+        ));
+        names.truncate(MAX_PROVIDERS);
+    }
+    // Only an endpoint of the user's own needs no login to be counted.
+    let remote = |name: &&str| {
+        let mut of = rows.iter().filter(|r| text(r, "provider") == *name);
+        only.is_some_and(|only| only == *name) || of.any(|r| place(r) == Location::Cloud)
+    };
+    let asked: Vec<&str> = names.iter().copied().filter(remote).collect();
+    let mut logins: Vec<(String, String)> = Vec::new();
+    // Three at a time: one CLI is not given more processes than that at once.
+    for some in asked.chunks(3) {
+        let check = async |id: &&str| {
+            // Only the kind of credential is read, never its value.
+            let args = ["auth", "check", "--provider", id, "--json", "--no-refresh"];
+            let row = p.json(&args).await.unwrap_or_default();
+            (text(&row, "status") == "ready")
+                .then(|| (id.to_string(), text(&row, "authType").to_string()))
+        };
+        let checked = crate::runs::together(some.iter().map(check)).await;
+        logins.extend(checked.into_iter().flatten());
+    }
+    for name in &asked {
+        if !logins.iter().any(|(id, _)| id == name) {
+            s.notes.push(format!("no login for {name} in Pi"));
+        }
+    }
+    let auth = |name: &str| {
+        logins
+            .iter()
+            .find(|(id, _)| *id == name)
+            .map(|(_, kind)| kind.as_str())
+    };
+    for row in &rows {
+        let provider = text(row, "provider");
+        if !names.contains(&provider) {
+            continue;
+        }
+        let at = place(row);
+        let billing = match (at, auth(provider)) {
+            (Location::Local | Location::Remote, _) => Billing::Local,
+            (_, None) => continue,
+            (_, Some("oauth")) if provider == "anthropic" => {
+                let note = "Pi's Anthropic login is not used for workers; claude is".to_string();
+                if !s.notes.contains(&note) {
+                    s.notes.push(note);
+                }
+                continue;
+            }
+            (_, Some(kind)) => class(provider, kind, text(row, "baseUrl")),
+        };
+        let plan = PLANS.iter().any(|(id, _)| *id == provider);
+        let note = match provider {
+            _ if billing != Billing::Unknown => None,
+            "openai" => Some(
+                "openai: a sign-in at api.openai.com can be billed per token \
+                 to an API organization, which OMS cannot tell"
+                    .to_string(),
+            ),
+            _ if plan => Some(format!(
+                "{provider} points to another endpoint, so it is no plan"
+            )),
+            _ => None,
+        };
+        if let Some(note) = note
+            && !s.notes.contains(&note)
+        {
+            s.notes.push(note);
+        }
+        s.models.push(ModelInfo {
+            efforts: efforts(row),
+            quota_group: Some(provider.into()),
+            context_window: row.get("contextWindow").and_then(Value::as_u64),
+            billing: Some(billing),
+            execution_location: Some(at),
+            endpoint: (billing == Billing::Local).then(|| bare(text(row, "baseUrl"))),
+            ..ModelInfo::named(format!("{provider}/{}", text(row, "id")))
+        });
+    }
+    let has = |b: Billing| s.models.iter().any(|m| m.billing == Some(b));
+    let Some(billing) = [
+        Billing::Subscription,
+        Billing::Local,
+        Billing::Metered,
+        Billing::Unknown,
+    ]
+    .into_iter()
+    .find(|b| has(*b)) else {
+        s.auth = Auth::Required;
+        let told = |n: &String| n.starts_with("no login for") || n.starts_with("Pi's Anthropic");
+        if !s.notes.iter().any(told) {
+            s.notes.push("no login in Pi".into());
+        }
+        return;
+    };
+    (s.auth, s.billing) = (Auth::Ok, billing);
+    let of = |b: Billing| {
+        let mut names: Vec<&str> = Vec::new();
+        for m in s.models.iter().filter(|m| m.billing == Some(b)) {
+            let name = m.quota_group.as_deref().unwrap_or_default();
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names.join(", ")
+    };
+    let plans = of(Billing::Subscription);
+    let ways = [
+        (
+            Billing::Unknown,
+            "billing unknown, so they run only when named",
+        ),
+        (Billing::Metered, "API keys, paid per use"),
+        (
+            Billing::Local,
+            if p.cfg.local.auto {
+                "on computers of yours; once a run on one has succeeded, OMS also picks it \
+                 for light work while its server answers"
+            } else {
+                "on computers of yours; they run only when named"
+            },
+        ),
+    ];
+    let notes: Vec<_> = ways
+        .into_iter()
+        .filter(|(b, _)| has(*b))
+        .map(|(b, what)| format!("{what}: {}", of(b)))
+        .collect();
+    s.auth_method = Some(if plans.is_empty() { of(billing) } else { plans });
+    if has(Billing::Subscription) {
+        // Another tool's reading could be of another account.
+        s.notes
+            .push("Pi does not report accounts or plan limits".into());
+    }
+    s.notes.extend(notes);
+}
+
+/// Whether Pi loads the worker extension, which it answers without a model.
+async fn loads(p: &Probe<'_>) -> std::result::Result<(), String> {
+    let missing = "Pi runs need the OMS Pi extension; run scripts/install.sh";
+    let file = worker(p.paths);
+    let file = file.to_str().filter(|_| file.is_file()).ok_or(missing)?;
+    let args = [
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--offline",
+        "--no-extensions",
+        "--no-skills",
+        "--no-mcp",
+        "--no-approve",
+        "-e",
+        file,
+    ];
+    let ask = "{\"id\":\"1\",\"type\":\"get_commands\"}\n";
+    let reply = p.ask::<1>(&args, ask, |row| {
+        (text(row, "id") == "1").then(|| (0, row.get("data").cloned().unwrap_or_default()))
+    });
+    let commands = reply.await.map_err(|e| format!("Pi did not start: {e}"))?;
+    let rows = commands[0].get("commands").and_then(Value::as_array);
+    let listed = rows
+        .into_iter()
+        .flatten()
+        .any(|row| text(row, "name") == "oms-worker");
+    listed
+        .then_some(())
+        .ok_or_else(|| "the OMS Pi extension does not load; run scripts/install.sh".into())
+}
+
+/// Providers whose logins are checked in one probe, a process each.
+const MAX_PROVIDERS: usize = 24;
+
+/// Who pays for a model behind a login of `kind` in the cloud. A plan counts only at
+/// its own endpoint.
+fn class(provider: &str, kind: &str, url: &str) -> Billing {
+    let plan = PLANS.iter().find(|(id, _)| *id == provider);
+    match kind {
+        "oauth" if plan.is_some_and(|(_, host)| is_at(url, host)) => Billing::Subscription,
+        "api_key" => Billing::Metered,
+        _ => Billing::Unknown,
+    }
+}
+
+/// The parts of an `http` or `https` address that say where it goes. None for anything
+/// a URL parser could read otherwise: a `\`, a space, `%` or another sign in the host.
+struct Address {
+    tls: bool,
+    /// Lower case, without the brackets of an IPv6 address.
+    host: String,
+    port: u16,
+    /// Without query or fragment.
+    path: String,
+}
+
+fn address(url: &str) -> Option<Address> {
+    if url.contains(|c: char| c == '\\' || c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let tls = match scheme.to_ascii_lowercase().as_str() {
+        "http" => false,
+        "https" => true,
+        _ => return None,
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let path = tail
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let place = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = match place.strip_prefix('[') {
+        Some(v6) => {
+            let (host, after) = v6.split_once(']')?;
+            host.parse::<std::net::Ipv6Addr>().ok()?;
+            (
+                host,
+                after.strip_prefix(':').or(after.is_empty().then_some(""))?,
+            )
+        }
+        None => place.rsplit_once(':').unwrap_or((place, "")),
+    };
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '.' || c == '-';
+    if host.is_empty() || !place.starts_with('[') && !host.chars().all(name) {
+        return None;
+    }
+    let port = match port {
+        "" if tls => 443,
+        "" => 80,
+        port => port.parse().ok()?,
+    };
+    Some(Address {
+        tls,
+        host: host.to_ascii_lowercase(),
+        port,
+        path,
+    })
+}
+
+impl Address {
+    /// This computer: `localhost` or a loopback address, an IPv4 one inside IPv6 too.
+    fn loopback(&self) -> bool {
+        match self.host.parse::<std::net::IpAddr>() {
+            Ok(std::net::IpAddr::V6(v6)) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+            Ok(ip) => ip.is_loopback(),
+            Err(_) => self.host == "localhost",
+        }
+    }
+    fn shown(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        let host = match self.host.contains(':') {
+            true => format!("[{}]", self.host),
+            false => self.host.clone(),
+        };
+        format!("{scheme}://{host}:{}{}", self.port, self.path)
+    }
+}
+
+/// Where an endpoint is: this computer, one the user named, or anywhere else.
+fn location(url: &str, own: &[String]) -> Location {
+    match address(url) {
+        Some(a) if a.loopback() => Location::Local,
+        Some(a) if own.iter().any(|o| o.eq_ignore_ascii_case(&a.host)) => Location::Remote,
+        _ => Location::Cloud,
+    }
+}
+
+/// The server behind an endpoint, the same for every name of this computer.
+pub fn server(endpoint: &str) -> String {
+    match address(endpoint) {
+        Some(a) if a.loopback() => format!("loopback:{}", a.port),
+        Some(a) => format!("{}:{}", a.host, a.port),
+        None => endpoint.into(),
+    }
+}
+
+/// Every model Pi can use now, without asking a network.
+async fn catalog(p: &Probe<'_>) -> Result<Vec<Value>> {
+    // Pi lowers an effort that a model lacks without a word, so it must be known.
+    let args = [
+        "--mode",
+        "rpc",
+        "--no-session",
+        "--offline",
+        "--no-extensions",
+        "--no-skills",
+        "--no-mcp",
+        "--no-approve",
+    ];
+    let ask = "{\"id\":\"1\",\"type\":\"get_available_models\"}\n";
+    let [data] = p
+        .ask::<1>(&args, ask, |row| {
+            (text(row, "id") == "1").then(|| (0, row.get("data").cloned().unwrap_or_default()))
+        })
+        .await?;
+    let rows = data.get("models").and_then(Value::as_array);
+    Ok(rows.cloned().unwrap_or_default())
+}
+
+/// An address without user name, password, query or fragment, any of which may hold a key.
+fn bare(url: &str) -> String {
+    address(url).map(|a| a.shown()).unwrap_or_default()
+}
+
+/// Within this, a server of the user's answers or counts as down.
+const ANSWER: Duration = Duration::from_secs(1);
+/// How long one answer about a server holds, for every session of this user.
+pub const HEALTH_SECS: i64 = 60;
+
+/// What a server listed: the ids it serves, or why it gave no list.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Listed {
+    models: Vec<String>,
+    error: Option<String>,
+}
+
+fn health_of(model: &ModelInfo, listed: &Listed, at: i64) -> Health {
+    // Pi's id is `<provider>/<id the server knows>`.
+    let id = model.id.split_once('/').map_or(&*model.id, |(_, id)| id);
+    let why = match &listed.error {
+        Some(error) => Some(error.clone()),
+        None if listed.models.iter().any(|m| m == id) => None,
+        None => Some(format!("its server does not list {id}")),
+    };
+    Health {
+        up: why.is_none(),
+        why,
+        checked_at: at,
+    }
+}
+
+async fn listing(endpoint: &str) -> Listed {
+    match served(endpoint).await {
+        Ok(models) => Listed {
+            models,
+            error: None,
+        },
+        Err(error) => Listed {
+            models: Vec::new(),
+            error: Some(error),
+        },
+    }
+}
+
+/// One bounded, keyless list per distinct loopback server for the Hub. Do not
+/// change routing's cache or treat a list as a successful model run.
+pub async fn panel_health(providers: &mut [Status]) {
+    let mut endpoints = Vec::new();
+    for model in providers.iter().flat_map(|p| &p.models) {
+        if let Some(url) = model.endpoint.as_deref()
+            && model.execution_location == Some(Location::Local)
+            && address(url).is_some_and(|a| a.loopback() && !a.tls)
+            && !endpoints.contains(&url)
+        {
+            endpoints.push(url);
+            if endpoints.len() == 8 {
+                break;
+            }
+        }
+    }
+    let answers = crate::runs::together(
+        endpoints
+            .into_iter()
+            .map(|url| async move { (url.to_owned(), listing(url).await) }),
+    )
+    .await;
+    let now = crate::now();
+    for model in providers.iter_mut().flat_map(|p| &mut p.models) {
+        if model.execution_location == Some(Location::Local) {
+            model.health = answers
+                .iter()
+                .find(|(url, _)| model.endpoint.as_ref() == Some(url))
+                .map(|(_, listed)| health_of(model, listed, now));
+        }
+    }
+}
+
+/// Whether the server of a model on a computer of the user's lists it now, from an
+/// answer of the last minute when one is kept and `anew` is false. None for any other
+/// model.
+pub async fn health(store: &crate::store::Store, model: &ModelInfo, anew: bool) -> Option<Health> {
+    let endpoint = model.endpoint.as_deref()?;
+    let name = crate::cache::name("local", &[endpoint]);
+    let fresh = |_: &Listed, age: i64| age < HEALTH_SECS;
+    // Down is an answer too: an error would hold off the next look for minutes.
+    let read = async |_| Ok(listing(endpoint).await);
+    let reading = crate::cache::shared(store, &name, anew, fresh, read)
+        .await
+        .ok()?;
+    Some(health_of(
+        model,
+        reading.value.as_ref()?,
+        reading.observed_at,
+    ))
+}
+
+/// The last answer about the server of a model, however old, without asking it.
+pub fn kept_health(store: &crate::store::Store, model: &ModelInfo) -> Option<Health> {
+    let name = crate::cache::name("local", &[model.endpoint.as_deref()?]);
+    let reading = crate::cache::peek::<Listed>(store, &name)?;
+    Some(health_of(
+        model,
+        reading.value.as_ref()?,
+        reading.observed_at,
+    ))
+}
+
+/// The ids a server of the user's lists at `GET {base}/models`, the OpenAI-style list
+/// that Pi's custom providers serve. Plain HTTP only, no key, no model call.
+async fn served(base: &str) -> std::result::Result<Vec<String>, String> {
+    let to = address(base).ok_or("its address cannot be checked")?;
+    if to.tls {
+        return Err("only plain http addresses are checked".into());
+    }
+    let late = || format!("its server did not answer within {} s", ANSWER.as_secs());
+    let until = std::time::Instant::now() + ANSWER;
+    let path = format!("{}/models", to.path.trim_end_matches('/'));
+    let answer = tokio::time::timeout(
+        ANSWER,
+        tokio::task::spawn_blocking(move || ask(&to, &path, until)),
+    )
+    .await
+    .map_err(|_| late())?
+    .map_err(|_| late())?
+    .map_err(|e| format!("its server did not answer: {e}"))?;
+    listed(&answer)
+}
+
+/// A loopback server may also be serving other clients. Only a positive
+/// reading adds backpressure. Never probe remote hosts, send credentials,
+/// retain labels, or infer capacity from the name of a model.
+pub async fn pressure(endpoint: &str, workers: usize) -> Option<&'static str> {
+    let to = address(endpoint)?;
+    if to.tls || !to.loopback() || to.path.trim_end_matches('/') != "/v1" {
+        return None;
+    }
+    let limit = std::time::Duration::from_millis(200);
+    let until = std::time::Instant::now() + limit;
+    let read = tokio::task::spawn_blocking(move || ask(&to, "/metrics", until));
+    let reply = tokio::time::timeout(limit, read).await.ok()?.ok()?.ok()?;
+    let (head, body) = std::str::from_utf8(&reply).ok()?.split_once("\r\n\r\n")?;
+    if head.split_whitespace().nth(1) != Some("200") {
+        return None;
+    }
+    load(body, workers)
+}
+
+fn load(body: &str, workers: usize) -> Option<&'static str> {
+    for line in body.lines() {
+        let Some((name, rest)) = line.split_once(['{', ' ']) else {
+            continue;
+        };
+        let sample = rest.rsplit_once('}').map_or(rest, |(_, sample)| sample);
+        let Some(value) = sample
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<f64>().ok())
+        else {
+            continue;
+        };
+        if !value.is_finite() {
+            continue;
+        }
+        match name {
+            // This gauge already includes OMS requests. Adding the slot
+            // count again would throttle the same client twice.
+            "vllm:num_requests_running" if value.fract() == 0.0 && value >= workers as f64 => {
+                return Some("active generations reached the local worker limit");
+            }
+            "vllm:num_requests_waiting" if value > 0.0 => {
+                return Some("inference queue is backed up");
+            }
+            "vllm:kv_cache_usage_perc" if (0.95..=1.0).contains(&value) => {
+                return Some("inference KV cache is at least 95% full");
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The most of an answer that is read.
+const MOST_ANSWER: usize = 256 * 1024;
+
+/// One GET, all of it before `until`, however slowly the server sends.
+fn ask(
+    to: &Address,
+    path: &str,
+    until: std::time::Instant,
+) -> std::result::Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    let left = || {
+        until
+            .checked_duration_since(std::time::Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| format!("no answer within {} s", ANSWER.as_secs()))
+    };
+    // This computer needs no name service; a computer of the user's is looked up apart,
+    // so that a slow lookup is given up with the rest.
+    let ips: Vec<IpAddr> = match to.host.parse::<IpAddr>() {
+        Ok(ip) => vec![ip],
+        Err(_) if to.host == "localhost" => {
+            vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]
+        }
+        Err(_) => {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let name = format!("{}:{}", to.host, to.port);
+            std::thread::spawn(move || {
+                use std::net::ToSocketAddrs;
+                let found = name.to_socket_addrs().map(|a| a.map(|a| a.ip()).collect());
+                let _ = tx.send(found.map_err(|e| e.to_string()));
+            });
+            rx.recv_timeout(left()?)
+                .map_err(|_| "its name was not found in time")??
+        }
+    };
+    let mut stream = None;
+    let mut why = "no address".to_string();
+    for ip in ips {
+        match std::net::TcpStream::connect_timeout(&SocketAddr::new(ip, to.port), left()?) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => why = e.to_string(),
+        }
+    }
+    let mut stream = stream.ok_or(why)?;
+    let host = match to.host.contains(':') {
+        true => format!("[{}]", to.host),
+        false => to.host.clone(),
+    };
+    // HTTP/1.0: the answer comes whole, never in chunks, and ends with the connection.
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: {host}:{}\r\nAccept: */*\r\n\r\n",
+        to.port
+    );
+    stream
+        .set_write_timeout(Some(left()?))
+        .map_err(|e| e.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut answer = Vec::new();
+    let mut chunk = [0; 16 * 1024];
+    loop {
+        stream
+            .set_read_timeout(Some(left()?))
+            .map_err(|e| e.to_string())?;
+        match stream.read(&mut chunk).map_err(|e| e.to_string())? {
+            0 => return Ok(answer),
+            n => answer.extend_from_slice(&chunk[..n]),
+        }
+        if answer.len() > MOST_ANSWER {
+            return Err(format!(
+                "its answer is longer than {} KiB",
+                MOST_ANSWER / 1024
+            ));
+        }
+    }
+}
+
+fn listed(answer: &[u8]) -> std::result::Result<Vec<String>, String> {
+    let raw = String::from_utf8_lossy(answer);
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let code = head.split_whitespace().nth(1).unwrap_or_default();
+    if code != "200" {
+        return Err(format!("its server answered {code} to GET /models"));
+    }
+    let list: Value = serde_json::from_str(body).map_err(|_| "its server sent no model list")?;
+    let rows = list.get("data").and_then(Value::as_array);
+    let rows = rows.ok_or("its server sent no model list")?;
+    Ok(rows.iter().map(|r| text(r, "id").to_string()).collect())
+}
+
+/// Whether a URL is on `host` or below it, over TLS.
+fn is_at(url: &str, host: &str) -> bool {
+    let rest = url.strip_prefix("https://").unwrap_or_default();
+    let name = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    name.strip_suffix(host)
+        .is_some_and(|sub| sub.is_empty() || sub.ends_with('.') && !sub.contains(['@', ':']))
+}
+
+/// The levels a model really has. In Pi's map null means unsupported, a missing
+/// entry means supported below `xhigh`, and another level's name means an alias.
+fn efforts(row: &Value) -> Vec<String> {
+    if row.get("reasoning") != Some(&Value::Bool(true)) {
+        return vec![];
+    }
+    let map = row.get("thinkingLevelMap");
+    let real = |level: &str| match map.and_then(|m| m.get(level)) {
+        None => !matches!(level, "xhigh" | "max"),
+        Some(Value::String(to)) => to == level || level == "off" && to == "none",
+        Some(_) => false,
+    };
+    ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .filter(|level| real(level))
+        .map(Into::into)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn efforts_follow_the_map_of_each_model() {
+        let of = |map: Value| efforts(&json!({"reasoning": true, "thinkingLevelMap": map}));
+        assert_eq!(of(Value::Null), ["off", "minimal", "low", "medium", "high"]);
+        // Taken from Pi 1.10.0: gpt-6.3-astra of openai-codex, and k-exaone.
+        let astra = json!({"off": null, "minimal": "low", "low": "low", "medium": "medium",
+            "high": "high", "xhigh": "xhigh", "max": "max"});
+        assert_eq!(of(astra), ["low", "medium", "high", "xhigh", "max"]);
+        let exaone =
+            json!({"low": "low", "medium": null, "high": "high", "xhigh": null, "max": "max"});
+        assert_eq!(of(exaone), ["off", "minimal", "low", "high", "max"]);
+        assert!(efforts(&json!({"reasoning": false})).is_empty());
+    }
+
+    /// Pi streams every provider alike; this one is made from the captured stream with the
+    /// provider and model of a Copilot login, which no live capture has yet.
+    #[test]
+    fn a_copilot_stream_decodes_with_the_model_it_served() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/streams");
+        let raw = std::fs::read_to_string(dir.join("pi-github-copilot.jsonl")).unwrap();
+        let events: Vec<_> = raw
+            .lines()
+            .flat_map(|l| events(&serde_json::from_str(l).unwrap()))
+            .collect();
+        assert!(
+            events.contains(&Event::Served("claude-sonnet-9".into())),
+            "{events:?}"
+        );
+        assert!(matches!(events.last(), Some(Event::Done(None))));
+        assert!(!events.iter().any(|e| matches!(e, Event::Error(_))));
+    }
+
+    #[test]
+    fn pressure_requires_a_positive_finite_measurement() {
+        let active = "vllm:num_requests_running{engine=\"0\"} 2.0";
+        assert!(load(active, 2).is_some());
+        assert!(load(active, 3).is_none());
+        let load = |body: &str| load(body, 2);
+        assert!(load("vllm:num_requests_running 2.5\nvllm:num_requests_running_total 200\nvllm:num_requests_running inf").is_none());
+        assert_eq!(
+            load(
+                "# HELP vllm:num_requests_waiting 4\nvllm:num_requests_waiting 0\nvllm:kv_cache_usage_perc 0.94"
+            ),
+            None
+        );
+        assert_eq!(
+            load(
+                "vllm:num_requests_waiting NaN\nvllm:num_requests_waiting_by_reason 3\nvllm:kv_cache_usage_perc 99"
+            ),
+            None
+        );
+        assert!(
+            load("vllm:kv_cache_usage_perc{model_name=\"a b\"} 9.5e-1")
+                .unwrap()
+                .contains("KV cache")
+        );
+        assert!(
+            load("vllm:num_requests_waiting 1")
+                .unwrap()
+                .contains("queue")
+        );
+    }
+
+    #[test]
+    fn where_an_endpoint_is_and_who_pays_for_it() {
+        let own = ["gpu-box".to_string()];
+        for (url, at) in [
+            ("http://localhost:11434/v1", Location::Local),
+            ("http://127.0.0.1:8080", Location::Local),
+            ("http://[::1]:8080/v1", Location::Local),
+            ("http://GPU-box:8000/v1", Location::Remote),
+            ("http://user@gpu-box/v1", Location::Remote),
+            ("https://gpu-box.evil.test/v1", Location::Cloud),
+            ("https://localhost.evil.test", Location::Cloud),
+            ("", Location::Cloud),
+            ("http://127.8.9.10:1/v1", Location::Local),
+            // An IPv4 loopback address written inside IPv6 is this computer too.
+            ("http://[::ffff:127.0.0.1]:8000/v1", Location::Local),
+            // Names that only begin like one, or that another parser reads otherwise.
+            ("http://127.0.0.1.evil.test/v1", Location::Cloud),
+            ("http://127.evil.test/v1", Location::Cloud),
+            ("http://evil.test\\@127.0.0.1/v1", Location::Cloud),
+            ("http://evil.test%2f@127.0.0.1/v1", Location::Local),
+            ("http://127.0.0.1%2e/v1", Location::Cloud),
+            ("http://localhost./v1", Location::Cloud),
+            ("http://gpu-box.:8000/v1", Location::Cloud),
+            ("http://[::1/v1", Location::Cloud),
+            ("http://127.0.0.1:99999/v1", Location::Cloud),
+            ("ftp://127.0.0.1/v1", Location::Cloud),
+            // Any address, not this computer by name: Pi may be told so, OMS is not.
+            ("http://0.0.0.0:8000/v1", Location::Cloud),
+            ("http://[::]:8000/v1", Location::Cloud),
+        ] {
+            assert_eq!(location(url, &own), at, "{url}");
+        }
+        // The address kept for a check carries no user name, password, query or fragment.
+        assert_eq!(
+            bare("http://user:pw@gpu-box:8000/v1?key=k#f"),
+            "http://gpu-box:8000/v1"
+        );
+        assert_eq!(bare("http://127.0.0.1:8000/v1"), "http://127.0.0.1:8000/v1");
+        assert_eq!(bare("http://localhost/v1"), "http://localhost:80/v1");
+        // One server, however it is named.
+        let one = [
+            "http://localhost:8000/v1",
+            "http://127.0.0.1:8000",
+            "http://[::1]:8000/x",
+        ];
+        assert!(one.iter().all(|e| server(e) == "loopback:8000"));
+        assert_eq!(server("http://gpu-box:8000/v1"), "gpu-box:8000");
+        let model = ModelInfo::named("vllm/qwen-9");
+        let ok = "HTTP/1.0 200 OK\r\ncontent-type: application/json\r\n\r\n";
+        let list = listed(format!("{ok}{{\"data\":[{{\"id\":\"qwen-9\"}}]}}").as_bytes());
+        let up = Listed {
+            models: list.unwrap(),
+            error: None,
+        };
+        assert!(health_of(&model, &up, 1).up);
+        let other = health_of(&ModelInfo::named("vllm/other"), &up, 1);
+        assert_eq!(other.why.as_deref(), Some("its server does not list other"));
+        let refused = listed(b"HTTP/1.1 401 Unauthorized\r\n\r\n").unwrap_err();
+        assert_eq!(refused, "its server answered 401 to GET /models");
+        assert!(listed(format!("{ok}<html>").as_bytes()).is_err());
+        let copilot = "https://api.individual.githubcopilot.com";
+        assert_eq!(
+            class("github-copilot", "oauth", copilot),
+            Billing::Subscription
+        );
+        assert_eq!(
+            class("github-copilot", "oauth", "https://proxy.test"),
+            Billing::Unknown
+        );
+        assert_eq!(
+            class("github-copilot", "api_key", copilot),
+            Billing::Metered
+        );
+        assert_eq!(
+            class("minimax", "oauth", "https://api.minimax.test"),
+            Billing::Unknown
+        );
+        let openai = "https://api.openai.com/v1";
+        assert_eq!(class("openai", "oauth", openai), Billing::Unknown);
+        assert_eq!(class("openai", "api_key", openai), Billing::Metered);
+    }
+
+    /// A server that sends slowly or too much is given up within the second.
+    #[tokio::test]
+    async fn a_slow_or_endless_answer_is_given_up_in_time() {
+        use std::io::{Read, Write};
+        let serve = |send: fn(&mut std::net::TcpStream)| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().flatten() {
+                    let _ = stream.read(&mut [0; 1024]);
+                    send(&mut stream);
+                }
+            });
+            format!("http://127.0.0.1:{port}/v1")
+        };
+        let drip = serve(|s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            for _ in 0..50 {
+                std::thread::sleep(Duration::from_millis(100));
+                if s.write_all(b" ").is_err() {
+                    return;
+                }
+            }
+        });
+        let huge = serve(|s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n");
+            let _ = s.write_all(&vec![b' '; 300 * 1024]);
+        });
+        let good = serve(|s| {
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\n{\"data\":[{\"id\":\"m\"}]}");
+        });
+        // The thread that reads is free again too, not only the run that waited for it.
+        let began = std::time::Instant::now();
+        let until = began + ANSWER;
+        let slow = ask(&address(&drip).unwrap(), "/models", until).unwrap_err();
+        assert!(began.elapsed() < Duration::from_millis(1300), "{slow}");
+        let long = served(&huge).await.unwrap_err();
+        assert!(long.contains("longer than 256 KiB"), "{long}");
+        assert_eq!(served(&good).await.unwrap(), ["m"]);
+        let tls = served("https://127.0.0.1:1/v1").await.unwrap_err();
+        assert!(tls.contains("plain http"), "{tls}");
+    }
+
+    #[test]
+    fn a_login_sent_to_another_endpoint_is_not_a_plan() {
+        assert!(is_at("https://chatgpt.com/backend-api", "chatgpt.com"));
+        assert!(is_at("https://api.githubcopilot.com", "githubcopilot.com"));
+        for url in [
+            "http://chatgpt.com/",
+            "https://evilchatgpt.com/",
+            "https://chatgpt.com.evil.test/",
+            "https://evil.test/chatgpt.com",
+            "https://x@evil.test:1/.chatgpt.com",
+            "",
+        ] {
+            assert!(!is_at(url, "chatgpt.com"), "{url}");
+        }
+    }
+}

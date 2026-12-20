@@ -1,0 +1,306 @@
+use super::*;
+use crate::quota;
+use serde_json::json;
+
+const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+
+pub fn command(job: &Job<'_>) -> Command {
+    // User and project settings stay out: they can carry hooks, MCP servers or
+    // an API key helper. Plan mode is avoided because it may swap the model.
+    let mut args: Vec<OsString> = [
+        "-p",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--permission-prompts",
+        "none",
+        "--model",
+        &job.model.id,
+    ]
+    .map(Into::into)
+    .into();
+    match job.mode {
+        // Without a write or shell tool there is nothing to escape with.
+        Mode::ReadOnly => {
+            args.extend(
+                ["--permission-mode", "dontAsk", "--tools", "Read,Grep,Glob"].map(OsString::from),
+            );
+        }
+        Mode::Write => {
+            args.extend(
+                [
+                    "--permission-mode", "acceptEdits", "--tools", "Read,Grep,Glob,Edit,Write,Bash",
+                    "--settings",
+                    r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#,
+                ]
+                .map(OsString::from),
+            );
+        }
+    }
+    if let Some(effort) = job.effort {
+        args.extend(["--effort", effort].map(OsString::from));
+    }
+    if let Some(session) = job.resume {
+        args.extend(["--resume", session].map(OsString::from));
+    }
+    Command {
+        args,
+        stdin: message(job.prompt, None),
+        env: Vec::new(),
+    }
+}
+
+/// It reads one that arrives during a turn with the next tool result, and
+/// otherwise answers it in a turn of its own. It ends when its input does. A
+/// message with a `uuid` is acknowledged once taken in; see `events`.
+pub fn message(text: &str, uuid: Option<&str>) -> Vec<u8> {
+    let mut row = json!({"type": "user", "message": {"role": "user", "content": text}});
+    if let Some(uuid) = uuid {
+        row["uuid"] = uuid.into();
+    }
+    format!("{row}\n").into_bytes()
+}
+
+pub fn events(row: &Value) -> Vec<Event> {
+    match text(row, "type") {
+        "system" if text(row, "subtype") == "init" => {
+            vec![Event::Session(text(row, "session_id").into())]
+        }
+        "assistant" => {
+            let Some(message) = row.get("message") else {
+                return vec![];
+            };
+            let mut out = vec![Event::Served(text(message, "model").into())];
+            for part in message
+                .get("content")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                match text(part, "type") {
+                    "text" => out.push(Event::Text(text(part, "text").into())),
+                    "tool_use" => out.push(Event::Tool {
+                        name: text(part, "name").into(),
+                        detail: brief(part.get("input").unwrap_or(&Value::Null)),
+                        failed: false,
+                    }),
+                    _ => {}
+                }
+            }
+            out
+        }
+        // Claude 2.1.352 says so once it has taken the message in for a turn,
+        // also while that turn is still waiting for its API.
+        "command_lifecycle" if text(row, "state") == "queued" => {
+            vec![Event::Received(text(row, "command_uuid").into())]
+        }
+        "rate_limit_event" => {
+            let info = row.get("rate_limit_info").cloned().unwrap_or_default();
+            let paid = info.get("isUsingOverage") == Some(&Value::Bool(true));
+            let refused = text(&info, "status") == "rejected";
+            let resets = info.get("resetsAt").and_then(Value::as_i64);
+            let mut out: Vec<_> = paid.then_some(Event::Overage).into_iter().collect();
+            out.extend(resets.filter(|_| refused).map(Event::Resets));
+            out
+        }
+        // Only while the CLI itself waits for the limit to reset.
+        "system" if text(row, "subtype") == "api_retry" => row
+            .pointer("/usage_limit/resets_at")
+            .and_then(Value::as_i64)
+            .map(Event::Resets)
+            .into_iter()
+            .collect(),
+        "result" => {
+            let usage = row.get("usage").cloned().unwrap_or_default();
+            let cached = count(&usage, "cache_read_input_tokens");
+            let mut out = vec![Event::Usage(Usage {
+                input_tokens: count(&usage, "input_tokens")
+                    .saturating_add(count(&usage, "cache_creation_input_tokens"))
+                    .saturating_add(cached),
+                output_tokens: count(&usage, "output_tokens"),
+                cached_tokens: cached,
+                ..Usage::default()
+            })];
+            let failed = row.get("is_error") == Some(&Value::Bool(true));
+            out.push(if text(row, "subtype") == "success" && !failed {
+                Event::Done(Some(text(row, "result").into()))
+            } else {
+                let errors: Vec<_> = row
+                    .get("errors")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let message = match (text(row, "result"), errors.is_empty()) {
+                    ("", true) => text(row, "subtype").to_string(),
+                    ("", false) => errors.join("; "),
+                    (result, _) => result.to_string(),
+                };
+                Event::Error(classify(&message, 1))
+            });
+            out
+        }
+        _ => vec![],
+    }
+}
+
+fn model(row: &Value, quota: Option<&quota::Quota>) -> ModelInfo {
+    let id = text(row, "value");
+    let efforts = row.get("supportedEffortLevels").and_then(Value::as_array);
+    // Some models have a limit of their own beside the plan's.
+    let mut groups = quota
+        .into_iter()
+        .flat_map(|q| &q.windows)
+        .filter_map(|w| w.group.as_deref());
+    let own = groups.find(|g| id.contains(g));
+    ModelInfo {
+        efforts: efforts
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(Into::into)
+            .collect(),
+        quota_group: Some(own.unwrap_or("plan").into()),
+        ..ModelInfo::named(id)
+    }
+}
+
+/// The catalog and the plan limits over the CLI's control stream. No prompt is
+/// sent, so no model is called.
+async fn control(p: &Probe<'_>) -> Result<[Value; 2]> {
+    let args = [
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--strict-mcp-config",
+        "--setting-sources",
+        "",
+        "--no-session-persistence",
+        "-p",
+    ];
+    let input = concat!(
+        r#"{"type":"control_request","request_id":"0","request":{"subtype":"initialize"}}"#,
+        "\n",
+        r#"{"type":"control_request","request_id":"1","request":{"subtype":"get_usage","skip_behaviors":true}}"#,
+        "\n",
+    );
+    p.ask(&args, input, |row| {
+        let reply = row.get("response")?;
+        let at = text(reply, "request_id").parse().ok()?;
+        Some((at, reply.get("response").cloned().unwrap_or_default()))
+    })
+    .await
+}
+
+pub async fn probe(p: &Probe<'_>, s: &mut Status) {
+    let (login, control) = tokio::join!(process::capture(p.spec(&["auth", "status"])), control(p));
+    match control {
+        Ok([hello, usage]) => {
+            s.quota = quota::claude_usage(&usage);
+            if usage.pointer("/rate_limits/extra_usage/spend_limit_reached")
+                == Some(&Value::Bool(true))
+            {
+                s.notes
+                    .push("extra usage spend limit reached: credits can't pay".into());
+            }
+            s.models_source = "claude initialize".into();
+            let rows = hello.get("models").and_then(Value::as_array);
+            s.models = rows
+                .into_iter()
+                .flatten()
+                .filter(|m| text(m, "value") != "default")
+                .map(|m| model(m, s.quota.as_ref()))
+                .collect();
+        }
+        Err(e) => s.unread(format!("usage: {e}")),
+    }
+    if s.models.is_empty() {
+        // These aliases always track the latest.
+        s.models_source = "cli aliases".into();
+        s.models = ["haiku", "sonnet", "opus", "fable"]
+            .map(|id| ModelInfo {
+                efforts: EFFORTS.iter().map(|e| e.to_string()).collect(),
+                ..ModelInfo::named(id)
+            })
+            .into();
+    }
+    // A logged-out CLI prints the same JSON with a non-zero exit.
+    let row = match login {
+        Ok((_, out, err)) => match serde_json::from_str::<Value>(&out) {
+            Ok(row) => row,
+            Err(_) => {
+                s.notes.push(format!("auth status: {}", classify(&err, 1)));
+                return;
+            }
+        },
+        Err(e) => {
+            s.notes.push(format!("auth status: {e}"));
+            return;
+        }
+    };
+    if row.get("loggedIn") != Some(&Value::Bool(true)) {
+        s.auth = Auth::Required;
+        return;
+    }
+    s.auth = Auth::Ok;
+    s.auth_method = Some(text(&row, "authMethod").into());
+    s.account = fingerprint(text(&row, "orgId"));
+    s.plan = row
+        .get("subscriptionType")
+        .and_then(Value::as_str)
+        .map(Into::into);
+    s.billing = match (text(&row, "authMethod"), text(&row, "apiProvider")) {
+        ("claude.ai", "firstParty") if s.plan.is_some() => Billing::Subscription,
+        ("api_key", _) => Billing::Metered,
+        (_, provider) if provider != "firstParty" => Billing::Metered,
+        (method, _) => {
+            let text = format!("a `{method}` login does not show which plan pays for it");
+            s.notes.push(text);
+            Billing::Unknown
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Recorded from Claude 2.1.352 for a message sent with that uuid.
+    #[test]
+    fn a_message_with_a_uuid_is_confirmed_when_read() {
+        let row = json!({"type": "command_lifecycle",
+            "command_uuid": "11111111-2222-3333-4444-555555555555", "state": "queued",
+            "uuid": "67b0607b-774c-43e7-8e41-c4f7e503d895", "session_id": "s"});
+        assert_eq!(
+            events(&row),
+            [Event::Received(
+                "11111111-2222-3333-4444-555555555555".into()
+            )]
+        );
+        let sent: Value = serde_json::from_slice(&message("x", Some("u"))).unwrap();
+        assert_eq!(sent["uuid"], "u");
+    }
+
+    /// The allowed event is recorded from Claude 2.1.352; a refusal differs in
+    /// its status. The retry row is as the CLI documents it.
+    #[test]
+    fn a_refusing_limit_says_when_it_resets() {
+        let limit = |status: &str| {
+            json!({"type": "rate_limit_event", "rate_limit_info": {"status": status,
+                "resetsAt": 1797724800, "rateLimitType": "seven_day", "isUsingOverage": false}})
+        };
+        assert_eq!(events(&limit("allowed")), []);
+        assert_eq!(events(&limit("rejected")), [Event::Resets(1797724800)]);
+        let retry = json!({"type": "system", "subtype": "api_retry", "attempt": 1,
+            "usage_limit": {"rate_limit_type": "five_hour", "resets_at": 1797724800}});
+        assert_eq!(events(&retry), [Event::Resets(1797724800)]);
+    }
+}

@@ -1,0 +1,717 @@
+# The other machine's side of one connection, run by its bash. `remote.rs` puts the
+# values in front: MARK DO ROOT PROJECT ID and, by what is asked, more. Whatever
+# comes before the first marked line is a login message of that machine.
+say() {
+	local IFS=' '
+	printf '\n%s %s\n' "$MARK" "$*"
+}
+no() {
+	local IFS=' '
+	say no "$*"
+	exit 0
+}
+place() { case $1 in "~" | "~/"*) printf '%s' "$HOME${1#\~}" ;; *) printf '%s' "$1" ;; esac }
+base=$(place "$ROOT")/.oms-v2
+home=$base/$PROJECT
+run=$home/runs/$ID
+me="${HOSTNAME:-$(hostname)} $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+
+# Made by whoever comes first, the one that starts the command or the one that
+# looks for it. So a start that is still on its way cannot happen after "never".
+claim() {
+	(umask 077 && mkdir -p "$home/runs" "$home/trees") || no "cannot write to $home"
+	(umask 077 && mkdir "$run") 2>/dev/null
+}
+
+# A copy may take another run when every run that used it has ended and its output
+# was read on the workstation (DONE), and no file differs from the commit or is new.
+# What Git ignores, such as build caches, stays for the next run, as in any checkout.
+free() {
+	local words
+	[ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] && ! busy "$1" &&
+		words=$(changes "$1" 2>&1) && [ -z "$words" ]
+}
+# What differs from the commit, also where the user's settings would hide new files.
+# A minute at most.
+changes() {
+	GIT_OPTIONAL_LOCKS=0 timeout 60 git -c core.fsmonitor=false -c status.showUntrackedFiles=normal \
+		-C "$1" status --porcelain --untracked-files=normal "${@:2}"
+}
+# The runs that name this copy or a directory in it, of every project: a run with
+# --in may name one too. One that cannot be read counts as one of them.
+users() {
+	local phys one line
+	phys=$(cd "$1" 2>/dev/null && pwd -P) || phys=$1
+	for one in "$base"/*/runs/*/tree; do
+		[ -e "$one" ] || continue
+		line=
+		{ IFS= read -r line || [ -n "$line" ]; } 2>/dev/null <"$one" || line=$1
+		case $line in "$1" | "$1"/* | "$phys" | "$phys"/*) printf '%s\n' "$one" ;; esac
+	done
+}
+busy() {
+	local one
+	while IFS= read -r one; do
+		one=${one%/tree}
+		case " $DONE " in *" ${one##*/} "*) ;; *) return 0 ;; esac
+		[ ! -s "$one/slurm" ] || started
+		[ ! -s "$one/slurm" ] || slurmed
+		reran "$one"
+		[ $? = 1 ] || return 0
+		[ ! -e "$one/exit" ] || continue
+		# What Slurm did not take never ran.
+		[ -s "$one/slurm" ] || [ ! -s "$one/refused" ] || continue
+		# A job ends with no exit code there: it has ended when Slurm no longer has it.
+		[ -s "$one/slurm" ] && slurmed && [ "$(how "$one")" = job ] || return 0
+	done < <(users "$1")
+	return 1
+}
+# The user's jobs that Slurm has, as `ID STATE SUBMIT` lines, asked once per
+# connection: also those that ended a few minutes ago (MinJobAge), with the time of
+# their latest submit, which the accounting may name only later. Not read, every job
+# counts as one that may still run.
+slurmed() {
+	[ -z "$jobs_asked" ] || return 0
+	jobs_asked=1
+	jobs_now=$(quiet squeue --me -h -t all -o '%i %T %V') && jobs_known=1
+	return 0
+}
+# A full disk is said before a copy is begun, not in the middle of one.
+room() {
+	local need free
+	need=$(git -C "$1" ls-tree -r -l --full-tree "$COMMIT" 2>/dev/null | awk '$4 ~ /^[0-9]+$/ { n += $4 } END { print int(n / 1024) + 1 }')
+	free=$(df -Pk "$home/trees" 2>/dev/null | awk 'NR == 2 { print $4 }')
+	[[ ! $free =~ ^[0-9]+$ ]] || [ "${need:-0}" -le "$free" ] ||
+		no "the disk there is full: $home/trees has $((free >> 10)) MB free, and this commit needs $(((need >> 10) + 1)) MB; \`oms-v2 cleanup\` shows what may go"
+}
+# What a failed copy left: its directory was not there before. Only under the lock
+# is it surely not another start's copy.
+unmade() {
+	command -v flock >/dev/null && flock -n 9 2>/dev/null || return 0
+	[ ! -e "$tree" ] || rm -rf -- "$tree"
+	git -C "$1" worktree prune 2>/dev/null
+}
+# A start that fails after its run named its copy does not keep that copy for ever.
+unused() {
+	rm -f "$run/tree"
+	no "$@"
+}
+
+prepare() {
+	if [ -n "$IN" ]; then
+		tree=$(place "$IN")
+		cd "$tree" 2>/dev/null || no "there is no directory $tree"
+		# As it really is: a link to a copy of OMS names that copy.
+		tree=$(pwd -P) changed=0
+		rev=$(git rev-parse HEAD 2>/dev/null) || rev=-
+		[ "$rev" = - ] || changed=$(GIT_OPTIONAL_LOCKS=0 git status --porcelain 2>/dev/null | wc -l)
+		return
+	fi
+	command -v git >/dev/null || no "git is not installed there"
+	repo=$home/repo.git
+	(umask 077 && mkdir -p "$home/trees") && exec 9>"$home/lock" || no "cannot write to $home"
+	# Two starts at once would make the same repository and the same directory. Some
+	# file systems have no locks (Lustre by default); only 1 says that another has it.
+	if command -v flock >/dev/null; then
+		flock -w 5 9 2>/dev/null
+		[ $? != 1 ] || {
+			say note "waits for another start that prepares its copy"
+			flock -w 900 9
+			[ $? != 1 ] || no "another start is still preparing its copy"
+		}
+	fi
+	if ! git -C "$repo" cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
+		words=$(git init -q --bare "$repo" 2>&1 && git -C "$repo" config receive.shallowUpdate true 2>&1) ||
+			no "cannot make $repo: $words"
+		say need "$repo"
+		exit 0
+	fi
+	at=1
+	tree=$home/trees/${COMMIT:0:12}
+	while [ -e "$tree" ] && ! free "$tree"; do
+		at=$((at + 1))
+		tree=$home/trees/${COMMIT:0:12}-$at
+	done
+	[ -e "$tree" ] || room "$repo"
+	# -f: whoever deleted a copy by hand did not tell Git.
+	[ -e "$tree" ] || words=$(GIT_LFS_SKIP_SMUDGE=1 git -C "$repo" worktree add -f -q --detach "$tree" "$COMMIT" 2>&1) ||
+		{
+			unmade "$repo"
+			no "cannot make a working copy in $home/trees: $(printf '%s' "$words" | tail -n 3 | tr '\n' ' ')"
+		}
+	rev=$COMMIT changed=0
+}
+
+# Into the directory where it runs, with all that is known about it written down.
+enter() {
+	prepare
+	claim || no "this run was given up before it started"
+	# The job says first that it was reached: login files can end the shell before it.
+	printf '%s\n' "$me" >"$run/host" &&
+		printf '%s' "$tree" >"$run/tree" &&
+		printf '%s' "$rev $changed" >"$run/code" &&
+		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || unused "cannot write to $run"
+	# Until here no cleanup can take the copy: its run says now that it uses it.
+	exec 9>&-
+	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || unused "cannot enter $tree/$SUB"
+	export OMS_RUN=$ID
+	[ -z "$DATA" ] || export OMS_DATA=$(place "$DATA")
+	[ -z "$SCRATCH" ] || export OMS_SCRATCH=$(place "$SCRATCH")
+}
+
+unreached="the login files of this machine ended the shell before the command; \$OMS_RUN is set when OMS asks, so they can let it pass"
+
+start() {
+	command -v setsid >/dev/null && [ -r "/proc/$$/stat" ] || no "only Linux with setsid can run commands"
+	enter
+	# Its own session, so it outlives this connection. It begins only if it can be found again.
+	setsid bash -c 'why=$1
+		read -r line <"/proc/$$/stat"
+		set -- ${line##*) }
+		echo "$$ ${20}" >"$0/pid" && [ -s "$0/pid" ] || exit
+		bash -l "$0/job" >"$0/out" 2>&1
+		code=$?
+		[ -e "$0/began" ] || { echo "oms-v2: $why" >>"$0/out"; code=126; }
+		echo "$code" >"$0/exit.new"
+		mv "$0/exit.new" "$0/exit"' "$run" "$unreached" </dev/null >/dev/null 2>&1 &
+}
+
+# The session of the command, which has the number of its first process, and when
+# that one started: numbers are used again. Nothing else may ever get a signal.
+group() {
+	group='' since=''
+	read -r group since 2>/dev/null <"$run/pid"
+	[[ $group =~ ^[0-9]+$ && $since =~ ^[0-9]+$ ]] && [ "$group" -gt 1 ]
+}
+# Every process of it, also those that made a group of their own, as `timeout` does.
+members() {
+	local stat line
+	for stat in /proc/[0-9]*/stat; do
+		{ read -r line <"$stat"; } 2>/dev/null || continue
+		set -- ${line##*) }
+		[ "$4" = "$group" ] && [ "$1" != Z ] && stat=${stat#/proc/} && echo "${stat%/stat}"
+	done
+}
+alive() {
+	local line
+	if { read -r line <"/proc/$group/stat"; } 2>/dev/null; then
+		set -- ${line##*) }
+		[ "${20}" = "$since" ] || return 1
+		[ "$1" = Z ] || return 0
+	fi
+	[ -n "$(members)" ]
+}
+end() { kill "-$1" $(members) 2>/dev/null; }
+
+# Nothing of it is alive and it left no exit code. On another login node of the
+# same cluster nobody can tell.
+elsewhere() { [ "$(cat "$run/host" 2>/dev/null)" != "$me" ]; }
+# The same machine, started anew.
+anew() { elsewhere && [ "$(cut -d' ' -f1 "$run/host" 2>/dev/null)" = "${me%% *}" ]; }
+lost() {
+	if elsewhere; then
+		anew || return 1
+	elif ! group; then
+		[ $((SECONDS - began)) -gt 20 ] || return 1
+	elif alive; then
+		return 1
+	fi
+	# Whoever ended it may not have come to say so.
+	[ ! -e "$run/stopped" ] || echo 143 >"$run/exit"
+	[ ! -e "$run/exit" ]
+}
+report() { say at "$(cat "$run/code")" "$(cut -d' ' -f1 "$run/host")" "$tree"; }
+
+follow() {
+	began=$SECONDS
+	at=$FROM
+	turn=0
+	while :; do
+		ended=
+		[ ! -e "$run/exit" ] || ended=1
+		size=0
+		[ ! -e "$run/out" ] || size=$(wc -c <"$run/out")
+		if [ "$size" -gt "$at" ]; then
+			tail -c "+$((at + 1))" "$run/out" | head -c "$((size - at))"
+			at=$size
+		elif [ -n "$ended" ]; then
+			say end "$(cat "$run/exit")"
+			return
+		elif lost; then
+			say lost
+			return
+		else
+			# A word now and then: without a listener it ends this script.
+			[ $((turn = (turn + 1) % 60)) != 0 ] || say still
+			sleep 0.5
+		fi
+	done
+}
+
+# What is begun is finished also when nobody listens any more. Children get the
+# signals as usual.
+finish() { trap : PIPE HUP; }
+
+refuse() {
+	printf '%s' "$*" >"$run/refused"
+	say refused "$*"
+}
+
+# One answer of Slurm: rows of fields that end with the byte 0x1f, or the words of
+# a program that failed. It is found as `sbatch` is, by the login files and `setup`.
+# What those print, and their settings that filter or reformat, stay out.
+quiet() {
+	local all code
+	# Every user can read a command line there, and only its owner the environment.
+	all=$(OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
+		unset SETUP SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
+		export SLURM_TIME_FORMAT=%s
+		printf "\036"
+		exec "$@"' oms "$@" 2>&1)
+	code=$?
+	case $all in
+	*$'\036'*) printf '%s' "${all#*$'\036'}" ;;
+	*)
+		printf '%s' "$unreached${all:+ ($all)}"
+		code=1
+		;;
+	esac
+	return $code
+}
+fields() {
+	local all='' name
+	for name; do all+=$name:0$'\x1f',; done
+	printf '%s' "${all%,}"
+}
+queue() {
+	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
+		Partition NumNodes MaxNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
+		TimeLimit SubmitTime exit_code Account Reason WorkDir StdOut Name)")
+	code=$?
+	say queue
+	printf '%s\n' "$rows"
+	[ $code = 0 ] || return $code
+	# What the queue has forgotten is asked of the accounting, once and by name.
+	gone=
+	for id in $JOBS; do
+		case $'\n'$rows in *$'\n'"$id"$'\x1f'*) ;; *) gone=$gone,$id ;; esac
+	done
+	[ -n "$gone" ] || return 0
+	if rows=$(quiet sacct -X -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
+		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,ExitCode,WorkDir,JobName); then
+		say history
+	else
+		# Out of reach, it cannot say that a job is forgotten. Switched off, it never will.
+		case $rows in *"storage is disabled"*) return 0 ;; esac
+		say blind
+	fi
+	printf '%s\n' "$rows"
+	return 0
+}
+
+found() {
+	claim && : >"$run/never"
+	[ ! -e "$run/never" ] || {
+		say never
+		exit 0
+	}
+	tree=$(cat "$run/tree" 2>/dev/null) || no "it is only just starting"
+}
+
+# How a run that used a copy stands: its exit code, or job (Slurm has it no more),
+# refused, run, gone, elsewhere (on another computer of this cluster), or - while it
+# starts. Of a job, `slurmed` must have asked Slurm before.
+how() {
+	local run=$1
+	if [ -e "$run/exit" ]; then
+		cat "$run/exit"
+	elif [ -s "$run/slurm" ]; then
+		# Slurm may have it again, requeued: then it is slurm-STATE. Unknown: job?.
+		local id state
+		id=$(cat "$run/slurm")
+		# One that ended is listed for a while too: it counts as gone.
+		state=$(printf '%s\n' "$jobs_now" | awk -v id="$id" \
+			'$2 ~ /^(BOOT_FAIL|CANCELLED|COMPLETED|DEADLINE|FAILED|NODE_FAIL|OUT_OF_MEMORY|PREEMPTED|REVOKED|TIMEOUT)$/ { next }
+			$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { print $2; exit }')
+		if [ -z "$jobs_known" ]; then
+			echo 'job?'
+		elif [ -n "$state" ]; then
+			echo "slurm-$state"
+		else
+			echo job
+		fi
+	elif [ -s "$run/refused" ]; then
+		echo refused
+	elif [ ! -e "$run/pid" ]; then
+		echo -
+	elif elsewhere && ! anew; then
+		echo elsewhere
+	elif group && alive; then
+		echo run
+	else
+		echo gone
+	fi
+}
+# Why a run there keeps its copy, if it does: given how it stands and its id.
+held() {
+	case $1 in [0-9]* | job | refused | gone) ;; *)
+		echo "a run there has not ended"
+		return
+		;;
+	esac
+	case " $DONE " in *" $2 "*) ;; *)
+		echo "a run there was not read on the workstation"
+		return
+		;;
+	esac
+	[ -z "$3" ] || {
+		reran "$3"
+		case $? in
+		0) echo "Slurm started a job there again after it was read on the workstation" ;;
+		2) echo "nobody could ask the accounting whether Slurm started a job there again" ;;
+		3) echo "a run there was read before OMS kept when Slurm was asked; read it again, or if its record is gone, \`oms-v2 attach $2 --forget\` lets its copy go" ;;
+		esac
+	}
+}
+# When Slurm last started each job that ended and was read on the workstation, asked
+# of the accounting once. Without one, nothing ever tells.
+started() {
+	[ -z "$starts_asked" ] || return 0
+	starts_asked=1
+	local one ids=
+	for one in $READ; do
+		one=$(cat "$base"/*/runs/"${one%%@*}"/slurm 2>/dev/null | head -n 1)
+		[[ $one =~ ^[0-9]+$ ]] && ids=$ids,$one
+	done
+	[ -n "$ids" ] || return 0
+	if starts_now=$(quiet sacct -X -n -P -j "${ids#,}" -o JobID,Start,Submit,State); then
+		starts_known=1
+	else
+		case $starts_now in *"storage is disabled"*) starts_known=off ;; esac
+	fi
+}
+# Whether Slurm started the job of run $1 again after it was read on the workstation,
+# as when it was requeued: then what it did since was not read. 1 for no, 2 when the
+# accounting cannot say, 3 when nobody knows when what was read was asked of Slurm.
+# READ names, for each run read there, when Slurm had last submitted its job then (a
+# requeue submits it anew) and when Slurm was asked for what was read, both by this
+# cluster's clocks, or `-`; `vouched` when the user let a read go whose time nobody
+# kept. A start since then is news. The login node that is asked and the controller
+# that stamps starts keep their own clocks: ten seconds to spare cover one that runs
+# that far ahead. The controller names a new submit first, also of a rerun that ended
+# a moment ago; until the accounting has the rerun, its latest row is the one that was
+# requeued. Of a job, `slurmed` must have asked Slurm before.
+reran() {
+	local id=${1##*/} stamp job seen asked
+	[ -s "$1/slurm" ] || return 1
+	stamp=" $READ "
+	case $stamp in *" $id@"*) ;; *) return 1 ;; esac
+	stamp=${stamp#*" $id@"}
+	stamp=${stamp%% *}
+	seen=${stamp%%@*} asked=${stamp#*@}
+	job=$(cat "$1/slurm")
+	[[ $seen =~ ^[0-9]+$ ]] && [ -n "$jobs_known" ] && [[ $job =~ ^[0-9]+$ ]] &&
+		printf '%s\n' "$jobs_now" | awk -v id="$job" -v seen="$seen" '($1 == id || index($1, id "_") == 1 || index($1, id "+") == 1) &&
+			$3 ~ /^[0-9]+$/ && $3 + 0 > seen + 0 { found = 1 } END { exit !found }' && return 0
+	[ "$starts_known" != off ] || return 1
+	[ -n "$starts_known" ] && [[ $job =~ ^[0-9]+$ ]] || return 2
+	# Requeued, and the accounting does not have the rerun yet.
+	printf '%s\n' "$starts_now" | awk -F '|' -v id="$job" '$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 {
+		if (!($1 in at) || $3 + 0 >= at[$1]) { at[$1] = $3 + 0; state[$1] = $4 }
+	} END { for (one in state) if (state[one] ~ /^REQUEUE/) found = 1; exit !found }' && return 0
+	# The latest start and submit time of any part of it.
+	set -- $(printf '%s\n' "$starts_now" | awk -F '|' -v id="$job" '$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 {
+		if ($2 ~ /^[0-9]+$/ && $2 + 0 > m) m = $2 + 0
+		if ($3 ~ /^[0-9]+$/ && $3 + 0 > s) s = $3 + 0
+	} END { print m + 0, s + 0 }')
+	[[ $seen =~ ^[0-9]+$ ]] && [ "$2" != 0 ] && [ "$2" != "$seen" ] && return 0
+	[ "$asked" != vouched ] || return 1
+	[[ $asked =~ ^[0-9]+$ ]] || return 3
+	[ "$1" != 0 ] && [ "$1" -ge $((asked - 10)) ]
+}
+# One copy of a project: what it is and who used it. Unless something speaks against
+# it, OMS made it, no file differs from its commit or is new, and every run that used
+# it has ended and was read on the workstation, it is named for removal.
+copy() {
+	local t=$1 name=${1##*/} own=0 head=- changed=? ignored=? size=- made=0 one state why= words phys
+	phys=$(cd "$t" 2>/dev/null && pwd -P) || phys=$t
+	if [ -d "$t" ] && [ ! -L "$t" ] && [[ $name =~ ^[0-9a-f]{12}(-[0-9]+)?$ ]] &&
+		printf '%s\n' "$listed" | grep -qFx -e "$t" -e "$phys"; then
+		own=1
+		head=$(git -C "$t" rev-parse HEAD 2>/dev/null) || head=-
+		made=$(stat -c %Y "$t/.git" 2>/dev/null) || made=0
+		# Ignored files too: results and checkpoints often are.
+		words=$(changes "$t" --ignored 2>/dev/null) && {
+			changed=$(printf '%s' "$words" | grep -vc '^!! ')
+			ignored=$(printf '%s' "$words" | grep -c '^!! ')
+		}
+		[ -z "$SIZE" ] || {
+			size=$(timeout 60 du -sk -- "$t" 2>/dev/null | cut -f1)
+			size=${size:-?}
+		}
+	fi
+	say copy "$place" "$name" "$own" "$head" "$made" "$changed" "$ignored" "$size" "$t"
+	[ $own = 1 ] || return 0
+	while IFS= read -r one; do
+		one=${one%/tree}
+		[ ! -s "$one/slurm" ] || slurmed
+		state=$(how "$one")
+		[ ! -s "$one/slurm" ] || started
+		say used "$place" "$name" "${one##*/}" "$state" "$(stat -c %Y "$one/tree" 2>/dev/null || echo 0)" "$(
+			reran "$one"
+			case $? in 0) echo again ;; 2) echo unknown ;; 3) echo unsure ;; esac
+		)"
+		why=${why:-$(held "$state" "${one##*/}" "$one")}
+	done < <(users "$t")
+	[ "${head:0:12}" = "${name:0:12}" ] || why="its checkout is at another commit"
+	[ "$changed" = 0 ] && [ "$ignored" = 0 ] || why="files there differ from its commit or are new"
+	if [ -n "$why" ]; then
+		[ -z "$REMOVE" ] || say kept "$place" "$name" "$why"
+	else
+		going+=("$t")
+	fi
+}
+# A copy named for removal, again and only by what is quick to learn, under the
+# lock of the starts: none of them can take it meanwhile.
+remove() {
+	local t=$1 name=${1##*/} one why= words
+	[ "$(git -C "$t" rev-parse HEAD 2>/dev/null | cut -c 1-12)" = "${name:0:12}" ] || why="its checkout is at another commit"
+	while IFS= read -r one; do
+		one=${one%/tree}
+		[ ! -s "$one/slurm" ] || slurmed
+		[ ! -s "$one/slurm" ] || started
+		why=${why:-$(held "$(how "$one")" "${one##*/}" "$one")}
+	done < <(users "$t")
+	if [ -z "$why" ]; then
+		words=$(changes "$t" --ignored 2>&1) && [ -z "$words" ] ||
+			why="files there differ from its commit or are new"
+	fi
+	if [ -z "$why" ] && words=$(git -C "$home/repo.git" worktree remove "$t" 2>&1); then
+		say removed "$place" "$name"
+	else
+		say kept "$place" "$name" "${why:-git: $(printf '%s' "$words" | tail -n 1)}"
+	fi
+}
+
+# The login is over and this runs; what follows may take long.
+say hello
+case $DO in
+submit)
+	enter
+	finish
+	report
+	echo $$ >"$run/trying" && [ -s "$run/trying" ] || no "cannot write to $run"
+	answer=$(timeout 60 bash -l "$run/job" 2>"$run/out")
+	code=$?
+	# Before that byte come the login files and `setup`, which may print numbers too.
+	case $code$answer in
+	0*$'\036'* | 124*$'\036'*) id=${answer##*$'\036'} ;;
+	*) id= ;;
+	esac
+	answer=${answer//$'\036'/}
+	id=$(printf '%s\n' "$id" | sed -n '/^[0-9][0-9]*\(;.*\)\{0,1\}$/p' | tail -n 1)
+	words=$(printf '%s\n' "$answer" | cat - "$run/out" | tail -n 5 | tr '\n' ' ')
+	[ -e "$run/began" ] || {
+		refuse "$unreached"
+		exit 0
+	}
+	# In a federation every answer names the cluster, also this one.
+	case $id in *\;*)
+		own=$(quiet scontrol show config | sed -n 's/^ClusterName *= *//p')
+		[ "${id#*;}" != "$own" ] || id=${id%%;*}
+		;;
+	esac
+	case $id in
+	*\;*)
+		# Its number means nothing to the cluster that is asked about it from now on.
+		quiet scancel -M "${id#*;}" "${id%%;*}" >"$run/out" && words= || words="; scancel failed: $(cat "$run/out")"
+		refuse "job ${id%%;*} went to another cluster, ${id#*;}, and was cancelled there$words"
+		;;
+	'')
+		# The controller may have taken a job although its answer came too late.
+		case "$code $words" in
+		124\ * | *"timed out"*) say lost ;;
+		*) refuse "${words# }(exit code $code)" ;;
+		esac
+		;;
+	*)
+		printf '%s' "$id" >"$run/slurm"
+		say job "$id"
+		;;
+	esac
+	;;
+submitted)
+	found
+	report
+	if [ -s "$run/slurm" ]; then
+		say job "$(cat "$run/slurm")"
+	elif [ -s "$run/refused" ]; then
+		say refused "$(cat "$run/refused")"
+	elif ! anew && { elsewhere || [ ! -s "$run/trying" ] || kill -0 "$(cat "$run/trying")" 2>/dev/null; }; then
+		no "it is only just being submitted"
+	else
+		say lost
+	fi
+	;;
+control)
+	# Only a job that OMS submitted, by the number Slurm gave for it.
+	found
+	[ "$(cat "$run/slurm" 2>/dev/null)" = "$JOB" ] || no "that is not the job of this run"
+	words=$(quiet $HOW "$JOB")
+	code=$?
+	[ $code = 0 ] || no "$words"
+	say end 0
+	;;
+state)
+	say clock "$(date +%s)"
+	for one in $RUNS; do
+		run=$base/$one
+		if [ -e "$run/exit" ]; then
+			say run "${one##*/}" "$(cat "$run/exit")"
+		elif [ -e "$run/pid" ] && began=$SECONDS && lost; then
+			say run "${one##*/}" "$(cat "$run/exit" 2>/dev/null || echo lost)"
+		fi
+	done
+	[ -z "$SLURM" ] || queue
+	say end $?
+	;;
+mine)
+	# Every job of the user, also those OMS did not submit; only read. The accounting
+	# only for the last SINCE seconds.
+	queue
+	code=$?
+	if [ $code = 0 ]; then
+		if rows=$(quiet sacct -X -n -P --delimiter=$'\x1f' -u "$(id -un)" --starttime "now-$SINCE" --endtime now \
+			-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,ExitCode,WorkDir,JobName); then
+			say history
+			printf '%s\n' "$rows" | tail -n 3000
+		else
+			case $rows in *"storage is disabled"*) say unaccounted ;; *) say blind "$(printf '%s' "$rows" | tail -n 1)" ;; esac
+		fi
+		[ -z "$NODES" ] || say nodes
+		[ -z "$NODES" ] || quiet sinfo --noheader -N -O "$(fields Partition StateLong Gres GresUsed Time)"
+	fi
+	say end $code
+	;;
+tail)
+	found
+	[ -e "$FILE" ] || no "there is no $FILE"
+	say file
+	tail -c "$MOST" -- "$FILE" 2>&1
+	say end $?
+	;;
+run)
+	start
+	report
+	follow
+	;;
+follow)
+	found
+	report
+	follow
+	;;
+stop)
+	found
+	[ ! -e "$run/exit" ] || {
+		say end "$(cat "$run/exit")"
+		exit 0
+	}
+	began=$SECONDS
+	if lost; then
+		say lost
+		exit 0
+	fi
+	! elsewhere || no "it runs on $(cut -d' ' -f1 "$run/host"), and this is ${me%% *}"
+	group || no "it is only just starting"
+	: >"$run/stopped"
+	end TERM
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		alive || break
+		sleep 0.5
+	done
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		alive || break
+		end KILL
+		sleep 0.1
+	done
+	! alive || no "some of it cannot be ended: $(members | tr '\n' ' ')"
+	[ -e "$run/exit" ] || echo 143 >"$run/exit"
+	say end "$(cat "$run/exit")"
+	;;
+get)
+	found
+	cd "$tree" || no "$tree is gone"
+	# Patterns, with no splitting at spaces.
+	IFS=
+	shopt -s nullglob globstar
+	kept=()
+	for pattern in "${PATHS[@]}"; do
+		files=("$pattern")
+		[ -e "$pattern" ] || files=($pattern)
+		[ -e "${files[0]}" ] || no "nothing there matches $pattern"
+		kept+=("${files[@]}")
+	done
+	unset IFS
+	size=$(du -cbL -- "${kept[@]}" 2>/dev/null | tail -n 1 | cut -f1)
+	[ "${size:-0}" -le "$MOST" ] || no "that is $((size >> 20)) MB, and $((MOST >> 20)) MB is the most"
+	say files
+	tar -chf - -- "${kept[@]}"
+	say end $?
+	;;
+storage)
+	command -v git >/dev/null || no "git is not installed there"
+	# A removal that has begun ends as it should, also when nobody listens any more.
+	[ -z "$REMOVE" ] || finish
+	for home in "$base"/*/; do
+		home=${home%/} going=()
+		place=${home##*/}
+		[ -d "$home/trees" ] || continue
+		[ -z "$WANT" ] || case $place in "$WANT"-????????) ;; *) continue ;; esac
+		listed=$(git -C "$home/repo.git" worktree list --porcelain 2>/dev/null | sed -n 's/^worktree //p')
+		for t in "$home"/trees/*; do
+			[ ! -e "$t" ] && [ ! -L "$t" ] || copy "$t"
+		done
+		[ -n "$REMOVE" ] && [ ${#going[@]} != 0 ] || continue
+		# The lock of the starts, only for the removal itself.
+		nolock=
+		if ! command -v flock >/dev/null || ! exec 8>"$home/lock"; then
+			nolock="no lock can be taken there, so nothing is removed"
+		else
+			flock -n 8 2>/dev/null
+			case $? in
+			0) ;;
+			1)
+				say note "waits for a start of $place"
+				flock -w 60 8 2>/dev/null || nolock="a start held its lock for a minute"
+				;;
+			*) nolock="this file system has no locks, so nothing is removed" ;;
+			esac
+		fi
+		for t in "${going[@]}"; do
+			if [ -n "$nolock" ]; then
+				say kept "$place" "${t##*/}" "$nolock"
+			else
+				remove "$t"
+			fi
+		done
+		exec 8>&-
+	done
+	say end 0
+	;;
+look)
+	mkdir -p "$base" 2>/dev/null && [ -w "$base" ] && room=$(df -Pk "$base" | awk 'NR == 2 { print $4 }')
+	tools=
+	for tool in git flock nvidia-smi; do
+		! command -v "$tool" >/dev/null || tools="$tools $tool"
+	done
+	[ -z "$SLURM" ] || tools=$tools$(quiet bash -c 'for tool in sbatch squeue sacct; do
+		! command -v "$tool" >/dev/null || printf " %s" "$tool"
+	done')
+	say here "${me%% *}" "${room:--}" "$tools"
+	if [ -n "$SLURM" ]; then
+		say nodes
+		quiet sinfo --noheader -N -O "$(fields Partition StateLong Gres GresUsed Time)"
+	fi
+	say end 0
+	;;
+esac

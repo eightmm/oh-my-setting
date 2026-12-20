@@ -1,0 +1,229 @@
+//! Makes worker text safe to store and show: no secrets, no terminal control.
+use regex::{Captures, Regex};
+use std::{
+    borrow::Cow,
+    sync::{LazyLock, OnceLock},
+};
+
+pub(crate) const MARK: &str = "[redacted]";
+
+static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        // Without an END line the key ends where its alphabet does.
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+        r"(?:[\s\\\w+/=,:-]*?-----END [A-Z ]*PRIVATE KEY-----|[\s\\\w+/=,:-]*)",
+        r"|\b(?:sk|rk|pk)[-_](?:live_|test_|ant-|proj-)?[A-Za-z0-9_-]{16,}",
+        r"|\bgh[pousr]_[A-Za-z0-9_]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}",
+        r"|\bglpat-[A-Za-z0-9_-]{20,}|\bnpm_[A-Za-z0-9]{36,}|\bhf_[A-Za-z0-9]{30,}",
+        r"|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bA[KS]IA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}",
+        r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+        r"|\bya29\.[A-Za-z0-9_-]{20,}",
+    ))
+    .expect("static pattern")
+});
+
+// Keeps the name so a reader still sees which setting was present. The value
+// must look like a literal, so code such as `token = next()` stays intact.
+static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r#"(?i)((?:api[-_]?key|secret(?:[-_]?access)?(?:[-_]?key)?|token|password|passwd)"#,
+        r#"["']?\s*[:=]\s*["']?)([A-Za-z0-9+/_.~-]{6,}=*)"#,
+        r#"|(authorization:\s*(?:bearer|basic)\s+)(\S+)|(://[^\s/:@]+:)([^\s/@]+)(?:@)"#,
+    ))
+    .expect("static pattern")
+});
+
+static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(\r\n)|\x1b\[[0-?]*[ -/]*[@-~]",
+        r"|\x1b[\]PX^_][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[ -/]*[0-~]",
+        r"|[\x00-\x08\x0b-\x1f\x7f-\u{9f}]",
+    ))
+    .expect("static pattern")
+});
+
+/// Keys given to workers, whatever they look like.
+static KEYS: OnceLock<Vec<String>> = OnceLock::new();
+
+/// Keeps these values out of everything that is redacted from now on. Very short
+/// ones are left alone; they would blank out ordinary text.
+pub fn hide(keys: impl Iterator<Item = String>) {
+    let _ = KEYS.set(keys.filter(|k| k.len() >= 8).collect());
+}
+
+pub fn redact(text: &str) -> Cow<'_, str> {
+    if CONTROL.is_match(text) {
+        let plain = CONTROL.replace_all(text, "$1");
+        return Cow::Owned(secrets(&plain).into_owned());
+    }
+    secrets(text)
+}
+
+fn secrets(text: &str) -> Cow<'_, str> {
+    let mut known = KEYS.get().into_iter().flatten();
+    if known.any(|key| text.contains(key)) {
+        let mut plain = text.to_string();
+        for key in KEYS.get().into_iter().flatten() {
+            plain = plain.replace(key, MARK);
+        }
+        return Cow::Owned(patterns(&plain).into_owned());
+    }
+    patterns(text)
+}
+
+fn patterns(text: &str) -> Cow<'_, str> {
+    let first = TOKENS.replace_all(text, MARK);
+    let second = ASSIGNED.replace_all(&first, |c: &Captures<'_>| {
+        if let Some(name) = c.get(1) {
+            // A value needs a digit; plain identifiers are not credentials, and
+            // short ones count only for passwords that are not a call.
+            let value = &c[2];
+            let after = &first[c.get(0).map_or(0, |m| m.end())..];
+            let password = name.as_str().to_ascii_lowercase().contains("passw");
+            if !value.bytes().any(|b| b.is_ascii_digit())
+                || (value.len() < 16 && (!password || after.starts_with('(')))
+            {
+                return c[0].to_string();
+            }
+            format!("{}{MARK}", name.as_str())
+        } else if let Some(head) = c.get(3) {
+            format!("{}{MARK}", head.as_str())
+        } else {
+            format!("{}{MARK}@", &c[5])
+        }
+    });
+    match second {
+        Cow::Borrowed(_) => first,
+        Cow::Owned(s) => Cow::Owned(s),
+    }
+}
+
+/// Others' text as a terminal and a model would see it: without controls, line and
+/// paragraph separators, direction marks and invisible characters, which could hide
+/// words or pass for a line of ours. Newlines stay only where `lines` allows them.
+pub fn visible(text: &str, lines: bool) -> String {
+    let unseen = |c: char| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{2028}' | '\u{2029}' | '\u{feff}'
+            )
+            || ('\u{200b}'..='\u{200f}').contains(&c)
+            || ('\u{202a}'..='\u{202e}').contains(&c)
+            || ('\u{2060}'..='\u{2069}').contains(&c)
+            || ('\u{e0000}'..='\u{e007f}').contains(&c)
+    };
+    let one = |c: char| match c {
+        '\n' if lines => Some('\n'),
+        '\n' | '\t' => Some(' '),
+        c if unseen(c) => None,
+        c => Some(c),
+    };
+    text.chars().filter_map(one).collect()
+}
+
+/// Remote commands and benchmark records share this display bound. Near
+/// the boundary the recorded command may be a prefix, not an identity.
+pub const COMMAND_BYTES: usize = 500;
+
+pub fn command(text: &str) -> String {
+    redact(head(text, COMMAND_BYTES)).into_owned()
+}
+
+/// Cuts on a character boundary.
+pub fn head(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+pub fn tail(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut start = text.len() - max;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    &text[start..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_credentials_and_keeps_ordinary_code() {
+        let key = format!("sk-{}", "a1".repeat(12));
+        assert_eq!(redact(&format!("use {key} now")), format!("use {MARK} now"));
+        let gh = format!("ghp_{}", "Z9".repeat(14));
+        assert!(!redact(&gh).contains("Z9Z9"));
+        let out = redact("API_KEY=\"abcd1234abcd1234abcd\" next").into_owned();
+        assert_eq!(out, format!("API_KEY=\"{MARK}\" next"));
+        let url = format!("postgres://me:{}@db/x", "hunter2");
+        assert_eq!(redact(&url), format!("postgres://me:{MARK}@db/x"));
+        for code in [
+            "let token = parser.next_significant_token();",
+            "password: PasswordFieldDefinition,",
+            "https://example.com:8080/path",
+            "token: u32, password = read_line2(), max_tokens: 1234567890123456",
+            "line one\r\n\tline two",
+        ] {
+            assert_eq!(redact(code), code);
+        }
+    }
+
+    #[test]
+    fn credentials_are_found_by_their_name() {
+        let long = "abcdEFGH1234".repeat(2);
+        for (text, want) in [
+            (
+                format!("GITHUB_TOKEN={long}"),
+                format!("GITHUB_TOKEN={MARK}"),
+            ),
+            (
+                format!("\"refresh_token\": \"1//0{long}\""),
+                format!("\"refresh_token\": \"{MARK}\""),
+            ),
+            ("password=hunter2 x".into(), format!("password={MARK} x")),
+            (
+                format!("AWS_SECRET_ACCESS_KEY={long}"),
+                format!("AWS_SECRET_ACCESS_KEY={MARK}"),
+            ),
+        ] {
+            assert_eq!(redact(&text), want);
+        }
+    }
+
+    #[test]
+    fn a_private_key_goes_and_the_text_around_it_stays() {
+        let begin = format!("-----BEGIN RSA {} KEY-----", "PRIVATE");
+        let end = begin.replace("BEGIN", "END");
+        let whole = format!("a\n{begin}\nMIIabc+/=\n{end}\nrest");
+        assert_eq!(redact(&whole), format!("a\n{MARK}\nrest"));
+        assert_eq!(redact(&format!("a\n{begin}\nMIIabc")), format!("a\n{MARK}"));
+        // A report that only mentions the header keeps its findings.
+        let prose = format!("the `{begin}` line matters.\n- [high] a.rs:1 bug");
+        assert_eq!(
+            redact(&prose),
+            format!("the `{MARK}` line matters.\n- [high] a.rs:1 bug")
+        );
+    }
+
+    #[test]
+    fn terminal_control_is_removed() {
+        let text = "a\u{1b}[2Jb\u{1b}]52;c;aGk=\u{7}c\u{1b}]0;t\u{1b}\\d\re\u{9b}f\u{1b}(Bg";
+        assert_eq!(redact(text), "abcdefg");
+    }
+
+    #[test]
+    fn cuts_never_split_a_character() {
+        assert_eq!(head("가나다", 4), "가");
+        assert_eq!(tail("가나다", 4), "다");
+    }
+}

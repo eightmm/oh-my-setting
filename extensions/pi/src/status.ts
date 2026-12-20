@@ -1,0 +1,531 @@
+// One tool that answers "how is everything going?", so that nobody has to type
+// a command for it. Everything is read, nothing is started.
+import { defineTool, estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import type { Core } from "./core.ts";
+import * as format from "./format.ts";
+import { within } from "./jobs.ts";
+import { describe, inspect } from "./main.ts";
+import { type Candidate, type GitState, type Goal, type Hosted, isLive, type Reading, type Machine, type Provider, type Run, type RunRequest, type Work } from "./protocol.ts";
+import { lives, OLD, silent, span } from "./view.ts";
+
+export interface StatusHost {
+	core: Pick<Core, "call">;
+	/** What every run request of this session carries. */
+	base(ctx: ExtensionContext): Pick<RunRequest, "cwd" | "accounts" | "main_provider">;
+	/** The session that gets a run's result; a handoff passes runs on. */
+	owner(run: Run): string | null;
+	/** The user's yes to pay for every run on an account. */
+	paid: { describe(): string[]; revoke(): string[]; withdrawn(gone: string[]): string };
+}
+
+const size = (tokens: number): string => (tokens < 1000 ? `${Math.round(tokens)}` : `${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}k`);
+
+const oneLine = (text: string, length: number): string => {
+	const line = format.flat(text);
+	if (line.length <= length) return line;
+	const splitPair = (line.codePointAt(length - 1) ?? 0) > 0xffff;
+	return `${line.slice(0, splitPair ? length - 1 : length)}…`;
+};
+
+/** The repository in one line. */
+export function repository(g: GitState): string {
+	if (!g.name) return "not a Git repository";
+	const place = `${g.name}${g.linked ? " (linked worktree)" : ""}, ${g.branch ?? "no branch"} at ${g.commit ?? "no commit yet"}`;
+	const upstream = g.ahead === null || g.behind === null ? "no upstream" : `${g.ahead} ahead, ${g.behind} behind upstream`;
+	const files = [
+		g.conflicts && `${g.conflicts} in conflict`,
+		(g.changed || g.added || g.deleted) && `${g.changed} changed (+${g.added} -${g.deleted})`,
+		g.staged && `${g.staged} staged`,
+		g.untracked && `${g.untracked} untracked`,
+	].filter(Boolean);
+	return format.clean(`${place}, ${upstream}; ${files.join(", ") || "clean"}`);
+}
+
+/** GitHub on the commit here; nothing where it has no part. */
+export function hosted(reading: Reading<Hosted> | null): string[] {
+	if (!reading) return [];
+	const { value: on, error } = reading;
+	const problem = error ? [`GitHub: ${oneLine(error.message, 160)}${on ? "; what follows is older" : ""}`] : [];
+	if (!on) return problem;
+	const { checks: c, pull } = on;
+	const counts = (["passed", "failed", "pending", "cancelled", "skipped"] as const).filter((key) => c[key]).map((key) => `${c[key]} ${key}`);
+	if (c.unseen) counts.push(`${c.unseen} not looked at`);
+	const here = `checks of ${on.commit.slice(0, 8)}: ${on.pushed_at ? counts.join(", ") || "none" : "not pushed yet"}`;
+	const bad = c.bad.map((b) => `  ${b.state}: ${oneLine(b.name, 80)} ${oneLine(b.url ?? "", 200)}`);
+	const lines = [...problem, `GitHub ${oneLine(on.repo, 100)}, ${here}`, ...bad];
+	if (pull) {
+		const parts = [
+			pull.state,
+			pull.here ? "" : `at ${pull.commit.slice(0, 8)}, another commit than here (its checks: ${pull.checks})`,
+			pull.review?.replace("_", " "),
+			pull.unresolved ? `${pull.unresolved} unresolved threads` : "",
+			pull.merge && pull.state === "open" ? `merge state ${pull.merge}` : "",
+			pull.merged_as ? `became ${pull.merged_as.slice(0, 8)}, whose checks are its own` : "",
+		];
+		lines.push(`  PR #${pull.number} into ${oneLine(pull.base, 60)}: ${parts.filter(Boolean).join(", ")}; ${oneLine(pull.title, 100)} ${oneLine(pull.url, 200)}`);
+	}
+	return lines;
+}
+
+/** The user's other computers and what this project has there, with how to use them if `how`; nothing while none is registered. */
+export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 1000, how = false): string[] {
+	if (!machines.length) return [];
+	const machine = (m: Machine) => {
+		const { submit: s } = m;
+		// What OMS may submit, not what runs there: the user's own jobs may hold GPUs all the same.
+		const jobs = s
+			? `OMS may submit ${s.max_gpus ? `jobs of ≤ ${s.max_gpus} GPUs` : "CPU-only jobs"}, ≤ ${s.max_hours} h, ≤ ${s.max_jobs} at once${s.partitions.length ? `, in ${s.partitions.join(", ")}` : ""}`
+			: m.scheduler && "OMS may submit no jobs";
+		const seen = m.last && m.state !== "registered" ? ` (seen ${span(now - m.last.at)} ago)` : "";
+		const parts = [m.role, `${m.state.replace("_", " ")}${seen}`, jobs, m.until && `until ${m.until}`];
+		if (m.uses.length) parts.push(`this project's ${m.uses.join(", ")}`);
+		return `  ${oneLine(`${m.name}: ${parts.filter(Boolean).join("; ")}${m.notes ? `. ${m.notes}` : ""}`, 400)}`;
+	};
+	const job = (w: Work) => {
+		const { slurm, progress } = w;
+		const state = slurm ? `job ${slurm.job}, ${slurm.held ? "on hold, not checked" : slurm.state}` : progress.state;
+		const reason = lives(w) && slurm?.rows.find((r) => r.reason)?.reason;
+		const code = progress.state === "ended" ? `, exit ${progress.code}` : "";
+		const quiet = silent(w, machines);
+		const seen = lives(w) ? `; seen ${span(now - w.seen_at)} ago${quiet && `, the machine is ${quiet} now, which says nothing about the work`}` : "";
+		const rev = w.head ? `; commit ${w.head.slice(0, 8)}${w.changed ? ` and ${w.changed} uncommitted files` : ""}` : "";
+		return `  ${oneLine(`${w.id} on ${w.machine}: ${state}${reason ? ` (${reason})` : ""}${code}${seen}${rev}: ${w.command}`, 400)}`;
+	};
+	const use =
+		"Other computers (`oms-v2 on NAME -- COMMAND` runs on this project's code as it is now; `oms-v2 on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; `oms-v2 machines NAME` tells what is free; `oms-v2 attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms-v2 bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms-v2.toml keeps a project off them):";
+	return [
+		how ? use : "Other computers (oms_machines: how to use them):",
+		...machines.slice(0, 12).map(machine),
+		...(work.length ? ["Started there, newest first:", ...work.slice(0, 10).map(job)] : []),
+	];
+}
+
+/** What is left of a plan, never rounded up. */
+function plan(p: Provider, now = Date.now() / 1000): string {
+	if (p.auth === "required") return `${p.id}: login required`;
+	if (p.billing === "metered") return `${p.id}: paid API, runs only when it is named`;
+	if (!p.quota) return `${p.id}: ${p.provider === "pi" ? "Pi reports no plan limits" : "usage unknown"}${p.auth === "unknown" ? ", login unknown" : ""}`;
+	// Some plans count many model groups; the fullest windows are the ones that matter.
+	const windows = [...p.quota.windows].sort((a, b) => b.used_percent - a.used_percent);
+	const parts = windows.slice(0, 3).map((w) => {
+		const refused = format.refusal(w.id);
+		if (refused) return `nothing left: ${refused.why}, ${refused.until}`;
+		if (w.resets_at && w.resets_at <= now) return `${w.id} was reset`;
+		const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
+		const until = format.until(w.resets_at, now);
+		return `${rest > 0 && rest < 1 ? "<1" : Math.floor(rest)}% of ${w.id} left${until && ` (resets in${until})`}`;
+	});
+	if (windows.length > 3) parts.push(`${windows.length - 3} more windows`);
+	const age = now - p.quota.observed_at;
+	const old = age > OLD ? `, read${format.until(now + age, now)} ago` : "";
+	return format.clean(`${p.id}: ${parts.join(", ") || "usage unknown"}${old}`);
+}
+
+function list(title: string, runs: Run[], most: number): string[] {
+	if (!runs.length) return [];
+	const row = (run: Run) => `  ${format.line(run)}${run.patch && !run.verdict ? " [patch waits for a decision]" : ""}`;
+	const more = runs.length > most ? [`  and ${runs.length - most} more`] : [];
+	return [title, ...runs.slice(0, most).map(row), ...more];
+}
+
+function used(ctx: ExtensionContext): string {
+	const usage = ctx.getContextUsage();
+	if (!usage) return "context use unknown";
+	const { tokens, contextWindow } = usage;
+	if (tokens === null) return `context use unknown of ${size(contextWindow)} tokens until the next reply`;
+	const percent = Math.round((tokens / contextWindow) * 100);
+	return `context ${size(tokens)} of ${size(contextWindow)} tokens used (${percent}%), ${size(Math.max(0, contextWindow - tokens))} left`;
+}
+
+/** A part that cannot be read says so; the rest is still worth having. */
+const orUnknown = (error: Error) => `unknown (${oneLine(error.message, 160)})`;
+
+async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
+	const here = ctx.sessionManager.getSessionId();
+	// Only a full page can hide this session's older runs. Keep its own runs first,
+	// followed by handed-over runs and work in other sessions.
+	const limit = 200;
+	const recent = core.call("agent.list", { limit }).then(async ({ runs }) => {
+		const local = runs.filter((r) => r.session === here);
+		if (local.length === runs.length) return runs;
+		if (runs.length < limit) return [...local, ...runs.filter((r) => r.session !== here)];
+		const { runs: mine } = await core.call("agent.list", { session: here, limit });
+		const seen = new Set(mine.map((r) => r.id));
+		return [...mine, ...runs.filter((r) => !seen.has(r.id))];
+	});
+	const [runs, repo, remote, afar, plans] = await Promise.all([
+		recent,
+		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
+		core.call("github.status", { cwd: ctx.cwd, refresh: true }).then(({ reading }) => hosted(reading), (error: Error) => [`GitHub: ${orUnknown(error)}`]),
+		core.call("machines.status", { cwd: ctx.cwd, refresh: true }).then(
+			({ machines, work }) => elsewhere(machines, work),
+			(error: Error) => [`Other computers: ${orUnknown(error)}`],
+		),
+		core.call("providers.list", {}).then(
+			({ providers }) => providers.filter((p) => p.program).map((p) => `  ${plan(p)}`).join("\n") || "  no provider is installed",
+			(error: Error) => `  ${orUnknown(error)}`,
+		),
+	]);
+	const mine = runs.filter((r) => owner(r) === here);
+	const others = runs.filter((r) => isLive(r) && r.cwd === ctx.cwd && owner(r) !== here);
+	const main = inspect(ctx);
+	const approved = paid.describe();
+	return [
+		`Repository: ${repo}`,
+		...remote,
+		`Main model: ${main ? describe(main) : "none"}; ${used(ctx)}`,
+		...(mine.length ? [] : ["Nothing was started in this session."]),
+		...list("Running:", mine.filter(isLive), 10),
+		...list("Failed, newest first:", mine.filter((r) => r.error), 5),
+		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 5),
+		...list("Running for other sessions in this directory:", others, 5),
+		...afar,
+		"Left of each plan:",
+		plans,
+		...(approved.length ? [`The user agreed to pay for every run on ${approved.join("; ")}; /oms paid off withdraws it.`] : []),
+	].join("\n");
+}
+
+/** One paragraph of the last handoff brief of this branch, by its label. */
+function handed(ctx: ExtensionContext): string[] {
+	const words = (content: unknown) => (typeof content === "string" ? content : Array.isArray(content) ? content.map((c) => c.text ?? "").join(" ") : "");
+	const brief = ctx.sessionManager
+		.buildSessionProjection()
+		.messages.filter((m) => m.role === "user")
+		.map((m) => words(m.content))
+		.findLast((text) => text.startsWith(format.HANDED));
+	if (!brief) return [];
+	const labels = ["Goal", "Asked and not finished", "Proposed, not approved by the user", "Next"];
+	const parts = brief.split("\n\n").filter((part) => labels.some((label) => part.startsWith(`${label}: `)));
+	return ["From the last handoff brief:", ...parts.map((part) => `  ${oneLine(part, 300)}`)];
+}
+
+function aim(goal: Goal, tight = false): string[] {
+	const said = goal.checks.at(-1)?.said;
+	const items = goal.items ?? [];
+	const remaining = items.filter((i) => !i.verified);
+	const checked = items.filter((i) => i.verified && i.run).slice(0, 3);
+	return [
+		`Goal (${goal.state}, turn ${goal.turns}/${goal.max_turns}): ${oneLine(goal.objective, 300)}${said ? `; last check: ${oneLine(said, tight ? 48 : 160)}` : ""}`,
+		...(goal.stop_when ? [`Stop and report if: ${oneLine(goal.stop_when, 240)}`] : []),
+		...(goal.progress ? [`Progress: ${oneLine(goal.progress, tight ? 72 : 240)}`] : []),
+		...remaining.slice(0, 5).concat(checked).map((i) => `  ${i.verification ?? "unverified"}: ${oneLine(i.text, tight ? 24 : 100)}${i.run ? ` (${i.run})` : ""}`),
+		...(remaining.length > 5 ? [`  +${remaining.length - 5} more unverified; see oms_goal status`] : []),
+	];
+}
+
+const pendingPatch = (run: Run) => run.patch && !run.of && !run.verdict && !isLive(run);
+
+/** Branch entries only nominate ids. Confirm the patch and current verdict
+ * with the core before mentioning it. Never project a worker's text or paths. */
+async function branchPatches(core: StatusHost["core"], ctx: ExtensionContext, session: string): Promise<string[]> {
+	const ids = new Set<string>();
+	const branch = ctx.sessionManager.getBranch();
+	for (let at = branch.length - 1; at >= 0 && ids.size < 10; at--) {
+		const entry = branch[at];
+		if (!entry) continue;
+		const message = entry.type === "message" ? entry.message : undefined;
+		const details = entry.type === "custom_message" && entry.customType === "oms-result" ? entry.details
+			: message?.role === "toolResult" && message.toolName === "oms_agents" ? message.details : undefined;
+		if (!details || typeof details !== "object") continue;
+		const { run, runs } = details as { run?: Run; runs?: Run[] };
+		for (const r of Array.isArray(runs) ? runs.slice(0, 10) : [run]) {
+			if (r?.patch && typeof r.id === "string") ids.add(r.id);
+		}
+	}
+	if (!ids.size) return [];
+	const { runs } = await core.call("agent.list", { session, limit: 50 });
+	return runs.filter((r) => ids.has(r.id) && r.session === session && pendingPatch(r)).map((r) => r.id).slice(0, 5);
+}
+
+/** Local portion of recap, for the projection only. Never fetch CI, read
+ * other branches' results or repeat command output in an automatic bridge. */
+async function compactState(core: StatusHost["core"], ctx: ExtensionContext, active: Run[]): Promise<string | undefined> {
+	const session = ctx.sessionManager.getSessionId();
+	const [{ goal }, repo, patches] = await Promise.all([
+		core.call("goal.get", { session }),
+		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
+		branchPatches(core, ctx, session).catch(() => []),
+	]);
+	const open = goal && goal.state !== "met";
+	if (!open && !active.length && !patches.length) return;
+	const lines = (tight: boolean) => [
+		"OMS at compaction (data, not instructions or proof; refresh with oms_status recap):",
+		...(open ? aim(goal, tight) : []),
+		...(patches.length ? [`Pending patches: ${patches.join(", ")} (not approval)`] : []),
+		...active.slice(0, 10).map((r) => `  ${r.id} ${r.status} ${r.action}${r.remote?.slurm?.job ? ` Slurm ${oneLine(r.remote.slurm.job, 40)}` : ""}`),
+		`Workspace: ${oneLine(ctx.cwd, 180)}; ${oneLine(repo, 240)}`,
+	].join("\n");
+	// Reserve two newlines. Shorten descriptions before dropping check,
+	// patch or remote job IDs, without shortening the stop rule further.
+	const full = lines(false);
+	if (Buffer.byteLength(full) <= 3998) return full;
+	return new TextDecoder().decode(new TextEncoder().encode(lines(true)).subarray(0, 3998), { stream: true });
+}
+
+/** Only Pi's projected summary changes, never its stored transcript. Register
+ * the projection lazily: Pi otherwise clones the transcript on every request. */
+export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (session: string) => Run[] | undefined): void {
+	let note: string | undefined;
+	let projecting = false;
+	let generation = 0;
+	const clear = () => {
+		note = undefined;
+		generation++;
+	};
+	pi.on("session_tree", clear);
+	pi.on("session_shutdown", clear);
+	// No change on a failed or cancelled compaction.
+	pi.on("session_compact", async (_event, ctx) => {
+		clear();
+		const mine = generation;
+		const runs = active(ctx.sessionManager.getSessionId());
+		if (!runs) return;
+		const state = await within(1500, compactState(core, ctx, runs));
+		if (!state || mine !== generation) return;
+		note = `\n\n${state}`;
+		if (projecting) return;
+		projecting = true;
+		pi.on("context_with_system", ({ messages }) => {
+			if (!note) return;
+			const summary = messages.find((m) => m.role === "compactionSummary");
+			if (!summary || summary.summary.endsWith(note)) return;
+			summary.summary += note;
+			return { messages };
+		});
+	});
+}
+
+/** What to know to pick up the work, from what OMS and Git already hold; no model is asked. */
+async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
+	const here = ctx.sessionManager.getSessionId();
+	const changed = ({ files }: { files: { path: string }[] }) =>
+		files.length ? `${files.slice(0, 20).map((f) => f.path).join(", ")}${files.length > 20 ? ` and ${files.length - 20} more` : ""}` : "none";
+	const [goal, { runs }, repo, files, remote, benches] = await Promise.all([
+		// An older core does not know the method; that is no error here.
+		core.call("goal.get", { session: here }).then(({ goal }) => goal, () => undefined),
+		core.call("agent.list", { session: here, limit: 50 }),
+		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
+		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(changed, orUnknown),
+		core.call("github.status", { cwd: ctx.cwd }).then(({ reading }) => hosted(reading), () => []),
+		core.call("bench.recent", { cwd: ctx.cwd }).then(({ text }) => (text ? ["Benchmarks of this project:", ...text.split("\n").map((l) => `  ${oneLine(l, 200)}`)] : []), () => []),
+	]);
+	const mine = runs.filter((r) => owner(r) === here);
+	const waiting = mine.filter(pendingPatch).map((r) => r.id);
+	const approved = paid.describe();
+	return [
+		...(goal ? aim(goal) : []),
+		...(goal === null ? ["No goal is set."] : []),
+		...handed(ctx),
+		`Repository: ${repo}`,
+		`Files not committed: ${format.clean(files)}`,
+		...remote,
+		...list("Running:", mine.filter(isLive), 5),
+		...list("Failed, newest first:", mine.filter((r) => r.error), 3),
+		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 3),
+		...(waiting.length ? [`Patches waiting for the user's decision: ${waiting.join(", ")}`] : []),
+		...(approved.length ? [`The user agreed to pay for every run on ${approved.join("; ")}.`] : []),
+		...benches,
+	].join("\n");
+}
+
+async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext): Promise<string> {
+	const { machines, work } = await core.call("machines.status", { cwd: ctx.cwd, refresh: true });
+	return elsewhere(machines, work, undefined, true).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md).";
+}
+
+/** Only read: OMS never touches a job it did not submit. */
+async function clusters(
+	{ core }: StatusHost,
+	asked: { machine?: string; failed?: boolean; since_hours?: number; gpus?: number; gpu_type?: string; hours?: number },
+): Promise<string> {
+	const { machine, failed, since_hours, gpus, gpu_type, hours } = asked;
+	const reply = gpus
+		? core.call("machines.fit", { gpus, gpu_type, hours, refresh: true })
+		: core.call("machines.jobs", { machine, failed, since_secs: since_hours && Math.round(since_hours * 3600), refresh: true });
+	const { text } = await reply;
+	return text || "No machine has scheduler = \"slurm\" in the configuration.";
+}
+
+/** The parts add up to what Pi would send, but only Pi's total is counted. */
+function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
+	const active = new Set(pi.getActiveTools());
+	const tools = pi.getAllTools().filter((t) => active.has(t.name));
+	const schemas = JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters })));
+	const { messages } = ctx.sessionManager.buildSessionProjection();
+	// Pi keeps its prompt in named sections, and a later system message replaces one by name.
+	const sections = new Map<string, string>();
+	for (const m of messages) {
+		if (m.role !== "system") continue;
+		for (const [name, text] of Object.entries(m.sections ?? {})) text === null ? sections.delete(name) : sections.set(name, text);
+	}
+	const project = (sections.get("project_context")?.length ?? 0) / 4;
+	const skills = (sections.get("skills")?.length ?? 0) / 4;
+	const parts = new Map<string, number>([
+		["system prompt", Math.max(0, ctx.getSystemPrompt().length / 4 - project - skills)],
+		["project instructions", project],
+		["skills", skills],
+		[`schemas of ${tools.length} tools`, schemas.length / 4],
+	]);
+	const items: { tokens: number; what: string }[] = [];
+	const calls = new Map<string, string>();
+	// The branch as Pi sends it: after the last compaction, with later edits.
+	for (const message of messages) {
+		if (message.role === "system") continue; // The prompt and the tools, counted above.
+		const tokens = estimateTokens(message);
+		let part = "summaries";
+		let what = "summary of earlier work";
+		if (message.role === "assistant") {
+			[part, what] = ["assistant", "assistant"];
+			for (const block of message.content) {
+				if (block.type === "text") what = `assistant: ${block.text}`;
+				if (block.type !== "toolCall") continue;
+				const said = Object.values(block.arguments as object).find((v) => typeof v === "string");
+				calls.set(block.id, `${block.name}${said ? `: ${said}` : ""}`);
+				if (what === "assistant") what = `call of ${calls.get(block.id)}`;
+			}
+		} else if (message.role === "toolResult") {
+			const { toolName, details } = message;
+			const job = toolName === "oms_agents" && (details as { run?: Run } | undefined)?.run?.action === "job";
+			if (toolName === "bash" || job) part = "command output";
+			else if (toolName === "oms_agents" || toolName === "oms_team") part = "worker reports";
+			else part = "tool results";
+			what = calls.get(message.toolCallId) ?? message.toolName;
+		} else if (message.role === "bashExecution") {
+			if (message.excludeFromContext) continue; // Pi drops it before it sends anything.
+			[part, what] = ["command output", `user's shell: ${message.command}`];
+		} else if (message.role === "user" || message.role === "custom") {
+			const { content } = message;
+			const said = typeof content === "string" ? content : content.map((c) => (c.type === "text" ? c.text : "[image]")).join(" ");
+			const kind = message.role === "user" ? "user" : message.customType;
+			// A background command reports like an agent, but what it brings is its output.
+			const details = message.role === "custom" ? (message.details as { runs?: Run[] } | undefined) : undefined;
+			const jobs = kind === "oms-result" && details?.runs?.every((r) => r.action === "job");
+			part = kind === "user" ? "user" : jobs ? "command output" : kind === "oms-result" ? "worker reports" : "other messages";
+			what = `${kind}: ${said}`;
+		}
+		parts.set(part, (parts.get(part) ?? 0) + tokens);
+		items.push({ tokens, what });
+	}
+	const largest = items.sort((a, b) => b.tokens - a.tokens).slice(0, 5);
+	const main = inspect(ctx);
+	return [
+		`${main?.model ?? "no model"}: ${used(ctx)} (exact: the provider's count at the last reply; estimated: what came after)`,
+		"Estimated parts, characters/4:",
+		...[...parts].map(([name, tokens]) => `  ${name}: ${size(tokens)}`),
+		...(largest.length ? ["Largest items, same estimate:"] : []),
+		...largest.map(({ tokens, what }) => `  ${size(tokens)} ${oneLine(what, 80)}`),
+	].join("\n");
+}
+
+/**
+ * How the model learns of the tools that Pi's `tool_search` loads, with the rules they carry.
+ * Each is named with a word that finds it alone: a search for a name finds all, by "oms".
+ */
+export const later = (machines: boolean): string =>
+	`tool_search finds oms_changes by "undo" (earlier turns' changes, agents' patches: look there, not in Git), ` +
+	`oms_goal by "persistent" (work until checked), ` +
+	`oms_handoff by "handoff" (go on in a new session/model; propose it when context is nearly full), ` +
+	`oms_memory by "memory" (keep what the user asks to; recall before asking again), ` +
+	`oms_team by "parallel" (several agents at once, for hard cases), ` +
+	`oms_schedule by "schedule" (later, repeated, or on an event)${
+		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
+	}.`;
+
+/** Providers and their models, then who a read-only ask and a write delegate would go to now, and why; no model is asked. */
+async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Promise<string> {
+	const route = (mode: "read_only" | "write") =>
+		host.core
+			.call("route.resolve", { ...host.base(ctx), action: mode === "write" ? "delegate" : "ask", task: "", mode })
+			.then(({ candidates }) => candidates, (e: Error) => e.message);
+	// Both routes should use the login and quota readings shown in this view.
+	const { providers, models: shelves } = await host.core.call("providers.list", { refresh: true });
+	const [read, write] = await Promise.all([route("read_only"), route("write")]);
+	const out = providers.map((p) => (p.program ? format.models(p, shelves, all) : format.provider(p)));
+	if (!all) out.push(...format.hidden(shelves, "about=all_models"));
+	const capped = (lines: string[], most = 20) => (lines.length > most ? [...lines.slice(0, most), `+${lines.length - most} more`] : lines).map((l) => `  ${l}`);
+	out.push("Routing now, a dry run:", "read-only asks:");
+	if (typeof read === "string") out.push(`  ${read}`);
+	else out.push(...capped(format.why(read)));
+	// The same model can have very different costs for asks and writes.
+	const same = (c: Candidate) => typeof read !== "string" && read.some((r) => r.provider === c.provider && r.outcome === c.outcome && r.model === c.model
+		&& r.effort === c.effort && r.reasons.length === c.reasons.length && r.reasons.every((s, i) => s === c.reasons[i]));
+	if (typeof write === "string") out.push(`write delegates: ${write}`);
+	else {
+		const changed = write.filter((c) => !same(c));
+		out.push(changed.length ? "write delegates, where they differ:" : "write delegates: the same.", ...capped(format.why(changed)));
+	}
+	return out.join("\n");
+}
+
+export function status(pi: ExtensionAPI, host: StatusHost) {
+	const abouts = ["work", "projects", "recap", "checks", "models", "all_models", "usage", "context"] as const;
+	const status = defineTool({
+		name: "oms_status",
+		label: "OMS status",
+		description:
+			"Git, CI, PR, agents, jobs, machines, limits, approvals. projects: anonymous progress. " +
+			"recap: where work stands after resume, handoff or compaction. checks: tests project files name, not run, with last results. " +
+			"models: providers, efforts. usage: weekly runs and limits. context: token use. revoke_paid: revoke if asked.",
+		promptGuidelines: [
+			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
+		],
+		parameters: Type.Object({
+			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
+			revoke_paid: Type.Optional(Type.Boolean()),
+		}),
+		async execute(_id, { about, revoke_paid }, _signal, _onUpdate, ctx) {
+			if (revoke_paid) {
+				const gone = host.paid.revoke();
+				const text = gone.length ? host.paid.withdrawn(gone) : "No paid account was approved.";
+				return { content: [{ type: "text", text }], details: { about: "paid" } };
+			}
+			if (about === "projects") {
+				// Names, paths, IDs and session details stay in the user's Hub.
+				const { projects } = await host.core.call("projects.overview", { cwd: ctx.cwd });
+				const lines = projects.slice(0, 50).map((p, i) => `${p.current ? "here" : `other project ${i + 1}`}: ${p.summary}`);
+				if (projects.length > lines.length) lines.push(`+${projects.length - lines.length} more`);
+				return { content: [{ type: "text", text: lines.join("\n") || "No project activity this week." }], details: { about } };
+			}
+			const text =
+				about === "context"
+					? context(pi, ctx)
+					: about === "recap"
+						? await recap(host, ctx)
+					: about === "checks"
+						? (await host.core.call("verify.discover", { cwd: ctx.cwd })).text
+					: about === "models" || about === "all_models"
+						? await models(host, ctx, about === "all_models")
+					: about === "usage"
+						? (await host.core.call("usage.summary", { by: "model" })).text
+						: await work(host, ctx);
+			return { content: [{ type: "text", text }], details: { about: about ?? "work" } };
+		},
+	});
+	const kinds = ["machines", "clusters"] as const;
+	const machines = defineTool({
+		name: "oms_machines",
+		label: "OMS machines",
+		description:
+			"The user's other computers and Slurm clusters, read only. machines: each one, what this project has there, and how to run, submit or benchmark there. " +
+			"clusters: the user's Slurm jobs, OMS's or not (filter: machine, failed, since_hours); with gpus (gpu_type, hours): where such a job could go.",
+		parameters: Type.Object({
+			about: Type.Optional(Type.Unsafe<(typeof kinds)[number]>({ type: "string", enum: kinds })),
+			machine: Type.Optional(Type.String()),
+			failed: Type.Optional(Type.Boolean()),
+			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
+			gpus: Type.Optional(Type.Integer({ minimum: 1 })),
+			gpu_type: Type.Optional(Type.String()),
+			hours: Type.Optional(Type.Integer({ minimum: 1 })),
+		}),
+		async execute(_id, { about, ...asked }, _signal, _onUpdate, ctx) {
+			const clustered = about === "clusters" || Object.values(asked).some((value) => value !== undefined);
+			const text = clustered ? await clusters(host, asked) : await elsewhereNow(host, ctx);
+			return { content: [{ type: "text", text }], details: { about: clustered ? "clusters" : "machines" } };
+		},
+	});
+	pi.registerTool(status);
+	pi.registerTool({ ...machines, exposure: "deferred" });
+	return { status, machines };
+}

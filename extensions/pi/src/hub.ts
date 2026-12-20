@@ -1,0 +1,629 @@
+// The Agent Hub: recent runs from every session, every project at a glance,
+// schedules, provider limits and models.
+import { execFile } from "node:child_process";
+import { basename } from "node:path";
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Catalog } from "./catalog.ts";
+import { type Core, findCore, panelSnapshot } from "./core.ts";
+import * as format from "./format.ts";
+import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession, type UsageGroup } from "./protocol.ts";
+import { Diff, detail } from "./review.ts";
+import { fireLine, line } from "./schedule.ts";
+import { ICONS } from "./view.ts";
+
+export const TABS = ["agents", "projects", "providers", "models", "memory", "schedules"] as const;
+/** The projects tab reads files only, so it may look again this often. */
+const PROJECTS_MS = 5000;
+export type Tab = (typeof TABS)[number];
+
+export interface HubHost {
+	core: Pick<Core, "call">;
+	cwd: string;
+	session?: string;
+	/** Pi's own model and who pays for it. */
+	main(): Promise<string | undefined>;
+	model?(): string | undefined;
+	/** OMS's terminal sessions on this computer, for the projects tab. */
+	sessions?(): Promise<TerminalSession[]>;
+	/** The goal of this session, if one is set: pause or resume it, or stop it. */
+	goal?: { line(): string | undefined; toggle(): Promise<void>; stop(): Promise<void> };
+	theme: Pick<Theme, "fg" | "bold">;
+	rows(): number;
+	redraw(): void;
+	done(): void;
+}
+
+/** OMS's terminal sessions here, as `oms-v2 sessions` lists them; none where it cannot say. */
+export function terminals(): Promise<TerminalSession[]> {
+	return new Promise((resolve) => {
+		execFile(findCore(), ["sessions", "--json"], { timeout: 3000 }, (error, out) => {
+			try {
+				const all = error ? [] : (JSON.parse(out) as TerminalSession[]);
+				resolve(all.map(({ name, directory, terminals, used_at }) => ({ name, directory, terminals, used_at })));
+			} catch {
+				resolve([]);
+			}
+		});
+	});
+}
+
+export class Hub implements Component {
+	private readonly host: HubHost;
+	private tab: Tab;
+	private runs: Run[] = [];
+	private sessionOnly = false;
+	/** Requests acknowledged by the core in this Hub, not terminal outcomes. */
+	private readonly cancelling = new Set<string>();
+	private selected: string | undefined;
+	private catalog: Catalog | undefined;
+	private routeUsage: Promise<UsageGroup[] | undefined> | undefined;
+	private refreshCatalog = false;
+	/** The models tab lists every model, not the newest of each family. */
+	private all = false;
+	private message = "Loading…";
+	/** The first e of two that end the goal. */
+	private ending = false;
+	/** The last error, shown until the next key. */
+	private problem: string | undefined;
+	/** An opened report, transcript or diff; `offset` is set while it follows a run. */
+	private reader: { run: string; title: string; text: string; offset?: number; diff?: Diff } | undefined;
+	/** The patch of the selected run, read once. */
+	private patch: { run: string; found?: Patch } | undefined;
+	/** The run to compare the selected one with. */
+	private marked: string | undefined;
+	/** The run the next key decides about. */
+	private asking: { run: Run; apply: boolean } | undefined;
+	private projects: Project[] = [];
+	private project = 0;
+	/** The project whose runs the agents tab lists, chosen in the projects tab. */
+	private only: Project | undefined;
+	/** Notes kept for this project, this machine and the user, obsolete ones too. */
+	private notes: Note[] = [];
+	private note = 0;
+	/** What the core makes of each note, by id; absent from an older core. */
+	private assessments: Record<string, NoteAssessment> = {};
+	/** The note the next key deletes or keeps. */
+	private deleting: Note | undefined;
+	/** Every schedule that has not ended, or has news for a session. */
+	private plans: Schedule[] = [];
+	private plan = 0;
+	/** The schedule the next key cancels or keeps. */
+	private dropping: Schedule | undefined;
+	/** What an action did, shown until the next key. */
+	private said: string | undefined;
+	private top = 0;
+	private follow = true;
+	private timer: NodeJS.Timeout | undefined;
+	private busy = false;
+	private again = false;
+	private closed = false;
+
+	/** `all`: the models tab starts with every model. */
+	constructor(host: HubHost, tab: Tab = "agents", all = false) {
+		this.host = host;
+		this.tab = tab;
+		this.all = all;
+		void this.load();
+	}
+
+	/** Runs started elsewhere send no notification here, so an open list is polled. */
+	async load(): Promise<void> {
+		if (this.busy) this.again = true;
+		if (this.busy || this.closed) return;
+		this.busy = true;
+		try {
+			if (this.reader) await this.read();
+			if (this.tab === "agents") {
+				const scoped = this.sessionOnly;
+				const only = this.only;
+				const { runs } = await this.host.core.call("agent.list", {
+					limit: 50, ...(scoped ? { session: this.host.session } : {}), ...(only ? { cwd: only.root } : {}),
+				});
+				if (scoped === this.sessionOnly && only === this.only) {
+					this.runs = runs;
+					for (const id of this.cancelling) {
+						const shown = runs.find((run) => run.id === id);
+						if (shown ? !isLive(shown) : !scoped) this.cancelling.delete(id);
+					}
+					this.message = scoped ? "No recent runs started in this session." : only ? `No recent runs in ${format.clean(only.name)}.` : "No agents yet.";
+					// Pinned, so a run that starts later does not move the selection.
+					this.selected ??= runs[0]?.id;
+					await this.look().catch(() => {}); // Counts only; opening the diff says why.
+				}
+			} else if (this.tab === "projects") {
+				const sessions = (await this.host.sessions?.().catch(() => [])) ?? [];
+				({ projects: this.projects } = await this.host.core.call("projects.overview", { cwd: this.host.cwd, sessions }));
+				this.project = Math.min(this.project, Math.max(0, this.projects.length - 1));
+				this.message = "Nothing went on in any project this week.";
+			} else if (this.tab === "schedules") {
+				({ schedules: this.plans } = await this.host.core.call("schedule.list", {}));
+				this.plan = Math.min(this.plan, Math.max(0, this.plans.length - 1));
+				this.message = 'Nothing is scheduled. Ask the agent, such as "check CI every morning".';
+			} else if (this.tab === "memory") {
+				const { entries, assessments } = await this.host.core.call("memory.recall", { cwd: this.host.cwd, obsolete: true });
+				this.notes = entries;
+				this.assessments = assessments ?? {};
+				this.note = Math.min(this.note, Math.max(0, this.notes.length - 1));
+				this.message = "No notes. Ask the agent to remember something for later sessions.";
+			} else if (!this.catalog || this.refreshCatalog) {
+				const refresh = this.refreshCatalog;
+				this.refreshCatalog = false;
+				this.message = "Loading…";
+				this.catalog = undefined;
+				this.routeUsage = undefined;
+				this.problem = undefined;
+				const data = await panelSnapshot(this.host.core, refresh);
+				const main = await this.host.main();
+				this.catalog = new Catalog(data, main, this.host.model?.(), this.all);
+			}
+		} catch (error) {
+			this.message = this.problem = (error as Error).message;
+		} finally {
+			this.busy = false;
+		}
+		// It may have been closed while the core answered.
+		if (this.closed) return;
+		if (this.again) {
+			this.again = false;
+			return this.load();
+		}
+		clearTimeout(this.timer);
+		if (this.tab === "agents") this.timer = setTimeout(() => void this.load(), 1000).unref();
+		if (this.tab === "projects") this.timer = setTimeout(() => void this.load(), PROJECTS_MS).unref();
+		// Fires come from other processes too.
+		if (this.tab === "schedules") this.timer = setTimeout(() => void this.load(), 5000).unref();
+		this.host.redraw();
+	}
+
+	dispose(): void {
+		this.closed = true;
+		clearTimeout(this.timer);
+	}
+
+	invalidate(): void {}
+
+	/** Whether this run is on the screen: its row in the list, or its report. */
+	watching(id: string): boolean {
+		return !this.closed && (this.reader?.run === id || (this.tab === "agents" && this.runs.some((r) => r.id === id)));
+	}
+
+	private get current(): Run | undefined {
+		return this.runs.find((r) => r.id === this.selected) ?? this.runs[0];
+	}
+
+	private async look(run = this.current): Promise<Patch | undefined> {
+		if (!run?.patch) return undefined;
+		if (this.patch?.run !== run.id) {
+			const patch: Hub["patch"] = { run: run.id };
+			this.patch = patch;
+			patch.found = await this.host.core.call("agent.patch", { id: run.id });
+			return patch.found;
+		}
+		return this.patch?.found;
+	}
+
+	private async review(run: Run): Promise<void> {
+		const reader = this.reader;
+		const stillHere = () => !this.closed && this.tab === "agents" && this.reader === reader
+			&& (reader ? this.runs.some((r) => r.id === run.id) : this.current?.id === run.id);
+		if (!this.patch?.found) this.patch = undefined;
+		let patch: Patch | undefined;
+		try {
+			patch = await this.look(run);
+		} catch (error) {
+			if (stillHere()) throw error;
+			return;
+		}
+		if (!stillHere()) return;
+		if (!patch) throw new Error(`${run.id} has no patch.`);
+		this.selected = run.id;
+		this.top = 0;
+		this.follow = false;
+		const cut = patch.cut ? " · incomplete" : "";
+		this.reader = { run: run.id, title: `diff · ${format.who(run)}${cut}`, text: "", diff: new Diff(patch, this.host.theme) };
+		this.host.redraw();
+	}
+
+	private async open(kind: "report" | "transcript"): Promise<void> {
+		const run = this.current;
+		if (!run) return;
+		this.selected = run.id;
+		this.top = 0;
+		this.follow = kind === "transcript";
+		this.reader = { run: run.id, title: `${kind} · ${format.who(run)}`, text: "" };
+		if (kind === "transcript") this.reader.offset = -1;
+		else {
+			const reader = this.reader;
+			const check = run.action === "job" && !isLive(run) && run.workspace_observation != null;
+			const [{ run: full, text, workspace_comparison }, events] = await Promise.all([
+				this.host.core.call("agent.result", { id: run.id, ...(check ? { check_workspace: true } : {}) }),
+				// Read once, when the report opens; nothing polls the log.
+				this.host.core.call("agent.events", { id: run.id }).then(({ events }) => events, () => []),
+			]);
+			if (this.closed || this.reader !== reader) return;
+			const head = [format.facts(full), format.timeline(events)].filter(Boolean).join("\n");
+			const comparison = format.workspaceComparison(workspace_comparison);
+			// The candidates hold what the route says of the chosen one and the skipped.
+			const chosen = new Set(full.candidates?.find((c) => c.outcome === "chosen")?.reasons);
+			const notes = full.candidates?.length ? full.route.filter((r) => !chosen.has(r) && !r.startsWith("skipped ")) : full.route;
+			const route = [...format.why(full.candidates ?? []), format.clean(notes.join("; "))].filter(Boolean).join("\n");
+			const body = format.clean(text || full.summary);
+			const live = isLive(full);
+			const truncated = full.status === "cancelled" || full.status === "timed_out" || full.status === "interrupted"
+				|| (full.status === "failed" && !!full.error && full.exit_code === null);
+			const output = body.trim()
+				? (live ? "Output so far:\n" : truncated ? "Partial output:\n" : "") + body
+				: live ? "No output yet." : "No output captured.";
+			reader.text = [head, comparison, route].filter(Boolean).join("\n") + "\n\n" + output;
+		}
+		await this.load();
+	}
+
+	private async read(): Promise<void> {
+		const reader = this.reader;
+		if (reader?.offset === undefined) return;
+		const from = reader.offset < 0 ? {} : { offset: reader.offset };
+		try {
+			const { text, next } = await this.host.core.call("agent.output", { id: reader.run, ...from });
+			if (this.closed || this.reader !== reader) return;
+			reader.offset = next;
+			// Long transcripts keep their end; the core stores the rest.
+			reader.text = (reader.text + format.clean(text)).slice(-200_000);
+		} catch (error) {
+			if (this.closed || this.reader !== reader) return;
+			// Stop following this transcript, not the Hub's run list.
+			reader.offset = undefined;
+			const reason = format.clean((error as Error).message).slice(0, 500);
+			reader.text = (reader.text + `\n\nCould not read more: ${reason}\nReopen the transcript to retry.`).slice(-200_000);
+		}
+	}
+
+	private async openCatalog(tab: "providers" | "models"): Promise<void> {
+		const catalog = this.catalog;
+		const row = catalog?.select(tab);
+		if (!row) return;
+		const reader = this.reader = { run: "", title: row.title, text: row.info() };
+		this.top = 0;
+		this.follow = false;
+		if (!row.model) return;
+		this.routeUsage ??= this.host.core.call("usage.summary", { by: "route", since_secs: 28 * 86400 })
+			.then(({ summary }) => summary?.by === "route" && Array.isArray(summary.groups) ? summary.groups : undefined)
+			.catch(() => undefined);
+		const usage = await this.routeUsage;
+		if (this.closed || this.catalog !== catalog || this.tab !== tab || this.reader !== reader || !usage) return;
+		reader.text = row.info(usage);
+		this.host.redraw();
+	}
+
+	private question({ run, apply }: NonNullable<Hub["asking"]>, width: number): string[] {
+		const failed = run.verified?.passed === false ? "Its verify command failed. " : "";
+		const target = apply ? `${failed}Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
+		const help = apply ? "y apply · any other key: no" : "y accepted · n rejected · any other key: none";
+		const full = `${target} ${help}`;
+		if (visibleWidth(full) <= width) return [full];
+		// Never lose the decision keys to a long working directory or a narrow pane.
+		const short = apply ? "y apply · n no" : "y accept · n reject";
+		return [target, ...wrapTextWithAnsi(short, Math.max(1, width))];
+	}
+
+	/** All of the patch or nothing; the history records it, so it can be undone. */
+	private async adopt({ id, cwd }: Run): Promise<void> {
+		const done = await this.host.core.call("history.undo", { cwd, id, forward: true });
+		if (done.entry) this.said = `Applied as ${done.entry.id}. To take it back, say so in the chat.`;
+		else if (done.already) this.said = "The files already have this change.";
+		else throw new Error(`Nothing was changed: later edits are in the way in ${done.conflicts.join(", ")}.`);
+	}
+
+	private async cancel(id: string): Promise<void> {
+		const { run } = await this.host.core.call("agent.cancel", { id });
+		if (isLive(run)) {
+			this.cancelling.add(id);
+			this.said = `Cancel requested for ${id}; the run has not stopped yet.`;
+		} else {
+			this.cancelling.delete(id);
+			this.said = `${id} has already ended: ${run.status}.`;
+		}
+	}
+
+	private act(work: Promise<unknown>): void {
+		work.then(
+			() => this.load(),
+			(error: Error) => {
+				this.problem = error.message;
+				this.host.redraw();
+			},
+		);
+	}
+
+	handleInput(data: string): void {
+		if (this.closed) return;
+		this.problem = this.said = undefined;
+		const ending = this.ending;
+		this.ending = false;
+		const key = (...ids: Parameters<typeof matchesKey>[1][]) => ids.some((id) => matchesKey(data, id));
+		const note = this.notes[this.note];
+		if (this.deleting) {
+			const { id } = this.deleting;
+			this.deleting = undefined;
+			if (key("y")) this.act(this.host.core.call("memory.forget", { cwd: this.host.cwd, id, delete: true }));
+			return this.host.redraw();
+		}
+		if (this.dropping) {
+			const { id } = this.dropping;
+			this.dropping = undefined;
+			if (key("y")) this.act(this.host.core.call("schedule.set", { id, op: "cancel" }));
+			return this.host.redraw();
+		}
+		const plan = this.plans[this.plan];
+		if (this.tab === "schedules" && !this.reader && key("up", "k", "down", "j", "x", "p")) {
+			const open = plan?.state === "active" || plan?.state === "paused";
+			const starting = plan?.state === "done" && plan.history.at(-1)?.outcome === "starting";
+			if (key("x") && plan && (open || starting)) this.dropping = plan;
+			// The user's key is their yes to resume what it does.
+			else if (key("p") && plan && open) this.act(this.host.core.call("schedule.set", { id: plan.id, op: plan.state === "active" ? "pause" : "resume", approved: true }));
+			else this.plan = Math.min(Math.max(0, this.plans.length - 1), Math.max(0, this.plan + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
+			return this.host.redraw();
+		}
+		if (this.tab === "memory" && !this.reader && key("up", "k", "down", "j", "x", "o")) {
+			if (key("x") && note) this.deleting = note;
+			else if (key("o") && note?.status === "active") this.act(this.host.core.call("memory.forget", { cwd: this.host.cwd, id: note.id }));
+			else this.note = Math.min(Math.max(0, this.notes.length - 1), Math.max(0, this.note + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
+			return this.host.redraw();
+		}
+		if (this.tab === "projects" && !this.reader && key("up", "k", "down", "j", "enter")) {
+			const chosen = this.projects[this.project];
+			if (key("enter") && chosen) {
+				// Its runs, with those of its worktrees; escape lists all again.
+				this.only = chosen;
+				this.tab = "agents";
+				this.runs = [];
+				this.selected = undefined;
+				this.message = "Loading…";
+				void this.load();
+			} else this.project = Math.min(Math.max(0, this.projects.length - 1), Math.max(0, this.project + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
+			return this.host.redraw();
+		}
+		if (this.asking) {
+			const { run, apply } = this.asking;
+			const { id } = run;
+			this.asking = undefined;
+			const verdict = key("y") ? "accepted" : key("n") ? "rejected" : undefined;
+			if (apply && key("y")) this.act(this.adopt(run));
+			else if (!apply && verdict) this.act(this.host.core.call("agent.verdict", { id, verdict }));
+			return this.host.redraw();
+		}
+		const step = key("up", "k") ? -1 : key("down", "j") ? 1 : key("pageUp") ? -this.page : key("pageDown") ? this.page : 0;
+		if (!this.reader && (this.tab === "providers" || this.tab === "models")) {
+			const tab = this.tab;
+			if (key("r")) {
+				this.refreshCatalog = true;
+				void this.load();
+			} else if (step || key("end", "shift+g", "home")) {
+				this.catalog?.move(tab, step || (key("home") ? -Infinity : Infinity));
+			} else if (key("a") || (tab === "models" && key("space"))) {
+				if (tab === "models" && key("a")) this.all = !this.all;
+				this.catalog?.toggle(tab, key("a"));
+			} else if (key("enter")) {
+				void this.openCatalog(tab);
+			}
+		}
+		if (key("escape", "q", "ctrl+c")) {
+			if (!this.reader && this.only && this.tab === "agents" && key("escape")) {
+				this.only = undefined;
+				this.runs = [];
+				this.selected = undefined;
+				void this.load();
+			} else if (!this.reader) return this.host.done();
+			this.reader = undefined;
+			this.top = 0;
+		} else if (step && !this.reader && (this.tab === "providers" || this.tab === "models")) {
+			return this.host.redraw();
+		} else if (step && (this.reader || this.tab !== "agents")) {
+			this.top += step;
+			this.follow = false;
+		} else if (step) {
+			const at = this.runs.findIndex((r) => r.id === this.current?.id);
+			this.selected = this.runs[Math.min(this.runs.length - 1, Math.max(0, at + step))]?.id;
+			if (this.current?.patch) void this.load();
+		} else if (key("end", "shift+g")) {
+			this.follow = true;
+		} else if (key("tab") && !this.reader) {
+			this.tab = TABS[(TABS.indexOf(this.tab) + 1) % TABS.length] ?? "agents";
+			this.top = 0;
+			this.follow = false;
+			void this.load();
+		} else if (key("s") && this.tab === "agents" && !this.reader && this.host.session) {
+			this.sessionOnly = !this.sessionOnly;
+			this.runs = [];
+			this.message = "Loading…";
+			void this.load();
+		} else if (key("enter") && this.tab === "agents") {
+			this.act(this.open("report"));
+		} else if (key("g", "e") && this.tab === "agents" && !this.reader && this.host.goal?.line()) {
+			const { goal } = this.host;
+			// Ending takes a second e, as applying takes a second key.
+			if (key("g")) this.act(goal.toggle());
+			else if (ending) this.act(goal.stop());
+			else {
+				this.ending = true;
+				this.said = "Press e again to end the goal.";
+			}
+		} else if (key("t") && this.tab === "agents") {
+			this.act(this.open("transcript"));
+		} else if (key("x") && this.tab === "agents") {
+			const id = this.reader?.run ?? this.current?.id;
+			if (id) this.act(this.cancel(id));
+		} else if (this.reader?.diff && key("n", "p")) {
+			this.top = this.reader.diff.jump(this.top, key("n") ? 1 : -1);
+		} else if (this.tab === "agents" && key("d", "m", "v", "a")) {
+			const reader = this.reader;
+			const run = reader ? this.runs.find((r) => r.id === reader.run) : this.current;
+			if (!run) {
+				if (reader) this.problem = `Run ${reader.run} is no longer in the recent runs. Close this reader first.`;
+				return this.host.redraw();
+			}
+			if (key("d")) this.act(this.review(run));
+			else if (key("m")) this.marked = this.marked === run.id ? undefined : run.id;
+			else if (key("v") && isLive(run)) this.problem = "There is no result to judge yet.";
+			else if (key("v")) this.asking = { run, apply: false };
+			else if (key("a") && run.patch && !run.of && !isLive(run)) this.asking = { run, apply: true };
+		}
+		this.host.redraw();
+	}
+
+	private get page(): number {
+		const goal = this.tab === "agents" && !this.reader && this.host.goal?.line() ? 2 : 0;
+		return Math.max(3, Math.floor(this.host.rows() * 0.8) - 4 - goal);
+	}
+
+	render(width: number): string[] {
+		const { theme } = this.host;
+		const rule = theme.fg("borderMuted", "─".repeat(width));
+		const tabs = TABS.flatMap((t) => {
+			const name = t === "providers" ? "subscriptions" : t;
+			return t === this.tab ? [theme.bold(theme.fg("accent", name))] : width < 68 ? [] : [theme.fg("dim", name)];
+		});
+		const run = this.current;
+		// A patch whose verify command failed is not offered; `a` still applies it. What a
+		// verify of a run wrote is never applied.
+		const apply = run?.verified?.passed === false || run?.of ? "" : "a apply · ";
+		const keys = this.reader?.diff
+			? `↑↓ scroll · n/p file · ${apply}v verdict · esc back`
+			: this.reader
+				? this.reader.run ? "↑↓ scroll · end follow · x cancel · esc back" : "↑↓ scroll · esc back"
+				: width < 70 && (this.tab === "models" || this.tab === "providers")
+					? width < 34 ? "↵  a  r  tab  esc" : this.tab === "models" ? "↵ info  space  a  r refresh  tab" : "↵ info  a all  r refresh  tab"
+				: this.tab === "agents"
+					? `↑↓ · ${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab projects · esc ${this.only ? "all projects" : "close"}`
+					: this.tab === "projects"
+						? "↑↓ · enter its runs · tab next · esc close"
+						: this.tab === "memory"
+						? "↑↓ · o obsolete · x delete · tab next · esc close"
+						: this.tab === "models"
+							? `↑↓ · space fold · enter details · a ${this.all ? "newest only" : "all models"} · tab next · r refresh · esc close`
+						: this.tab === "schedules"
+							? "↑↓ · p pause/resume · x cancel · tab next · esc close"
+						: "↑↓ · enter details · a all logins · r refresh · tab next · esc close";
+		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
+		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}  ${theme.fg("dim", "g pause/resume · e end")}`, ""] : [];
+		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
+		// After the body, which knows where a diff is scrolled to.
+		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
+		const title = this.reader ? theme.fg("accent", place + this.reader.title) : [
+			this.tab === "agents" && this.host.session ? (this.sessionOnly ? "Started here (s)" : "All sessions (s)") : "",
+			this.tab === "agents" && this.only ? theme.fg("accent", `in ${format.clean(this.only.name)}`) : "",
+			...tabs,
+		].filter(Boolean).join("  ");
+		const foot = this.problem
+			? [theme.fg("error", format.clean(this.problem))]
+			: this.deleting
+				? [theme.fg("accent", `Delete note ${this.deleting.id}? y delete · any other key: no`)]
+				: this.dropping
+				? [theme.fg("accent", `Cancel schedule ${this.dropping.id}? y cancel · any other key: no`)]
+				: this.asking
+				? this.question(this.asking, width - 1).map((line) => theme.fg("accent", line))
+				: this.said
+					? [theme.fg("success", format.clean(this.said))]
+					: [theme.fg("dim", keys)];
+		return [rule, ` OMS  ${title}`, "", ...body, "", ...foot.map((line) => ` ${line}`), rule].map((l) =>
+			truncateToWidth(l, width),
+		);
+	}
+
+	private main(width: number): string[] {
+		if (this.tab === "memory") return this.memory();
+		if (this.tab === "projects") return this.overview(width);
+		if (this.tab === "schedules") return this.schedules(width);
+		if (this.tab !== "agents") return this.catalog?.render(this.tab, this.host.theme, width, this.page) ?? [` ${format.flat(this.message)}`];
+		if (!this.runs.length) return [` ${this.host.theme.fg("dim", this.message)}`];
+		const { theme } = this.host;
+		const current = this.current as Run;
+		// The list keeps the selection in view; details take what is left.
+		const size = Math.max(1, Math.min(this.runs.length, Math.ceil(this.page / 2)));
+		const at = this.runs.indexOf(current);
+		const start = Math.min(Math.max(0, at - size + 1), this.runs.length - size);
+		const rows = this.runs.slice(start, start + size).map((run) => {
+			const [icon, color] = ICONS[run.status];
+			const mark = run === current ? theme.fg("accent", "›") : run.id === this.marked ? theme.fg("accent", "*") : " ";
+			// A remote run names its project, not a directory here.
+			const where = run.action === "remote" ? `project ${run.cwd}` : basename(run.cwd);
+			const place = run.cwd === this.host.cwd ? "" : `${theme.fg("dim", `[${format.clean(where)}]`)} `;
+			// who() already shows the command of a job and of a remote run.
+			const task = run.action === "job" || run.action === "remote" ? "" : theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
+			const code = run.exit_code ? theme.fg("error", ` exit ${run.exit_code}`) : "";
+			const stopping = this.cancelling.has(run.id) ? theme.fg("dim", " · cancel requested") : "";
+			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s${code}${stopping}  ${place}${task}`;
+		});
+		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
+		const marked = this.runs.find((r) => r.id === this.marked);
+		const known = current.route.filter((r) => r.startsWith("overlap: "));
+		const activity = this.cancelling.has(current.id) ? "Cancel requested; waiting for the run to stop." : format.activity(current) ?? current.status;
+		const note = isLive(current) ? [activity, ...known].join("\n") : detail(current, patch, marked);
+		const below = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
+		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
+	}
+
+	/** Two lines a project: what waits and goes on, then where and who is there. Counts and states only. */
+	private overview(width: number): string[] {
+		const { theme } = this.host;
+		if (!this.projects.length) return [` ${theme.fg("dim", this.message)}`];
+		const size = Math.max(1, Math.floor(this.page / 2));
+		const start = Math.min(Math.max(0, this.project - size + 1), Math.max(0, this.projects.length - size));
+		return this.projects.slice(start, start + size).flatMap((p, i) => {
+			const mark = start + i === this.project ? theme.fg("accent", "›") : " ";
+			const flag = p.needs_you ? theme.fg("warning", "!") : " ";
+			const name = theme.bold(format.clean(p.name)) + (p.current ? theme.fg("dim", " (here)") : "");
+			const sessions = p.sessions.map((s) => `${format.clean(s.name)}${s.terminals ? "" : " (not shown)"}`).join(", ");
+			const below = [format.clean(p.root), sessions ? `sessions: ${sessions}` : ""].filter(Boolean).join(" · ");
+			const summary = p.needs_you ? theme.fg("warning", p.summary) : theme.fg("muted", p.summary);
+			return [` ${mark} ${flag} ${name}  ${summary}`, truncateToWidth(`     ${theme.fg("dim", below)}`, width)];
+		});
+	}
+
+	private schedules(width: number): string[] {
+		const { theme } = this.host;
+		if (!this.plans.length) return [` ${theme.fg("dim", this.message)}`];
+		const size = Math.max(1, Math.min(this.plans.length, Math.ceil(this.page / 2)));
+		const start = Math.min(Math.max(0, this.plan - size + 1), this.plans.length - size);
+		const rows = this.plans.slice(start, start + size).map((s, i) => {
+			const mark = start + i === this.plan ? theme.fg("accent", "›") : " ";
+			const place = s.cwd === this.host.cwd ? "" : theme.fg("dim", ` [${format.clean(basename(s.cwd))}]`);
+			const row = ` ${mark} ${line(s)}${place}`;
+			return s.state === "active" ? row : theme.fg("dim", row);
+		});
+		const current = this.plans[this.plan] as Schedule;
+		const waiting = current.pending.length ? [`${current.pending.length} not told to its session yet`] : [];
+		const fires = current.history.length ? current.history.slice(-5).map(fireLine) : ["It has not fired yet."];
+		const below = [...waiting, ...fires].flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
+		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
+	}
+
+	private memory(): string[] {
+		const { theme } = this.host;
+		if (!this.notes.length) return [` ${theme.fg("dim", this.message)}`];
+		const size = Math.max(1, this.page);
+		const start = Math.min(Math.max(0, this.note - size + 1), Math.max(0, this.notes.length - size));
+		return this.notes.slice(start, start + size).map((n, i) => {
+			const mark = start + i === this.note ? theme.fg("accent", "›") : " ";
+			const where = `${n.scope} ${n.kind.replace("_", " ")}${n.key ? ` · ${format.clean(n.key)}` : ""}`;
+			const confidence = this.assessments[n.id]?.confidence;
+			const doubt = confidence === "recheck" ? "needs recheck" : confidence === "inferred" ? "inferred" : "";
+			const line = ` ${mark} ${n.id} ${theme.fg("muted", `[${where}]`)}${doubt ? ` ${theme.fg("warning", doubt)}` : ""} ${format.clean(n.content).replace(/\n/g, " ")}`;
+			if (n.status !== "obsolete") return line;
+			const next = n.superseded_by && this.notes.find((entry) => entry.id === n.superseded_by);
+			return theme.fg("dim", `${line} (obsolete${next ? `, see ${format.clean(next.id)}` : ""})`);
+		});
+	}
+
+	private scroll(text: string, width: number): string[] {
+		const diff = this.reader?.diff;
+		const size = Math.max(10, width - 2);
+		const lines = diff ? diff.render(size) : text.trimEnd().split("\n").flatMap((l) => wrapTextWithAnsi(l, size));
+		// A short last file can still be brought to the top.
+		const last = Math.max(0, lines.length - this.page, diff?.files.at(-1) ?? 0);
+		this.top = this.follow ? last : Math.min(last, Math.max(0, this.top));
+		if (this.reader?.offset !== undefined && this.top === last) this.follow = true;
+		return lines.slice(this.top, this.top + this.page).map((l) => ` ${l}`);
+	}
+}
