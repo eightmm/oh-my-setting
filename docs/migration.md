@@ -1,8 +1,12 @@
 # From V1 to V2
 
-New clones use `v2` by default. Existing checkouts stay on their current branch.
-Follow the [quick start](../README.md#quick-start) to install V2 alongside V1.
-V2 does not import or overwrite V1 settings or run history.
+New clones use `main`, which now contains V2 only. The former `main` tip
+is preserved at `archive/oms-v1-before-v2`. A fast-forward of an old V1
+`main` checkout replaces the tracked V1 sources, not the installed command.
+Preserve local work first or use a fresh clone. If you already have a clean
+V2 checkout on `v2`, fetch `origin` and switch to `main` before updating.
+Follow the [quick start](../README.md#quick-start) to install V2. V2 does not
+import or overwrite V1 settings or run history.
 
 When updating V2, an active goal can keep its notes and limits, but an older
 check without a workspace snapshot tied to that goal cannot prove completion.
@@ -39,7 +43,7 @@ rules; let their work finish and reload Pi before relying on session isolation.
 
 | | V1 | V2 |
 |---|---|---|
-| Branch | `main` (legacy) | `v2` (default) |
+| Source | `archive/oms-v1-before-v2` (tag) | `main` (default branch) |
 | Command | `oms` | `oms-v2` |
 | Settings | V1 paths | `~/.config/oms-v2/` |
 | Run records | `.oms/` in each project | `~/.local/state/oms-v2/` |

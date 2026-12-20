@@ -24,8 +24,9 @@ OMS lets a main agent use other agents. It is not a workflow engine.
 18. Delete before adding. A new dependency needs a reason in the PR.
 19. Test behaviour through the real binary and the fake CLIs; extend the
     nearest test. Tests never call a model. Say which checks were live.
-20. `scripts/check.sh` must pass. Branch `oms-v2/<topic>`, PR to `v2`, never
-    to `main`. Commits are `<type>: <description>`.
+20. `scripts/check.sh` must pass. Branch `oms-v2/<topic>`, PR to the default
+    branch (`main` after the V2 promotion). Do not commit directly to it.
+    Commits are `<type>: <description>`.
 
 Where things are: [architecture](docs/architecture.md). How to add a provider:
 [development](docs/development.md).
