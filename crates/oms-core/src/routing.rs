@@ -623,6 +623,9 @@ pub fn plan(
             choices.push(cut.remove(at));
         }
     }
+    if peers > 1 && want.profile != Profile::Deep {
+        prefer_headroom(&mut choices[..peers], statuses);
+    }
     let others = cut.into_iter().map(|c| Excluded {
         reason: Failure::new(
             FailureKind::LimitReached,
@@ -641,6 +644,46 @@ pub fn plan(
         others: others.chain(aside).collect(),
         local_option,
     })
+}
+
+/// Break a material tie only inside the admitted subscription peer set.
+/// A kept reading can still restrict admission, but cannot earn extra traffic.
+fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
+    let now = crate::now();
+    let used = |c: &Choice| {
+        let quota = statuses
+            .iter()
+            .find(|s| s.id == c.provider)?
+            .quota
+            .as_ref()?;
+        let group = c.model.quota_group.as_deref();
+        if quota.kept
+            || !(0..=billing::FRESH).contains(&now.saturating_sub(quota.observed_at))
+            || (group.is_none() && quota.windows.iter().any(|w| w.group.is_some()))
+        {
+            return None;
+        }
+        let window = quota.fullest(group, now)?;
+        (0.0..=100.0)
+            .contains(&window.used_percent)
+            .then_some(window.used_percent)
+    };
+    let Some(first) = used(&peers[0]) else { return };
+    let Some(best) = peers
+        .iter()
+        .try_fold(first, |best, c| Some(best.min(used(c)?)))
+    else {
+        return;
+    };
+    const GAP: f64 = 20.0;
+    if first - best >= GAP {
+        let previous = peers[0].provider.clone();
+        // Stable partition, not a pairwise tolerance comparator (not transitive).
+        peers.sort_by_key(|c| used(c).is_none_or(|n| first - n < GAP));
+        peers[0].reasons.push(format!(
+            "quota: at least {GAP} percentage points more remaining than {previous} among equal plans"
+        ));
+    }
 }
 
 fn is_local(want: &Want<'_>, c: &Choice) -> bool {
@@ -1691,6 +1734,45 @@ mod tests {
             assert_eq!(ids(&p), ["claude", "agy", "codex"]);
             assert_eq!(p.peers, 2);
         }
+    }
+
+    #[test]
+    fn quota_headroom_breaks_ties_only_on_a_known_wide_gap() {
+        let base = want(Action::Delegate);
+        let with = |percents: [Option<f64>; 3]| {
+            let mut s = all();
+            for (s, percent) in s.iter_mut().zip(percents) {
+                if let Some(percent) = percent {
+                    *s = used(s.clone(), percent);
+                }
+            }
+            s
+        };
+        // At 20 points or more, the first of the roomier accounts leads.
+        for high in [22.0, 32.0] {
+            let p = go(&base, &with([Some(high), Some(2.0), Some(2.0)])).unwrap();
+            assert_eq!(ids(&p), ["claude", "agy", "codex"], "{high}% used");
+            assert_eq!(p.peers, 3);
+            assert!(p.excluded.is_empty());
+        }
+        // A smaller gap, or no quota data, leaves the configured order.
+        for percents in [[Some(21.0), Some(2.0), Some(2.0)], [Some(32.0), None, None]] {
+            let p = go(&base, &with(percents)).unwrap();
+            assert_eq!(ids(&p), ["codex", "claude", "agy"], "{percents:?}");
+            assert_eq!(p.peers, 3);
+        }
+        let named = Want {
+            provider: Some("codex"),
+            ..base.clone()
+        };
+        let mut s = with([Some(32.0), Some(2.0), Some(2.0)]);
+        assert_eq!(ids(&go(&named, &s).unwrap()), ["codex"]);
+        s[2].quota.as_mut().unwrap().kept = true;
+        assert_eq!(ids(&go(&base, &s).unwrap())[0], "codex");
+        let quota = s[2].quota.as_mut().unwrap();
+        quota.kept = false;
+        quota.observed_at -= billing::FRESH + 1;
+        assert_eq!(ids(&go(&base, &s).unwrap())[0], "codex");
     }
 
     #[test]

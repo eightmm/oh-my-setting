@@ -2464,3 +2464,42 @@ fn superseded_models_are_removed_from_the_catalog_and_routing() {
     assert_eq!(refused["data"]["kind"], "unsupported_model", "{refused}");
     assert!(rig.model_calls().is_empty());
 }
+
+#[test]
+fn softer_quota_headroom_breaks_an_equal_unnamed_delegate_tie() {
+    let rig = Rig::new();
+    rig.config("order = [\"codex\", \"agy\"]\n");
+    rig.put(
+        "codex.limits",
+        r#"{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":35,"windowDurationMins":10080,"resetsAt":4102444800},"credits":{"hasCredits":false}}}}"#,
+    );
+    let agy_usage = |gemini_left: f64, three_p_left: f64| {
+        json!({"status":"SUCCESS","command":{"data":{"groups":[
+            {"buckets":[{"id":"gemini-weekly","remaining_fraction":gemini_left,"reset_time":"2099-01-01T00:00:00Z"}]},
+            {"buckets":[{"id":"3p-weekly","remaining_fraction":three_p_left,"reset_time":"2099-01-01T00:00:00Z"}]}
+        ]}}})
+        .to_string()
+    };
+    rig.put("agy.usage", &agy_usage(0.95, 0.05));
+    let mut c = rig.serve();
+    let resolve = |c: &mut crate::rig::Client| {
+        c.call(
+            "route.resolve",
+            json!({"action": "delegate", "task": "x", "cwd": rig.repo}),
+        )
+        .unwrap()
+    };
+    let plan = resolve(&mut c);
+    assert_eq!(plan["choices"][0]["provider"], "agy", "{plan}");
+    assert_eq!(plan["choices"][1]["provider"], "codex", "{plan}");
+    let run = c.finish("x", json!({"action": "delegate"}));
+    assert_eq!(run["provider"], "agy", "{run}");
+
+    rig.put("agy.usage", &agy_usage(0.05, 0.95));
+    c.call("providers.list", json!({"refresh": true})).unwrap();
+    let plan = resolve(&mut c);
+    assert_eq!(plan["choices"][0]["provider"], "codex", "{plan}");
+    assert_eq!(plan["choices"][1]["provider"], "agy", "{plan}");
+    let run = c.finish("x", json!({"action": "delegate"}));
+    assert_eq!(run["provider"], "codex", "{run}");
+}

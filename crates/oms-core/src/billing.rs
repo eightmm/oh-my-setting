@@ -273,7 +273,7 @@ pub fn span(seconds: i64) -> String {
 
 /// Usage only rises until a reset, so an old reading can prove a full plan but
 /// not one with something left.
-const FRESH: i64 = 1800;
+pub(crate) const FRESH: i64 = 1800;
 
 /// Percent at which a run no longer starts.
 fn limit(cfg: &Config, overage: Overage) -> f64 {

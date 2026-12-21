@@ -424,9 +424,18 @@ be observed:
    For this comparison, an effort suffix on a Gemini or versioned Claude slug
    does not change the model. Dotted and dashed Claude versions and their date
    stamps follow the served-model check. Provider-qualified names stay distinct.
-   At least 75% accepted ranks before 50–74%, then below 50%. Configured order
-   breaks the remaining ties and wins if anyone lacks evidence. These thresholds
-   are conservative defaults, not a measured prediction of quality.
+   At least 75% accepted ranks before 50–74%, then below 50%. With insufficient
+   evidence this step leaves the order alone. These thresholds are conservative
+   defaults, not a measured prediction of quality.
+6. For non-`deep` work, among otherwise tied subscription accounts within the
+   fallback budget, move those with at least **20 percentage points more left**
+   than the leader to the front, keeping their relative order. Compare the most
+   used applicable window for each selected model, not the whole provider. For
+   example, with Codex at 68% left, Claude at 98% and AGY Gemini at 98%, the
+   order becomes Claude, AGY, Codex. AGY's separate Claude/GPT pool does not
+   count against Gemini. Skip this comparison if any peer lacks a usable
+   reading, has an unresolved pool or relies on a reading kept after a failure.
+   Percentages indicate headroom, not equal token budgets or monetary value.
 
 To prefer Claude for coding without pinning every job, set the top-level
 `order = ["claude", "codex", "agy"]` before the first TOML section (retain any
