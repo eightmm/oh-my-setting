@@ -121,6 +121,27 @@ pub struct Health {
 }
 
 impl ModelInfo {
+    /// Only observable configuration. This cannot detect a server silently
+    /// replacing the weights behind an otherwise identical catalog entry.
+    pub(crate) fn local_config(&self, version: Option<&str>) -> Option<String> {
+        let endpoint = self.endpoint.as_deref()?;
+        let context = self
+            .context_window
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        Some(crate::cache::name(
+            "local-config",
+            &[
+                endpoint,
+                &self.id,
+                version.unwrap_or_default(),
+                &context,
+                &self.efforts.join(","),
+                self.default_effort.as_deref().unwrap_or_default(),
+            ],
+        ))
+    }
+
     pub fn named(id: impl Into<String>) -> Self {
         let id = id.into();
         Self {
@@ -473,10 +494,10 @@ impl Kind {
         }
         // A CLI of one vendor runs that vendor's models on its servers, unless the id says otherwise.
         for model in &mut status.models {
-            model.vendor = model
-                .vendor
-                .take()
-                .or_else(|| vendor(kind.vendor()).map(Into::into));
+            // AGY is a Google login, not proof an unrecognised model is Google's.
+            if model.vendor.is_none() && matches!(kind, Self::Codex | Self::Claude) {
+                model.vendor = Some(kind.vendor().into());
+            }
             if kind != Self::Pi {
                 model.execution_location = Some(Location::Cloud);
             }

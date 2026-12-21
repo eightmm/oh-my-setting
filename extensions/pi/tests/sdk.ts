@@ -11,10 +11,18 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 
 const now = () => performance.now();
 const cases = ["read", "summary", "log", "multi", "json", "cancel", "error", "denied"] as const;
-const kind = (id: number) => cases[id % cases.length];
+// After the timed samples, interleave two sessions with the same filenames
+// and tool call IDs but different bytes, instructions and model settings.
+const isoPair = [122, 123];
+const isIso = (id: number) => isoPair.includes(id);
+const kind = (id: number) => isIso(id) ? "isolated" : cases[id % cases.length];
 const marker = (id: number) => `case_${id}_end`;
+const systemNote = (id: number) => `system_${marker(id)}`;
 const modelId = (id: number) => `fixture-${id % 2}`;
-const reads = (id: number) => kind(id) === "multi" ? 2 : ["read", "denied"].includes(kind(id) ?? "") ? 1 : 0;
+const thinking = (id: number): "off" | "low" | "high" => !isIso(id) ? "off" : id % 2 === 0 ? "low" : "high";
+const maxTokens = (id: number) => 512 + (id % 2) * 256;
+const temperature = (id: number) => id % 2 === 0 ? 0.1 : 0.7;
+const reads = (id: number) => kind(id) === "multi" || isIso(id) ? 2 : ["read", "denied"].includes(kind(id) ?? "") ? 1 : 0;
 const name = "read_fixture";
 const crash = 120;
 const log = (row: object) => console.log(JSON.stringify(row));
@@ -55,8 +63,11 @@ async function worker() {
 			const modelRuntime = await ModelRuntime.create({ authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json") });
 			const model = modelRuntime.getModel("fixture", modelId(id));
 			assert.ok(model);
-			const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
-			const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true });
+			const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false }, defaultThinkingLevel: thinking(id) });
+			const resourceLoader = new DefaultResourceLoader({
+				cwd, agentDir, settingsManager, noExtensions: true, noSkills: true, noContextFiles: true, noPromptTemplates: true, noThemes: true,
+				...(isIso(id) ? { appendSystemPrompt: [systemNote(id)] } : {}),
+			});
 			await resourceLoader.reload();
 			const sessionManager = SessionManager.inMemory(cwd);
 			// No built-in tools. Even a malicious path can only look up a byte
@@ -72,7 +83,7 @@ async function worker() {
 			} });
 			const tools = reads(id) ? [name] : [];
 			const { session } = await createAgentSession({ cwd, agentDir, modelRuntime, model, sessionManager, settingsManager, resourceLoader,
-				thinkingLevel: "off", tools, customTools: reads(id) ? [{ name, label, description, parameters, execute }] : [] });
+				tools, customTools: reads(id) ? [{ name, label, description, parameters, execute }] : [] });
 			active.set(id, session);
 			assert.deepEqual(session.getActiveToolNames(), tools);
 			assert.equal(session.messages.length, 0);
@@ -85,6 +96,25 @@ async function worker() {
 			if (kind(id) === "cancel") assert.equal(reason, "aborted");
 			else if (kind(id) === "error") assert.equal(reason, "error");
 			else assert.deepEqual(JSON.parse(session.getLastAssistantText() ?? ""), { id });
+			if (isIso(id)) {
+				assert.equal(session.model?.id, modelId(id));
+				assert.equal(session.thinkingLevel, thinking(id));
+				for (const history of [session.messages, sessionManager.getEntries()]) {
+					const tags = JSON.stringify(history).match(/case_\d+_end/g);
+					assert.ok(tags?.length && tags.every((v) => v === marker(id)));
+				}
+				assert.equal(session.model?.maxTokens, maxTokens(id));
+				assert.deepEqual(session.systemPrompt.match(/system_case_\d+_end/g), [systemNote(id)]);
+				assert.deepEqual(session.messages.map((m) => m.role), ["system", "user", "assistant", "toolResult", "assistant", "toolResult", "assistant"]);
+				const toolResults = session.messages.filter((m) => m.role === "toolResult");
+				assert.equal(toolResults.length, 2);
+				for (const [index, toolResult] of toolResults.entries()) {
+					assert.equal(toolResult.toolName, name);
+					assert.equal(toolResult.toolCallId, `file-${index + 1}`);
+					assert.equal(toolResult.isError, false);
+					assert.ok(JSON.stringify(toolResult.content).includes(`file-${index + 1}-${marker(id)}`));
+				}
+			}
 			assert.equal(sessionManager.getSessionFile(), undefined);
 			result = { id, session: sessionManager.getSessionId(), reason, rss: process.memoryUsage.rss() };
 		} finally {
@@ -105,6 +135,8 @@ async function exercise() {
 	let child: ChildProcess;
 	const failure = Promise.withResolvers<never>();
 	const stalled = Promise.withResolvers<void>();
+	// Neither session gets its reply until both are at the same turn.
+	const barriers = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
 	const server = createServer((req, res) => void respond(req, res).catch(failure.reject));
 	async function respond(req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) {
 		let raw = "";
@@ -124,6 +156,27 @@ async function exercise() {
 		assert.deepEqual((body.tools ?? []).map((t: { function: { name: string } }) => t.function.name), reads(id) ? [name] : []);
 		if (!p.calls++) p.first = now() - p.start;
 		assert.ok(p.calls <= 1 + reads(id));
+		if (isIso(id)) {
+			assert.equal(req.headers["x-fixture-task"], String(id));
+			assert.equal(body.max_completion_tokens, maxTokens(id));
+			assert.equal(body.temperature, temperature(id));
+			assert.equal(body.reasoning_effort, thinking(id));
+			const wireMessages = body.messages as Array<{ role?: string; content?: unknown; tool_call_id?: string }>;
+			const expectedRoles = ["system", "user", ...Array.from({ length: p.calls - 1 }, () => ["assistant", "tool"]).flat()];
+			assert.deepEqual(wireMessages.map((m) => m.role), expectedRoles);
+			const systemText = typeof wireMessages[0]?.content === "string" ? wireMessages[0].content : JSON.stringify(wireMessages[0]?.content ?? "");
+			assert.ok(systemText.includes(systemNote(id)));
+			const toolMessages = wireMessages.filter((m) => m.role === "tool");
+			assert.equal(toolMessages.length, p.calls - 1);
+			for (const [index, toolMessage] of toolMessages.entries()) {
+				assert.equal(toolMessage.tool_call_id, `file-${index + 1}`);
+				assert.ok(JSON.stringify(toolMessage.content).includes(`file-${index + 1}-${marker(id)}`));
+			}
+			const barrier = barriers[p.calls - 1];
+			assert.ok(barrier);
+			if (isoPair.every((n) => pending.get(n)?.calls === p.calls)) barrier.resolve();
+			await barrier.promise;
+		}
 		if (id === crash) return stalled.resolve();
 		if (kind(id) === "cancel") {
 			p.cancel = now();
@@ -176,7 +229,10 @@ async function exercise() {
 	function run(id: number) {
 		const dir = join(root, String(id), "agent");
 		mkdirSync(dir, { recursive: true });
-		const fixture = { baseUrl, api: "openai-completions", apiKey: `synthetic-${id}`, models: [{ id: modelId(id) }] };
+		const model = isIso(id)
+			? { id: modelId(id), reasoning: true, maxTokens: maxTokens(id), samplingParams: { temperature: temperature(id) }, headers: { "x-fixture-task": String(id) } }
+			: { id: modelId(id) };
+		const fixture = { baseUrl, api: "openai-completions", apiKey: `synthetic-${id}`, models: [model] };
 		writeFileSync(join(dir, "models.json"), JSON.stringify({ providers: { fixture } }));
 		const { promise, resolve } = Promise.withResolvers<string>();
 		pending.set(id, { start: now(), calls: 0, done: resolve });
@@ -193,6 +249,7 @@ async function exercise() {
 		const queue = Array.from({ length: 20 }, (_, i) => 100 + i);
 		const lane = async () => { while (queue.length) await run(queue.shift()!); };
 		await Promise.all([lane(), lane()]);
+		assert.deepEqual(await Promise.all(isoPair.map((id) => run(id))), ["settled", "settled"]);
 		const broken = once(child!, "exit"), interrupted = run(crash);
 		await stalled.promise;
 		child!.send({ op: "crash" });
@@ -206,8 +263,8 @@ async function exercise() {
 		await run(121);
 		assert.equal((await once(child!, "exit"))[0], 0);
 		assert.equal(pending.size, 0);
-		assert.equal(sessions.size, 121);
-		log({ settled: sessions.size, queued: 20, concurrency: 2, interrupted: 1, idleExit: true });
+		assert.equal(sessions.size, 121 + isoPair.length);
+		log({ settled: sessions.size, queued: 20, isolatedPair: isoPair.length, concurrency: 2, interrupted: 1, idleExit: true });
 	}
 	const watchdog = setTimeout(() => failure.reject(new Error("SDK fixture exceeded 90 seconds")), 90_000);
 	try {

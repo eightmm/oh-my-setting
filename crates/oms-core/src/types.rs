@@ -445,6 +445,9 @@ pub struct RunRecord {
     /// verifies the model only at that address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// Fingerprint of the local catalog and harness at dispatch, not a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_config: Option<String>,
     /// What the provider says it served; it can differ from the request.
     pub served_model: Option<String>,
     /// The served model is of another vendor than the one asked for.
@@ -468,6 +471,9 @@ pub struct RunRecord {
     pub changed_files: Vec<String>,
     /// Path of the patch a write run produced; nothing is applied for the caller.
     pub patch: Option<String>,
+    /// The complete tree collected before running any verification command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_identity: Option<crate::workspace::PatchIdentity>,
     /// The repository the patch applies to.
     #[serde(default)]
     pub root: Option<String>,
@@ -542,6 +548,7 @@ impl RunRecord {
             provider: None,
             model: None,
             endpoint: None,
+            local_config: None,
             served_model: None,
             served_mismatch: false,
             served_note: None,
@@ -557,6 +564,7 @@ impl RunRecord {
             tools: 0,
             changed_files: vec![],
             patch: None,
+            patch_identity: None,
             root: None,
             left_out: vec![],
             kept: None,

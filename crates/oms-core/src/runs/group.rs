@@ -95,6 +95,9 @@ pub struct Combined {
     /// The exact stack that passed, absent on older groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_commit: Option<String>,
+    /// The whole stack, even when no integration command was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_tree: Option<String>,
     /// The patches of the parts it holds as one, only if all of them fit.
     pub patch: Option<String>,
     /// The parts whose patches it holds.
@@ -848,7 +851,11 @@ impl Manager {
 
     /// A prerequisite and a final patch must pass the same admission check.
     /// A missing record is not a successful part with no changes.
-    fn stack_input(&self, group: &Group, part: &Part) -> std::result::Result<RunRecord, String> {
+    async fn stack_input(
+        &self,
+        group: &Group,
+        part: &Part,
+    ) -> std::result::Result<Option<(history::Temp, BTreeSet<String>)>, String> {
         if !part.outside.is_empty() {
             return Err("changed files outside its scope".into());
         }
@@ -859,7 +866,49 @@ impl Manager {
         if group.check_required && !run.verified.as_ref().is_some_and(|v| v.passed) {
             return Err("its check failed or did not run".into());
         }
-        Ok(run)
+        if run.status != RunStatus::Succeeded
+            || run.group.as_ref() != Some(&group.id)
+            || run.id != *id
+        {
+            return Err("not a successful run of this batch".into());
+        }
+        let Some(patch) = run.patch else {
+            return if run.changed_files.is_empty() && run.patch_identity.is_none() {
+                Ok(None)
+            } else {
+                Err("its patch is missing".into())
+            };
+        };
+        let proof = run
+            .patch_identity
+            .ok_or("its patch predates recorded tree identity")?;
+        if self.store.base(id).as_ref() != Some(&proof.base)
+            || Path::new(&patch) != self.store.patch(id)
+        {
+            return Err("its patch or base belongs to another run".into());
+        }
+        // Replay and stack the same private copy, not a path that might change
+        // after admission. A dependent part can have a different starting tree.
+        let root = Path::new(group.root.as_deref().ok_or("missing batch root")?);
+        let dir = self.store.group_dir(&group.id);
+        let copy = history::Temp::new(&dir);
+        let copy = crate::blocking(move || {
+            let meta = std::fs::symlink_metadata(&patch)?;
+            if !meta.is_file()
+                || meta.len() != proof.bytes
+                || std::fs::copy(patch, &copy.0)? != proof.bytes
+            {
+                return Err(Failure::invalid("unexpected patch type or length"));
+            }
+            Ok(copy)
+        })
+        .await
+        .map_err(|e| format!("cannot read its patch: {e}"))?;
+        let index = history::Temp::new(&dir);
+        workspace::check_patch(root, &proof.base, &copy.0, &index.0, &proof.tree)
+            .await
+            .map_err(|e| format!("its patch could not be verified: {e}"))?;
+        Ok(Some((copy, paths(&run.changed_files))))
     }
 
     async fn start_part(
@@ -896,8 +945,9 @@ impl Manager {
             // Its copy starts from the changes of the parts it builds on.
             let mut patches = Vec::new();
             for &b in &needed {
-                match self.stack_input(group, &group.parts[b]) {
-                    Ok(run) => patches.extend(run.patch.map(PathBuf::from)),
+                match self.stack_input(group, &group.parts[b]).await {
+                    Ok(Some((patch, _))) => patches.push(patch),
+                    Ok(None) => {}
                     Err(why) => {
                         let text = format!("part {}: {why}", b + 1);
                         group.parts[at].state = PartState::Blocked;
@@ -906,7 +956,7 @@ impl Manager {
                     }
                 }
             }
-            let refs: Vec<&Path> = patches.iter().map(PathBuf::as_path).collect();
+            let refs: Vec<&Path> = patches.iter().map(|p| p.0.as_path()).collect();
             let dir = self.store.group_dir(&group.id);
             let out = dir.join(format!("start-{}.patch", part.label));
             let (Some(base), Some(root)) = (&group.base, &group.root) else {
@@ -977,7 +1027,7 @@ impl Manager {
         let (Some(base), Some(root)) = (&group.base, &group.root) else {
             return out;
         };
-        let mut taken: Vec<(usize, PathBuf, BTreeSet<String>)> = Vec::new();
+        let mut taken = Vec::new();
         let mut left: Vec<usize> = Vec::new();
         for &at in order {
             let part = &group.parts[at];
@@ -986,14 +1036,13 @@ impl Manager {
             } else if let Some(b) = left.iter().find(|b| needs(&group.parts, at, **b)) {
                 Some(format!("builds on part {}", group.parts[*b].label))
             } else {
-                match self.stack_input(group, part) {
-                    Ok(run) => {
-                        match run.patch {
-                            Some(patch) => {
-                                taken.push((at, PathBuf::from(patch), paths(&run.changed_files)))
-                            }
-                            None => out.unchanged.push(part.label.clone()),
-                        }
+                match self.stack_input(group, part).await {
+                    Ok(Some((patch, files))) => {
+                        taken.push((at, patch, files));
+                        None
+                    }
+                    Ok(None) => {
+                        out.unchanged.push(part.label.clone());
                         None
                     }
                     Err(why) => Some(why),
@@ -1007,7 +1056,7 @@ impl Manager {
                 left.push(at);
             }
         }
-        let refs: Vec<&Path> = taken.iter().map(|(_, p, _)| p.as_path()).collect();
+        let refs: Vec<&Path> = taken.iter().map(|(_, p, _)| p.0.as_path()).collect();
         let dir = self.store.group_dir(&group.id);
         let file = dir.join("combined.patch");
         // Readers of a group its core left combine it too: each works on files of
@@ -1070,7 +1119,15 @@ impl Manager {
                 }
             }
         }
-        if group.check_required && out.conflicts.is_empty() && temp.exists() {
+        if out.conflicts.is_empty() && integrated.commit != base.commit {
+            match workspace::tree(Path::new(root), &integrated.commit).await {
+                Ok(tree) => out.result_tree = Some(tree),
+                Err(e) => out
+                    .conflicts
+                    .push(format!("cannot identify the combined patch: {e}")),
+            }
+        }
+        if group.check_required && out.conflicts.is_empty() && out.result_tree.is_some() {
             match check {
                 None => out.conflicts.push(
                     "interrupted before the integration check was recorded; it was not repeated"
@@ -1093,7 +1150,7 @@ impl Manager {
                 }
             }
         }
-        if out.conflicts.is_empty() && temp.exists() {
+        if out.conflicts.is_empty() && out.result_tree.is_some() {
             match std::fs::rename(&temp, &file) {
                 Ok(()) => out.patch = Some(file.display().to_string()),
                 Err(e) => out
@@ -1279,6 +1336,10 @@ impl Manager {
                 }
                 _ => Integration::Unproven,
             };
+        } else if combined.result_tree.is_some_and(|tree| tree != step.after) {
+            return Err(Failure::invalid(
+                "the combined patch no longer reproduces the full batch",
+            ));
         }
         Ok(step)
     }

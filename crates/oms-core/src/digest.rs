@@ -89,8 +89,13 @@ static MILESTONE: LazyLock<Regex> = LazyLock::new(|| {
         r#"|[{\[]\s*["']"#,
     ))
 });
-static NOT_FINITE: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r#"(?i)[\s:=(\["',]([+-]?inf|[+-]?nan)\b"#));
+// `INF message` is a log level, not the first non-finite measurement.
+static NOT_FINITE: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)^\s*(?:[+-]?nan\b|[+-]inf\b|inf(?:\s*$|[,;\]]))",
+        r#"|(?:\S\s+|[:=(\["',])[+-]?(?:inf|nan)\b"#,
+    ))
+});
 /// What differs between two steps of one series is a number or a bar.
 static DIGITS: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"[+-]?\d[\d.]*(?:e[+-]?\d+)?|[█▉▊▋▌▍▎▏▓▒░]+|\s+"));
@@ -130,8 +135,38 @@ static WARNED: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bwarn(ing)?s?\b
 /// Totals that count no failure.
 static NONE_FAILED: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
-        r"(?i)\b(0|no) (errors?|failed|failures?|warnings?)\b|\b(failed|failures|errors|warnings|fail)[:=]? 0\b",
+        r"(?i)\b(0|no) (errors?|failed|failures?|warnings?)\b|\b(failed|failures|errors|warnings|fail)(?:[:=]\s*|\s+)0\b",
     )
+});
+/// Numerical or training divergence, beyond plain NaN/Inf tokens.
+static DIVERGED: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)\b(diverged|diverging)\b",
+        r"|\b(loss|grad(?:ient)?s?)\s+(exploded|overflow(?:ed|ing)?)\b",
+    ))
+});
+/// A saved or written checkpoint with concrete action or path, not prose about checkpointing.
+static CHECKPOINT: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)\b(saved|saving|wrote|written|writing|persisted|exported)\b.{0,40}\b(checkpoint|ckpt|model|weights)\b",
+        r"|(?i)\b(checkpoint|ckpt)\b.{0,30}\b(saved|written|persisted|exported)\b",
+        r"|(?i)\b(checkpoint|ckpt)\b[\s:=]+(\S*(/|\.(pt|pth|ckpt|safetensors|bin|onnx|h5)\b)|\d+)",
+    ))
+});
+/// Numeric throughput rates, avoiding prose mentions of throughput.
+static THROUGHPUT: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)\b\d+(?:\.\d+)?\s*(?:tok(?:ens?)?|samples?|examples?|steps?|iters?|it|img|images?|frames?|rows?|items?|req(?:uests?)?)/(?:s|sec)\b",
+        r"|(?i)\b\d+(?:\.\d+)?\s*(?:s/it|ms/step|ms/iter|tflops|gflops|fps|[mgk]b/s)\b",
+        r"|(?i)\bthroughput\b[\s:=]+\d+(?:\.\d+)?",
+    ))
+});
+/// Wall-clock or elapsed durations with explicit units or clock format.
+static WALL_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)\b(?:wall[_ -]?time|elapsed(?:[_ -]?time)?|total[_ -]?time|train(?:ing)?[_ -]?time|runtime|duration)\b[\s:=]+\d+(?:\.\d+)?(?:\s*(?:ms|s|sec|m|min|h|hr)\b|:\d{2})",
+        r"|(?i)\b(?:done|finished|completed)\b.{0,60}\bin\s+(?:\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h|hr)\b|\d{1,2}:\d{2}(?::\d{2})?)",
+    ))
 });
 
 fn bare(line: &str) -> &str {
@@ -367,8 +402,8 @@ impl<'a> Output<'a> {
         Digest { text: out, dropped }
     }
 
-    /// At most `max` bytes: the end, failed checks, what failed with the lines around it,
-    /// then warnings, then the beginning, as far as there is room.
+    /// At most `max` bytes. Keep the tail and single-line diagnostic anchors
+    /// before filling the remaining space with context, warnings and the start.
     pub fn summary(&self, max: usize) -> String {
         let mut short = self.reduced().text;
         if short.len() <= max {
@@ -406,30 +441,59 @@ impl<'a> Output<'a> {
             }
         }
         room += end;
-        let mut seen = HashSet::new();
-        for (pattern, before, after) in [(&ASSERTED, 3, 60), (&FAILED, 3, 5), (&WARNED, 0, 2)] {
-            for at in 0..lines.len() {
-                let line = settled(lines[at]).0;
-                if noise[at]
-                    || !pattern.is_match(&NONE_FAILED.replace_all(line, ""))
-                    || !seen.insert(line.trim())
-                {
-                    continue;
-                }
-                if !take(at, &mut room, &mut chosen) {
+        let matches = |at: usize, pattern: &Regex| {
+            !noise[at] && pattern.is_match(&NONE_FAILED.replace_all(settled(lines[at]).0, ""))
+        };
+        let take_near = |at: usize,
+                         before: usize,
+                         after: usize,
+                         room: &mut usize,
+                         chosen: &mut BTreeSet<usize>| {
+            if !take(at, room, chosen) {
+                return false;
+            }
+            for near in at + 1..=at + after {
+                if lines.get(near).is_none_or(|l| l.trim().is_empty()) {
                     break;
                 }
-                for near in at + 1..=at + after {
-                    if lines.get(near).is_none_or(|l| l.trim().is_empty()) {
-                        break;
-                    }
-                    take(near, &mut room, &mut chosen);
+                take(near, room, chosen);
+            }
+            for near in (at.saturating_sub(before)..at).rev() {
+                if lines[near].trim().is_empty() {
+                    break;
                 }
-                for near in (at.saturating_sub(before)..at).rev() {
-                    if lines[near].trim().is_empty() {
-                        break;
-                    }
-                    take(near, &mut room, &mut chosen);
+                take(near, room, chosen);
+            }
+            true
+        };
+
+        // An early assertion can have a long traceback; reserve the first and
+        // last failures before spending room on any one failure's context.
+        let mut errors = (0..lines.len()).filter(|&at| matches(at, &FAILED));
+        for at in [errors.next(), errors.next_back()].into_iter().flatten() {
+            take(at, &mut room, &mut chosen);
+        }
+        if let Some(at) = (0..lines.len()).find(|&at| {
+            let line = settled(lines[at]).0;
+            !noise[at] && (NOT_FINITE.is_match(line) || DIVERGED.is_match(line))
+        }) {
+            take(at, &mut room, &mut chosen);
+        }
+        for pattern in [&*CHECKPOINT, &*THROUGHPUT, &*WALL_TIME] {
+            if let Some(at) =
+                (0..lines.len()).rfind(|&at| !noise[at] && pattern.is_match(settled(lines[at]).0))
+            {
+                take(at, &mut room, &mut chosen);
+            }
+        }
+        let mut seen = HashSet::new();
+        for (pattern, before, after) in [(&ASSERTED, 3, 60), (&FAILED, 3, 5), (&WARNED, 0, 2)] {
+            for (at, raw) in lines.iter().enumerate() {
+                if !matches(at, pattern) || !seen.insert(settled(raw).0.trim()) {
+                    continue;
+                }
+                if !take_near(at, before, after, &mut room, &mut chosen) {
+                    break;
                 }
             }
         }
@@ -876,5 +940,96 @@ mod tests {
         }
         let none = summary(&rows(300, "1 passed, 0 errors in file §"), 1000);
         has(&none, &["file 0\n", "file 299"]);
+    }
+
+    #[test]
+    fn summary_keeps_root_final_error_divergence_and_run_metrics() {
+        let log = rows(30, "init: loaded shard §")
+            + "INF startup complete\n"
+            + "error: root cause: dataloader shard 0 corrupt\n"
+            + &rows(80, "error: retry worker § failed on batch §")
+            + &rows(12, "saved checkpoint ckpt/step_§.pt")
+            + &rows(30, "worker § flushed telemetry buffer")
+            + "step 412 | loss=nan | grad_norm=inf\n"
+            + &rows(30, "worker § syncing metrics")
+            + "throughput: 1842.5 tok/s\n"
+            + "wall_time: 183.4s\n"
+            + &rows(30, "worker § draining queue")
+            + "fatal: training aborted after unrecoverable NCCL timeout\n"
+            + &rows(100, "teardown: releasing worker § handle");
+        let short = summary(&log, 2500);
+        assert!(short.len() <= 2500, "{}", short.len());
+        has(
+            &short,
+            &[
+                "error: root cause: dataloader shard 0 corrupt",
+                "fatal: training aborted after unrecoverable NCCL timeout",
+                "step 412 | loss=nan | grad_norm=inf",
+                "saved checkpoint ckpt/step_11.pt",
+                "throughput: 1842.5 tok/s",
+                "wall_time: 183.4s",
+                "[lines ",
+            ],
+        );
+        assert!(
+            short.matches("saved checkpoint").count() <= 2,
+            "over-retained checkpoints:\n{short}"
+        );
+        // Gaps and retained lines must reconstruct the original line numbers.
+        let raw: Vec<_> = log.lines().collect();
+        let mut at = 0;
+        for line in short.lines() {
+            if let Some(span) = line
+                .strip_prefix("[lines ")
+                .and_then(|s| s.strip_suffix(" left out]"))
+            {
+                let (first, last) = span.split_once('-').unwrap();
+                assert_eq!(first.parse::<usize>().unwrap(), at + 1);
+                at = last.parse().unwrap();
+            } else {
+                assert_eq!(line, raw[at]);
+                at += 1;
+            }
+        }
+        assert_eq!(at, raw.len());
+    }
+
+    #[test]
+    fn summary_avoids_metric_and_zero_error_false_positives() {
+        for line in [
+            "INF startup complete",
+            "  INF: loading weights",
+            "INF 2026-01-01 ready",
+        ] {
+            assert!(!NOT_FINITE.is_match(line), "{line}");
+        }
+        for line in ["inf", "  -Inf", "NaN", "inf,0", "INF step 3 loss=inf"] {
+            assert!(NOT_FINITE.is_match(line), "{line}");
+        }
+        let zero_steps = rows(80, "step § | loss 1.2 | errors=0 | failed=0 | warnings=0");
+        let reduced = reduce(&zero_steps);
+        assert!(reduced.dropped > 70, "{}", reduced.text);
+
+        let log = rows(60, "startup: worker § ready")
+            + "info: gradient checkpointing enabled\n"
+            + "note: throughput was lower than expected in dry run\n"
+            + "note: the duration of each epoch depends on batch size\n"
+            + "note: behaviors may diverge in v2\n"
+            + "status: batch ok errors=0 failed=0\n"
+            + &rows(60, "cleanup: worker § done");
+        let short = summary(&log, 1000);
+        assert!(short.len() <= 1000, "{}", short.len());
+        for noise_line in [
+            "gradient checkpointing enabled",
+            "throughput was lower than expected",
+            "duration of each epoch",
+            "behaviors may diverge",
+            "errors=0 failed=0",
+        ] {
+            assert!(
+                !short.contains(noise_line),
+                "false positive retained {noise_line:?}:\n{short}"
+            );
+        }
     }
 }

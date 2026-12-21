@@ -1143,9 +1143,38 @@ pub(crate) async fn patched(
     git(repo, &args, env).await.map(drop)
 }
 
+/// Git accepts a patch truncated between files. Replay it into a separate index
+/// and compare the entire tree, including modes and binary content.
+pub(crate) async fn check_patch(
+    repo: &Path,
+    base: &str,
+    patch: &Path,
+    index: &Path,
+    expected: &str,
+) -> Result<()> {
+    let env = [("GIT_INDEX_FILE", index)];
+    patched(repo, base, patch, &env).await?;
+    let actual = git(repo, &["write-tree"], &env).await?;
+    if actual.trim() != expected.trim() {
+        return Err(Failure::invalid(
+            "the patch does not reproduce the complete tree",
+        ));
+    }
+    Ok(())
+}
+
+/// Identity of a worker's contribution, independent of the patch filename.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct PatchIdentity {
+    pub base: String,
+    pub bytes: u64,
+    pub tree: String,
+}
+
 /// What a worker left behind.
 #[derive(Default)]
 pub struct Change {
+    pub identity: Option<PatchIdentity>,
     pub files: Vec<String>,
     /// Paths it made that no patch can carry.
     pub left_out: Vec<String>,
@@ -1256,6 +1285,9 @@ impl Base {
         ]
         .concat();
         git(repo, &args, &[]).await?;
+        let checked = check_patch(repo, &before, out, index, &tree).await;
+        let _ = std::fs::remove_file(index);
+        checked?;
         let date = git(repo, &["log", "-1", "--format=%ct", &self.commit], &[]).await?;
         let commit = commit_tree(repo, &tree, &self.commit, date.trim()).await?;
         Ok((
@@ -1377,13 +1409,25 @@ impl Checkout {
         let (marked, converted) = uncovered(&self.path, &env, self.made, written).await?;
         left_out.extend(marked);
         left_out.extend(self.lossy(&env, converted, &tmp.join("files")).await);
-        if !files.is_empty() {
+        let identity = if files.is_empty() {
+            None
+        } else {
             let output = format!("--output={}", patch.display());
             let args = ["--cached", "--binary", &output, &self.base];
             git(&self.path, &[&["diff"], &PATCH[..], &args].concat(), &env).await?;
-            self.check(patch, &tmp.join("check")).await?;
-        }
+            let tree = git(&self.path, &["write-tree"], &env)
+                .await?
+                .trim()
+                .to_string();
+            check_patch(&self.path, &self.base, patch, &tmp.join("check"), &tree).await?;
+            Some(PatchIdentity {
+                base: self.base.clone(),
+                bytes: patch.metadata()?.len(),
+                tree,
+            })
+        };
         Ok(Change {
+            identity,
             files: files
                 .lines()
                 .map(|line| {
@@ -1435,11 +1479,6 @@ impl Checkout {
             !out.starts_with(LFS) && !std::fs::read(self.path.join(&path)).is_ok_and(same)
         });
         names
-    }
-
-    /// Git reports success for a patch that a full disk cut short.
-    async fn check(&self, patch: &Path, index: &Path) -> Result<()> {
-        patched(&self.path, &self.base, patch, &[("GIT_INDEX_FILE", index)]).await
     }
 
     /// The copy starts without ignored files and with empty submodules, so what
@@ -1650,7 +1689,15 @@ mod tests {
         for size in [0, whole.len() / 2, whole.len() - 1] {
             std::fs::write(&patch, &whole[..size]).unwrap();
             assert!(
-                copy.check(&patch, &tmp.join("check")).await.is_err(),
+                check_patch(
+                    &copy.path,
+                    &copy.base,
+                    &patch,
+                    &tmp.join("check"),
+                    &change.identity.as_ref().unwrap().tree
+                )
+                .await
+                .is_err(),
                 "cut at {size}"
             );
         }

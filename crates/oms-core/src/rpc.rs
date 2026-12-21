@@ -310,6 +310,9 @@ fn report(report: &Report) -> Value {
     let mut group = serde_json::to_value(&report.group).unwrap_or_default();
     if let Some(map) = group.as_object_mut() {
         map.remove("owner");
+        if let Some(combined) = map.get_mut("combined").and_then(Value::as_object_mut) {
+            combined.remove("result_tree");
+        }
     }
     json!({
         "group": group,
@@ -318,12 +321,14 @@ fn report(report: &Report) -> Value {
     })
 }
 
-/// A run as clients see it: process identities stay inside the core.
+/// Process identities and stored integrity evidence stay inside the core.
 pub fn view(run: &RunRecord) -> Value {
     let mut row = serde_json::to_value(run).unwrap_or_default();
     if let Some(map) = row.as_object_mut() {
         map.remove("owner");
         map.remove("child");
+        map.remove("patch_identity");
+        map.remove("local_config");
         map.insert("task".into(), crate::scrub::head(&run.task, 400).into());
     }
     row

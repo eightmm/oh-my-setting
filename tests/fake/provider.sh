@@ -102,7 +102,8 @@ say() {
     claude) printf '{"type":"assistant","message":{"model":"served","content":[{"type":"text","text":"%s"}]}}\n' "$1" ;;
     agy) printf '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"%s"}}\n' "$1" ;;
     kiro-cli) printf '{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"%s\\n"}}}}\n' "$1" ;;
-    pi) printf '{"type":"message_end","message":{"role":"assistant","model":"served","content":[{"type":"text","text":"%s"}],"stopReason":"stop"}}\n' "$1" ;;
+    pi) if [ -f "$HOME/pi.reply" ]; then cat "$HOME/pi.reply"
+        else printf '{"type":"message_end","message":{"role":"assistant","model":"served","content":[{"type":"text","text":"%s"}],"stopReason":"stop"}}\n' "$1"; fi ;;
     esac
 }
 end() {

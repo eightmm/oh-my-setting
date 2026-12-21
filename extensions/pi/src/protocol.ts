@@ -386,7 +386,8 @@ export type GoalOp =
 	/** `asked`: the user began this turn, so the model may end an active goal. */
 	| { op: "clear"; goal_id?: string; unreadable_only?: boolean; model?: boolean; asked?: boolean }
 	| { op: "stop"; goal_id?: string; reason: string }
-	| { op: "move"; to: string }
+	/** `goal_id`: seen before the handoff. A core that does not know it refuses the move. */
+	| { op: "move"; to: string; goal_id: string }
 	| { op: "update"; goal_id?: string; progress?: string; item?: number; evidence?: string; run?: string }
 	/** `run`: the check's run, which the core verifies; CI it reads itself. */
 	| { op: "settle"; goal_id?: string; turn?: number; tools: number; tokens: number; continued: boolean; run?: string; said: string; signature: string };

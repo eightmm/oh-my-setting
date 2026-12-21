@@ -39,10 +39,24 @@ pub struct Want<'a> {
 pub struct Author<'a> {
     pub login: &'a str,
     pub model: Option<&'a str>,
+    pub served: Option<&'a str>,
     pub vendor: Option<&'static str>,
 }
 
 impl Want<'_> {
+    /// A provider may report an alias. Neither the requested route nor its
+    /// reported identity is an independent checker on the same account.
+    fn made_by(&self, login: &str, model: &str) -> bool {
+        let Some(a) = self.author.filter(|a| a.login == login) else {
+            return false;
+        };
+        let id = crate::served::normalize(model);
+        [a.model, a.served]
+            .into_iter()
+            .flatten()
+            .any(|m| crate::served::normalize(m) == id)
+    }
+
     /// Consent belongs to a login that was named; OMS never picks a paid one.
     fn agreed(&self) -> Option<&str> {
         self.paid.filter(|_| self.provider.is_some())
@@ -57,6 +71,43 @@ pub struct Choice {
     pub reasons: Vec<String>,
 }
 
+impl Choice {
+    /// The slots belong to this exact route. Reuse admission, not ranking:
+    /// one login can mix local, subscription and paid models.
+    pub(crate) fn recheck<'a>(
+        &'a self,
+        mut want: Want<'a>,
+        before: &Status,
+        after: &Status,
+        cfg: &Config,
+        project: &Project,
+        fallback: bool,
+    ) -> Result<()> {
+        want.model = Some(&self.model.id);
+        let fresh = candidate(&want, after, cfg, project, fallback)?;
+        if before.program != after.program
+            || before.account != after.account
+            || before.provider != after.provider
+            || before.billing != after.billing
+            || self.model.billing != fresh.model.billing
+            || self.model.execution_location != fresh.model.execution_location
+            || self.model.quota_group != fresh.model.quota_group
+            || self.model.local_config(before.version.as_deref())
+                != fresh.model.local_config(after.version.as_deref())
+            || self.effort != fresh.effort
+        {
+            return Err(Failure::new(
+                FailureKind::BillingBlocked,
+                format!(
+                    "{} {} changed while waiting; check its route again",
+                    self.provider, self.model.id
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Plan {
     /// First entry runs; the rest are fallbacks in order.
@@ -66,6 +117,9 @@ pub struct Plan {
     /// `order`, and choices past `max_fallbacks`. Kept out of the run's notes.
     #[serde(skip)]
     pub others: Vec<Excluded>,
+    /// Advisory only. Never a fallback or a reason to dispatch.
+    #[serde(skip)]
+    pub(crate) local_option: Option<Choice>,
 }
 
 impl Plan {
@@ -185,13 +239,17 @@ pub fn plan(
             .ok_or_else(|| Failure::invalid(format!("unknown provider `{id}`")))?;
         match candidate(want, status, cfg, project, order > 0) {
             Ok(mut choice) => {
-                let theirs = choice.model.vendor.as_deref().or(vendor(&status.vendor));
+                let theirs =
+                    choice
+                        .model
+                        .vendor
+                        .as_deref()
+                        .or_else(|| match status.provider.as_str() {
+                            "claude" | "codex" => vendor(&status.vendor),
+                            _ => None,
+                        });
                 // A result is not checked by the model that made it.
-                let model = crate::served::normalize(&choice.model.id);
-                if let Some(a) = want.author
-                    && a.login == id
-                    && a.model.map(crate::served::normalize) == Some(model)
-                {
+                if want.made_by(id, &choice.model.id) {
                     let text = format!(
                         "{id} with {} made the result under check; name another of its models, or let another account check it",
                         choice.model.id
@@ -263,6 +321,7 @@ pub fn plan(
         }
     }
     let mut aside = None;
+    let mut local_option = None;
     let local_login = want.local.filter(|_| want.provider.is_none());
     if let Some(status) = local_login.and_then(|id| statuses.iter().find(|s| s.id == id))
         && !ranked.iter().any(|(_, _, c)| c.provider == status.id)
@@ -271,7 +330,19 @@ pub fn plan(
             .iter()
             .any(|m| m.billing == Some(Billing::Local))
     {
-        match local(want, status, cfg, project) {
+        let automatic = lane(want);
+        if automatic.is_err() && !want.resume && want.diff_bytes.is_some() {
+            local_option = local(want, status, cfg, project, "explicit selection").ok();
+        }
+        match automatic
+            .map_err(|why| {
+                Failure::new(
+                    FailureKind::PermissionDenied,
+                    format!("local models: {why}"),
+                )
+            })
+            .and_then(|lane| local(want, status, cfg, project, &lane))
+        {
             Ok(mut choice) => {
                 let first = want.profile == Profile::Fast;
                 choice.reasons.push(
@@ -330,16 +401,7 @@ pub fn plan(
                     s.yes, s.of
                 ));
             }
-            tied.sort_by_key(|(_, _, c)| {
-                let s = score(c).expect("all sampled above");
-                if 4 * s.yes >= 3 * s.of {
-                    0
-                } else if 2 * s.yes >= s.of {
-                    1
-                } else {
-                    2
-                }
-            });
+            tied.sort_by_key(|(_, _, c)| score(c).expect("all sampled above").band());
         }
     }
     // `stop` forbids moving past a spent provider, not having one further down.
@@ -412,6 +474,7 @@ pub fn plan(
         choices,
         excluded,
         others: others.chain(aside).collect(),
+        local_option,
     })
 }
 
@@ -469,13 +532,7 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
     let window = model
         .context_window
         .ok_or("its context window is not known")?;
-    // A rough count: the other half is for its instructions, what it reads and its answer.
-    let tokens = (want.task_bytes + want.diff_bytes.unwrap_or(0)) / 4;
-    if tokens as u64 * 2 > window {
-        return Err(format!(
-            "the request, about {tokens} tokens, takes more than half of its {window}"
-        ));
-    }
+    context_budget(want, window)?;
     // Doctor reads the last answer, however old; a run asks again if it is older.
     let age = now - health.checked_at;
     let when = if age >= crate::provider::pi::HEALTH_SECS {
@@ -489,10 +546,30 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
     ))
 }
 
+/// A sizing estimate, not a tokenizer. Reserve half the window for instructions,
+/// file reads and the answer; a named local model needs the same headroom.
+fn context_budget(want: &Want<'_>, window: u64) -> std::result::Result<(), String> {
+    let tokens = want
+        .task_bytes
+        .saturating_add(want.diff_bytes.unwrap_or(0))
+        .div_ceil(4);
+    if window == 0 || tokens as u64 > window / 2 {
+        return Err(format!(
+            "the request, about {tokens} tokens, takes more than half of its {window} token context"
+        ));
+    }
+    Ok(())
+}
+
 /// A model on a computer of the user's for a request that named none, or why none.
-fn local(want: &Want<'_>, status: &Status, cfg: &Config, project: &Project) -> Result<Choice> {
+fn local(
+    want: &Want<'_>,
+    status: &Status,
+    cfg: &Config,
+    project: &Project,
+    lane: &str,
+) -> Result<Choice> {
     let skip = |kind, text: String| Failure::new(kind, format!("local models: {text}"));
-    let lane = lane(want).map_err(|e| skip(FailureKind::PermissionDenied, e))?;
     let excluded = cfg.provider(&status.provider).exclude.unwrap_or_default();
     let mut why = Vec::new();
     let mut found = None;
@@ -506,8 +583,10 @@ fn local(want: &Want<'_>, status: &Status, cfg: &Config, project: &Project) -> R
             Err("excluded in the config".into())
         } else if project.denies(&status.provider, &model.id) {
             Err("denied by this project".into())
+        } else if want.made_by(&status.id, &model.id) {
+            Err("made the result under check".into())
         } else {
-            eligible(want, model, &lane)
+            eligible(want, model, lane)
         };
         match verdict {
             Ok(reason)
@@ -644,6 +723,11 @@ fn candidate(
         );
     }
     let (model, why) = pick_model(want, status, &settings, project)?;
+    if model.billing == Some(Billing::Local)
+        && let Some(window) = model.context_window
+    {
+        context_budget(want, window).map_err(Failure::invalid)?;
+    }
     let by = match want.provider {
         Some(_) => "provider named by the caller",
         None => "provider chosen by OMS",
@@ -704,15 +788,11 @@ fn pick_model(
         })
     };
     // A verify passes over the model that made the result under check.
-    let author = want
-        .author
-        .filter(|a| a.login == status.id)
-        .and_then(|a| a.model);
-    let author = author.map(crate::served::normalize);
+    let author = want.author.filter(|a| a.login == status.id);
     let usable = |m: &&ModelInfo| {
         own(m)
             && !excluded.iter().any(|x| m.id.contains(x.as_str()))
-            && author.as_deref() != Some(crate::served::normalize(&m.id).as_str())
+            && !want.made_by(&status.id, &m.id)
     };
     for fragment in settings.fragments(want.profile) {
         let hit = status
@@ -966,6 +1046,7 @@ mod tests {
             Some(Author {
                 login,
                 model: Some(model),
+                served: None,
                 vendor,
             })
         };
@@ -1647,6 +1728,49 @@ mod tests {
             ..fast(Action::Ask)
         };
         assert_eq!(ids(&go(&named, &s).unwrap()), ["claude"]);
+    }
+
+    #[test]
+    fn a_queued_writer_rechecks_the_exact_route_not_the_new_default() {
+        let before = all().remove(0);
+        let w = Want {
+            mode: Mode::Write,
+            provider: Some("codex"),
+            ..want(Action::Delegate)
+        };
+        let choice = go(&w, std::slice::from_ref(&before))
+            .unwrap()
+            .choices
+            .remove(0);
+        let check = |s: &Status| {
+            choice.recheck(
+                w.clone(),
+                &before,
+                s,
+                &Config::default(),
+                &Project::default(),
+                false,
+            )
+        };
+        let mut fresh = before.clone();
+        fresh.models.reverse();
+        check(&fresh).unwrap();
+        fresh.models.retain(|m| m.id != choice.model.id);
+        assert_eq!(
+            check(&fresh).unwrap_err().kind,
+            FailureKind::UnsupportedModel
+        );
+        let mut fresh = before.clone();
+        fresh
+            .capabilities
+            .set(Capability::Write, Support::Unavailable);
+        assert_eq!(
+            check(&fresh).unwrap_err().kind,
+            FailureKind::PermissionDenied
+        );
+        let mut fresh = before.clone();
+        fresh.account = Some("different".into());
+        assert_eq!(check(&fresh).unwrap_err().kind, FailureKind::BillingBlocked);
     }
 
     #[test]
