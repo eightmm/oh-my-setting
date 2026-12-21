@@ -42,6 +42,14 @@ enum Row {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Ran {
+    // The direct reader sees the tag; the enum reader has already consumed
+    // it. Track it so duplicate tags are errors in either representation.
+    #[serde(default, rename = "row", skip_serializing)]
+    _tag: serde::de::IgnoredAny,
+    // Validate unknown values too, as the tagged reader does, without
+    // buffering the known fields that account for nearly every ledger row.
+    #[serde(flatten, skip_serializing)]
+    _extensions: serde::de::IgnoredAny,
     id: String,
     /// The login's name in OMS, such as `codex-work`; never the account behind it.
     login: String,
@@ -110,9 +118,31 @@ fn append(file: &Path, row: &impl Serialize) -> bool {
         .is_ok()
 }
 
-/// The rows of both files, the older first, read a line at a time. A line that is too
-/// long, not UTF-8 or does not parse is skipped.
+impl Row {
+    /// Choosing a variant by its tag makes serde buffer every field first. Most rows
+    /// are runs, written with the tag in front, so read those as they are; anything
+    /// else goes the general way.
+    fn parse(text: &str) -> Option<Self> {
+        if text.starts_with(r#"{"row":"run","#) {
+            serde_json::from_str(text).ok().map(Row::Run)
+        } else {
+            serde_json::from_str(text).ok()
+        }
+    }
+}
+
+/// The rows of both files, the older first; a line that does not parse is skipped.
 fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
+    lines(file, |text| {
+        if let Ok(row) = serde_json::from_str(text) {
+            accept(row);
+        }
+    });
+}
+
+/// The lines of both files, the older first, read one at a time. A line that is too
+/// long or not UTF-8 is skipped.
+fn lines(file: &Path, mut accept: impl FnMut(&str)) {
     let mut line = Vec::new();
     for path in [file.with_extension("jsonl.1").as_path(), file] {
         let Ok(open) = fs::File::open(path) else {
@@ -129,11 +159,8 @@ fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
                 if input.skip_until(b'\n').is_err() {
                     break;
                 }
-            } else if let Some(row) = std::str::from_utf8(&line)
-                .ok()
-                .and_then(|text| serde_json::from_str(text).ok())
-            {
-                accept(row);
+            } else if let Ok(text) = std::str::from_utf8(&line) {
+                accept(text);
             }
         }
     }
@@ -181,6 +208,8 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
     }
     let usage = run.usage.clone().unwrap_or_default();
     let row = Row::Run(Ran {
+        _tag: serde::de::IgnoredAny,
+        _extensions: serde::de::IgnoredAny,
         id: run.id.clone(),
         login: login.clone(),
         provider: provider.into(),
@@ -347,22 +376,24 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdi
     let mut runs: HashMap<String, Ran> = HashMap::new();
     let mut verdicts: HashMap<String, Verdict> = HashMap::new();
     let mut applied: HashSet<String> = HashSet::new();
-    rows(&place(store, "runs.jsonl"), |row| match row {
+    lines(&place(store, "runs.jsonl"), |text| match Row::parse(text) {
         // A run settled twice, as after a recovery, counts once, as it was last.
-        Row::Run(r) if r.finished >= since => {
-            runs.insert(r.id.clone(), r);
+        // Its ID is only the key until every row is read.
+        Some(Row::Run(mut r)) if r.finished >= since => {
+            runs.insert(std::mem::take(&mut r.id), r);
         }
-        Row::Run(_) => {}
-        Row::Verdict { id, verdict, .. } => {
+        Some(Row::Run(_)) | None => {}
+        Some(Row::Verdict { id, verdict, .. }) => {
             verdicts.insert(id, verdict);
         }
-        Row::Applied { id, .. } => {
+        Some(Row::Applied { id, .. }) => {
             applied.insert(id);
         }
     });
-    runs.into_values().map(move |r| {
-        let judged = verdicts.get(&r.id).copied();
-        let used = applied.contains(&r.id);
+    runs.into_iter().map(move |(id, mut r)| {
+        let judged = verdicts.get(&id).copied();
+        let used = applied.contains(&id);
+        r.id = id;
         (r, judged, used)
     })
 }
@@ -957,6 +988,40 @@ mod tests {
             assert_eq!(seen, want, "{len}");
         }
         let _ = fs::remove_dir_all(top);
+    }
+
+    #[test]
+    fn a_run_reads_the_same_wherever_its_tag_is() {
+        let tag = r#""row":"run""#;
+        let fields = r#""id":"r1","login":"l","provider":"p","model":null,"action":"ask","mode":"read_only","status":"failed","failure":"timeout","created":1,"started":null,"finished":2,"fallbacks":0,"verified":null,"patch":false,"input_tokens":3,"output_tokens":4,"credits":1,"later":{"a":[1]}"#;
+        let front = Row::parse(&format!("{{{tag},{fields}}}\r\n"));
+        let Some(Row::Run(r)) = &front else {
+            panic!("{front:?}");
+        };
+        assert_eq!((r.id.as_str(), r.credits), ("r1", Some(1.0)));
+        assert_eq!((r.task_kind.as_deref(), r.cached_tokens), (None, None));
+        for other in [
+            format!("{{{fields},{tag}}}"),
+            format!("{{ {tag}, {fields} }}"),
+            format!("{{{tag},{fields}}}").replace("r1", r#"r\u0031"#),
+        ] {
+            assert_eq!(format!("{:?}", Row::parse(&other)), format!("{front:?}"));
+        }
+        for bad in [
+            format!("{{{tag},{fields}"),
+            format!("{{{tag},{fields},\"id\":\"twice\"}}"),
+            format!("{{{tag},{fields},{tag}}}"),
+            format!(r#"{{{tag},{fields},"unknown":1e999}}"#),
+            format!(r#"{{{tag},{fields},"r\u006fw":"applied"}}"#),
+            format!("{{\"row\":\"ran\",{fields}}}"),
+            format!("{{{tag},\"id\":\"r1\"}}"),
+        ] {
+            assert!(Row::parse(&bad).is_none(), "{bad}");
+        }
+        assert!(matches!(
+            Row::parse(r#"{"row":"verdict","id":"r1","at":1,"verdict":"accepted"}"#),
+            Some(Row::Verdict { .. })
+        ));
     }
 
     #[test]
