@@ -445,6 +445,9 @@ pub struct RunRecord {
     /// verifies the model only at that address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
+    /// Fingerprint of the local catalog and harness at dispatch, not a credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_config: Option<String>,
     /// What the provider says it served; it can differ from the request.
     pub served_model: Option<String>,
     /// The served model is of another vendor than the one asked for.
@@ -545,6 +548,7 @@ impl RunRecord {
             provider: None,
             model: None,
             endpoint: None,
+            local_config: None,
             served_model: None,
             served_mismatch: false,
             served_note: None,

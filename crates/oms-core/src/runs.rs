@@ -94,7 +94,7 @@ const PARKS: u32 = 3;
 /// The login whose models on the user's computers OMS may pick unnamed.
 const LOCAL_LOGIN: &str = "pi";
 
-/// Login, model and, for a model on a computer of the user's, its address.
+/// Login, model and, for a local model, its catalog configuration.
 type Tried = (String, String, Option<String>);
 
 /// A worker's places: held until dropped, or which of them were all taken.
@@ -617,14 +617,21 @@ impl Manager {
                     run.model,
                     run.finished_at,
                 ) {
-                    let last: &mut i64 = at.entry((login, model, run.endpoint)).or_default();
+                    if run.endpoint.is_some() && run.local_config.is_none() {
+                        continue; // Old successes prove nothing about today's local catalog.
+                    }
+                    let last: &mut i64 = at.entry((login, model, run.local_config)).or_default();
                     *last = end.max(*last);
                 }
             }
             at
         });
         for model in &mut status.models {
-            let key = (status.id.clone(), model.id.clone(), model.endpoint.clone());
+            let key = (
+                status.id.clone(),
+                model.id.clone(),
+                model.local_config(status.version.as_deref()),
+            );
             model.last_verified_at = seen.get(&key).copied();
             model.health = crate::provider::pi::kept_health(&self.store, model);
         }
@@ -900,17 +907,56 @@ impl Manager {
         let costs =
             crate::blocking(move || Ok(crate::usage::costs(&store, req.action, req.mode())))
                 .await?;
-        for choice in &mut plan.choices {
+        let mut ranked = Vec::new();
+        for choice in plan.choices.iter_mut().chain(plan.local_option.iter_mut()) {
+            let status = statuses.iter().find(|s| s.id == choice.provider);
             let key = (
                 choice.provider.clone(),
                 crate::served::outcome_key(&choice.model.id),
+                choice
+                    .model
+                    .local_config(status.and_then(|s| s.version.as_deref())),
             );
-            choice.reasons.push(
-                costs
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_else(|| "28d: no samples".into()),
-            );
+            let sample = costs.get(&key);
+            choice
+                .reasons
+                .push(sample.map_or_else(|| "28d: no samples".into(), |(text, _)| text.clone()));
+            ranked.push((
+                choice.provider.clone(),
+                choice.model.id.clone(),
+                sample.map(|(_, s)| s),
+            ));
+        }
+        let chosen = &mut plan.choices[0];
+        if let Some(local) = plan.local_option.take() {
+            let busy = match &local.model.endpoint {
+                Some(endpoint) => {
+                    crate::provider::pi::pressure(endpoint, self.cfg.local.workers).await
+                }
+                None => Some("server unknown"),
+            };
+            if let Some(why) = busy {
+                ranked.pop();
+                chosen
+                    .reasons
+                    .push(format!("{} {} busy: {why}", local.provider, local.model.id));
+            } else {
+                chosen.reasons.push(format!(
+                    "preview only: {} {} (name explicitly; {} token window; {})",
+                    local.provider,
+                    local.model.id,
+                    local.model.context_window.unwrap_or_default(),
+                    local.reasons.last().expect("cost added above")
+                ));
+            }
+        }
+        // Shadow only: compare sufficiently sampled choices beyond ties. No
+        // extra dispatch, no assumption about work an alternative did not do.
+        if ranked.len() > 1 && ranked.iter().all(|(_, _, s)| s.is_some_and(|s| s.of >= 8)) {
+            ranked.sort_by_key(|(_, _, s)| s.unwrap().band());
+            let (login, model, sample) = &ranked[0];
+            let s = sample.unwrap();
+            chosen.reasons.push(format!("acceptance shadow only: {login} {model} ({}/{} adopted for this action and mode); dispatch unchanged", s.yes,s.of));
         }
         Ok((plan, statuses))
     }
@@ -1047,6 +1093,36 @@ impl Manager {
         Ok((ids, wanted))
     }
 
+    fn want<'a>(
+        req: &'a RunRequest,
+        provider: Option<&'a str>,
+        author: Option<&'a RunRecord>,
+        local: Option<&'a str>,
+        diff: Option<usize>,
+    ) -> Want<'a> {
+        Want {
+            action: req.action,
+            mode: req.mode(),
+            profile: req.profile(),
+            provider,
+            model: req.model.as_deref(),
+            effort: req.effort.as_deref(),
+            main_provider: req.main_provider.as_deref(),
+            author: author.map(|r| crate::routing::Author {
+                login: r.provider.as_deref().unwrap_or_default(),
+                model: r.model.as_deref(),
+                served: r.served_model.as_deref(),
+                vendor: crate::provider::vendor_of(r),
+            }),
+            resume: req.continue_run.is_some(),
+            paid: req.consent(),
+            local,
+            profile_named: req.profile.is_some(),
+            task_bytes: req.task.len(),
+            diff_bytes: diff,
+        }
+    }
+
     fn plan(
         &self,
         req: &RunRequest,
@@ -1057,26 +1133,8 @@ impl Manager {
         diff: Option<usize>,
     ) -> Result<Plan> {
         let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
-        let want = Want {
-            action: req.action,
-            mode: req.mode(),
-            profile: req.profile(),
-            provider: req.provider.as_ref().map(|_| wanted[0]),
-            model: req.model.as_deref(),
-            effort: req.effort.as_deref(),
-            main_provider: req.main_provider.as_deref(),
-            author: author.as_ref().map(|r| crate::routing::Author {
-                login: r.provider.as_deref().unwrap_or_default(),
-                model: r.served_model.as_deref().or(r.model.as_deref()),
-                vendor: crate::provider::vendor_of(r),
-            }),
-            resume: req.continue_run.is_some(),
-            paid: req.consent(),
-            local,
-            profile_named: req.profile.is_some(),
-            task_bytes: req.task.len(),
-            diff_bytes: diff,
-        };
+        let provider = req.provider.as_ref().map(|_| wanted[0]);
+        let want = Self::want(req, provider, author.as_ref(), local, diff);
         let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
         let shaky = |id: &str| {
@@ -2038,17 +2096,36 @@ impl Manager {
                     }
                     _ => None,
                 };
+                let program = statuses.iter().find(|s| s.id == name);
+                let local_config = choice
+                    .model
+                    .local_config(program.and_then(|s| s.version.as_deref()));
                 if at > 0 || waited || old || down.is_some() {
-                    let paid = req.consent();
                     let admitted = match down {
-                        Some(e) => Some(Err(e)),
-                        None => self
-                            .statuses(&[name], true)
-                            .await
-                            .first()
-                            .map(|s| billing::admit(&self.cfg, s, &choice.model, at > 0, paid)),
+                        Some(e) => Err(e),
+                        None => {
+                            let fresh = self.statuses(&[name], true).await;
+                            let provider = req.provider.as_ref().map(|_| name);
+                            let want = Self::want(&req, provider, author.as_ref(), None, size);
+                            match (program, fresh.first()) {
+                                (Some(before), Some(after)) => Project::load(Path::new(&req.cwd))
+                                    .and_then(|project| {
+                                        choice.recheck(
+                                            want,
+                                            before,
+                                            after,
+                                            &self.cfg,
+                                            &project,
+                                            at > 0,
+                                        )
+                                    }),
+                                _ => {
+                                    Err(Failure::invalid(format!("{name} is no longer available")))
+                                }
+                            }
+                        }
                     };
-                    if let Some(Err(mut e)) = admitted {
+                    if let Err(mut e) = admitted {
                         if at + 1 == total || stay && e.kind == FailureKind::QuotaExhausted {
                             drop((_slots, permit));
                             // A login the user can give helps sooner than a reset; a
@@ -2081,7 +2158,6 @@ impl Manager {
                         continue;
                     }
                 }
-                let program = statuses.iter().find(|s| s.id == name);
                 let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
                 let began = self.begin(id, &req, |run| {
                     run.enter(RunStatus::Starting);
@@ -2095,6 +2171,7 @@ impl Manager {
                     run.provider = Some(choice.provider.clone());
                     run.model = Some(choice.model.id.clone());
                     run.endpoint.clone_from(&choice.model.endpoint);
+                    run.local_config.clone_from(&local_config);
                     run.effort = choice.effort.clone();
                     run.route = choice.reasons.clone();
                     run.candidates = plan.candidates(at, &run.attempts);
@@ -2198,7 +2275,7 @@ impl Manager {
                     && let Some(seen) = &mut *lock(&self.verified)
                 {
                     let model = &choice.model;
-                    let key = (name.to_string(), model.id.clone(), model.endpoint.clone());
+                    let key = (name.to_string(), model.id.clone(), local_config);
                     seen.insert(key, crate::now());
                 }
                 // The run changed this provider's quota; look again before routing.

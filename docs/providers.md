@@ -442,6 +442,13 @@ model on your computers may take the run. `oms-v2 run
 without asking a model; the Hub's report shows it for a run. Small tasks need
 no worker at all; the tool text tells the main model so.
 
+A dry run can also show an **acceptance shadow**. It compares the existing
+adoption bands across soft preferences, only when every compared choice has at
+least eight judgments or adoptions for this action and mode in 28 days. The
+first actual choice and its fallback order do not change. A named provider
+gets no competing recommendation. The shadow is not a prediction of what an
+untried alternative would have achieved.
+
 A dry run also reports observed **cost**, not a recommendation. For each
 eligible choice it matches the final login, model, action and read/write mode
 in the last 28 days. It gives the sample size, unsuccessful count (including
@@ -465,13 +472,24 @@ these hold:
   lookup. The answer holds for 60 s for every session; only routing asks, never the
   HUD, and OMS never starts or stops the server. The address OMS keeps and shows has
   no user name, password, query or fragment.
-- a run on it at the same address has succeeded before (`last_verified_at`): name it
-  once to start, and again after its `baseUrl` changes.
+- a run on it has succeeded before (`last_verified_at`) with the same endpoint,
+  model ID, Pi version, context window and effort settings. Name it once to
+  start and again after a change or when only older, unfingerprinted records
+  exist. A server replacing weights behind identical metadata is not detectable.
 - the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless
   it asks for `deep`, or a subtask or write run of the `fast` profile. `deep` work,
   verification and larger reviews stay on the plans.
 - the task and diff, at about 4 characters a token, take at most half of its
   context window; the rest is for its instructions, what it reads and its answer.
+
+These are **automatic dispatch** defaults, not a restriction on a model you
+choose. A dry run for deep work, verification, writes or a larger review can
+report a `preview only` local option after the same billing, catalog, scope and
+context checks. Name the account and model to select it. Prior success does not
+prove reasoning quality or workspace isolation for a different task. A known
+local window is budgeted for a named request too; this estimate cannot count
+all tokens a worker will read later. A queued Pi run must recheck a refreshed
+model's billing and local configuration before dispatch.
 
 For `fast` work it ranks first; for other light work it is the fallback after the
 plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands
@@ -538,6 +556,13 @@ crash leaves none behind. A run that finds all of them taken waits and says so;
 nothing decides who is next.
 
 ## How models are shown
+
+For Antigravity, the Models tab groups the complete `agy models` list by
+model vendor under **AGY**. Efforts stay with the model. The account tab and
+HUD instead show each AGY quota pool once, with both short and weekly limits
+where space allows. Select a pool to see the models that draw on it. A pool
+named Claude/GPT does not mean GPT is available: only a listed model can run.
+These allowances are not the direct Claude, Codex or Pi accounts.
 
 In the Agent Hub, `/oms quota` opens **subscriptions**. Connected accounts appear
 automatically. Codex 개인 and 학교 label the default personal plan and education
