@@ -59,7 +59,7 @@ export class Hub implements Component {
 	private catalog: Catalog | undefined;
 	private routeUsage: Promise<UsageGroup[] | undefined> | undefined;
 	private refreshCatalog = false;
-	/** The models tab lists every model, not the newest of each family. */
+	/** Expand current variants instead of showing the compact list. */
 	private all = false;
 	private message = "Loading…";
 	/** The first e of two that end the goal. */
@@ -501,7 +501,7 @@ export class Hub implements Component {
 						: this.tab === "memory"
 						? "↑↓ · o obsolete · x delete · tab next · esc close"
 						: this.tab === "models"
-							? `↑↓ · space fold · enter details · a ${this.all ? "newest only" : "all models"} · tab next · r refresh · esc close`
+							? `↑↓ · space fold · enter details · a ${this.all ? "compact" : "all models"} · tab next · r refresh · esc close`
 						: this.tab === "schedules"
 							? "↑↓ · p pause/resume · x cancel · tab next · esc close"
 						: "↑↓ · enter details · a all logins · r refresh · tab next · esc close";

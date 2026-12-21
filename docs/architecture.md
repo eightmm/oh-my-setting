@@ -292,8 +292,11 @@ the others to end and be told; only cancelling the group ends it `cancelled`.
 **A batch** (`batch` with `parts: [{task, scope, after}]`, 2 to 12 of them) writes
 the parts in parallel. The files are taken once, as for a write run, and every
 part's copy starts from them; a part with `after` (numbers of other parts) starts
-once those have succeeded, from their patches put on those files. A dependent
-part is `blocked` before dispatch if a prerequisite failed, went outside its scope,
+once those have succeeded, from their patches put on those files. The prompt
+names those parts and, if space permits, up to six short path hints from their
+changes. These are not instructions or an exhaustive manifest. An unchanged
+prerequisite needs no patch, and a repeated task or scope path is sent once.
+A dependent part is `blocked` before dispatch if a prerequisite failed, went outside its scope,
 lacks a passing required check, or cannot be stacked. Independent parts may still run:
 how many work at once is decided by the same places, per-login limits and routing as
 any run, not by a fixed count. `scope` paths (from the caller's directory, inside
@@ -612,7 +615,7 @@ the new goal; beside it stands what runs now as a program and its target (`ssh Â
 knows one.
 
 The pane has three parts under one-word names: work (repository, branch, changes, checks),
-subscriptions (connected logins together, percentage remaining and reset time,
+subscriptions (connected logins together, bold percentage remaining instead of a bar, reset time,
 separate rows for independent quota groups, then local and remote models), and
 now. The pane omits the redundant Pi Codex plan line when a Codex subscription
 is shown; `/oms quota` keeps each login and its own details. Now starts with
@@ -979,7 +982,7 @@ that no prompt mentions it.
 
 ## Other computers
 
-What they do for you is in [machines.md](machines.md). `remote.rs` runs one script, `remote.sh`,
+What they do for you is in [machines.md](machines.md). `remote/transport.rs` runs one script, `remote.sh`,
 through your `ssh`; there is no daemon and nothing to install on the other side. Each
 connection starts with words behind a random mark, so a login banner cannot pass for an
 answer, and each ends with a word that says how. Without that word nothing is concluded.

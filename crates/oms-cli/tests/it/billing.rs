@@ -647,6 +647,20 @@ fn fallback_follows_provider_trouble_only() {
 }
 
 #[test]
+fn a_new_project_denial_stops_the_fallback_chain() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=gatequota@codex", json!({}));
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    // The plan admitted Claude and AGY. A policy change isn't provider trouble.
+    rig.put("repo/.oms.toml", "deny_providers = [\"claude\"]\n");
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!(kind(&run), "permission_denied", "{run}");
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
 fn a_fallback_that_filled_up_meanwhile_is_passed_over() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -2119,73 +2133,77 @@ fn a_group_keeps_the_billing_rules_of_each_run() {
 }
 
 #[test]
-fn the_model_view_keeps_the_newest_of_each_family_and_a_hidden_model_still_runs() {
+fn superseded_models_are_removed_from_the_catalog_and_routing() {
     let rig = Rig::new();
-    let levels = r#"[{"effort":"low"},{"effort":"medium"},{"effort":"high"}]"#;
-    let slugs = [
-        "gpt-9.2-sol",
-        "gpt-9.2-sol-healthcare",
-        "gpt-9.1-sol",
-        "gpt-9-luna",
-        "gpt-8-luna",
-        "gpt-9-astra",
-        "gpt-9-astra-2026-01-02",
+    let old = "gpt-9.9-sol";
+    let newest = "gpt-9.10-sol";
+    let kept = [
+        newest,
+        "gpt-9.8-sol-mini",
+        "gpt-9.8-sol-max",
+        "other-9.9-sol",
     ];
-    let models: Vec<String> = slugs
-        .iter()
-        .map(|s| {
-            format!(r#"{{"slug":"{s}","visibility":"list","supported_reasoning_levels":{levels}}}"#)
+    let models: Vec<_> = std::iter::once(old)
+        .chain(kept)
+        .map(|id| {
+            json!({"slug": id, "visibility": "list",
+            "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]})
         })
         .collect();
-    rig.put(
-        "codex.models",
-        &format!(r#"{{"models":[{}]}}"#, models.join(",")),
-    );
-    let text = |args: &[&str]| String::from_utf8(rig.cli(args).stdout).unwrap();
-    let view = text(&["models", "codex"]);
-    let rows: Vec<_> = view.lines().skip(1).take(4).collect();
-    let words = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(
-        rows.iter().map(|l| words(l)).collect::<Vec<_>>(),
-        [
-            "gpt-9.2-sol low…high default, +healthcare",
-            "gpt-9-luna low…high fast",
-            "gpt-9-astra low…high deep",
-            "+3 older hidden",
-        ],
-        "{view}"
-    );
-    assert!(
-        view.contains("+3 older hidden: `oms models --all`"),
-        "{view}"
-    );
-    let all = text(&["models", "codex", "--all"]);
-    assert_eq!(all.lines().count(), 1 + slugs.len(), "{all}");
-    assert!(!all.contains("hidden"), "{all}");
-    // The server sends the same view beside the catalog, which stays whole.
-    let mut c = rig.serve();
-    let listed = c.call("providers.list", json!({})).unwrap();
-    let codex = |v: &Value| {
-        v.as_array()
-            .unwrap()
-            .iter()
-            .find(|p| p["id"] == "codex")
-            .cloned()
-            .unwrap()
-    };
-    assert_eq!(
-        codex(&listed["providers"])["models"]
+    rig.put("codex.models", &json!({"models": models}).to_string());
+    // Prefer the old ID in every automatic profile, if it is still known.
+    rig.config(&format!(
+        "order = [\"codex\"]\n[providers.codex]\nfast = [\"{old}\", \"{newest}\"]\nbalanced = [\"{old}\", \"{newest}\"]\ndeep = [\"{old}\", \"{newest}\"]\n"
+    ));
+    let check_catalog = |models: &Value| {
+        let mut ids: Vec<_> = models
             .as_array()
             .unwrap()
-            .len(),
-        slugs.len()
-    );
-    assert_eq!(codex(&listed["models"])["hidden"], 3);
-    // Hidden is only out of sight: named, it runs.
-    let run = c.finish("x", json!({"provider": "codex", "model": "gpt-9.1-sol"}));
-    assert_eq!(
-        (run["status"].as_str(), run["model"].as_str()),
-        (Some("succeeded"), Some("gpt-9.1-sol")),
-        "{run}"
-    );
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        let mut expected = kept;
+        ids.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(ids, expected, "{models}");
+    };
+    for args in [&["models", "codex"][..], &["models", "codex", "--all"]] {
+        check_catalog(&rig.json(args)[0]["models"]);
+        let out = rig.cli(args);
+        assert!(out.status.success(), "{out:?}");
+        let view = String::from_utf8(out.stdout).unwrap();
+        assert!(!view.contains(old), "{view}");
+        assert!(view.contains(newest), "{view}");
+        if args.contains(&"--all") {
+            for id in kept {
+                assert!(view.contains(id), "{view}");
+            }
+        }
+    }
+    let mut c = rig.serve();
+    let listed = c.call("providers.list", json!({"refresh": true})).unwrap();
+    check_catalog(&listed["providers"][0]["models"]);
+    let shelf = &listed["models"][0];
+    assert_eq!(shelf["id"], "codex");
+    for view in [&shelf["all"], &shelf["lines"]] {
+        assert!(!view.to_string().contains(old), "{view}");
+        assert!(view.to_string().contains(newest), "{view}");
+    }
+    for profile in ["fast", "balanced", "deep"] {
+        let plan = c
+            .call(
+                "route.resolve",
+                json!({"action": "ask", "task": "x",
+            "profile": profile, "cwd": rig.repo}),
+            )
+            .unwrap();
+        assert_eq!(plan["choices"][0]["provider"], "codex", "{plan}");
+        assert_eq!(plan["choices"][0]["model"]["id"], newest, "{plan}");
+        assert!(!plan.to_string().contains(old), "{plan}");
+    }
+    let refused = c
+        .try_run("x", json!({"provider": "codex", "model": old}))
+        .unwrap_err();
+    assert_eq!(refused["data"]["kind"], "unsupported_model", "{refused}");
+    assert!(rig.model_calls().is_empty());
 }

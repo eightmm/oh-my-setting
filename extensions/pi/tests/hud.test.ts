@@ -133,10 +133,9 @@ test("a plan shows what is left, rounded down and never made up", () => {
 		[130, / used up · week/],
 		[-20, / 100% left · week/],
 	] as [number, RegExp][]) assert.match(one(used), said, `used ${used}`);
-	// The bar never claims empty for a little left, nor full for a little used.
-	assert.match(one(99.5), /█░░░░ <1%/);
-	assert.match(one(100), /░░░░░ used up/);
-	assert.match(one(0), /█████ 100% left/);
+	for (const used of [0, 99.5, 100]) assert.doesNotMatch(one(used), /[█░]/);
+	assert.match(one(100), /0% used up/);
+	assert.match(quota(provider("codex", [["weekly", null, 8, null]]), { ...theme, bold: (s) => `[${s}]` }, now), /\[92%\] left/);
 	// Colour for state only: green, yellow from a quarter left, red from a tenth.
 	const marked: Paint = { fg: (c, t) => `<${c}>${t}`, bold: (t) => t };
 	const share = (used: number) => /<(\w+)>\d+%/.exec(quota(provider("codex", [["weekly", null, used, null]]), marked, now))?.[1];
@@ -155,25 +154,25 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	// One row an account; where each limit covers a group of models, a part for each group,
 	// the tightest first: agy's real reading, and its short form.
 	const agy = provider("agy", [["gemini-weekly", "gemini", 99.73, now + 49 * 3600], ["gemini-5h", "gemini", 0, now + 3 * 3600], ["3p-weekly", "3p", 8.94, now + 5 * 86400], ["3p-5h", "3p", 0, now + 3 * 3600]]);
-	assert.equal(text(agy), "agy █░░░░ Gemini <1% left · low · 2d | Claude/GPT 91% left · 5d");
+	assert.equal(text(agy), "agy Gemini <1% left · low · 2d | Claude/GPT 91% left · 5d");
 	assert.equal(quota(agy, theme, now, false), "agy G <1% · C 91%");
 	// Limits of one model beside the plan's own stay one row: the binding one.
-	assert.equal(text(provider("claude", [["weekly", null, 85.8, now + 37 * 3600], ["fable-weekly", "fable", 2.5, now + 37 * 3600]])), "claude █░░░░ 14% left · week · 37h");
+	assert.equal(text(provider("claude", [["weekly", null, 85.8, now + 37 * 3600], ["fable-weekly", "fable", 2.5, now + 37 * 3600]])), "claude 14% left · week · 37h");
 	// A reading that stands in for one that failed says how old it is, however recent.
 	const kept = provider("codex", [["weekly", null, 92, now + 3 * 86400]], {}, now - 240);
-	assert.equal(text(kept), "codex █░░░░ 8% left · low · week · 3d");
+	assert.equal(text(kept), "codex 8% left · low · week · 3d");
 	kept.quota!.kept = true;
-	assert.equal(text(kept), "codex █░░░░ 8% left · low · week · 3d · read 4m ago");
+	assert.equal(text(kept), "codex 8% left · low · week · 3d · read 4m ago");
 	// A refusal beside the limits names its cause and borrows no reset of theirs, now or hours later.
 	const edu = provider("codex-work", [["5h", null, 0, now + 3600], ["weekly", null, 20, now + 5 * 86400], ["spend_limit", null, 100, null]]);
-	const spent = "codex-work ░░░░░ spend limit reached · the admin's setting, not 5h/weekly · until the admin raises it";
+	const spent = "codex-work spend limit reached · the admin's setting, not 5h/weekly · until the admin raises it";
 	assert.equal(text(edu), spent);
 	assert.equal(text(edu, now + 7200), `${spent} · read 2h ago`);
-	assert.match(text(provider("codex", [["weekly", null, 100, now + 86400], ["ordinary_usage_off", null, 100, null]])), /░ plan usage off · only credits would run · reset unknown$/);
+	assert.match(text(provider("codex", [["weekly", null, 100, now + 86400], ["ordinary_usage_off", null, 100, null]])), /codex plan usage off · only credits would run · reset unknown$/);
 	assert.doesNotMatch(describe({ ...edu, state: "exhausted" }), /used up/);
 	// Refusals in the provider's own words, as the core names them.
-	assert.match(text(provider("codex", [["weekly", null, 20, now + 86400], ["reached:workspace_member_credits_depleted", null, 100, null]])), /░ limit reached · Codex: workspace member credits depleted · reset unknown$/);
-	assert.match(text(provider("claude", [["weekly", null, 20, now + 86400], ["locked:payment_failed", null, 100, null]])), /░ plan locked · Claude: payment failed · reset unknown$/);
+	assert.match(text(provider("codex", [["weekly", null, 20, now + 86400], ["reached:workspace_member_credits_depleted", null, 100, null]])), /codex limit reached · Codex: workspace member credits depleted · reset unknown$/);
+	assert.match(text(provider("claude", [["weekly", null, 20, now + 86400], ["locked:payment_failed", null, 100, null]])), /claude plan locked · Claude: payment failed · reset unknown$/);
 	assert.match(describe(edu), /left 5h 100% [^,]*, weekly 80% [^,]*, none: workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply, until the admin raises it, credits/);
 	// Plain words for the names of limits; a model's own name stays as it is.
 	const named = (id: string, group: string | null = null) => label({ id, group, used_percent: 0, resets_at: null });
@@ -399,7 +398,7 @@ test("above Pi the parts stand side by side, each in its place and within the si
 	assert.match(band(view, theme, 140, 20, now)[0] ?? "", /^ work +subscriptions +now$/);
 	assert.match(band(view, theme, 80, 9, now)[0] ?? "", /^ now +subscriptions$/);
 	// One row an account, names in a column.
-	const rows = band({ ...view, attention: [] }, theme, 140, 12, now).map((line) => / (계정-\S+) +[█░]/.exec(line)?.[1]).filter(Boolean);
+	const rows = band({ ...view, attention: [] }, theme, 140, 12, now).map((line) => / (계정-\S+) +<?\d+%/.exec(line)?.[1]).filter(Boolean);
 	assert.deepEqual(rows, ["계정-a", "계정-b", "계정-c", "계정-d", "계정-e"]);
 	// Where the pane is low, accounts with nothing to tell share a row; the others keep theirs.
 	const plans = [["codex", 88], ["claude", 79], ["agy", 50], ["kiro", 0], ["zed", 0]].map(([id, used]) => provider(id as string, [["weekly", null, used as number, null]]));
@@ -407,7 +406,7 @@ test("above Pi the parts stand side by side, each in its place and within the si
 	const low = band(many, theme, 140, 6, now).join("\n");
 	assert.match(low, /\n.* {2}Kiro 100% left · Pi no limits reported/);
 	assert.doesNotMatch(low, /more/);
-	assert.match(low, / Zed +█+ +100% +week.*in use/, "one in use is told");
+	assert.match(low, / Zed +100% +week.*in use/, "one in use is told");
 	assert.doesNotMatch(band(many, theme, 140, 20, now).join("\n"), /· Pi no limits reported/);
 	assert.deepEqual(band(view, theme, 60, 20, now), column(view, theme, 60, 20, now));
 });
@@ -424,7 +423,8 @@ test("the fixed pane separates logins, binding groups and recently listed local 
 	] });
 	const view: View = { cwd: "/w", runs: [], attention: [], using: [], providers: [personal, agy, pi, school, provider("unconnected", undefined, { auth: "required" })] };
 	const text = (at = now, width = 140) => band(view, theme, width, 16, at).join("\n");
-	assert.match(text(), /Codex 개인 · Pro +█+░ +97% +week 7d.*\n +Codex 학교 · Edu +spend limit reached/);
+	assert.doesNotMatch(text(), /[█░]/);
+	assert.match(text(), /Codex 개인 · Pro +97% +week 7d.*\n +Codex 학교 · Edu +spend limit reached/);
 	assert.match(text(), /AGY · Gemini .*<1%.*2h\n +AGY · Claude\/GPT .*68%.*3d/);
 	assert.match(text(), /\n +local\n +qwen4 +● online · 256K\n +other +○ offline/);
 	assert.doesNotMatch(text(), /unconnected|openai-codex|80%|Pi reports/);
@@ -434,7 +434,7 @@ test("the fixed pane separates logins, binding groups and recently listed local 
 	assert.doesNotMatch(text(), /online|97%/);
 	view.problem = undefined;
 	view.providers = [provider("claude", [["weekly", null, 20, now + 86400], ["fable-weekly", "fable", 98, now + 3600]])];
-	assert.match(text(), /Claude +█.*80%.*week 24h.*\n +Claude · Fable +█.*2%.*week 1h/);
+	assert.match(text(), /Claude +80%.*week 24h.*\n +Claude · Fable +2%.*week 1h/);
 	view.providers = [pi];
 	assert.match(text(), /openai-codex +no quota data/);
 	personal.quota!.kept = true;

@@ -1,7 +1,5 @@
-//! The models of each account as people read them: the newest of each family,
-//! with older versions, dated snapshots and variants behind it. Only a view:
-//! routing reads the whole catalog, so a hidden model still runs when named.
-//! The rules read the shape of names, never a list of them.
+//! One catalog for routing and display. Drop superseded releases on each login
+//! before picking profile defaults. The compact view can still group variants.
 use crate::{
     bench::ago,
     config::{Config, Project},
@@ -19,12 +17,11 @@ const RECENT: i64 = 30 * 86_400;
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Shelf {
     pub id: String,
-    /// The view: the newest of each family in columns, one line for each group
-    /// of models that runs only when named, and how many are behind them.
+    /// Current models in columns, one line for each named-only group.
     pub lines: Vec<String>,
     /// Every model, a row each.
     pub all: Vec<String>,
-    /// Models in `all` that `lines` neither shows nor counts in a one-line group.
+    /// Kept for older clients. Superseded models are absent from both views.
     pub hidden: usize,
     /// The model and efforts of each row of `lines`, then its one-line groups:
     /// what two views are compared by, not the tags of one account.
@@ -34,76 +31,108 @@ pub struct Shelf {
     groups: Vec<String>,
 }
 
-/// What a name says once its date and version numbers are taken out.
-struct Name {
-    /// The name without version numbers and date; the inner provider stays.
-    family: String,
+/// The two sides of a version slot include the namespace and all variants.
+/// A floating ID wins over dated snapshots of that same release.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Release {
     version: Vec<u32>,
-    date: Option<String>,
-    /// The name without its date.
-    undated: String,
+    date: time::Date,
 }
 
-/// `5`, `6.2`, `k3`, `m2.5`; not `4o` or `qwen3`.
-fn version(word: &str) -> Option<Vec<u32>> {
-    let digit = |s: &str| s.starts_with(|c: char| c.is_ascii_digit());
-    let rest = word
-        .strip_prefix(|c: char| c.is_ascii_lowercase())
-        .filter(|r| digit(r))
-        .unwrap_or(word);
-    if !digit(rest) {
-        return None;
+// No version slot (None) is different from a trailing version (Some("")).
+fn parse(id: &str) -> ((&str, Option<&str>), Release) {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    use time::{Date, format_description::parse_borrowed};
+    static DATE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"-(20[0-9]{2}-?[0-9]{2}-?[0-9]{2})$").unwrap());
+    // The first version only. Leave sizes (32b), context (128k), quantization
+    // (fp8), suffixes and a second model in a composite name alone.
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:^[a-zA-Z]+|-[kmov]?)([0-9]+(?:[.-][0-9]+)*)(?:-|$)").unwrap()
+    });
+    let base = id.rsplit('/').next().unwrap();
+    let mut release = Release {
+        version: Vec::new(),
+        date: Date::MAX,
+    };
+    let mut name = id;
+    if let Some(c) = DATE.captures(base) {
+        let form = if c[1].len() == 8 {
+            "[year][month][day]"
+        } else {
+            "[year]-[month]-[day]"
+        };
+        let Ok(date) = Date::parse(&c[1], &parse_borrowed::<2>(form).unwrap()) else {
+            // Do not reinterpret an invalid date as a very large version.
+            return ((id, None), release);
+        };
+        release.date = date;
+        name = &id[..id.len() - c[0].len()];
     }
-    rest.split('.').map(|n| n.parse().ok()).collect()
+    let leaf = name.rsplit('/').next().unwrap();
+    if let Some(c) = VERSION.captures(leaf)
+        && let Some(version) = c[1]
+            .split(['.', '-'])
+            .map(|s| s.parse().ok())
+            .collect::<Option<Vec<_>>>()
+    {
+        let v = c.get(1).unwrap();
+        release.version = version;
+        return (
+            (
+                &name[..name.len() - leaf.len() + v.start()],
+                Some(&leaf[v.end()..]),
+            ),
+            release,
+        );
+    }
+    ((name, None), release)
 }
 
-fn parse(id: &str) -> Name {
-    let (inner, base) = id.rsplit_once('/').map_or(("", id), |(p, b)| (p, b));
-    let words: Vec<&str> = base.split('-').collect();
-    let digits = |s: Option<&&str>, n: usize| {
-        s.is_some_and(|s| s.len() == n && s.bytes().all(|b| b.is_ascii_digit()))
-    };
-    let (mut family, mut version_of, mut date, mut kept) = (vec![], vec![], None, vec![]);
-    let mut at = 0;
-    while at < words.len() {
-        let word = words[at];
-        let year = word.starts_with("20");
-        if year && digits(Some(&word), 8) {
-            date = Some(word.to_string());
-            at += 1;
+/// Applied once when a live or cached reading enters the manager. Keep provider
+/// order for unrelated releases and ties. Never compare separate payers or hosts.
+pub(crate) fn current(models: &mut Vec<ModelInfo>) {
+    if models.len() < 2 {
+        return;
+    }
+    let mut newest = HashMap::new();
+    let mut keep = vec![true; models.len()];
+    for (i, m) in models.iter().enumerate() {
+        let (family, release) = parse(&m.id);
+        let key = (
+            family,
+            &m.vendor,
+            m.billing,
+            m.execution_location,
+            &m.endpoint,
+        );
+        let (best, rows) = newest
+            .entry(key)
+            .or_insert_with(|| (release.clone(), Vec::new()));
+        if release > *best {
+            for old in rows.drain(..) {
+                keep[old] = false;
+            }
+            *best = release;
+        } else if release < *best {
+            keep[i] = false;
             continue;
         }
-        if year
-            && digits(Some(&word), 4)
-            && digits(words.get(at + 1), 2)
-            && digits(words.get(at + 2), 2)
-        {
-            date = Some(words[at..at + 3].concat());
-            at += 3;
-            continue;
-        }
-        kept.push(word);
-        match version(word) {
-            Some(v) => version_of.extend(v),
-            None => family.push(word),
-        }
-        at += 1;
+        rows.push(i);
     }
-    let with = |text: String| match inner {
-        "" => text,
-        _ => format!("{inner}/{text}"),
-    };
-    // A name of numbers alone is a family of its own.
-    let family = match family.is_empty() {
-        true => kept.join("-"),
-        false => family.join("-"),
-    };
-    Name {
-        family: with(family),
-        version: version_of,
-        date,
-        undated: with(kept.join("-")),
-    }
+    let mut keep = keep.into_iter();
+    models.retain(|_| keep.next().unwrap());
+}
+
+/// Claude also accepts unlisted full IDs. Do not let that escape hatch restore
+/// an obsolete version after filtering, even with a different date spelling.
+pub(crate) fn superseded(id: &str, models: &[ModelInfo]) -> bool {
+    let (family, release) = parse(id);
+    models.iter().any(|m| {
+        let (other, known) = parse(&m.id);
+        family == other && release < known
+    })
 }
 
 /// On this computer or one of the user's.
@@ -220,7 +249,6 @@ pub fn shelves(statuses: &[Status], cfg: &Config, now: i64) -> Vec<Shelf> {
     let mut out: Vec<Shelf> = Vec::new();
     for status in statuses.iter().filter(|s| s.installed()) {
         let mut shelf = shelf(status, cfg, now);
-        let behind = shelf.hidden;
         let same = out.iter().find(|first| {
             first.groups == shelf.groups
                 && first
@@ -244,9 +272,6 @@ pub fn shelves(statuses: &[Status], cfg: &Config, now: i64) -> Vec<Shelf> {
                 format!("  same models as {}, but:", first.id)
             };
             shelf.lines.insert(0, heading);
-        }
-        if behind > 0 {
-            shelf.lines.push(format!("  +{behind} older hidden"));
         }
         out.push(shelf);
     }
@@ -298,15 +323,18 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
         all,
         ..Shelf::default()
     };
-    let count = status.models.len();
+    let count = |n: usize| format!("{n} model{}", if n == 1 { "" } else { "s" });
     // An account that cannot run unattended is one line.
     if status.auth == Auth::Required {
-        shelf.lines = vec![format!("  login required: {count} models")];
+        shelf.lines = vec![format!("  login required: {}", count(status.models.len()))];
         return shelf;
     }
     if status.billing == Billing::Metered {
         let only = only_when(Billing::Metered);
-        shelf.lines = vec![format!("  API key, metered: {count} models, {only}")];
+        shelf.lines = vec![format!(
+            "  API key, metered: {}, {only}",
+            count(status.models.len())
+        )];
         return shelf;
     }
     // So is each inner provider (Pi's `openai/…`) whose models are all paid for otherwise.
@@ -334,61 +362,43 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
                     key
                 };
                 groups.push(format!(
-                    "  {name} ({}): {} models, {}",
+                    "  {name} ({}): {}, {}",
                     billed(b),
-                    list.len(),
+                    count(list.len()),
                     only_when(b)
                 ));
             }
             _ => open.extend(list),
         }
     }
-    let names: Vec<Name> = open.iter().map(|m| parse(&m.id)).collect();
-    // Index the first undated row of each name, including its inner provider.
-    let mut undated = HashMap::new();
-    for (at, n) in names.iter().enumerate() {
-        if n.date.is_none() {
-            undated.entry(n.undated.as_str()).or_insert(at);
-        }
-    }
+    let index: HashMap<_, _> = open
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.as_str(), i))
+        .collect();
     let mut variants = vec![Vec::new(); open.len()];
-    let mut shown = vec![false; open.len()];
-    let mut newest = BTreeMap::new();
-    for (at, n) in names.iter().enumerate() {
-        shown[at] = status.provider == "agy"
-            || picked.contains_key(&open[at].id)
-            || recent(open[at]).is_some();
-        if !shown[at] {
-            // A variant belongs to its base even if that row is itself hidden.
-            if let Some((base, word)) = n.undated.rsplit_once('-')
-                && !word.contains('/')
-                && version(word).is_none()
-                && let Some(&parent) = undated.get(base)
-            {
-                variants[parent].push(word);
-                continue;
-            }
-            if n.date.is_some() && undated.contains_key(n.undated.as_str()) {
-                continue;
-            }
+    let mut shown = vec![true; open.len()];
+    for (at, m) in open.iter().enumerate() {
+        if status.provider != "agy"
+            && !picked.contains_key(&m.id)
+            && recent(m).is_none()
+            && let Some((base, word)) = m.id.rsplit_once('-')
+            && word.starts_with(|c: char| c.is_ascii_alphabetic())
+            && !word.contains('/')
+            && let Some(&parent) = index.get(base)
+            && !base
+                .rsplit_once('-')
+                .is_some_and(|(root, _)| index.contains_key(root))
+        {
+            variants[parent].push(word);
+            shown[at] = false;
         }
-        // The newest of each family; ties go to the later date.
-        let entry = newest.entry(n.family.as_str()).or_insert(at);
-        let best = &names[*entry];
-        if (&n.version, &n.date) > (&best.version, &best.date) {
-            *entry = at;
-        }
-    }
-    for at in newest.into_values() {
-        shown[at] = true;
     }
     let mut rows = Vec::new();
-    let mut hidden = open.len();
     for (at, variants) in variants.into_iter().enumerate() {
         if !shown[at] {
             continue;
         }
-        hidden -= 1 + variants.len();
         let mut marks = tags(open[at]);
         if !variants.is_empty() {
             marks.push(format!("+{}", variants.join(", ")));
@@ -402,7 +412,6 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
         .collect();
     shelf.groups = groups.clone();
     shelf.lines.extend(groups);
-    shelf.hidden = hidden;
     shelf
 }
 
@@ -417,7 +426,8 @@ mod tests {
         }
     }
 
-    fn account(id: &str, provider: &str, models: Vec<ModelInfo>) -> Status {
+    fn account(id: &str, provider: &str, mut models: Vec<ModelInfo>) -> Status {
+        current(&mut models);
         Status {
             provider: provider.into(),
             program: Some("/bin/true".into()),
@@ -436,32 +446,86 @@ mod tests {
     }
 
     #[test]
-    fn a_name_is_its_family_its_version_and_its_date() {
-        for (id, family, version, date) in [
-            ("gpt-9.2-sol", "gpt-sol", vec![9, 2], None),
-            (
-                "claude-haiku-4-5-20251001",
-                "claude-haiku",
-                vec![4, 5],
-                Some("20251001"),
-            ),
-            ("gpt-4o-2024-08-06", "gpt-4o", vec![], Some("20240806")),
-            ("minimax-m2.5", "minimax", vec![2, 5], None),
-            ("qwen3-coder-next", "qwen3-coder-next", vec![], None),
-            ("openai/o3", "openai/o3", vec![3], None),
-            ("vllm/qwen4", "vllm/qwen4", vec![], None),
-        ] {
-            let n = parse(id);
+    fn releases_are_numeric_and_only_compete_inside_the_same_lineup() {
+        let kept = [
+            "p/gpt-9.10-sol",
+            "q/gpt-9.1-sol",
+            "p/gpt-8-sol-mini",
+            "p/gpt-9.2-luna",
+            "p/gpt-4o",
+            "opus",
+            "claude-opus-9-10",
+            "m-k3",
+            "m-m2.5",
+            "vllm/qwen4-32b",
+            "vllm/qwen3-7b",
+            "vllm/qwen3-32b-fp8",
+            "o3",
+            "123",
+            "124",
+            "alpha-20260112",
+            "alpha-20261399",
+            "alpha-2026-02-29",
+            "alpha-2026-0112",
+            "beta-20240229",
+            "beta-2024-02-29",
+        ];
+        let obsolete = [
+            "p/gpt-9.9-sol",
+            "p/gpt-4o-2024-08-06",
+            "claude-opus-9.2-20260101",
+            "claude-opus-9-10-20260101",
+            "vllm/qwen3-32b",
+            "o1",
+            "alpha-2025-12-30",
+            "beta-20240228",
+        ];
+        for reverse in [false, true] {
+            let mut models = kept
+                .iter()
+                .chain(&obsolete)
+                .map(|id| model(id, &[]))
+                .collect::<Vec<_>>();
+            if reverse {
+                models.reverse();
+            }
+            current(&mut models);
+            if reverse {
+                models.reverse();
+            }
             assert_eq!(
-                (n.family.as_str(), n.version, n.date.as_deref()),
-                (family, version, date),
-                "{id}"
+                models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+                kept
             );
+            assert!(superseded("claude-opus-9-2", &models));
+            assert!(!superseded("claude-opus-10", &models));
         }
     }
 
     #[test]
-    fn the_view_keeps_the_newest_of_each_family_and_counts_the_rest() {
+    fn a_different_route_cannot_retire_a_model() {
+        let first = model("text-2", &[]);
+        let mut models = vec![
+            first,
+            ModelInfo {
+                billing: Some(Billing::Metered),
+                ..model("text-3", &[])
+            },
+            ModelInfo {
+                endpoint: Some("http://localhost:8000".into()),
+                ..model("text-4", &[])
+            },
+            ModelInfo {
+                vendor: Some("another".into()),
+                ..model("text-5", &[])
+            },
+        ];
+        current(&mut models);
+        assert_eq!(models.len(), 4);
+    }
+
+    #[test]
+    fn both_views_keep_only_current_releases_and_group_variants() {
         let models = vec![
             model("gpt-9.3-astra", &["low", "medium", "high", "xhigh"]),
             model("gpt-9.2-astra", &["low", "medium", "high", "xhigh"]),
@@ -491,9 +555,8 @@ mod tests {
             ],
             "{shelf:#?}"
         );
-        // Older astra, sol and luna, the old sol's variant and the snapshot.
-        assert_eq!(shelf.hidden, 5);
-        assert_eq!(shelf.all.len(), 13);
+        assert_eq!(shelf.hidden, 0);
+        assert_eq!(shelf.all.len(), 8);
         let sol = &shelf.lines[1];
         assert!(
             sol.contains("low…xhigh") && sol.contains("+healthcare"),
@@ -522,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn the_routing_pick_and_recent_runs_stay_in_view() {
+    fn a_recent_run_does_not_restore_a_retired_model() {
         let mut old = model("gpt-9.1-sol", &[]);
         old.last_verified_at = Some(1_000_000 - 3 * 86_400);
         let mut gone = model("gpt-9-sol", &[]);
@@ -549,18 +612,10 @@ mod tests {
             kept: false,
         });
         let shelf = shelf(&spent, &Config::default(), 1_000_000);
-        assert_eq!(
-            ids(&shelf.lines),
-            ["gpt-9.2-sol", "gpt-9.1-sol", "gpt-9-luna"]
-        );
+        assert_eq!(ids(&shelf.lines), ["gpt-9.2-sol", "gpt-9-luna"]);
         assert!(shelf.lines[0].ends_with("default"), "{}", shelf.lines[0]);
-        assert!(
-            shelf.lines[1].ends_with("used 3d ago"),
-            "{}",
-            shelf.lines[1]
-        );
-        assert!(shelf.lines[2].ends_with("fast"), "{}", shelf.lines[2]);
-        assert_eq!(shelf.hidden, 1);
+        assert!(shelf.lines[1].ends_with("fast"), "{}", shelf.lines[1]);
+        assert_eq!(shelf.hidden, 0);
     }
 
     #[test]
@@ -614,7 +669,7 @@ mod tests {
         ];
         let listed = shelves(&statuses, &Config::default(), 0);
         let lines: Vec<_> = listed.iter().map(|s| s.lines.join("\n")).collect();
-        assert_eq!(lines[1], "  same as codex\n  +1 older hidden");
+        assert_eq!(lines[1], "  same as codex");
         let other = shelves(
             &[
                 account(
@@ -642,10 +697,10 @@ mod tests {
             other[1].lines.iter().map(words).collect::<Vec<_>>(),
             ["same models as codex, but:", "gpt-9.2-sol low…max default"]
         );
-        assert_eq!(lines[2], "  login required: 2 models");
+        assert_eq!(lines[2], "  login required: 1 model");
         assert_eq!(
             lines[3],
-            "  API key, metered: 2 models, run only when named, with the user's yes"
+            "  API key, metered: 1 model, run only when named, with the user's yes"
         );
     }
 }

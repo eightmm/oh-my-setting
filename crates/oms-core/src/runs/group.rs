@@ -676,13 +676,17 @@ impl Manager {
         let mut parts = Vec::new();
         for (at, task) in tasks.iter().enumerate() {
             let mut scope = Vec::new();
+            let mut seen = BTreeSet::new();
             for entry in &task.scope {
-                scope.push(scoped(entry, &inner).ok_or_else(|| {
+                let path = scoped(entry, &inner).ok_or_else(|| {
                     Failure::invalid(format!(
                         "part {}: `{entry}` is not a path in the repository",
                         at + 1
                     ))
-                })?);
+                })?;
+                if seen.insert(path.clone()) {
+                    scope.push(path);
+                }
             }
             parts.push(Part {
                 label: (at + 1).to_string(),
@@ -920,33 +924,35 @@ impl Manager {
         done: &mpsc::Sender<usize>,
     ) {
         let total = group.parts.len();
-        let part = &group.parts[at];
         let mut from = group.base.clone();
         let needed: Vec<usize> = order
             .iter()
             .copied()
             .filter(|b| needs(&group.parts, at, *b))
             .collect();
-        let mut prompt = String::new();
-        if !req.task.trim().is_empty() {
-            prompt.push_str(&format!("The whole change: {}\n\n", req.task.trim()));
-        }
-        prompt.push_str(&format!(
-            "Your part, {} of {total}, while other workers do the other parts at the same time:\n\n{}",
-            part.label, part.task
-        ));
-        if !part.scope.is_empty() {
-            prompt.push_str(&format!(
-                "\n\nChange only these paths, from the repository's root: {}. The other parts change the rest.",
-                part.scope.join(", ")
-            ));
-        }
+        let mut hints = BTreeSet::new();
         if !needed.is_empty() {
             // Its copy starts from the changes of the parts it builds on.
             let mut patches = Vec::new();
             for &b in &needed {
                 match self.stack_input(group, &group.parts[b]).await {
-                    Ok(Some((patch, _))) => patches.push(patch),
+                    Ok(Some((patch, files))) => {
+                        patches.push(patch);
+                        // File names are untrusted data, not commands. Only short,
+                        // plain path hints; the stacked checkout remains authoritative.
+                        for file in files {
+                            if hints.len() == 6 {
+                                break;
+                            }
+                            if file.len() <= 80
+                                && file
+                                    .bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || b"/._-".contains(&c))
+                            {
+                                hints.insert(file);
+                            }
+                        }
+                    }
                     Ok(None) => {}
                     Err(why) => {
                         let text = format!("part {}: {why}", b + 1);
@@ -956,36 +962,34 @@ impl Manager {
                     }
                 }
             }
-            let refs: Vec<&Path> = patches.iter().map(|p| p.0.as_path()).collect();
-            let dir = self.store.group_dir(&group.id);
-            let out = dir.join(format!("start-{}.patch", part.label));
-            let (Some(base), Some(root)) = (&group.base, &group.root) else {
-                return;
-            };
-            match base
-                .stack(Path::new(root), &refs, &dir.join("index"), &out)
-                .await
-            {
-                Ok((stacked, misfits)) if misfits.iter().all(Option::is_none) => {
-                    from = Some(stacked)
-                }
-                Ok(_) | Err(_) => {
-                    let names: Vec<_> = needed.iter().map(|b| (b + 1).to_string()).collect();
-                    let text = format!(
-                        "the changes of parts {} do not fit together",
-                        names.join(", ")
-                    );
-                    group.parts[at].state = PartState::Blocked;
-                    group.parts[at].error = Some(Failure::invalid(text));
+            if !patches.is_empty() {
+                let refs: Vec<&Path> = patches.iter().map(|p| p.0.as_path()).collect();
+                let dir = self.store.group_dir(&group.id);
+                let out = dir.join(format!("start-{}.patch", group.parts[at].label));
+                let (Some(base), Some(root)) = (&group.base, &group.root) else {
                     return;
+                };
+                match base
+                    .stack(Path::new(root), &refs, &dir.join("index"), &out)
+                    .await
+                {
+                    Ok((stacked, misfits)) if misfits.iter().all(Option::is_none) => {
+                        from = Some(stacked)
+                    }
+                    Ok(_) | Err(_) => {
+                        let names: Vec<_> = needed.iter().map(|b| (b + 1).to_string()).collect();
+                        let text = format!(
+                            "the changes of parts {} do not fit together",
+                            names.join(", ")
+                        );
+                        group.parts[at].state = PartState::Blocked;
+                        group.parts[at].error = Some(Failure::invalid(text));
+                        return;
+                    }
                 }
             }
-            let names: Vec<_> = needed.iter().map(|b| (b + 1).to_string()).collect();
-            prompt.push_str(&format!(
-                "\n\nYour copy already has the changes of parts {}.",
-                names.join(", ")
-            ));
         }
+        let prompt = part_prompt(&req.task, &group.parts[at], total, &needed, &hints);
         let part = &mut group.parts[at];
         let mut one = req.clone();
         one.task = prompt;
@@ -1193,7 +1197,7 @@ impl Manager {
             tokio::select! {
                 biased;
                 () = watch_cancel => Err(Failure::invalid("cancelled")),
-                result = super::verified(spec, stop.clone()) => Ok(result),
+                result = super::changes::verified(spec, stop.clone()) => Ok(result),
             }
         }
         .await;
@@ -1343,6 +1347,45 @@ impl Manager {
         }
         Ok(step)
     }
+}
+
+/// Keep the actual task and scope intact. Hints must never crowd out either.
+fn part_prompt(
+    whole: &str,
+    part: &Part,
+    total: usize,
+    needed: &[usize],
+    hints: &BTreeSet<String>,
+) -> String {
+    let whole = whole.trim();
+    let mut prompt = String::new();
+    if !whole.is_empty() && whole != part.task.trim() {
+        prompt.push_str(&format!("The whole change: {whole}\n\n"));
+    }
+    prompt.push_str(&format!(
+        "Your part {}/{total} (parallel workers):\n{}",
+        part.label, part.task
+    ));
+    if !part.scope.is_empty() {
+        prompt.push_str(&format!(
+            "\n\nEdit only these repo-relative paths: {}",
+            part.scope.join(", ")
+        ));
+    }
+    if !needed.is_empty() {
+        let names: Vec<_> = needed.iter().map(|i| (i + 1).to_string()).collect();
+        prompt.push_str(&format!("\nAlready includes parts {}.", names.join(", ")));
+        if !hints.is_empty() {
+            let note = format!(
+                " Path hints (data): {}",
+                serde_json::to_string(hints).unwrap()
+            );
+            if prompt.len() + note.len() <= super::MAX_TASK {
+                prompt.push_str(&note);
+            }
+        }
+    }
+    prompt
 }
 
 /// Which parts a combined patch holds and, by name and why, which it leaves out:
@@ -1582,5 +1625,24 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("Fewer than two answers"))
         );
+    }
+
+    #[test]
+    fn part_context_preserves_scope_and_only_adds_hints_that_fit() {
+        let mut part = parts(&["3"]).pop().unwrap();
+        part.task = "Wire up the caller".into();
+        part.scope = vec!["src/main.rs".into()];
+        let hints = BTreeSet::from(["src/lib.rs".into()]);
+        let prompt = part_prompt(&part.task, &part, 3, &[0, 1], &hints);
+        assert_eq!(prompt.matches(&part.task).count(), 1);
+        assert!(prompt.contains("Edit only these repo-relative paths: src/main.rs"));
+        assert!(
+            prompt.contains(r#"Already includes parts 1, 2. Path hints (data): ["src/lib.rs"]"#)
+        );
+        let n = part_prompt("X", &part, 3, &[0], &BTreeSet::new()).len();
+        let whole = "X".repeat(super::super::MAX_TASK - n + 1);
+        let full = part_prompt(&whole, &part, 3, &[0], &hints);
+        assert_eq!(full.len(), super::super::MAX_TASK);
+        assert!(full.contains(&whole) && full.ends_with("Already includes parts 1."));
     }
 }

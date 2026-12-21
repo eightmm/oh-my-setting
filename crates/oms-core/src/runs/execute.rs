@@ -1,0 +1,534 @@
+//! Run one provider process and fold its event stream into a report.
+
+use super::{Call, DEPTH_ENV, Manager, Notice, OLD_DEPTH_ENV, PLACE, UNREAD, lock, wire_id};
+use crate::process::{End, Spec};
+use crate::provider::{Event, Job, Kind, classify};
+use crate::store::Transcript;
+use crate::types::{
+    Delivery, Failure, FailureKind, Finding, Mode, Result, RunRecord, RunStatus, Usage,
+};
+use crate::workspace::Checkout;
+use crate::{billing, process, scrub, workspace};
+use regex::Regex;
+use std::path::Path;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+
+const MAX_SUMMARY: usize = 6000;
+
+impl Manager {
+    pub(super) async fn execute(
+        &self,
+        call: Call<'_>,
+        cancelled: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let mode = call.req.mode();
+        let checkout = match mode {
+            Mode::Write => {
+                let at = self.store.worktree(call.id);
+                let mut stop = cancelled.clone();
+                let from = Path::new(&call.req.cwd);
+                let mut base = lock(&self.live).get(call.id).and_then(|l| l.from.clone());
+                if let Some(of) = call.req.of.as_deref().filter(|_| base.is_none()) {
+                    base = self.files_of(of, &at).await?;
+                }
+                let made = tokio::select! {
+                    copy = Checkout::create(from, &at, base.as_ref()) => Some(copy?),
+                    _ = stop.wait_for(|stop| *stop) => None,
+                };
+                let Some(copy) = made else {
+                    Checkout::discard(from, &at).await;
+                    let text = "cancelled on request";
+                    return Err(Failure::new(FailureKind::Cancelled, text));
+                };
+                self.store.copied(call.id, &copy.base)?;
+                let skipped = copy.skipped.join(", ");
+                self.update(call.id, |run| {
+                    run.root = copy.repo.as_ref().map(|r| r.display().to_string());
+                    if !skipped.is_empty() {
+                        run.route
+                            .push(format!("not copied for the worker: {skipped}"));
+                    }
+                });
+                if let Some(run) = self.update(call.id, |_| {}) {
+                    let notes = self.overlaps(&run, false).await;
+                    self.update(call.id, |run| run.route.extend(notes));
+                }
+                Some(copy)
+            }
+            Mode::ReadOnly => None,
+        };
+        let cwd = match &checkout {
+            Some(copy) => copy.cwd.clone(),
+            None => call.req.cwd.clone().into(),
+        };
+        let mut prompt = call.prompt.to_string();
+        if let Some(Checkout {
+            repo: Some(repo),
+            skipped,
+            ..
+        }) = &checkout
+        {
+            prompt.push_str(
+                "\n\nFiles that Git ignores, such as installed dependencies and build output, are \
+                 not in your copy.",
+            );
+            // A CLI's sandbox may leave the temporary directory writable. Pi's
+            // tools see only the copy, since files left out of it can be secrets.
+            let shown = call.login.kind != Kind::Pi;
+            if shown && !repo.starts_with(std::env::temp_dir()) && !repo.starts_with("/tmp") {
+                let at = repo.display();
+                prompt.push_str(&format!(
+                    " The original is {at}; read it there, never change it."
+                ));
+            }
+            if !skipped.is_empty() {
+                let names = skipped.join(", ");
+                prompt.push_str(&format!(" Also left out: {names}."));
+            }
+        }
+        if call.login.kind == Kind::Agy && mode == Mode::ReadOnly {
+            // Not every model of agy has a tool that lists files, and the shell
+            // is refused. One then reported that a file did not exist.
+            let files = workspace::files(Path::new(&call.req.cwd)).await;
+            prompt.push_str(
+                "\n\nShell commands are refused in this run. Open files with your file tools",
+            );
+            prompt.push_str(&files.map_or(".".into(), |list| format!("; these exist:\n{list}")));
+        }
+        let sandbox = call
+            .cached
+            .lock()
+            .await
+            .as_ref()
+            .and_then(|s| s.sandbox.clone());
+        let command = call.login.kind.command(&Job {
+            program: call.program,
+            prompt: &prompt,
+            model: &call.choice.model,
+            effort: call.choice.effort.as_deref(),
+            mode,
+            resume: call.resume,
+            cfg: &self.cfg,
+            paths: &self.paths,
+            cwd: &cwd,
+            copy: checkout.as_ref().map(|copy| copy.path.as_path()),
+            sandbox: sandbox.as_deref(),
+        });
+        let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
+        for key in [DEPTH_ENV, OLD_DEPTH_ENV] {
+            env.push((key.into(), self.depth.saturating_add(1).to_string()));
+        }
+        for key in [process::RUN_ENV, process::OLD_RUN_ENV] {
+            env.push((key.into(), call.id.into()));
+        }
+        env.extend(command.env);
+        let limit = call
+            .req
+            .timeout_secs
+            .unwrap_or(self.cfg.limits.timeout_secs);
+        let spec = Spec {
+            program: call.program.into(),
+            args: command.args,
+            env,
+            merged: false,
+            cwd,
+            stdin: command.stdin,
+            hold_stdin: false,
+            timeout: Duration::from_secs(limit.clamp(1, 7 * 24 * 3600)),
+        };
+        let mut seen = Collector {
+            manager: self,
+            call: &call,
+            log: self.store.open_transcript(call.id)?,
+            earlier: String::new(),
+            text: String::new(),
+            delta: String::new(),
+            usage: None,
+            error: None,
+            done: false,
+            answered: false,
+            overage: false,
+            resets_at: None,
+            events: 0,
+            told: None,
+        };
+        seen.log
+            .line(&format!("# {} {}", call.login.id, call.choice.model.id));
+        let (halt, halted) = watch::channel(false);
+        let mut spent = None;
+        let more = call.login.kind.message("", "").map(|_| {
+            let (input, more) = mpsc::channel(UNREAD);
+            self.feed(call.id, Some(input));
+            more
+        });
+        let run = process::run_fed(
+            spec,
+            more,
+            halted,
+            |child| {
+                self.update(call.id, |run| run.child = Some(child.clone()));
+                let _ = self.save_live(call.id);
+                // Saved first, then checked; a canceller marks first, then looks
+                // for the child. So one of the two always sees the other.
+                if self.store.cancel_requested(call.id) {
+                    process::stop_orphan(Some(&child), call.id);
+                }
+            },
+            |line| seen.line(line),
+        );
+        let stop = cancelled.clone();
+        let exit = {
+            let (mut cancelled, mut halting) = (cancelled, false);
+            let plan = self.out_of_plan(&call);
+            tokio::pin!(run, plan);
+            loop {
+                tokio::select! {
+                    exit = &mut run => break exit,
+                    // A dropped sender means the owner is gone.
+                    _ = cancelled.wait_for(|c| *c), if !halting => {
+                        halting = true;
+                        halt.send_replace(true);
+                    }
+                    why = &mut plan, if !halting => {
+                        halting = true;
+                        spent = Some(why);
+                        halt.send_replace(true);
+                    }
+                }
+            }
+        };
+        self.feed(call.id, None);
+        let text = seen.finish();
+        let outcome = match (spent, exit) {
+            // It may have finished just before it was stopped.
+            (Some(why), Ok(exit)) if exit.end == End::Cancelled => Err(why),
+            (_, exit) => exit.and_then(|exit| seen.outcome(&exit, &text, limit)),
+        };
+        let usage = seen.usage.clone();
+        let mut run = self.update(call.id, |_| {}).expect("run is live");
+        if let Some(usage) = usage {
+            run.usage.get_or_insert_default().add(&usage);
+        }
+        run.child = None;
+        describe(&mut run, &text);
+        // Worker-written code runs only inside the OMS sandbox, in the copy.
+        let verify = match (&call.req.verify, &checkout) {
+            (Some(command), Some(copy)) if outcome.is_ok() => {
+                match self.boundary(&copy.path, &copy.cwd, command).await {
+                    Ok(spec) => Some((spec, stop)),
+                    Err(why) => {
+                        run.route.push(format!("verify did not run: {why}"));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        let kept = match checkout {
+            Some(copy) => self.keep_change(&mut run, copy, verify).await,
+            None => Ok(()),
+        };
+        run.route.retain(|note| !note.starts_with("overlap: "));
+        run.route.extend(self.overlaps(&run, true).await);
+        // Instructions given and entries logged meanwhile are only on the live copy.
+        self.update(call.id, |live| {
+            let (seq, instructions) = (live.seq, std::mem::take(&mut live.instructions));
+            *live = run;
+            (live.seq, live.instructions) = (seq, instructions);
+        });
+        // Also when empty: the text of an earlier attempt is not this result.
+        self.store.put(call.id, "result.md", &text)?;
+        // Lost changes outrank how the worker ended, and forbid a fallback.
+        kept.and(outcome)
+    }
+}
+
+/// Folds the event stream of one attempt.
+struct Collector<'a> {
+    manager: &'a Manager,
+    call: &'a Call<'a>,
+    log: Transcript,
+    /// Answers of turns that ended before this one began.
+    earlier: String,
+    text: String,
+    delta: String,
+    usage: Option<Usage>,
+    error: Option<Failure>,
+    done: bool,
+    /// A turn gave its final answer, and another turn began after it.
+    answered: bool,
+    overage: bool,
+    resets_at: Option<i64>,
+    events: usize,
+    told: Option<Instant>,
+}
+
+impl Collector<'_> {
+    fn line(&mut self, line: &str) -> bool {
+        let Ok(row) = serde_json::from_str(line) else {
+            if !line.trim().is_empty() {
+                self.log.line(&format!("? {}", scrub::head(line, 500)));
+            }
+            return true;
+        };
+        for event in self.call.login.kind.events(&row) {
+            self.events += 1;
+            if !self.event(event) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn event(&mut self, event: Event) -> bool {
+        let (manager, id) = (self.manager, self.call.id);
+        if self.events == 1 {
+            // The first word of the worker: set up is over, also for other processes.
+            manager.update(id, |run| {
+                if run.status == RunStatus::Starting {
+                    run.enter(RunStatus::Running);
+                }
+            });
+            self.tell("working".into(), true);
+        }
+        let works = matches!(event, Event::Text(_) | Event::Delta(_) | Event::Tool { .. });
+        if self.done && works {
+            // An instruction came too late for the last turn and gets its own.
+            self.done = false;
+            self.answered = true;
+            self.earlier.push_str(std::mem::take(&mut self.text).trim());
+            self.earlier.push_str("\n\n");
+        }
+        match event {
+            Event::Session(session) if !session.is_empty() => {
+                manager.update(id, |run| run.provider_session = Some(session));
+            }
+            Event::Served(model) if !model.is_empty() => {
+                let model = scrub::redact(&model).into_owned();
+                manager.update(id, |run| run.served_model = Some(model));
+            }
+            Event::Session(_) | Event::Served(_) => {}
+            Event::Received(wire) => {
+                manager.update(id, |run| {
+                    let told = run.instructions.iter_mut();
+                    let mut told = told.filter(|t| wire_id(id, &t.key) == wire);
+                    if let Some(told) = told.next().filter(|t| t.delivery == Delivery::Sent) {
+                        told.delivery = Delivery::Acknowledged;
+                    }
+                });
+            }
+            Event::Text(text) => {
+                let text = scrub::redact(&text).into_owned();
+                if !text.trim().is_empty() {
+                    // A later answer means an earlier error was retried.
+                    self.error = None;
+                    self.log.line(&text);
+                    self.tell(scrub::head(text.trim(), 120).replace('\n', " "), true);
+                    self.text = text;
+                }
+            }
+            Event::Delta(delta) => {
+                self.delta.push_str(&delta);
+                while let Some(end) = self.delta.find('\n') {
+                    let line: String = self.delta.drain(..=end).collect();
+                    self.log.line(line.trim_end());
+                    self.text.push_str(&line);
+                }
+                self.tell("writing".into(), false);
+            }
+            Event::Tool {
+                name,
+                detail,
+                failed,
+            } => {
+                manager.update(self.call.id, |run| run.tools += 1);
+                let mark = if failed { "✗" } else { "→" };
+                let line = scrub::redact(&format!("{mark} {name} {detail}")).into_owned();
+                self.log.line(&line);
+                self.tell(line, true);
+            }
+            Event::Usage(usage) => {
+                self.usage.get_or_insert_default().add(&usage);
+            }
+            Event::Resets(at) => self.resets_at = Some(at),
+            Event::Overage => {
+                self.overage = true;
+                return manager.cfg.billing.allow_credit_overage;
+            }
+            Event::Done(text) => {
+                self.done = true;
+                manager.feed(id, None);
+                self.flush();
+                if let Some(text) = text.filter(|t| !t.trim().is_empty()) {
+                    self.text = text;
+                }
+            }
+            Event::Error(failure) => {
+                manager.feed(id, None);
+                self.log.line(&format!("! {failure}"));
+                self.error = Some(failure);
+            }
+        }
+        true
+    }
+
+    /// Progress is a hint: throttled, and dropped when the client is behind.
+    fn tell(&mut self, activity: String, always: bool) {
+        let run = self
+            .manager
+            .update(self.call.id, |run| run.activity = Some(activity.clone()));
+        let (status, seq) = run.map_or((RunStatus::Running, 0), |r| (r.status, r.seq));
+        let due = self
+            .told
+            .is_none_or(|t| t.elapsed() > Duration::from_millis(250));
+        if (always || due)
+            && let Some(tx) = &self.manager.notices
+        {
+            self.told = Some(Instant::now());
+            let _ = tx.try_send(Notice::Progress {
+                id: self.call.id.into(),
+                activity,
+                status,
+                resume_at: None,
+                seq,
+            });
+        }
+    }
+
+    /// The last streamed line may come without its line break.
+    fn flush(&mut self) {
+        let rest = std::mem::take(&mut self.delta);
+        if !rest.is_empty() {
+            self.log.line(&rest);
+            self.text.push_str(&rest);
+        }
+    }
+
+    fn finish(&mut self) -> String {
+        self.flush();
+        let whole = std::mem::take(&mut self.earlier) + self.text.trim();
+        scrub::redact(whole.trim()).into_owned()
+    }
+
+    /// A later turn that dies does not take back the answer of a finished one.
+    /// Only a timeout or a crash counts; a stop for money or an error the CLI
+    /// reported stays a failure.
+    fn outcome(&mut self, exit: &process::Exit, text: &str, limit: u64) -> Result<()> {
+        let kept = (self.done || self.answered)
+            && !text.is_empty()
+            && self.error.is_none()
+            && !self.overage;
+        match self.check(exit, text, limit) {
+            Err(e)
+                if kept
+                    && matches!(e.kind, FailureKind::Timeout | FailureKind::ProviderCrashed) =>
+            {
+                let note =
+                    format!("a later instruction failed ({e}); the answer before it is kept");
+                self.manager
+                    .update(self.call.id, |run| run.route.push(note));
+                Ok(())
+            }
+            Err(mut e) if e.kind == FailureKind::QuotaExhausted => {
+                e.resets_at = e.resets_at.or(self.resets_at);
+                Err(e)
+            }
+            other => other,
+        }
+    }
+
+    fn check(&mut self, exit: &process::Exit, text: &str, limit: u64) -> Result<()> {
+        let fail = |kind, message: String| Err(Failure::new(kind, message));
+        if exit.dropped_lines > 0 {
+            self.log
+                .line(&format!("! {} oversized lines dropped", exit.dropped_lines));
+        }
+        let code = match exit.end {
+            End::Cancelled => return fail(FailureKind::Cancelled, "cancelled on request".into()),
+            End::TimedOut => {
+                return fail(FailureKind::Timeout, format!("no result within {limit} s"));
+            }
+            End::Stopped if self.overage => {
+                return fail(
+                    FailureKind::QuotaExhausted,
+                    "stopped: the account began to spend beyond its plan".into(),
+                );
+            }
+            End::Stopped => return fail(FailureKind::Unknown, "stopped".into()),
+            End::Exited(code) => code,
+        };
+        if self.manager.store.cancel_requested(self.call.id) {
+            return fail(
+                FailureKind::Cancelled,
+                "cancelled from another session".into(),
+            );
+        }
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        if code != 0 {
+            return Err(classify(&exit.stderr, code));
+        }
+        match (self.done, self.events, text.is_empty()) {
+            (true, _, false) => Ok(()),
+            (true, _, true) => fail(
+                FailureKind::MalformedOutput,
+                "finished without an answer".into(),
+            ),
+            (false, 0, _) => fail(
+                FailureKind::MalformedOutput,
+                "no readable events in the output".into(),
+            ),
+            (false, ..) => fail(
+                FailureKind::ProviderCrashed,
+                "ended before its final event".into(),
+            ),
+        }
+    }
+}
+
+static FINDING: LazyLock<Regex> = LazyLock::new(|| {
+    // Brackets or a list marker; plain prose may start with "High" too.
+    Regex::new(
+        r"(?mi)^\s*(?:(?:[-*]|\d+[.)])\s+[*`]*\[?|[*`]*\[)(critical|high|medium|low)\]?[*`]*[:\s]+(.+)$",
+    )
+        .expect("static pattern")
+});
+
+/// Derives the short fields from the report. The full text stays available.
+fn describe(run: &mut RunRecord, text: &str) {
+    run.summary = if text.len() <= MAX_SUMMARY {
+        text.into()
+    } else {
+        // Conclusions sit at either end, so keep both.
+        let (head, tail) = (scrub::head(text, 4000), scrub::tail(text, 1500));
+        let cut = text.len() - head.len() - tail.len();
+        format!("{head}\n[… {cut} bytes omitted; read the full result …]\n{tail}")
+    };
+    run.findings = FINDING
+        .captures_iter(text)
+        .map(|c| Finding {
+            severity: c[1].to_lowercase(),
+            text: c[2].trim().into(),
+        })
+        .collect();
+    // The worst first, otherwise as the report has them.
+    let rank = ["critical", "high", "medium", "low"];
+    run.findings
+        .sort_by_key(|f| rank.iter().position(|r| *r == f.severity));
+    run.findings.truncate(50);
+    let cwd = Path::new(&run.cwd);
+    run.evidence.clear();
+    for place in PLACE.find_iter(text).map(|m| m.as_str()) {
+        let (path, _) = place.rsplit_once(':').unwrap_or((place, ""));
+        // Only places that exist count as evidence.
+        if run.evidence.len() < 20
+            && !run.evidence.iter().any(|e| e == place)
+            && cwd.join(path).is_file()
+        {
+            run.evidence.push(place.into());
+        }
+    }
+}

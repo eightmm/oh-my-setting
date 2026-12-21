@@ -1,8 +1,19 @@
 //! Shell commands in the background. A job is a run without a provider: it shows
 //! up, is cancelled, recovered and pruned like one, but takes no worker's place,
 //! works in its directory itself, and may be repeated as often as one likes.
-use super::*;
+use super::{Live, MAX_TASK, Manager, Notice, Writer, lock};
 use crate::digest;
+use crate::process::{End, Spec};
+use crate::store::{Store, Transcript};
+use crate::types::{
+    Action, Failure, FailureKind, Instruction, JobRequest, Result, RunRecord, RunRequest,
+    RunStatus, WorkspaceObservation, WorkspacePoint,
+};
+use crate::{history, process, scrub, workspace};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// Commands at once; more is a mistake in a loop, not parallel work.
 const MAX_JOBS: usize = 16;

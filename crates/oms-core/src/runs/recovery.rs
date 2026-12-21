@@ -1,0 +1,280 @@
+//! Recover the last durable status and collect orphaned work without replaying it.
+
+use super::journal::{Seen, happened};
+use super::{Manager, PARK_LIMIT};
+use crate::types::{
+    Action, Failure, FailureKind, Happened, Result, RunRecord, RunRequest, RunStatus,
+};
+use crate::workspace::Checkout;
+use crate::{process, scrub, store};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::task::JoinHandle;
+
+impl Manager {
+    /// Settles runs whose owner died: stops a worker that outlived it and keeps
+    /// the text and file changes it had produced so far. One process at a time
+    /// does this; the others go on without waiting. Returns how many there are
+    /// and the work, which goes on without its caller. What it found and
+    /// concluded goes into each run's event log.
+    pub fn recover(self: &Arc<Self>) -> Result<(usize, JoinHandle<Result<()>>)> {
+        let Some(claim) = self.store.claim_recovery()? else {
+            return Ok((0, tokio::spawn(async { Ok(()) })));
+        };
+        // Remote jobs that an older version kept elsewhere join the list first.
+        crate::remote::take_over(&self.store);
+        let manager = self.clone();
+        let mut orphans = Vec::new();
+        // All of them before the first is collected, which can take long.
+        for run in self.store.orphans()? {
+            let worker = run.child.as_ref().is_some_and(process::is_alive);
+            let mut facts = vec!["the process that ran it had ended".to_string()];
+            facts.push(if worker {
+                "its worker still ran and was stopped".into()
+            } else {
+                "its worker had ended".into()
+            });
+            // Read again: its owner may have finished it before it died.
+            if let Ok(mut marked) = self.store.load(&run.id)
+                && marked.status.is_live()
+                && marked.status != RunStatus::Orphaned
+                && let logged = self.read_log(&run.id)
+                && logged.ended.is_none()
+            {
+                marked.seq = marked.seq.max(logged.seq);
+                let before = logged.seen(&marked);
+                if marked.enter(RunStatus::Orphaned) {
+                    let what = happened(Some(&before), &marked, false);
+                    self.keep(&mut marked, what);
+                }
+            }
+            process::stop_orphan(run.child.as_ref(), &run.id);
+            orphans.push((run, facts));
+        }
+        let count = orphans.len();
+        let busy = self.recovering.clone().try_lock_owned();
+        let work = async move {
+            let (_claim, _busy) = (claim, busy);
+            manager.settle_orphans(orphans).await
+        };
+        Ok((count, tokio::spawn(work)))
+    }
+
+    /// What a run's log says, which can be ahead of its record when its owner or
+    /// an earlier recovery died between the two.
+    fn read_log(&self, id: &str) -> Logged {
+        let events = self.store.events(id, 0, usize::MAX).unwrap_or_default();
+        let mut logged = Logged {
+            seq: events.iter().map(|e| e.seq).max().unwrap_or(0),
+            ..Logged::default()
+        };
+        for event in events {
+            match event.what {
+                Happened::Status {
+                    to,
+                    error,
+                    exit_code,
+                    ..
+                } => {
+                    logged.status = Some(to);
+                    if to.is_live() {
+                        logged.recovered = false;
+                    } else {
+                        logged.ended = Some((to, error, exit_code, event.at));
+                    }
+                }
+                Happened::Recovered { .. } => logged.recovered = true,
+                _ => {}
+            }
+        }
+        logged
+    }
+
+    async fn settle_orphans(
+        self: &Arc<Self>,
+        orphans: Vec<(RunRecord, Vec<String>)>,
+    ) -> Result<()> {
+        for (stale, mut facts) in orphans {
+            // Its owner may have finished it between the listing and its exit.
+            let Ok(mut run) = self.store.load(&stale.id) else {
+                continue;
+            };
+            if !run.status.is_live() {
+                continue;
+            }
+            let copy = self.store.worktree(&run.id);
+            if copy.exists() {
+                if self.store.is_collected(&run.id) {
+                    facts.push("its already collected copy was discarded".into());
+                    Checkout::discard(Path::new(&run.cwd), &copy).await;
+                } else {
+                    let kept = match self.store.base(&run.id) {
+                        Some(base)
+                            if matches!(base.len(), 40 | 64)
+                                && base.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                        {
+                            self.keep_change(&mut run, Checkout::reopen(&copy, base), None)
+                                .await
+                        }
+                        _ => Err(Failure::invalid(format!(
+                            "missing or unreadable base; inspect the copy in {}",
+                            copy.display()
+                        ))),
+                    };
+                    match kept {
+                        Ok(()) => facts.push("its copy held a change, which was kept".into()),
+                        Err(e) => {
+                            run.kept = Some(copy.display().to_string());
+                            facts.push(
+                                "its copy could not be collected and was left in place".into(),
+                            );
+                            run.route.push(e.to_string());
+                        }
+                    }
+                }
+            }
+            let logged = self.read_log(&run.id);
+            run.seq = run.seq.max(logged.seq);
+            // What is logged already is not logged again by a recovery that runs twice.
+            let before = logged.seen(&run);
+            // An agent's success also needs its result, which the lost save may not have
+            // been the only record of.
+            let ended = logged.ended.filter(|(to, ..)| {
+                *to != RunStatus::Succeeded
+                    || run.action == Action::Job
+                    || self
+                        .store
+                        .result(&run.id)
+                        .is_ok_and(|r| !r.trim().is_empty())
+            });
+            match ended {
+                // Only an end that its owner logged; files that are there prove nothing.
+                Some((status, error, exit_code, at)) => {
+                    let name = serde_json::to_value(status).unwrap_or_default();
+                    facts.push(format!(
+                        "its log says it ended {}",
+                        name.as_str().unwrap_or("")
+                    ));
+                    run.enter(status);
+                    run.finished_at = Some(at);
+                    run.error = error;
+                    run.exit_code = exit_code.or(run.exit_code);
+                }
+                None => {
+                    facts.push("its log has no end, so it counts as interrupted".into());
+                    run.enter(RunStatus::Interrupted);
+                    run.finished_at = Some(crate::now());
+                    let mut why =
+                        "the process that ran this worker ended before it finished".to_string();
+                    if let Some(at) = run.resume_at {
+                        why =
+                            "the process that held it ended while it waited for its plan to reset"
+                                .into();
+                        match self.repark(&run.id, at).await {
+                            Ok(next) => run
+                                .route
+                                .push(format!("it waits on for the reset as {next}")),
+                            Err(Some(held)) => why = format!("{why}; {held}"),
+                            Err(None) => {}
+                        }
+                    }
+                    run.error = Some(Failure::new(FailureKind::Interrupted, why));
+                }
+            }
+            run.resume_at = None;
+            run.activity = None;
+            if run.action == Action::Job {
+                self.conclude(&mut run);
+            } else if run.summary.is_empty() {
+                match self.store.transcript(&run.id, None, store::PAGE) {
+                    Ok((text, _)) => run.summary = scrub::tail(&text, 1500).to_string(),
+                    Err(e) => run
+                        .route
+                        .push(format!("could not read the recovery transcript: {e}")),
+                }
+            }
+            let mut what = Vec::new();
+            if !logged.recovered {
+                what.push(Happened::Recovered { facts });
+            }
+            what.extend(happened(Some(&before), &run, false));
+            self.store.log(&run.id, &mut run.seq, what)?;
+            self.store.save(&run)?;
+            self.ledger(&run);
+        }
+        self.store.prune(self.cfg.limits.keep_runs);
+        Ok(())
+    }
+
+    /// Starts a run that waited for a reset when its core ended once more, as it was
+    /// asked, if that reset is still within [`PARK_LIMIT`]; returns the new id. It
+    /// carries no consent to pay, which belonged to its first start. A schedule's, held
+    /// where nothing may be paid, is never started again by a core that may pay.
+    /// Says why when it was held back for what it might cost.
+    async fn repark(
+        self: &Arc<Self>,
+        id: &str,
+        at: i64,
+    ) -> std::result::Result<String, Option<String>> {
+        if at - crate::now() > PARK_LIMIT {
+            return Err(None);
+        }
+        #[derive(serde::Deserialize)]
+        struct Kept {
+            request: RunRequest,
+            since: i64,
+            parks: u32,
+            #[serde(default)]
+            unpaid: bool,
+        }
+        let text =
+            std::fs::read_to_string(self.store.dir(id).join("request.json")).map_err(|_| None)?;
+        let Kept {
+            mut request,
+            since,
+            parks,
+            unpaid,
+        } = serde_json::from_str(&text).map_err(|_| None)?;
+        if unpaid && !self.cfg.billing.never_pay {
+            return Err(Some(
+                "a scheduled run goes on only where nothing can be paid, which this process does not promise".into(),
+            ));
+        }
+        (request.paid, request.standing) = (None, None);
+        let started = self.launch(request, None, Some((since, parks)), None).await;
+        started.map(|r| r.run.id).map_err(|_| None)
+    }
+}
+
+/// How a run ended: its status, error, exit code and when.
+type Ended = (RunStatus, Option<Failure>, Option<i32>, i64);
+
+/// What a run's event log says.
+#[derive(Default)]
+struct Logged {
+    seq: u64,
+    /// The last status in it.
+    status: Option<RunStatus>,
+    /// The last end in it.
+    ended: Option<Ended>,
+    /// A recovery was logged after the last live status.
+    recovered: bool,
+}
+
+impl Logged {
+    /// The run as the log last saw it, which is what a new entry follows.
+    fn seen(&self, run: &RunRecord) -> Seen {
+        let mut seen = Seen::of(run);
+        seen.status = self.status.unwrap_or(seen.status);
+        seen
+    }
+}
+
+/// A run on disk whose owner is gone, until a core settles it. A remote job has
+/// no owner here.
+pub(crate) fn orphaned(run: &mut RunRecord) {
+    let owned = run.action != Action::Remote;
+    if owned && run.status.is_live() && !run.owner.as_ref().is_some_and(process::is_alive) {
+        run.enter(RunStatus::Orphaned);
+    }
+}

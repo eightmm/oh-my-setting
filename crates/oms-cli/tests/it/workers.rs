@@ -2524,7 +2524,7 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
     let before = rig.git(&["status", "--porcelain"]);
     let request = json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo});
     let tasks = json!([
-        {"task": "PUT=x/one", "scope": ["x"]},
+        {"task": "PUT=x/one", "scope": ["x", "x"]},
         {"task": "FAKE=flaky PUT=y"},
         {"task": "PUT=z PUT=x/one", "after": [1]},
     ]);
@@ -2539,9 +2539,10 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
     assert_eq!(states, ["succeeded"; 3], "{done}");
     // The crash said nothing about the part, so it ran again.
     assert_eq!(parts[1]["runs"].as_array().unwrap().len(), 2);
+    assert_eq!(parts[0]["scope"], json!(["x"]));
     let third = done["runs"][2]["task"].as_str().unwrap();
     assert!(
-        third.contains("already has the changes of parts 1"),
+        third.contains(r#"Already includes parts 1. Path hints (data): ["x/one"]"#),
         "{third}"
     );
     let combined = &done["group"]["combined"];

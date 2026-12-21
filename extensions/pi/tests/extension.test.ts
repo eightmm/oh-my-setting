@@ -287,12 +287,12 @@ run("commands answer without a TUI", async (r) => {
 	for (const args of ["", "quota", "models", "doctor", "nonsense", "models all"]) await r.command(args);
 	assert.match(r.notes[0] ?? "", /No agents/);
 	assert.match(r.notes[1] ?? "", /codex: logged in, subscription \(pro\), left weekly 90%/);
-	// The newest of each family in columns, the rest counted, and how to see them.
-	assert.match(r.notes[2] ?? "", /^codex: logged in, subscription \(pro\), [^\n]*\n {2}gpt-9\.2-sol {2}low…high {2}default\n {2}gpt-9-luna {3}low…high {2}fast\n {2}\+2 older hidden\n/);
-	assert.match(r.notes[2] ?? "", /\n\+2 older hidden: \/oms models all lists every model; a hidden one still runs when named\.$/);
+	// Expanding the catalog must not bring back superseded releases or snapshots.
+	for (const text of [r.notes[2], r.notes[5]]) {
+		assert.match(text ?? "", /^codex: logged in, subscription \(pro\), [^\n]*\n {2}gpt-9\.2-sol {2}low…high {2}default\n {2}gpt-9-luna {3}low…high {2}fast\n/);
+		assert.doesNotMatch(text ?? "", /gpt-9\.1-sol|gpt-9-luna-2026|older hidden/);
+	}
 	assert.match(r.notes[4] ?? "", /Unknown: \/oms nonsense/);
-	assert.match(r.notes[5] ?? "", /^codex: logged in[^\n]*\n {2}gpt-9\.2-sol {12}low…high {2}default\n {2}gpt-9\.1-sol {12}low…high\n/);
-	assert.doesNotMatch(r.notes[5] ?? "", /hidden/);
 	assert.deepEqual(r.calls(), []);
 });
 

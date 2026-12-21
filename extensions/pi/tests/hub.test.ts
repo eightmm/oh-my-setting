@@ -259,7 +259,7 @@ test("limits and models are fetched once, on demand", async () => {
 	assert.match(h.text(), /m2/);
 	assert.doesNotMatch(h.text(), /m1/);
 	await h.press("a");
-	assert.match(h.text(), /a newest only · tab next/);
+	assert.match(h.text(), /a compact · tab next/);
 	await h.press(ENTER as string);
 	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}m1 {2}low\n/);
 	await h.press(ESC as string, "a", ENTER as string);
@@ -304,7 +304,8 @@ test("AGY shows each actual vendor, but the shared allowance only once", async (
 	await h.settle();
 	await h.press(TAB as string, TAB as string);
 	assert.equal(h.text().match(/Claude\/GPT/g)?.length, 1);
-	assert.match(h.text(), /week 70%.*5h 98%/);
+	assert.doesNotMatch(h.text(), /[█░]/);
+	assert.match(h.text(), /70% +week.*98% +5h/);
 	await h.press(DOWN as string, ENTER as string);
 	assert.match(h.text(), /Anthropic · claude-test[^]*OpenAI · gpt-test/);
 	assert.doesNotMatch(h.text(), /gemini-weekly|gemini-test/);

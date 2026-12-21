@@ -1,0 +1,151 @@
+//! Detached worker handoff and the transient user timer.
+
+use super::{State, load};
+use crate::{billing, process, scrub, store::Store};
+use serde::Serialize;
+use std::{
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+
+/// Starts `oms schedule tick` apart from this process, where no timer does:
+/// in a process group of its own, which Pi's end does not reach.
+pub(crate) fn hand_over() -> std::io::Result<()> {
+    let exe = program().ok_or_else(|| std::io::Error::other("cannot locate oms"))?;
+    let mut tick = tokio::process::Command::new(exe);
+    tick.args(["schedule", "tick"])
+        .env_clear()
+        .envs(billing::unit_env(process::own_env().into_iter()));
+    tick.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let mut child = tick.spawn()?;
+    tokio::spawn(async move { child.wait().await });
+    Ok(())
+}
+
+/// The transient systemd timer of this state directory, as systemd says now.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Timer {
+    pub unit: String,
+    pub armed: bool,
+    /// Why agent work waits for an open Pi, when it does.
+    pub note: Option<String>,
+}
+
+/// A name for the timer of this state directory, the same with every build.
+fn unit(store: &Store) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in store.schedules().as_os_str().as_encoded_bytes() {
+        hash = (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193);
+    }
+    format!("oms-v2-schedule-{hash:08x}")
+}
+
+fn systemctl(args: &[&str]) -> bool {
+    let mut cmd = Command::new("systemctl");
+    cmd.arg("--user")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd.status().is_ok_and(|s| s.success())
+}
+
+/// Whether the timer runs now. A logout, a reboot or a stop by hand ends it.
+pub fn armed(store: &Store) -> bool {
+    systemctl(&["is-active", "--quiet", &format!("{}.timer", unit(store))])
+}
+
+pub fn timer(store: &Store) -> Timer {
+    let (unit, armed) = (unit(store), armed(store));
+    let note = (!armed)
+        .then(|| "no systemd user timer runs; agent schedules fire only while a Pi is open".into());
+    Timer { unit, armed, note }
+}
+
+/// This program, as installed: one replaced since it started is named anew.
+fn program() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let name = exe.to_string_lossy();
+    Some(
+        name.strip_suffix(" (deleted)")
+            .map_or(exe.clone(), PathBuf::from),
+    )
+}
+
+/// Makes sure the timer that runs `oms schedule tick` runs, while agent work is
+/// scheduled. It is no installed unit: systemd forgets it at a reboot, and at logout
+/// unless the user lingers; the next core arms it again. Blocks for a moment.
+/// Returns why it could not.
+pub fn arm(store: &Store) -> Option<String> {
+    let unit = unit(store);
+    if armed(store) {
+        return None;
+    }
+    let exe = program()?;
+    let mut env = billing::unit_env(process::own_env().into_iter());
+    // Proxy URLs can contain credentials. Unlike a direct handover, systemd
+    // retains the values of --setenv names in the transient unit.
+    env.retain(|(name, _)| !name.ends_with("_PROXY") && !name.ends_with("_proxy"));
+    let start = || {
+        let mut run = Command::new("systemd-run");
+        run.env_clear().envs(env.iter().cloned());
+        run.args(["--user", &format!("--unit={unit}"), "--collect", "--quiet"]);
+        run.args([
+            "--on-active=30s",
+            "--on-unit-inactive=30s",
+            "--timer-property=AccuracySec=5s",
+        ]);
+        // The values stay in this process's environment, not on a command line.
+        for (name, _) in &env {
+            run.arg(format!("--setenv={name}"));
+        }
+        run.arg("--").arg(&exe).args(["schedule", "tick"]);
+        run.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+    };
+    let mut out = start();
+    if !out.as_ref().is_ok_and(|o| o.status.success()) {
+        // What an earlier one left behind holds the name.
+        systemctl(&[
+            "reset-failed",
+            &format!("{unit}.timer"),
+            &format!("{unit}.service"),
+        ]);
+        out = start();
+    }
+    match out {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => {
+            let said = String::from_utf8_lossy(&o.stderr);
+            Some(scrub::head(&scrub::redact(said.trim()), 300).to_string())
+        }
+        Err(e) => Some(format!("systemd-run: {e}")),
+    }
+}
+
+fn agent_work(store: &Store) -> bool {
+    load(store).is_ok_and(|all| all.iter().any(|s| s.state == State::Active && s.agent()))
+}
+
+/// Stops the timer once no agent work is scheduled, under the book's lock, so that
+/// none is added meanwhile; a core arms it again for work added after.
+pub fn settled(store: &Store) {
+    let Ok(_held) = store.hold("schedules/lock", "the schedules are busy") else {
+        return;
+    };
+    if !agent_work(store) && armed(store) {
+        systemctl(&["stop", &format!("{}.timer", unit(store))]);
+    }
+}
+
+/// Arms the timer while agent work is scheduled.
+pub fn rearm(store: &Store) {
+    if agent_work(store) {
+        arm(store);
+    }
+}

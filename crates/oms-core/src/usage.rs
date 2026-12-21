@@ -382,7 +382,10 @@ impl Cost {
     }
 }
 
-type RouteCosts = HashMap<(String, String, Option<String>), (String, Share)>;
+/// Login, model and, for a model on a computer of the user's, its configuration.
+/// Evidence about one is none about another.
+pub(crate) type RouteKey = (String, String, Option<String>);
+type RouteCosts = HashMap<RouteKey, (String, Share)>;
 
 pub(crate) fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
     let mut costs = HashMap::new();
@@ -422,11 +425,7 @@ pub(crate) fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
 
 /// A reply alone is no evidence. Only explicit decisions or actual patch
 /// adoption count; a failed check may be infrastructure, not model quality.
-pub(crate) fn outcomes(
-    store: &Store,
-    action: Action,
-    mode: Mode,
-) -> HashMap<(String, String), Share> {
+pub(crate) fn outcomes(store: &Store, action: Action, mode: Mode) -> HashMap<RouteKey, Share> {
     let mut out = HashMap::new();
     let now = crate::now();
     for (r, verdict, applied) in history(store, now - 4 * WEEK) {
@@ -442,7 +441,7 @@ pub(crate) fn outcomes(
         };
         let Some(model) = r.model else { continue };
         let n = out
-            .entry((r.login, crate::served::outcome_key(&model)))
+            .entry((r.login, crate::served::outcome_key(&model), r.local_config))
             .or_insert_with(Share::default);
         n.count(accepted);
     }
@@ -794,6 +793,28 @@ mod tests {
             "28d: n=1 (small sample), 1 unsuccessful, median wall 30s, input unknown"
         );
         assert!(costs(&store, Action::Delegate, Mode::ReadOnly).is_empty());
+        // Acceptance is scoped to the configuration, as costs are.
+        for (id, config) in [("plain", None), ("old", Some("a")), ("new", Some("b"))] {
+            let mut judged_run = sample.clone();
+            judged_run.id = id.into();
+            judged_run.provider = Some("scoped".into());
+            judged_run.model = Some("gpt-x".into());
+            judged_run.finished_at = Some(now);
+            judged_run.status = RunStatus::Succeeded;
+            judged_run.local_config = config.map(String::from);
+            ran(&store, &judged_run, "scoped");
+            judged(&store, id, Verdict::Accepted);
+        }
+        let scores = outcomes(&store, Action::Delegate, Mode::Write);
+        for config in [None, Some("a"), Some("b")] {
+            let key = (
+                "scoped".to_string(),
+                "gpt-x".to_string(),
+                config.map(String::from),
+            );
+            assert_eq!(scores[&key], Share { of: 1, yes: 1 });
+            assert_eq!(costs_for()[&key].1, scores[&key]);
+        }
         // No model, a model literally called default and a qualified Pi
         // model are three routes. A reversed clock cannot time one.
         sample.finished_at = Some(now);

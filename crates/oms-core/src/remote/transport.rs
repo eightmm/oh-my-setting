@@ -1,0 +1,378 @@
+//! SSH framing, connection outcomes and the wire protocol shared by remote commands.
+
+use super::{Link, MOST_TEXT, Progress, fresh, sh};
+use crate::{
+    config::Machine,
+    machines::{self, State},
+    process::{self, End, Spec},
+    scrub, slurm,
+    store::Store,
+    types::{Failure, FailureKind, Result},
+    workspace::Sendable,
+};
+use std::{
+    ffi::OsString,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    time::Duration,
+};
+use tokio::sync::watch;
+
+const SCRIPT: &str = include_str!("../remote.sh");
+/// Nothing may ask, forward, or join a connection that has other settings. `ssh`
+/// decides about host keys as the user has set it.
+const OPTIONS: [&str; 13] = [
+    "-T",
+    "-a",
+    "-x",
+    "-oBatchMode=yes",
+    "-oConnectTimeout=15",
+    "-oServerAliveInterval=15",
+    "-oServerAliveCountMax=4",
+    "-oClearAllForwardings=yes",
+    "-oRemoteCommand=none",
+    "-oPermitLocalCommand=no",
+    "-oControlMaster=no",
+    "-oControlPath=none",
+    "-oLogLevel=ERROR",
+];
+/// A server that hangs while it checks a login is not covered by the above.
+const ANSWER: Duration = Duration::from_secs(90);
+const LONGEST: Duration = Duration::from_secs(14 * 24 * 3600);
+const PUSH: Duration = Duration::from_secs(1800);
+/// The words that end a connection as it should.
+const LAST: [&str; 7] = ["end", "need", "no", "never", "lost", "job", "refused"];
+
+/// Takes what the script says out of what it passes on.
+struct Marked {
+    mark: Vec<u8>,
+    held: Vec<u8>,
+    /// Since the first word of the script.
+    open: bool,
+}
+
+enum Piece<'a> {
+    Said(&'a str),
+    Bytes(&'a [u8]),
+}
+
+impl Marked {
+    fn push(&mut self, bytes: &[u8], mut on: impl FnMut(Piece)) {
+        self.held.extend(bytes);
+        loop {
+            let at = self
+                .held
+                .windows(self.mark.len())
+                .position(|w| w == self.mark);
+            let end = at.unwrap_or_else(|| {
+                // What may still become a mark waits for the rest of it.
+                let most = self.held.len().min(self.mark.len() - 1);
+                let start = (0..=most)
+                    .rev()
+                    .find(|n| self.held.ends_with(&self.mark[..*n]));
+                self.held.len() - start.unwrap_or(0)
+            });
+            if self.open && end > 0 {
+                on(Piece::Bytes(&self.held[..end]));
+            }
+            self.held.drain(..end);
+            if at.is_none() {
+                return;
+            }
+            let rest = &self.held[self.mark.len()..];
+            let Some(line) = rest.iter().position(|b| *b == b'\n') else {
+                return;
+            };
+            self.open = true;
+            on(Piece::Said(&String::from_utf8_lossy(&rest[..line])));
+            self.held.drain(..self.mark.len() + line + 1);
+        }
+    }
+}
+
+/// What the login shell there is told. A login file that reads its input would take the
+/// start of the script, and the rest might still mean something: then nothing runs.
+const SHELL: &str = "exec bash --norc -c 'read -r l; [ \"$l\" = oms ] && exec bash --norc -s; \
+                     echo \"a login file there reads what is meant for OMS\" >&2'";
+const EATEN: &str = "a login file there reads what is meant for OMS";
+
+/// How one connection ended.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Contact {
+    /// The script said its last word.
+    Said,
+    /// `ssh` never got in, so nothing can have run there.
+    Refused(State, String),
+    /// It broke, or it never became clear what happened. False when the script was
+    /// never heard.
+    Broke(String, bool),
+}
+
+/// The last words before the remote shell had a say are `ssh`'s own.
+fn refused(stderr: &str) -> Option<State> {
+    let line = stderr.lines().rfind(|l| !l.trim().is_empty())?.trim();
+    // `user@host: Permission denied (publickey).`, with the name the server goes by.
+    let after_host = line.split_once(": ").filter(|(who, _)| who.contains('@'));
+    let denied = after_host.is_some_and(|(_, said)| said.starts_with("Permission denied ("));
+    let denied = denied || line.ends_with("Too many authentication failures");
+    if denied || line == "Host key verification failed." {
+        Some(State::LoginRequired)
+    } else if line.starts_with("ssh: connect to host ")
+        || line.starts_with("ssh: Could not resolve hostname ")
+    {
+        Some(State::Unreachable)
+    } else if line == EATEN {
+        Some(State::Unknown)
+    } else {
+        None
+    }
+}
+
+impl<'a> Link<'a> {
+    pub fn new(store: &'a Store, name: &'a str, machine: &'a Machine) -> Self {
+        Self {
+            store,
+            name,
+            machine,
+        }
+    }
+
+    /// Runs the script there. `said` gets its words, `bytes` what comes between.
+    pub(crate) async fn contact(
+        &self,
+        vars: &[(&str, &str)],
+        paths: &[String],
+        said: &mut (dyn FnMut(&str) + Send),
+        bytes: &mut (dyn FnMut(&[u8]) -> bool + Send),
+    ) -> Result<Contact> {
+        let mark = format!("oms-v2-{:016x}", fresh());
+        let root = sh(&self.machine.root);
+        let setup = sh(self.machine.setup.as_deref().unwrap_or_default());
+        let mut text = format!("MARK={mark}\nROOT={root}\nSETUP={setup}\n");
+        for (name, value) in vars {
+            text += &format!("{name}={}\n", sh(value));
+        }
+        let paths: Vec<_> = paths.iter().map(|p| sh(p)).collect();
+        text += &format!("PATHS=({})\n{SCRIPT}", paths.join(" "));
+        // Any login shell reads the one word of this. The script itself comes as input: on
+        // a command line every user there could read it. It is a function so that nothing
+        // of it runs before all of it has arrived, and nothing in it can read the rest.
+        let text = format!("oms\nmain() {{\n{text}\n}}\nmain </dev/null\nexit\n");
+        let host = self.machine.host(self.name);
+        let args = OPTIONS.iter().copied();
+        let args = args.chain(["--", host, SHELL]);
+        let spec = Spec {
+            program: "ssh".into(),
+            args: args.map(OsString::from).collect(),
+            env: process::helper_env(&[]),
+            merged: false,
+            cwd: "/".into(),
+            stdin: text.into_bytes(),
+            hold_stdin: false,
+            timeout: LONGEST,
+        };
+        let (stop, cancel) = watch::channel(false);
+        let last = AtomicBool::new(false);
+        let heard = AtomicBool::new(false);
+        let mut marked = Marked {
+            mark: format!("\n{mark} ").into_bytes(),
+            held: Vec::new(),
+            open: false,
+        };
+        // The command there outlives a link that breaks; the link itself is a helper.
+        let mut helper = None;
+        let run = process::stream(
+            spec,
+            None,
+            cancel,
+            |id| helper = Some(process::Helper::new(&id)),
+            |chunk| {
+                let mut go_on = true;
+                marked.push(chunk, |piece| match piece {
+                    Piece::Said(line) => {
+                        heard.store(true, Relaxed);
+                        let word = line.split(' ').next().unwrap_or_default();
+                        last.store(LAST.contains(&word), Relaxed);
+                        said(line);
+                    }
+                    Piece::Bytes(b) => go_on &= bytes(b),
+                });
+                go_on
+            },
+        );
+        let watchdog = async {
+            tokio::time::sleep(ANSWER).await;
+            if !heard.load(Relaxed) {
+                let _ = stop.send(true);
+            }
+            std::future::pending().await
+        };
+        let exit = tokio::select! {
+            exit = run => exit?,
+            () = watchdog => unreachable!("it never ends"),
+        };
+        let words = scrub::redact(exit.stderr.trim()).into_owned();
+        if last.load(Relaxed) {
+            machines::met(self.store, self.name, State::Available, None);
+            return Ok(Contact::Said);
+        }
+        let heard = heard.load(Relaxed);
+        if !heard && let Some(state) = refused(&words) {
+            let line = words.lines().last().unwrap_or_default().to_string();
+            machines::met(self.store, self.name, state, Some(line.clone()));
+            return Ok(Contact::Refused(state, line));
+        }
+        let why = match exit.end {
+            End::Cancelled => "it connects but does not answer".into(),
+            _ if words.is_empty() => "the connection ended".into(),
+            _ => scrub::tail(&words, 300).to_string(),
+        };
+        machines::met(self.store, self.name, State::Unknown, Some(why.clone()));
+        Ok(Contact::Broke(why, heard))
+    }
+
+    /// Brings a commit over, straight from here: no hosting service sees it.
+    pub(super) async fn push(&self, code: &Sendable, repo: &str) -> Result<()> {
+        let ssh = format!("ssh {}", OPTIONS.join(" "));
+        let env = [
+            ("GIT_SSH_COMMAND", ssh.as_str()),
+            ("GIT_SSH_VARIANT", "ssh"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+        ];
+        let to = format!("{}:{repo}", self.machine.host(self.name));
+        let what = format!("{}:refs/oms/{}", code.commit, code.commit);
+        let args = [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "push.pushOption=",
+            "push",
+            "--quiet",
+            // The user may have set these for pushes to a hosting service. Submodules
+            // would even go there.
+            "--no-recurse-submodules",
+            "--no-follow-tags",
+            "--no-signed",
+            &to,
+            &what,
+        ];
+        let (status, _, err) = process::capture(Spec {
+            program: "git".into(),
+            args: args.map(Into::into).into(),
+            env: process::helper_env(&env),
+            merged: false,
+            cwd: code.repo.clone(),
+            stdin: Vec::new(),
+            hold_stdin: false,
+            timeout: PUSH,
+        })
+        .await?;
+        let hint = match err.contains("bad line length character") {
+            true => "; a login file there prints something, also without a terminal",
+            false => "",
+        };
+        match status {
+            0 => Ok(()),
+            _ => Err(Failure::new(
+                FailureKind::TransportError,
+                format!(
+                    "could not send the code: {}{}",
+                    scrub::redact(err.trim()),
+                    hint
+                ),
+            )),
+        }
+    }
+
+    /// One short look: is it there, and what has it got. The user asked for it.
+    pub async fn describe(&self) -> Result<Vec<String>> {
+        let slurm = self.machine.scheduler.map_or("", |_| "1");
+        let vars = [
+            ("DO", "look"),
+            ("PROJECT", "-"),
+            ("ID", "-"),
+            ("SLURM", slurm),
+        ];
+        let (mut answer, mut heard, mut text) = (String::new(), None, Vec::new());
+        let mut said = |line: &str| match line.strip_prefix("here ") {
+            Some(line) => answer = line.into(),
+            None => heard = Some(word(line)),
+        };
+        let mut bytes = |more: &[u8]| {
+            text.extend(more);
+            text.len() < MOST_TEXT
+        };
+        let contact = self.contact(&vars, &[], &mut said, &mut bytes).await?;
+        settled(contact, heard)?;
+        let mut words = answer.split(' ');
+        let computer = words.next().unwrap_or("?");
+        let room = words.next().and_then(|r| r.parse::<u64>().ok());
+        let room = room.map(|kb| format!("{} GB free", kb >> 20));
+        let room = room.unwrap_or_else(|| "nothing can be written".into());
+        let tools: Vec<_> = words.filter(|w| !w.is_empty()).collect();
+        let mut out = vec![format!("{computer}, {room}, has {}", tools.join(" "))];
+        out.extend(slurm::partitions(&String::from_utf8_lossy(&text)));
+        Ok(out)
+    }
+}
+
+/// What the script says besides the bytes it passes on.
+pub(super) enum Word {
+    /// It knows the command: the commit, files that differ, the computer, the directory.
+    At(String, usize, String, String),
+    /// It lacks the commit; this is where it goes.
+    Need(String),
+    End(i32),
+    Lost,
+    Never,
+    No(String),
+    /// Slurm did not take the job.
+    Not(String),
+    /// For whoever waits.
+    Note(String),
+    /// The number Slurm gave.
+    Job(String),
+    /// How a command ended that nobody follows.
+    Run(String, Option<i32>),
+    /// The machine's clock, in Unix seconds.
+    Clock(i64),
+    Other,
+}
+
+pub(super) fn word(line: &str) -> Word {
+    let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
+    match what {
+        "at" => {
+            let mut parts = rest.splitn(4, ' ').map(String::from);
+            let mut next = || parts.next().unwrap_or_default();
+            let (commit, changed) = (next(), next());
+            Word::At(commit, changed.trim().parse().unwrap_or(0), next(), next())
+        }
+        "need" => Word::Need(rest.into()),
+        "end" => rest.trim().parse().map_or(Word::Lost, Word::End),
+        "lost" => Word::Lost,
+        "never" => Word::Never,
+        "no" => Word::No(rest.into()),
+        "refused" => Word::Not(rest.into()),
+        "note" => Word::Note(rest.into()),
+        "job" => Word::Job(rest.trim().into()),
+        "clock" => rest.trim().parse().map_or(Word::Other, Word::Clock),
+        "run" => {
+            let (id, code) = rest.split_once(' ').unwrap_or((rest, ""));
+            Word::Run(id.into(), code.trim().parse().ok())
+        }
+        _ => Word::Other,
+    }
+}
+
+/// The answer to a question that is asked once.
+pub(super) fn settled(contact: Contact, heard: Option<Word>) -> Result<Progress> {
+    let trouble = |why: String| Err(Failure::new(FailureKind::TransportError, why));
+    match (contact, heard) {
+        (Contact::Said, Some(Word::End(code))) => Ok(Progress::Ended(code)),
+        (Contact::Said, Some(Word::Lost)) => Ok(Progress::Lost),
+        (Contact::Said, Some(Word::Never)) => Err(Failure::invalid("it never started there")),
+        (Contact::Said, Some(Word::No(why))) => Err(Failure::invalid(why)),
+        (Contact::Said, _) => trouble("no clear answer".into()),
+        (Contact::Refused(_, why) | Contact::Broke(why, _), _) => trouble(why),
+    }
+}
