@@ -72,6 +72,19 @@ pub struct Choice {
 }
 
 impl Choice {
+    /// Actual tie-breaking and dry-run costs must read the same evidence.
+    pub(crate) fn route_key(&self, statuses: &[Status]) -> crate::usage::RouteKey {
+        let local = self.model.endpoint.as_ref().and_then(|_| {
+            let status = statuses.iter().find(|s| s.id == self.provider)?;
+            self.model.local_config(status.version.as_deref())
+        });
+        (
+            self.provider.clone(),
+            crate::served::outcome_key(&self.model.id),
+            local,
+        )
+    }
+
     /// The slots belong to this exact route. Reuse admission, not ranking:
     /// one login can mix local, subscription and paid models.
     pub(crate) fn recheck<'a>(
@@ -85,26 +98,39 @@ impl Choice {
     ) -> Result<()> {
         want.model = Some(&self.model.id);
         let fresh = candidate(&want, after, cfg, project, fallback)?;
-        if before.program != after.program
-            || before.account != after.account
-            || before.provider != after.provider
+        // Who pays, or which account does.
+        let billing = before.account != after.account
             || before.billing != after.billing
-            || self.model.billing != fresh.model.billing
+            || self.model.billing != fresh.model.billing;
+        let changed = if billing {
+            "billing"
+        } else if before.program != after.program || before.provider != after.provider {
+            "CLI"
+        } else if self.model.endpoint != fresh.model.endpoint
             || self.model.execution_location != fresh.model.execution_location
-            || self.model.quota_group != fresh.model.quota_group
+        {
+            "endpoint or location"
+        } else if self.model.quota_group != fresh.model.quota_group
+            || self.effort != fresh.effort
             || self.model.local_config(before.version.as_deref())
                 != fresh.model.local_config(after.version.as_deref())
-            || self.effort != fresh.effort
         {
-            return Err(Failure::new(
-                FailureKind::BillingBlocked,
-                format!(
-                    "{} {} changed while waiting; check its route again",
-                    self.provider, self.model.id
-                ),
-            ));
-        }
-        Ok(())
+            "version, limits or effort"
+        } else {
+            return Ok(());
+        };
+        let kind = if billing {
+            FailureKind::BillingBlocked
+        } else {
+            FailureKind::InvalidRequest
+        };
+        Err(Failure::new(
+            kind,
+            format!(
+                "{} {}: its {changed} changed while waiting; check its route again",
+                self.provider, self.model.id
+            ),
+        ))
     }
 }
 
@@ -383,9 +409,7 @@ pub fn plan(
             .chunk_by_mut(|a, b| a.0 == b.0)
             .filter(|t| t.len() > 1)
         {
-            let score = |c: &Choice| {
-                scores.get(&(c.provider.clone(), crate::served::outcome_key(&c.model.id)))
-            };
+            let score = |c: &Choice| scores.get(&c.route_key(statuses));
             // Unknown or small samples keep the configured order. Even with
             // evidence, distinguish only strong and weak records, not 7/8 vs 8/8.
             if tied
@@ -760,9 +784,18 @@ fn pick_model(
         if let Some(model) = find(name) {
             return Ok((model.clone(), vec!["model requested".into()]));
         }
-        // Claude lists aliases only; a full name is checked by the CLI itself.
-        if status.provider == "claude" && name.starts_with("claude-") {
-            let family = status.models.iter().find(|m| name.contains(&m.id));
+        // Some Claude versions list only aliases. Let the CLI check unknown
+        // full names, but never reintroduce a known superseded release.
+        if status.provider == "claude"
+            && let Some(rest) = name.strip_prefix("claude-")
+            && !crate::catalog::superseded(name, &status.models)
+        {
+            // A numbered ID can be a prefix of another release. Only borrow
+            // metadata from a whole alias, allowing version-first names too.
+            let family = rest
+                .split('-')
+                .find(|part| part.starts_with(|c: char| c.is_ascii_alphabetic()))
+                .and_then(find);
             let model = ModelInfo {
                 id: name.into(),
                 ..family.cloned().unwrap_or_else(|| ModelInfo::named(name))
@@ -1020,6 +1053,66 @@ mod tests {
     }
     fn ids(p: &Plan) -> Vec<&str> {
         p.choices.iter().map(|c| c.provider.as_str()).collect()
+    }
+
+    #[test]
+    fn claude_full_names_cannot_bypass_release_filtering() {
+        let mut s = status(
+            "claude",
+            "anthropic",
+            &["opus", "claude-opus-9-2", "claude-opus-9-10"],
+        );
+        crate::catalog::current(&mut s.models);
+        let route = |name| {
+            go(
+                &Want {
+                    provider: Some("claude"),
+                    model: Some(name),
+                    ..want(Action::Ask)
+                },
+                std::slice::from_ref(&s),
+            )
+        };
+        for old in [
+            "claude-opus-9-2",
+            "claude-opus-9.2-20260101",
+            "claude-opus-9-2[1m]",
+        ] {
+            assert_eq!(route(old).unwrap_err().kind, FailureKind::UnsupportedModel);
+        }
+        for name in [
+            "opus",
+            "claude-opus-9-10",
+            "claude-opus-9-10[1m]",
+            "claude-other-7",
+        ] {
+            assert_eq!(route(name).unwrap().choices[0].model.id, name);
+        }
+    }
+
+    #[test]
+    fn claude_unlisted_names_only_inherit_effort_from_a_matching_alias() {
+        let s = status("claude", "anthropic", &["claude-opus-9-1", "sonnet"]);
+        let request = |name| {
+            go(
+                &Want {
+                    provider: Some("claude"),
+                    model: Some(name),
+                    effort: Some("medium"),
+                    ..want(Action::Ask)
+                },
+                std::slice::from_ref(&s),
+            )
+        };
+        for name in ["claude-opus-9-10", "claude-sonnetplus-9"] {
+            assert_eq!(
+                request(name).unwrap_err().kind,
+                FailureKind::UnsupportedEffort
+            );
+        }
+        for name in ["claude-opus-9-1", "claude-sonnet-9", "claude-9-sonnet"] {
+            assert_eq!(request(name).unwrap().choices[0].model.id, name);
+        }
     }
 
     #[test]
@@ -1771,6 +1864,34 @@ mod tests {
         let mut fresh = before.clone();
         fresh.account = Some("different".into());
         assert_eq!(check(&fresh).unwrap_err().kind, FailureKind::BillingBlocked);
+        // A stale route is refused too, but it is no billing matter.
+        let stale = |change: fn(&mut Status), what: &str| {
+            let mut fresh = before.clone();
+            change(&mut fresh);
+            let e = check(&fresh).unwrap_err();
+            assert_eq!(e.kind, FailureKind::InvalidRequest, "{e}");
+            assert!(e.message.contains(what), "{e}");
+        };
+        stale(
+            |s| s.program = Some("/other/codex".into()),
+            "its CLI changed",
+        );
+        stale(
+            |s| {
+                s.models
+                    .iter_mut()
+                    .for_each(|m| m.endpoint = Some("x".into()));
+            },
+            "endpoint",
+        );
+        stale(
+            |s| {
+                s.models
+                    .iter_mut()
+                    .for_each(|m| m.quota_group = Some("other".into()));
+            },
+            "limits",
+        );
     }
 
     #[test]

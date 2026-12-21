@@ -20,6 +20,26 @@ paths removed; the Pi one is written after Pi's documentation.
 LTS. The gate and CI refuse any other. It matters only for the extension; the
 core does not use Node.
 
+**Trace a worker:** start at `crates/oms-core/src/runs.rs` for shared state,
+steering and cancellation. The files under `runs/` implement the same `Manager`:
+
+- `admission.rs` validates a request and reserves capacity. `accounts.rs` reads
+  login status and asks `routing.rs` for a plan.
+- `drive.rs` decides whether to wait or try another account. `execute.rs` runs
+  one attempt. `changes.rs` collects the patch from `workspace/checkout.rs`.
+- `journal.rs` orders writes and publishes completion. `recovery.rs` reconciles
+  those records after a crash. `job.rs` and `group.rs` handle shell commands
+  and groups respectively.
+
+To trace a goal check, `goal.rs` gathers observations before `goal/transition.rs`
+applies the request under lock. `goal/evidence.rs` ties a run to the goal;
+`verify/evidence.rs` judges the check result. Command discovery lives in
+`verify.rs` and `verify/sources.rs`, not in the presentation layer.
+
+For scheduled work, `schedule/clock.rs` computes times, `dispatch.rs` claims
+work and `timer.rs` starts detached ticks. For remote work, `remote/transport.rs`
+handles SSH, `accounting.rs` matches Slurm jobs and `records.rs` persists them.
+
 **Add a provider:** one file in `provider/` with `command`, `events` and `probe`,
 one variant in `provider::Kind`, a captured stream, and a branch in the fake.
 Measure read-only enforcement with a live attempt to write before you claim it.

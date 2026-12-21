@@ -447,7 +447,10 @@ adoption bands across soft preferences, only when every compared choice has at
 least eight judgments or adoptions for this action and mode in 28 days. The
 first actual choice and its fallback order do not change. A named provider
 gets no competing recommendation. The shadow is not a prediction of what an
-untried alternative would have achieved.
+untried alternative would have achieved. For local models, both the tie-break
+and the cost preview use only evidence from the same observed configuration.
+If rechecking a queued route reveals a policy refusal or a change of account,
+billing or endpoint, OMS stops rather than trying another login.
 
 A dry run also reports observed **cost**, not a recommendation. For each
 eligible choice it matches the final login, model, action and read/write mode
@@ -577,7 +580,7 @@ an overriding restriction. `a` includes missing and signed-out logins.
 
 `/oms models` groups the catalog, marks the current Pi model with `★ Main` and
 shows a shared Codex ID once. Use ↑/↓ to select, Space to fold or expand, and `a`
-to include older models. In either tab, Enter shows details (including separate
+to expand the current variants. In either tab, Enter shows details (including separate
 routes and prices), Esc goes back, and `r` refreshes both tabs. Browsing uses one
 snapshot. On open and refresh, the Hub and the separate tmux HUD pane ask up to eight configured plain HTTP
 loopback endpoints for their model lists in parallel (one second, no key or
@@ -595,12 +598,19 @@ older core that cannot group by route, details omit the history.
 show each account's models from the core's one view (`models` of
 `providers.list`). It reads the shape of names, never a list of them:
 
-- The family of a model is its name without version numbers and date:
-  `gpt-9.2-sol`, `gpt-9.1-sol` and `gpt-9-sol` are one family. Only the newest of
-  each family is shown.
-- A dated snapshot (`…-2026-01-02`, `…-20260102`) goes behind the same name
-  without the date. A variant `<name>-<word>` (`-healthcare`, `-mini`) goes behind
-  `<name>` and is named on its row as `+healthcare`.
+- OMS retires older versions **before routing**. On the same login and route,
+  `gpt-9.10-sol` supersedes `gpt-9.2-sol` and `gpt-9-sol`, regardless of list order,
+  profile or recent use. Different inner providers, vendors, billing, hosts and
+  variants (`-mini`, `-healthcare`, `-32b`) stay separate. Names with no
+  comparable release, including aliases such as `sonnet`, stay available.
+- An undated ID takes precedence over its dated snapshots (`…-2026-01-02`,
+  `…-20260102`). For fully dated snapshots, the most recent date wins.
+  A trailing month and day (`v3-0324`) is not a minor version. Yearless
+  snapshots tie with each other and yield to a fully dated release of that
+  version. A variant may appear on its base row as `+healthcare`.
+- Listed Claude context variants stay distinct. Adding `[1m]` to an unlisted
+  full name cannot restore a known retired base model. On older Claude CLIs
+  that list only aliases, OMS cannot infer a release number from the alias.
 - What automatic routing picks on that account for each profile by its settings
   stays, marked `default` (an ask's profile), `fast` or `deep`; a spent plan keeps
   these marks. So does a model that a run of that account last succeeded on in the
@@ -611,12 +621,11 @@ show each account's models from the core's one view (`models` of
   an API key Pi found: `openai (billing unknown): 45 models, run only when named`.
 - An account that shows the same models as an earlier one says `same as codex`,
   or `same models as codex, but:` with the rows whose efforts differ.
-- Each account ends with `+N older hidden`, and the view with how to list them
-  all: `oms models --all`, `/oms models all`, the Hub's `a`, or
-  `oms_status about=all_models`.
-
-Nothing is taken out of routing: a hidden model still runs when a request names
-it, and `oms --json models` keeps the whole catalog.
+- `oms models --all`, `/oms models all`, the Hub's `a`, `oms --json models` and
+  `oms_status about=all_models` expand current models only. Explicitly requesting
+  a retired model fails; OMS never substitutes the newer ID. This is based on
+  the current catalog, not a permanent blocklist. Refresh to pick up changes.
+  No provider files, Pi's native `/model` catalog or run history are modified.
 
 ## Settings
 

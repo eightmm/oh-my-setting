@@ -36,7 +36,6 @@ export interface View {
 	problem?: string;
 }
 
-const BAR = 5;
 const GAP = "   ";
 const SEP = " · ";
 /** Older readings say how old they are, in seconds. */
@@ -94,12 +93,12 @@ export function label(w: Window): string {
 }
 
 /** What is left of one window: the share, coloured, and a word for whoever does not see colour. */
-function share(w: Window, theme: Paint): { rest: number; text: string } {
-	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
-	const word = rest === 0 ? "used up" : rest <= 10 ? "low" : "";
-	// "left", since a bare share reads as the share used.
-	const amount = rest === 0 ? "" : theme.fg(level(rest), `${left(w.used_percent)} left`);
-	return { rest, text: [amount, word && theme.fg("error", word)].filter(Boolean).join(SEP) };
+function share(w: Window, theme: Paint, short = false): string {
+	const rest = Math.max(0, 100 - w.used_percent);
+	const amount = theme.bold(theme.fg(level(rest), left(w.used_percent)));
+	if (short) return amount;
+	if (!rest) return `${amount} ${theme.fg("error", "used up")}`;
+	return `${amount} left${rest <= 10 ? SEP + theme.fg("error", "low") : ""}`;
 }
 
 const fullest = (all: Window[]) => all.reduce<Window | undefined>((a, b) => (a && a.used_percent >= b.used_percent ? a : b), undefined);
@@ -151,25 +150,20 @@ export function balance(p: Provider, group: string, theme: Paint, room: number, 
 	if (spend) return theme.fg("error", room >= 19 ? block : "admin cap");
 	if (block && (!w || w.used_percent < 100)) return theme.fg("error", block);
 	if (!w) return theme.fg("dim", q?.windows.length ? "reset · refresh" : p.provider === "pi" ? "no limits reported" : "limits unknown");
-	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
-	const color = p.state === "unknown" || p.state === "quota_unknown" ? "dim" : level(rest);
+	const dim = p.state === "unknown" || p.state === "quota_unknown";
 	// AGY's weekly and short windows are separate constraints on the same pool.
-	// Prefer both readings to a bar; narrow panes still show the binding limit.
+	// Align the remaining percentage first. Narrow panes show the binding limit.
+	const amount = (v: Window) => theme.bold(theme.fg(dim ? "dim" : level(100 - v.used_percent), left(v.used_percent).padStart(4)));
+	const period = (v: Window) => group ? label({ ...v, group: null, id: v.id.replace(`${group}-`, "") }) : label(v);
 	if (p.provider === "agy" && windows.length > 1 && !refused) {
-		const dual = (resets: boolean) => windows.map((v) => {
-			const span = label({ ...v, group: null, id: v.id.replace(`${group}-`, "") });
-			const tint = color === "dim" ? color : level(100 - v.used_percent);
-			return `${span} ${theme.fg(tint, left(v.used_percent))}${resets ? theme.fg("muted", until(v.resets_at, now)) : ""}`;
-		}).join(SEP);
-		for (const text of [dual(true), dual(false)]) if (visibleWidth(text) <= room) return text;
+		for (const resets of [true, false]) {
+			const text = windows.map((v) => `${amount(v)}  ${theme.fg("muted", period(v) + (resets ? until(v.resets_at, now) : ""))}`).join(SEP);
+			if (visibleWidth(text) <= room) return text;
+		}
 	}
-	const size = room >= 27 ? 10 : room >= 19 ? 5 : 0;
-	const n = Math.min(size, Math.max(rest > 0 ? 1 : 0, Math.floor(rest * size / 100)));
-	const bar = size ? `${theme.fg(color, "█".repeat(n))}${theme.fg("dim", "░".repeat(size - n))}  ` : "";
-	const period = group ? label({ ...w, group: null, id: w.id.replace(`${group}-`, "") }) : label(w);
 	const reset = until(w.resets_at, now);
-	const when = room >= visibleWidth(bar + period + reset) + 6 ? period + reset : reset.trim();
-	return `${bar}${theme.fg(color, left(w.used_percent).padStart(4))}  ${theme.fg("muted", when)}`;
+	const when = period(w) + reset;
+	return `${amount(w)}  ${theme.fg("muted", room >= visibleWidth(when) + 6 ? when : reset.trim())}`;
 }
 
 /** One account in one row: the limit that binds first, or why there is none. */
@@ -182,7 +176,7 @@ interface Limit {
 }
 
 /** The compact widget and text status keep their single-line diagnostics. */
-function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boolean): Limit {
+function limit(p: Provider, theme: Paint, now: number, detailed: boolean, used: boolean): Limit {
 	const name = middle(flat(p.id), 16);
 	const mark = used ? theme.fg("accent", " · in use") : "";
 	const only = (color: "warning" | "muted", text: string): Limit => ({ name, text: theme.fg(color, text) + mark });
@@ -196,15 +190,10 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 	const open = p.quota.windows.filter((w) => !(w.resets_at && w.resets_at <= now));
 	const refused = open.map((r) => refusal(r.id)).find(Boolean);
 	if (refused) {
-		const empty = bar ? `${theme.fg("dim", "░".repeat(BAR))} ` : "";
-		return { name, text: empty + theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark };
+		return { name, text: theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark };
 	}
 	const w = fullest(open);
 	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark };
-	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
-	// Never empty for a little left, nor full for a little used.
-	const full = Math.min(BAR, Math.max(rest > 0 ? 1 : 0, Math.round((rest / 100) * BAR)));
-	const blocks = bar ? `${theme.fg(level(rest), "█".repeat(full))}${theme.fg("dim", "░".repeat(BAR - full))} ` : "";
 	// Limits that each cover a group of models, as agy's: one part a group, the tightest first.
 	const groups = open.every((x) => x.group) ? [...new Set(open.map((x) => x.group as string))] : [];
 	if (groups.length > 1) {
@@ -213,16 +202,15 @@ function limit(p: Provider, theme: Paint, now: number, bar: boolean, used: boole
 			.sort((a, b) => b.used_percent - a.used_percent)
 			.map((x) => {
 				const group = named(x.group as string);
-				const { rest, text } = share(x, theme);
-				if (!bar) return `${group[0]} ${rest === 0 ? "0%" : left(x.used_percent)}`;
+				if (!detailed) return `${group[0]} ${share(x, theme, true)}`;
+				const text = share(x, theme);
 				return `${group} ${text}${theme.fg("muted", until(x.resets_at, now) && `${SEP}${until(x.resets_at, now).trim()}`)}`;
 			});
-		const text = bar ? parts.join(theme.fg("muted", " | ")) : theme.fg(level(rest), parts.join(SEP));
-		return { name, text: blocks + text + old + mark };
+		return { name, text: parts.join(detailed ? theme.fg("muted", " | ") : SEP) + old + mark };
 	}
-	const amount = share(w, theme).text;
+	const amount = share(w, theme);
 	const tail = theme.fg("muted", `${SEP}${[label(w), until(w.resets_at, now).trim()].filter(Boolean).join(SEP)}`);
-	return { name, text: blocks + amount + tail + old + mark };
+	return { name, text: amount + tail + old + mark };
 }
 
 /**
@@ -254,8 +242,8 @@ export function recentHealth(m: Provider["models"][number], now = Date.now() / 1
 const routed = (p: Provider) => p.provider === "pi" && p.auth === "ok" && p.models.some((m) => m.billing);
 
 /** One account's limits as a line of text, as `oms_status` and the tests read it. */
-export function quota(p: Provider, theme: Paint, now: number, bar = true, used = false): string {
-	const rows = routed(p) ? routes(p, theme, used, now) : [limit(p, theme, now, bar, used)];
+export function quota(p: Provider, theme: Paint, now: number, detailed = true, used = false): string {
+	const rows = routed(p) ? routes(p, theme, used, now) : [limit(p, theme, now, detailed, used)];
 	return rows.map(({ name, text }) => `${theme.bold(name)} ${text}`).join(SEP);
 }
 

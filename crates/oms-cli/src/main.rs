@@ -76,11 +76,10 @@ enum Command {
         #[arg(long)]
         deep: bool,
     },
-    /// Models and efforts each provider offers now: the newest of each family,
-    /// with older versions, dated snapshots and variants counted behind it.
+    /// Current models and efforts per account. Superseded releases are retired.
     Models {
         provider: Option<String>,
-        /// Every model, a row each; hidden ones still run when named.
+        /// Expand grouped variants and named-only models, one per row.
         #[arg(long)]
         all: bool,
     },
@@ -128,7 +127,7 @@ enum Command {
         /// needs a look; without checks, as in a repository without CI, with 1.
         #[arg(long, conflicts_with = "reviews")]
         now: bool,
-        /// A pull request instead: its number here, or https://github.com/OWNER/REPO/pull/N.
+        /// A pull request instead: its number in this repository or its GitHub URL.
         #[arg(long, value_name = "PR")]
         pr: Option<String>,
         #[arg(long, value_name = "MINUTES", default_value_t = 180)]
@@ -741,14 +740,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                     lines.iter().for_each(|l| say!("{l}"));
                 }
             }
-            let hidden: usize = shelves.iter().map(|s| s.hidden).sum();
-            let fewer = shelves.iter().any(|s| s.lines.len() < s.all.len());
-            if !all && hidden > 0 {
-                say!(
-                    "\n+{hidden} older hidden: `oms models --all` lists every model; a hidden one still runs when named."
-                );
-            } else if !all && fewer {
-                say!("\n`oms models --all` lists every model.");
+            if !all && shelves.iter().any(|s| s.lines.len() < s.all.len()) {
+                say!("\n`oms models --all` lists each current model separately.");
             }
         }
         Command::Run(args) => return start(&manager, args, json).await,

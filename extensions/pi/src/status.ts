@@ -6,7 +6,7 @@ import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { describe, inspect } from "./main.ts";
-import { type Candidate, type GitState, type Goal, type Hosted, isLive, type Reading, type Machine, type Provider, type Run, type RunRequest, type Work } from "./protocol.ts";
+import { type GitState, type Goal, type Hosted, isLive, type Reading, type Machine, type Provider, type Run, type RunRequest, type Work } from "./protocol.ts";
 import { lives, OLD, silent, span } from "./view.ts";
 
 export interface StatusHost {
@@ -444,17 +444,29 @@ async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Pr
 	const [read, write] = await Promise.all([route("read_only"), route("write")]);
 	const out = providers.map((p) => (p.program ? format.models(p, shelves, all) : format.provider(p)));
 	if (!all) out.push(...format.hidden(shelves, "about=all_models"));
-	const capped = (lines: string[], most = 20) => (lines.length > most ? [...lines.slice(0, most), `+${lines.length - most} more`] : lines).map((l) => `  ${l}`);
+	const most = 20;
+	const capped = (lines: string[]) => (lines.length > most ? [...lines.slice(0, most), `+${lines.length - most} more`] : lines).map((l) => `  ${l}`);
 	out.push("Routing now, a dry run:", "read-only asks:");
 	if (typeof read === "string") out.push(`  ${read}`);
 	else out.push(...capped(format.why(read)));
-	// The same model can have very different costs for asks and writes.
-	const same = (c: Candidate) => typeof read !== "string" && read.some((r) => r.provider === c.provider && r.outcome === c.outcome && r.model === c.model
-		&& r.effort === c.effort && r.reasons.length === c.reasons.length && r.reasons.every((s, i) => s === c.reasons[i]));
 	if (typeof write === "string") out.push(`write delegates: ${write}`);
 	else {
-		const changed = write.filter((c) => !same(c));
-		out.push(changed.length ? "write delegates, where they differ:" : "write delegates: the same.", ...capped(format.why(changed)));
+		// Only refer to visible ask rows. Preserve differences in effort, failure
+		// kind and every non-cost reason; the cost record is action-specific.
+		const shown = typeof read === "string" ? [] : read.slice(0, most);
+		const changed: string[] = [];
+		for (const c of write) {
+			const ask = shown.find((r) => r.provider === c.provider && r.outcome === c.outcome && r.model === c.model
+				&& r.effort === c.effort && r.kind === c.kind && r.reasons.length === c.reasons.length);
+			const differences = c.reasons.filter((s, i) => s !== ask?.reasons[i]);
+			if (ask && !differences.length) continue;
+			const full = format.why([c])[0]!;
+			if (ask && c.reasons.every((s, i) => s === ask.reasons[i] || (s.startsWith("28d: ") && ask.reasons[i]?.startsWith("28d: ")))) {
+				const brief = format.why([{ ...c, reasons: [`as for asks, but ${differences.join("; ")}`] }])[0]!;
+				changed.push(brief.length < full.length ? brief : full);
+			} else changed.push(full);
+		}
+		out.push(changed.length ? "write delegates, where they differ:" : "write delegates: the same.", ...capped(changed));
 	}
 	return out.join("\n");
 }

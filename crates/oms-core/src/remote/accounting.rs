@@ -1,0 +1,608 @@
+//! Match live and historical Slurm rows to submissions before updating or controlling jobs.
+
+use super::{
+    Event, Link, MOST_ROWS, MOST_TEXT, Progress, Record, Word, load, records, save, settled,
+    unread, word,
+};
+use crate::{
+    cache::{self, Reading},
+    config::Submit,
+    scrub,
+    slurm::{self, Job, Phase},
+    store::Store,
+    types::{Failure, FailureKind, Result},
+};
+use serde::{Deserialize, Serialize};
+use std::{path::Path, sync::Mutex};
+
+/// Looks that have to agree before something uncertain counts.
+const SURE: u32 = 3;
+
+pub(super) fn turn(store: &Store) -> Result<std::fs::File> {
+    let turn = store.lock("remote/submit.lock")?;
+    turn.ok_or_else(|| Failure::invalid("another submission is under way"))
+}
+
+/// Catches the mistake, not somebody who hides it: a command can do all the user can.
+pub(super) fn submits(command: &str) -> bool {
+    let mut words = command.split(|c: char| !c.is_alphanumeric() && !"_-.".contains(c));
+    words.any(|w| ["sbatch", "srun", "salloc"].contains(&w))
+}
+
+/// Lets a job go that keeps to the user's limits, and cancels one that does not. It
+/// was submitted on hold: only Slurm knows what all its options add up to.
+pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -> Result<()> {
+    let seen = look(link, true, 0).await?;
+    let Some(seen) = seen.value.filter(|_| seen.error.is_none()) else {
+        let why = seen
+            .error
+            .map_or(String::new(), |e| format!(": {}", e.message));
+        return Err(Failure::new(
+            FailureKind::TransportError,
+            format!("{} is on hold, as nobody could check it{why}", record.id),
+        ));
+    };
+    let ours = records(link.store);
+    let ours = ours
+        .iter()
+        .filter(|r| r.live() && r.machine == record.machine);
+    let ours: Vec<_> = ours
+        .filter_map(|r| r.slurm.as_ref()?.job.as_ref())
+        .collect();
+    // With what that look found out about this one.
+    *record = load(link.store, &record.id)?;
+    let slurm = record.slurm.get_or_insert_default();
+    let job = slurm.job.clone().unwrap_or_default();
+    let mut rows = seen.jobs.iter().filter(|j| j.id == job).peekable();
+    if rows.peek().is_none() {
+        return Err(Failure::new(
+            FailureKind::TransportError,
+            format!(
+                "{} is on hold: Slurm does not show job {job}, so nobody could check it",
+                record.id
+            ),
+        ));
+    }
+    let tasks = rows.clone().map(Job::tasks).fold(0, u64::saturating_add);
+    slurm.covers(rows.clone(), tasks);
+    // Somebody let it go, or the answer to that was lost: it may run, and is left alone.
+    if rows.any(|row| !row.held()) {
+        slurm.held = false;
+        return save(link.store, record);
+    }
+    if !seen.confirms(record, &job) {
+        return Err(Failure::invalid(format!(
+            "cannot confirm that held job {job} belongs to {}; nothing was released or cancelled",
+            record.id
+        )));
+    }
+    let jobs = seen
+        .jobs
+        .iter()
+        .filter(|j| j.live() && ours.contains(&&j.id));
+    if let Some(why) = slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>()) {
+        control(link, record, "scancel").await?;
+        record.progress = Progress::Never;
+        save(link.store, record)?;
+        return Err(Failure::new(
+            FailureKind::LimitReached,
+            format!("job {job} was cancelled before it started: {why}"),
+        ));
+    }
+    control(link, record, "scontrol release").await?;
+    if let Some(slurm) = &mut record.slurm {
+        slurm.held = false;
+        slurm.state = "PENDING".into();
+        // As it was looked at, except that nobody holds it any more.
+        let rows = seen.jobs.into_iter().filter(|j| j.id == job);
+        let free = rows.map(|row| Job {
+            reason: None,
+            ..row
+        });
+        slurm.rows = free.take(MOST_ROWS).collect();
+    }
+    record.seen_at = crate::now();
+    save(link.store, record)
+}
+
+/// Does something to exactly the job that this run submitted.
+pub(super) async fn control(link: &Link<'_>, record: &Record, how: &str) -> Result<()> {
+    let job = record.slurm.as_ref().and_then(|s| s.job.as_deref());
+    let job = job.ok_or_else(|| Failure::invalid("it has no job number"))?;
+    let vars = [
+        ("DO", "control"),
+        ("PROJECT", &*record.place),
+        ("ID", &*record.id),
+        ("JOB", job),
+        ("HOW", how),
+    ];
+    let mut heard = None;
+    let mut said = |line: &str| heard = Some(word(line));
+    let contact = link.contact(&vars, &[], &mut said, &mut |_| true).await?;
+    settled(contact, heard).map(drop)
+}
+
+/// What one look at a machine found out about what OMS started there.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(super) struct Found {
+    /// Commands that have ended, with the exit code if they left one.
+    runs: Vec<(String, Option<i32>)>,
+    jobs: Vec<Job>,
+    /// Only the prefix came from squeue. Accounting cannot authorize control.
+    #[serde(default)]
+    queued: usize,
+    /// Lines of the queue that nobody can read.
+    odd: usize,
+    /// The accounting did not answer, so a job that is missing may well have ended.
+    blind: bool,
+    /// The cluster's clock before it asked Slurm.
+    clock: Option<i64>,
+}
+
+impl Found {
+    /// A recorded number alone may now belong to someone else's job. Require
+    /// live queue evidence, and refuse conflicting rows of the same array.
+    fn confirms(&self, record: &Record, job: &str) -> bool {
+        let Some(root) = record.directory.as_deref().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let queue = self.jobs.get(..self.queued).unwrap_or_default();
+        let mut live = false;
+        for row in queue.iter().filter(|row| row.id == job) {
+            if !record.owns(row)
+                || row.submitted_at.is_none()
+                || !Path::new(&row.directory).starts_with(root)
+            {
+                return false;
+            }
+            live |= row.live();
+        }
+        live
+    }
+}
+
+/// One connection for all that lives on a machine, shared by every session. A
+/// reading younger than `age` seconds will do.
+pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading<Found>> {
+    let live = || {
+        let all = records(link.store).into_iter();
+        all.filter(|r| r.live() && r.machine == link.name)
+    };
+    let read = async |_| {
+        let (jobs, runs): (Vec<_>, Vec<_>) = live().partition(|r| r.slurm.is_some());
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|r| format!("{}/runs/{}", r.place, r.id))
+            .collect();
+        let jobs: Vec<_> = jobs.into_iter().filter_map(|r| r.slurm?.job).collect();
+        let slurm = if jobs.is_empty() { "" } else { "1" };
+        let (runs, jobs) = (runs.join(" "), jobs.join(" "));
+        let vars = [
+            ("DO", "state"),
+            ("PROJECT", "-"),
+            ("ID", "-"),
+            ("RUNS", &*runs),
+            ("JOBS", &*jobs),
+            ("SLURM", slurm),
+        ];
+        let (mut found, mut ended) = (Found::default(), None);
+        let texts = Mutex::new(vec![Vec::new()]);
+        let mut said = |line: &str| match word(line) {
+            Word::Run(id, code) => found.runs.push((id, code)),
+            Word::Clock(at) => found.clock = Some(at),
+            Word::Other if line == "blind" => found.blind = true,
+            Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
+            other => ended = Some(other),
+        };
+        let mut bytes = |more: &[u8]| {
+            let mut texts = texts.lock().unwrap();
+            let text = texts.last_mut().expect("the queue comes first");
+            text.extend(more);
+            text.len() < MOST_TEXT
+        };
+        let contact = link.contact(&vars, &[], &mut said, &mut bytes).await?;
+        let code = settled(contact, ended)?;
+        let texts = texts.into_inner().unwrap();
+        let text = String::from_utf8_lossy(&texts[0]);
+        let failed = |why: String| Failure::new(FailureKind::CommandFailed, why);
+        let (jobs, odd) = slurm::queue(&text).map_err(failed)?;
+        if code != Progress::Ended(0) {
+            return Err(failed(format!("squeue: {}", scrub::tail(text.trim(), 300))));
+        }
+        found.queued = jobs.len();
+        found.jobs = jobs;
+        found.odd = odd;
+        found.jobs.extend(slurm::history(&String::from_utf8_lossy(
+            texts.get(1).map_or(&[][..], |t| t),
+        )));
+        Ok(found)
+    };
+    let name = cache::name("machine", &[link.name]);
+    let reading = cache::shared(link.store, &name, now, |_, old| old < age, read).await?;
+    if let Some(found) = reading.value.as_ref().filter(|_| reading.error.is_none()) {
+        // Only records older than the reading learn from it. One that was asked for just
+        // now began after the record was written, also within the same second.
+        let until = reading.observed_at + i64::from(now);
+        for mut record in live().filter(|r| r.seen_at < until) {
+            if learn(&mut record, found) {
+                record.seen_at = reading.observed_at;
+                save(link.store, &record)?;
+            }
+        }
+    }
+    Ok(reading)
+}
+
+/// Takes over what a look found; false when it says nothing about this one.
+fn learn(record: &mut Record, found: &Found) -> bool {
+    // Its number alone may be another job's by now.
+    let owned: Vec<_> = found.jobs.iter().filter(|j| record.owns(j)).collect();
+    let Some(slurm) = &mut record.slurm else {
+        let mine = found.runs.iter().find(|(id, _)| *id == record.id);
+        if let Some((_, code)) = mine {
+            record.progress = code.map_or(Progress::Lost, Progress::Ended);
+        }
+        return mine.is_some();
+    };
+    if slurm.job.is_none() {
+        return false;
+    }
+    slurm.asked_at = found.clock.or(slurm.asked_at);
+    let rows = owned;
+    if rows.is_empty() && found.blind {
+        slurm.state = "out of the queue; the accounting does not answer".into();
+        return true;
+    }
+    let count = |jobs: &[Job]| jobs.iter().map(Job::tasks).fold(0, u64::saturating_add);
+    let mut states = std::collections::BTreeMap::new();
+    for row in &rows {
+        let n = states.entry((row.phase(), &*row.state)).or_insert(0u64);
+        *n = n.saturating_add(row.tasks());
+    }
+    let seen = states.values().copied().fold(0, u64::saturating_add);
+    let before = std::mem::take(&mut slurm.rows);
+    // Older records kept only a high-water count and some rows.
+    if slurm.task_ids.is_empty() && !before.is_empty() {
+        slurm.covers(before.iter(), count(&before));
+    }
+    let covered = slurm.covers(rows.iter().copied(), seen);
+    slurm.state = match &states.iter().collect::<Vec<_>>()[..] {
+        [] => "no longer known to Slurm".into(),
+        [((_, state), 1)] => state.to_string(),
+        all => {
+            let all = all.iter().map(|((_, state), n)| format!("{n} {state}"));
+            all.collect::<Vec<_>>().join(", ")
+        }
+    };
+    record.progress = Progress::Running;
+    let worst = states.keys().map(|(phase, _)| *phase);
+    if !rows.iter().any(|r| r.live()) {
+        let mut worst = worst.min().unwrap_or(Phase::Unknown);
+        // Failure of one task does not tell us that all its siblings ended.
+        if !rows.is_empty()
+            && (!covered || states.keys().any(|(phase, _)| *phase == Phase::Unknown))
+        {
+            slurm.state.push_str("; incomplete accounting");
+            worst = Phase::Unknown;
+        } else if worst == Phase::Done
+            && rows
+                .iter()
+                .any(|r| r.exit.is_some_and(|exit| exit != (0, 0)))
+        {
+            worst = Phase::Failed;
+        }
+        // The accounting may lag behind, and Slurm may start a job again.
+        let sure = !matches!(worst, Phase::Unknown | Phase::Broken);
+        slurm.unsure = if sure {
+            0
+        } else {
+            slurm.unsure.saturating_add(1)
+        };
+        if sure || slurm.unsure >= SURE {
+            let code = rows
+                .iter()
+                .filter_map(|r| r.exit)
+                .map(|(code, _)| code)
+                .max();
+            record.progress = match worst {
+                Phase::Done => Progress::Ended(0),
+                Phase::Unknown => Progress::Lost,
+                _ => Progress::Ended(code.filter(|c| *c != 0).unwrap_or(1)),
+            };
+        }
+    } else {
+        slurm.unsure = 0;
+    }
+    // Only the queue names the file of the output, and it forgets a job in minutes.
+    let named = |row: &Job| before.iter().find(|b| b.task == row.task)?.output.clone();
+    let rows = rows.into_iter().take(MOST_ROWS);
+    slurm.rows = rows
+        .map(|row| Job {
+            output: row.output.clone().or_else(|| named(row)),
+            gpu_type: (row.gpu_type.clone())
+                .or_else(|| before.iter().find(|b| b.task == row.task)?.gpu_type.clone()),
+            ..row.clone()
+        })
+        .collect();
+    // What Slurm last said of it tells its job from another of the same number later.
+    if slurm.rows.is_empty() {
+        slurm.rows = before;
+    }
+    true
+}
+
+/// A job that ended may wait or run again, requeued, or have run again and ended:
+/// the queue, and the accounting for what it no longer lists, are asked once. The
+/// record changes only for a live job, a later run, or a lost result that
+/// accounting can now resolve for the same submission.
+/// False when they could not tell: then what is read of it may be of an earlier run.
+pub(super) async fn again(
+    link: &Link<'_>,
+    record: &mut Record,
+    on: &mut (dyn FnMut(Event) + Send),
+) -> Result<bool> {
+    let job = record.slurm.as_ref().and_then(|s| s.job.clone());
+    let Some(job) = job.filter(|_| !record.live()) else {
+        return Ok(true);
+    };
+    let vars = [
+        ("DO", "state"),
+        ("PROJECT", "-"),
+        ("ID", "-"),
+        ("RUNS", ""),
+        ("JOBS", &*job),
+        ("SLURM", "1"),
+    ];
+    let (texts, mut heard, mut blind) = (Mutex::new(vec![Vec::new()]), None, false);
+    let mut clock = None;
+    let mut said = |line: &str| match word(line) {
+        Word::Clock(at) => clock = Some(at),
+        Word::Other if line == "blind" => blind = true,
+        Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
+        Word::Other => {}
+        other => heard = Some(other),
+    };
+    let mut bytes = |more: &[u8]| {
+        let mut texts = texts.lock().unwrap();
+        let text = texts.last_mut().expect("the queue comes first");
+        text.extend(more);
+        text.len() < MOST_TEXT
+    };
+    let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
+    let asked = contact.ok().map(|c| settled(c, heard));
+    let texts = texts.into_inner().unwrap();
+    let queue = String::from_utf8_lossy(&texts[0]);
+    let (Some(Ok(Progress::Ended(0))), Ok((mut jobs, _)), false) =
+        (asked, slurm::queue(&queue), blind)
+    else {
+        on(Event::Note(format!(
+            "Slurm could not say whether it ran job {job} again: what follows may be of an earlier run"
+        )));
+        return Ok(false);
+    };
+    if let Some(history) = texts.get(1) {
+        jobs.extend(slurm::history(&String::from_utf8_lossy(history)));
+    }
+    let rows = record.slurm.iter().flat_map(|s| &s.rows);
+    let before = rows.filter_map(|r| r.submitted_at).max();
+    // Slurm gives a requeued job a new submit time.
+    let later = |j: &Job| j.submitted_at.zip(before).is_some_and(|(at, b)| at > b);
+    let owned = || jobs.iter().filter(|j| record.owns(j));
+    let rerun = owned().any(|j| j.live() || later(j));
+    // Accounting may have caught up after the last uncertain reading. Do
+    // not adopt an older attempt, or assume missing submit times match.
+    let resolving = record.progress == Progress::Lost
+        && before.is_some()
+        && owned().next().is_some()
+        && owned().all(|j| j.submitted_at == before && !j.directory.is_empty());
+    if !rerun && !resolving {
+        // What is read now is of this moment.
+        if let Some(slurm) = record.slurm.as_mut().filter(|_| clock.is_some()) {
+            slurm.asked_at = clock;
+            save(link.store, record)?;
+        }
+        return Ok(true);
+    }
+    let mut now = record.clone();
+    // A new observation must stand on its own, not inherit the previous
+    // attempt's uncertainty count.
+    if let Some(slurm) = &mut now.slurm {
+        slurm.unsure = 0;
+    }
+    learn(
+        &mut now,
+        &Found {
+            jobs: owned().cloned().collect(),
+            clock,
+            ..Found::default()
+        },
+    );
+    if !rerun && !matches!(now.progress, Progress::Ended(_)) {
+        return Ok(false);
+    }
+    now.seen_at = crate::now();
+    save(link.store, &now)?;
+    unread(link.store, &now.id);
+    let state = now.slurm.as_ref().map_or("", |s| &s.state);
+    let what = if rerun {
+        "Slurm ran this job again"
+    } else {
+        "Slurm now reports the missing result"
+    };
+    on(Event::Note(format!("{what}: {state}")));
+    *record = now;
+    Ok(true)
+}
+
+/// Nothing is cancelled unless Slurm's job of that number is still the one this record
+/// submitted: Slurm gives a number again once its job is gone.
+pub(super) async fn mine(link: &Link<'_>, record: &Record, job: &str) -> Result<()> {
+    let no = |why: String| Err(Failure::invalid(format!("{why}; nothing was cancelled")));
+    if !record.live() {
+        return no(format!(
+            "{} has ended, and job {job} may be another job by now",
+            record.id
+        ));
+    }
+    let seen = look(link, true, 0).await?;
+    let Some(found) = seen.value.filter(|_| seen.error.is_none()) else {
+        let why = seen
+            .error
+            .map_or(String::new(), |e| format!(": {}", e.message));
+        return Err(Failure::new(
+            FailureKind::TransportError,
+            format!(
+                "nobody could check that job {job} is still this one{why}; nothing was cancelled"
+            ),
+        ));
+    };
+    match found.jobs.iter().find(|j| j.id == job && !record.owns(j)) {
+        Some(other) => no(format!(
+            "job {job} on {} was submitted at {}, and {} began at {}: it is another job",
+            record.machine,
+            other.submitted_at.unwrap_or_default(),
+            record.id,
+            record.started_at
+        )),
+        None if found.confirms(record, job) => Ok(()),
+        None => no(format!("cannot confirm a live job {job} for {}", record.id)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::{Submitted, tests::job};
+
+    #[test]
+    fn partial_accounting_cannot_finish_an_array() {
+        let array = || {
+            let mut r = job("r1", Progress::Running);
+            r.slurm = Some(Submitted {
+                job: Some("101".into()),
+                ..Default::default()
+            });
+            r
+        };
+        let mut record = array();
+        let row = |task: &str, state: &str| Job {
+            id: "101".into(),
+            task: Some(task.into()),
+            state: state.into(),
+            ..Job::default()
+        };
+        let observe = |record: &mut Record, jobs| {
+            assert!(learn(
+                record,
+                &Found {
+                    jobs,
+                    ..Default::default()
+                }
+            ));
+        };
+        observe(&mut record, vec![row("0-2%2", "PENDING")]);
+        assert!(record.slurm.as_ref().unwrap().complete_rows());
+        // Restart after squeue has already forgotten all but the last task.
+        observe(&mut record, vec![row("2", "RUNNING")]);
+        let mut record: Record =
+            serde_json::from_value(serde_json::to_value(record).unwrap()).unwrap();
+        let completed = |i| row(i, "COMPLETED");
+        observe(&mut record, vec![completed("0"), completed("1")]);
+        assert!(record.live(), "sacct omitted task 2");
+        observe(
+            &mut record,
+            vec![completed("0"), completed("1"), row("2", "UNRECOGNIZED")],
+        );
+        assert!(record.live(), "one unknown state");
+        observe(
+            &mut record,
+            vec![completed("0"), completed("1"), row("2", "REQUEUED")],
+        );
+        assert!(record.live());
+        observe(
+            &mut record,
+            vec![completed("0"), completed("1"), row("2", "FAILED")],
+        );
+        assert_eq!(record.progress, Progress::Ended(1));
+        let mut conflicting = completed("2");
+        conflicting.exit = Some((3, 0));
+        observe(
+            &mut record,
+            vec![completed("0"), completed("1"), conflicting],
+        );
+        assert_eq!(record.progress, Progress::Ended(3));
+        observe(
+            &mut record,
+            vec![completed("0"), completed("1"), completed("2")],
+        );
+        assert_eq!(record.progress, Progress::Ended(0));
+
+        // A repeated row, a new task or an overlapping range cannot stand
+        // in for an old one, even if the count matches after a restart.
+        let mut swapped = array();
+        observe(&mut swapped, vec![row("1", "RUNNING"), row("2", "RUNNING")]);
+        observe(&mut swapped, vec![completed("1"), completed("3")]);
+        assert!(swapped.live(), "task 2 never reached an end");
+        let mut swapped: Record =
+            serde_json::from_slice(&serde_json::to_vec(&swapped).unwrap()).unwrap();
+        observe(&mut swapped, vec![completed("1"), completed("3")]);
+        assert!(swapped.live(), "the previous rows now omit task 2 too");
+        assert!(!swapped.slurm.as_ref().unwrap().complete_rows());
+        observe(&mut swapped, vec![completed("1-3")]);
+        assert_eq!(swapped.progress, Progress::Ended(0));
+
+        let mut partial = array();
+        observe(&mut partial, vec![row("1-2", "RUNNING")]);
+        observe(&mut partial, vec![row("1", "FAILED")]);
+        assert!(
+            partial.live(),
+            "a failed task is not the end of a missing sibling"
+        );
+        observe(&mut partial, vec![row("1", "FAILED"), completed("2")]);
+        assert_eq!(partial.progress, Progress::Ended(1));
+
+        let mut repeated = array();
+        observe(&mut repeated, vec![row("1-2", "RUNNING")]);
+        observe(&mut repeated, vec![completed("1"), completed("1")]);
+        assert!(repeated.live(), "two rows of task 1 stand in for task 2");
+        observe(&mut repeated, vec![completed("1-2"), completed("2")]);
+        assert!(repeated.live());
+        let mut still_missing = repeated.clone();
+        observe(&mut still_missing, vec![completed("1-2"), completed("2")]);
+        assert_eq!(still_missing.progress, Progress::Lost);
+        observe(&mut repeated, vec![completed("1-2")]);
+        assert_eq!(repeated.progress, Progress::Ended(0));
+
+        let mut large = array();
+        // A task beyond the display cap still belongs to the array.
+        observe(
+            &mut large,
+            (0..30).map(|i| row(&i.to_string(), "RUNNING")).collect(),
+        );
+        assert_eq!(large.slurm.as_ref().unwrap().rows.len(), MOST_ROWS);
+        assert!(!large.slurm.as_ref().unwrap().complete_rows());
+        observe(&mut large, vec![completed("0-28,30")]);
+        assert!(large.live(), "missing task 29");
+        observe(&mut large, vec![completed("0-30")]);
+        assert_eq!(large.progress, Progress::Ended(0));
+        let mut legacy = array();
+        observe(&mut legacy, vec![row("0-30", "PENDING")]);
+        let mut saved = serde_json::to_value(legacy).unwrap();
+        saved["slurm"]
+            .as_object_mut()
+            .unwrap()
+            .remove("task_ids")
+            .unwrap();
+        let mut legacy = serde_json::from_value(saved).unwrap();
+        observe(&mut legacy, vec![completed("0-29,31")]);
+        assert!(
+            legacy.live(),
+            "use older records' rows when IDs were not saved"
+        );
+
+        let mut oversized = array();
+        observe(&mut oversized, vec![completed("0-4294967295")]);
+        assert!(oversized.live());
+        assert!(oversized.slurm.unwrap().task_ids.is_empty());
+    }
+}
