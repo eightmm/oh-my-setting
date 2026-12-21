@@ -86,6 +86,45 @@ inference separately. Compare paired quality before latency or token counts.
 With few observations per cell, p95 is indicative only. Do not extrapolate
 quality on short, deterministic edits to large repository work.
 
+### Development results (not final-HEAD performance)
+
+The scripted matrix completed all 360 distinct arm/block/task combinations
+before the follow-up fixes. Times include Pi startup through settlement but
+exclude the readiness call. P95 is nearest rank, pooled across the 20 tasks.
+
+| Arm | Cases | Fake dispatches | Median / p95 ms | Total serialized request bytes |
+| --- | ---: | --- | ---: | ---: |
+| A | 60 | none | 434.5 / 545 | 960,042 |
+| B | 60 | 60 Codex | 852.5 / 952 | 2,376,498 |
+| C | 60 | 60 Codex | 857.5 / 949 | 2,313,903 |
+| D | 60 | 60 Pi | 828.5 / 966 | 2,313,153 |
+| E | 60 | 60 Codex | 847.5 / 988 | 2,313,903 |
+| F | 60 | 60 Codex | 807.5 / 933 | 2,315,628 |
+
+E sent 2.63% fewer serialized bytes than B. E was faster in 24 of 60 pairs;
+the paired median difference was **+4 ms**, despite the lower unpaired median.
+There is no reliable speedup here, no real commercial usage and no evidence
+that automatic delegation saved calls. The independent template measurement
+on the development candidate was +1,043 tokens vs +1,131–1,132 on baseline.
+
+Three separate local-main pilots did **not** complete the live matrix. The
+first four cells chose a shell command outside the fixture allowlist. A second
+pilot permitting exact single-file `cat` as a native read still rejected nine
+tool requests. A third, specifying no shell and repository-relative paths,
+returned a wrong first answer. GPU admission interrupted each experiment. These
+are failed pilots, not fourteen comparable quality samples. A separate shorter
+tool-discovery guide was not adopted: both arms missed two of the first three
+paired requests, making 20/21 unreachable. The revised schema preserves the
+original discovery rules, but live discovery at that threshold is unverified.
+
+The `54edf3dd9` release build took 169.03 s and 11,493,392 bytes (+11.5% time,
++1.67% size; one build per version). On an empty fixture, 62 alternating pairs
+per command gave paired median deltas of −0.03 ms (`--version`), +0.07 ms
+(`agents`), −0.04 ms (`projects`) and +0.01 ms (`status --usage --by model`).
+A temporary protocol-5 store preserved the old run, active goal, usage ledger
+prefix, config and project file across that binary change. The old Core rejected
+unknown requirements. This was not a production installation.
+
 ## Endurance protocol
 
 The wall-clock experiment uses separate temporary homes for the baseline and
