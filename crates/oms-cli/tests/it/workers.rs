@@ -235,6 +235,9 @@ fn every_method_and_notification_keeps_its_contract() {
         assert_eq!(keys(&group["parts"][0]), names(&contract["group_part"]));
         if method == "agent.batch" {
             assert_eq!(keys(&group["combined"]), names(&contract["group_combined"]));
+            let run = &reply["runs"][0];
+            assert!(run["patch"].is_string());
+            assert!(run.get("patch_identity").is_none());
         } else {
             let compared = &reply["comparison"];
             assert_eq!(keys(compared), names(&contract["group_comparison"]));
