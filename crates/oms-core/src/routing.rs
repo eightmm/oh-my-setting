@@ -47,6 +47,20 @@ pub struct Author<'a> {
 }
 
 impl Want<'_> {
+    /// Only a deliberate, bounded read-only request can try an untested model.
+    pub(crate) fn trial(&self) -> bool {
+        self.profile == Profile::Fast
+            && self.action == Action::Ask
+            && self.mode == Mode::ReadOnly
+            && !self.requirements.tools
+            && self.task_bytes <= 4096
+            && self.requirements.input_tokens.unwrap_or_default() <= 4096
+            && matches!(
+                self.requirements.preference,
+                Some(Preference::PreferLocal | Preference::LocalOnly)
+            )
+    }
+
     /// A provider may report an alias. Neither the requested route nor its
     /// reported identity is independent, even across accounts. Generic names
     /// do not identify a model across logins; check the served result later.
@@ -385,32 +399,20 @@ pub fn plan(
             .preference
             .unwrap_or(cfg.routing.preference);
         let prefer = matches!(pref, Preference::PreferLocal | Preference::LocalOnly);
-        let automatic = lane(want).or_else(|e| {
-            if !want.resume
-                && want.diff_bytes.is_some()
-                && (prefer
-                    || want.requirements.task_kind.is_some()
-                    || matches!(pref, Preference::LatencyFirst | Preference::QualityFirst))
-            {
-                Ok("matched experience".to_string())
-            } else {
-                Err(e)
-            }
-        });
-        if automatic.is_err() && !want.resume && want.diff_bytes.is_some() {
-            local_option = local(want, status, cfg, project, "explicit selection")
-                .ok()
-                .and_then(|v| v.into_iter().next());
-        }
-        match automatic
+        let automatic = lane(want)
             .map_err(|why| {
                 Failure::new(
                     FailureKind::PermissionDenied,
                     format!("local models: {why}"),
                 )
             })
-            .and_then(|lane| local(want, status, cfg, project, &lane))
-        {
+            .and_then(|lane| local(want, status, cfg, project, lane));
+        if automatic.is_err() && !want.resume && want.diff_bytes.is_some() {
+            local_option = local(want, status, cfg, project, "explicit selection")
+                .ok()
+                .and_then(|v| v.into_iter().next());
+        }
+        match automatic {
             Ok(options) => {
                 for mut choice in options {
                     let first = prefer || want.profile == Profile::Fast;
@@ -464,33 +466,43 @@ pub fn plan(
         // Never score a new route as a failure, or compare per-category evidence
         // with broader history. Keep a recent outage and author diversity ahead.
         let sample = |c: &Choice| data.get(&c.route_key(statuses));
-        if ranked.iter().all(|(_, _, c)| {
-            sample(c).is_some_and(|s| s.adopted.of >= 8 && s.exact == kind.is_some())
-        }) {
-            let compare_time = pref == Preference::LatencyFirst
-                && ranked
-                    .iter()
-                    .all(|(_, _, c)| sample(c).unwrap().median_secs.is_some());
-            for (_, _, c) in &mut ranked {
-                let s = sample(c).unwrap();
-                c.evidence_rank = Some((
-                    s.verified.of >= 8 && s.verified.band() == 2,
-                    s.adopted.band(),
-                    if compare_time { s.median_secs } else { None },
-                ));
-                c.reasons.push(format!(
-                    "28d {}: {}/{} accepted, {} partial, {}/{} checks passed, median {}",
-                    kind.unwrap_or("action/mode"),
-                    s.adopted.yes,
-                    s.adopted.of,
-                    s.partial,
-                    s.verified.yes,
-                    s.verified.of,
-                    s.median_secs
-                        .map_or_else(|| "unknown".into(), |v| format!("{v}s"))
-                ));
+        let comparable = |c: &Choice| {
+            let s = sample(c)?;
+            if kind.is_some() && s.scope == crate::usage::Scope::ActionMode {
+                return None;
             }
-            ranked.sort_by_key(|(rank, _, c)| {
+            Some((s, s.adopted.routing_band()?))
+        };
+        let mut observed = ranked.iter().filter_map(|(_, _, c)| comparable(c));
+        let compare_time =
+            pref == Preference::LatencyFirst && observed.all(|(s, _)| s.median_secs.is_some());
+        for (_, _, c) in &mut ranked {
+            let Some((s, band)) = comparable(c) else {
+                continue;
+            };
+            c.evidence_rank = Some((
+                s.verified.of >= 8 && s.verified.band() == 2,
+                band,
+                if compare_time { s.median_secs } else { None },
+            ));
+            c.reasons.push(format!(
+                "28d {}: {}/{} accepted, {} partial, {}/{} checks passed, median {}",
+                if s.scope == crate::usage::Scope::Related {
+                    "related tasks"
+                } else {
+                    kind.unwrap_or("action/mode")
+                },
+                s.adopted.yes,
+                s.adopted.of,
+                s.partial,
+                s.verified.yes,
+                s.verified.of,
+                s.median_secs
+                    .map_or_else(|| "unknown".into(), |v| format!("{v}s"))
+            ));
+        }
+        sort_observed(&mut ranked, |(rank, _, c)| {
+            c.evidence_rank.map(|quality| {
                 (
                     rank.0,
                     rank.2,
@@ -499,10 +511,10 @@ pub fn plan(
                     } else {
                         0
                     },
-                    c.evidence_rank,
+                    quality,
                 )
-            });
-        }
+            })
+        });
     } else if let Some(store) = history {
         let scores =
             std::cell::LazyCell::new(|| crate::usage::outcomes(store, want.action, want.mode));
@@ -511,23 +523,18 @@ pub fn plan(
             .filter(|t| t.len() > 1)
         {
             let score = |c: &Choice| scores.get(&c.route_key(statuses));
-            // Unknown or small samples keep the configured order. Even with
-            // evidence, distinguish only strong and weak records, not 7/8 vs 8/8.
-            if tied
-                .iter()
-                .any(|(_, _, c)| score(c).is_none_or(|s| s.of < 8))
-            {
-                continue;
-            }
             for (_, _, c) in tied.iter_mut() {
-                let s = score(c).expect("all sampled above");
-                c.evidence_rank = Some((false, s.band(), None));
+                let Some(s) = score(c) else { continue };
+                let Some(band) = s.routing_band() else {
+                    continue;
+                };
+                c.evidence_rank = Some((false, band, None));
                 c.reasons.push(format!(
                     "tie-break: {}/{} accepted for this action and mode in 28 days",
                     s.yes, s.of
                 ));
             }
-            tied.sort_by_key(|(_, _, c)| c.evidence_rank);
+            sort_observed(tied, |(_, _, c)| c.evidence_rank);
         }
     }
     // `stop` forbids moving past a spent provider, not having one further down.
@@ -646,6 +653,23 @@ pub fn plan(
     })
 }
 
+/// Stable insertion over the small ordered candidate list. An unscored entry
+/// keeps its original slot, not an invented zero or an advantage over a failure.
+fn sort_observed<T, K: Ord>(rows: &mut [T], key: impl Fn(&T) -> Option<K>) {
+    for i in 1..rows.len() {
+        let Some(rank) = key(&rows[i]) else { continue };
+        let mut at = i;
+        for j in (0..i).rev() {
+            let Some(prev) = key(&rows[j]) else { continue };
+            if prev <= rank {
+                break;
+            }
+            rows.swap(j, at);
+            at = j;
+        }
+    }
+}
+
 /// Break a material tie only inside the admitted subscription peer set.
 /// A kept reading can still restrict admission, but cannot earn extra traffic.
 fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
@@ -693,35 +717,26 @@ fn is_local(want: &Want<'_>, c: &Choice) -> bool {
 /// Bytes of a review's diff from which it is no light work.
 const LIGHT_DIFF: usize = 20_000;
 
-/// The work a model on a computer of the user's takes unnamed: light and bounded.
-fn lane(want: &Want<'_>) -> std::result::Result<String, String> {
+/// A larger or more consequential request needs matching observations, not a
+/// special preference. An unknown review size still cannot be budgeted.
+fn lane(want: &Want<'_>) -> std::result::Result<&'static str, &'static str> {
     let fast = want.profile == Profile::Fast;
     if want.resume {
-        return Err("a follow-up stays with its session".into());
+        return Err("a follow-up stays with its session");
     }
-    if want.profile_named && want.profile == Profile::Deep {
-        return Err("deep work stays on the plans".into());
+    let bytes = want.diff_bytes.ok_or("the size of the diff is not known")?;
+    if (want.profile_named && want.profile == Profile::Deep)
+        || want.action == Action::Verify
+        || (!fast && (want.mode == Mode::Write || want.action == Action::Delegate))
+        || (want.action == Action::Review && bytes >= LIGHT_DIFF)
+    {
+        return Ok("matched experience");
     }
-    match want.action {
-        Action::Verify => Err("verification stays on the plans".into()),
-        _ if want.mode == Mode::Write && !fast => {
-            Err("it writes only for the fast profile, or when named".into())
-        }
-        Action::Delegate if !fast => {
-            Err("it takes subtasks only for the fast profile, or when named".into())
-        }
-        Action::Review => match want.diff_bytes {
-            None => Err("the size of the diff is not known".into()),
-            Some(n) if n >= LIGHT_DIFF => Err(format!(
-                "a diff of {} kB is no light review",
-                n.div_ceil(1000)
-            )),
-            Some(_) => Ok("a small review".into()),
-        },
-        Action::Ask if want.mode == Mode::ReadOnly => Ok("a read-only question".into()),
-        _ if fast => Ok("fast work".into()),
-        _ => Err("only light work goes to it unnamed".into()),
-    }
+    Ok(match want.action {
+        Action::Review => "a small review",
+        Action::Ask if want.mode == Mode::ReadOnly => "a read-only question",
+        _ => "fast work",
+    })
 }
 
 fn recent_observation(at: Option<i64>, now: i64) -> bool {
@@ -731,9 +746,12 @@ fn recent_observation(at: Option<i64>, now: i64) -> bool {
 /// Why a model may take this request unnamed, or why it may not.
 fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Result<String, String> {
     let now = crate::now();
-    let Some(verified) = model.last_verified_at else {
-        return Err("no run on it has succeeded yet; name it once".into());
-    };
+    let trial = model.on_this_host() && want.trial();
+    if model.last_verified_at.is_none() && !trial {
+        return Err(
+            "no run on it has succeeded yet; name it once or use a short fast local ask".into(),
+        );
+    }
     let health = model.health.as_ref().ok_or("its server was not checked")?;
     if !health.up {
         return Err(format!(
@@ -745,17 +763,20 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
         .context_window
         .ok_or("its context window is not known")?;
     context_budget(want, window)?;
+    let Some(verified) = model.last_verified_at else {
+        return Ok("local: reachable; first read-only trial, quality and tools unknown".into());
+    };
     if lane == "matched experience" {
         let recent = |at| recent_observation(at, now);
         let o = model.observed;
-        if want.mode == Mode::Write && !recent(o.checked_patch) {
-            return Err("no recent patch with a passing check".into());
-        }
         if want.action == Action::Review && !recent(o.reviewed) {
             return Err("no recent review with tools".into());
         }
         if want.action == Action::Verify && !recent(o.verified) {
             return Err("no recent verification run with tools".into());
+        }
+        if want.mode == Mode::Write && !recent(o.checked_patch) {
+            return Err("no recent patch with a passing check".into());
         }
         if !recent(o.tools) {
             return Err("no recent tool use".into());
@@ -840,6 +861,7 @@ fn local(
         match checked {
             Ok(choice) => {
                 let score = (
+                    model.last_verified_at.is_some(),
                     want.mode == Mode::Write && model.observed.checked_patch.is_some(),
                     model.observed.tools.is_some(),
                     model.context_window,
@@ -2087,13 +2109,16 @@ mod tests {
             observed.verified = Some(now);
             let plan = go(&w, &statuses).unwrap();
             assert_eq!(ids(&plan)[0], "pi", "{plan:?}");
+            w.requirements.preference = None;
+            let balanced = go(&w, &statuses).unwrap();
+            assert_eq!(ids(&balanced).last(), Some(&"pi"));
             w.requirements.output_tokens = Some(65_537);
             assert!(go(&w, &statuses).is_err());
         }
     }
 
     #[test]
-    fn a_local_model_takes_light_work_unnamed_and_nothing_else() {
+    fn local_without_matching_observations_takes_only_light_work_unnamed() {
         let s = with_local();
         let light = |w: Want<'static>| Want {
             local: Some("pi"),
@@ -2224,17 +2249,17 @@ mod tests {
             diff_bytes: Some(10),
             ..want(Action::Review)
         });
-        assert!(skipped(deep, &s).contains("deep work stays on the plans"));
+        assert!(skipped(deep, &s).contains("no recent review with tools"));
         let large = light(Want {
             diff_bytes: Some(20_000),
             ..want(Action::Review)
         });
-        assert!(skipped(large, &s).contains("a diff of 20 kB is no light review"));
+        assert!(skipped(large, &s).contains("no recent review with tools"));
         let write = light(Want {
             mode: Mode::Write,
             ..want(Action::Delegate)
         });
-        assert!(skipped(write, &s).contains("writes only for the fast profile"));
+        assert!(skipped(write, &s).contains("no recent patch with a passing check"));
         assert_eq!(
             ids(&go(
                 &Want {
@@ -2246,7 +2271,7 @@ mod tests {
             .unwrap())[0],
             "pi"
         );
-        assert!(skipped(light(want(Action::Verify)), &s).contains("verification stays"));
+        assert!(skipped(light(want(Action::Verify)), &s).contains("no recent verification run"));
         let huge = Want {
             task_bytes: 200_000,
             ..fast(Action::Ask)

@@ -457,7 +457,7 @@ impl Manager {
         } else {
             self.ids()
         };
-        let mut statuses = self.routing_statuses(&names, local, only).await?;
+        let mut statuses = self.routing_statuses(&names, local, &req).await?;
         // Discovery without an automatic local lane may still show the
         // loopback catalog. Do not overwrite the planner's health readings.
         if local.is_none()
@@ -556,7 +556,19 @@ impl Manager {
                 }
                 match choice {
                     Ok(c) => {
-                        row["evidence_28d"] = json!(evidence.get(&c.route_key(&statuses)));
+                        let sample = evidence.get(&c.route_key(&statuses));
+                        row["evidence_28d"] = json!(sample);
+                        row["state"] = json!(if m.health.as_ref().is_some_and(|h| !h.up) {
+                            "unavailable"
+                        } else if sample.is_some_and(|e| e.adopted.of > 0) {
+                            "quality-observed"
+                        } else if m.last_verified_at.is_some() {
+                            "task-tested"
+                        } else if m.health.as_ref().is_some_and(|h| h.up) {
+                            "reachable"
+                        } else {
+                            "discovered"
+                        });
                         row["route_id"] = json!(c.identity(s));
                         row["effort"] = json!(c.effort);
                         row["reasons"] = json!(c.reasons);
@@ -641,9 +653,7 @@ impl Manager {
         let (ids, wanted) = self.wanted(req)?;
         let local = self.local(req, |id| self.kept_status(id));
         let asked: Vec<&str> = wanted.iter().copied().chain(local).collect();
-        let statuses = self
-            .routing_statuses(&asked, local, self.local_only(req))
-            .await?;
+        let statuses = self.routing_statuses(&asked, local, req).await?;
         let plan = self.plan(req, ids, &wanted, &statuses, local, diff)?;
         Ok((plan, statuses))
     }
@@ -652,14 +662,15 @@ impl Manager {
         &self,
         names: &[&str],
         local: Option<&str>,
-        only: bool,
+        req: &RunRequest,
     ) -> Result<Vec<Status>> {
         let mut statuses = self.statuses(names, false).await;
-        if only {
+        if self.local_only(req) {
             restrict_to_host(&mut statuses)?;
         }
         for status in statuses.iter_mut().filter(|s| Some(s.id.as_str()) == local) {
-            crate::provider::pi::route_health(&self.store, &mut status.models).await;
+            let trial = Self::want(req, None, None, local, None).trial();
+            crate::provider::pi::route_health(&self.store, &mut status.models, trial).await;
         }
         Ok(statuses)
     }

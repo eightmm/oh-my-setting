@@ -638,11 +638,37 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     assert_eq!(preview("other")["choices"][0]["provider"], "codex");
     let matched = preview("analysis");
     assert_eq!(matched["choices"][0]["provider"], "claude", "{matched}");
+    // A third, unjudged login must neither erase the comparison nor be scored as a failure.
+    rig.config("order = [\"codex\", \"agy\", \"claude\"]\n");
+    let expanded = preview("analysis");
+    let order: Vec<_> = expanded["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, ["claude", "agy", "codex"]);
+    assert!(
+        !expanded["choices"][1]["reasons"]
+            .to_string()
+            .contains("accepted")
+    );
+    rig.config("order = [\"codex\", \"claude\"]\n");
     assert!(
         matched["choices"][0]["reasons"]
             .to_string()
             .contains("28d analysis: 8/8")
     );
+    rig.put(ledger, &category.replace("analysis", "debugging"));
+    let related = preview("bug-fix");
+    assert_eq!(related["choices"][0]["provider"], "claude");
+    assert!(
+        related["choices"][0]["reasons"]
+            .to_string()
+            .contains("28d related tasks: 8/8")
+    );
+    assert_eq!(preview("documentation")["choices"][0]["provider"], "codex");
+    rig.put(ledger, &category);
     assert!(rig.model_calls().is_empty());
     let actual = rig.serve().finish(
         "compare",
@@ -929,7 +955,31 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     assert_eq!(panel[4]["health"]["up"], true, "{panel}");
     assert!(panel[4]["last_verified_at"].is_null());
     assert!(panel[5]["health"].is_null());
+    let trial = json!({"action":"ask","task":"summarize","cwd":rig.repo,"profile":"fast","requirements":{"preference":"local-only"}});
+    let mut details = trial.clone();
+    details["details"] = json!(true);
+    let plan = c.call("route.resolve", details.clone()).unwrap();
+    assert_eq!(plan["routes"][0]["state"], "reachable", "{plan}");
+    assert!(
+        plan["choices"][0]["reasons"]
+            .to_string()
+            .contains("first read-only trial")
+    );
+    details["requirements"]["tools"] = json!(true);
+    assert!(c.call("route.resolve", details).unwrap()["refusal"].is_string());
     assert!(rig.model_calls().is_empty());
+    // Credit only the model actually served, not the fixture's default "served" alias.
+    rig.put("pi.reply", &format!("{}\n", json!({"type":"message_end","message":{"role":"assistant","model":"ollama/qwen-9-coder","content":[{"type":"text","text":"summary"}],"stopReason":"stop"}})));
+    let cold = c.finish("summarize", trial);
+    std::fs::remove_file(rig.home.join("pi.reply")).unwrap();
+    assert_eq!(cold["status"], "succeeded", "{cold}");
+    assert_eq!(cold["model"], "ollama/qwen-9-coder");
+    assert_eq!(rig.model_calls().len(), 1);
+    let unjudged = c.call("route.resolve", json!({"action":"ask", "task":"again", "cwd":rig.repo, "details":true, "requirements":{"preference":"local-only"}})).unwrap();
+    let row = &unjudged["routes"][0];
+    assert_eq!(row["state"], "task-tested");
+    assert_eq!(row["evidence_28d"]["adopted"]["of"], 0, "{row}");
+    assert!(row["evidence_28d"]["posterior_percent"].is_null());
     // Picked by OMS, Pi offers only its plans.
     let run = c.finish("look", json!({"provider": "pi"}));
     assert_eq!(run["model"], "github-copilot/claude-sonnet-9", "{run}");
@@ -1100,7 +1150,8 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     ]);
     let review = String::from_utf8(review.stdout).unwrap();
     assert!(
-        review.contains("pi skipped: local models: deep work stays"),
+        review.contains("pi skipped: local models:")
+            && review.contains("no recent review with tools"),
         "{review}"
     );
     // Non-light work is previewed, not silently re-routed. No model query,
