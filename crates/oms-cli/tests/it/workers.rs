@@ -2822,7 +2822,7 @@ fn individually_green_parts_cannot_offer_a_failing_integration() {
         fs::write(path, patch.replace("file1", "other")).unwrap();
         blocked(&mut c, &apply);
         assert!(!rig.repo.join("other").exists());
-        fs::write(path, patch).unwrap();
+        fs::write(path, &patch).unwrap();
         // A legacy checked batch is not an unchecked batch.
         let group = Path::new(path).with_file_name("group.json");
         let saved = fs::read(&group).unwrap();
@@ -2842,9 +2842,24 @@ fn individually_green_parts_cannot_offer_a_failing_integration() {
             true
         );
         apply["forward"] = json!(false);
+        // A still-applicable prefix must not silently undo only part of the batch.
+        let cut = patch.rfind("diff --git ").unwrap();
+        assert!(cut > 0);
+        fs::write(path, &patch[..cut]).unwrap();
+        let partial = c.call("history.undo", apply.clone());
+        assert!(
+            partial
+                .unwrap_err()
+                .to_string()
+                .contains("original checked patch")
+        );
+        for i in 1..=5 {
+            assert!(rig.repo.join(format!("file{i}")).exists());
+        }
+        fs::write(path, &patch).unwrap();
+        rig.git(&["commit", "--allow-empty", "-qm", "moved"]);
         assert!(c.call("history.undo", apply.clone()).unwrap()["entry"].is_object());
         apply["forward"] = json!(true);
-        rig.git(&["commit", "--allow-empty", "-qm", "moved"]);
         blocked(&mut c, &apply);
         let shown = c
             .call("history.show", json!({"id":apply["id"],"cwd":rig.repo}))

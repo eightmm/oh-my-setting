@@ -344,8 +344,10 @@ holds the repository history lock for each comparison. If it cannot establish
 a match, including a partial selection or an older checked group without those
 identities, the diff stays available for review but the group cannot be applied.
 Review the individual changes and check the new combination again. The core
-never starts a replacement check on its own. Already-applied files, undo and
-unchecked batches keep their usual behavior. Ignored build products are not
+never starts a replacement check on its own. Undo checks the original checkout
+and the full patch against the checked commit before selecting files. It does
+not require the pre-apply workspace or HEAD. If that proof is unavailable, undo
+the recorded application entry instead. Ignored build products are not
 inputs; this does not lock out external editors or check external dependencies.
 
 ## A background command
