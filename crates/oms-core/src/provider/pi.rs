@@ -622,7 +622,18 @@ pub async fn panel_health(providers: &mut [Status]) {
 /// unknown (`None`).
 pub(crate) async fn route_health(store: &crate::store::Store, models: &mut [ModelInfo]) {
     let mut endpoints = Vec::new();
-    for model in models.iter().filter(|m| m.last_verified_at.is_some()) {
+    // Fresh listings already attached by Manager::verify do not consume a
+    // network slot. A second request can thus cover the next eight servers.
+    let now = crate::now();
+    let fresh = |m: &ModelInfo| {
+        m.health
+            .as_ref()
+            .is_some_and(|h| (0..HEALTH_SECS).contains(&now.saturating_sub(h.checked_at)))
+    };
+    for model in models
+        .iter()
+        .filter(|m| m.last_verified_at.is_some() && !fresh(m))
+    {
         if let Some(url) = model.endpoint.as_deref()
             && !endpoints.contains(&url)
         {
@@ -642,7 +653,7 @@ pub(crate) async fn route_health(store: &crate::store::Store, models: &mut [Mode
     }))
     .await;
     for model in models.iter_mut() {
-        if model.endpoint.is_some() {
+        if model.endpoint.is_some() && !fresh(model) {
             model.health = answers
                 .iter()
                 .find(|(url, _)| model.endpoint.as_ref() == Some(url))
@@ -1252,6 +1263,9 @@ mod tests {
         }
         // Server beyond MAX_HEALTH_SERVERS stays unknown, never inferred or left stale.
         assert_eq!(models[8].health, None);
+        models[8].endpoint = Some(fast("extra"));
+        route_health(&store, &mut models).await;
+        assert!(models[8].health.as_ref().is_some_and(|h| h.up));
         let _ = std::fs::remove_dir_all(dir);
     }
 

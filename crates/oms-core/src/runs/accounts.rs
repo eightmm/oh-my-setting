@@ -103,9 +103,19 @@ impl Manager {
         Some(status)
     }
 
+    pub(crate) fn refresh_observations(&self) {
+        *lock(&self.verified) = None;
+    }
+
     /// Notes on each model when a run of this login on it last succeeded. No CLI is asked.
     fn verify(&self, status: &mut Status) {
         let mut seen = lock(&self.verified);
+        if seen
+            .as_ref()
+            .is_some_and(|s| s.loaded.elapsed().as_secs() >= 60)
+        {
+            *seen = None;
+        }
         let seen = seen.get_or_insert_with(|| {
             let mut at = HashMap::new();
             for run in self.store.list().unwrap_or_default() {
@@ -125,8 +135,12 @@ impl Manager {
                         .record(&run, end);
                 }
             }
-            at
+            super::Observations {
+                loaded: std::time::Instant::now(),
+                models: at,
+            }
         });
+        let seen = &seen.models;
         for model in &mut status.models {
             let key = (
                 status.id.clone(),
@@ -400,7 +414,7 @@ impl Manager {
         text
     }
 
-    async fn preview(&self, req: &RunRequest) -> Result<(RunRequest, Option<usize>)> {
+    pub(super) async fn preview(&self, req: &RunRequest) -> Result<(RunRequest, Option<usize>)> {
         // As `start` would run it: a verify of a run with a patch writes.
         let mut req = req.clone();
         if let Some(author) = self.author_of(&mut req).await? {
@@ -440,15 +454,22 @@ impl Manager {
         } else {
             self.ids()
         };
-        let mut statuses = self.statuses(&names, false).await;
-        if only {
-            restrict_to_host(&mut statuses)?;
+        let mut statuses = self.routing_statuses(&names, local, only).await?;
+        // Discovery without an automatic local lane may still show the
+        // loopback catalog. Do not overwrite the planner's health readings.
+        if local.is_none()
+            && req
+                .requirements
+                .preference
+                .unwrap_or(self.cfg.routing.preference)
+                != Preference::SubscriptionOnly
+        {
+            crate::provider::pi::panel_health(&mut statuses).await;
         }
-        crate::provider::pi::panel_health(&mut statuses).await;
         let endpoints: std::collections::BTreeSet<_> = statuses
             .iter()
             .flat_map(|s| &s.models)
-            .filter(|m| m.on_this_host())
+            .filter(|m| m.on_this_host() && m.health.as_ref().is_some_and(|h| h.up))
             .filter_map(|m| m.endpoint.as_deref())
             .collect();
         let loads = together(
@@ -460,7 +481,18 @@ impl Manager {
         .await;
         let plan = self.plan(&req, ids, &wanted, &statuses, local, size);
         let mut result = match &plan {
-            Ok(p) => p.json(),
+            Ok(p) => {
+                let mut info = p.json();
+                if p.peers > 1 {
+                    info["parallel_peers"] = json!(
+                        p.choices[..p.peers]
+                            .iter()
+                            .map(|c| &c.provider)
+                            .collect::<Vec<_>>()
+                    );
+                }
+                info
+            }
             Err(e) => json!({"candidates":[], "refusal":e.message}),
         };
         let project = Project::load(Path::new(&req.cwd))?;
@@ -503,8 +535,19 @@ impl Manager {
                     .quota
                     .as_ref()
                     .and_then(|q| q.fullest(m.quota_group.as_deref(), now));
-                let mut row = json!({"provider":s.id,"harness":s.provider,"model":m.id,"vendor":m.vendor,"billing":m.billing.unwrap_or(s.billing),"location":m.execution_location,"endpoint":m.endpoint,"health":m.health,"efforts":m.efforts,"context_window":m.context_window,"observed":m.last_verified_at.map(|_|m.observed),"checked_at":s.checked_at,"source":s.models_source,"quota":window,"read":s.capabilities.get(Capability::ReadOnly),"write":s.capabilities.get(Capability::Write),"rank":selected.map(|i|i+1)});
+                let mut row = json!({
+                    "provider":s.id, "harness":s.provider, "model":m.id, "vendor":m.vendor,
+                    "billing":m.billing.unwrap_or(s.billing), "location":m.execution_location,
+                    "endpoint":m.endpoint, "health":m.health, "efforts":m.efforts,
+                    "context_window":m.context_window, "observed":m.last_verified_at.map(|_|m.observed),
+                    "checked_at":s.checked_at, "source":s.models_source, "quota":window,
+                    "read":s.capabilities.get(Capability::ReadOnly),
+                    "write":s.capabilities.get(Capability::Write), "rank":selected.map(|i|i+1)
+                });
                 if let Some(url) = m.endpoint.as_deref() {
+                    row["server_workers"] = json!(self.cfg.local.workers);
+                    let server = crate::provider::pi::server(url);
+                    row["shared_group"] = json!(self.cfg.local.group_slot(&server));
                     row["load"] =
                         json!(loads.iter().find(|(u, _)| *u == url).and_then(|(_, v)| *v));
                 }
@@ -595,16 +638,27 @@ impl Manager {
         let (ids, wanted) = self.wanted(req)?;
         let local = self.local(req, |id| self.kept_status(id));
         let asked: Vec<&str> = wanted.iter().copied().chain(local).collect();
-        let mut statuses = self.statuses(&asked, false).await;
-        if self.local_only(req) {
+        let statuses = self
+            .routing_statuses(&asked, local, self.local_only(req))
+            .await?;
+        let plan = self.plan(req, ids, &wanted, &statuses, local, diff)?;
+        Ok((plan, statuses))
+    }
+
+    async fn routing_statuses(
+        &self,
+        names: &[&str],
+        local: Option<&str>,
+        only: bool,
+    ) -> Result<Vec<Status>> {
+        let mut statuses = self.statuses(names, false).await;
+        if only {
             restrict_to_host(&mut statuses)?;
         }
-        // Only a server that may get this request is asked, at most once a minute.
         for status in statuses.iter_mut().filter(|s| Some(s.id.as_str()) == local) {
             crate::provider::pi::route_health(&self.store, &mut status.models).await;
         }
-        let plan = self.plan(req, ids, &wanted, &statuses, local, diff)?;
-        Ok((plan, statuses))
+        Ok(statuses)
     }
 
     /// The route over readings the caller has, as `doctor` has them: no CLI is asked.
@@ -648,7 +702,7 @@ impl Manager {
         let seen = lock(&self.verified);
         let ran = seen
             .iter()
-            .flatten()
+            .flat_map(|s| &s.models)
             .any(|((login, _, at), _)| login == LOCAL_LOGIN && at.is_some());
         ran.then_some(LOCAL_LOGIN)
     }

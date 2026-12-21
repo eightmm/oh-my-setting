@@ -54,6 +54,11 @@ pub const PARK_LIMIT: i64 = 24 * 3600;
 /// Login, model and, for a local model, its catalog configuration.
 type Tried = (String, String, Option<String>);
 
+struct Observations {
+    loaded: std::time::Instant,
+    models: HashMap<Tried, crate::provider::Observed>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Notice {
@@ -132,8 +137,8 @@ pub struct Manager {
     health: Mutex<HashMap<String, (u32, i64)>>,
     /// Readings in a row whose limits could not be read, per login.
     unread: Mutex<HashMap<String, u32>>,
-    /// When a run of each login and model last succeeded; read from the records once.
-    verified: Mutex<Option<HashMap<Tried, crate::provider::Observed>>>,
+    /// Shared by all probes; other Cores may finish runs between readings.
+    verified: Mutex<Option<Observations>>,
     /// How often an identical request already failed in this process.
     repeats: Mutex<HashMap<String, u32>>,
     /// The last withdrawal of a yes to every run, in milliseconds, by session and

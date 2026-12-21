@@ -415,11 +415,15 @@ impl Store {
     /// every one is taken. Like the lock below it ends with its process.
     pub fn slot(&self, name: &str, count: usize) -> Result<Option<fs::File>> {
         for at in 0..count.clamp(1, 64) {
-            if let Some(file) = self.lock(&format!("slots/{name}-{at}"))? {
+            if let Some(file) = self.slot_at(name, at)? {
                 return Ok(Some(file));
             }
         }
         Ok(None)
+    }
+
+    pub(crate) fn slot_at(&self, name: &str, at: usize) -> Result<Option<fs::File>> {
+        self.lock(&format!("slots/{name}-{at}"))
     }
 
     /// One live request in a resumed session, even across cores. No task text

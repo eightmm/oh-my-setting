@@ -1208,10 +1208,13 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
                 json!({"provider": name, "id":"fixture", "baseUrl":url, "contextWindow":32768}),
             )
         });
+        // Cold entries must not exhaust the preview's eight-endpoint budget
+        // before it reaches the two that can actually take this request.
+        let mut models: Vec<_> = (0..8).map(|i| json!({"provider":format!("cold{i}"),"id":"cold", "baseUrl":format!("http://{}/cold{i}", servers[0].0.local_addr().unwrap()), "contextWindow":32768})).collect();
+        models.extend(servers.each_ref().map(|(_, row)| row.clone()));
         rig.put(
             "pi.models",
-            &json!({"id":"1", "data":{"models":servers.each_ref().map(|(_, row)| row)}})
-                .to_string(),
+            &json!({"id":"1", "data":{"models":models}}).to_string(),
         );
         let busy = &loaded;
         scope.spawn(move || {
@@ -1242,10 +1245,22 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             }
         });
         let mut core = rig.serve();
+        let mut observer = rig.serve();
+        let local = json!({"task":"choose", "action":"ask", "cwd":rig.repo, "details":true, "requirements":{"preference":"local-only"}});
+        assert!(observer.call("route.resolve", local.clone()).unwrap()["refusal"].is_string());
         for name in ["first", "second"] {
             let run = core.finish("seed", json!({"provider":"pi", "model":format!("{name}/fixture"), "requirements":{"preference":"local-only"}}));
             assert_eq!(run["status"], "succeeded", "{run}");
         }
+        observer
+            .call("providers.list", json!({"refresh":true}))
+            .unwrap();
+        let preview = observer.call("route.resolve", local).unwrap();
+        assert_eq!(
+            preview["choices"][0]["model"]["id"], "first/fixture",
+            "{}",
+            preview["refusal"]
+        );
         loaded.store(true, Ordering::Relaxed);
         let run = core.finish(
             "choose",

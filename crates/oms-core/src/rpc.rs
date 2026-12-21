@@ -175,6 +175,7 @@ struct Id {
 #[serde(deny_unknown_fields)]
 struct Independent {
     request: RunRequest,
+    #[serde(default)]
     accounts: Vec<String>,
 }
 
@@ -572,6 +573,9 @@ impl Server {
         Ok(match method {
             "providers.list" => {
                 let p: Providers = parse(params)?;
+                if p.refresh {
+                    manager.refresh_observations();
+                }
                 let mut providers = manager.statuses(&manager.ids(), p.refresh).await;
                 if p.local_health {
                     crate::provider::pi::panel_health(&mut providers).await;

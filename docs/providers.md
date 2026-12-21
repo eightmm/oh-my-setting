@@ -428,6 +428,17 @@ be observed:
    breaks the remaining ties and wins if anyone lacks evidence. These thresholds
    are conservative defaults, not a measured prediction of quality.
 
+For **parallel unnamed workers**, the above order is the starting order, not a
+reservation. Among equally ranked subscription choices at the front of that
+list, OMS tries the first worker slot on each account before taking a second,
+then the second before a third. It uses the same slot locks across Core processes
+and records `parallel` in the run's reasons when this changes the choice. This
+is placement, not a failed attempt. A preview reserves nothing. A single worker
+still starts with the highest-ranked eligible account; no extra worker is
+started to balance usage. Naming the account, resuming a session, or restricting
+the request to local models disables this spreading. An account outside the
+fallback budget is not brought back in to fill an idle slot.
+
 An explicit verdict takes precedence over patch application for routing.
 For this tie-break, a reply, a test failure alone, partial or superseded work,
 infrastructure failures and cancellations do not count. It uses the existing bounded
@@ -486,7 +497,7 @@ travel with the run through fallbacks and group parts. Unknown fields are refuse
 |---|---|---|
 | `preference` | `--preference` | one of the values below; unset uses `[routing] preference` |
 | `task_kind` | `--task-kind` | a category to match history: starts with a letter, at most 32 ASCII letters, digits, `_`, `-`. It is recorded, so put no task text or private data in it |
-| `tools` | `--tools` | only models with a recorded successful run that used tools |
+| `tools` | `--tools` | only models with a recorded successful run that used tools in the last 28 days |
 | `input_tokens`, `output_tokens` | `--input-tokens`, `--output-tokens` | your size estimates. The context window must be known; input (or the byte estimate, if larger) may take at most half of it, and input plus output must fit |
 | `route_id` | `--route-id` | require the previewed account, model, billing, local configuration and effort. Needs the explicit provider and model; if anything changed, preview again |
 
@@ -544,7 +555,8 @@ write capability, quota, health, local load and 28-day evidence. `null` or a mis
 value means unknown or no record, never zero, healthy or unlimited. Evidence with
 `exact: false` is not limited to the requested `task_kind`. A capability says what
 the adapter can do; `observed` records when successful runs did it. Neither says
-the next run will succeed. Load is displayed, not used for ranking; the
+the next run will succeed. Evidence from another Core can take a minute to
+appear; `providers.list` with `refresh: true` reloads the records. Load is displayed, not used for ranking; the
 [pressure check](#models-on-your-computers) happens at dispatch. A later run can
 differ from the preview as state changes.
 
@@ -589,7 +601,8 @@ these hold:
 
 - its server lists it: `GET {baseUrl}/models` answers within 1 s, over plain
   HTTP and without a key, in at most 256 KiB. Routing checks up to 8 distinct
-  servers together within 1.25 s; unchecked ones are unknown and not picked.
+  servers together within 1.25 s, in addition to fresh cached answers. A later
+  request can cover the next eight. Unchecked ones are unknown and not picked.
   This computer is reached without a name lookup. The answer holds for 60 s for every session; only routing asks, never the
   HUD, and OMS never starts or stops the server. The address OMS keeps and shows has
   no user name, password, query or fragment.

@@ -104,7 +104,7 @@ impl Manager {
                 .map(|d| d.as_ref().map_or(0, String::len));
             // Routed again here because limits can change while a run is queued.
             let size = size.map(|n| n.saturating_add(context.len()));
-            let (plan, statuses) = match self.route_sized(&req, size).await {
+            let (mut plan, statuses) = match self.route_sized(&req, size).await {
                 Ok(found) => found,
                 Err(mut e) => {
                     drop(permit);
@@ -126,9 +126,7 @@ impl Manager {
             let prompt = prompt(&req, diff.as_deref(), resume.is_some()) + &context;
             let total = plan.choices.len();
             let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
-            for (at, choice) in plan.choices.iter().enumerate() {
-                let name = choice.provider.as_str();
-                let (login, cached) = self.login(name).expect("routing returns known logins");
+            for at in 0..total {
                 if self.store.cancel_requested(id) {
                     return finish(snapshot(), RunStatus::Cancelled, Some(stop));
                 }
@@ -138,11 +136,19 @@ impl Manager {
                 let pass = req.provider.is_none() && at + 1 < total;
                 let mut busy = format!(
                     "{} runs use the server of {} already",
-                    self.cfg.local.workers, choice.model.id
+                    self.cfg.local.workers, plan.choices[at].model.id
                 );
                 let mut pressure_since = None;
                 let taken = loop {
-                    let server = match self.take_slots(name, &choice.model) {
+                    let places = if at == 0 && plan.peers > 1 {
+                        self.spread(&mut plan)
+                    } else {
+                        let c = &plan.choices[at];
+                        self.take_slots(&c.provider, &c.model)
+                    };
+                    let choice = &plan.choices[at];
+                    let name = &choice.provider;
+                    let server = match places {
                         Ok(Place::Taken(slots)) => {
                             let Some(endpoint) = &choice.model.endpoint else {
                                 break Some(slots);
@@ -204,6 +210,9 @@ impl Manager {
                         return finish(snapshot(), RunStatus::Cancelled, Some(stop));
                     }
                 };
+                let choice = &plan.choices[at];
+                let name = choice.provider.as_str();
+                let (login, cached) = self.login(name).expect("routing returns known logins");
                 let Some(_slots) = taken else {
                     self.update(id, |run| {
                         run.attempts.push(Attempt {
@@ -435,7 +444,10 @@ impl Manager {
                 {
                     let model = &choice.model;
                     let key = (name.to_string(), model.id.clone(), local_config);
-                    seen.entry(key).or_default().record(&ran, crate::now());
+                    seen.models
+                        .entry(key)
+                        .or_default()
+                        .record(&ran, crate::now());
                 }
                 // The run changed this provider's quota; look again before routing.
                 if let Some(status) = &mut *cached.lock().await {
@@ -509,6 +521,31 @@ impl Manager {
         }
     }
 
+    /// Fill the first place on each equally ranked plan before taking a
+    /// second one. Claim the actual slots here, not a racy count of live runs.
+    fn spread(&self, plan: &mut crate::routing::Plan) -> Result<Place> {
+        let limits = &self.cfg.limits;
+        let Some(any) = self.store.slot("all", limits.max_global_workers)? else {
+            return Ok(Place::Full);
+        };
+        for slot in 0..limits.max_provider_workers.clamp(1, 64) {
+            for i in 0..plan.peers {
+                let Some(own) = self.store.slot_at(&plan.choices[i].provider, slot)? else {
+                    continue;
+                };
+                if i != 0 {
+                    let first = plan.choices[0].provider.clone();
+                    plan.choices[..=i].rotate_right(1);
+                    plan.choices[0].reasons.push(format!(
+                        "parallel: {first} already in use; equal-ranked plan with a free place"
+                    ));
+                }
+                return Ok(Place::Taken(vec![any, own]));
+            }
+        }
+        Ok(Place::Full)
+    }
+
     /// A place for one worker, among all, for its login and on its server.
     fn take_slots(&self, name: &str, model: &ModelInfo) -> Result<Place> {
         let limits = &self.cfg.limits;
@@ -528,9 +565,7 @@ impl Manager {
         };
         let mut places = vec![any, own];
         // Without waiting: a full group drops every place taken here.
-        if let Some(group) = self.cfg.local.group(&server) {
-            let members: Vec<&str> = group.iter().map(String::as_str).collect();
-            let slot = cache::name("group", &members);
+        if let Some(slot) = self.cfg.local.group_slot(&server) {
             let Some(shared) = self.store.slot(&slot, self.cfg.local.workers)? else {
                 return Ok(Place::ServerFull);
             };

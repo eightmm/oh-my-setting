@@ -48,7 +48,8 @@ pub struct Author<'a> {
 
 impl Want<'_> {
     /// A provider may report an alias. Neither the requested route nor its
-    /// reported identity is an independent checker on the same account.
+    /// reported identity is independent, even across accounts. Generic names
+    /// do not identify a model across logins; check the served result later.
     fn made_by(&self, login: &str, model: &str) -> bool {
         let Some(a) = self.author else {
             return false;
@@ -73,6 +74,8 @@ impl Want<'_> {
 pub struct Choice {
     pub provider: String,
     pub model: ModelInfo,
+    #[serde(skip)]
+    evidence_rank: Option<(bool, u8, Option<i64>)>,
     pub effort: Option<String>,
     pub reasons: Vec<String>,
 }
@@ -162,6 +165,9 @@ impl Choice {
 pub struct Plan {
     /// First entry runs; the rest are fallbacks in order.
     pub choices: Vec<Choice>,
+    /// Equally ranked subscription choices at the front, before checking live slots.
+    #[serde(skip)]
+    pub(crate) peers: usize,
     pub excluded: Vec<Excluded>,
     /// Looked at but neither run nor refused for this request: logins outside
     /// `order`, and choices past `max_fallbacks`. Kept out of the run's notes.
@@ -177,7 +183,9 @@ impl Plan {
     /// before it were tried, and `tried` says how each failed.
     pub fn candidates(&self, at: usize, tried: &[Attempt]) -> Vec<Candidate> {
         let chosen = self.choices.iter().enumerate().map(|(i, c)| {
-            let failed = tried.iter().rev().find(|a| a.provider == c.provider);
+            let failed = tried.iter().rev().find(|a| {
+                a.provider == c.provider && a.model.as_ref().is_none_or(|id| id == &c.model.id)
+            });
             let (outcome, reasons, kind) = match i.cmp(&at) {
                 std::cmp::Ordering::Less => (
                     Outcome::Tried,
@@ -405,7 +413,7 @@ pub fn plan(
                     let first = prefer || want.profile == Profile::Fast;
                     choice.reasons.push(
                     if prefer {
-                        "local preference: no subscription use"
+                        "local preference: this choice uses no subscription"
                     } else if first {
                         "it costs nothing and uses no plan, so it ranks first for fast work"
                     } else {
@@ -462,6 +470,11 @@ pub fn plan(
                     .all(|(_, _, c)| sample(c).unwrap().median_secs.is_some());
             for (_, _, c) in &mut ranked {
                 let s = sample(c).unwrap();
+                c.evidence_rank = Some((
+                    s.verified.of >= 8 && s.verified.band() == 2,
+                    s.adopted.band(),
+                    if compare_time { s.median_secs } else { None },
+                ));
                 c.reasons.push(format!(
                     "28d {}: {}/{} accepted, {} partial, {}/{} checks passed, median {}",
                     kind.unwrap_or("action/mode"),
@@ -475,8 +488,6 @@ pub fn plan(
                 ));
             }
             ranked.sort_by_key(|(rank, _, c)| {
-                let s = sample(c).unwrap();
-                let failed_checks = s.verified.of >= 8 && s.verified.band() == 2;
                 (
                     rank.0,
                     rank.2,
@@ -485,9 +496,7 @@ pub fn plan(
                     } else {
                         0
                     },
-                    failed_checks,
-                    s.adopted.band(),
-                    if compare_time { s.median_secs } else { None },
+                    c.evidence_rank,
                 )
             });
         }
@@ -509,12 +518,13 @@ pub fn plan(
             }
             for (_, _, c) in tied.iter_mut() {
                 let s = score(c).expect("all sampled above");
+                c.evidence_rank = Some((false, s.band(), None));
                 c.reasons.push(format!(
                     "tie-break: {}/{} accepted for this action and mode in 28 days",
                     s.yes, s.of
                 ));
             }
-            tied.sort_by_key(|(_, _, c)| score(c).expect("all sampled above").band());
+            tied.sort_by_key(|(_, _, c)| c.evidence_rank);
         }
     }
     // `stop` forbids moving past a spent provider, not having one further down.
@@ -525,12 +535,27 @@ pub fn plan(
     }
     // Ranking can turn the first choice into a fallback, so this comes last.
     let mut choices: Vec<Choice> = Vec::new();
-    for (_, _, choice) in ranked {
+    let mut first_rank = None;
+    let mut peers = 0;
+    for (rank, _, choice) in ranked {
         let status = statuses.iter().find(|s| s.id == choice.provider);
         let fallback = !choices.is_empty();
         let status = status.expect("ranked above");
         match billing::admit(cfg, status, &choice.model, fallback, want.agreed()) {
-            Ok(()) => choices.push(choice),
+            Ok(()) => {
+                let priority = (rank, choice.evidence_rank);
+                if want.provider.is_none()
+                    && !want.resume
+                    && want.model.is_none()
+                    && choice.model.endpoint.is_none()
+                    && choice.model.billing.unwrap_or(status.billing) == Billing::Subscription
+                    && peers == choices.len()
+                    && *first_rank.get_or_insert(priority) == priority
+                {
+                    peers += 1;
+                }
+                choices.push(choice);
+            }
             Err(reason) => excluded.push(Excluded {
                 provider: choice.provider,
                 reason,
@@ -579,12 +604,21 @@ pub fn plan(
     }
     let keep = 1 + cfg.limits.max_fallbacks;
     let mut cut = choices.split_off(keep.min(choices.len()));
-    // It costs no plan anything, so it is the fallback past the others too, unless the
-    // user wants none at all.
-    if cfg.limits.max_fallbacks > 0
-        && let Some(at) = cut.iter().position(|c| is_local(want, c))
-    {
-        choices.push(cut.remove(at));
+    // A local last resort appended below must still take its server/group slots.
+    let peers = peers.min(choices.len());
+    if cfg.limits.max_fallbacks > 0 {
+        // A soft local preference must not crowd out every eligible plan.
+        // Reserve the last fallback, without increasing the configured limit.
+        if choices.iter().all(|c| is_local(want, c))
+            && let Some(plan) = cut.iter_mut().find(|c| !is_local(want, c))
+        {
+            std::mem::swap(&mut choices[keep - 1], plan);
+        } else if !choices.iter().any(|c| is_local(want, c))
+            && let Some(at) = cut.iter().position(|c| is_local(want, c))
+        {
+            // Preserve the existing no-plan-cost last resort.
+            choices.push(cut.remove(at));
+        }
     }
     let others = cut.into_iter().map(|c| Excluded {
         reason: Failure::new(
@@ -598,6 +632,7 @@ pub fn plan(
         provider: c.provider,
     });
     Ok(Plan {
+        peers,
         choices,
         excluded,
         others: others.chain(aside).collect(),
@@ -643,6 +678,10 @@ fn lane(want: &Want<'_>) -> std::result::Result<String, String> {
     }
 }
 
+fn recent_observation(at: Option<i64>, now: i64) -> bool {
+    at.is_some_and(|t| (0..=28 * 86_400).contains(&now.saturating_sub(t)))
+}
+
 /// Why a model may take this request unnamed, or why it may not.
 fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Result<String, String> {
     let now = crate::now();
@@ -661,9 +700,7 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
         .ok_or("its context window is not known")?;
     context_budget(want, window)?;
     if lane == "matched experience" {
-        let recent = |at: Option<i64>| {
-            at.is_some_and(|t| (0..=28 * 86_400).contains(&(now.saturating_sub(t))))
-        };
+        let recent = |at| recent_observation(at, now);
         let o = model.observed;
         if want.mode == Mode::Write && !recent(o.checked_patch) {
             return Err("no recent patch with a passing check".into());
@@ -928,6 +965,7 @@ pub(crate) fn candidate(
     reasons.extend(billing::caveat(cfg, status, &model).map(Into::into));
     let choice = Choice {
         provider: id.into(),
+        evidence_rank: None,
         model,
         effort,
         reasons,
@@ -946,10 +984,10 @@ pub(crate) fn candidate(
 
 fn fits_task(want: &Want<'_>, model: &ModelInfo, cost: Billing) -> Result<()> {
     let req = &want.requirements;
-    if req.tools && model.observed.tools.is_none() {
+    if req.tools && !recent_observation(model.observed.tools, crate::now()) {
         return Err(Failure::new(
             FailureKind::PermissionDenied,
-            "no observed tool use on this model",
+            "no observed tool use on this model in 28 days",
         ));
     }
     let sized = req.input_tokens.is_some() || req.output_tokens.is_some();
@@ -1317,7 +1355,11 @@ mod tests {
             ..want(Action::Ask)
         };
         req.requirements.tools = true;
+        req.model = Some("sonnet");
+        statuses[1].models[1].observed.tools = Some(crate::now() - 29 * 86_400);
+        assert!(go(&req, &statuses).is_err());
         statuses[1].models[1].observed.tools = Some(crate::now());
+        assert!(go(&req, &statuses).is_ok());
         req.model = Some("claude-sonnet-123");
         assert!(go(&req, &statuses).is_err(), "unobserved full ID");
         req.model = None;
@@ -1983,9 +2025,42 @@ mod tests {
             routes.choices[0].identity(two.last().unwrap()),
             routes.choices[1].identity(two.last().unwrap())
         );
+        let models = &mut two.last_mut().unwrap().models;
+        let mut third = models[1].clone();
+        third.id = "another/model".into();
+        models.push(third);
+        let mut soft = fast(Action::Ask);
+        soft.requirements.preference = Some(Preference::PreferLocal);
+        let plan_with_plans = go(&soft, &two).unwrap();
+        assert_eq!(ids(&plan_with_plans), ["pi", "pi", "codex"]);
+        let attempts = [FailureKind::LimitReached, FailureKind::TransportError]
+            .into_iter()
+            .enumerate()
+            .map(|(i, kind)| Attempt {
+                provider: "pi".into(),
+                model: Some(plan_with_plans.choices[i].model.id.clone()),
+                error: Failure::new(kind, "busy or down"),
+            })
+            .collect::<Vec<_>>();
+        let rows = plan_with_plans.candidates(2, &attempts);
+        assert_eq!(rows[0].kind, Some(FailureKind::LimitReached));
+        assert_eq!(rows[1].kind, Some(FailureKind::TransportError));
+        assert_eq!(ids(&go(&strict, &two).unwrap()), ["pi", "pi", "pi"]);
         // Other light work: the fallback, past `max_fallbacks` too.
         let p = go(&light(want(Action::Ask)), &s).unwrap();
         assert_eq!(ids(&p), ["codex", "claude", "agy", "pi"]);
+        let mut limited = Config::default();
+        limited.limits.max_fallbacks = 1;
+        let short = plan(
+            &light(want(Action::Ask)),
+            &s,
+            &limited,
+            &Project::default(),
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(ids(&short), ["codex", "claude", "pi"]);
+        assert_eq!(short.peers, 2, "the local last resort uses server slots");
         let small = light(Want {
             diff_bytes: Some(19_000),
             ..want(Action::Review)

@@ -2287,6 +2287,45 @@ fn sessions_share_their_places_and_a_dead_one_gives_them_back() {
     rig.json(&["agents"]);
 }
 
+#[test]
+fn unnamed_parallel_workers_spread_across_free_plans_without_overriding_a_pin() {
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_provider_workers = 5\n");
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let preview = a
+        .call(
+            "route.resolve",
+            json!({"action":"delegate", "cwd":rig.repo, "task":"parallel", "details":true}),
+        )
+        .unwrap();
+    assert_eq!(preview["parallel_peers"], json!(["codex", "claude", "agy"]));
+    assert!(rig.model_calls().is_empty());
+    let first = a.run("FAKE=gate one", json!({}));
+    eventually("first in flight", || rig.model_calls().len() == 1);
+    let second = b.run("FAKE=gate two", json!({}));
+    eventually("second in flight", || rig.model_calls().len() == 2);
+    let third = a.run("FAKE=gate three", json!({}));
+    eventually("third in flight", || rig.model_calls().len() == 3);
+    let named = b.run("FAKE=gate explicit", json!({"provider":"codex"}));
+    eventually("named in flight", || rig.model_calls().len() == 4);
+    rig.put("open", "");
+    for (run, expected) in [
+        (a.wait(&first), "codex"),
+        (b.wait(&second), "claude"),
+        (a.wait(&third), "agy"),
+        (b.wait(&named), "codex"),
+    ] {
+        assert_eq!(run["provider"], expected, "{}", run["route"]);
+        assert_eq!(run["status"], "succeeded");
+        assert_eq!(run["attempts"], json!([]));
+        if expected != "codex" {
+            assert!(run["route"].to_string().contains("parallel"));
+        }
+    }
+    assert_eq!(a.finish("alone again", json!({}))["provider"], "codex");
+}
+
 /// cargo test -p oms-cli --test it -- --ignored cross_process_dispatch_stress
 #[test]
 #[ignore = "100 fake workers across two live cores"]
@@ -2580,6 +2619,64 @@ fn independent_answers_are_compared_by_place_and_labelled_by_model() {
             .to_string()
             .contains("Fewer than two answers")
     );
+}
+
+#[test]
+fn independent_without_accounts_asks_two_routed_clis_or_starts_nothing() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let ask = json!({"action": "ask", "task": "is it right?", "cwd": rig.repo});
+    let routed = c.call("route.resolve", ask.clone()).unwrap();
+    let choices = routed["choices"].as_array().unwrap();
+    for params in [
+        json!({"request": ask}),
+        json!({"request": ask, "accounts": []}),
+    ] {
+        let done = group(&mut c, "agent.independent", params).unwrap();
+        let runs = done["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{done}");
+        assert_ne!(runs[0]["provider"], runs[1]["provider"], "{done}");
+        // The first is the route's own, and both run what the route chose.
+        assert_eq!(runs[0]["provider"], choices[0]["provider"], "{done}");
+        for run in runs {
+            let choice = choices.iter().find(|c| c["provider"] == run["provider"]);
+            let choice = choice.expect("a choice of the route");
+            assert_eq!(run["model"], choice["model"]["id"], "{done}");
+            assert_eq!(run["effort"], choice["effort"], "{done}");
+        }
+        let notes = done["group"]["notes"].to_string();
+        assert!(notes.contains("OMS picked"), "{notes}");
+    }
+    assert_eq!(rig.model_calls().len(), 4);
+    let mut named = ask.clone();
+    named["provider"] = json!("codex");
+    for accounts in [json!([]), json!(["claude", "agy"])] {
+        let refused = c.call(
+            "agent.independent",
+            json!({"request": named, "accounts": accounts}),
+        );
+        let message = refused.unwrap_err()["message"].to_string();
+        assert!(message.contains("leave `provider` out"), "{message}");
+    }
+    let mut private = ask.clone();
+    private["requirements"] = json!({"preference":"local-only"});
+    assert!(
+        c.call("agent.independent", json!({"request":private}))
+            .is_err()
+    );
+    assert_eq!(rig.model_calls().len(), 4);
+    // Only one CLI is left: no single answer stands in, and no model is called.
+    for name in ["claude", "agy", "kiro-cli", "pi"] {
+        rig.uninstall(name);
+    }
+    let mut next = rig.serve();
+    let refused = next.call("agent.independent", json!({"request": ask}));
+    let message = refused.unwrap_err()["message"].to_string();
+    assert!(message.contains("two different CLIs"), "{message}");
+    assert!(message.contains("nothing was started"), "{message}");
+    assert_eq!(rig.model_calls().len(), 4);
+    let listed = next.call("agent.list", json!({"cwd": rig.repo})).unwrap();
+    assert_eq!(listed["runs"].as_array().unwrap().len(), 4, "{listed}");
 }
 
 #[test]

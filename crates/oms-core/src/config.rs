@@ -423,9 +423,10 @@ pub struct LocalSettings {
 
 impl LocalSettings {
     /// The group of a server, named as `provider::pi::server` names it.
-    pub fn group(&self, server: &str) -> Option<&[String]> {
-        let has = |g: &&Vec<String>| g.iter().any(|m| m == server);
-        self.groups.iter().find(has).map(Vec::as_slice)
+    pub(crate) fn group_slot(&self, server: &str) -> Option<String> {
+        let group = self.groups.iter().find(|g| g.iter().any(|m| m == server))?;
+        let members: Vec<_> = group.iter().map(String::as_str).collect();
+        Some(crate::cache::name("group", &members))
     }
 
     /// Put each member as `provider::pi::server` names it, so aliases are one.

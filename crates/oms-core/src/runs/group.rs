@@ -6,7 +6,9 @@
 use super::{Manager, Member, Notice, lock};
 use crate::{
     history::{self, Integration},
-    provider, served,
+    provider::{self, Billing},
+    routing::Choice,
+    served,
     types::*,
     workspace::{self, Base},
 };
@@ -499,9 +501,56 @@ impl Manager {
         Ok(())
     }
 
+    /// The first choice of the normal route and the next one of another CLI, only
+    /// from plans and the user's own computers. Each keeps the model and effort
+    /// the route chose, so a later reading cannot pick others.
+    async fn two_routes(&self, req: &RunRequest) -> Result<[(Choice, String); 2]> {
+        let (req, size) = self.preview(req).await?;
+        let (plan, statuses) = self.route_sized(&req, size).await?;
+        let mut picked = Vec::new();
+        let mut kinds = Vec::new();
+        let mut skipped = Vec::new();
+        for choice in plan.choices {
+            let kind = self.cfg.login(&choice.provider)?.kind;
+            let status = statuses
+                .iter()
+                .find(|s| s.id == choice.provider)
+                .ok_or_else(|| {
+                    Failure::invalid("missing account reading for independent answer")
+                })?;
+            let billing = choice.model.billing.unwrap_or(status.billing);
+            if !matches!(billing, Billing::Subscription | Billing::Local) {
+                skipped.push(format!(
+                    "{} (not a confirmed plan or local model)",
+                    choice.provider
+                ));
+            } else if picked.len() < 2 && !kinds.contains(&kind) {
+                kinds.push(kind);
+                let identity = choice.identity(status);
+                picked.push((choice, identity));
+            }
+        }
+        <[_; 2]>::try_from(picked).map_err(|found| {
+            let found: Vec<_> = found.into_iter().map(|(c, _)| c.provider).collect();
+            let others = plan.excluded.iter().chain(&plan.others);
+            skipped.extend(others.map(|e| format!("{} ({})", e.provider, e.reason.message)));
+            let found = if found.is_empty() {
+                "none".into()
+            } else {
+                listed(&found)
+            };
+            Failure::invalid(format!(
+                "two answers need eligible providers of two different CLIs, found {found}; \
+                 nothing was started. {}",
+                skipped.join("; ")
+            ))
+        })
+    }
+
     /// Asks each of `accounts` the same question, each alone, and compares the
     /// answers once all have ended. An account that cannot run is reported and
-    /// never replaced by another: that would be a call nobody asked for.
+    /// never replaced by another: that would be a call nobody asked for. With no
+    /// accounts, the normal route picks two of different CLIs, or nothing starts.
     pub async fn independent(
         self: &Arc<Self>,
         mut req: RunRequest,
@@ -512,7 +561,12 @@ impl Manager {
                 "independent answers are read-only asks or reviews",
             ));
         }
-        if accounts.len() < 2 || accounts.len() > MAX_ANSWERS {
+        if req.provider.is_some() {
+            return Err(Failure::invalid(
+                "leave `provider` out of independent requests; use `accounts` to name each login",
+            ));
+        }
+        if accounts.len() == 1 || accounts.len() > MAX_ANSWERS {
             return Err(Failure::invalid(format!(
                 "name 2 to {MAX_ANSWERS} accounts; one is a plain ask"
             )));
@@ -523,6 +577,14 @@ impl Manager {
             ));
         }
         self.admit_group(&mut req)?;
+        let picked = match accounts.is_empty() {
+            true => Some(self.two_routes(&req).await?),
+            false => None,
+        };
+        let accounts = match &picked {
+            Some(two) => two.iter().map(|(c, _)| c.provider.clone()).collect(),
+            None => accounts,
+        };
         for id in &accounts {
             self.cfg.login(id)?;
         }
@@ -545,11 +607,27 @@ impl Manager {
             &req,
             accounts.iter().enumerate().map(part).collect(),
         )?;
+        for (c, _) in picked.iter().flatten() {
+            group.notes.push(format!(
+                "OMS picked {} with {} effort={}",
+                c.provider,
+                c.model.id,
+                c.effort.as_deref().unwrap_or("default")
+            ));
+        }
         let driver = self.group_driver(&group.id)?;
         self.save_group(&group)?;
         for (at, account) in accounts.iter().enumerate() {
             let mut one = req.clone();
             one.provider = Some(account.clone());
+            if let Some(two) = &picked {
+                let (choice, identity) = &two[at];
+                one.model = Some(choice.model.id.clone());
+                one.effort = choice.effort.clone();
+                one.requirements.route_id = Some(identity.clone());
+                // The route already applied the session's account switch.
+                one.accounts.clear();
+            }
             let member = Member {
                 group: group.id.clone(),
                 salt: at.to_string(),
