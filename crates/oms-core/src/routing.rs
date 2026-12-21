@@ -1669,6 +1669,28 @@ mod tests {
     }
 
     #[test]
+    fn peers_stop_before_quota_and_author_vendor_penalties() {
+        let base = want(Action::Delegate);
+        assert_eq!(go(&base, &all()).unwrap().peers, 3);
+        let mut low = all();
+        low[0] = used(low[0].clone(), 75.0);
+        let by_openai = Want {
+            author: Some(Author {
+                login: "other",
+                model: None,
+                served: None,
+                vendor: Some("openai"),
+            }),
+            ..base.clone()
+        };
+        for p in [go(&base, &low), go(&by_openai, &all())] {
+            let p = p.unwrap();
+            assert_eq!(ids(&p), ["claude", "agy", "codex"]);
+            assert_eq!(p.peers, 2);
+        }
+    }
+
+    #[test]
     fn low_quota_and_recent_failures_lower_the_rank() {
         let mut s = all();
         s[0] = used(s[0].clone(), 95.0);

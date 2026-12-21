@@ -764,6 +764,29 @@ run("route preview is read-only and a worker must match the requested route", as
 	assert.equal(r.calls().length, 1);
 });
 
+run("concurrent unnamed background asks spread across distinct plans", async (r) => {
+	const ask = (task: string) => r.tool("oms_agents", { action: "ask", task: `${task} FAKE=gate`, background: true });
+	const [one, two] = await Promise.all([ask("first"), ask("second")]);
+	const [first, second] = [one.details.run.id as string, two.details.run.id as string];
+	await until("both workers", () => r.calls().length === 2);
+	const called = new Set(r.calls().map((line) => line.split(" ")[0]));
+	assert.equal(called.size, 2, r.calls().join("\n"));
+
+	writeFileSync(join(r.home, "open"), "");
+	const told = () => r.messages.flatMap((m) => m.message.details.runs as Run[]);
+	await until("both results", () => told().length === 2);
+	const done = told();
+	assert.deepEqual(new Set(done.map((t) => t.id)), new Set([first, second]));
+	const providers = new Set(done.map((t) => t.provider));
+	assert.equal(providers.size, 2);
+	assert.ok([...providers].every(Boolean));
+	assert.deepEqual(done.map((t) => t.status), ["succeeded", "succeeded"]);
+	for (const finished of done) assert.match(finished.summary, /let through/);
+	for (const id of [first, second]) {
+		assert.match(body(await r.tool("oms_agents", { action: "result", id })), /succeeded[^]*let through/);
+	}
+});
+
 run("the status names what waits, other sessions and what fills the context", async (r) => {
 	await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true });
 	await r.tool("oms_agents", { action: "ask", task: "FAKE=gate", background: true });

@@ -1888,6 +1888,34 @@ fn a_yes_to_every_run_that_ends_starts_nothing_that_still_waits() {
 }
 
 #[test]
+fn unnamed_parallel_workers_stay_on_the_first_plan_without_fallbacks() {
+    let rig = Rig::new();
+    rig.config(
+        "order = [\"codex\", \"claude\"]\n[limits]\nmax_fallbacks = 0\nmax_provider_workers = 1\n",
+    );
+    let mut c = rig.serve();
+    let first = c.run("FAKE=gate", json!({"provider": "codex"}));
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    let second = c.run("second", json!({}));
+    let third = c.run("third", json!({}));
+    for id in [&second, &third] {
+        c.until(|n| {
+            n["params"]["id"] == json!(id) && n.to_string().contains("all places for codex")
+        });
+    }
+    assert_eq!(rig.model_calls().len(), 1);
+    rig.put("open", "");
+    for id in [&first, &second, &third] {
+        let run = c.wait(id);
+        assert_eq!(run["status"], "succeeded", "{run}");
+        assert_eq!(run["provider"], "codex", "{run}");
+    }
+    let calls = rig.model_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|call| call.starts_with("codex exec")));
+}
+
+#[test]
 fn a_login_that_becomes_paid_while_a_run_waits_is_not_used() {
     let rig = Rig::new();
     rig.config(

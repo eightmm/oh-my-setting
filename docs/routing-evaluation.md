@@ -1,5 +1,17 @@
 # Routing evaluation
 
+## Live placement check (not an autonomy benchmark)
+
+On `54edf3dd9`, three concurrent unnamed subscription-only delegates all ran
+on Codex. With the slot change in a development build, three unnamed isolated
+writers ran on Claude (routing tests), Codex (billing tests) and AGY (Pi tests).
+Their run intervals overlapped for 33 seconds. All returned patches, with no
+failed attempts. The two non-default routes recorded `parallel` placement.
+The tests passed together on the host. The tasks and modes differed between
+these two checks; they demonstrate placement, not speed, quality or savings.
+The caller explicitly started three jobs. This does not establish that a main
+model presented with the original task would choose to delegate.
+
 ## Starting point and integration decisions
 
 Baseline `020c59a0` (main). The seven open PRs at the start conflicted with
