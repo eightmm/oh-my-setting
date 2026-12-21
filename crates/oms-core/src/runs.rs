@@ -92,7 +92,9 @@ pub enum Notice {
 struct Live {
     run: RunRecord,
     key: String,
-    claim: Option<crate::store::RequestClaim>,
+    // Only the owning Core can tell which live variants are interchangeable.
+    timeout_and_diff: (Option<u64>, Option<String>),
+    claim: Option<Arc<crate::store::RequestClaim>>,
     cancel: watch::Sender<bool>,
     done: watch::Receiver<bool>,
     /// The worker's stdin while it takes instructions. Dropping it ends the

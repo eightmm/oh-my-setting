@@ -120,7 +120,7 @@ impl Manager {
                 )));
             }
         }
-        let mut key = serde_json::json!([
+        let key = serde_json::json!([
             asked.session,
             asked.main_provider,
             asked.profile,
@@ -140,10 +140,8 @@ impl Manager {
             member.as_ref().map(|m| (&m.group, &m.salt))
         ])
         .to_string();
-        // Preserve existing cross-process claims for unaffected requests during upgrades.
-        if asked.timeout_secs.is_some() || review.is_some() {
-            key.push_str(&serde_json::json!([asked.timeout_secs, review]).to_string());
-        }
+        // Changing the diff or timeout must not reset the retry budget.
+        let timeout_and_diff = (asked.timeout_secs, review);
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
             return Err(Failure::new(
                 FailureKind::LimitReached,
@@ -151,9 +149,11 @@ impl Manager {
             ));
         }
         let twin = |live: &HashMap<String, Live>| {
-            let same = live
-                .values()
-                .find(|l| l.key == key && (l.run.status.is_live() || l.claim.is_some()))?;
+            let same = live.values().find(|l| {
+                l.key == key
+                    && l.timeout_and_diff == timeout_and_diff
+                    && (l.run.status.is_live() || l.claim.is_some())
+            })?;
             Some(Started {
                 run: same.run.clone(),
                 duplicate: true,
@@ -209,9 +209,19 @@ impl Manager {
             }
             // Group members have their own durable driver; anonymous CLI
             // requests in unrelated processes do not share a session.
-            let claim = (session.is_some() && member.is_none())
-                .then(|| self.store.claim_request(&key))
-                .transpose()?;
+            // Keep the original cross-version lock until the last variant ends.
+            let claim = if session.is_some() && member.is_none() {
+                match live
+                    .values()
+                    .find(|l| l.key == key)
+                    .and_then(|l| l.claim.clone())
+                {
+                    Some(held) => Some(held),
+                    None => Some(Arc::new(self.store.claim_request(&key)?)),
+                }
+            } else {
+                None
+            };
             let mut run = self.record(&live, &req)?;
             run.group = member.as_ref().map(|m| m.group.clone());
             if let (Some(id), Some(_)) = (&req.continue_run, &after) {
@@ -223,6 +233,7 @@ impl Manager {
                 Live {
                     run: run.clone(),
                     key: key.clone(),
+                    timeout_and_diff,
                     claim,
                     cancel,
                     done,

@@ -133,6 +133,7 @@ impl Manager {
                     run: run.clone(),
                     // Never equal to another: the same command may run again.
                     key: run.id.clone(),
+                    timeout_and_diff: (None, None),
                     claim: None,
                     cancel,
                     done,
