@@ -657,11 +657,41 @@ export interface UsageGroup {
 	adopted: { yes: number; of: number };
 }
 
+/** Core counts for a single scope, not a sum of overlapping categories. */
+export interface RouteEvidence {
+	runs: number;
+	succeeded: number;
+	adopted: { yes: number; of: number };
+	partial: number;
+	scope?: "exact" | "related" | "action_mode";
+	confidence_percent?: number;
+	median_secs: number | null;
+}
+
+/** One account model as a route preview sees it; `rank` is its place in the plan, null when the plan does not place it. */
+export interface RouteRow {
+	provider: string;
+	model: string;
+	billing: string;
+	rank: number | null;
+	route_id?: string;
+	/** Why this route cannot take the request now; absent when it can. */
+	excluded?: string;
+	effort?: string;
+	/** The state the core names for this route; absent when it names none. */
+	state?: string;
+	/** What OMS can do with this account on this model; `unknown` when it has not looked. */
+	read?: Support;
+	write?: Support;
+	/** Outcome records of this exact route; null when it has no samples. */
+	evidence_28d?: RouteEvidence | null;
+}
+
 export interface Methods {
 	/** `models`: each account's models as the core shows them; absent from a core built before it. */
 	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[] }];
 	/** A dry run: who would run, and why, with no model asked. */
-	"route.resolve": [RunRequest & { details?: boolean }, { candidates: Candidate[]; parallel_peers?: string[]; routes?: Array<{ provider: string; model: string; billing: string; rank: number | null; route_id?: string; excluded?: string; effort?: string }>; refusal?: string; total?: number }];
+	"route.resolve": [RunRequest & { details?: boolean }, { candidates: Candidate[]; parallel_peers?: string[]; routes?: RouteRow[]; refusal?: string; total?: number }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string }, { run: Run }];
 	"agent.get": [{ id: string }, { run: Run }];
