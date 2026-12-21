@@ -205,6 +205,7 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
                     id: s.id.clone(),
                     due,
                     request: RunRequest {
+                        requirements: Default::default(),
                         action: *action,
                         task: task.clone(),
                         cwd: s.cwd.clone(),

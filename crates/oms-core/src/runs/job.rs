@@ -93,6 +93,7 @@ impl Manager {
             let mut run = self.record(
                 &live,
                 &RunRequest {
+                    requirements: Default::default(),
                     action: Action::Job,
                     task: job.command.clone(),
                     cwd: cwd.display().to_string(),

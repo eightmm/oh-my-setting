@@ -2288,6 +2288,129 @@ fn sessions_share_their_places_and_a_dead_one_gives_them_back() {
 }
 
 #[test]
+fn unnamed_parallel_workers_spread_across_free_plans_without_overriding_a_pin() {
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_provider_workers = 5\n");
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let preview = a
+        .call(
+            "route.resolve",
+            json!({"action":"delegate", "cwd":rig.repo, "task":"parallel", "details":true}),
+        )
+        .unwrap();
+    assert_eq!(preview["parallel_peers"], json!(["codex", "claude", "agy"]));
+    assert!(rig.model_calls().is_empty());
+    let first = a.run("FAKE=gate one", json!({}));
+    eventually("first in flight", || rig.model_calls().len() == 1);
+    let second = b.run("FAKE=gate two", json!({}));
+    eventually("second in flight", || rig.model_calls().len() == 2);
+    let third = a.run("FAKE=gate three", json!({}));
+    eventually("third in flight", || rig.model_calls().len() == 3);
+    let named = b.run("FAKE=gate explicit", json!({"provider":"codex"}));
+    eventually("named in flight", || rig.model_calls().len() == 4);
+    rig.put("open", "");
+    for (run, expected) in [
+        (a.wait(&first), "codex"),
+        (b.wait(&second), "claude"),
+        (a.wait(&third), "agy"),
+        (b.wait(&named), "codex"),
+    ] {
+        assert_eq!(run["provider"], expected, "{}", run["route"]);
+        assert_eq!(run["status"], "succeeded");
+        assert_eq!(run["attempts"], json!([]));
+        if expected != "codex" {
+            assert!(run["route"].to_string().contains("parallel"));
+        }
+    }
+    assert_eq!(a.finish("alone again", json!({}))["provider"], "codex");
+}
+
+#[test]
+fn a_configured_order_leads_solo_delegates_and_spreads_a_concurrent_peer() {
+    let rig = Rig::new();
+    rig.config("order = [\"claude\", \"codex\", \"agy\"]\n");
+    let mut c = rig.serve();
+    let write = json!({"action":"delegate", "mode":"write"});
+    let solo = c.run("FAKE=gate one", write.clone());
+    eventually("solo in flight", || rig.model_calls().len() == 1);
+    let peer = c.run("FAKE=gate two", write.clone());
+    eventually("peer in flight", || rig.model_calls().len() == 2);
+    rig.put("open", "");
+    for (id, expected) in [(solo, "claude"), (peer, "codex")] {
+        let run = c.wait(&id);
+        assert_eq!(run["provider"], expected, "{}", run["route"]);
+        assert_eq!(run["status"], "succeeded");
+    }
+    assert_eq!(c.finish("alone again", write)["provider"], "claude");
+}
+
+/// cargo test -p oms-cli --test it -- --ignored cross_process_dispatch_stress
+#[test]
+#[ignore = "100 fake workers across two live cores"]
+fn cross_process_dispatch_stress() {
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_global_workers = 2\nmax_provider_workers = 1\n");
+    let mut cores = [rig.serve(), rig.serve()];
+    let mut ids = std::collections::HashSet::new();
+    let mut calls = 0;
+    for round in 0..10 {
+        let start = std::time::Instant::now();
+        let mut jobs = Vec::new();
+        for i in 0..10 {
+            let owner = (round + i) % 2;
+            let provider = ["codex", "claude", "claude", "codex", "agy"][i % 5];
+            let id = cores[owner].run(
+                &format!("FAKE=gate {round}-{i}"),
+                json!({"provider":provider, "timeout_secs":20}),
+            );
+            assert!(ids.insert(id.clone()));
+            jobs.push((owner, id, provider));
+            if i == 1 {
+                eventually("both providers reached the gate", || {
+                    rig.model_calls().len() >= calls + 2
+                });
+            }
+        }
+        // Both same-provider and third-provider requests must wait. A queued
+        // cancellation must not consume a slot or reach a CLI after release.
+        for i in [2, 4] {
+            let (owner, id, _) = &jobs[i];
+            cores[*owner]
+                .until(|n| n.to_string().contains(id) && n.to_string().contains("waiting"));
+        }
+        let (owner, id, _) = &jobs[9];
+        let list = cores[*owner].call("agent.list", json!({})).unwrap();
+        assert!(
+            list["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == *id && r["status"] == "queued")
+        );
+        cores[*owner]
+            .call("agent.cancel", json!({"id":id}))
+            .unwrap();
+        assert_eq!(cores[*owner].wait(id)["status"], "cancelled");
+        assert_eq!(rig.model_calls().len(), calls + 2);
+        rig.put("open", "");
+        for (owner, id, provider) in jobs.into_iter().take(9) {
+            let run = cores[owner].wait(&id);
+            assert_eq!(run["status"], "succeeded", "{run}");
+            assert_eq!(run["provider"], provider);
+            assert_eq!(run["attempts"], json!([]), "no fallback: {run}");
+            assert_eq!(run["id"], id);
+        }
+        calls += 9;
+        assert_eq!(rig.model_calls().len(), calls);
+        fs::remove_file(rig.home.join("open")).unwrap();
+        assert!(start.elapsed().as_secs() < 60, "round {round} stalled");
+    }
+    assert_eq!(ids.len(), 100);
+    assert_eq!(calls, 90);
+}
+
+#[test]
 fn another_process_can_see_and_cancel_a_run() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -2515,6 +2638,64 @@ fn independent_answers_are_compared_by_place_and_labelled_by_model() {
             .to_string()
             .contains("Fewer than two answers")
     );
+}
+
+#[test]
+fn independent_without_accounts_asks_two_routed_clis_or_starts_nothing() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let ask = json!({"action": "ask", "task": "is it right?", "cwd": rig.repo});
+    let routed = c.call("route.resolve", ask.clone()).unwrap();
+    let choices = routed["choices"].as_array().unwrap();
+    for params in [
+        json!({"request": ask}),
+        json!({"request": ask, "accounts": []}),
+    ] {
+        let done = group(&mut c, "agent.independent", params).unwrap();
+        let runs = done["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2, "{done}");
+        assert_ne!(runs[0]["provider"], runs[1]["provider"], "{done}");
+        // The first is the route's own, and both run what the route chose.
+        assert_eq!(runs[0]["provider"], choices[0]["provider"], "{done}");
+        for run in runs {
+            let choice = choices.iter().find(|c| c["provider"] == run["provider"]);
+            let choice = choice.expect("a choice of the route");
+            assert_eq!(run["model"], choice["model"]["id"], "{done}");
+            assert_eq!(run["effort"], choice["effort"], "{done}");
+        }
+        let notes = done["group"]["notes"].to_string();
+        assert!(notes.contains("OMS picked"), "{notes}");
+    }
+    assert_eq!(rig.model_calls().len(), 4);
+    let mut named = ask.clone();
+    named["provider"] = json!("codex");
+    for accounts in [json!([]), json!(["claude", "agy"])] {
+        let refused = c.call(
+            "agent.independent",
+            json!({"request": named, "accounts": accounts}),
+        );
+        let message = refused.unwrap_err()["message"].to_string();
+        assert!(message.contains("leave `provider` out"), "{message}");
+    }
+    let mut private = ask.clone();
+    private["requirements"] = json!({"preference":"local-only"});
+    assert!(
+        c.call("agent.independent", json!({"request":private}))
+            .is_err()
+    );
+    assert_eq!(rig.model_calls().len(), 4);
+    // Only one CLI is left: no single answer stands in, and no model is called.
+    for name in ["claude", "agy", "kiro-cli", "pi"] {
+        rig.uninstall(name);
+    }
+    let mut next = rig.serve();
+    let refused = next.call("agent.independent", json!({"request": ask}));
+    let message = refused.unwrap_err()["message"].to_string();
+    assert!(message.contains("two different CLIs"), "{message}");
+    assert!(message.contains("nothing was started"), "{message}");
+    assert_eq!(rig.model_calls().len(), 4);
+    let listed = next.call("agent.list", json!({"cwd": rig.repo})).unwrap();
+    assert_eq!(listed["runs"].as_array().unwrap().len(), 4, "{listed}");
 }
 
 #[test]

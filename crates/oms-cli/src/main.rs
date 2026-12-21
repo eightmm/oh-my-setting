@@ -303,6 +303,25 @@ struct Run {
     /// Only show which provider, model and effort would be used.
     #[arg(long)]
     dry_run: bool,
+    /// Inspect individual model routes without starting any worker.
+    #[arg(long, requires = "dry_run")]
+    candidates: bool,
+    /// balanced, prefer-local, local-only, subscription-only, quality-first or latency-first.
+    #[arg(long)]
+    preference: Option<String>,
+    /// Short non-sensitive category for matching observed outcomes.
+    #[arg(long)]
+    task_kind: Option<String>,
+    /// Require previous observed tool use on this model.
+    #[arg(long)]
+    tools: bool,
+    #[arg(long)]
+    input_tokens: Option<u64>,
+    #[arg(long)]
+    output_tokens: Option<u64>,
+    /// Require the previewed account, model, effort and configuration.
+    #[arg(long, requires = "model")]
+    route_id: Option<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -873,6 +892,20 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         args.task
     };
     let mut req = RunRequest {
+        requirements: oms_core::types::Requirements {
+            preference: args
+                .preference
+                .map(|p| {
+                    serde_json::from_value(serde_json::Value::String(p))
+                        .map_err(|e| Failure::invalid(e.to_string()))
+                })
+                .transpose()?,
+            task_kind: args.task_kind,
+            tools: args.tools,
+            input_tokens: args.input_tokens,
+            output_tokens: args.output_tokens,
+            route_id: args.route_id,
+        },
         action: match args.action {
             What::Ask => Action::Ask,
             What::Delegate => Action::Delegate,
@@ -901,6 +934,10 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         of: None,
         session: Some("cli".into()),
     };
+    if args.candidates {
+        say!("{:#}", manager.routes(&req).await?);
+        return Ok(ExitCode::SUCCESS);
+    }
     if args.dry_run {
         let plan = match manager.route(&req).await {
             Ok((plan, _)) => plan,

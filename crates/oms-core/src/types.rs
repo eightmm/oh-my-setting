@@ -208,9 +208,88 @@ impl RunStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Preference {
+    #[default]
+    Balanced,
+    #[serde(alias = "conserve-subscription")]
+    PreferLocal,
+    LocalOnly,
+    SubscriptionOnly,
+    QualityFirst,
+    LatencyFirst,
+}
+
+/// Optional constraints travel with the request, including retries and group parts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Requirements {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preference: Option<Preference>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route_id: Option<String>,
+    pub tools: bool,
+}
+
+impl Requirements {
+    pub(crate) fn inherit_locality(&mut self, run: &RunRecord) -> Result<()> {
+        if run.local_only {
+            if self.preference.is_some_and(|p| p != Preference::LocalOnly) {
+                return Err(Failure::invalid("the original run requires local-only"));
+            }
+            self.preference = Some(Preference::LocalOnly);
+        }
+        Ok(())
+    }
+
+    fn empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub(crate) fn validate(&self, named: bool, default: Preference) -> Result<()> {
+        if self
+            .task_kind
+            .as_deref()
+            .is_some_and(|s| !crate::usage::category(s))
+        {
+            return Err(Failure::invalid(
+                "task_kind: start with a letter, use up to 32 ASCII letters, digits, _ or -; no task text",
+            ));
+        }
+        if self
+            .route_id
+            .as_deref()
+            .is_some_and(|s| !named || s.is_empty() || s.len() > 128)
+        {
+            return Err(Failure::invalid(
+                "route_id needs the exact provider and model from the preview",
+            ));
+        }
+        if matches!(
+            default,
+            Preference::LocalOnly | Preference::SubscriptionOnly
+        ) && self.preference.is_some_and(|p| p != default)
+        {
+            return Err(Failure::invalid(
+                "request conflicts with routing.preference in the config",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
+    #[serde(default, skip_serializing_if = "Requirements::empty")]
+    pub requirements: Requirements,
     pub action: Action,
     pub task: String,
     pub cwd: String,
@@ -434,6 +513,11 @@ pub struct Verified {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_kind: Option<String>,
+    /// Follow-ups and checks may carry the original task and result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
     pub action: Action,
     pub mode: Mode,
     pub task: String,
@@ -548,6 +632,8 @@ impl RunRecord {
             provider: None,
             model: None,
             endpoint: None,
+            task_kind: None,
+            local_only: false,
             local_config: None,
             served_model: None,
             served_mismatch: false,

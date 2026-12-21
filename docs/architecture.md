@@ -272,8 +272,15 @@ released and reports an unknown result if it still says running in a live core.
 Inspect the individual runs before repeating anything. Older groups without a
 driver lock keep their process-based checks.
 
-**Independent answers** (`independent` with 2 to 5 `accounts`, `review` for a review)
-ask each named account the same question alone. Each is a named-provider run: an
+**Independent answers** (`independent`, `review` for a review) ask the same
+question separately. Omit `accounts` (or send `[]`) for two automatic choices:
+the first eligible plan or local route and the next one on a different CLI in
+the normal route. With fewer than two, the request is refused before starting
+any worker. Each choice keeps its account, model, effort and route ID through
+admission. Different CLIs need not mean different models. Only an explicit
+independent request starts this pair; ordinary worker calls never fan out.
+
+Alternatively, supply 2 to 5 `accounts`. Each is a named-provider run: an
 account that cannot run (logged out, at its limit, or paid) is reported
 as such and never replaced by another, and no model is chosen for all of them (agy's
 excluded models stay excluded, as for any named provider without a model). The same
@@ -1333,7 +1340,7 @@ type `/reload` once they have finished.
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
 | `agent.verdict` | `id`, `verdict` | `run` |
-| `agent.independent` | `request` (as `agent.run`, without `model`), `accounts` | `group`, its `runs`, `comparison` once it has ended; returns at once |
+| `agent.independent` | `request` (as `agent.run`, without `model`), optional `accounts` (default: two automatically chosen CLIs) | `group`, its `runs`, `comparison` once it has ended; returns at once |
 | `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after` | as `agent.independent` |
 | `agent.group` | `id`, `wait`, `cancel` | as `agent.independent` |
 | `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, optional `goal_check` (`id`, `turn`) for an automatic check, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |

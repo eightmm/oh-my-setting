@@ -80,8 +80,48 @@ pub enum Auth {
     Unknown,
 }
 
+/// Observations from successful runs, never inferred from a catalog listing.
+/// Rebuilt from run records for this exact route; not part of cached catalogs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub(crate) struct Observed {
+    pub ran: i64,
+    pub tools: Option<i64>,
+    pub wrote: Option<i64>,
+    pub checked_patch: Option<i64>,
+    pub reviewed: Option<i64>,
+    pub verified: Option<i64>,
+}
+
+impl Observed {
+    pub(crate) fn record(&mut self, run: &crate::types::RunRecord, end: i64) {
+        use crate::types::Action;
+        self.ran = self.ran.max(end);
+        let write = run.patch.is_some();
+        let checked = write && run.verified.as_ref().is_some_and(|v| v.passed);
+        for (at, seen) in [
+            (&mut self.tools, run.tools > 0),
+            (&mut self.wrote, write),
+            (&mut self.checked_patch, checked),
+            (
+                &mut self.reviewed,
+                run.action == Action::Review && run.tools > 0,
+            ),
+            (
+                &mut self.verified,
+                run.action == Action::Verify && run.tools > 0,
+            ),
+        ] {
+            if seen {
+                *at = Some(end.max(at.unwrap_or_default()));
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
+    #[serde(skip)]
+    pub(crate) observed: Observed,
     pub id: String,
     /// Empty when the provider does not say.
     pub efforts: Vec<String>,
@@ -121,6 +161,13 @@ pub struct Health {
 }
 
 impl ModelInfo {
+    /// Ownership is not locality: `own_hosts` may be across a network.
+    pub(crate) fn on_this_host(&self) -> bool {
+        self.billing == Some(Billing::Local)
+            && self.execution_location == Some(Location::Local)
+            && self.endpoint.is_some()
+    }
+
     /// Only observable configuration. This cannot detect a server silently
     /// replacing the weights behind an otherwise identical catalog entry.
     pub(crate) fn local_config(&self, version: Option<&str>) -> Option<String> {
@@ -145,6 +192,7 @@ impl ModelInfo {
     pub fn named(id: impl Into<String>) -> Self {
         let id = id.into();
         Self {
+            observed: Observed::default(),
             vendor: vendor(&id).map(Into::into),
             id,
             efforts: Vec::new(),

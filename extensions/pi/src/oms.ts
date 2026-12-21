@@ -11,7 +11,7 @@ import * as format from "./format.ts";
 import { Hub, TABS, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
 import { command, jobs, type Told, within } from "./jobs.ts";
-import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
+import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, ROUTE_PREFERENCES, type RouteRequirements, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
 import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
@@ -22,6 +22,13 @@ import { bridge, later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
+
+// The Core validates the complete object, including unknown keys. Keep the
+// field list visible without repeating a nested schema on every model turn.
+const requirementsSchema = Type.Optional(Type.Unsafe<RouteRequirements>({
+	type: "object",
+	description: `preference (${ROUTE_PREFERENCES.join("|")}), task_kind, tools, input_tokens, output_tokens, route_id`,
+}));
 
 /** Runs that end within this time share a message, and so a model call. */
 const TOGETHER_MS = 400;
@@ -352,11 +359,11 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** Hands a follow-up to its run if that still works and takes instructions; it starts as a run of its own otherwise. */
 	async function tell(
-		{ continue_run: id, task, provider, model, effort, profile, base, session }: Partial<RunRequest>,
+		{ continue_run: id, task, provider, model, effort, profile, requirements, base, session }: Partial<RunRequest>,
 		key: string,
 	): Promise<string | undefined> {
 		// A core of an older protocol does not know these fields; the run starts as a follow-up, or is refused.
-		if (stale || !id || !task || !live.has(id) || provider || model || effort || profile || base) return undefined;
+		if (stale || !id || !task || !live.has(id) || provider || model || effort || profile || requirements !== undefined || base) return undefined;
 		const { run, delivery } = await core.call("agent.steer", { id, text: task, key, session });
 		return {
 			queued: `Queued for ${run.id}, which has not started: its prompt will carry it.`,
@@ -497,26 +504,28 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Other coding agents (codex, claude, agy, kiro, pi), in parallel. ask: an opinion. delegate: a subtask. " +
-			"review: uncommitted changes, or since base. verify: test a claim. result: report, transcript, verdict. " +
-			"cancel: a run or background command. Workers see only the task and directory; reports are claims to check. " +
-			"Not for small tasks. background: the result comes as a message; never poll. write returns a patch for oms_changes.",
+			"Coding workers for substantial tasks. Give paths and constraints; check claims. review: changes since base or uncommitted. " +
+			"write: isolated patch for oms_changes. background: notified, never poll. cancel also stops jobs.",
+		promptGuidelines: [
+			"Skip trivial delegation. For parallel oms_agents work, omit provider to spread across eligible peers unless pinned. oms_team independent can pick two CLIs automatically.",
+		],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
-			task: Type.Optional(Type.String({ description: "Goal, paths, constraints, what to report" })),
-			id: Type.Optional(Type.String({ description: "result, cancel, verify: the run; ask, delegate, review: follow up" })),
+			task: Type.Optional(Type.String()),
+			id: Type.Optional(Type.String({ description: "Run or follow-up target" })),
 			provider: Type.Optional(
-				Type.String({ description: "Omit to let OMS choose, or an account from oms_status; paid only if the user asked" }),
+				Type.String({ description: "Account or omit for auto. Paid only on request" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
-			write: Type.Optional(Type.Boolean({ description: "Edit an isolated copy" })),
+			requirements: requirementsSchema,
+			write: Type.Optional(Type.Boolean()),
 			verify: Type.Optional(Type.String({ description: "write: test command" })),
-			background: Type.Optional(Type.Boolean({ description: "Return now" })),
+			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
-			transcript: Type.Optional(Type.Boolean({ description: "result: output so far, or from offset" })),
+			transcript: Type.Optional(Type.Boolean()),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
 			check_workspace: Type.Optional(Type.Boolean({ description: "result: compare Git with what a job recorded" })),
@@ -524,7 +533,7 @@ export default function oms(pi: ExtensionAPI): void {
 		executionMode: "parallel",
 		async execute(call, params, signal, onUpdate, ctx) {
 			// Field by field: Pi lets arguments pass that the schema does not offer.
-			const { action, task, id, provider, model, effort, profile, base: since } = params;
+			const { action, task, id, provider, model, effort, profile, requirements, base: since } = params;
 			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
 			if (action === "result" || action === "cancel") {
@@ -533,7 +542,7 @@ export default function oms(pi: ExtensionAPI): void {
 				return result(id, params);
 			}
 			if (!task) throw new Error(`${action} needs task: the goal, paths, constraints and what to report.`);
-			const request = {
+			const request: RunRequest = {
 				...base(ctx),
 				action,
 				task,
@@ -541,6 +550,7 @@ export default function oms(pi: ExtensionAPI): void {
 				model,
 				effort,
 				profile,
+				...(requirements !== undefined ? { requirements } : {}),
 				...(action === "verify" ? { of: id } : { continue_run: id }),
 				base: since,
 				...(write ? { mode: "write" as const, ...(verify ? { verify } : {}) } : {}),
@@ -600,7 +610,7 @@ export default function oms(pi: ExtensionAPI): void {
 		label: "OMS team",
 		description:
 			"Several agents at once, for the occasional hard case; one oms_agents run is the default. " +
-			"independent: the same question to 2-5 accounts from oms_status, each alone (review: their review of the diff). " +
+			"independent: the same question to each alone; omit accounts to auto-select two distinct providers, or name 2-5 (review: their review of the diff). " +
 			"The result labels each answer by account and model, says which answers share a model, and lists where their findings differ by place; it never votes. " +
 			"batch: a large change split into parts that write in parallel, each in its own copy; how many run at once follows free places and limits. " +
 			"A part that fails for a reason outside its task runs once more. Patches that fit together become one patch for oms_changes, naming any part left out; conflicts are named and nothing is applied. " +
@@ -608,7 +618,7 @@ export default function oms(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			action: choice(teamActions),
 			task: Type.Optional(Type.String({ description: "independent: the question. batch: the whole change, which every part sees" })),
-			accounts: Type.Optional(Type.Array(Type.String(), { description: "independent: 2-5 accounts" })),
+			accounts: Type.Optional(Type.Array(Type.String(), { description: "independent: omit to auto-select two distinct providers, or name 2-5 accounts" })),
 			review: Type.Optional(Type.Boolean({ description: "independent: review the uncommitted diff, or changes since base" })),
 			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B" })),
 			parts: Type.Optional(
@@ -625,6 +635,7 @@ export default function oms(pi: ExtensionAPI): void {
 			verify: Type.Optional(Type.String({ description: "batch: sandboxed check on each part and again on the combined patch" })),
 			profile: Type.Optional(choice(PROFILES)),
 			effort: Type.Optional(Type.String()),
+			requirements: requirementsSchema,
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
 			id: Type.Optional(Type.String({ description: "result, cancel: the group" })),
@@ -641,7 +652,7 @@ export default function oms(pi: ExtensionAPI): void {
 	/** Several runs from one call: independent answers, or the parts of a batch. */
 	async function together(
 		ctx: ExtensionContext,
-		{ action, task, accounts: named, review, parts, provider, verify, profile, effort, base: since, timeout_minutes, background: detached }: { action: "independent" | "batch"; verify?: string; task?: string; accounts?: string[]; review?: boolean; parts?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; profile?: RunRequest["profile"]; effort?: string; base?: string; timeout_minutes?: number; background?: boolean },
+		{ action, task, accounts: named, review, parts, provider, verify, profile, effort, requirements, base: since, timeout_minutes, background: detached }: { action: "independent" | "batch"; verify?: string; task?: string; accounts?: string[]; review?: boolean; parts?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; profile?: RunRequest["profile"]; effort?: string; requirements?: RouteRequirements; base?: string; timeout_minutes?: number; background?: boolean },
 		signal?: AbortSignal,
 	) {
 		fresh();
@@ -650,6 +661,7 @@ export default function oms(pi: ExtensionAPI): void {
 			task: task ?? "",
 			effort,
 			profile,
+			...(requirements !== undefined ? { requirements } : {}),
 			...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 		};
 		if (action === "independent" && !task && !review) throw new Error("independent needs task: the question each account answers.");

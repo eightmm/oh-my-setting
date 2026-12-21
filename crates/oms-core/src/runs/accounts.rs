@@ -5,7 +5,9 @@ use crate::config::{Login, Project};
 use crate::provider::{Auth, Billing, Capability, Kind, ModelInfo, Status};
 use crate::quota::Overage;
 use crate::routing::{Plan, Want};
-use crate::types::{Action, Failure, FailureKind, Mode, Result, RunRecord, RunRequest, RunStatus};
+use crate::types::{
+    Action, Failure, FailureKind, Mode, Preference, Result, RunRecord, RunRequest, RunStatus,
+};
 use crate::{billing, cache, routing, scrub, workspace};
 use std::collections::HashMap;
 use std::path::Path;
@@ -53,6 +55,22 @@ const PARKS: u32 = 3;
 /// The login whose models on the user's computers OMS may pick unnamed.
 const LOCAL_LOGIN: &str = "pi";
 
+/// Filter before any network health probe. A second endpoint with the same
+/// Pi selector cannot safely be disambiguated by removing it from the list.
+fn restrict_to_host(statuses: &mut [Status]) -> Result<()> {
+    for s in statuses {
+        let mut ids = std::collections::HashMap::new();
+        for m in &s.models {
+            *ids.entry(&m.id).or_insert(0usize) += 1;
+        }
+        if s.models.iter().any(|m| m.on_this_host() && ids[&m.id] > 1) {
+            return Err(Failure::invalid("local-only: ambiguous Pi model ID"));
+        }
+        s.models.retain(ModelInfo::on_this_host);
+    }
+    Ok(())
+}
+
 impl Manager {
     /// Every login by its id, the CLIs' own ones first.
     pub fn ids(&self) -> Vec<&str> {
@@ -88,35 +106,52 @@ impl Manager {
         Some(status)
     }
 
+    pub(crate) fn refresh_observations(&self) {
+        *lock(&self.verified) = None;
+    }
+
     /// Notes on each model when a run of this login on it last succeeded. No CLI is asked.
     fn verify(&self, status: &mut Status) {
         let mut seen = lock(&self.verified);
+        if seen
+            .as_ref()
+            .is_some_and(|s| s.loaded.elapsed().as_secs() >= 60)
+        {
+            *seen = None;
+        }
         let seen = seen.get_or_insert_with(|| {
             let mut at = HashMap::new();
             for run in self.store.list().unwrap_or_default() {
                 if let (RunStatus::Succeeded, false, Some(login), Some(model), Some(end)) = (
                     run.status,
                     run.served_mismatch,
-                    run.provider,
-                    run.model,
+                    run.provider.as_ref(),
+                    run.model.as_ref(),
                     run.finished_at,
                 ) {
                     if run.endpoint.is_some() && run.local_config.is_none() {
                         continue; // Old successes prove nothing about today's local catalog.
                     }
-                    let last: &mut i64 = at.entry((login, model, run.local_config)).or_default();
-                    *last = end.max(*last);
+                    let key = (login.clone(), model.clone(), run.local_config.clone());
+                    at.entry(key)
+                        .or_insert_with(crate::provider::Observed::default)
+                        .record(&run, end);
                 }
             }
-            at
+            super::Observations {
+                loaded: std::time::Instant::now(),
+                models: at,
+            }
         });
+        let seen = &seen.models;
         for model in &mut status.models {
             let key = (
                 status.id.clone(),
                 model.id.clone(),
                 model.local_config(status.version.as_deref()),
             );
-            model.last_verified_at = seen.get(&key).copied();
+            model.observed = seen.get(&key).copied().unwrap_or_default();
+            model.last_verified_at = seen.get(&key).map(|v| v.ran);
             model.health = crate::provider::pi::kept_health(&self.store, model);
         }
     }
@@ -370,21 +405,180 @@ impl Manager {
         }
     }
 
-    pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
+    pub(super) async fn verification_context(
+        &self,
+        req: &RunRequest,
+        author: &RunRecord,
+    ) -> String {
+        let mut text = crate::verify::claim(author);
+        if let Ok(found) = crate::verify::discover(&self.store, Path::new(&req.cwd)).await {
+            text.push_str(&crate::verify::brief(&found, crate::now()));
+        }
+        text
+    }
+
+    pub(super) async fn preview(&self, req: &RunRequest) -> Result<(RunRequest, Option<usize>)> {
         // As `start` would run it: a verify of a run with a patch writes.
         let mut req = req.clone();
-        if self
-            .author_of(&req)
-            .await?
-            .is_some_and(|a| a.patch.is_some())
-        {
-            req.mode = Some(Mode::Write);
+        if let Some(author) = self.author_of(&mut req).await? {
+            if author.patch.is_some() {
+                req.mode = Some(Mode::Write);
+            }
+            let bytes = self.verification_context(&req, &author).await.len();
+            return Ok((req, Some(bytes)));
+        }
+        if let Some(id) = &req.continue_run {
+            self.resumable(id, &mut req.provider, &mut req.model, &mut req.requirements)?;
         }
         let diff = match req.action {
             Action::Review => workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await,
             _ => Ok(None),
         };
         let size = diff.map(|d| d.map_or(0, |d| d.len())).ok();
+        Ok((req, size))
+    }
+
+    /// Explicit discovery is separate from the cheap profile preview. Even when
+    /// no automatic route exists, return the reasons and the nameable options.
+    pub async fn routes(&self, req: &RunRequest) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let (req, size) = self.preview(req).await?;
+        let (ids, wanted) = self.wanted(&req)?;
+        let local = self.local(&req, |id| self.kept_status(id));
+        let only = req
+            .requirements
+            .preference
+            .unwrap_or(self.cfg.routing.preference)
+            == Preference::LocalOnly;
+        let names = if req.provider.is_some() {
+            wanted.clone()
+        } else if only {
+            vec![LOCAL_LOGIN]
+        } else {
+            self.ids()
+        };
+        let mut statuses = self.routing_statuses(&names, local, only).await?;
+        // Discovery without an automatic local lane may still show the
+        // loopback catalog. Do not overwrite the planner's health readings.
+        if local.is_none()
+            && req
+                .requirements
+                .preference
+                .unwrap_or(self.cfg.routing.preference)
+                != Preference::SubscriptionOnly
+        {
+            crate::provider::pi::panel_health(&mut statuses).await;
+        }
+        let endpoints: std::collections::BTreeSet<_> = statuses
+            .iter()
+            .flat_map(|s| &s.models)
+            .filter(|m| m.on_this_host() && m.health.as_ref().is_some_and(|h| h.up))
+            .filter_map(|m| m.endpoint.as_deref())
+            .collect();
+        let loads = together(
+            endpoints
+                .into_iter()
+                .take(8)
+                .map(|url| async move { (url, crate::provider::pi::gauges(url).await) }),
+        )
+        .await;
+        let plan = self.plan(&req, ids, &wanted, &statuses, local, size);
+        let mut result = match &plan {
+            Ok(p) => {
+                let mut info = p.json();
+                if p.peers > 1 {
+                    info["parallel_peers"] = json!(
+                        p.choices[..p.peers]
+                            .iter()
+                            .map(|c| &c.provider)
+                            .collect::<Vec<_>>()
+                    );
+                }
+                info
+            }
+            Err(e) => json!({"candidates":[], "refusal":e.message}),
+        };
+        let project = Project::load(Path::new(&req.cwd))?;
+        let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
+        let store = self.store.clone();
+        let (action, mode, kind) = (req.action, req.mode(), req.requirements.task_kind.clone());
+        let evidence = crate::blocking(move || {
+            Ok(crate::usage::evidence(
+                &store,
+                action,
+                mode,
+                kind.as_deref(),
+            ))
+        })
+        .await?;
+        let mut routes = Vec::new();
+        let now = crate::now();
+        let mut total = 0;
+        for s in &statuses {
+            for m in &s.models {
+                if only && m.billing != Some(Billing::Local) {
+                    continue;
+                }
+                if req.model.as_ref().is_some_and(|id| *id != m.id) {
+                    continue;
+                }
+                total += 1;
+                if routes.len() == 256 {
+                    continue;
+                }
+                let mut want = Self::want(&req, Some(&s.id), author.as_ref(), local, size);
+                want.model = Some(&m.id);
+                let choice = routing::candidate(&want, s, &self.cfg, &project, false);
+                let selected = plan.as_ref().ok().and_then(|p| {
+                    p.choices
+                        .iter()
+                        .position(|c| c.provider == s.id && c.model.id == m.id)
+                });
+                let window = s
+                    .quota
+                    .as_ref()
+                    .and_then(|q| q.fullest(m.quota_group.as_deref(), now));
+                let mut row = json!({
+                    "provider":s.id, "harness":s.provider, "model":m.id, "vendor":m.vendor,
+                    "billing":m.billing.unwrap_or(s.billing), "location":m.execution_location,
+                    "endpoint":m.endpoint, "health":m.health, "efforts":m.efforts,
+                    "context_window":m.context_window, "observed":m.last_verified_at.map(|_|m.observed),
+                    "checked_at":s.checked_at, "source":s.models_source, "quota":window,
+                    "read":s.capabilities.get(Capability::ReadOnly),
+                    "write":s.capabilities.get(Capability::Write), "rank":selected.map(|i|i+1)
+                });
+                if let Some(url) = m.endpoint.as_deref() {
+                    row["server_workers"] = json!(self.cfg.local.workers);
+                    let server = crate::provider::pi::server(url);
+                    row["shared_group"] = json!(self.cfg.local.group_slot(&server));
+                    row["load"] =
+                        json!(loads.iter().find(|(u, _)| *u == url).and_then(|(_, v)| *v));
+                }
+                match choice {
+                    Ok(c) => {
+                        row["evidence_28d"] = json!(evidence.get(&c.route_key(&statuses)));
+                        row["route_id"] = json!(c.identity(s));
+                        row["effort"] = json!(c.effort);
+                        row["reasons"] = json!(c.reasons);
+                        if let Some(h) = &m.health
+                            && !h.up
+                        {
+                            row["excluded"] =
+                                json!(h.why.as_deref().unwrap_or("server unavailable"));
+                        }
+                    }
+                    Err(e) => row["excluded"] = json!(e.message),
+                }
+                routes.push(row);
+            }
+        }
+        result["total"] = json!(total);
+        result["routes"] = json!(routes);
+        Ok(result)
+    }
+
+    pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
+        let (req, size) = self.preview(req).await?;
         let (mut plan, statuses) = self.route_sized(&req, size).await?;
         // The dry run explains observed costs only after eligibility and
         // ranking. Actual starts call route_sized directly and pay no extra scan.
@@ -447,17 +641,27 @@ impl Manager {
         let (ids, wanted) = self.wanted(req)?;
         let local = self.local(req, |id| self.kept_status(id));
         let asked: Vec<&str> = wanted.iter().copied().chain(local).collect();
-        let mut statuses = self.statuses(&asked, false).await;
-        // Only a server that may get this request is asked, at most once a minute.
-        for status in statuses.iter_mut().filter(|s| Some(s.id.as_str()) == local) {
-            for model in status.models.iter_mut() {
-                if model.last_verified_at.is_some() {
-                    model.health = crate::provider::pi::health(&self.store, model, false).await;
-                }
-            }
-        }
+        let statuses = self
+            .routing_statuses(&asked, local, self.local_only(req))
+            .await?;
         let plan = self.plan(req, ids, &wanted, &statuses, local, diff)?;
         Ok((plan, statuses))
+    }
+
+    async fn routing_statuses(
+        &self,
+        names: &[&str],
+        local: Option<&str>,
+        only: bool,
+    ) -> Result<Vec<Status>> {
+        let mut statuses = self.statuses(names, false).await;
+        if only {
+            restrict_to_host(&mut statuses)?;
+        }
+        for status in statuses.iter_mut().filter(|s| Some(s.id.as_str()) == local) {
+            crate::provider::pi::route_health(&self.store, &mut status.models).await;
+        }
+        Ok(statuses)
     }
 
     /// The route over readings the caller has, as `doctor` has them: no CLI is asked.
@@ -477,9 +681,19 @@ impl Manager {
         req: &RunRequest,
         status: impl Fn(&str) -> Option<Status>,
     ) -> Option<&'static str> {
+        let pref = req
+            .requirements
+            .preference
+            .unwrap_or(self.cfg.routing.preference);
+        if pref == Preference::SubscriptionOnly {
+            return None;
+        }
         let unnamed = req.provider.is_none() && req.continue_run.is_none();
         if !self.cfg.local.auto || !unnamed || self.login(LOCAL_LOGIN).is_none() {
             return None;
+        }
+        if matches!(pref, Preference::PreferLocal | Preference::LocalOnly) {
+            return Some(LOCAL_LOGIN);
         }
         let worked =
             |m: &ModelInfo| m.billing == Some(Billing::Local) && m.last_verified_at.is_some();
@@ -491,14 +705,14 @@ impl Manager {
         let seen = lock(&self.verified);
         let ran = seen
             .iter()
-            .flatten()
+            .flat_map(|s| &s.models)
             .any(|((login, _, at), _)| login == LOCAL_LOGIN && at.is_some());
         ran.then_some(LOCAL_LOGIN)
     }
 
     /// The run whose result a verify checks: a worker's, ended, in the same repository.
     /// Worktrees of one repository are separate copies, so they count as two.
-    pub(super) async fn author_of(&self, req: &RunRequest) -> Result<Option<RunRecord>> {
+    pub(super) async fn author_of(&self, req: &mut RunRequest) -> Result<Option<RunRecord>> {
         let Some(of) = req.of.as_deref() else {
             return Ok(None);
         };
@@ -532,10 +746,16 @@ impl Manager {
                 "run {of} worked in another repository"
             )));
         }
+        req.requirements.inherit_locality(&author)?;
         Ok(Some(author))
     }
 
     /// The logins a request may go to, each once, and what it named or `order`.
+    pub(super) fn local_only(&self, req: &RunRequest) -> bool {
+        self.cfg.routing.preference == Preference::LocalOnly
+            || req.requirements.preference == Some(Preference::LocalOnly)
+    }
+
     fn wanted<'a>(&'a self, req: &'a RunRequest) -> Result<(&'a [String], Vec<&'a str>)> {
         match req.action {
             Action::Job => {
@@ -551,8 +771,30 @@ impl Manager {
         if req.model.is_some() && req.provider.is_none() {
             return Err(Failure::invalid("name the provider together with a model"));
         }
-        let ids = match &req.provider {
+        req.requirements.validate(
+            req.model.is_some() && req.provider.is_some(),
+            self.cfg.routing.preference,
+        )?;
+        let only = self.local_only(req);
+        if only && (req.paid.is_some() || req.standing.is_some()) {
+            return Err(Failure::invalid("local-only conflicts with paid consent"));
+        }
+        let ids: &[String] = match &req.provider {
             Some(id) => std::slice::from_ref(id),
+            None if only => {
+                let account = self.switched(LOCAL_LOGIN, &req.accounts)?;
+                if account != LOCAL_LOGIN {
+                    return Err(Failure::invalid(format!(
+                        "local-only: name the switched Pi account `{account}` and its local model explicitly"
+                    )));
+                }
+                if !self.cfg.local.auto {
+                    return Err(Failure::invalid(
+                        "local-only with local.auto=false needs a named local model",
+                    ));
+                }
+                &[]
+            }
             None => &self.cfg.order,
         };
         let mut wanted: Vec<&str> = Vec::new();
@@ -562,7 +804,17 @@ impl Manager {
                 Some(_) => id,
                 None => self.switched(id, &req.accounts)?,
             };
-            self.cfg.login(id)?;
+            let login = self.cfg.login(id)?;
+            if only
+                && (login.kind != Kind::Pi
+                    || login.account.metered
+                    || login.account.key_env.is_some())
+            {
+                return Err(Failure::new(
+                    FailureKind::PermissionDenied,
+                    "local-only: name a model on your own Pi endpoint",
+                ));
+            }
             if !wanted.contains(&id) {
                 wanted.push(id);
             }
@@ -578,6 +830,7 @@ impl Manager {
         diff: Option<usize>,
     ) -> Want<'a> {
         Want {
+            requirements: req.requirements.clone(),
             action: req.action,
             mode: req.mode(),
             profile: req.profile(),
@@ -628,7 +881,13 @@ impl Manager {
             &shaky,
             Some(&self.store),
         )?;
-        if req.provider.is_none() {
+        if req.provider.is_none()
+            && req
+                .requirements
+                .preference
+                .unwrap_or(self.cfg.routing.preference)
+                != Preference::LocalOnly
+        {
             // Never read: a login outside `order` is not asked about.
             let unlisted = self.ids().into_iter();
             let unlisted = unlisted.filter(|id| {
@@ -694,7 +953,7 @@ impl Manager {
         refused: &mut Failure,
         since: i64,
     ) -> Option<i64> {
-        if refused.kind != FailureKind::QuotaExhausted {
+        if self.local_only(req) || refused.kind != FailureKind::QuotaExhausted {
             return None;
         }
         // The readings first; else what the provider said when it refused. A reset

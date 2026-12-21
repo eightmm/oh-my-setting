@@ -23,6 +23,17 @@ export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
 /** `job` is a shell command in the background, `remote` one on another computer; no agent does either. */
 export const RUN_ACTIONS = [...ACTIONS, "job", "remote"] as const;
 export const PROFILES = ["fast", "balanced", "deep"] as const;
+export const ROUTE_PREFERENCES = ["balanced", "prefer-local", "local-only", "quality-first", "latency-first", "subscription-only"] as const;
+export type RoutePreference = (typeof ROUTE_PREFERENCES)[number];
+
+export interface RouteRequirements {
+	preference?: RoutePreference;
+	task_kind?: string;
+	tools?: boolean;
+	input_tokens?: number;
+	output_tokens?: number;
+	route_id?: string;
+}
 export const VERDICTS = ["accepted", "partially_accepted", "rejected", "superseded"] as const;
 export type Verdict = (typeof VERDICTS)[number];
 /** What `oms_agents` does: start one of `ACTIONS`, or read or stop a run. */
@@ -474,6 +485,7 @@ export interface RunRequest {
 	model?: string;
 	effort?: string;
 	profile?: (typeof PROFILES)[number];
+	requirements?: RouteRequirements;
 	mode?: Run["mode"];
 	timeout_secs?: number;
 	continue_run?: string;
@@ -649,7 +661,7 @@ export interface Methods {
 	/** `models`: each account's models as the core shows them; absent from a core built before it. */
 	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[] }];
 	/** A dry run: who would run, and why, with no model asked. */
-	"route.resolve": [RunRequest, { candidates: Candidate[] }];
+	"route.resolve": [RunRequest & { details?: boolean }, { candidates: Candidate[]; parallel_peers?: string[]; routes?: Array<{ provider: string; model: string; billing: string; rank: number | null; route_id?: string; excluded?: string; effort?: string }>; refusal?: string; total?: number }];
 	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string }, { run: Run }];
 	"agent.get": [{ id: string }, { run: Run }];

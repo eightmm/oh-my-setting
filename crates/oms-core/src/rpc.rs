@@ -175,6 +175,7 @@ struct Id {
 #[serde(deny_unknown_fields)]
 struct Independent {
     request: RunRequest,
+    #[serde(default)]
     accounts: Vec<String>,
 }
 
@@ -572,6 +573,9 @@ impl Server {
         Ok(match method {
             "providers.list" => {
                 let p: Providers = parse(params)?;
+                if p.refresh {
+                    manager.refresh_observations();
+                }
                 let mut providers = manager.statuses(&manager.ids(), p.refresh).await;
                 if p.local_health {
                     crate::provider::pi::panel_health(&mut providers).await;
@@ -580,8 +584,19 @@ impl Server {
                 json!({"providers": providers, "models": models})
             }
             "route.resolve" => {
+                let mut params = params;
+                let details = params
+                    .as_object_mut()
+                    .and_then(|m| m.remove("details"))
+                    .map(parse::<bool>)
+                    .transpose()?
+                    .unwrap_or(false);
                 let req: RunRequest = parse(params)?;
-                manager.route(&req).await?.0.json()
+                if details {
+                    manager.routes(&req).await?
+                } else {
+                    manager.route(&req).await?.0.json()
+                }
             }
             "agent.run" => {
                 let req: RunRequest = parse(params)?;

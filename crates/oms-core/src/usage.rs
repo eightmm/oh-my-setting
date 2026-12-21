@@ -48,6 +48,8 @@ struct Ran {
     local_config: Option<String>,
     action: Action,
     mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_kind: Option<Box<str>>,
     status: RunStatus,
     failure: Option<FailureKind>,
     created: i64,
@@ -128,6 +130,15 @@ fn identifier(s: &str) -> bool {
         && crate::scrub::redact(s) == s
 }
 
+/// Only a short category supplied by the caller may enter the ledger.
+pub(crate) fn category(s: &str) -> bool {
+    s.len() <= 32
+        && s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        && identifier(s)
+}
+
 /// An agent's run that ended, by the login and provider that ran it last.
 pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
     let (Some(login), Some(finished)) = (&run.provider, run.finished_at) else {
@@ -150,6 +161,11 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         local_config: run.local_config.clone(),
         action: run.action,
         mode: run.mode,
+        task_kind: run
+            .task_kind
+            .as_deref()
+            .filter(|s| category(s))
+            .map(Box::from),
         status: run.status,
         failure: run.error.as_ref().map(|e| e.kind),
         created: run.created_at,
@@ -387,10 +403,21 @@ impl Cost {
 pub(crate) type RouteKey = (String, String, Option<String>);
 type RouteCosts = HashMap<RouteKey, (String, Share)>;
 
-pub(crate) fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
-    let mut costs = HashMap::new();
+fn route_key(r: &Ran) -> Option<RouteKey> {
+    Some((
+        r.login.clone(),
+        crate::served::outcome_key(r.model.as_deref()?),
+        r.local_config.clone(),
+    ))
+}
+
+fn recent_routes(
+    store: &Store,
+    action: Action,
+    mode: Mode,
+) -> impl Iterator<Item = (RouteKey, Ran, Option<Verdict>, bool)> {
     let now = crate::now();
-    for (r, verdict, applied) in history(store, now - 4 * WEEK) {
+    history(store, now - 4 * WEEK).filter_map(move |(r, verdict, applied)| {
         if r.action != action
             || r.mode != mode
             || r.status.is_live()
@@ -398,11 +425,16 @@ pub(crate) fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
             || r.created < 0
             || r.finished < r.created
         {
-            continue;
+            return None;
         }
+        Some((route_key(&r)?, r, verdict, applied))
+    })
+}
+
+pub(crate) fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
+    let mut costs = HashMap::new();
+    for (key, r, verdict, applied) in recent_routes(store, action, mode) {
         let accepted = adoption(&r, verdict, applied);
-        let Some(model) = r.model else { continue };
-        let key = (r.login, crate::served::outcome_key(&model), r.local_config);
         let cost = costs.entry(key).or_insert_with(Cost::default);
         if let Some(accepted) = accepted {
             cost.accepted.count(accepted);
@@ -439,13 +471,111 @@ pub(crate) fn outcomes(store: &Store, action: Action, mode: Mode) -> HashMap<Rou
         let Some(accepted) = adoption(&r, verdict, applied) else {
             continue;
         };
-        let Some(model) = r.model else { continue };
-        let n = out
-            .entry((r.login, crate::served::outcome_key(&model), r.local_config))
-            .or_insert_with(Share::default);
+        let Some(key) = route_key(&r) else { continue };
+        let n = out.entry(key).or_insert_with(Share::default);
         n.count(accepted);
     }
     out
+}
+
+/// Recent process and quality observations for one route. Adoption includes
+/// partial judgments in its denominator; verification is a separate share.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub(crate) struct Evidence {
+    pub(crate) runs: u32,
+    pub(crate) succeeded: u32,
+    pub(crate) adopted: Share,
+    pub(crate) partial: u32,
+    pub(crate) verified: Share,
+    pub(crate) median_secs: Option<i64>,
+    pub(crate) mean_secs: Option<i64>,
+    pub(crate) last_failure: Option<FailureKind>,
+    pub(crate) last_at: i64,
+    pub(crate) exact: bool,
+}
+
+#[derive(Default)]
+struct Observations {
+    evidence: Evidence,
+    elapsed: Vec<i64>,
+    failure_at: Option<(i64, String)>,
+}
+
+impl Observations {
+    fn count(&mut self, r: &Ran, verdict: Option<Verdict>, applied: bool) {
+        let e = &mut self.evidence;
+        e.runs += 1;
+        e.last_at = e.last_at.max(r.finished);
+        if r.status == RunStatus::Succeeded {
+            // Fast failures and cancellations aren't evidence of fast delivery.
+            if let Some(elapsed) = r.finished.checked_sub(r.created).filter(|t| *t >= 0) {
+                self.elapsed.push(elapsed);
+            }
+            e.succeeded += 1;
+            if verdict == Some(Verdict::PartiallyAccepted) {
+                e.partial += 1;
+                e.adopted.count(false);
+            } else if let Some(accepted) = adoption(r, verdict, applied) {
+                e.adopted.count(accepted);
+            }
+            if let Some(passed) = r.verified {
+                e.verified.count(passed);
+            }
+        } else if let Some(kind) = r.failure
+            && self
+                .failure_at
+                .as_ref()
+                .is_none_or(|(at, id)| (r.finished, &r.id) > (*at, id))
+        {
+            self.failure_at = Some((r.finished, r.id.clone()));
+            e.last_failure = Some(kind);
+        }
+    }
+
+    fn finish(mut self, exact: bool) -> Evidence {
+        self.elapsed.sort_unstable();
+        let n = self.elapsed.len();
+        let e = &mut self.evidence;
+        if n > 0 {
+            e.median_secs = Some(self.elapsed[(n - 1) / 2].midpoint(self.elapsed[n / 2]));
+            let sum: i128 = self.elapsed.iter().map(|&s| i128::from(s)).sum();
+            e.mean_secs = Some((sum / n as i128) as i64);
+        }
+        e.exact = exact;
+        self.evidence
+    }
+}
+
+/// Use the requested category per route only when at least eight adoption
+/// decisions support it. Otherwise use all recent runs of the action and mode.
+pub(crate) fn evidence(
+    store: &Store,
+    action: Action,
+    mode: Mode,
+    task_kind: Option<&str>,
+) -> HashMap<RouteKey, Evidence> {
+    let category = task_kind.filter(|s| category(s));
+    let mut broad: HashMap<RouteKey, Observations> = HashMap::new();
+    let mut exact: HashMap<RouteKey, Observations> = HashMap::new();
+    for (key, r, verdict, applied) in recent_routes(store, action, mode) {
+        if category.is_some() && r.task_kind.as_deref() == category {
+            exact
+                .entry(key.clone())
+                .or_default()
+                .count(&r, verdict, applied);
+        }
+        broad.entry(key).or_default().count(&r, verdict, applied);
+    }
+    broad
+        .into_iter()
+        .map(|(key, all)| {
+            let e = match exact.remove(&key) {
+                Some(matched) if matched.evidence.adopted.of >= 8 => matched.finish(true),
+                _ => all.finish(false),
+            };
+            (key, e)
+        })
+        .collect()
 }
 
 pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
@@ -649,6 +779,94 @@ pub fn text(s: &Summary) -> String {
 mod tests {
     use super::*;
     use crate::types::Failure;
+
+    #[test]
+    fn evidence_prefers_categories_with_enough_judgments() {
+        let top = std::env::temp_dir().join(format!(
+            "oms-evidence-{}-{}",
+            std::process::id(),
+            crate::millis()
+        ));
+        fs::create_dir(&top).unwrap();
+        let store = Store::open(&top.join("state")).unwrap();
+        let now = crate::now();
+        let mut run = RunRecord::new(
+            "old".into(),
+            Action::Delegate,
+            Mode::Write,
+            "private task".into(),
+            "/tmp".into(),
+        );
+        run.provider = Some("login".into());
+        run.model = Some("model".into());
+        run.status = RunStatus::Succeeded;
+        run.created_at = now - 20;
+        run.finished_at = Some(now);
+        ran(&store, &run, "provider");
+        judged(&store, &run.id, Verdict::Rejected);
+        run.task_kind = Some("bug-fix".into());
+        run.created_at = now - 10;
+        run.patch = Some("patch".into());
+        run.verified = Some(crate::types::Verified {
+            command: String::new(),
+            passed: false,
+            exit_code: Some(1),
+            tail: String::new(),
+        });
+        let key = ("login".into(), "model".into(), None);
+        let get = || evidence(&store, Action::Delegate, Mode::Write, Some("bug-fix"));
+        for n in 0..7 {
+            run.id = format!("labeled-{n}");
+            ran(&store, &run, "provider");
+            judged(&store, &run.id, Verdict::Accepted);
+        }
+        assert!(!get()[&key].exact);
+        assert_eq!(get()[&key].adopted, Share { of: 8, yes: 7 });
+        run.id = "partial".into();
+        ran(&store, &run, "provider");
+        applied(&store, &run.id);
+        judged(&store, &run.id, Verdict::PartiallyAccepted);
+        for (id, status, failure) in [
+            ("infra", RunStatus::Failed, FailureKind::TransportError),
+            ("cancel", RunStatus::Cancelled, FailureKind::Cancelled),
+            ("unknown", RunStatus::Failed, FailureKind::Unknown),
+        ] {
+            run.id = id.into();
+            run.status = status;
+            run.created_at = now - 1;
+            run.error = Some(Failure::new(failure, "private failure"));
+            ran(&store, &run, "provider");
+            judged(&store, &run.id, Verdict::Rejected);
+        }
+        let e = &get()[&key];
+        assert!(e.exact);
+        assert_eq!((e.runs, e.succeeded, e.partial), (11, 8, 1));
+        assert_eq!(e.adopted, Share { of: 8, yes: 7 });
+        assert_eq!(e.verified, Share { of: 8, yes: 0 });
+        assert_eq!((e.median_secs, e.mean_secs), (Some(10), Some(10)));
+        assert_eq!(e.last_failure, Some(FailureKind::Unknown));
+        assert_eq!(e.last_at, now);
+        run.id = "other-config".into();
+        run.local_config = Some("other".into());
+        run.task_kind = Some("private/category".into());
+        ran(&store, &run, "provider");
+        let other = ("login".into(), "model".into(), Some("other".into()));
+        assert!(!get()[&other].exact);
+        assert_eq!(get()[&other].median_secs, None);
+        let ledger = fs::read_to_string(store.usage().join("runs.jsonl")).unwrap();
+        assert!(!ledger.contains("private"));
+        assert!(!ledger.lines().next().unwrap().contains("task_kind"));
+        run.id = "expired".into();
+        run.local_config = None;
+        run.finished_at = Some(now - 4 * WEEK - 1);
+        run.created_at = now - 4 * WEEK - 10;
+        ran(&store, &run, "provider");
+        let all = evidence(&store, Action::Delegate, Mode::Write, None);
+        assert_eq!(all[&key].runs, 12);
+        assert!(!all[&key].exact);
+        assert!(evidence(&store, Action::Delegate, Mode::ReadOnly, None).is_empty());
+        let _ = fs::remove_dir_all(top);
+    }
 
     #[test]
     fn the_ledger_keeps_counts_not_words_and_rotates_at_its_cap() {

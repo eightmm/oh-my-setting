@@ -416,6 +416,56 @@ pub struct LocalSettings {
     pub auto: bool,
     /// Runs one server of the user's takes at once, named or not.
     pub workers: usize,
+    /// Servers that share one GPU, each group a list of `host:port`. A group
+    /// takes `workers` runs at once in all, besides that many on each server.
+    pub groups: Vec<Vec<String>>,
+}
+
+impl LocalSettings {
+    /// The group of a server, named as `provider::pi::server` names it.
+    pub(crate) fn group_slot(&self, server: &str) -> Option<String> {
+        let group = self.groups.iter().find(|g| g.iter().any(|m| m == server))?;
+        let members: Vec<_> = group.iter().map(String::as_str).collect();
+        Some(crate::cache::name("group", &members))
+    }
+
+    /// Put each member as `provider::pi::server` names it, so aliases are one.
+    /// No message repeats a member: a key may have been pasted into it.
+    fn settle_groups(&mut self) -> std::result::Result<(), String> {
+        if self.groups.len() > 16 {
+            return Err("local.groups: at most 16 groups".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (at, group) in self.groups.iter_mut().enumerate() {
+            let wrong = |e: &str| format!("local.groups[{at}]: {e}");
+            if !(2..=16).contains(&group.len()) {
+                return Err(wrong("list 2 to 16 servers"));
+            }
+            for member in group.iter_mut() {
+                let port = member
+                    .rsplit_once(':')
+                    .and_then(|(_, p)| p.parse::<u16>().ok());
+                let url = format!("http://{member}");
+                let server = crate::provider::pi::server(&url);
+                if member.contains(['/', '@', '?', '#'])
+                    || port.is_none_or(|p| p == 0)
+                    || server == url
+                {
+                    return Err(wrong("each server is `host:port`, nothing else"));
+                }
+                *member = server;
+            }
+            group.sort();
+            group.dedup();
+            if group.len() < 2 {
+                return Err(wrong("list at least two distinct servers"));
+            }
+            if !group.iter().all(|m| seen.insert(m.clone())) {
+                return Err(wrong("a server is in another group already"));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for LocalSettings {
@@ -423,6 +473,23 @@ impl Default for LocalSettings {
         Self {
             auto: true,
             workers: 4,
+            groups: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Routing {
+    pub preference: crate::types::Preference,
+    pub history: bool,
+}
+
+impl Default for Routing {
+    fn default() -> Self {
+        Self {
+            preference: Default::default(),
+            history: true,
         }
     }
 }
@@ -430,6 +497,7 @@ impl Default for LocalSettings {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub routing: Routing,
     pub billing: Billing,
     pub limits: Limits,
     /// Automatic routing order. A provider left out is used only when named.
@@ -461,6 +529,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            routing: Routing::default(),
             billing: Billing::default(),
             limits: Limits::default(),
             order: ["codex", "claude", "agy"].map(String::from).to_vec(),
@@ -504,6 +573,7 @@ impl Config {
         if !(1..=64).contains(&self.local.workers) {
             return Err("local.workers: 1 to 64 runs per server".into());
         }
+        self.local.settle_groups()?;
         if let Height::Rows(rows) = self.hud.height
             && !(2..=60).contains(&rows)
         {

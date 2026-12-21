@@ -67,7 +67,7 @@ impl Manager {
         req.cwd = cwd.display().to_string();
         // Its copy holds the run's patch, so a verify of a run with one writes.
         if self
-            .author_of(&req)
+            .author_of(&mut req)
             .await?
             .is_some_and(|a| a.patch.is_some())
         {
@@ -83,7 +83,8 @@ impl Manager {
         let (mut resume, mut after) = (None, None);
         if let Some(id) = &req.continue_run {
             after = lock(&self.live).get(id).map(|l| l.done.clone());
-            resume = self.resumable(id, &mut req.provider, &mut req.model)?;
+            resume =
+                self.resumable(id, &mut req.provider, &mut req.model, &mut req.requirements)?;
             if resume.is_some() {
                 after = None;
             } else if after.is_none() {
@@ -119,6 +120,7 @@ impl Manager {
             asked.session,
             asked.main_provider,
             asked.profile,
+            asked.requirements,
             asked.action,
             asked.mode(),
             asked.cwd,
@@ -297,13 +299,15 @@ impl Manager {
 
     /// The provider session a follow-up continues, or None while the run that
     /// holds it still works. Fills in the provider and model of that run.
-    fn resumable(
+    pub(super) fn resumable(
         &self,
         id: &str,
         provider: &mut Option<String>,
         model: &mut Option<String>,
+        requirements: &mut crate::types::Requirements,
     ) -> Result<Option<String>> {
         let old = self.get(id)?;
+        requirements.inherit_locality(&old)?;
         if old.action == Action::Job {
             return Err(Failure::invalid(format!("run {id} is a command, no agent")));
         }
@@ -350,7 +354,7 @@ impl Manager {
             let text = format!("not started, because {id} ended without a result: {why}");
             return Err(Failure::new(kind, text));
         }
-        self.resumable(id, &mut req.provider, &mut req.model)?
+        self.resumable(id, &mut req.provider, &mut req.model, &mut req.requirements)?
             .ok_or_else(|| Failure::invalid(format!("run {id} is still working")))
     }
 
@@ -372,6 +376,8 @@ impl Manager {
             session: req.session.clone(),
             owner: self.me.clone(),
             of: req.of.clone(),
+            task_kind: req.requirements.task_kind.clone(),
+            local_only: self.local_only(req),
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)
         })
     }

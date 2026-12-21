@@ -26,6 +26,51 @@ fn looking_around_never_calls_a_model() {
 }
 
 #[test]
+fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
+    let rig = Rig::new();
+    rig.config(
+        "[providers.pi]\nown_hosts = [\"gpu-box\"]\n[accounts.pi-work]\nprovider = \"pi\"\n",
+    );
+    rig.put(
+        "pi.models",
+        &json!({"id":"1","data":{"models":[
+            {"provider":"lab","id":"m","baseUrl":"http://gpu-box:8000/v1","contextWindow":32768},
+            {"provider":"lab","id":"m","baseUrl":"http://gpu-box:8001/v1","contextWindow":32768},
+            {"provider":"loop","id":"m","baseUrl":"http://127.0.0.1:1/v1","contextWindow":32768}
+        ]}})
+        .to_string(),
+    );
+    let mut c = rig.serve();
+    let mut req = json!({"action":"ask","task":"private","cwd":rig.repo,"requirements":{"preference":"local-only"}});
+    let mut switched = req.clone();
+    switched["accounts"] = json!(["pi-work"]);
+    let err = c.call("agent.run", switched).unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap().contains("pi-work"),
+        "{err}"
+    );
+    for provider in ["codex", "claude", "agy"] {
+        req["provider"] = json!(provider);
+        assert!(c.call("agent.run", req.clone()).is_err());
+    }
+    req["provider"] = json!("pi");
+    req["model"] = json!("lab/m");
+    assert!(c.call("agent.run", req.clone()).is_err());
+    req["provider"] = Value::Null;
+    req["model"] = Value::Null;
+    req["details"] = json!(true);
+    let result = c.call("route.resolve", req).unwrap();
+    assert_eq!(result["total"], 1, "{result}");
+    assert_eq!(result["routes"][0]["model"], "loop/m");
+    assert!(result["refusal"].is_string());
+    let calls = rig.read("calls");
+    for remote in ["codex ", "claude ", "agy ", "kiro-cli "] {
+        assert!(!calls.contains(remote), "{calls}");
+    }
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
 fn missing_and_logged_out_providers_are_reported_and_skipped() {
     let rig = Rig::new();
     rig.uninstall("codex");
@@ -554,8 +599,7 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     assert_eq!(populate(8, "ask", "succeeded", now, false), "codex");
     assert_eq!(populate(8, "ask", "succeeded", now, true), "claude");
     assert!(plan()[0]["reasons"].to_string().contains("8/8"));
-    // A preference backed by verdicts can cross a soft vendor preference
-    // in the preview, never in the actual dispatch order.
+    // Without requirements, crossing a soft vendor preference stays advisory.
     let preview = rig
         .serve()
         .call(
@@ -578,6 +622,36 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     // version or an ambiguous family alias still isn't the same model.
     let ledger = ".local/state/oms/usage/runs.jsonl";
     let original = rig.read(ledger);
+    // With comparable category evidence the real route may cross vendor preference.
+    let category = original.replace(
+        "\"row\":\"run\"",
+        "\"row\":\"run\",\"task_kind\":\"analysis\"",
+    );
+    rig.put(ledger, &category);
+    let preview =
+        |kind: &str| {
+            rig.serve().call("route.resolve", json!({
+        "action":"ask", "task":"compare", "cwd":rig.repo, "main_provider":"anthropic",
+        "requirements":{"task_kind":kind}, "details":true
+    })).unwrap()
+        };
+    assert_eq!(preview("other")["choices"][0]["provider"], "codex");
+    let matched = preview("analysis");
+    assert_eq!(matched["choices"][0]["provider"], "claude", "{matched}");
+    assert!(
+        matched["choices"][0]["reasons"]
+            .to_string()
+            .contains("28d analysis: 8/8")
+    );
+    assert!(rig.model_calls().is_empty());
+    let actual = rig.serve().finish(
+        "compare",
+        json!({"main_provider":"anthropic","requirements":{"task_kind":"analysis"}}),
+    );
+    assert_eq!(actual["provider"], "claude", "{actual}");
+    assert_eq!(rig.model_calls().len(), 1);
+    rig.config("order = [\"codex\", \"claude\"]\n[routing]\nhistory = false\n");
+    assert_eq!(preview("analysis")["choices"][0]["provider"], "codex");
     let agy = Rig::new();
     agy.config("order = [\"codex\", \"agy\"]\n");
     agy.program("bin/agy", r#"#!/bin/sh
@@ -866,9 +940,16 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     // Named, a model on a computer of the user's runs, and one of unknown billing does not.
     let local = c.finish(
         "look",
-        json!({"provider": "pi", "model": "ollama/qwen-9-coder"}),
+        json!({"provider": "pi", "model": "ollama/qwen-9-coder", "requirements":{"preference":"local-only"}}),
     );
     assert_eq!(local["status"], "succeeded", "{local}");
+    assert_eq!(local["local_only"], true);
+    let before = rig.model_calls();
+    for requirements in [json!({}), json!({"preference":"subscription-only"})] {
+        let denied = c.try_run("check", json!({"action":"verify", "of":local["id"], "provider":"codex", "requirements":requirements})).unwrap_err();
+        assert!(denied.to_string().contains("local-only"), "{denied}");
+    }
+    assert_eq!(rig.model_calls(), before);
     let unknown = c.try_run("look", json!({"provider": "pi", "model": "minimax/m-9"}));
     assert_eq!(unknown.unwrap_err()["data"]["kind"], "billing_blocked");
     // The last success of each route is known from the run records, with no call.
@@ -1048,12 +1129,15 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
             "{plan}"
         );
     }
-    let own = c
-        .call(
-            "route.resolve",
-            json!({"action":"verify","of":local["id"],"task":"x","cwd":rig.repo}),
-        )
-        .unwrap();
+    // The only local model cannot independently check its own work. The
+    // ordinary fast run used that same model but did not require locality.
+    let check = |id: &Value| json!({"action":"verify","of":id,"task":"x","cwd":rig.repo});
+    let denied = c.call("route.resolve", check(&local["id"])).unwrap_err();
+    assert!(
+        denied.to_string().contains("made the result under check"),
+        "{denied}"
+    );
+    let own = c.call("route.resolve", check(&fast["id"])).unwrap();
     assert!(
         !own.to_string()
             .contains("preview only: pi ollama/qwen-9-coder")
@@ -1114,6 +1198,151 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     assert_eq!(at.unwrap()["last_verified_at"], Value::Null, "{models}");
     let plan = fast().unwrap();
     assert!(plan.starts_with("codex"), "{plan}");
+}
+
+#[test]
+fn local_only_passes_a_busy_server_without_leaving_the_host() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    let rig = Rig::new();
+    let loaded = AtomicBool::new(false);
+    let (quit, stop) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let servers = ["first", "second"].map(|name| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            (
+                listener,
+                json!({"provider": name, "id":"fixture", "baseUrl":url, "contextWindow":32768}),
+            )
+        });
+        // Cold entries must not exhaust the preview's eight-endpoint budget
+        // before it reaches the two that can actually take this request.
+        let mut models: Vec<_> = (0..8).map(|i| json!({"provider":format!("cold{i}"),"id":"cold", "baseUrl":format!("http://{}/cold{i}", servers[0].0.local_addr().unwrap()), "contextWindow":32768})).collect();
+        models.extend(servers.each_ref().map(|(_, row)| row.clone()));
+        rig.put(
+            "pi.models",
+            &json!({"id":"1", "data":{"models":models}}).to_string(),
+        );
+        let busy = &loaded;
+        scope.spawn(move || {
+            for _ in 0..6000 {
+                if stop.recv_timeout(Duration::from_millis(5))
+                    != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    break;
+                }
+                for (i, (server, _)) in servers.iter().enumerate() {
+                    let Ok((mut stream, _)) = server.accept() else {
+                        continue;
+                    };
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(1)))
+                        .unwrap();
+                    let mut buf = [0; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body = if !buf.starts_with(b"GET /metrics ") {
+                        r#"{"data":[{"id":"fixture"}]}"#
+                    } else if i == 0 && busy.load(Ordering::Relaxed) {
+                        "vllm:num_requests_waiting 2\n"
+                    } else {
+                        "vllm:num_requests_waiting 0\n"
+                    };
+                    let _ = write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}");
+                }
+            }
+        });
+        let mut core = rig.serve();
+        let mut observer = rig.serve();
+        let local = json!({"task":"choose", "action":"ask", "cwd":rig.repo, "details":true, "requirements":{"preference":"local-only"}});
+        assert!(observer.call("route.resolve", local.clone()).unwrap()["refusal"].is_string());
+        for name in ["first", "second"] {
+            let run = core.finish("seed", json!({"provider":"pi", "model":format!("{name}/fixture"), "requirements":{"preference":"local-only"}}));
+            assert_eq!(run["status"], "succeeded", "{run}");
+        }
+        observer
+            .call("providers.list", json!({"refresh":true}))
+            .unwrap();
+        let preview = observer.call("route.resolve", local).unwrap();
+        assert_eq!(
+            preview["choices"][0]["model"]["id"], "first/fixture",
+            "{}",
+            preview["refusal"]
+        );
+        loaded.store(true, Ordering::Relaxed);
+        let run = core.finish(
+            "choose",
+            json!({"requirements":{"preference":"local-only"},"timeout_secs":5}),
+        );
+        drop(quit);
+        assert_eq!(run["status"], "succeeded", "{run}");
+        assert_eq!(run["model"], "second/fixture", "{run}");
+        assert_eq!(run["attempts"][0]["model"], "first/fixture", "{run}");
+        assert_eq!(rig.model_calls().len(), 3);
+        assert!(rig.model_calls().iter().all(|c| c.starts_with("pi ")));
+    });
+}
+
+#[test]
+fn servers_in_one_group_share_its_places() {
+    let rig = Rig::new();
+    // Bound and never answering: their metrics and lists stay unknown.
+    let servers: Vec<_> = (0..3)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let [a, b, c]: [u16; 3] = std::array::from_fn(|i| servers[i].local_addr().unwrap().port());
+    let row = |id: &str, url: String| json!({"provider": "ollama", "id": id, "baseUrl": url, "reasoning": true, "contextWindow": 32768});
+    let catalog = json!({"id": "1", "data": {"models": [
+        row("a", format!("http://127.0.0.1:{a}/v1")),
+        row("b", format!("http://[::1]:{b}/v1")),
+        row("c", format!("http://127.0.0.1:{c}/v1")),
+    ]}});
+    rig.put("pi.models", &catalog.to_string());
+    let config = |groups: &str| format!("[local]\nworkers = 2\ngroups = {groups}\n");
+
+    // What is not a server, or puts one in two groups, is refused unrepeated.
+    for groups in [
+        r#"[["localhost:1"]]"#,
+        r#"[["localhost", "localhost:2"]]"#,
+        r#"[["localhost:0", "localhost:2"]]"#,
+        r#"[["http://localhost:1", "localhost:2"]]"#,
+        r#"[["me:hunter2@localhost:1", "localhost:2"]]"#,
+        r#"[["localhost:1", "localhost:2"], ["127.0.0.1:1", "localhost:3"]]"#,
+        r#"[["localhost:1", "127.0.0.1:1"]]"#,
+    ] {
+        rig.config(&config(groups));
+        let out = rig.cli(&["status"]);
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && said.contains("local.groups["),
+            "{said}"
+        );
+    }
+
+    // Members are written with other names of this computer than the endpoints.
+    rig.config(&config(&format!(r#"[["localhost:{a}", "127.0.0.1:{b}"]]"#)));
+    let named = |id: &str| json!({"provider": "pi", "model": format!("ollama/{id}")});
+    let calls = || rig.model_calls().len();
+    let (mut one, mut two) = (rig.serve(), rig.serve());
+    let first = one.run("FAKE=gate a", named("a"));
+    let second = two.run("FAKE=gate b", named("b"));
+    crate::rig::eventually("one runs on each server", || calls() == 2);
+    // Each server has a place left, the group none, across sessions.
+    let third = two.run("FAKE=gate b again", named("b"));
+    two.until(|n| n.to_string().contains("2 runs use the server"));
+    assert_eq!(calls(), 2);
+    // A server outside the group is not held up.
+    let other = one.run("FAKE=gate c", named("c"));
+    crate::rig::eventually("the other server runs", || calls() == 3);
+    rig.put("open", "");
+    for id in [first, other] {
+        assert_eq!(one.wait(&id)["status"], "succeeded");
+    }
+    for id in [second, third] {
+        assert_eq!(two.wait(&id)["status"], "succeeded");
+    }
 }
 
 #[test]
@@ -1667,6 +1896,34 @@ fn a_yes_to_every_run_that_ends_starts_nothing_that_still_waits() {
         assert_eq!(run["started_at"].is_null(), status == "failed", "{run}");
     }
     assert_eq!(rig.model_calls().len(), 4);
+}
+
+#[test]
+fn unnamed_parallel_workers_stay_on_the_first_plan_without_fallbacks() {
+    let rig = Rig::new();
+    rig.config(
+        "order = [\"codex\", \"claude\"]\n[limits]\nmax_fallbacks = 0\nmax_provider_workers = 1\n",
+    );
+    let mut c = rig.serve();
+    let first = c.run("FAKE=gate", json!({"provider": "codex"}));
+    crate::rig::eventually("codex works", || rig.model_calls().len() == 1);
+    let second = c.run("second", json!({}));
+    let third = c.run("third", json!({}));
+    for id in [&second, &third] {
+        c.until(|n| {
+            n["params"]["id"] == json!(id) && n.to_string().contains("all places for codex")
+        });
+    }
+    assert_eq!(rig.model_calls().len(), 1);
+    rig.put("open", "");
+    for id in [&first, &second, &third] {
+        let run = c.wait(id);
+        assert_eq!(run["status"], "succeeded", "{run}");
+        assert_eq!(run["provider"], "codex", "{run}");
+    }
+    let calls = rig.model_calls();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|call| call.starts_with("codex exec")));
 }
 
 #[test]
