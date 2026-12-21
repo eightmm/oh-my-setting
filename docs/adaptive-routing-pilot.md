@@ -60,6 +60,18 @@ The unrelated usage summary did not consistently improve (10k: 11.12→12.97 ms;
 
 All six seeded preview cases were faster in 10/10 pairs. At 100k, within-pair reductions were 40.7% ordinary and 44.0% detailed. Ordinary reply bytes stayed 1,246; detailed replies grew 7,482→7,849 bytes. The 10k usage summary **regressed** in 9/10 pairs (+15.0% median) despite lower sampled memory. No consistent benefit for cold CLI, empty history, provider listing or 1–4 workers; each paired interval included zero. The four-worker median was 1,380.04→1,380.14 ms. History is synthetic and larger sizes bypass rotation; no production latency claim.
 
+### Follow-up: decoding the ledger after #1081
+
+A separate experiment isolated the `usage.rs` changes on top of `1789d3b9`: decode canonical run rows directly and move rather than clone their IDs. The command under test was the release Core, not an installed Pi session. Using `scripts/route-bench.py`'s fixture, RPC process, seed and metrics helpers, alternate the order of two fresh Cores per pair, refresh providers and warm a detailed subscription-only preview, then measure ordinary preview, detailed preview and usage by provider at each size in that order. No worker or inference runs. Median times in ms over ten pairs:
+
+| Rows | Ordinary preview | Detailed preview | Usage |
+|---|---:|---:|---:|
+| 1k | 2.47 → 1.95 | 2.75 → 2.13 | 1.93 → 1.50 |
+| 10k | 16.14 → 11.78 | 17.01 → 12.34 | 14.63 → 9.89 |
+| 100k | 178.73 → 118.25 | 169.56 → 119.41 | 150.07 → 108.49 |
+
+At 10k, usage improved in 10/10 pairs. The median paired difference was −4.56 ms (bootstrap 95% interval −7.01 to −2.18); identical binaries showed −0.52 ms (−0.63 to −0.01). The 100k usage Core peak RSS samples fell from 123.4 to 114.2 MiB, but 10k detailed preview rose from 22.9 to 25.2 MiB. Do not compare absolute times across experiments. A first decoder counted an invalid number in an unknown field. The revised decoder preserves duplicate-tag rejection and validates unknown values. Eleven mixed ledger variants matched the baseline's summary groups for login, provider and route, including compact JSON, escaped tags, overflow and nesting limits. This is not an exhaustive equivalence proof.
+
 ### Dispatch stress result
 
 All 20 repetitions passed (2,000 submissions, 1,800 fake invocations, 200 queued cancellations). Median time per 100 submissions was 15.835 s baseline and 15.222 s pilot, but the pilot was faster in only 4/10 pairs. The paired median difference (pilot minus baseline) was **+0.156 s**, 95% percentile bootstrap interval −1.640 to +0.921 s; median paired relative change +0.94%. This does not demonstrate a speedup. The baseline range was 14.056–17.542 s and the pilot range 14.492–18.700 s. Other development workloads ran on the same host. Named workers do not test selection among competing routes. These measurements precede any later ledger optimizations.

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { liveCases, type LiveCase } from "./live-cases.ts";
+import { grade, hiddenCases } from "./live-grade.ts";
 
 const EXPECTED_IDS = [
 	"A01", "A02", "A03", "A04",
@@ -113,5 +114,43 @@ test("required and forbidden substrings are well-formed and non-contradictory", 
 test("live-cases.ts is pure static data with no imports, randomness, or execution", () => {
 	const src = readFileSync(new URL("./live-cases.ts", import.meta.url), "utf8");
 	assert.doesNotMatch(src, /^\s*import\s/m, "live-cases.ts must have no imports");
+	assert.doesNotMatch(src, /\b(require|eval|Function|fetch|execSync|spawnSync|Math\.random|Date\.now)\b/);
+});
+
+// Reference implementations of compareSemver, run only here on synthetic inputs;
+// the grader itself never executes code. Baseline is C03's lexicographic bug.
+const outputsOf = (parse: (part: string) => number | string): number[] =>
+	hiddenCases().map(([a, b]) => {
+		const left = a.split("."), right = b.split(".");
+		for (let i = 0; i < 3; i++) {
+			const x = parse(left[i] ?? "0"), y = parse(right[i] ?? "0");
+			if (x !== y) return x < y ? -1 : 1;
+		}
+		return 0;
+	});
+
+test("C03 grader: the baseline lexicographic bug fails and the numeric fix passes", () => {
+	assert.equal(grade(outputsOf(String)), false, "string comparison must fail");
+	assert.equal(grade(outputsOf(Number)), true, "numeric comparison must pass");
+});
+
+test("C03 grader: malformed and missing outputs are rejected, never coerced", () => {
+	const outputs = outputsOf(Number);
+	const n = hiddenCases().length;
+	assert.equal(grade(outputs), true);
+	assert.equal(grade(outputs.slice(0, n - 1)), false, "missing outputs");
+	assert.equal(grade([...outputs, 0]), false, "extra outputs");
+	assert.equal(grade(outputs.map((v, i) => (i === 0 ? NaN : v))), false, "NaN");
+	assert.equal(grade(outputs.map((v, i) => (i === 0 ? "-1" : v))), false, "string -1");
+	assert.equal(grade(outputs.map((v, i) => (i === 0 ? "1" : v))), false, "string 1");
+	assert.equal(grade(outputs.map(() => null)), false, "null entries");
+	assert.equal(grade(undefined), false, "missing array");
+	assert.equal(grade("[0, 0, 0]"), false, "code text is not outputs");
+	assert.equal(grade(() => 0), false, "supplied code never runs");
+});
+
+test("live-grade.ts is pure: no imports, no execution of supplied code", () => {
+	const src = readFileSync(new URL("./live-grade.ts", import.meta.url), "utf8");
+	assert.doesNotMatch(src, /^\s*import\s/m, "live-grade.ts must have no imports");
 	assert.doesNotMatch(src, /\b(require|eval|Function|fetch|execSync|spawnSync|Math\.random|Date\.now)\b/);
 });

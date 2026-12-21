@@ -97,14 +97,18 @@ impl Manager {
         if req.base.is_some() && req.action != Action::Review {
             return Err(Failure::invalid("`base` belongs to a review"));
         }
-        let diff = match req.action {
-            Action::Review => workspace::diff(&cwd, req.base.as_deref()).await,
-            _ => Ok(None),
-        };
-        let size = match diff {
-            Ok(diff) => Some(diff.map_or(0, |d| d.len())),
-            Err(e) if req.base.is_some() => return Err(e),
-            Err(_) => None,
+        let (size, review) = if req.action == Action::Review {
+            match workspace::review_input(&cwd, req.base.as_deref()).await {
+                Ok((text, full)) => {
+                    let text = text.as_deref().unwrap_or_default();
+                    let key = cache::name("review", &[text, full.as_deref().unwrap_or_default()]);
+                    (Some(text.len()), Some(key))
+                }
+                Err(e) if req.base.is_some() => return Err(e),
+                Err(_) => (None, None),
+            }
+        } else {
+            (Some(0), None)
         };
         if let Some(command) = &req.verify {
             if req.mode() != Mode::Write {
@@ -136,6 +140,8 @@ impl Manager {
             member.as_ref().map(|m| (&m.group, &m.salt))
         ])
         .to_string();
+        // Changing the diff or timeout must not reset the retry budget.
+        let timeout_and_diff = (asked.timeout_secs, review);
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
             return Err(Failure::new(
                 FailureKind::LimitReached,
@@ -143,9 +149,11 @@ impl Manager {
             ));
         }
         let twin = |live: &HashMap<String, Live>| {
-            let same = live
-                .values()
-                .find(|l| l.key == key && (l.run.status.is_live() || l.claim.is_some()))?;
+            let same = live.values().find(|l| {
+                l.key == key
+                    && l.timeout_and_diff == timeout_and_diff
+                    && (l.run.status.is_live() || l.claim.is_some())
+            })?;
             Some(Started {
                 run: same.run.clone(),
                 duplicate: true,
@@ -201,9 +209,19 @@ impl Manager {
             }
             // Group members have their own durable driver; anonymous CLI
             // requests in unrelated processes do not share a session.
-            let claim = (session.is_some() && member.is_none())
-                .then(|| self.store.claim_request(&key))
-                .transpose()?;
+            // Keep the original cross-version lock until the last variant ends.
+            let claim = if session.is_some() && member.is_none() {
+                match live
+                    .values()
+                    .find(|l| l.key == key)
+                    .and_then(|l| l.claim.clone())
+                {
+                    Some(held) => Some(held),
+                    None => Some(Arc::new(self.store.claim_request(&key)?)),
+                }
+            } else {
+                None
+            };
             let mut run = self.record(&live, &req)?;
             run.group = member.as_ref().map(|m| m.group.clone());
             if let (Some(id), Some(_)) = (&req.continue_run, &after) {
@@ -215,6 +233,7 @@ impl Manager {
                 Live {
                     run: run.clone(),
                     key: key.clone(),
+                    timeout_and_diff,
                     claim,
                     cancel,
                     done,

@@ -1468,6 +1468,57 @@ fn duplicate_workers_share_a_session_not_a_process() {
 }
 
 #[test]
+fn a_review_does_not_share_a_worker_after_the_diff_changes() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let review = json!({"action":"review", "provider":"codex", "session":"one"});
+    let task = "review this FAKE=gate";
+    let file = rig.repo.join("a.txt");
+    fs::write(&file, "first\n").unwrap();
+    let first = c.run(task, review.clone());
+    eventually("first review started", || rig.model_calls().len() == 1);
+    assert_eq!(c.run(task, review.clone()), first);
+    fs::write(&file, "other\n").unwrap();
+    let mut other = rig.serve();
+    let refused = other.try_run(task, review.clone()).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("another OMS process")
+    );
+    let changed = c.run(task, review.clone());
+    let mut limited = review.clone();
+    limited["timeout_secs"] = json!(120);
+    let timed = c.run(task, limited.clone());
+    assert_eq!(timed, c.run(task, limited));
+    c.call("agent.cancel", json!({"id": first})).unwrap();
+    assert_eq!(c.wait(&first)["status"], "cancelled");
+    // The initial holder is gone, but its siblings still own the claim.
+    assert!(other.try_run(task, review.clone()).is_err());
+    rig.put("open", "");
+    assert_ne!(changed, timed, "an explicit timeout must not be lost");
+    assert_ne!(
+        first, changed,
+        "same-length edit must invalidate the live review"
+    );
+    assert_eq!(c.wait(&changed)["status"], "succeeded");
+    assert_eq!(c.wait(&timed)["status"], "succeeded");
+    assert_eq!(rig.model_calls().len(), 3);
+    assert_eq!(other.finish(task, review.clone())["status"], "succeeded");
+    let crash = "review FAKE=crash";
+    for text in ["one", "two"] {
+        fs::write(&file, text).unwrap();
+        c.finish(crash, review.clone());
+    }
+    fs::write(&file, "three").unwrap();
+    assert_eq!(
+        c.try_run(crash, review).unwrap_err()["data"]["kind"],
+        "limit_reached"
+    );
+}
+
+#[test]
 fn a_worker_cannot_start_workers() {
     let rig = Rig::new();
     let mut c = rig.serve();
