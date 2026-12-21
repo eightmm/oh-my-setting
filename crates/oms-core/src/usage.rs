@@ -11,12 +11,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
 
 /// A file is moved aside at this size, and the one moved aside before goes.
 const MOST_BYTES: u64 = 2 << 20;
+/// The longest line read back, without its LF. Every text in a row is a short name
+/// or ID, so a row written here stays near 1 KiB at most.
+const MOST_ROW: usize = 4 << 10;
 /// How far back a summary may look; older rows are gone anyway by then, mostly.
 pub const LONGEST: i64 = 90 * 86_400;
 pub const WEEK: i64 = 7 * 86_400;
@@ -107,13 +110,31 @@ fn append(file: &Path, row: &impl Serialize) -> bool {
         .is_ok()
 }
 
-/// The rows of both files, the older first; a line that does not parse is skipped.
+/// The rows of both files, the older first, read a line at a time. A line that is too
+/// long, not UTF-8 or does not parse is skipped.
 fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
+    let mut line = Vec::new();
     for path in [file.with_extension("jsonl.1").as_path(), file] {
-        if let Ok(text) = fs::read_to_string(path) {
-            text.lines()
-                .filter_map(|l| serde_json::from_str(l).ok())
-                .for_each(&mut accept);
+        let Ok(open) = fs::File::open(path) else {
+            continue;
+        };
+        let mut input = BufReader::new(open);
+        loop {
+            line.clear();
+            let mut bounded = (&mut input).take(MOST_ROW as u64 + 1);
+            if !matches!(bounded.read_until(b'\n', &mut line), Ok(1..)) {
+                break;
+            }
+            if line.len() > MOST_ROW && line.last() != Some(&b'\n') {
+                if input.skip_until(b'\n').is_err() {
+                    break;
+                }
+            } else if let Some(row) = std::str::from_utf8(&line)
+                .ok()
+                .and_then(|text| serde_json::from_str(text).ok())
+            {
+                accept(row);
+            }
         }
     }
 }
@@ -454,30 +475,63 @@ fn route_key(r: &Ran) -> Option<RouteKey> {
     ))
 }
 
-fn recent_routes(
-    store: &Store,
+/// The ended runs of one action and mode in the last four weeks, for one request.
+/// The ledger is read on first use and only then: a later request makes its own.
+pub(crate) struct Recent {
+    store: Store,
     action: Action,
     mode: Mode,
-) -> impl Iterator<Item = (RouteKey, Ran, Option<Verdict>, bool)> {
-    let now = crate::now();
-    history(store, now - 4 * WEEK).filter_map(move |(r, verdict, applied)| {
-        if r.action != action
-            || r.mode != mode
-            || r.status.is_live()
-            || r.finished > now
-            || r.created < 0
-            || r.finished < r.created
-        {
-            return None;
-        }
-        Some((route_key(&r)?, r, verdict, applied))
-    })
+    runs: std::sync::OnceLock<Vec<(Ran, Option<Verdict>, bool)>>,
 }
 
-pub(crate) fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
+impl Recent {
+    pub(crate) fn new(store: &Store, action: Action, mode: Mode) -> Self {
+        Self {
+            store: store.clone(),
+            action,
+            mode,
+            runs: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Reads the ledger now, away from the async threads.
+    pub(crate) async fn load(self) -> crate::types::Result<Self> {
+        crate::blocking(move || {
+            self.runs();
+            Ok(self)
+        })
+        .await
+    }
+
+    fn runs(&self) -> &[(Ran, Option<Verdict>, bool)] {
+        self.runs.get_or_init(|| {
+            let now = crate::now();
+            history(&self.store, now - 4 * WEEK)
+                .filter(|(r, _, _)| {
+                    r.action == self.action
+                        && r.mode == self.mode
+                        && !r.status.is_live()
+                        && r.finished <= now
+                })
+                .collect()
+        })
+    }
+
+    /// Those with a model and times that make sense.
+    fn routes(&self) -> impl Iterator<Item = (RouteKey, &Ran, Option<Verdict>, bool)> {
+        self.runs().iter().filter_map(|(r, verdict, applied)| {
+            if r.created < 0 || r.finished < r.created {
+                return None;
+            }
+            Some((route_key(r)?, r, *verdict, *applied))
+        })
+    }
+}
+
+pub(crate) fn costs(recent: &Recent) -> RouteCosts {
     let mut costs = HashMap::new();
-    for (key, r, verdict, applied) in recent_routes(store, action, mode) {
-        let accepted = adoption(&r, verdict, applied);
+    for (key, r, verdict, applied) in recent.routes() {
+        let accepted = adoption(r, verdict, applied);
         let cost = costs.entry(key).or_insert_with(Cost::default);
         if let Some(accepted) = accepted {
             cost.accepted.count(accepted);
@@ -500,21 +554,13 @@ pub(crate) fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
 
 /// A reply alone is no evidence. Only explicit decisions or actual patch
 /// adoption count; a failed check may be infrastructure, not model quality.
-pub(crate) fn outcomes(store: &Store, action: Action, mode: Mode) -> HashMap<RouteKey, Share> {
+pub(crate) fn outcomes(recent: &Recent) -> HashMap<RouteKey, Share> {
     let mut out = HashMap::new();
-    let now = crate::now();
-    for (r, verdict, applied) in history(store, now - 4 * WEEK) {
-        if r.action != action
-            || r.mode != mode
-            || r.status != RunStatus::Succeeded
-            || r.finished > now
-        {
-            continue;
-        }
-        let Some(accepted) = adoption(&r, verdict, applied) else {
+    for (r, verdict, applied) in recent.runs() {
+        let Some(accepted) = adoption(r, *verdict, *applied) else {
             continue;
         };
-        let Some(key) = route_key(&r) else { continue };
+        let Some(key) = route_key(r) else { continue };
         let n = out.entry(key).or_insert_with(Share::default);
         n.count(accepted);
     }
@@ -629,23 +675,18 @@ const ENOUGH: u32 = 8;
 
 /// Each route on its own: the narrowest scope with enough judgments, else all recent
 /// runs of the action and mode, however few.
-pub(crate) fn evidence(
-    store: &Store,
-    action: Action,
-    mode: Mode,
-    task_kind: Option<&str>,
-) -> HashMap<RouteKey, Evidence> {
+pub(crate) fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<RouteKey, Evidence> {
     let wanted = task_kind.filter(|s| category(s)).map(|s| (s, family(s)));
     // Exact, related, all: a run counts in its own scope and the wider ones.
     let mut routes: HashMap<RouteKey, [Observations; 3]> = HashMap::new();
-    for (key, r, verdict, applied) in recent_routes(store, action, mode) {
+    for (key, r, verdict, applied) in recent.routes() {
         let narrowest = match (&wanted, r.task_kind.as_deref()) {
             (Some((name, _)), Some(kind)) if kind == *name => 0,
             (Some((_, like)), Some(kind)) if family(kind) == *like => 1,
             _ => 2,
         };
         for scope in &mut routes.entry(key).or_default()[narrowest..] {
-            scope.count(&r, verdict, applied);
+            scope.count(r, verdict, applied);
         }
     }
     let enough = |o: &Observations| o.evidence.adopted.of >= ENOUGH;
@@ -865,6 +906,58 @@ pub fn text(s: &Summary) -> String {
 mod tests {
     use super::*;
     use crate::types::Failure;
+
+    fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
+        super::costs(&Recent::new(store, action, mode))
+    }
+
+    fn evidence(
+        store: &Store,
+        action: Action,
+        mode: Mode,
+        task_kind: Option<&str>,
+    ) -> HashMap<RouteKey, Evidence> {
+        super::evidence(&Recent::new(store, action, mode), task_kind)
+    }
+
+    #[test]
+    fn rows_skip_bad_lines_and_read_on() {
+        let top = std::env::temp_dir().join(format!(
+            "oms-rows-{}-{}",
+            std::process::id(),
+            crate::millis()
+        ));
+        fs::create_dir(&top).unwrap();
+        let file = top.join("runs.jsonl");
+        // A JSON number padded to a line of `len` bytes, without its LF.
+        let line = |n: u32, len: usize| format!("{n:<len$}\n").into_bytes();
+        let older = [
+            line(1, MOST_ROW),
+            line(90, MOST_ROW + 1),
+            line(2, 1),
+            line(91, 5 * MOST_ROW),
+            b"\"\xff\"\n{broken\n\n".to_vec(),
+            b"3\r\n".to_vec(),
+            line(92, 3 * MOST_ROW),
+        ]
+        .concat();
+        fs::write(file.with_extension("jsonl.1"), older).unwrap();
+        // The last line needs no LF, up to the same length.
+        for (len, kept) in [(1, true), (MOST_ROW, true), (MOST_ROW + 1, false)] {
+            let mut last = line(5, len);
+            last.pop();
+            fs::write(&file, [b"4\n".to_vec(), last].concat()).unwrap();
+            let mut seen = Vec::new();
+            rows(&file, |n: u32| seen.push(n));
+            let want: &[u32] = if kept {
+                &[1, 2, 3, 4, 5]
+            } else {
+                &[1, 2, 3, 4]
+            };
+            assert_eq!(seen, want, "{len}");
+        }
+        let _ = fs::remove_dir_all(top);
+    }
 
     #[test]
     fn evidence_prefers_categories_with_enough_judgments() {
@@ -1248,7 +1341,7 @@ mod tests {
             ran(&store, &judged_run, "scoped");
             judged(&store, id, Verdict::Accepted);
         }
-        let scores = outcomes(&store, Action::Delegate, Mode::Write);
+        let scores = outcomes(&Recent::new(&store, Action::Delegate, Mode::Write));
         for config in [None, Some("a"), Some("b")] {
             let key = (
                 "scoped".to_string(),

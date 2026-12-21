@@ -635,7 +635,9 @@ these hold:
   model ID, Pi version, context window and effort settings. Name it once to
   start or after a change. For loopback only, a `fast` read-only `ask` with
   `prefer-local` or `local-only` can instead try a new model without required
-  tools (task ≤4,096 bytes, declared input ≤4,096 tokens). Discovery itself
+  tools (task ≤4,096 bytes, declared input ≤4,096 and output ≤1,024 tokens).
+  These are admission estimates, not generation limits. OMS stops the trial
+  after 60 seconds or the caller's shorter timeout. Discovery itself
   never sends a test prompt. Success does not establish tool use or quality.
   Replacing weights behind identical metadata is not detectable.
 - the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless

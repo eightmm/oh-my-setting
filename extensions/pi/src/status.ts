@@ -488,7 +488,7 @@ const evidence28d = (e: RouteEvidence | null | undefined): string => {
 const routeRow = (c: RouteRow): string =>
 	`${c.rank ?? "-"} ${c.provider} ${c.model} ${c.billing} ${
 		c.excluded ??
-		[c.effort, c.route_id, c.state, c.read && `read ${c.read}`, c.write && `write ${c.write}`, evidence28d(c.evidence_28d)]
+		[c.effort, c.route_id, c.state, c.read && `read ${c.read}`, c.write && `write ${c.write}`, evidence28d(c.evidence_28d), c.automatic_exclusion && `not automatic: ${c.automatic_exclusion}`]
 			.filter(Boolean)
 			.join(" ")
 	}`;

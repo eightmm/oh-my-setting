@@ -677,6 +677,7 @@ export interface RouteRow {
 	route_id?: string;
 	/** Why this route cannot take the request now; absent when it can. */
 	excluded?: string;
+	automatic_exclusion?: string;
 	effort?: string;
 	/** The state the core names for this route; absent when it names none. */
 	state?: string;

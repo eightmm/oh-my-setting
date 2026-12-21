@@ -55,6 +55,7 @@ impl Want<'_> {
             && !self.requirements.tools
             && self.task_bytes <= 4096
             && self.requirements.input_tokens.unwrap_or_default() <= 4096
+            && self.requirements.output_tokens.unwrap_or_default() <= 1024
             && matches!(
                 self.requirements.preference,
                 Some(Preference::PreferLocal | Preference::LocalOnly)
@@ -90,11 +91,23 @@ pub struct Choice {
     pub model: ModelInfo,
     #[serde(skip)]
     evidence_rank: Option<(bool, u8, Option<i64>)>,
+    #[serde(skip)]
+    trial: bool,
     pub effort: Option<String>,
     pub reasons: Vec<String>,
 }
 
+const TRIAL_SECS: u64 = 60;
+
 impl Choice {
+    pub(crate) fn timeout_secs(&self, limit: u64) -> u64 {
+        if self.trial {
+            limit.min(TRIAL_SECS)
+        } else {
+            limit
+        }
+    }
+
     pub(crate) fn identity(&self, s: &Status) -> String {
         let m = &self.model;
         crate::cache::name(
@@ -290,7 +303,7 @@ pub struct Excluded {
     pub reason: Failure,
 }
 
-/// Looks at `ids` in this order.
+/// Looks at `ids` in this order. `history` is used only where it can change the order.
 pub fn plan(
     want: &Want<'_>,
     ids: &[&str],
@@ -299,6 +312,19 @@ pub fn plan(
     project: &Project,
     shaky: &dyn Fn(&str) -> bool,
     history: Option<&crate::store::Store>,
+) -> Result<Plan> {
+    let recent = history.map(|store| crate::usage::Recent::new(store, want.action, want.mode));
+    plan_over(want, ids, statuses, cfg, project, shaky, recent.as_ref())
+}
+
+pub(crate) fn plan_over(
+    want: &Want<'_>,
+    ids: &[&str],
+    statuses: &[Status],
+    cfg: &Config,
+    project: &Project,
+    shaky: &dyn Fn(&str) -> bool,
+    history: Option<&crate::usage::Recent>,
 ) -> Result<Plan> {
     let main = want.main_provider.and_then(vendor);
     let mut excluded = Vec::new();
@@ -457,12 +483,12 @@ pub fn plan(
             && want.model.is_none()
             && !want.resume
     });
-    if let Some(store) = history.filter(|_| {
+    if let Some(recent) = history.filter(|_| {
         want.requirements.task_kind.is_some()
             || matches!(pref, Preference::QualityFirst | Preference::LatencyFirst)
     }) {
         let kind = want.requirements.task_kind.as_deref();
-        let data = crate::usage::evidence(store, want.action, want.mode, kind);
+        let data = crate::usage::evidence(recent, kind);
         // Never score a new route as a failure, or compare per-category evidence
         // with broader history. Keep a recent outage and author diversity ahead.
         let sample = |c: &Choice| data.get(&c.route_key(statuses));
@@ -515,9 +541,8 @@ pub fn plan(
                 )
             })
         });
-    } else if let Some(store) = history {
-        let scores =
-            std::cell::LazyCell::new(|| crate::usage::outcomes(store, want.action, want.mode));
+    } else if let Some(recent) = history {
+        let scores = std::cell::LazyCell::new(|| crate::usage::outcomes(recent));
         for tied in ranked
             .chunk_by_mut(|a, b| a.0 == b.0)
             .filter(|t| t.len() > 1)
@@ -743,6 +768,16 @@ fn recent_observation(at: Option<i64>, now: i64) -> bool {
     at.is_some_and(|t| (0..=28 * 86_400).contains(&now.saturating_sub(t)))
 }
 
+/// A named preview can be valid even when a local model lacks experience
+/// for automatic selection. Keep that distinction visible on the same row.
+pub(crate) fn automatic_exclusion(want: &Want<'_>, model: &ModelInfo) -> Option<String> {
+    let lane = match lane(want) {
+        Ok(lane) => lane,
+        Err(why) => return Some(why.into()),
+    };
+    eligible(want, model, lane).err()
+}
+
 /// Why a model may take this request unnamed, or why it may not.
 fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Result<String, String> {
     let now = crate::now();
@@ -764,7 +799,9 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
         .ok_or("its context window is not known")?;
     context_budget(want, window)?;
     let Some(verified) = model.last_verified_at else {
-        return Ok("local: reachable; first read-only trial, quality and tools unknown".into());
+        return Ok(format!(
+            "local: reachable; first read-only trial (at most {TRIAL_SECS}s), quality and tools unknown"
+        ));
     };
     if lane == "matched experience" {
         let recent = |at| recent_observation(at, now);
@@ -851,6 +888,7 @@ fn local(
             };
             let mut choice =
                 candidate(&named, status, cfg, project, false).map_err(|e| e.message)?;
+            choice.trial = model.last_verified_at.is_none();
             for line in &mut choice.reasons {
                 if line == "model requested" {
                     line.clone_from(&reason);
@@ -1034,6 +1072,7 @@ pub(crate) fn candidate(
     let choice = Choice {
         provider: id.into(),
         evidence_rank: None,
+        trial: false,
         model,
         effort,
         reasons,
@@ -2153,6 +2192,13 @@ mod tests {
         let routes = go(&strict, &two).unwrap();
         assert_eq!(ids(&routes), ["pi", "pi"]);
         assert_eq!(routes.choices[1].model.id, "other/model");
+        let mut cold = two.clone();
+        cold.last_mut().unwrap().models[1].last_verified_at = None;
+        let ranked = go(&strict, &cold).unwrap();
+        assert_eq!(ranked.choices[0].model.id, "other/model");
+        assert_eq!(ranked.choices[0].timeout_secs(300), 300);
+        assert_eq!(ranked.choices[1].timeout_secs(300), 60);
+        assert_eq!(ranked.choices[1].timeout_secs(15), 15);
         assert_ne!(
             routes.choices[0].identity(two.last().unwrap()),
             routes.choices[1].identity(two.last().unwrap())
@@ -2304,6 +2350,66 @@ mod tests {
             ..fast(Action::Ask)
         };
         assert_eq!(ids(&go(&named, &s).unwrap()), ["claude"]);
+    }
+
+    #[test]
+    fn one_request_ranks_and_explains_over_one_reading_of_the_ledger() {
+        use crate::types::{RunRecord, RunStatus, Verdict};
+        use crate::usage::{self, Recent};
+        let top = std::env::temp_dir().join(format!(
+            "oms-recent-{}-{}",
+            std::process::id(),
+            crate::millis()
+        ));
+        std::fs::create_dir(&top).unwrap();
+        let store = crate::store::Store::open(&top.join("state")).unwrap();
+        let s = all();
+        let w = want(Action::Delegate);
+        let over = |w: &Want<'_>, recent: &Recent| {
+            let ids = w.provider.map_or(vec!["codex", "claude"], |id| vec![id]);
+            let (cfg, project) = (Config::default(), Project::default());
+            super::plan_over(w, &ids, &s, &cfg, &project, &|_| false, Some(recent)).unwrap()
+        };
+        let fresh = || Recent::new(&store, w.action, w.mode);
+        let first = over(&w, &fresh());
+        assert_eq!(ids(&first), ["codex", "claude"]);
+
+        // A named provider needs no ranking, so nothing is read yet.
+        let recent = fresh();
+        let named = Want {
+            provider: Some("codex"),
+            ..want(Action::Delegate)
+        };
+        over(&named, &recent);
+        for choice in &first.choices {
+            let verdict = match choice.provider.as_str() {
+                "claude" => Verdict::Accepted,
+                _ => Verdict::Rejected,
+            };
+            for n in 0..8 {
+                let id = format!("{}-{n}", choice.provider);
+                let mut run = RunRecord::new(id, w.action, w.mode, "task".into(), "/tmp".into());
+                run.provider = Some(choice.provider.clone());
+                run.model = Some(choice.model.id.clone());
+                run.status = RunStatus::Succeeded;
+                run.finished_at = Some(run.created_at);
+                usage::ran(&store, &run, &choice.provider);
+                usage::judged(&store, &run.id, verdict);
+            }
+        }
+        assert_eq!(ids(&over(&w, &recent)), ["claude", "codex"]);
+
+        // Ranked once, the view no longer needs the ledger; another request does.
+        std::fs::remove_file(store.usage().join("runs.jsonl")).unwrap();
+        assert_eq!(ids(&over(&w, &recent)), ["claude", "codex"]);
+        let (costs, evidence) = (usage::costs(&recent), usage::evidence(&recent, None));
+        for (choice, yes) in first.choices.iter().zip([0, 8]) {
+            let key = choice.route_key(&s);
+            assert_eq!((costs[&key].1.of, costs[&key].1.yes), (8, yes));
+            assert_eq!((evidence[&key].runs, evidence[&key].adopted.yes), (8, yes));
+        }
+        assert_eq!(ids(&over(&w, &fresh())), ["codex", "claude"]);
+        let _ = std::fs::remove_dir_all(top);
     }
 
     #[test]

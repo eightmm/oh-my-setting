@@ -8,6 +8,7 @@ use crate::routing::{Plan, Want};
 use crate::types::{
     Action, Failure, FailureKind, Mode, Preference, Result, RunRecord, RunRequest, RunStatus,
 };
+use crate::usage::Recent;
 use crate::{billing, cache, routing, scrub, workspace};
 use std::collections::HashMap;
 use std::path::Path;
@@ -482,7 +483,9 @@ impl Manager {
                 .map(|url| async move { (url, crate::provider::pi::gauges(url).await) }),
         )
         .await;
-        let plan = self.plan(&req, ids, &wanted, &statuses, local, size);
+        let recent = Recent::new(&self.store, req.action, req.mode());
+        let recent = recent.load().await?;
+        let plan = self.plan(&req, ids, &wanted, &statuses, local, size, &recent);
         let mut result = match &plan {
             Ok(p) => {
                 let mut info = p.json();
@@ -500,17 +503,9 @@ impl Manager {
         };
         let project = Project::load(Path::new(&req.cwd))?;
         let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
-        let store = self.store.clone();
-        let (action, mode, kind) = (req.action, req.mode(), req.requirements.task_kind.clone());
-        let evidence = crate::blocking(move || {
-            Ok(crate::usage::evidence(
-                &store,
-                action,
-                mode,
-                kind.as_deref(),
-            ))
-        })
-        .await?;
+        let kind = req.requirements.task_kind.clone();
+        let evidence =
+            crate::blocking(move || Ok(crate::usage::evidence(&recent, kind.as_deref()))).await?;
         let mut routes = Vec::new();
         let now = crate::now();
         let mut total = 0;
@@ -569,6 +564,13 @@ impl Manager {
                         } else {
                             "discovered"
                         });
+                        if selected.is_none()
+                            && local == Some(s.id.as_str())
+                            && m.billing == Some(Billing::Local)
+                            && let Some(reason) = routing::automatic_exclusion(&want, m)
+                        {
+                            row["automatic_exclusion"] = json!(reason);
+                        }
                         row["route_id"] = json!(c.identity(s));
                         row["effort"] = json!(c.effort);
                         row["reasons"] = json!(c.reasons);
@@ -591,13 +593,10 @@ impl Manager {
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
         let (req, size) = self.preview(req).await?;
-        let (mut plan, statuses) = self.route_sized(&req, size).await?;
-        // The dry run explains observed costs only after eligibility and
-        // ranking. Actual starts call route_sized directly and pay no extra scan.
-        let store = self.store.clone();
-        let costs =
-            crate::blocking(move || Ok(crate::usage::costs(&store, req.action, req.mode())))
-                .await?;
+        // The dry run explains observed costs, so it needs the ledger anyway: read it
+        // once, for the ranking too. Actual starts read it only if the ranking does.
+        let (mut plan, statuses, recent) = self.route_over(&req, size, true).await?;
+        let costs = crate::blocking(move || Ok(crate::usage::costs(&recent))).await?;
         let mut ranked = Vec::new();
         for choice in plan.choices.iter_mut().chain(plan.local_option.iter_mut()) {
             let sample = costs.get(&choice.route_key(&statuses));
@@ -650,12 +649,27 @@ impl Manager {
         req: &RunRequest,
         diff: Option<usize>,
     ) -> Result<(Plan, Vec<Status>)> {
+        let (plan, statuses, _) = self.route_over(req, diff, false).await?;
+        Ok((plan, statuses))
+    }
+
+    /// With the runs it ranked over, read before the ranking if `load`.
+    async fn route_over(
+        &self,
+        req: &RunRequest,
+        diff: Option<usize>,
+        load: bool,
+    ) -> Result<(Plan, Vec<Status>, Recent)> {
         let (ids, wanted) = self.wanted(req)?;
         let local = self.local(req, |id| self.kept_status(id));
         let asked: Vec<&str> = wanted.iter().copied().chain(local).collect();
         let statuses = self.routing_statuses(&asked, local, req).await?;
-        let plan = self.plan(req, ids, &wanted, &statuses, local, diff)?;
-        Ok((plan, statuses))
+        let mut recent = Recent::new(&self.store, req.action, req.mode());
+        if load {
+            recent = recent.load().await?;
+        }
+        let plan = self.plan(req, ids, &wanted, &statuses, local, diff, &recent)?;
+        Ok((plan, statuses, recent))
     }
 
     async fn routing_statuses(
@@ -681,7 +695,8 @@ impl Manager {
         let found = |id: &str| statuses.iter().find(|s| s.id == id).cloned();
         let local = self.local(req, found);
         let diff = (req.action != Action::Review).then_some(0);
-        self.plan(req, ids, &wanted, statuses, local, diff)
+        let recent = Recent::new(&self.store, req.action, req.mode());
+        self.plan(req, ids, &wanted, statuses, local, diff, &recent)
     }
 
     /// The login whose models on computers of the user's may take `req` unnamed: one
@@ -864,6 +879,7 @@ impl Manager {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
         req: &RunRequest,
@@ -872,6 +888,7 @@ impl Manager {
         statuses: &[Status],
         local: Option<&str>,
         diff: Option<usize>,
+        recent: &Recent,
     ) -> Result<Plan> {
         let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
         let provider = req.provider.as_ref().map(|_| wanted[0]);
@@ -883,14 +900,14 @@ impl Manager {
                 .get(id)
                 .is_some_and(|(count, last)| *count >= 2 && now - last < 600)
         };
-        let mut plan = routing::plan(
+        let mut plan = routing::plan_over(
             &want,
             wanted,
             statuses,
             &self.cfg,
             &project,
             &shaky,
-            Some(&self.store),
+            Some(recent),
         )?;
         if req.provider.is_none()
             && req

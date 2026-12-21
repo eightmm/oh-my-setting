@@ -965,8 +965,18 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
             .to_string()
             .contains("first read-only trial")
     );
-    details["requirements"]["tools"] = json!(true);
-    assert!(c.call("route.resolve", details).unwrap()["refusal"].is_string());
+    for (key, value) in [
+        ("output_tokens", json!(1025)),
+        ("input_tokens", json!(4097)),
+        ("tools", json!(true)),
+    ] {
+        let mut denied = details.clone();
+        denied["requirements"][key] = value;
+        assert!(
+            c.call("route.resolve", denied).unwrap()["refusal"].is_string(),
+            "{key}"
+        );
+    }
     assert!(rig.model_calls().is_empty());
     // Credit only the model actually served, not the fixture's default "served" alias.
     rig.put("pi.reply", &format!("{}\n", json!({"type":"message_end","message":{"role":"assistant","model":"ollama/qwen-9-coder","content":[{"type":"text","text":"summary"}],"stopReason":"stop"}})));
@@ -980,6 +990,14 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     assert_eq!(row["state"], "task-tested");
     assert_eq!(row["evidence_28d"]["adopted"]["of"], 0, "{row}");
     assert!(row["evidence_28d"]["posterior_percent"].is_null());
+    let writing = c.call("route.resolve", json!({"action":"delegate", "task":"change", "mode":"write", "profile":"deep", "cwd":rig.repo, "details":true, "requirements":{"preference":"local-only"}})).unwrap();
+    let option = &writing["routes"][0];
+    assert_eq!(
+        option["automatic_exclusion"], "no recent patch with a passing check",
+        "{writing}"
+    );
+    assert!(option["route_id"].is_string() && option["rank"].is_null());
+    assert_eq!(rig.model_calls().len(), 1);
     // Picked by OMS, Pi offers only its plans.
     let run = c.finish("look", json!({"provider": "pi"}));
     assert_eq!(run["model"], "github-copilot/claude-sonnet-9", "{run}");
