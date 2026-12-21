@@ -526,6 +526,10 @@ fn bare(url: &str) -> String {
 
 /// Within this, a server of the user's answers or counts as down.
 const ANSWER: Duration = Duration::from_secs(1);
+/// Total budget for checking all local routing candidates together.
+const ROUTE_HEALTH_DEADLINE: Duration = Duration::from_millis(1250);
+/// Most distinct local servers checked in one sweep.
+const MAX_HEALTH_SERVERS: usize = 8;
 /// How long one answer about a server holds, for every session of this user.
 pub const HEALTH_SECS: i64 = 60;
 
@@ -564,6 +568,21 @@ async fn listing(endpoint: &str) -> Listed {
     }
 }
 
+async fn cached_listing(
+    store: &crate::store::Store,
+    endpoint: &str,
+    anew: bool,
+) -> Option<(Listed, i64)> {
+    let name = crate::cache::name("local", &[endpoint]);
+    let fresh = |_: &Listed, age: i64| age < HEALTH_SECS;
+    // Down is an answer too: an error would hold off the next look for minutes.
+    let read = async |_| Ok(listing(endpoint).await);
+    let reading = crate::cache::shared(store, &name, anew, fresh, read)
+        .await
+        .ok()?;
+    Some((reading.value?, reading.observed_at))
+}
+
 /// One bounded, keyless list per distinct loopback server for the Hub. Do not
 /// change routing's cache or treat a list as a successful model run.
 pub async fn panel_health(providers: &mut [Status]) {
@@ -575,7 +594,7 @@ pub async fn panel_health(providers: &mut [Status]) {
             && !endpoints.contains(&url)
         {
             endpoints.push(url);
-            if endpoints.len() == 8 {
+            if endpoints.len() == MAX_HEALTH_SERVERS {
                 break;
             }
         }
@@ -597,23 +616,49 @@ pub async fn panel_health(providers: &mut [Status]) {
     }
 }
 
+/// Fills `health` for all local candidates in `models` using the shared cached
+/// listing per distinct endpoint, concurrently up to `MAX_HEALTH_SERVERS`
+/// within `ROUTE_HEALTH_DEADLINE`. Unchecked or timed-out endpoints stay
+/// unknown (`None`).
+pub(crate) async fn route_health(store: &crate::store::Store, models: &mut [ModelInfo]) {
+    let mut endpoints = Vec::new();
+    for model in models.iter().filter(|m| m.last_verified_at.is_some()) {
+        if let Some(url) = model.endpoint.as_deref()
+            && !endpoints.contains(&url)
+        {
+            endpoints.push(url);
+            if endpoints.len() == MAX_HEALTH_SERVERS {
+                break;
+            }
+        }
+    }
+    let deadline = tokio::time::Instant::now() + ROUTE_HEALTH_DEADLINE;
+    let answers = crate::runs::together(endpoints.into_iter().map(|url| async move {
+        let reading = tokio::time::timeout_at(deadline, cached_listing(store, url, false))
+            .await
+            .ok()
+            .flatten();
+        (url.to_owned(), reading)
+    }))
+    .await;
+    for model in models.iter_mut() {
+        if model.endpoint.is_some() {
+            model.health = answers
+                .iter()
+                .find(|(url, _)| model.endpoint.as_ref() == Some(url))
+                .and_then(|(_, reading)| reading.as_ref())
+                .map(|(listed, at)| health_of(model, listed, *at));
+        }
+    }
+}
+
 /// Whether the server of a model on a computer of the user's lists it now, from an
 /// answer of the last minute when one is kept and `anew` is false. None for any other
 /// model.
 pub async fn health(store: &crate::store::Store, model: &ModelInfo, anew: bool) -> Option<Health> {
     let endpoint = model.endpoint.as_deref()?;
-    let name = crate::cache::name("local", &[endpoint]);
-    let fresh = |_: &Listed, age: i64| age < HEALTH_SECS;
-    // Down is an answer too: an error would hold off the next look for minutes.
-    let read = async |_| Ok(listing(endpoint).await);
-    let reading = crate::cache::shared(store, &name, anew, fresh, read)
-        .await
-        .ok()?;
-    Some(health_of(
-        model,
-        reading.value.as_ref()?,
-        reading.observed_at,
-    ))
+    let (listed, observed_at) = cached_listing(store, endpoint, anew).await?;
+    Some(health_of(model, &listed, observed_at))
 }
 
 /// The last answer about the server of a model, however old, without asking it.
@@ -648,10 +693,17 @@ async fn served(base: &str) -> std::result::Result<Vec<String>, String> {
     listed(&answer)
 }
 
-/// A loopback server may also be serving other clients. Only a positive
-/// reading adds backpressure. Never probe remote hosts, send credentials,
-/// retain labels, or infer capacity from the name of a model.
-pub async fn pressure(endpoint: &str, workers: usize) -> Option<&'static str> {
+/// Load gauges read from a loopback server's `/metrics` endpoint.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Serialize)]
+pub(crate) struct Load {
+    pub(crate) running: Option<usize>,
+    pub(crate) waiting: Option<usize>,
+    pub(crate) kv_fraction: Option<f64>,
+}
+
+/// Loopback `/metrics` gauges, bounded and keyless. Never probe remote hosts,
+/// send credentials, retain labels, or infer capacity from the name of a model.
+pub(crate) async fn gauges(endpoint: &str) -> Option<Load> {
     let to = address(endpoint)?;
     if to.tls || !to.loopback() || to.path.trim_end_matches('/') != "/v1" {
         return None;
@@ -664,10 +716,27 @@ pub async fn pressure(endpoint: &str, workers: usize) -> Option<&'static str> {
     if head.split_whitespace().nth(1) != Some("200") {
         return None;
     }
-    load(body, workers)
+    parse_gauges(body)
 }
 
-fn load(body: &str, workers: usize) -> Option<&'static str> {
+/// A loopback server may also be serving other clients. Only a positive
+/// reading adds backpressure. Never probe remote hosts, send credentials,
+/// retain labels, or infer capacity from the name of a model.
+pub async fn pressure(endpoint: &str, workers: usize) -> Option<&'static str> {
+    pressure_of(gauges(endpoint).await?, workers)
+}
+
+fn whole(value: f64) -> Option<usize> {
+    // 2^53 - 1: largest integer represented exactly in f64.
+    const MAX_EXACT: f64 = 9_007_199_254_740_991.0;
+    if !value.is_finite() || value < 0.0 || value.fract() != 0.0 || value > MAX_EXACT {
+        return None;
+    }
+    usize::try_from(value as u64).ok()
+}
+
+fn parse_gauges(body: &str) -> Option<Load> {
+    let mut out = Load::default();
     for line in body.lines() {
         let Some((name, rest)) = line.split_once(['{', ' ']) else {
             continue;
@@ -684,21 +753,43 @@ fn load(body: &str, workers: usize) -> Option<&'static str> {
             continue;
         }
         match name {
-            // This gauge already includes OMS requests. Adding the slot
-            // count again would throttle the same client twice.
-            "vllm:num_requests_running" if value.fract() == 0.0 && value >= workers as f64 => {
-                return Some("active generations reached the local worker limit");
+            "vllm:num_requests_running" => {
+                if let Some(n) = whole(value) {
+                    out.running = Some(out.running.map_or(n, |cur| cur.max(n)));
+                }
             }
-            "vllm:num_requests_waiting" if value > 0.0 => {
-                return Some("inference queue is backed up");
+            "vllm:num_requests_waiting" => {
+                if let Some(n) = whole(value) {
+                    out.waiting = Some(out.waiting.map_or(n, |cur| cur.max(n)));
+                }
             }
-            "vllm:kv_cache_usage_perc" if (0.95..=1.0).contains(&value) => {
-                return Some("inference KV cache is at least 95% full");
+            "vllm:kv_cache_usage_perc" if (0.0..=1.0).contains(&value) => {
+                let value = if value == 0.0 { 0.0 } else { value };
+                out.kv_fraction = Some(out.kv_fraction.map_or(value, |cur| cur.max(value)));
             }
             _ => {}
         }
     }
-    None
+    (out.running.is_some() || out.waiting.is_some() || out.kv_fraction.is_some()).then_some(out)
+}
+
+fn pressure_of(load: Load, workers: usize) -> Option<&'static str> {
+    // `running` already includes OMS requests. Adding the slot count again
+    // would throttle the same client twice.
+    if load.running.is_some_and(|n| n >= workers) {
+        Some("active generations reached the local worker limit")
+    } else if load.waiting.is_some_and(|n| n > 0) {
+        Some("inference queue is backed up")
+    } else if load.kv_fraction.is_some_and(|v| (0.95..=1.0).contains(&v)) {
+        Some("inference KV cache is at least 95% full")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn load(body: &str, workers: usize) -> Option<&'static str> {
+    pressure_of(parse_gauges(body)?, workers)
 }
 
 /// The most of an answer that is read.
@@ -1031,5 +1122,228 @@ mod tests {
         ] {
             assert!(!is_at(url, "chatgpt.com"), "{url}");
         }
+    }
+
+    fn temp_store(tag: &str) -> (PathBuf, crate::store::Store) {
+        let dir = std::env::temp_dir().join(format!(
+            "oms-pi-test-{tag}-{}-{}",
+            std::process::id(),
+            crate::millis()
+        ));
+        let store = crate::store::Store::open(&dir).unwrap();
+        (dir, store)
+    }
+
+    #[tokio::test]
+    async fn route_health_deduplicates_shared_endpoint_and_reuses_cache() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().take(1).flatten() {
+                stream.set_read_timeout(Some(ANSWER)).unwrap();
+                let _ = stream.read(&mut [0; 1024]);
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.write_all(
+                    b"HTTP/1.0 200 OK\r\n\r\n{\"data\":[{\"id\":\"a\"},{\"id\":\"b\"}]}",
+                );
+            }
+        });
+        let endpoint = format!("http://127.0.0.1:{port}/v1");
+        let (dir, store) = temp_store("route-health-dedup");
+        let mut models = vec![
+            ModelInfo {
+                endpoint: Some(endpoint.clone()),
+                execution_location: Some(Location::Local),
+                ..ModelInfo::named("vllm/a")
+            },
+            ModelInfo {
+                endpoint: Some(endpoint.clone()),
+                execution_location: Some(Location::Local),
+                ..ModelInfo::named("vllm/missing")
+            },
+            ModelInfo::named("openai-codex/cloud"),
+        ];
+        models[0].last_verified_at = Some(crate::now());
+        route_health(&store, &mut models).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(models[0].health.as_ref().is_some_and(|h| h.up));
+        assert!(models[1].health.as_ref().is_some_and(|h| {
+            !h.up
+                && h.why
+                    .as_deref()
+                    .is_some_and(|w| w.contains("does not list missing"))
+        }));
+        assert_eq!(models[2].health, None);
+
+        // Second sweep and single-model health()/kept_health() reuse the same cache entry.
+        route_health(&store, &mut models).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let single = health(&store, &models[0], false).await.unwrap();
+        assert_eq!(single, models[0].health.clone().unwrap());
+        assert_eq!(kept_health(&store, &models[0]), Some(single));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn route_health_bounds_concurrent_servers_and_total_deadline() {
+        use std::io::{Read, Write};
+        let fast = |id: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                for mut stream in listener.incoming().take(1).flatten() {
+                    stream.set_read_timeout(Some(ANSWER)).unwrap();
+                    let _ = stream.read(&mut [0; 1024]);
+                    let reply =
+                        format!("HTTP/1.0 200 OK\r\n\r\n{{\"data\":[{{\"id\":\"{id}\"}}]}}");
+                    let _ = stream.write_all(reply.as_bytes());
+                }
+            });
+            format!("http://127.0.0.1:{port}/v1")
+        };
+        let stalled: Vec<_> = (0..3)
+            .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+            .collect();
+        let stall = |i: usize| format!("http://{}/v1", stalled[i].local_addr().unwrap());
+        let (dir, store) = temp_store("route-health-bound");
+        let mut models = Vec::new();
+        // 6 fast servers + 2 stalling servers = 8 checked, plus 1 extra server past the bound.
+        for _ in 0..6 {
+            models.push(ModelInfo {
+                endpoint: Some(fast("ok")),
+                ..ModelInfo::named("vllm/ok")
+            });
+        }
+        for i in 0..2 {
+            models.push(ModelInfo {
+                endpoint: Some(stall(i)),
+                ..ModelInfo::named("vllm/slow")
+            });
+        }
+        models.push(ModelInfo {
+            endpoint: Some(stall(2)),
+            health: Some(Health {
+                up: true,
+                why: None,
+                checked_at: 1,
+            }),
+            ..ModelInfo::named("vllm/extra")
+        });
+        for m in &mut models {
+            m.last_verified_at = Some(crate::now());
+        }
+        let began = std::time::Instant::now();
+        route_health(&store, &mut models).await;
+        // Two stalling servers run concurrently within the ~1.25s total deadline (not 2s+).
+        assert!(began.elapsed() < Duration::from_millis(1600));
+        for m in &models[..6] {
+            assert!(m.health.as_ref().is_some_and(|h| h.up));
+        }
+        for m in &models[6..8] {
+            assert!(!m.health.as_ref().is_some_and(|h| h.up));
+        }
+        // Server beyond MAX_HEALTH_SERVERS stays unknown, never inferred or left stale.
+        assert_eq!(models[8].health, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn gauges_and_pressure_parse_and_reject_invalid_metrics() {
+        use std::io::{Read, Write};
+        // Reject invalid values and return None when no valid gauge is present.
+        assert_eq!(parse_gauges(""), None);
+        assert_eq!(
+            parse_gauges(
+                "vllm:num_requests_running -1\n\
+                 vllm:num_requests_running 1.5\n\
+                 vllm:num_requests_running NaN\n\
+                 vllm:num_requests_running inf\n\
+                 vllm:num_requests_waiting -2\n\
+                 vllm:num_requests_waiting 0.5\n\
+                 vllm:kv_cache_usage_perc -0.1\n\
+                 vllm:kv_cache_usage_perc 1.01\n\
+                 vllm:kv_cache_usage_perc 99"
+            ),
+            None
+        );
+        let parsed = parse_gauges(
+            "# HELP vllm:num_requests_running 9\n\
+             vllm:num_requests_running{engine=\"0\"} 2.0\n\
+             vllm:num_requests_waiting{engine=\"0\"} 0\n\
+             vllm:kv_cache_usage_perc{model_name=\"a b\"} 5.0e-1\n\
+             vllm:kv_cache_usage_perc 99",
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            Load {
+                running: Some(2),
+                waiting: Some(0),
+                kv_fraction: Some(0.5),
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap(),
+            json!({"running": 2, "waiting": 0, "kv_fraction": 0.5})
+        );
+
+        let serve = |reply: &'static [u8]| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let requests = if reply.starts_with(b"HTTP/1.0 200") {
+                    3
+                } else {
+                    1
+                };
+                for mut stream in listener.incoming().take(requests).flatten() {
+                    stream.set_read_timeout(Some(ANSWER)).unwrap();
+                    let _ = stream.read(&mut [0; 1024]);
+                    let _ = stream.write_all(reply);
+                }
+            });
+            port
+        };
+        let ok_port = serve(
+            b"HTTP/1.0 200 OK\r\n\r\n\
+              vllm:num_requests_running{engine=\"0\"} 1\n\
+              vllm:num_requests_waiting 0\n\
+              vllm:kv_cache_usage_perc 0.42\n",
+        );
+        let endpoint = format!("http://127.0.0.1:{ok_port}/v1");
+        assert_eq!(
+            gauges(&endpoint).await,
+            Some(Load {
+                running: Some(1),
+                waiting: Some(0),
+                kv_fraction: Some(0.42),
+            })
+        );
+        assert_eq!(pressure(&endpoint, 2).await, None);
+        assert!(pressure(&endpoint, 1).await.is_some());
+
+        // Non-loopback, TLS, non-/v1 path, and non-200 status return None.
+        assert_eq!(gauges("http://gpu-box:8000/v1").await, None);
+        assert_eq!(
+            gauges(&format!("https://127.0.0.1:{ok_port}/v1")).await,
+            None
+        );
+        assert_eq!(
+            gauges(&format!("http://127.0.0.1:{ok_port}/v2")).await,
+            None
+        );
+        let err_port = serve(b"HTTP/1.0 500 Internal Server Error\r\n\r\n");
+        assert_eq!(
+            gauges(&format!("http://127.0.0.1:{err_port}/v1")).await,
+            None
+        );
     }
 }

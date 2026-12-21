@@ -23,6 +23,12 @@ impl Manager {
         call: Call<'_>,
         cancelled: watch::Receiver<bool>,
     ) -> Result<()> {
+        if self.local_only(call.req) && !call.choice.model.on_this_host() {
+            return Err(Failure::new(
+                FailureKind::PermissionDenied,
+                "local-only: refused a non-local worker",
+            ));
+        }
         let mode = call.req.mode();
         let checkout = match mode {
             Mode::Write => {

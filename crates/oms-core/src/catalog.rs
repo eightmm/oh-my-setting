@@ -211,6 +211,7 @@ fn picks(status: &Status, cfg: &Config) -> BTreeMap<String, Vec<&'static str>> {
         (Profile::Deep, "deep"),
     ] {
         let want = Want {
+            requirements: Default::default(),
             action: Action::Ask,
             mode: Mode::ReadOnly,
             profile,

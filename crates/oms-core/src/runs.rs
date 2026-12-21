@@ -133,7 +133,7 @@ pub struct Manager {
     /// Readings in a row whose limits could not be read, per login.
     unread: Mutex<HashMap<String, u32>>,
     /// When a run of each login and model last succeeded; read from the records once.
-    verified: Mutex<Option<HashMap<Tried, i64>>>,
+    verified: Mutex<Option<HashMap<Tried, crate::provider::Observed>>>,
     /// How often an identical request already failed in this process.
     repeats: Mutex<HashMap<String, u32>>,
     /// The last withdrawal of a yes to every run, in milliseconds, by session and

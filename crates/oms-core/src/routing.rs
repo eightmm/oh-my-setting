@@ -4,13 +4,16 @@ use crate::{
     billing,
     config::{Config, OnExhausted, Project},
     provider::{Auth, Billing, Capability, ModelInfo, Status, Support, vendor},
-    types::{Action, Attempt, Failure, FailureKind, Mode, Profile, Result},
+    types::{
+        Action, Attempt, Failure, FailureKind, Mode, Preference, Profile, Requirements, Result,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
 pub struct Want<'a> {
+    pub requirements: Requirements,
     pub action: Action,
     pub mode: Mode,
     pub profile: Profile,
@@ -47,10 +50,13 @@ impl Want<'_> {
     /// A provider may report an alias. Neither the requested route nor its
     /// reported identity is an independent checker on the same account.
     fn made_by(&self, login: &str, model: &str) -> bool {
-        let Some(a) = self.author.filter(|a| a.login == login) else {
+        let Some(a) = self.author else {
             return false;
         };
         let id = crate::served::normalize(model);
+        if a.login != login && matches!(id.as_str(), "auto" | "default" | "unknown" | "") {
+            return false;
+        }
         [a.model, a.served]
             .into_iter()
             .flatten()
@@ -72,6 +78,24 @@ pub struct Choice {
 }
 
 impl Choice {
+    pub(crate) fn identity(&self, s: &Status) -> String {
+        let m = &self.model;
+        crate::cache::name(
+            "route",
+            &[
+                &s.provider,
+                &s.id,
+                s.account.as_deref().unwrap_or_default(),
+                &m.id,
+                &format!("{:?}", m.billing.unwrap_or(s.billing)),
+                m.local_config(s.version.as_deref())
+                    .as_deref()
+                    .unwrap_or_default(),
+                self.effort.as_deref().unwrap_or_default(),
+            ],
+        )
+    }
+
     /// Actual tie-breaking and dry-run costs must read the same evidence.
     pub(crate) fn route_key(&self, statuses: &[Status]) -> crate::usage::RouteKey {
         let local = self.model.endpoint.as_ref().and_then(|_| {
@@ -274,18 +298,7 @@ pub fn plan(
                             "claude" | "codex" => vendor(&status.vendor),
                             _ => None,
                         });
-                // A result is not checked by the model that made it.
-                if want.made_by(id, &choice.model.id) {
-                    let text = format!(
-                        "{id} with {} made the result under check; name another of its models, or let another account check it",
-                        choice.model.id
-                    );
-                    excluded.push(Excluded {
-                        provider: id.into(),
-                        reason: Failure::invalid(text),
-                    });
-                    continue;
-                }
+
                 // An independent view is worth more from another vendor, most of all
                 // than the author's.
                 let same = matches!(want.action, Action::Ask | Action::Review | Action::Verify)
@@ -356,9 +369,27 @@ pub fn plan(
             .iter()
             .any(|m| m.billing == Some(Billing::Local))
     {
-        let automatic = lane(want);
+        let pref = want
+            .requirements
+            .preference
+            .unwrap_or(cfg.routing.preference);
+        let prefer = matches!(pref, Preference::PreferLocal | Preference::LocalOnly);
+        let automatic = lane(want).or_else(|e| {
+            if !want.resume
+                && want.diff_bytes.is_some()
+                && (prefer
+                    || want.requirements.task_kind.is_some()
+                    || matches!(pref, Preference::LatencyFirst | Preference::QualityFirst))
+            {
+                Ok("matched experience".to_string())
+            } else {
+                Err(e)
+            }
+        });
         if automatic.is_err() && !want.resume && want.diff_bytes.is_some() {
-            local_option = local(want, status, cfg, project, "explicit selection").ok();
+            local_option = local(want, status, cfg, project, "explicit selection")
+                .ok()
+                .and_then(|v| v.into_iter().next());
         }
         match automatic
             .map_err(|why| {
@@ -369,10 +400,13 @@ pub fn plan(
             })
             .and_then(|lane| local(want, status, cfg, project, &lane))
         {
-            Ok(mut choice) => {
-                let first = want.profile == Profile::Fast;
-                choice.reasons.push(
-                    if first {
+            Ok(options) => {
+                for mut choice in options {
+                    let first = prefer || want.profile == Profile::Fast;
+                    choice.reasons.push(
+                    if prefer {
+                        "local preference: no subscription use"
+                    } else if first {
                         "it costs nothing and uses no plan, so it ranks first for fast work"
                     } else {
                         "it costs nothing and uses no plan: the fallback when the plans are spent \
@@ -380,14 +414,15 @@ pub fn plan(
                     }
                     .into(),
                 );
-                let shaky = shaky(&status.id);
-                if shaky {
-                    choice
-                        .reasons
-                        .push("failed recently, so it ranks last".into());
+                    let shaky = shaky(&status.id);
+                    if shaky {
+                        choice
+                            .reasons
+                            .push("failed recently, so it ranks last".into());
+                    }
+                    let tier = if first { 0 } else { 2 };
+                    ranked.push(((shaky, tier, false, false, 0, true), ids.len(), choice));
                 }
-                let tier = if first { 0 } else { 2 };
-                ranked.push(((shaky, tier, false, false, 0, true), ids.len(), choice));
             }
             Err(reason) => {
                 aside = Some(Excluded {
@@ -398,11 +433,65 @@ pub fn plan(
         }
     }
     ranked.sort_by_key(|(rank, _, _)| *rank);
-    // Only break genuine ties. A single candidate, a named model or login,
-    // or an account shown in the catalog needs no ledger scan.
-    if let Some(store) =
-        history.filter(|_| want.provider.is_none() && want.model.is_none() && !want.resume)
-    {
+    let pref = want
+        .requirements
+        .preference
+        .unwrap_or(cfg.routing.preference);
+    let history = history.filter(|_| {
+        cfg.routing.history
+            && ranked.len() > 1
+            && want.provider.is_none()
+            && want.model.is_none()
+            && !want.resume
+    });
+    if let Some(store) = history.filter(|_| {
+        want.requirements.task_kind.is_some()
+            || matches!(pref, Preference::QualityFirst | Preference::LatencyFirst)
+    }) {
+        let kind = want.requirements.task_kind.as_deref();
+        let data = crate::usage::evidence(store, want.action, want.mode, kind);
+        // Never score a new route as a failure, or compare per-category evidence
+        // with broader history. Keep a recent outage and author diversity ahead.
+        let sample = |c: &Choice| data.get(&c.route_key(statuses));
+        if ranked.iter().all(|(_, _, c)| {
+            sample(c).is_some_and(|s| s.adopted.of >= 8 && s.exact == kind.is_some())
+        }) {
+            let compare_time = pref == Preference::LatencyFirst
+                && ranked
+                    .iter()
+                    .all(|(_, _, c)| sample(c).unwrap().median_secs.is_some());
+            for (_, _, c) in &mut ranked {
+                let s = sample(c).unwrap();
+                c.reasons.push(format!(
+                    "28d {}: {}/{} accepted, {} partial, {}/{} checks passed, median {}",
+                    kind.unwrap_or("action/mode"),
+                    s.adopted.yes,
+                    s.adopted.of,
+                    s.partial,
+                    s.verified.yes,
+                    s.verified.of,
+                    s.median_secs
+                        .map_or_else(|| "unknown".into(), |v| format!("{v}s"))
+                ));
+            }
+            ranked.sort_by_key(|(rank, _, c)| {
+                let s = sample(c).unwrap();
+                let failed_checks = s.verified.of >= 8 && s.verified.band() == 2;
+                (
+                    rank.0,
+                    rank.2,
+                    if pref == Preference::PreferLocal {
+                        rank.1
+                    } else {
+                        0
+                    },
+                    failed_checks,
+                    s.adopted.band(),
+                    if compare_time { s.median_secs } else { None },
+                )
+            });
+        }
+    } else if let Some(store) = history {
         let scores =
             std::cell::LazyCell::new(|| crate::usage::outcomes(store, want.action, want.mode));
         for tied in ranked
@@ -449,6 +538,20 @@ pub fn plan(
         }
     }
     if choices.is_empty() {
+        if want
+            .requirements
+            .preference
+            .unwrap_or(cfg.routing.preference)
+            == Preference::LocalOnly
+            && excluded.is_empty()
+        {
+            return Err(aside.map(|s| s.reason).unwrap_or_else(|| {
+                Failure::new(
+                    FailureKind::PermissionDenied,
+                    "local-only: no eligible models on your computers",
+                )
+            }));
+        }
         // One candidate: its own reason is the answer. Several: list them.
         return Err(match excluded.as_slice() {
             [only] if only.reason.kind == FailureKind::QuotaExhausted => Failure::new(
@@ -557,6 +660,24 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
         .context_window
         .ok_or("its context window is not known")?;
     context_budget(want, window)?;
+    if lane == "matched experience" {
+        let recent = |at: Option<i64>| {
+            at.is_some_and(|t| (0..=28 * 86_400).contains(&(now.saturating_sub(t))))
+        };
+        let o = model.observed;
+        if want.mode == Mode::Write && !recent(o.checked_patch) {
+            return Err("no recent patch with a passing check".into());
+        }
+        if want.action == Action::Review && !recent(o.reviewed) {
+            return Err("no recent review with tools".into());
+        }
+        if want.action == Action::Verify && !recent(o.verified) {
+            return Err("no recent verification run with tools".into());
+        }
+        if !recent(o.tools) {
+            return Err("no recent tool use".into());
+        }
+    }
     // Doctor reads the last answer, however old; a run asks again if it is older.
     let age = now - health.checked_at;
     let when = if age >= crate::provider::pi::HEALTH_SECS {
@@ -577,7 +698,13 @@ fn context_budget(want: &Want<'_>, window: u64) -> std::result::Result<(), Strin
         .task_bytes
         .saturating_add(want.diff_bytes.unwrap_or(0))
         .div_ceil(4);
-    if window == 0 || tokens as u64 > window / 2 {
+    let tokens = (tokens as u64).max(want.requirements.input_tokens.unwrap_or_default());
+    if tokens.saturating_add(want.requirements.output_tokens.unwrap_or_default()) > window {
+        return Err(format!(
+            "input and output exceed the {window} token context; split the task"
+        ));
+    }
+    if window == 0 || tokens > window / 2 {
         return Err(format!(
             "the request, about {tokens} tokens, takes more than half of its {window} token context"
         ));
@@ -585,23 +712,23 @@ fn context_budget(want: &Want<'_>, window: u64) -> std::result::Result<(), Strin
     Ok(())
 }
 
-/// A model on a computer of the user's for a request that named none, or why none.
+/// Eligible local alternatives, including other servers if the first is busy.
 fn local(
     want: &Want<'_>,
     status: &Status,
     cfg: &Config,
     project: &Project,
     lane: &str,
-) -> Result<Choice> {
+) -> Result<Vec<Choice>> {
     let skip = |kind, text: String| Failure::new(kind, format!("local models: {text}"));
     let excluded = cfg.provider(&status.provider).exclude.unwrap_or_default();
     let mut why = Vec::new();
-    let mut found = None;
+    let mut found = Vec::new();
     let local = status
         .models
         .iter()
         .filter(|m| m.billing == Some(Billing::Local));
-    // The one that last worked, of those that may take it.
+    // Preserve catalog order for equal evidence.
     for model in local {
         let verdict = if excluded.iter().any(|x| model.id.contains(x.as_str())) {
             Err("excluded in the config".into())
@@ -612,19 +739,34 @@ fn local(
         } else {
             eligible(want, model, lane)
         };
-        match verdict {
-            Ok(reason)
-                if found.as_ref().is_none_or(|(m, _): &(&ModelInfo, _)| {
-                    m.last_verified_at < model.last_verified_at
-                }) =>
-            {
-                found = Some((model, reason));
+        let checked = verdict.and_then(|reason| {
+            let named = Want {
+                model: Some(&model.id),
+                provider: None,
+                ..want.clone()
+            };
+            let mut choice =
+                candidate(&named, status, cfg, project, false).map_err(|e| e.message)?;
+            for line in &mut choice.reasons {
+                if line == "model requested" {
+                    line.clone_from(&reason);
+                }
             }
-            Ok(_) => {}
+            Ok(choice)
+        });
+        match checked {
+            Ok(choice) => {
+                let score = (
+                    want.mode == Mode::Write && model.observed.checked_patch.is_some(),
+                    model.observed.tools.is_some(),
+                    model.context_window,
+                );
+                found.push((std::cmp::Reverse(score), choice));
+            }
             Err(e) => why.push(format!("{}: {e}", model.id)),
         }
     }
-    let Some((model, reason)) = found else {
+    if found.is_empty() {
         let down = why
             .iter()
             .all(|w| w.contains(": down (") || w.contains("not checked"));
@@ -634,20 +776,9 @@ fn local(
             FailureKind::PermissionDenied
         };
         return Err(skip(kind, why.join("; ")));
-    };
-    let named = Want {
-        model: Some(&model.id),
-        provider: None,
-        ..want.clone()
-    };
-    let mut choice = candidate(&named, status, cfg, project, want.profile != Profile::Fast)
-        .map_err(|e| skip(e.kind, format!("{}: {}", model.id, e.message)))?;
-    for line in &mut choice.reasons {
-        if line == "model requested" {
-            line.clone_from(&reason);
-        }
     }
-    Ok(choice)
+    found.sort_by_key(|(score, _)| *score);
+    Ok(found.into_iter().map(|(_, c)| c).collect())
 }
 
 /// Used up, when every account that is here is; a run waits for that. Otherwise the
@@ -662,7 +793,7 @@ fn spent_or_first(many: &[Excluded]) -> FailureKind {
     kinds().find(|k| !aside(k)).unwrap_or(many[0].reason.kind)
 }
 
-fn candidate(
+pub(crate) fn candidate(
     want: &Want<'_>,
     status: &Status,
     cfg: &Config,
@@ -747,10 +878,40 @@ fn candidate(
         );
     }
     let (model, why) = pick_model(want, status, &settings, project)?;
-    if model.billing == Some(Billing::Local)
-        && let Some(window) = model.context_window
+    if want.made_by(id, &model.id) {
+        return Err(Failure::invalid(format!(
+            "{id} with {} made the result under check; choose a different model",
+            model.id
+        )));
+    }
+    let req = &want.requirements;
+    let cost = model.billing.unwrap_or(status.billing);
+    match req.preference.unwrap_or(cfg.routing.preference) {
+        Preference::LocalOnly if !model.on_this_host() => {
+            return refuse(
+                FailureKind::PermissionDenied,
+                "local-only: requires an endpoint on this computer".into(),
+            );
+        }
+        Preference::SubscriptionOnly if cost != Billing::Subscription => {
+            return refuse(
+                FailureKind::BillingBlocked,
+                "subscription-only: not a subscription model".into(),
+            );
+        }
+        _ => {}
+    }
+    fits_task(want, &model, cost)?;
+    if status
+        .models
+        .iter()
+        .filter(|m| m.id == model.id)
+        .nth(1)
+        .is_some()
     {
-        context_budget(want, window).map_err(Failure::invalid)?;
+        return Err(Failure::invalid(
+            "ambiguous model ID; register separate Pi provider names per endpoint",
+        ));
     }
     let by = match want.provider {
         Some(_) => "provider named by the caller",
@@ -765,12 +926,42 @@ fn candidate(
     billing::admit(cfg, status, &model, fallback, want.agreed())?;
     reasons.extend(billing::cost(status, &model).map(Into::into));
     reasons.extend(billing::caveat(cfg, status, &model).map(Into::into));
-    Ok(Choice {
+    let choice = Choice {
         provider: id.into(),
         model,
         effort,
         reasons,
-    })
+    };
+    if req
+        .route_id
+        .as_ref()
+        .is_some_and(|token| *token != choice.identity(status))
+    {
+        return Err(Failure::invalid(
+            "route_id no longer matches this account, model, endpoint or effort; preview again",
+        ));
+    }
+    Ok(choice)
+}
+
+fn fits_task(want: &Want<'_>, model: &ModelInfo, cost: Billing) -> Result<()> {
+    let req = &want.requirements;
+    if req.tools && model.observed.tools.is_none() {
+        return Err(Failure::new(
+            FailureKind::PermissionDenied,
+            "no observed tool use on this model",
+        ));
+    }
+    let sized = req.input_tokens.is_some() || req.output_tokens.is_some();
+    if let Some(window) = model
+        .context_window
+        .filter(|_| sized || cost == Billing::Local)
+    {
+        context_budget(want, window).map_err(Failure::invalid)?;
+    } else if sized {
+        return Err(Failure::invalid("context window unknown"));
+    }
+    Ok(())
 }
 
 fn pick_model(
@@ -796,10 +987,11 @@ fn pick_model(
                 .split('-')
                 .find(|part| part.starts_with(|c: char| c.is_ascii_alphabetic()))
                 .and_then(find);
-            let model = ModelInfo {
-                id: name.into(),
-                ..family.cloned().unwrap_or_else(|| ModelInfo::named(name))
-            };
+            let mut model = ModelInfo::named(name);
+            if let Some(alias) = family {
+                model.efforts.clone_from(&alias.efforts);
+                model.default_effort.clone_from(&alias.default_effort);
+            }
             return Ok((model, vec!["model requested by full name".into()]));
         }
         let known: Vec<_> = status.models.iter().map(|m| m.id.as_str()).collect();
@@ -826,6 +1018,7 @@ fn pick_model(
         own(m)
             && !excluded.iter().any(|x| m.id.contains(x.as_str()))
             && !want.made_by(&status.id, &m.id)
+            && fits_task(want, m, m.billing.unwrap_or(status.billing)).is_ok()
     };
     for fragment in settings.fragments(want.profile) {
         let hit = status
@@ -1020,6 +1213,7 @@ mod tests {
     }
     fn want(action: Action) -> Want<'static> {
         Want {
+            requirements: Default::default(),
             action,
             mode: action.default_mode(),
             profile: action.default_profile(),
@@ -1116,6 +1310,27 @@ mod tests {
     }
 
     #[test]
+    fn requirements_filter_profile_matches_and_never_follow_an_alias() {
+        let mut statuses = all();
+        let mut req = Want {
+            provider: Some("claude"),
+            ..want(Action::Ask)
+        };
+        req.requirements.tools = true;
+        statuses[1].models[1].observed.tools = Some(crate::now());
+        req.model = Some("claude-sonnet-123");
+        assert!(go(&req, &statuses).is_err(), "unobserved full ID");
+        req.model = None;
+        let mut cfg = Config::default();
+        cfg.providers.entry("claude".into()).or_default().balanced =
+            Some(vec!["opus".into(), "sonnet".into()]);
+        let pick = |w: &Want<'_>| plan(w, &statuses, &cfg, &Project::default(), &|_| false);
+        assert_eq!(pick(&req).unwrap().choices[0].model.id, "sonnet");
+        req.model = Some("opus");
+        assert!(pick(&req).is_err());
+    }
+
+    #[test]
     fn a_review_prefers_another_vendor_than_the_main_model() {
         let w = Want {
             main_provider: Some("openai-codex"),
@@ -1187,7 +1402,7 @@ mod tests {
         let p = go(
             &Want {
                 provider: Some("codex"),
-                ..w
+                ..w.clone()
             },
             &all(),
         )
@@ -1667,6 +1882,7 @@ mod tests {
         );
         pi.models[1] = ModelInfo {
             billing: Some(Billing::Local),
+            execution_location: Some(crate::provider::Location::Local),
             context_window: Some(65_536),
             last_verified_at: Some(crate::now() - 7200),
             endpoint: Some("http://127.0.0.1:8000/v1".into()),
@@ -1681,6 +1897,50 @@ mod tests {
         let mut s = all();
         s.push(pi);
         s
+    }
+
+    #[test]
+    fn preference_does_not_grant_experience_or_override_context() {
+        let mut statuses = with_local();
+        let now = crate::now();
+        for action in [
+            Action::Review,
+            Action::Delegate,
+            Action::Verify,
+            Action::Ask,
+        ] {
+            let mut w = Want {
+                local: Some("pi"),
+                requirements: Requirements {
+                    preference: Some(Preference::PreferLocal),
+                    ..Default::default()
+                },
+                mode: if matches!(action, Action::Delegate | Action::Verify) {
+                    Mode::Write
+                } else {
+                    Mode::ReadOnly
+                },
+                profile_named: true,
+                profile: if action == Action::Delegate {
+                    Profile::Balanced
+                } else {
+                    Profile::Deep
+                },
+                diff_bytes: Some(if action == Action::Review { 48_000 } else { 0 }),
+                ..want(action)
+            };
+            statuses.last_mut().unwrap().models[1].observed = Default::default();
+            assert!(!ids(&go(&w, &statuses).unwrap()).contains(&"pi"));
+            let observed = &mut statuses.last_mut().unwrap().models[1].observed;
+            observed.tools = Some(now);
+            observed.reviewed = Some(now);
+            observed.checked_patch = Some(now);
+            observed.verified = Some(now);
+            let plan = go(&w, &statuses).unwrap();
+            assert_eq!(ids(&plan)[0], "pi", "{plan:?}");
+            w.requirements.output_tokens = Some(65_537);
+            assert!(go(&w, &statuses).is_err());
+        }
     }
 
     #[test]
@@ -1707,6 +1967,22 @@ mod tests {
             "{why}"
         );
         assert!(why.contains("ranks first for fast work"), "{why}");
+        // An eligible second server remains reachable if the first is busy.
+        let mut two = s.clone();
+        let models = &mut two.last_mut().unwrap().models;
+        let mut alternative = models[1].clone();
+        alternative.id = "other/model".into();
+        alternative.endpoint = Some("http://127.0.0.1:9001/v1".into());
+        models.push(alternative);
+        let mut strict = fast(Action::Ask);
+        strict.requirements.preference = Some(Preference::LocalOnly);
+        let routes = go(&strict, &two).unwrap();
+        assert_eq!(ids(&routes), ["pi", "pi"]);
+        assert_eq!(routes.choices[1].model.id, "other/model");
+        assert_ne!(
+            routes.choices[0].identity(two.last().unwrap()),
+            routes.choices[1].identity(two.last().unwrap())
+        );
         // Other light work: the fallback, past `max_fallbacks` too.
         let p = go(&light(want(Action::Ask)), &s).unwrap();
         assert_eq!(ids(&p), ["codex", "claude", "agy", "pi"]);

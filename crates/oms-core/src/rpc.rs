@@ -580,8 +580,19 @@ impl Server {
                 json!({"providers": providers, "models": models})
             }
             "route.resolve" => {
+                let mut params = params;
+                let details = params
+                    .as_object_mut()
+                    .and_then(|m| m.remove("details"))
+                    .map(parse::<bool>)
+                    .transpose()?
+                    .unwrap_or(false);
                 let req: RunRequest = parse(params)?;
-                manager.route(&req).await?.0.json()
+                if details {
+                    manager.routes(&req).await?
+                } else {
+                    manager.route(&req).await?.0.json()
+                }
             }
             "agent.run" => {
                 let req: RunRequest = parse(params)?;

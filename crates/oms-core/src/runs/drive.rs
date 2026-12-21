@@ -66,7 +66,6 @@ impl Manager {
         // Once more after a wait for a used-up plan to reset.
         // What a verify is told besides its task: the result it checks and the
         // project's checks. A follow-up has it already.
-        let mut context = String::new();
         // Only for a verify of a run: discovering reads the files and observes the places
         // checks ran, for up to seconds, which no other verify pays for.
         // The run it checks, once: one pruned while this waited fails it, never lets it
@@ -78,13 +77,10 @@ impl Manager {
             }
             found => found.and_then(Result::ok),
         };
-        if let Some(author) = author.as_ref().filter(|_| resume.is_none()) {
-            context.push_str(&crate::verify::claim(author));
-            let found = crate::verify::discover(&self.store, Path::new(&req.cwd)).await;
-            if let Ok(found) = found {
-                context.push_str(&crate::verify::brief(&found, crate::now()));
-            }
-        }
+        let context = match author.as_ref().filter(|_| resume.is_none()) {
+            Some(author) => self.verification_context(&req, author).await,
+            None => String::new(),
+        };
         'admit: loop {
             let permit = tokio::select! {
                 permit = self.slots.acquire() => permit,
@@ -107,6 +103,7 @@ impl Manager {
                 .ok()
                 .map(|d| d.as_ref().map_or(0, String::len));
             // Routed again here because limits can change while a run is queued.
+            let size = size.map(|n| n.saturating_add(context.len()));
             let (plan, statuses) = match self.route_sized(&req, size).await {
                 Ok(found) => found,
                 Err(mut e) => {
@@ -225,7 +222,15 @@ impl Manager {
                 // A server of the user's that OMS picked may have stopped since the answer
                 // routing went by, which can be a minute old.
                 let down = match req.provider {
-                    None if choice.model.endpoint.is_some() => {
+                    _ if choice.model.endpoint.is_some()
+                        && (req.provider.is_none()
+                            || req.requirements.route_id.is_some()
+                            || req
+                                .requirements
+                                .preference
+                                .unwrap_or(self.cfg.routing.preference)
+                                == crate::types::Preference::LocalOnly) =>
+                    {
                         let health = crate::provider::pi::health(&self.store, &choice.model, true);
                         health.await.filter(|h| !h.up).map(|h| {
                             let why = h.why.unwrap_or_default();
@@ -239,7 +244,17 @@ impl Manager {
                 let local_config = choice
                     .model
                     .local_config(program.and_then(|s| s.version.as_deref()));
-                if at > 0 || waited || old || down.is_some() {
+                if at > 0
+                    || waited
+                    || old
+                    || down.is_some()
+                    || req.requirements.route_id.is_some()
+                    || req
+                        .requirements
+                        .preference
+                        .unwrap_or(self.cfg.routing.preference)
+                        == crate::types::Preference::LocalOnly
+                {
                     let admitted = match down {
                         Some(e) => Err(e),
                         None => {
@@ -420,7 +435,7 @@ impl Manager {
                 {
                     let model = &choice.model;
                     let key = (name.to_string(), model.id.clone(), local_config);
-                    seen.insert(key, crate::now());
+                    seen.entry(key).or_default().record(&ran, crate::now());
                 }
                 // The run changed this provider's quota; look again before routing.
                 if let Some(status) = &mut *cached.lock().await {
@@ -506,11 +521,22 @@ impl Manager {
             };
             return Ok(Place::Taken(vec![any, own]));
         };
-        let server = cache::name("local", &[&crate::provider::pi::server(endpoint)]);
-        Ok(match self.store.slot(&server, self.cfg.local.workers)? {
-            Some(place) => Place::Taken(vec![any, place]),
-            None => Place::ServerFull,
-        })
+        let server = crate::provider::pi::server(endpoint);
+        let slot = cache::name("local", &[&server]);
+        let Some(own) = self.store.slot(&slot, self.cfg.local.workers)? else {
+            return Ok(Place::ServerFull);
+        };
+        let mut places = vec![any, own];
+        // Without waiting: a full group drops every place taken here.
+        if let Some(group) = self.cfg.local.group(&server) {
+            let members: Vec<&str> = group.iter().map(String::as_str).collect();
+            let slot = cache::name("group", &members);
+            let Some(shared) = self.store.slot(&slot, self.cfg.local.workers)? else {
+                return Ok(Place::ServerFull);
+            };
+            places.push(shared);
+        }
+        Ok(Place::Taken(places))
     }
 }
 

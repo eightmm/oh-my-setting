@@ -2287,6 +2287,71 @@ fn sessions_share_their_places_and_a_dead_one_gives_them_back() {
     rig.json(&["agents"]);
 }
 
+/// cargo test -p oms-cli --test it -- --ignored cross_process_dispatch_stress
+#[test]
+#[ignore = "100 fake workers across two live cores"]
+fn cross_process_dispatch_stress() {
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_global_workers = 2\nmax_provider_workers = 1\n");
+    let mut cores = [rig.serve(), rig.serve()];
+    let mut ids = std::collections::HashSet::new();
+    let mut calls = 0;
+    for round in 0..10 {
+        let start = std::time::Instant::now();
+        let mut jobs = Vec::new();
+        for i in 0..10 {
+            let owner = (round + i) % 2;
+            let provider = ["codex", "claude", "claude", "codex", "agy"][i % 5];
+            let id = cores[owner].run(
+                &format!("FAKE=gate {round}-{i}"),
+                json!({"provider":provider, "timeout_secs":20}),
+            );
+            assert!(ids.insert(id.clone()));
+            jobs.push((owner, id, provider));
+            if i == 1 {
+                eventually("both providers reached the gate", || {
+                    rig.model_calls().len() >= calls + 2
+                });
+            }
+        }
+        // Both same-provider and third-provider requests must wait. A queued
+        // cancellation must not consume a slot or reach a CLI after release.
+        for i in [2, 4] {
+            let (owner, id, _) = &jobs[i];
+            cores[*owner]
+                .until(|n| n.to_string().contains(id) && n.to_string().contains("waiting"));
+        }
+        let (owner, id, _) = &jobs[9];
+        let list = cores[*owner].call("agent.list", json!({})).unwrap();
+        assert!(
+            list["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["id"] == *id && r["status"] == "queued")
+        );
+        cores[*owner]
+            .call("agent.cancel", json!({"id":id}))
+            .unwrap();
+        assert_eq!(cores[*owner].wait(id)["status"], "cancelled");
+        assert_eq!(rig.model_calls().len(), calls + 2);
+        rig.put("open", "");
+        for (owner, id, provider) in jobs.into_iter().take(9) {
+            let run = cores[owner].wait(&id);
+            assert_eq!(run["status"], "succeeded", "{run}");
+            assert_eq!(run["provider"], provider);
+            assert_eq!(run["attempts"], json!([]), "no fallback: {run}");
+            assert_eq!(run["id"], id);
+        }
+        calls += 9;
+        assert_eq!(rig.model_calls().len(), calls);
+        fs::remove_file(rig.home.join("open")).unwrap();
+        assert!(start.elapsed().as_secs() < 60, "round {round} stalled");
+    }
+    assert_eq!(ids.len(), 100);
+    assert_eq!(calls, 90);
+}
+
 #[test]
 fn another_process_can_see_and_cancel_a_run() {
     let rig = Rig::new();
