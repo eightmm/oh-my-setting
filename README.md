@@ -182,6 +182,7 @@ oms run --action review --base origin/main...FETCH_HEAD "Review the fetched PR"
 oms run --action delegate --write --provider codex "Port foo.py to Rust"
 oms run --action delegate --write --verify "cargo test" "Fix the parser"  # in the OMS sandbox
 oms run --dry-run --action review x              # who would run, and why
+oms run --dry-run --candidates --preference local-only x  # inspect loopback choices
 oms cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms agents                                       # recent runs and their IDs
 oms result ID --patch                            # inspect a worker's patch
@@ -203,7 +204,11 @@ but left out.
 ## Costs
 
 By default, OMS routes work to subscription logins and can use
-[verified local models](docs/providers.md#models-on-your-computers) for light tasks.
+[verified local models](docs/providers.md#models-on-your-computers) for light tasks by default.
+[Routing preferences](docs/providers.md#routing-preferences-and-requirements) can
+restrict workers to this computer or to subscriptions, or let prior tool use and
+checked patches qualify local models for more work. A worker restriction does
+not change the main model. See [what was measured](docs/routing-evaluation.md).
 You can use [multiple accounts](docs/providers.md#several-accounts) per provider.
 OMS does not pass API keys from your shell to workers. Metered or unknown billing
 is blocked by default. See [paid runs](docs/providers.md#paid-runs) for the settings

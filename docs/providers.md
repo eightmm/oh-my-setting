@@ -370,7 +370,7 @@ its class, its maker (`vendor`) where the id tells it, and where it computes
 | `subscription` | a sign-in Pi documents as a plan, at that plan's own address | also picked by OMS, where `[providers.pi]` lists name fragments |
 | `unknown` | another sign-in, such as OpenAI's at api.openai.com (an API organization may pay for it per token, which OMS cannot tell), or a plan sign-in sent to another address | only when named, with `subscription_only = false`, as a paid run |
 | `metered` | an API key | only when named, as a [paid run](#paid-runs) |
-| `local` | an `http(s)` endpoint on this computer (`localhost` or a loopback address such as `127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`; `0.0.0.0` is not one) or on one listed in `own_hosts`, by exact name; an address with `\` or another sign a URL parser could read otherwise is `cloud` | when named, and for light work once it has worked ([below](#models-on-your-computers)) |
+| `local` | an `http(s)` endpoint on this computer (`localhost` or a loopback address such as `127.0.0.1`, `[::1]`, `[::ffff:127.0.0.1]`; `0.0.0.0` is not one) or on one listed in `own_hosts`, by exact name; an address with `\` or another sign a URL parser could read otherwise is `cloud` | when named; unnamed as described [below](#models-on-your-computers) |
 
 ```toml
 [providers.pi]
@@ -406,7 +406,7 @@ anyway; workers stay on subscriptions.
 
 ## How one is chosen
 
-A provider or model you name is used or refused, never replaced. Otherwise the
+A provider or model you name is used or refused, never replaced. By default the
 first one in `order` that can do the job is taken, moved down or up by what can
 be observed:
 
@@ -416,7 +416,9 @@ be observed:
    not `deep`
 4. at least half left in a window that resets within the hour: earlier, also not
    for `deep` work, because what is left expires
-5. only when all those rules tie, compare outcomes for that exact login, model,
+5. only when all those rules tie (and no `task_kind`, `quality-first` or
+   `latency-first` applies, see [below](#routing-preferences-and-requirements)),
+   compare outcomes for that exact login, model,
    action and read/write mode over the last 28 days. Every tied candidate needs
    eight distinct completed runs with a clear verdict or a patch applied in OMS.
    For this comparison, an effort suffix on a Gemini or versioned Claude slug
@@ -427,8 +429,8 @@ be observed:
    are conservative defaults, not a measured prediction of quality.
 
 An explicit verdict takes precedence over patch application for routing.
-A reply, a test failure alone, partial or superseded work, infrastructure failures
-and cancellations do not train this preference. It uses the existing bounded
+For this tie-break, a reply, a test failure alone, partial or superseded work,
+infrastructure failures and cancellations do not count. It uses the existing bounded
 usage files, never prompt or source text. It cannot add a provider, change a
 named model, resume elsewhere, turn a paid account into a fallback or override
 eligibility or quota. The run's route records these reasons and why others were skipped. Its
@@ -438,8 +440,8 @@ the failure kind: little quota left with the share, a capability the adapter
 lacks (`write` for Kiro), a missing login, a paid account, or a login outside
 `order` (Kiro and Pi by default), which is never read for it; Pi is read when a
 model on your computers may take the run. `oms run
---dry-run`, `route.resolve` and `oms_status about=models` show the same list
-without asking a model; the Hub's report shows it for a run. Small tasks need
+--dry-run`, `route.resolve` and `oms_status about=models` show routing choices
+without asking a model; the Hub's report shows them for a run. Small tasks need
 no worker at all; the tool text tells the main model so.
 
 A dry run can also show an **acceptance shadow**. It compares the existing
@@ -470,15 +472,125 @@ a floating Claude family alias is not evidence of a particular version:
 observations reported under a versioned model stay with that model, not
 the alias. An alias can therefore have no matching samples even after use.
 
+### Routing preferences and requirements
+
+A worker request may carry `requirements`. All fields are optional, and they
+travel with the run through fallbacks and group parts. Unknown fields are refused.
+
+```json
+{"requirements": {"preference": "prefer-local", "task_kind": "bug-fix",
+  "tools": true, "input_tokens": 12000, "output_tokens": 4000}}
+```
+
+| JSON field | `oms run` flag | Meaning |
+|---|---|---|
+| `preference` | `--preference` | one of the values below; unset uses `[routing] preference` |
+| `task_kind` | `--task-kind` | a category to match history: starts with a letter, at most 32 ASCII letters, digits, `_`, `-`. It is recorded, so put no task text or private data in it |
+| `tools` | `--tools` | only models with a recorded successful run that used tools |
+| `input_tokens`, `output_tokens` | `--input-tokens`, `--output-tokens` | your size estimates. The context window must be known; input (or the byte estimate, if larger) may take at most half of it, and input plus output must fit |
+| `route_id` | `--route-id` | require the previewed account, model, billing, local configuration and effort. Needs the explicit provider and model; if anything changed, preview again |
+
+| Preference | Effect |
+|---|---|
+| `balanced` | the default order; local models for light work |
+| `prefer-local` (alias `conserve-subscription`) | an eligible local model ranks first; plans remain fallbacks. Includes `own_hosts` |
+| `local-only` | only models at a loopback endpoint on **this computer**, not `own_hosts`; otherwise the run is refused |
+| `subscription-only` | only subscription models; no local, metered or unknown ones |
+| `quality-first` | reorder by recorded adoption, when there is enough evidence |
+| `latency-first` | the same, then shorter median time within an adoption band |
+
+Preferences and requirements never grant anything. [Billing](#billing), project
+denials, capabilities, quota and paid consent still apply, and a named provider or
+model is still used or refused, never replaced. `subscription-only` is separate from
+`[billing] subscription_only` and does not change it. If the config's `preference`
+is `local-only` or `subscription-only`, a request with a different one is refused.
+
+`local-only` applies to workers, including follow-ups and checks of that run.
+An external main model has already received your input; use a local main session
+for end-to-end locality. This setting cannot move existing queued or live work. Without a named model it looks only at the CLI's own `pi` login,
+needs `[local] auto = true`, and the [local rules](#models-on-your-computers) apply.
+A named one must be a loopback model of a Pi login without a key or `metered`. It
+cannot be combined with paid consent, never waits for a plan's reset, and is refused
+when a Pi login lists the same model ID twice. It restricts the endpoint OMS calls;
+it cannot tell whether a server or tunnel there forwards requests elsewhere.
+
+**History.** With a `task_kind`, `quality-first` or `latency-first`, automatic
+choices are reordered only if **every** one has at least 8 judged or applied
+results in the last 28 days for this action and read/write mode, and for that
+`task_kind` when given. Otherwise history changes nothing (the rule 5 tie-break
+is not used either). Here `partially_accepted` counts as not accepted. A route
+with at least 8 check results and fewer than half passing moves down; then come
+the 75% and 50% adoption bands, then, for `latency-first`, median time from request
+to successful completion including queueing, excluding failed and cancelled runs.
+Recent outages and sharing the author's vendor still lower priority before this
+comparison; `prefer-local` also preserves the local preference. **This reordering
+can override the main-model vendor, low-quota and expiring-quota rules, and the
+usual place of a local model.** `[routing] history = false` turns off all history
+reordering.
+
+**Preview.** It starts no worker, though OMS may read provider status and ask local
+servers for their model lists and load.
+
+```sh
+oms run --dry-run --candidates --preference prefer-local --action review "Review this change"
+```
+
+This prints JSON. The RPC form is `route.resolve` with `"details": true`; in Pi it
+is `oms_status` with `about: "routes"` and a `route` object (16 rows per `offset`;
+give `provider` and `model` for one row's detail). Up to 256 routes show rank
+for automatic choices, exclusions for refused options, `route_id`, billing,
+location, context, efforts, read and
+write capability, quota, health, local load and 28-day evidence. `null` or a missing
+value means unknown or no record, never zero, healthy or unlimited. Evidence with
+`exact: false` is not limited to the requested `task_kind`. A capability says what
+the adapter can do; `observed` records when successful runs did it. Neither says
+the next run will succeed. Load is displayed, not used for ranking; the
+[pressure check](#models-on-your-computers) happens at dispatch. A later run can
+differ from the preview as state changes.
+
+```toml
+[routing]
+preference = "balanced"   # default for requests that set none
+history = true
+
+[local]
+workers = 4
+# servers sharing one GPU: together they also take at most `workers` runs
+groups = [["127.0.0.1:8000", "127.0.0.1:8001"]]
+```
+
+`groups` holds up to 16 lists of 2 to 16 `host:port` servers, each in one group
+only. It limits OMS runs, per server and per group; it does not measure the GPU.
+
+**Asking in plain words.** The main model has to turn your words into these fields,
+so check the preview when it matters, and set the config for a standing rule.
+
+- "Save my subscription; use local models where they can." → `prefer-local`
+- "For the next workers, nothing may leave this computer." → `local-only`
+  (not retroactive, and not the main model)
+- "Use only my plans for this review." → `subscription-only`
+- "This is a bug fix; pick what has done best." → `task_kind: "bug-fix"`, `quality-first`
+
+None of these guarantees speed or quality: history mixes different tasks and loads.
+
+**Changed behavior.** Requests without these fields route as under
+[How one is chosen](#how-one-is-chosen), with these changes: a result is no longer
+checked by the same model ID even through another login (generic IDs such as
+`auto` or `default` excepted); a model ID that one login lists twice is refused,
+so register a separate Pi provider name per endpoint; and among several eligible
+local models OMS now prefers, in order, one with a checked patch (write runs), one
+that has used tools, then the larger context window.
+
 ### Models on your computers
 
 A model that Pi reaches on this computer or on one in `own_hosts` costs nothing and
 uses no plan, so OMS also picks it unnamed, through Pi's own login, when all of
 these hold:
 
-- its server lists it: `GET {baseUrl}/models` answers within 1 s in all, over plain
-  HTTP and without a key, in at most 256 KiB. This computer is reached without a name
-  lookup. The answer holds for 60 s for every session; only routing asks, never the
+- its server lists it: `GET {baseUrl}/models` answers within 1 s, over plain
+  HTTP and without a key, in at most 256 KiB. Routing checks up to 8 distinct
+  servers together within 1.25 s; unchecked ones are unknown and not picked.
+  This computer is reached without a name lookup. The answer holds for 60 s for every session; only routing asks, never the
   HUD, and OMS never starts or stops the server. The address OMS keeps and shows has
   no user name, password, query or fragment.
 - a run on it has succeeded before (`last_verified_at`) with the same endpoint,
@@ -486,12 +598,16 @@ these hold:
   start and again after a change or when only older, unfingerprinted records
   exist. A server replacing weights behind identical metadata is not detectable.
 - the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless
-  it asks for `deep`, or a subtask or write run of the `fast` profile. `deep` work,
-  verification and larger reviews stay on the plans.
+  it asks for `deep`, or a subtask or write run of the `fast` profile. Other work
+  (`deep`, verification, larger reviews) goes unnamed to a local model only with
+  `prefer-local`, `local-only`, `quality-first`, `latency-first` or a `task_kind`,
+  and only with tool use on it in the last 28 days. A write run also needs a patch
+  with a passing check, a review an earlier review with tools, and a verification
+  an earlier verification with tools, in the same period. Follow-ups never do.
 - the task and diff, at about 4 characters a token, take at most half of its
   context window; the rest is for its instructions, what it reads and its answer.
 
-These are **automatic dispatch** defaults, not a restriction on a model you
+These are **automatic dispatch** rules, not a restriction on a model you
 choose. A dry run for deep work, verification, writes or a larger review can
 report a `preview only` local option after the same billing, catalog, scope and
 context checks. Name the account and model to select it. Prior success does not
@@ -500,7 +616,7 @@ local window is budgeted for a named request too; this estimate cannot count
 all tokens a worker will read later. A queued Pi run must recheck a refreshed
 model's billing and local configuration before dispatch.
 
-For `fast` work it ranks first; for other light work it is the fallback after the
+By default it ranks first for `fast` work and is otherwise the fallback after the
 plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands
 the run to it instead of a wait for a reset. A recent failure moves it last like any other, and
 `on_quota_exhausted = "stop"` still stops. The route says why, as `local: up,
@@ -509,7 +625,7 @@ vllm/qwen4: down (connection refused)`. Before the run starts on it, OMS asks th
 server again, and one that is down by then is passed over with `transport_error`. A failed run falls back as usual and is
 recorded. Its server takes `[local] workers` runs at once (4 unless set), named or
 not, since it is usually one GPU; `localhost`, `127.0.0.1` and `[::1]` on one port
-are one server. These runs do not count against Pi's `max_provider_workers`. When
+are one server. `[local] groups` adds a shared limit across servers. These runs do not count against Pi's `max_provider_workers`. When
 all are taken, a run OMS picked it for moves on to its next choice (`limit_reached`
 in its attempts) and waits only when it is the last. `[local] auto = false` turns
 the unnamed choice off.
@@ -678,9 +794,14 @@ keep_runs = 200
 [goal]
 check_sandbox = true                # a goal's check: no network, an empty home
 
+[routing]
+preference = "balanced"             # see Routing preferences and requirements
+history = true                      # let recorded outcomes reorder choices
+
 [local]
-auto = true                         # models on your computers also for light work, unnamed
+auto = true                         # models on your computers may be picked unnamed
 workers = 4                         # runs at once on one server of yours
+groups = []                         # servers sharing one GPU
 
 [providers.agy]                     # name fragments, matched against the catalog
 fast = ["hydrogen"]
