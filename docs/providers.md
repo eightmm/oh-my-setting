@@ -604,8 +604,13 @@ show each account's models from the core's one view (`models` of
   variants (`-mini`, `-healthcare`, `-32b`) stay separate. Names with no
   comparable release, including aliases such as `sonnet`, stay available.
 - An undated ID takes precedence over its dated snapshots (`…-2026-01-02`,
-  `…-20260102`). If there are only snapshots, the most recent date wins.
-  A variant may appear on its base row as `+healthcare`.
+  `…-20260102`). For fully dated snapshots, the most recent date wins.
+  A trailing month and day (`v3-0324`) is not a minor version. Yearless
+  snapshots tie with each other and yield to a fully dated release of that
+  version. A variant may appear on its base row as `+healthcare`.
+- Listed Claude context variants stay distinct. Adding `[1m]` to an unlisted
+  full name cannot restore a known retired base model. On older Claude CLIs
+  that list only aliases, OMS cannot infer a release number from the alias.
 - What automatic routing picks on that account for each profile by its settings
   stays, marked `default` (an ask's profile), `fast` or `deep`; a spent plan keeps
   these marks. So does a model that a run of that account last succeeded on in the

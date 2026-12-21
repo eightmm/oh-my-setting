@@ -787,10 +787,15 @@ fn pick_model(
         // Some Claude versions list only aliases. Let the CLI check unknown
         // full names, but never reintroduce a known superseded release.
         if status.provider == "claude"
-            && name.starts_with("claude-")
+            && let Some(rest) = name.strip_prefix("claude-")
             && !crate::catalog::superseded(name, &status.models)
         {
-            let family = status.models.iter().find(|m| name.contains(&m.id));
+            // A numbered ID can be a prefix of another release. Only borrow
+            // metadata from a whole alias, allowing version-first names too.
+            let family = rest
+                .split('-')
+                .find(|part| part.starts_with(|c: char| c.is_ascii_alphabetic()))
+                .and_then(find);
             let model = ModelInfo {
                 id: name.into(),
                 ..family.cloned().unwrap_or_else(|| ModelInfo::named(name))
@@ -1068,11 +1073,45 @@ mod tests {
                 std::slice::from_ref(&s),
             )
         };
-        for old in ["claude-opus-9-2", "claude-opus-9.2-20260101"] {
+        for old in [
+            "claude-opus-9-2",
+            "claude-opus-9.2-20260101",
+            "claude-opus-9-2[1m]",
+        ] {
             assert_eq!(route(old).unwrap_err().kind, FailureKind::UnsupportedModel);
         }
-        for name in ["opus", "claude-opus-9-10", "claude-other-7"] {
+        for name in [
+            "opus",
+            "claude-opus-9-10",
+            "claude-opus-9-10[1m]",
+            "claude-other-7",
+        ] {
             assert_eq!(route(name).unwrap().choices[0].model.id, name);
+        }
+    }
+
+    #[test]
+    fn claude_unlisted_names_only_inherit_effort_from_a_matching_alias() {
+        let s = status("claude", "anthropic", &["claude-opus-9-1", "sonnet"]);
+        let request = |name| {
+            go(
+                &Want {
+                    provider: Some("claude"),
+                    model: Some(name),
+                    effort: Some("medium"),
+                    ..want(Action::Ask)
+                },
+                std::slice::from_ref(&s),
+            )
+        };
+        for name in ["claude-opus-9-10", "claude-sonnetplus-9"] {
+            assert_eq!(
+                request(name).unwrap_err().kind,
+                FailureKind::UnsupportedEffort
+            );
+        }
+        for name in ["claude-opus-9-1", "claude-sonnet-9", "claude-9-sonnet"] {
+            assert_eq!(request(name).unwrap().choices[0].model.id, name);
         }
     }
 

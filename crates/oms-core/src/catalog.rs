@@ -36,7 +36,8 @@ pub struct Shelf {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Release {
     version: Vec<u32>,
-    date: time::Date,
+    // Yearless snapshots tie; the month alone cannot establish their order.
+    date: Option<time::Date>,
 }
 
 // No version slot (None) is different from a trailing version (Some("")).
@@ -49,12 +50,12 @@ fn parse(id: &str) -> ((&str, Option<&str>), Release) {
     // The first version only. Leave sizes (32b), context (128k), quantization
     // (fp8), suffixes and a second model in a composite name alone.
     static VERSION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:^[a-zA-Z]+|-[kmov]?)([0-9]+(?:[.-][0-9]+)*)(?:-|$)").unwrap()
+        Regex::new(r"(?:^[a-zA-Z]+|-[kmov]?)([0-9]+(?:[.-][0-9]+)*)(?:-|\[|$)").unwrap()
     });
     let base = id.rsplit('/').next().unwrap();
     let mut release = Release {
         version: Vec::new(),
-        date: Date::MAX,
+        date: Some(Date::MAX),
     };
     let mut name = id;
     if let Some(c) = DATE.captures(base) {
@@ -67,17 +68,29 @@ fn parse(id: &str) -> ((&str, Option<&str>), Release) {
             // Do not reinterpret an invalid date as a very large version.
             return ((id, None), release);
         };
-        release.date = date;
+        release.date = Some(date);
         name = &id[..id.len() - c[0].len()];
     }
     let leaf = name.rsplit('/').next().unwrap();
     if let Some(c) = VERSION.captures(leaf)
-        && let Some(version) = c[1]
+        && let Some(mut version) = c[1]
             .split(['.', '-'])
             .map(|s| s.parse().ok())
             .collect::<Option<Vec<_>>>()
     {
         let v = c.get(1).unwrap();
+        // A trailing -MMDD on a version (v3-0324) is not a minor version
+        // greater than v3.1. Do not apply this to dotted versions or sizes.
+        if name == id
+            && v.end() == leaf.len()
+            && let Some((_, mmdd)) = v.as_str().rsplit_once('-')
+            && mmdd.len() == 4
+            && let Ok(month) = mmdd[..2].parse::<u8>().unwrap().try_into()
+            && Date::from_calendar_date(2000, month, mmdd[2..].parse().unwrap()).is_ok()
+        {
+            version.pop();
+            release.date = None;
+        }
         release.version = version;
         return (
             (
@@ -128,11 +141,16 @@ pub(crate) fn current(models: &mut Vec<ModelInfo>) {
 /// Claude also accepts unlisted full IDs. Do not let that escape hatch restore
 /// an obsolete version after filtering, even with a different date spelling.
 pub(crate) fn superseded(id: &str, models: &[ModelInfo]) -> bool {
-    let (family, release) = parse(id);
-    models.iter().any(|m| {
-        let (other, known) = parse(&m.id);
-        family == other && release < known
-    })
+    // An unlisted Claude context modifier must not revive a retired base
+    // ID. Explicitly listed context variants are matched before this check.
+    let retired = |name: &str| {
+        let (family, release) = parse(name);
+        models.iter().any(|m| {
+            let (other, known) = parse(&m.id);
+            family == other && release < known
+        })
+    };
+    retired(id) || id.strip_suffix("[1m]").is_some_and(retired)
 }
 
 /// On this computer or one of the user's.
@@ -469,6 +487,11 @@ mod tests {
             "alpha-2026-0112",
             "beta-20240229",
             "beta-2024-02-29",
+            "openrouter/deepseek/deepseek-chat-v3.1",
+            "chat-v4-1225",
+            "chat-v4-0102",
+            "other-v4.1024",
+            "claude-opus-4-3[1m]",
         ];
         let obsolete = [
             "p/gpt-9.9-sol",
@@ -479,6 +502,9 @@ mod tests {
             "o1",
             "alpha-2025-12-30",
             "beta-20240228",
+            "openrouter/deepseek/deepseek-chat-v3-0324",
+            "other-v4.4",
+            "claude-opus-4-1[1m]",
         ];
         for reverse in [false, true] {
             let mut models = kept
