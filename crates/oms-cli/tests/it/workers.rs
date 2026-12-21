@@ -2326,6 +2326,25 @@ fn unnamed_parallel_workers_spread_across_free_plans_without_overriding_a_pin() 
     assert_eq!(a.finish("alone again", json!({}))["provider"], "codex");
 }
 
+#[test]
+fn a_configured_order_leads_solo_delegates_and_spreads_a_concurrent_peer() {
+    let rig = Rig::new();
+    rig.config("order = [\"claude\", \"codex\", \"agy\"]\n");
+    let mut c = rig.serve();
+    let write = json!({"action":"delegate", "mode":"write"});
+    let solo = c.run("FAKE=gate one", write.clone());
+    eventually("solo in flight", || rig.model_calls().len() == 1);
+    let peer = c.run("FAKE=gate two", write.clone());
+    eventually("peer in flight", || rig.model_calls().len() == 2);
+    rig.put("open", "");
+    for (id, expected) in [(solo, "claude"), (peer, "codex")] {
+        let run = c.wait(&id);
+        assert_eq!(run["provider"], expected, "{}", run["route"]);
+        assert_eq!(run["status"], "succeeded");
+    }
+    assert_eq!(c.finish("alone again", write)["provider"], "claude");
+}
+
 /// cargo test -p oms-cli --test it -- --ignored cross_process_dispatch_stress
 #[test]
 #[ignore = "100 fake workers across two live cores"]

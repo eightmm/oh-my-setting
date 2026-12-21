@@ -346,9 +346,12 @@ pub fn plan(
                         author,
                         "same vendor as the result's author, so it ranks lower",
                     ),
-                    (same, "same vendor as the main model, so it ranks lower"),
-                    (tight > 0, "little of its plan is left, so it ranks lower"),
-                    (expiring, "what is left expires soon, so it ranks higher"),
+                    (same, "same vendor as the main model (lower base priority)"),
+                    (
+                        tight > 0,
+                        "little of its plan is left (lower base priority)",
+                    ),
+                    (expiring, "what is left expires soon (higher base priority)"),
                 ] {
                     if flag && want.provider.is_none() {
                         choice.reasons.push(text.into());

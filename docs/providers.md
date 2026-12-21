@@ -428,6 +428,13 @@ be observed:
    breaks the remaining ties and wins if anyone lacks evidence. These thresholds
    are conservative defaults, not a measured prediction of quality.
 
+To prefer Claude for coding without pinning every job, set the top-level
+`order = ["claude", "codex", "agy"]` before the first TOML section (retain any
+other accounts you want in the pool). Among equals this sends a solo delegate
+to Claude, an overlapping one to Codex, and the next solo job back to Claude.
+It does not change the main model, force delegation or override eligibility,
+quota pressure, task evidence or explicit choices.
+
 For **parallel unnamed workers**, the above order is the starting order, not a
 reservation. Among equally ranked subscription choices at the front of that
 list, OMS tries the first worker slot on each account before taking a second,
