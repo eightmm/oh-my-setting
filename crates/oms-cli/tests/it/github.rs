@@ -207,7 +207,7 @@ fn a_ci_goal_rejects_a_dirty_head_and_a_kept_green_after_a_lookup_error() {
     // recover that information and a later green isn't proof of new work.
     let file = rig
         .home
-        .join(".local/state/oms-v2/cache")
+        .join(".local/state/oms/cache")
         .join(oms_core::cache::name("goal", &["ci"]));
     let mut old: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     old["head"] = Value::Null;
@@ -730,7 +730,7 @@ fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
     answer(&rig, on(&[check("a", "IN_PROGRESS", "", START)]), &[]);
     let mut c = rig.serve();
     let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
-    let command = format!("{} ci --every 1", env!("CARGO_BIN_EXE_oms-v2"));
+    let command = format!("{} ci --every 1", env!("CARGO_BIN_EXE_oms"));
     let start = |c: &mut crate::rig::Client, command: &str| {
         let params = json!({
             "command": command, "cwd": rig.repo.display().to_string(),

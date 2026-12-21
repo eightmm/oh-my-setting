@@ -187,7 +187,7 @@ pub async fn limits(p: &Probe<'_>) -> Option<quota::Quota> {
 
 async fn account(p: &Probe<'_>) -> Result<[Value; 2]> {
     let input = concat!(
-        r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"oms_v2","version":"2"}}}"#,
+        r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"oms","version":"2"}}}"#,
         "\n",
         r#"{"method":"initialized"}"#,
         "\n",

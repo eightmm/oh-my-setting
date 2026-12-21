@@ -182,9 +182,12 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
     drop(reopened);
     let armed = calls(&rig, "systemd-run");
     assert_eq!(armed.len(), 1, "{armed:?}");
+    let listed: Value = serde_json::from_slice(&rig.cli(&["schedule"]).stdout).unwrap();
+    let unit = listed["timer"]["unit"].as_str().unwrap();
+    assert!(unit.starts_with("oms-v2-schedule-"), "{listed}");
     for word in [
         "--user",
-        "--unit=oms-v2-schedule-",
+        &format!("--unit={unit}"),
         "--collect",
         "--setenv=PATH",
         "--setenv=HOME",
@@ -214,7 +217,6 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
         !env.contains("BASH_ENV") && !env.contains("OPENAI_API_KEY"),
         "{env}"
     );
-    let listed: Value = serde_json::from_slice(&rig.cli(&["schedule"]).stdout).unwrap();
     assert_eq!(listed["timer"]["armed"], true, "{listed}");
     // Paused, it starts again only with the user's yes, whoever asks.
     c.call("schedule.set", json!({"id": id, "op": "pause"}))
@@ -282,9 +284,7 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
     assert!(rig.cli(&["schedule", "tick"]).status.success());
     let stopped = calls(&rig, "systemctl --user stop");
     assert!(
-        stopped
-            .iter()
-            .any(|l| l.contains("oms-v2-schedule-") && l.ends_with(".timer")),
+        stopped.iter().any(|l| l.contains(&format!("{unit}.timer"))),
         "{stopped:?}"
     );
 }
@@ -354,7 +354,7 @@ fn the_tick_keeps_ownership_through_book_contention_and_another_immediate_reques
     c.approved(&ask);
     c.call("shutdown", json!({})).unwrap();
     rig.due(2);
-    let dir = rig.home.join(".local/state/oms-v2/schedules");
+    let dir = rig.home.join(".local/state/oms/schedules");
     let book = std::fs::File::options()
         .write(true)
         .open(dir.join("lock"))
@@ -413,7 +413,7 @@ fn a_woken_tick_finishes_its_workers_durable_write_before_retiring() {
     eventually("one gated worker", || rig.model_calls().len() == 1);
     let fire = &rig.schedules()[0]["history"][0];
     let id = fire["run"].as_str().unwrap();
-    let run = format!(".local/state/oms-v2/runs/{id}");
+    let run = format!(".local/state/oms/runs/{id}");
     let events = format!("{run}/events.jsonl");
     let path = rig.home.join(&events);
     std::fs::rename(&path, path.with_extension("kept")).unwrap();
@@ -428,7 +428,7 @@ fn a_woken_tick_finishes_its_workers_durable_write_before_retiring() {
     );
     // A concurrent tick wakes the owner in the middle of persistence.
     // Seeing a terminal status is not the same as finishing the worker.
-    rig.put(".local/state/oms-v2/schedules/wake", "");
+    rig.put(".local/state/oms/schedules/wake", "");
     eventually("owner made another pass", || {
         rig.schedules()[0]["history"][0]["outcome"] == "ended"
     });

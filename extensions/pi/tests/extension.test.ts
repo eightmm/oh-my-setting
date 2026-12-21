@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 import { Notifier } from "../src/notify.ts";
 import { Consent } from "../src/consent.ts";
-import { Core, kept } from "../src/core.ts";
+import { Core, findCore, kept, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, EVENT_KINDS, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
@@ -26,6 +26,26 @@ function run(name: string, work: (r: Rig) => Promise<void>, options?: { bin?: st
 		}
 	});
 }
+
+run("Pi honors the explicit core and finds an existing installation before PATH", async (r) => {
+	process.env.OMS_V2_BIN = "/legacy";
+	assert.equal(findCore(), binary);
+	delete process.env.OMS_BIN;
+	assert.equal(findCore(), "/legacy");
+	delete process.env.OMS_V2_BIN;
+	assert.equal(findCore(), "oms");
+	const bin = join(r.home, ".local/bin");
+	mkdirSync(bin, { recursive: true });
+	writeFileSync(join(bin, "oms-v2"), "");
+	assert.equal(findCore(), join(bin, "oms-v2"));
+	writeFileSync(join(bin, "oms"), "");
+	assert.equal(findCore(), join(bin, "oms"));
+	process.env.XDG_STATE_HOME = "relative";
+	assert.equal(stateRoot(), join(r.home, ".local/state/oms"));
+	process.env.XDG_STATE_HOME = r.home;
+	mkdirSync(join(r.home, "oms-v2"));
+	assert.equal(stateRoot(), join(r.home, "oms-v2"));
+});
 
 test("the types agree with the shared protocol contract", () => {
 	const file = join(import.meta.dirname, "../../../tests/fixtures/protocol.json");
@@ -58,7 +78,7 @@ run("a missing core is a clear tool error, not a crash", async (r) => {
 	r.ctx.modelRegistry.isUsingOAuth = () => false;
 	assert.deepEqual(await r.emit("input", { text: "hi", source: "rpc" }), { action: "handled" });
 	assert.match(r.notes.at(-1) ?? "", /did not send this: paid\/m[^]*cannot read whether you allow that: OMS core not found/);
-}, { bin: "/no/such/oms-v2" });
+}, { bin: "/no/such/oms" });
 
 run("a review goes to another vendor and reports progress", async (r) => {
 	const seen: string[] = [];
@@ -152,7 +172,7 @@ run("a combined check is not a vote of the passing parts", async (r) => {
 	const started = await r.tool("oms_team", { action: "batch", task: "FAKE=put", parts: [{ task: "PUT=one" }, { task: "PUT=two" }], verify: gate, background: true });
 	const id = /Started (g\w+) with 2 runs/.exec(body(started))?.[1];
 	assert.ok(id, body(started));
-	const checkout = join(r.home, ".local/state/oms-v2/groups", id, "integration");
+	const checkout = join(r.home, ".local/state/oms/groups", id, "integration");
 	await until("integration started", () => existsSync(join(checkout, "verifying")));
 	await r.replace("reload", "session-1");
 	writeFileSync(join(checkout, "release"), "");
@@ -227,7 +247,7 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 	await r.tool("oms_agents", { action: "ask", task: "FAKE=hang", background: true });
 	const pid = join(r.home, "detached");
 	await until("worker", () => existsSync(pid) && readFileSync(pid, "utf8").endsWith("\n"));
-	execFileSync("pkill", ["-KILL", "-P", String(process.pid), "-x", "oms-v2"]);
+	execFileSync("pkill", ["-KILL", "-P", String(process.pid), "-x", "oms"]);
 	await until("message", () => r.messages.length > 0);
 	assert.match(r.messages[0]?.message.content, /interrupted/);
 	assert.match(r.notes[0] ?? "", /core stopped \(SIGKILL\)/);
@@ -294,9 +314,9 @@ run("asking for a background run that still works costs one short answer", async
 });
 
 run("a switch to another account holds for every agent until it is taken back", async (r) => {
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
 	writeFileSync(
-		join(r.home, ".config/oms-v2/config.toml"),
+		join(r.home, ".config/oms/config.toml"),
 		'[accounts.codex-work]\nprovider = "codex"\n[accounts.codex-api]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n',
 	);
 	process.env.HOME_KEY = "x";
@@ -318,10 +338,10 @@ run("a switch to another account holds for every agent until it is taken back", 
 });
 
 run("an account marked as paid is not switched to, whatever its login says", async (r) => {
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
 	// A plan login, and a key variable that is not set: neither says "metered" itself.
 	const config = '[accounts.codex-plan]\nprovider = "codex"\nmetered = true\n[accounts.codex-nokey]\nprovider = "codex"\nkey_env = "NO_SUCH_KEY"\nmetered = true\n';
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), config);
+	writeFileSync(join(r.home, ".config/oms/config.toml"), config);
 	for (const id of ["codex-plan", "codex-nokey"]) {
 		await r.command(`use ${id}`);
 		assert.match(r.notes.at(-1) ?? "", /paid per use/);
@@ -436,9 +456,9 @@ test("a yes to every run on an account ends after the minutes the config sets", 
 });
 
 run("a paid account runs after the user's yes, whatever the model says", async (r) => {
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
 	const account = (name: string) => `[accounts.${name}]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n`;
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), `[limits]\nmax_provider_workers = 1\n${account("codex-api")}${account("codex-two")}${account("claude-api").replace("codex", "claude")}`);
+	writeFileSync(join(r.home, ".config/oms/config.toml"), `[limits]\nmax_provider_workers = 1\n${account("codex-api")}${account("codex-two")}${account("claude-api").replace("codex", "claude")}`);
 	process.env.HOME_KEY = "x";
 	try {
 		const asked: { title: string; options: string[]; kind: string }[] = [];
@@ -905,7 +925,7 @@ run("work for later is set from the user's words, agents and repeats only with t
 	const sneaky = { action: "add", in_minutes: 30, remind: forged, session: "other", cwd: "/", approved: true, dry_run: true };
 	const once = body(await plan(sneaky));
 	assert.match(once, /^Scheduled: (s[0-9a-f]+) active · once at \d\d-\d\d \d\d:\d\d · next \d\d-\d\d \d\d:\d\d · remind: look at the benchmark$/);
-	const stored = JSON.parse(readFileSync(join(r.home, ".local/state/oms-v2/schedules/book.json"), "utf8")).schedules[0];
+	const stored = JSON.parse(readFileSync(join(r.home, ".local/state/oms/schedules/book.json"), "utf8")).schedules[0];
 	assert.deepEqual([stored.session, stored.cwd, stored.approved], [r.ctx.sessionManager.getSessionId(), r.ctx.cwd, false]);
 	const asked: string[] = [];
 	let answer = false;
@@ -934,7 +954,7 @@ run("work for later is set from the user's words, agents and repeats only with t
 	assert.match(body(await plan({ action: "cancel", id })), /cancelled/);
 
 	// When the reminder is due the session gets it, once, and it starts a turn.
-	const file = join(r.home, ".local/state/oms-v2/schedules/book.json");
+	const file = join(r.home, ".local/state/oms/schedules/book.json");
 	const book = JSON.parse(readFileSync(file, "utf8"));
 	for (const s of book.schedules) if (s.next_due) s.next_due = Math.floor(Date.now() / 1000) - 300;
 	writeFileSync(file, JSON.stringify(book));
@@ -1026,7 +1046,7 @@ run("starting outside Pi needs a specific confirmation and lists the live run, n
 		assert.doesNotMatch(listed, / done /);
 	} finally {
 		writeFileSync(join(r.home, "open"), "");
-		const book = join(r.home, ".local/state/oms-v2/schedules/book.json");
+		const book = join(r.home, ".local/state/oms/schedules/book.json");
 		await until("the detached worker has settled", () => JSON.parse(readFileSync(book, "utf8")).schedules[0]?.history[0]?.outcome === "ended");
 	}
 });
@@ -1034,9 +1054,9 @@ run("starting outside Pi needs a specific confirmation and lists the live run, n
 test("a saved one-shot whose tick could not launch keeps its receipt and warns against resubmission", { skip: process.platform !== "linux" }, async (t) => {
 	const r = rig();
 	try {
-		const exe = join(r.home, "bin/oms-v2");
+		const exe = join(r.home, "bin/oms");
 		copyFileSync(binary, exe);
-		process.env.OMS_V2_BIN = exe;
+		process.env.OMS_BIN = exe;
 		const calls = t.mock.method(Core.prototype, "call");
 		r.ctx.hasUI = true;
 		r.ctx.ui.confirm = async () => {
@@ -1057,7 +1077,7 @@ test("a saved one-shot whose tick could not launch keeps its receipt and warns a
 
 run("a pending approval cannot create or resume a schedule after the session leaves", async (r) => {
 	const plan = (params: object) => r.tool("oms_schedule", params);
-	const file = join(r.home, ".local/state/oms-v2/schedules/book.json");
+	const file = join(r.home, ".local/state/oms/schedules/book.json");
 	const book = () => existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).schedules : [];
 	r.ctx.hasUI = true;
 	// Keep the original core callable across both changes. A closed pipe
@@ -1442,7 +1462,7 @@ run("the HUD is up from the start, can be switched and asks no model", async (r)
 
 run("the HUD says when another project waits for the user, and the projects command lists it", async (r) => {
 	// A goal paused in another project, as its session keeps it.
-	const cache = join(r.home, ".local/state/oms-v2/cache");
+	const cache = join(r.home, ".local/state/oms/cache");
 	mkdirSync(cache, { recursive: true });
 	const elsewhere = join(r.home, "elsewhere");
 	mkdirSync(elsewhere);
@@ -1551,7 +1571,7 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	const { text, up } = tui(r);
 	await r.emit("session_start");
 	await until("the widget", up);
-	const command = "oms-v2 on lab --submit -- --gpus=1 --time=1:00:00 job.sh";
+	const command = "oms on lab --submit -- --gpus=1 --time=1:00:00 job.sh";
 	await r.emit("tool_execution_start", { toolCallId: "a", toolName: "bash", args: { command } });
 	const said = execFileSync(binary, command.split(" ").slice(1), { cwd: r.repo, stdio: "pipe" }).toString();
 	assert.match(said, /^submitted to lab as job 101;/);
@@ -1559,8 +1579,8 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	await until("the job", () => /○ lab job 101 pending 1 GPU \d+s/.test(text()));
 	const state = await told();
 	assert.match(state, /\nOther computers \(oms_machines: how to use them\):\n {2}lab: development; available \(seen \d+s ago\); OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once\nStarted there, newest first:\n {2}m\w+ on lab: job 101, PENDING; seen \d+s ago; commit \w{8}: --gpus=1 --time=1:00:00 job\.sh\nLeft of each plan:/);
-	assert.doesNotMatch(state, /oms-v2 on NAME/, "how to use them is asked for separately");
-	assert.match(body(await r.tool("oms_machines", { about: "machines" })), /^Other computers \(`oms-v2 on NAME -- COMMAND`[^]*\n {2}lab: development; [^\n]*\nStarted there, newest first:\n {2}m\w+ on lab: job 101/);
+	assert.doesNotMatch(state, /oms on NAME/, "how to use them is asked for separately");
+	assert.match(body(await r.tool("oms_machines", { about: "machines" })), /^Other computers \(`oms on NAME -- COMMAND`[^]*\n {2}lab: development; [^\n]*\nStarted there, newest first:\n {2}m\w+ on lab: job 101/);
 	const looks = () => readFileSync(join(r.home, "far/slurm/calls"), "utf8").split("squeue").length - 1;
 	const before = looks();
 	await r.emit("agent_settled", {});
@@ -1634,8 +1654,8 @@ for (const mode of ["print", "json"]) {
 		r.ctx.ui.setWidget = (key: string) => widgets.push(key);
 		const marker = join(r.home, "core-started");
 		// The core is the program the extension runs; a wrapper that leaves a mark shows any start.
-		writeFileSync(join(r.home, "wrapper"), `#!/bin/sh\n: >'${marker}'\nexec '${process.env.OMS_V2_BIN}' "$@"\n`, { mode: 0o755 });
-		process.env.OMS_V2_BIN = join(r.home, "wrapper");
+		writeFileSync(join(r.home, "wrapper"), `#!/bin/sh\n: >'${marker}'\nexec '${process.env.OMS_BIN}' "$@"\n`, { mode: 0o755 });
+		process.env.OMS_BIN = join(r.home, "wrapper");
 		await r.emit("session_start");
 		await r.emit("before_agent_start", { prompt: "go", messageType: "user" });
 		await r.emit("tool_execution_start", { toolCallId: "t", toolName: "bash", args: { command: "ls" } });
@@ -1821,8 +1841,8 @@ run("a goal the model started goes on after each turn until its check passes", a
 	r.ctx.hasPendingMessages = () => false;
 	const said = () => r.messages.map(({ message }) => message.content as string);
 	// Away from Pi the user hears of each end, pause and question that is not their own doing.
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), '[notify]\ndesktop = true\nvia = "notify-send"\n');
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), '[notify]\ndesktop = true\nvia = "notify-send"\n');
 	const log = join(r.home, "notices");
 	writeFileSync(join(r.home, "bin/notify-send"), `#!/bin/sh\nprintf '%s|%s\\n' "$3" "$4" >>'${log}'\n`, { mode: 0o755 });
 	/** Each notice by its title; a batch says the titles of its notices. */
@@ -1951,8 +1971,8 @@ run("a goal the model started goes on after each turn until its check passes", a
 
 run("a goal with criteria is met only by runs of the commands the user approved for them, and the model clears it while it runs", async (r) => {
 	r.ctx.hasPendingMessages = () => false;
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[goal]\ncheck_sandbox = false\n");
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "[goal]\ncheck_sandbox = false\n");
 	const said = () => r.messages.filter(({ message }) => message.customType === "oms-goal").map(({ message }) => message.content as string);
 	// Without OMS's background bash, as in print mode, no command of a goal can run; without any check there is no goal.
 	for (const set of [{ check: "true" }, { criteria: [{ text: "y", command: "true" }] }]) {
@@ -2039,7 +2059,7 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	assert.equal(said().length, 3);
 	// A goal that cannot be read is said so, in a note and in the Agent Hub; the model cannot clear it, the user ends it there.
 	await r.tool("oms_goal", { action: "set", objective: "again", criteria: [{ text: "b" }] });
-	const cache = join(r.home, ".local/state/oms-v2/cache");
+	const cache = join(r.home, ".local/state/oms/cache");
 	for (const name of readdirSync(cache).filter((name) => name.startsWith("goal-"))) writeFileSync(join(cache, name), "{");
 	// Pi's own screen reads it at the start.
 	r.ctx.mode = "tui";
@@ -2096,7 +2116,7 @@ run("a CI goal reads the checks of the commit here and waits on them without a t
 	await until("the end", () => r.messages.length === 3);
 	assert.match(r.messages[2]?.message.content, /^goal met: green CI \(CI passed\)\./);
 
-	const cache = join(r.home, ".local/state/oms-v2/cache");
+	const cache = join(r.home, ".local/state/oms/cache");
 	const name = readdirSync(cache).find((s) => s.startsWith("goal-"));
 	assert.ok(name);
 	const file = join(cache, name);
@@ -2125,7 +2145,7 @@ run("one turn is undone by itself, found by its request, and brought back", asyn
 	writeFileSync(path, numbers.join("\n"));
 	const edit = (from: string, to: string) => () => writeFileSync(path, readFileSync(path, "utf8").replace(`\n${from}\n`, `\n${to}\n`));
 	await turn(r, "just a question", [["read", { path: "a.txt" }, () => {}], ["lsp_goto_definition", { path: "a.txt" }, () => {}]]);
-	assert.equal(existsSync(join(r.home, ".local/state/oms-v2")), false, "no core was started");
+	assert.equal(existsSync(join(r.home, ".local/state/oms")), false, "no core was started");
 
 	await turn(r, "make it faster", [["edit", { path: "a.txt" }, edit("5", "five")], ["bash", { command: "x" }, () => writeFileSync(join(r.repo, "lock"), "x\n")]]);
 	edit("15", "by hand")();
@@ -2196,7 +2216,7 @@ run("a missing core is said once and stops no tool", async (r) => {
 	await turn(r, "b", [["bash", {}, () => {}]]);
 	assert.equal(r.notes.length, 1);
 	assert.match(r.notes[0] ?? "", /^This turn is not recorded for undo: OMS core not found/);
-}, { bin: "/no/such/oms-v2" });
+}, { bin: "/no/such/oms" });
 
 run("a look that fails costs one turn, not the session", async (r) => {
 	r.ctx.mode = "rpc";
@@ -2217,7 +2237,7 @@ run("a look that fails costs one turn, not the session", async (r) => {
 run("a look that takes long does not hold up the agent", async (r) => {
 	const stuck = join(r.home, "stuck");
 	writeFileSync(stuck, `#!/bin/sh\nread -r _\necho '{"jsonrpc":"2.0","id":1,"result":{}}'\nexec cat >"$HOME/asked"\n`, { mode: 0o755 });
-	process.env.OMS_V2_BIN = stuck;
+	process.env.OMS_BIN = stuck;
 	r.ctx.mode = "rpc";
 	const started = Date.now();
 	await turn(r, "a", [["bash", {}, () => {}], ["bash", {}, () => {}]]);

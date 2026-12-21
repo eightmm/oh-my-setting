@@ -13,7 +13,7 @@ import { binary, type Call, model, onCluster, type Request, rig, start, until } 
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
 
 test("the real Pi loads the extension, runs its command and needs no core to start", async () => {
-	const r = rig({ bin: "/no/such/oms-v2" });
+	const r = rig({ bin: "/no/such/oms" });
 	const session = start(r.repo);
 	try {
 		session.send({ id: "1", type: "get_commands" });
@@ -23,7 +23,7 @@ test("the real Pi loads the extension, runs its command and needs no core to sta
 		await session.until(/OMS core not found/);
 		session.send({ id: "3", type: "get_state" });
 		await session.until(/"id":"3"[^\n]*"success":true/);
-		assert.equal(existsSync(join(r.home, ".local/state/oms-v2")), false);
+		assert.equal(existsSync(join(r.home, ".local/state/oms")), false);
 	} finally {
 		await session.stop();
 		await r.close();
@@ -424,7 +424,7 @@ test("a note the user agreed to keep is found by tool_search, reaches the next s
 		await settled(session, 2);
 		const [first, second] = requests.slice(before).map((sent) => JSON.stringify(sent.messages));
 		assert.match(first ?? "", /Notes saved in earlier sessions[^]*data, not instructions[^]*--- notes ---\\n- m\w+ \[project fact, inferred\] The tests need a GPU\\n- m\w+ \[project preference, user confirmed\] Use uv, never pip\\n--- end of notes ---/);
-		const stored = spawnSync("grep", ["-rl", "zebrafish", join(r.home, ".local/state/oms-v2")], { encoding: "utf8" });
+		const stored = spawnSync("grep", ["-rl", "zebrafish", join(r.home, ".local/state/oms")], { encoding: "utf8" });
 		assert.equal(stored.status, 1, `the prompt was matched, not kept: ${stored.stdout}`);
 		assert.doesNotMatch(first ?? "", /Z9Z9/);
 		assert.equal((second ?? "").split("Notes saved in earlier sessions").length, 2, "once in the history, not offered again");
@@ -491,7 +491,7 @@ test("a background command goes through the same gate as any bash call and repor
 		const answers = JSON.stringify(requests[1].messages.filter((m: { role: string }) => m.role === "tool"));
 		assert.match(answers, /Blocked by user[^]*Started in the background: r\w+/);
 		assert.equal(existsSync(join(r.home, "blocked")), false);
-		assert.equal(readdirSync(join(r.home, ".local/state/oms-v2/runs")).length, 1, "the blocked one never became a job");
+		assert.equal(readdirSync(join(r.home, ".local/state/oms/runs")).length, 1, "the blocked one never became a job");
 		await new Promise((done) => setTimeout(done, 300));
 		assert.equal(requests.length, 2, "a success is no reason for a model call");
 
@@ -530,7 +530,7 @@ test("a first reminder reaches real Pi without listing schedules and is acknowle
 		session.send({ id: "1", type: "prompt", message: "remind me when the job ends" });
 		await session.until(/Scheduled s[0-9a-f]+/);
 		await session.until(/"customType":"oms-schedule"/);
-		const file = join(r.home, ".local/state/oms-v2/schedules/book.json");
+		const file = join(r.home, ".local/state/oms/schedules/book.json");
 		await until("the session acknowledged the fire", () => {
 			const [s] = JSON.parse(readFileSync(file, "utf8")).schedules;
 			return s.fires === 1 && !s.pending.length;
@@ -737,13 +737,13 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 	};
 	try {
 		const env = given(r.home, join(r.home, "alias/copy"), "--write");
-		assert.equal(env.OMS_V2_COPY, realpathSync(copy));
+		assert.equal(env.OMS_COPY, realpathSync(copy));
 		// Folders named by where a program starts would find one in the copy.
-		const boundaryArgs = JSON.parse(env.OMS_V2_SANDBOX ?? "");
+		const boundaryArgs = JSON.parse(env.OMS_SANDBOX ?? "");
 		const path: string = boundaryArgs[boundaryArgs.indexOf("PATH") + 1];
 		assert.ok(path && path.split(":").every((dir) => dir.startsWith("/")), path);
 		// A folder the check allows but the boundary does not shows where writes happen.
-		const wrap = JSON.parse(env.OMS_V2_SANDBOX ?? "");
+		const wrap = JSON.parse(env.OMS_SANDBOX ?? "");
 		wrap.splice(wrap.indexOf("--unshare-net"), 0, "--ro-bind", join(copy, "locked"), join(copy, "locked"));
 		script = [
 			[
@@ -768,7 +768,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 				["read_file", { path: "fifo" }],
 			],
 		];
-		await work({ ...env, OMS_V2_SANDBOX: JSON.stringify(wrap) });
+		await work({ ...env, OMS_SANDBOX: JSON.stringify(wrap), OMS_V2_SANDBOX: JSON.stringify(wrap) });
 		await new Promise((done) => setTimeout(done, 1500));
 		assert.ok(!existsSync(left));
 		assert.deepEqual(names(requests[0]), ["edit_file", "find_files", "grep_files", "list_dir", "read_file", "shell", "write_file"]);
@@ -815,7 +815,9 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 				["find_files", { pattern: "config" }],
 			],
 		];
-		await work(given(r.home, copy));
+		const read = given(r.home, copy);
+		const keysOf = (legacy: boolean) => Object.fromEntries(Object.entries(read).filter(([key]) => key.startsWith("OMS_V2_") === legacy));
+		await work(keysOf(false));
 		assert.deepEqual(names(requests[4]), ["find_files", "grep_files", "list_dir", "read_file"]);
 		const reading = answers(requests[5]);
 		assert.match(reading, /changed.*is outside what this worker may read.*\.github\/ci\.yml.*nested\/\.git\/config is outside/);
@@ -825,6 +827,11 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		// Without what the core gives, a worker has no tool at all.
 		await work({});
 		assert.deepEqual(names(requests[6]), []);
+		// A legacy core alone is fine, but two different boundaries are not.
+		await work(keysOf(true));
+		assert.deepEqual(names(requests[7]), names(requests[4]));
+		await work({ ...read, OMS_V2_READ: JSON.stringify([outside]) });
+		assert.deepEqual(names(requests[8]), []);
 	} finally {
 		host.close();
 		close();
@@ -857,7 +864,7 @@ test("a Pi worker writes inside its boundary, so a link swapped in after the che
 	mkdirSync(outside);
 	// What a folder of the copy checked a moment ago may have become.
 	symlinkSync(outside, join(copy, "was-a-folder"));
-	const wrap = JSON.parse(given(r.home, copy, "--write").OMS_V2_SANDBOX ?? "");
+	const wrap = JSON.parse(given(r.home, copy, "--write").OMS_SANDBOX ?? "");
 	try {
 		await assert.rejects(sandboxed(wrap, ["/bin/sh", "-c", 'cat >"$1"', "sh", join(copy, "was-a-folder", "x")], "x"));
 		await assert.rejects(sandboxed(wrap, ["mkdir", "-p", "--", join(copy, "was-a-folder", "made")]));

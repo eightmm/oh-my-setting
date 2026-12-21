@@ -24,7 +24,7 @@ pub struct Open {
     /// Start another session beside the one of this directory.
     #[arg(long, conflicts_with_all = ["session", "view", "takeover"])]
     new: bool,
-    /// Open this session, wherever you are; `oms-v2 sessions` lists them.
+    /// Open this session, wherever you are; `oms sessions` lists them.
     #[arg(long, value_name = "NAME")]
     session: Option<String>,
     /// Only look: keys do nothing there, and the size of this terminal changes nothing
@@ -170,9 +170,7 @@ fn become_kept(
     }
     let here = Here::find(label);
     if here.is_none() && open.session.is_none() {
-        return refuse(
-            "this directory does not exist any more; `oms-v2 --session NAME` needs none",
-        );
+        return refuse("this directory does not exist any more; `oms --session NAME` needs none");
     }
     // Another terminal may be doing the same right now; the name decides who was first.
     for _ in 0..10 {
@@ -190,7 +188,7 @@ fn become_kept(
                     "joined session {}, which runs in {}",
                     session.name, session.directory
                 );
-                eprintln!("oms-v2: {line}");
+                eprintln!("oms: {line}");
                 // Also where the terminal shows tmux, which the line above may be hidden by.
                 enter.args([";", "display-message", &line.replace('#', "##")]);
             }
@@ -198,7 +196,7 @@ fn become_kept(
         }
         let (Some(here), false) = (&here, open.existing()) else {
             let what = open.session.as_deref().unwrap_or("for this directory");
-            return refuse(&format!("no session {what}; `oms-v2 sessions` lists them"));
+            return refuse(&format!("no session {what}; `oms sessions` lists them"));
         };
         let mut program = program()?;
         if !on_path(program.get_program()) {

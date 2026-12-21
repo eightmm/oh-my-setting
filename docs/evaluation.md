@@ -156,7 +156,7 @@ recall before asking again`) cost 7 characters, paid for by shorter wording of t
 characters, are read only once `tool_search` loads it.
 Saying that a review takes a follow-up (`review` in `id`) and `A...B` in `base` then added
 13 characters, about 3 tokens; the limit became 3,876, v2's 3,863 plus these 13, with 3,874
-used. Whatever else a pull request needs is in `oms-v2 ci --now`, which costs nothing until
+used. Whatever else a pull request needs is in `oms ci --now`, which costs nothing until
 it is run.
 Naming the run a `verify` checks with its `id` (`result, cancel, verify: the run`) added
 5 characters; the limit became 3,881, v2's 3,876 plus these 5, with 3,879 used

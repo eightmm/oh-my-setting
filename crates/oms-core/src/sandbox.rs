@@ -199,7 +199,7 @@ fn reading_settings(config: &str) -> String {
 }
 
 /// The variable that gives a worker the command from `wrap`.
-pub const SANDBOX_ENV: &str = "OMS_V2_SANDBOX";
+pub const SANDBOX_ENV: &str = "OMS_SANDBOX";
 
 /// Whether a shell runs code that the variable `name` gives at its start; no
 /// worker gets one, as Pi's shell starts the boundary's commands from outside it.

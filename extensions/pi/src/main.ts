@@ -86,7 +86,7 @@ export function guard(pi: ExtensionAPI, core: Pick<Core, "policy" | "problem">):
 			core.problem
 				? `OMS did not send this: ${describe(main)}. It cannot read whether you allow that: ${core.problem}`
 				: `OMS did not send this: ${describe(main)}. OMS is set to subscriptions only. Pick ${covered(ctx)} with /model, ` +
-						`or add "${main.provider}" to allow_main_providers under [billing] in ~/.config/oms-v2/config.toml.`,
+						`or add "${main.provider}" to allow_main_providers under [billing] in ~/.config/oms/config.toml.`,
 			"error",
 		);
 

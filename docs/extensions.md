@@ -20,7 +20,7 @@ Looked at for OMS, with what was decided. Only the first two are offered by
 | SlurmTUI, Lazygit | external programs | use them beside OMS; nothing to integrate |
 
 An extension that fails to load, or two that register one tool, stop all of Pi at its
-start. `oms-v2 doctor --deep` shows that as `conflict` on the `Pi extensions` line.
+start. `oms doctor --deep` shows that as `conflict` on the `Pi extensions` line.
 
 ## Language servers only where they are used
 

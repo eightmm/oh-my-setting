@@ -82,7 +82,7 @@ room() {
 	need=$(git -C "$1" ls-tree -r -l --full-tree "$COMMIT" 2>/dev/null | awk '$4 ~ /^[0-9]+$/ { n += $4 } END { print int(n / 1024) + 1 }')
 	free=$(df -Pk "$home/trees" 2>/dev/null | awk 'NR == 2 { print $4 }')
 	[[ ! $free =~ ^[0-9]+$ ]] || [ "${need:-0}" -le "$free" ] ||
-		no "the disk there is full: $home/trees has $((free >> 10)) MB free, and this commit needs $(((need >> 10) + 1)) MB; \`oms-v2 cleanup\` shows what may go"
+		no "the disk there is full: $home/trees has $((free >> 10)) MB free, and this commit needs $(((need >> 10) + 1)) MB; \`oms cleanup\` shows what may go"
 }
 # What a failed copy left: its directory was not there before. Only under the lock
 # is it surely not another start's copy.
@@ -171,7 +171,7 @@ start() {
 		echo "$$ ${20}" >"$0/pid" && [ -s "$0/pid" ] || exit
 		bash -l "$0/job" >"$0/out" 2>&1
 		code=$?
-		[ -e "$0/began" ] || { echo "oms-v2: $why" >>"$0/out"; code=126; }
+		[ -e "$0/began" ] || { echo "oms: $why" >>"$0/out"; code=126; }
 		echo "$code" >"$0/exit.new"
 		mv "$0/exit.new" "$0/exit"' "$run" "$unreached" </dev/null >/dev/null 2>&1 &
 }
@@ -369,7 +369,7 @@ held() {
 		case $? in
 		0) echo "Slurm started a job there again after it was read on the workstation" ;;
 		2) echo "nobody could ask the accounting whether Slurm started a job there again" ;;
-		3) echo "a run there was read before OMS kept when Slurm was asked; read it again, or if its record is gone, \`oms-v2 attach $2 --forget\` lets its copy go" ;;
+		3) echo "a run there was read before OMS kept when Slurm was asked; read it again, or if its record is gone, \`oms attach $2 --forget\` lets its copy go" ;;
 		esac
 	}
 }

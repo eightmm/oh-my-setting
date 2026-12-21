@@ -112,7 +112,7 @@ pub enum Action {
     Verify,
     /// A shell command in the background; `job.start` makes these, not `agent.run`.
     Job,
-    /// A command or Slurm job on another computer, which `oms-v2 on` started. Its
+    /// A command or Slurm job on another computer, which `oms on` started. Its
     /// facts there are in `remote`; no process here owns it.
     Remote,
 }
@@ -600,7 +600,7 @@ impl RunRecord {
             self.status = next;
         } else {
             eprintln!(
-                "oms-v2: run {} cannot go from {:?} to {next:?}",
+                "oms: run {} cannot go from {:?} to {next:?}",
                 self.id, self.status
             );
         }

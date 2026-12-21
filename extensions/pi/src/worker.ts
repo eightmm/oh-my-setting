@@ -62,9 +62,8 @@ export function sandboxed(wrap: string[], argv: string[], input = ""): Promise<v
 
 /** Files under `from` that match `pattern`, as Pi's own search finds them: hidden
  * ones too, not what Git ignores, links not followed. */
-async function files(pattern: string, from: string, ignore: string[]): Promise<string[]> {
+async function files(rg: string | undefined, pattern: string, from: string, ignore: string[]): Promise<string[]> {
 	// The core found ripgrep; a bare name could find a program in the copy.
-	const rg = process.env.OMS_V2_RG;
 	if (rg) {
 		const args = ["--no-config", "--files", "--hidden", `--glob=${pattern}`, ...ignore.map((g) => `--glob=!${g}`)];
 		const listed = await new Promise<string>((done, fail) =>
@@ -113,15 +112,29 @@ const strings = (text: string | undefined): string[] | undefined => {
 		if (Array.isArray(value) && value.length && value.every((v) => typeof v === "string" && v)) return value;
 	} catch {}
 };
+const BOUNDS = ["READ", "HIDE", "COPY", "SANDBOX", "RG"] as const;
+
+/**
+ * What the core set for this worker, as `OMS_*` or, by an earlier core, `OMS_V2_*`.
+ * Nothing when both are there and differ: one of them is not this worker's.
+ */
+function bounds(): Partial<Record<(typeof BOUNDS)[number], string>> | undefined {
+	const [now = [], before = []] = ["OMS_", "OMS_V2_"].map((prefix) => BOUNDS.map((name) => process.env[prefix + name]));
+	const set = [now, before].filter((values) => values.some((v) => v !== undefined));
+	if (set.length === 2 && BOUNDS.some((_, i) => now[i] !== before[i])) return undefined;
+	return Object.fromEntries(BOUNDS.map((name, i) => [name, set[0]?.[i]]));
+}
+
 /** Pi's tools under the names this file gives them. */
 const NAMES: Record<string, string> = { read: "read_file", ls: "list_dir", grep: "grep_files", find: "find_files", edit: "edit_file", write: "write_file", bash: "shell" };
 
 export default function worker(pi: ExtensionAPI): void {
 	// Tells OMS's probe that this file loads, without a model.
 	pi.registerCommand("oms-worker", { description: "OMS's worker tools are loaded", handler: async () => {} });
-	const read = strings(process.env.OMS_V2_READ);
+	const given = bounds();
+	const read = strings(given?.READ);
 	// Without what it may read, the worker gets no tool.
-	if (!read) return;
+	if (!given || !read) return;
 	const cwd = process.cwd();
 	// Pi keeps the whole output of a long command in a file and names it. A
 	// worker that was killed left its folder; the next one removes it.
@@ -135,7 +148,7 @@ export default function worker(pi: ExtensionAPI): void {
 	process.env.TMPDIR = scratch;
 	process.once("exit", () => rmSync(scratch, { recursive: true, force: true }));
 	const roots = [...read, scratch].map(real);
-	const hide = (strings(process.env.OMS_V2_HIDE) ?? []).map(real);
+	const hide = (strings(given.HIDE) ?? []).map(real);
 	// Every path arrives as Pi itself resolved it; links are followed here once,
 	// and the tools then use the real path. No command runs meanwhile: `shell`
 	// runs alone, and what it starts ends with it.
@@ -180,13 +193,13 @@ export default function worker(pi: ExtensionAPI): void {
 						const at = real(resolve(from, path));
 						return roots.some((root) => within(at, root)) && !git(at);
 					};
-					return (await files(pattern, from, ignore)).filter(shown).slice(0, limit);
+					return (await files(given.RG, pattern, from, ignore)).filter(shown).slice(0, limit);
 				},
 			},
 		}),
 	];
-	const copy = process.env.OMS_V2_COPY;
-	const wrap = strings(process.env.OMS_V2_SANDBOX);
+	const copy = given.COPY;
+	const wrap = strings(given.SANDBOX);
 	if (copy && wrap) {
 		const checked = (path: string): string => {
 			if (!inside(copy, path)) throw new Error(`${path} is outside your copy or in its .git; change files only under ${copy}`);

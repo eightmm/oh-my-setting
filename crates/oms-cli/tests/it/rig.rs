@@ -22,7 +22,7 @@ pub struct Rig {
 }
 
 /// Where the Pi worker extension is installed in the private HOME.
-pub const WORKER: &str = ".local/share/oms-v2/pi/src/worker.ts";
+pub const WORKER: &str = ".local/share/oms/pi/src/worker.ts";
 
 /// Whether this host's bwrap can make a boundary, which Pi's write runs need. Where
 /// `OMS_REQUIRE_BWRAP` is set it must; elsewhere a test without it skips that part.
@@ -68,7 +68,7 @@ impl Rig {
         for name in ["systemd-run", "systemctl"] {
             symlink(&systemd, home.join("bin").join(name)).unwrap();
         }
-        fs::write(home.join("oms"), env!("CARGO_BIN_EXE_oms-v2")).unwrap();
+        fs::write(home.join("oms"), env!("CARGO_BIN_EXE_oms")).unwrap();
         fs::write(repo.join("a.txt"), "hello\n").unwrap();
         let rig = Self {
             home,
@@ -131,7 +131,7 @@ impl Rig {
         let path = self.home.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let cp = Command::new("cp")
-            .arg(env!("CARGO_BIN_EXE_oms-v2"))
+            .arg(env!("CARGO_BIN_EXE_oms"))
             .arg(&path)
             .status();
         assert!(cp.unwrap().success());
@@ -141,18 +141,18 @@ impl Rig {
         fs::read_to_string(self.home.join(name)).unwrap_or_default()
     }
     pub fn config(&self, text: &str) {
-        self.put(".config/oms-v2/config.toml", text);
+        self.put(".config/oms/config.toml", text);
     }
     /// What the store holds of the schedules.
     pub fn schedules(&self) -> Vec<Value> {
-        let book = self.read(".local/state/oms-v2/schedules/book.json");
+        let book = self.read(".local/state/oms/schedules/book.json");
         let book: Value = serde_json::from_str(&book).unwrap_or(json!({"schedules": []}));
         book["schedules"].as_array().cloned().unwrap_or_default()
     }
     /// Makes every schedule with a time due `ago` seconds ago, as the clock would,
     /// under the lock the core takes.
     pub fn due(&self, ago: i64) {
-        let dir = self.home.join(".local/state/oms-v2/schedules");
+        let dir = self.home.join(".local/state/oms/schedules");
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -194,7 +194,7 @@ impl Rig {
     }
 
     pub fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oms-v2"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_oms"));
         cmd.env_clear()
             .env("HOME", &self.home)
             .env(
@@ -209,7 +209,7 @@ impl Rig {
     }
     /// Makes the kept reading of a provider `secs` older, as if read that much earlier.
     pub fn age(&self, provider: &str, secs: i64) {
-        let dir = self.home.join(".local/state/oms-v2/cache");
+        let dir = self.home.join(".local/state/oms/cache");
         for file in fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
             let name = file.file_name().unwrap().to_string_lossy().into_owned();
             let Ok(mut kept) = serde_json::from_slice::<Value>(&fs::read(&file).unwrap()) else {
@@ -278,7 +278,7 @@ impl Drop for Rig {
     }
 }
 
-const PREFIX: &str = "oms-v2-it-";
+const PREFIX: &str = "oms-it-";
 
 /// Ends what still runs in a rig, a worker or a stub that hangs, then removes the rig.
 /// What still runs may write into it while it goes.

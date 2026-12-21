@@ -2,7 +2,8 @@
 
 `scripts/check.sh` is the whole gate: format, clippy, Rust tests, type check,
 extension tests with the real Pi, and the install lifecycle. CI and the pre-push
-hook run the same script. It calls no model.
+hook run the same script. CI is defined in `.github/workflows/ci.yml` on `main`.
+It calls no model. Use `oms/<topic>` branches and open PRs to `main`.
 
 | Tests | What runs |
 |---|---|

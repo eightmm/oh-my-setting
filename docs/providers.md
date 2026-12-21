@@ -36,7 +36,7 @@ a CLI that changed after it was read records nothing, and a new version starts
 over at `supported`. Pi's `write` and `sandbox` are `unavailable` where its probe
 cannot build the boundary below. OMS decides by `write`, `session_resume`, `live_steering` and
 `queued_followup`; the others are informational. `oms_status about=models` and
-`oms-v2 doctor` show them.
+`oms doctor` show them.
 
 **Kiro** is used only when you name it. Its
 [FAQ](https://kiro.dev/faq/) allows Kiro CLI and software development
@@ -171,7 +171,7 @@ follow-up that waits for the run (`queued_followup`).
   switches are dropped even if `pass_env` names them, except the key of the
   worker's own [account](#several-accounts), and a login variable goes
   only to the CLI it belongs to. So are `BASH_ENV`, `ENV` and exported Bash
-  functions, which a worker's shell would run first. `oms-v2 doctor` lists what was kept back.
+  functions, which a worker's shell would run first. `oms doctor` lists what was kept back.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
   `local`, a model on a computer of yours that Pi reaches, runs when it is named,
   and for light work also unnamed ([models on your computers](#models-on-your-computers)).
@@ -232,19 +232,19 @@ providers do not say it in their stream, so it is absent there.
 starting the provider's CLI. A session keeps a reading for 5 minutes (15 seconds when
 billing is unclear; while the limits keep failing to be read, 15 seconds, then 60, then
 5 minutes), forgets it when a run of that provider ends, and reads again at
-once for `refresh` (`oms-v2 status`; Pi's own panels do not send it) and before a run starts. The limits' reset time is
+once for `refresh` (`oms status`; Pi's own panels do not send it) and before a run starts. The limits' reset time is
 checked against the clock at every look. Sessions of one user share the readings of a
 settled subscription login (`cache/`, private files): one of them starts the CLI, the
 others take its answer for at most 5 minutes, so more sessions start no more CLIs. A
 reading is shared only with a session with the same login, program (path, size, build
-time), configuration directory, billing settings and `oms-v2` version, whatever project,
+time), configuration directory, billing settings and `oms` version, whatever project,
 shell or terminal each runs in (directory, tmux, ssh, locale, virtual environment); a login
 with a key or any credential in the environment is never shared. Missing, metered or unclear logins
 are shared for 15 seconds only. A run still reads fresh before it starts, so billing
 checks are as strict as without sharing; what sharing can show is the state of up to
 5 minutes ago, also after a new login or logout in another terminal. Commands such as
-`oms-v2 status` always ask the CLIs themselves and keep what they read, for the sessions
-and for `oms-v2 doctor`, which only shows the last reading. The file holds what `providers.list` shows, without
+`oms status` always ask the CLIs themselves and keep what they read, for the sessions
+and for `oms doctor`, which only shows the last reading. The file holds what `providers.list` shows, without
 notes that contain an address. A reading takes at most 15 seconds (Kiro, whose `/usage`
 opens a chat: 25), and one that fails, by time or because the limits could not be read,
 is tried once more, so at most twice that, waiting for another session included. After
@@ -257,8 +257,8 @@ the reading is shown and no run starts on it, and a Codex account shows billing 
 for any Codex reading without limits. A login that now says
 it is logged out or metered is a new reading, not a failure. Older than 15 minutes, the
 account is shown as unknown with the note, such as "its CLI did not answer within 15 s",
-and a run is judged as for any login whose billing is unknown; `oms-v2 doctor` still
-shows the last reading, and `oms-v2 doctor --deep` waits for each login as long as its
+and a run is judged as for any login whose billing is unknown; `oms doctor` still
+shows the last reading, and `oms doctor --deep` waits for each login as long as its
 reading may take.
 
 ### Paid runs
@@ -286,8 +286,8 @@ settled in this order, and the first rule that says no ends it:
   (pi-mobile shows this one on the phone; dialogs of the Agent Hub stay in the
   terminal). Each yes says "pay", so pi-mobile's voice mode wants "yes, pay" rather
   than a bare yes; but there the voice model passes the answer on, so do not approve
-  paid runs by voice: tap or use the terminal. `oms-v2 run` asks on a terminal. A follow-up is asked for like any other
-  run. Without anyone to ask, as in `pi -p`, the run is refused; `oms-v2 run --paid`
+  paid runs by voice: tap or use the terminal. `oms run` asks on a terminal. A follow-up is asked for like any other
+  run. Without anyone to ask, as in `pi -p`, the run is refused; `oms run --paid`
   is for your own scripts.
 - `require_paid_confirmation = false` takes the question away: "asks you" becomes
   "runs". The last two rows may then also be OMS's first choice, and its
@@ -295,7 +295,7 @@ settled in this order, and the first rule that says no ends it:
 - `allow_credit_overage` is another matter: it lets a plan spend its credits.
 - **What this cannot stop.** The main model has a shell. It could add `--paid`,
   which `run --help` lists, change the config, fake a terminal, talk to
-  `oms-v2 serve` itself, or call a paid API without OMS. Keep a key
+  `oms serve` itself, or call a paid API without OMS. Keep a key
   out of the environment Pi starts in if that worries you, and set a limit with
   the provider.
 
@@ -321,8 +321,8 @@ key_as = "OPENROUTER_API_KEY"      # the name Pi knows it by, if another
 metered = true
 ```
 
-`oms-v2 cli codex-work login` logs in (`auth login` for claude and
-`auth login PROVIDER` for pi); `oms-v2 cli codex-work` opens that CLI as that
+`oms cli codex-work login` logs in (`auth login` for claude and
+`auth login PROVIDER` for pi); `oms cli codex-work` opens that CLI as that
 account. Restart OMS after a change of the file.
 
 - **Use.** The name works wherever a provider's does: `--provider codex-work`, in
@@ -332,7 +332,7 @@ account. Restart OMS after a change of the file.
   the account that holds the session. `deny_providers` covers every account of a
   provider.
 - **Directory.** A login lives in its own directory,
-  `~/.local/state/oms-v2/accounts/NAME`, or in an existing one given as `home`.
+  `~/.local/state/oms/accounts/NAME`, or in an existing one given as `home`.
   For Pi keys kept in `models.json` or `auth.json`, set `home = "~/.pi/agent"`.
 - **Keys.** OMS hands a key only to a worker of its account and removes it from
   everything it records. The CLI gets it as an environment variable, so programs
@@ -437,7 +437,7 @@ eligibility or quota. The run's route records these reasons and why others were 
 the failure kind: little quota left with the share, a capability the adapter
 lacks (`write` for Kiro), a missing login, a paid account, or a login outside
 `order` (Kiro and Pi by default), which is never read for it; Pi is read when a
-model on your computers may take the run. `oms-v2 run
+model on your computers may take the run. `oms run
 --dry-run`, `route.resolve` and `oms_status about=models` show the same list
 without asking a model; the Hub's report shows it for a run. Small tasks need
 no worker at all; the tool text tells the main model so.
@@ -591,7 +591,7 @@ Adoption includes partial acceptance. These counts describe past runs, not a
 quality rating or permission to use a model. No samples means unknown. With an
 older core that cannot group by route, details omit the history.
 
-`oms-v2 models`, account details and `oms_status about=models`
+`oms models`, account details and `oms_status about=models`
 show each account's models from the core's one view (`models` of
 `providers.list`). It reads the shape of names, never a list of them:
 
@@ -612,15 +612,21 @@ show each account's models from the core's one view (`models` of
 - An account that shows the same models as an earlier one says `same as codex`,
   or `same models as codex, but:` with the rows whose efforts differ.
 - Each account ends with `+N older hidden`, and the view with how to list them
-  all: `oms-v2 models --all`, `/oms models all`, the Hub's `a`, or
+  all: `oms models --all`, `/oms models all`, the Hub's `a`, or
   `oms_status about=all_models`.
 
 Nothing is taken out of routing: a hidden model still runs when a request names
-it, and `oms-v2 --json models` keeps the whole catalog.
+it, and `oms --json models` keeps the whole catalog.
 
 ## Settings
 
-`~/.config/oms-v2/config.toml`, all optional; these are the defaults:
+OMS uses `oms` under the XDG config, state and data directories (by default
+`~/.config/oms`, `~/.local/state/oms` and `~/.local/share/oms`). The former
+`oms-v2` paths remain in use on [upgrades](migration.md). Separate stores
+are an error, not a choice between histories. Use `OMS_BIN` to select a
+core in Pi; `OMS_V2_BIN` remains a fallback.
+
+`~/.config/oms/config.toml`, all optional; these are the defaults:
 
 ```toml
 order = ["codex", "claude", "agy"]
@@ -674,7 +680,8 @@ deep = ["neon"]
 exclude = ["argon", "orchestrator"]                 # never automatic, still usable by name
 ```
 
-A repository can only narrow this, in `.oms-v2.toml`:
+A repository can only narrow this, in `.oms.toml`. Denials in `.oms-v2.toml`
+still apply, even if both files exist:
 
 ```toml
 deny_providers = ["agy", "kiro"]    # or one login of Pi: "pi/xai"

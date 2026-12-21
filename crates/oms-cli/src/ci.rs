@@ -1,11 +1,11 @@
-//! `oms-v2 ci`: waits until the checks of the commit that is checked out have
+//! `oms ci`: waits until the checks of the commit that is checked out have
 //! ended and says what failed. As a background command of Pi it is the one
 //! observer of a push; what follows from it is up to the model.
 use oms_core::{
     config::Paths,
     digest,
     github::{self, CheckState, Checks, Here, Hosted, Pull},
-    process::RUN_ENV,
+    process::{OLD_RUN_ENV, RUN_ENV},
     scrub,
     store::Store,
     types::{Action, Failure, FailureKind, Result},
@@ -59,7 +59,9 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
         });
     }
     // In a worker the mark names the worker, which nobody may end for this.
-    let me = std::env::var(RUN_ENV).ok();
+    let me = std::env::var(RUN_ENV)
+        .or_else(|_| std::env::var(OLD_RUN_ENV))
+        .ok();
     let me = me.filter(|me| store.load(me).is_ok_and(|run| run.action == Action::Job));
     let place = here.worktree.display().to_string();
     if let Some(me) = &me {

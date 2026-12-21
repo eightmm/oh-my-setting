@@ -1,4 +1,4 @@
-//! `oms-v2`: the core without Pi. `serve` is what a harness adapter starts.
+//! `oms`: the core without Pi. `serve` is what a harness adapter starts.
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use oms_core::{
     billing,
@@ -38,11 +38,12 @@ mod storage;
 
 #[derive(Parser)]
 #[command(
-    name = "oms-v2",
+    name = "oms",
+    bin_name = "oms",
     version = oms_core::LONG_VERSION,
     about = "Run other coding agents as supervised workers",
-    after_help = "Without a command, oms-v2 opens Pi with the OMS extension, inside tmux if there is one. \
-                  It then goes on when the terminal closes; run oms-v2 in the same directory or Git worktree, on any \
+    after_help = "Without a command, oms opens Pi with the OMS extension, inside tmux if there is one. \
+                  It then goes on when the terminal closes; run oms in the same directory or Git worktree, on any \
                   terminal or device, to return."
 )]
 struct Cli {
@@ -337,8 +338,8 @@ enum Judgement {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if cli.command.is_some() && cli.open.given() {
-        let text = "--new, --session, --view and --takeover open a session: `oms-v2 --view`, \
-                    or `oms-v2 cli --view ACCOUNT`";
+        let text = "--new, --session, --view and --takeover open a session: `oms --view`, \
+                    or `oms cli --view ACCOUNT`";
         return fail(&Failure::invalid(text));
     }
     let command = match cli.command {
@@ -365,7 +366,7 @@ fn main() -> ExitCode {
 }
 
 fn fail(e: &Failure) -> ExitCode {
-    eprintln!("oms-v2: {e}");
+    eprintln!("oms: {e}");
     ExitCode::FAILURE
 }
 
@@ -675,7 +676,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                         } else {
                             format!("read {} min ago", ago.max(0) / 60)
                         };
-                        say!("         {read}; `oms-v2 status` asks it now");
+                        say!("         {read}; `oms status` asks it now");
                     }
                 }
             }
@@ -744,10 +745,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             let fewer = shelves.iter().any(|s| s.lines.len() < s.all.len());
             if !all && hidden > 0 {
                 say!(
-                    "\n+{hidden} older hidden: `oms-v2 models --all` lists every model; a hidden one still runs when named."
+                    "\n+{hidden} older hidden: `oms models --all` lists every model; a hidden one still runs when named."
                 );
             } else if !all && fewer {
-                say!("\n`oms-v2 models --all` lists every model.");
+                say!("\n`oms models --all` lists every model.");
             }
         }
         Command::Run(args) => return start(&manager, args, json).await,
@@ -1353,7 +1354,7 @@ fn sessions(json: bool) {
         return;
     }
     if all.is_empty() {
-        say!("no session; oms-v2 starts one");
+        say!("no session; oms starts one");
     }
     for s in &all {
         let shown = match s.terminals {

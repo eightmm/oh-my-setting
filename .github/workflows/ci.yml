@@ -1,4 +1,4 @@
-name: v2
+name: OMS CI
 on:
   push:
     branches: [main, v2]
@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: v2-${{ github.ref }}
+  group: oms-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   check:

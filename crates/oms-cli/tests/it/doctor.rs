@@ -54,15 +54,15 @@ version) echo 1.2.3 ;;
     echo '{"BackendState":"NeedsLogin","AuthURL":"https://login.example.invalid/SecretLink","User":{"LoginName":"someone@example.invalid"}}' ;;
 esac"#,
     );
-    let share = rig.home.join(".local/share/oms-v2/pi");
+    let share = rig.home.join(".local/share/oms/pi");
     fs::create_dir_all(share.join("src")).unwrap();
     let version = env!("CARGO_PKG_VERSION");
     rig.put(
-        ".local/share/oms-v2/pi/package.json",
+        ".local/share/oms/pi/package.json",
         &format!(r#"{{"version":"{version}"}}"#),
     );
     rig.put(
-        ".local/share/oms-v2/pi/src/protocol.ts",
+        ".local/share/oms/pi/src/protocol.ts",
         &format!(
             "export const PROTOCOL_VERSION = {};\n",
             oms_core::PROTOCOL_VERSION
@@ -78,7 +78,7 @@ esac"#,
         rig.put(&file, &format!(r#"{{"version":"{version}"}}"#));
     }
     rig.put(
-        ".local/state/oms-v2/packages",
+        ".local/state/oms/packages",
         "npm:@ian-pascoe/pi-lsp@0.15.6\n",
     );
     rig
@@ -170,7 +170,7 @@ fn doctor_says_what_is_wrong_and_never_fails_for_a_missing_tool() {
     let rig = rigged();
     rig.put("pi.broken", "");
     rig.put(
-        ".local/share/oms-v2/pi/src/protocol.ts",
+        ".local/share/oms/pi/src/protocol.ts",
         "export const PROTOCOL_VERSION = 1;\n",
     );
     for name in ["tmux", "gh", "tailscale", "squeue", "rust-analyzer"] {
@@ -185,7 +185,7 @@ fn doctor_says_what_is_wrong_and_never_fails_for_a_missing_tool() {
     assert!(line(&all, "Pi extensions").contains("Pi does not start"));
     assert!(line(&all, "Pi extensions").contains("boom"));
     assert!(line(&all, "OMS extension").contains("unsupported version"));
-    assert!(line(&all, "OMS extension").contains("protocol 1; oms-v2 is"));
+    assert!(line(&all, "OMS extension").contains("protocol 1; oms is"));
     assert!(line(&all, "Pi lsp").contains("available"));
     assert!(
         line(&all, "Pi mobile").contains("0.4.0"),
@@ -198,11 +198,7 @@ fn doctor_says_what_is_wrong_and_never_fails_for_a_missing_tool() {
 #[test]
 fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
     let mut rig = rigged();
-    let share = rig
-        .home
-        .join(".local/share/oms-v2/pi")
-        .display()
-        .to_string();
+    let share = rig.home.join(".local/share/oms/pi").display().to_string();
     rig.put("gh.out", "");
     rig.put("pi.silent", "");
     let off = format!(
@@ -272,12 +268,13 @@ fn doctor_compares_the_installed_revisions_with_every_running_core() {
     // Read, never run: what is installed only says what it is, as a build does in its file.
     let installed = |revision: &str| {
         let text = format!(
-            "#!/bin/sh\necho ran >\"$HOME/ran\"\n\0oms-v2 build 2.0.0-alpha.1 {revision}\0\n"
+            "#!/bin/sh\necho ran >\"$HOME/ran\"\n{}2.0.0-alpha.1 {revision}\0\n",
+            oms_core::BUILD_MARK
         );
-        rig.program(".local/bin/oms-v2", &text);
+        rig.program(".local/bin/oms", &text);
     };
     installed("0123456789ab");
-    rig.put(".local/share/oms-v2/pi/revision", "0123456789ab\n");
+    rig.put(".local/share/oms/pi/revision", "0123456789ab\n");
     stub(
         &rig,
         "tmux",
@@ -288,7 +285,7 @@ esac"#,
     );
     let all = deep(&rig);
     let (version, this) = (env!("CARGO_PKG_VERSION"), oms_core::REVISION);
-    let oms = line(&all, "oms-v2 ");
+    let oms = line(&all, "oms ");
     assert!(
         oms.contains("ready") && oms.contains("revision 0123456789ab"),
         "{oms}"
@@ -315,7 +312,7 @@ esac"#,
         "doctor ran the installed file"
     );
 
-    rig.put(".local/share/oms-v2/pi/revision", "fedcba987654\n");
+    rig.put(".local/share/oms/pi/revision", "fedcba987654\n");
     let extension = deep(&rig);
     let extension = line(&extension, "OMS extension");
     assert!(extension.contains("mismatch"), "{extension}");
@@ -385,7 +382,7 @@ fn left(pids: &std::path::Path) -> Vec<String> {
 #[test]
 fn status_ends_within_its_bound_when_no_cli_answers_and_leaves_none_running() {
     let mut rig = Rig::new();
-    rig.env.push(("OMS_V2_PROBE_SECS".into(), "3".into()));
+    rig.env.push(("OMS_PROBE_SECS".into(), "3".into()));
     let pids = hanging(&rig);
     let start = Instant::now();
     let shown = String::from_utf8(rig.cli(&["status"]).stdout).unwrap();
@@ -497,7 +494,7 @@ fn send(signal: &str, pid: u32) {
 
 /// The one run's record, once it has a worker.
 fn the_run(rig: &Rig) -> Option<Value> {
-    let runs = rig.home.join(".local/state/oms-v2/runs");
+    let runs = rig.home.join(".local/state/oms/runs");
     let one = fs::read_dir(runs).ok()?.flatten().next()?;
     serde_json::from_slice(&fs::read(one.path().join("run.json")).ok()?).ok()
 }

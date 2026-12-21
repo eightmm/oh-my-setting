@@ -31,7 +31,7 @@ const OTHERS = ": /oms projects";
 /** The same for an agent; a few minutes, so that the pane still lists it. */
 const ENDED = 300;
 /** Commands after which there is something new on another computer. */
-const AFAR = /\boms-v2\s+(on|attach)\s/;
+const AFAR = /\boms(-v2)?\s+(on|attach)\s/;
 /** New sizes often come in rows. */
 const RESIZE_MS = 100;
 /** Words that only say to go on. A separator must stand between two of them, so a long run of words cannot be split in many ways. */
@@ -166,7 +166,7 @@ export class Hud {
 		if (this.pane) this.pane.fixed = this.fixed;
 		await this.pane?.unpin();
 		if (mode !== "sidebar") return undefined;
-		if (!inTmux()) return "A pane needs tmux: start Pi with oms-v2. Until then the lines above the input stay.";
+		if (!inTmux()) return "A pane needs tmux: start Pi with oms. Until then the lines above the input stay.";
 		return this.pane ? undefined : "This window is too small for a pane; it opens when there is room.";
 	}
 

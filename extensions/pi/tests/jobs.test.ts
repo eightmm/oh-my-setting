@@ -152,11 +152,11 @@ run("after a push the model hears once how to wait for the checks", async (r) =>
 	onGitHub(r)(null);
 	const told = await result("cargo test && git -C . push -u origin x", pushed);
 	assert.equal(told.content.length, 2);
-	assert.match(told.content[1].text, /`oms-v2 ci` with background: true[^]*`oms-v2 ci --now`/);
-	assert.match((await result("gh pr create --fill", said("https://github.com/someone/thing/pull/5"))).content[1].text, /oms-v2 ci/);
+	assert.match(told.content[1].text, /`oms ci` with background: true[^]*`oms ci --now`/);
+	assert.match((await result("gh pr create --fill", said("https://github.com/someone/thing/pull/5"))).content[1].text, /oms ci/);
 	assert.equal((await result("gh pr ready 5", said('✓ Pull request someone/thing#5 is marked as "ready for review"'))).content.length, 2);
 	assert.equal(await result("gh pr view 5", said("https://github.com/someone/thing/pull/5")), undefined);
-	for (const other of ["git status", "git stash push", "git push && oms-v2 ci", "git push --dry-run"]) assert.equal(await result(other, pushed), undefined, other);
+	for (const other of ["git status", "git stash push", "git push && oms ci", "git push && oms-v2 ci", "git push --dry-run"]) assert.equal(await result(other, pushed), undefined, other);
 	assert.equal(await result("git push", { ...pushed, isError: true }), undefined);
 	for (const text of ["Everything up-to-date", "To https://github.com/someone/thing.git\n - [deleted]         old", "To https://github.com/someone/else.git\n   1a2b3c4..5d6e7f8  x -> x"]) {
 		assert.equal(await result("git push", said(text)), undefined, text);
@@ -305,7 +305,7 @@ run("a program with nothing else to do still comes back from closing the core", 
 		const { child } = core;
 		await core.close();
 		console.log("closed", child.exitCode);`;
-	const told = (bin: string) => execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 10_000, env: { ...process.env, OMS_V2_BIN: bin } });
+	const told = (bin: string) => execFileSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: 10_000, env: { ...process.env, OMS_BIN: bin } });
 	assert.equal(told(binary), "closed 0\n");
 	// One that does not stop keeps nobody waiting for its output.
 	const deaf = join(r.home, "deaf");
@@ -400,7 +400,7 @@ run("a background command gets what the foreground gets now, and no terminal eit
 	Object.assign(process.env, { LATE: "set since", "BASH_FUNC_module%%": "() {  echo loaded\n}" });
 	const seen = (name: string) => {
 		const lines = readFileSync(join(r.home, name), "utf8").split("\n");
-		return lines.filter((line) => !/^(OMS_V2_RUN|SHLVL|_)=/.test(line)).sort();
+		return lines.filter((line) => !/^(OMS_RUN|OMS_V2_RUN|SHLVL|_)=/.test(line)).sort();
 	};
 	await r.tool("bash", { command: "module; env >../fore" });
 	await start(r, "module; env >../back; ps -o sid=,tty= -p $$ >../session", { wake: true });
@@ -421,7 +421,7 @@ run("a script is refused, and what a lost core does not know is not made up", as
 	assert.equal(await r.emit("tool_call", { ...call, parentToolCallId: undefined }), undefined);
 
 	await until("its output", () => r.status.at(-1)?.includes("building") === true);
-	execFileSync("pkill", ["-KILL", "-P", `${process.pid}`, "-x", "oms-v2"]);
+	execFileSync("pkill", ["-KILL", "-P", `${process.pid}`, "-x", "oms"]);
 	await until("the message", () => r.messages.length === 1);
 	const { content, details } = r.messages[0]?.message ?? {};
 	assert.match(content, /the OMS core stopped[^]*What it printed until then: oms_agents result with its id\.$/);
@@ -430,8 +430,8 @@ run("a script is refused, and what a lost core does not know is not made up", as
 });
 
 run("`bash = false` leaves Pi's bash alone", async (r) => {
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "bash = false\n");
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "bash = false\n");
 	await r.tool("oms_status", {});
 	assert.equal(r.tools.bash, undefined);
 	assert.equal(await r.emit("tool_result", result(passing)), undefined);
@@ -551,4 +551,4 @@ run("without a core Pi's bash stays as it is", async (r) => {
 	await assert.rejects(r.tool("oms_status", {}), /OMS core not found/);
 	assert.equal(await r.emit("tool_result", result(passing)), undefined);
 	assert.equal(r.tools.bash, undefined);
-}, { bin: "/no/such/oms-v2" });
+}, { bin: "/no/such/oms" });

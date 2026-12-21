@@ -20,7 +20,7 @@ async function inside(work: (tmux: (...args: string[]) => string, pane: string, 
 	try {
 		run("new-session", "-d", "-s", "s", "-x", "200", "-y", "50", "sleep 600");
 		const [socket, pid, pane] = run("display", "-p", "-t", "s", "#{socket_path},#{pid},#{pane_id}").split(",") as [string, string, string];
-		Object.assign(process.env, { TMUX_TMPDIR: dir, TMUX: `${socket},${pid},0`, TMUX_PANE: pane, XDG_RUNTIME_DIR: dir, OMS_V2_BIN: binary });
+		Object.assign(process.env, { TMUX_TMPDIR: dir, TMUX: `${socket},${pid},0`, TMUX_PANE: pane, XDG_RUNTIME_DIR: dir, OMS_BIN: binary });
 		await work(run, pane, dir);
 	} finally {
 		try {
@@ -31,7 +31,7 @@ async function inside(work: (tmux: (...args: string[]) => string, pane: string, 
 	}
 }
 
-/** `oms-v2 pane` processes started for this directory. */
+/** `oms pane` processes started for this directory. */
 const programs = (dir: string) =>
 	spawnSync("ps", ["-eo", "args"]).stdout.toString().split("\n").filter((l) => l.includes(" pane ") && l.includes(dir));
 
@@ -68,7 +68,7 @@ test("a pane opens beside Pi, is painted, ends once when the user kills it and l
 		assert.deepEqual(ended, [true], "told once, as the user's doing");
 		assert.deepEqual(panes(tmux), [main]);
 		await until("no pane program is left", () => programs(dir).length === 0);
-		assert.equal(existsSync(join(dir, "oms-v2", `pane-${process.pid}.sock`)), false);
+		assert.equal(existsSync(join(dir, "oms", `pane-${process.pid}.sock`)), false);
 	});
 });
 
@@ -325,7 +325,7 @@ test("a size that arrives in pieces counts", { skip: !hasTmux && "no tmux here" 
 		const pane = new Pane((width, height) => (asked.push(`${width}x${height}`), []), () => {});
 		await pane.open(BESIDE);
 		await until("the program's size", () => asked.length > 0);
-		const socket = connect(join(dir, "oms-v2", `pane-${process.pid}.sock`)).on("error", () => {});
+		const socket = connect(join(dir, "oms", `pane-${process.pid}.sock`)).on("error", () => {});
 		for (const piece of ["90", " ", "10", "\n", "20", "0 1", "2", "\n"]) {
 			socket.write(piece);
 			await new Promise((resolve) => setTimeout(resolve, 30));
@@ -348,7 +348,7 @@ test("closing the pane from Pi's side removes it and tells nobody", { skip: !has
 		await until("the program ended", () => programs(dir).length === 0);
 		assert.deepEqual(panes(tmux), [main]);
 		assert.deepEqual(ended, []);
-		assert.equal(existsSync(join(dir, "oms-v2", `pane-${process.pid}.sock`)), false);
+		assert.equal(existsSync(join(dir, "oms", `pane-${process.pid}.sock`)), false);
 	});
 });
 
@@ -362,7 +362,7 @@ test("a pane that cannot start says so once and leaves no socket", { skip: !hasT
 		pane.close(false);
 		assert.deepEqual(ended, [false]);
 		assert.deepEqual(panes(tmux), [main]);
-		assert.equal(existsSync(join(dir, "oms-v2", `pane-${process.pid}.sock`)), false);
+		assert.equal(existsSync(join(dir, "oms", `pane-${process.pid}.sock`)), false);
 	});
 });
 

@@ -149,7 +149,7 @@ fn one_turn_is_taken_back_and_the_rest_stays() {
             .mode()
             & 0o777
     };
-    let dir = ".local/state/oms-v2/history";
+    let dir = ".local/state/oms/history";
     assert_eq!(mode(dir), 0o700);
     for file in fs::read_dir(r.rig.home.join(dir)).unwrap().flatten() {
         let name = file.file_name().into_string().unwrap();

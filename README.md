@@ -1,19 +1,19 @@
-# OMS V2
+# OMS
 
 Ask [Pi](https://pi.dev) to delegate a change, get a second opinion or follow CI
 while you work. OMS runs Codex, Claude Code, Antigravity, Kiro and Pi through
 their own CLIs and logins. You can also use OMS directly from the terminal.
 Write workers edit disposable copies and return patches for you to review.
 
-**`main` now contains OMS V2. The command is `oms-v2`.** The former V1
-source is archived at [`archive/oms-v1-before-v2`](https://github.com/eightmm/oh-my-setting/tree/archive/oms-v1-before-v2).
+The command is `oms`. The installer also provides the legacy `oms-v2` alias.
+The former V1 source is archived at [`archive/oms-v1-before-v2`](https://github.com/eightmm/oh-my-setting/tree/archive/oms-v1-before-v2).
 See [migration](docs/migration.md) before updating an older checkout.
 
 ## Quick start
 
 Install Git, Rust and at least one [provider CLI](docs/providers.md)
 (`codex`, `claude`, `agy`, `kiro-cli` or `pi`). Sign in with that CLI first.
-The Pi interface requires `pi` and Node.js. Use the versions specified in
+The Pi package `oms-pi` requires `pi` and Node.js. Use the versions specified in
 [`rust-toolchain.toml`](rust-toolchain.toml) and [`.node-version`](.node-version). Make sure
 `~/.local/bin` is on your `PATH`.
 
@@ -21,52 +21,47 @@ The Pi interface requires `pi` and Node.js. Use the versions specified in
 git clone https://github.com/eightmm/oh-my-setting.git
 cd oh-my-setting
 scripts/install.sh --pi        # omit --pi for CLI-only use
-oms-v2 doctor                  # check the installation without calling a model
+oms doctor                  # check the installation without calling a model
 ```
 
-In the project you want to work on, run `oms-v2` to open Pi and ask
+In the project you want to work on, run `oms` to open Pi and ask
 “Have another agent review my changes.” For a CLI-only preview that calls no
-model, run `oms-v2 run --dry-run --action review "Review my changes"`.
-
-**Already using V1?** Pulling `main` into a V1 checkout replaces its tracked
-sources with V2. To keep the old checkout untouched, clone into a new directory with
-`git clone https://github.com/eightmm/oh-my-setting.git oh-my-setting-v2`,
-then run `scripts/install.sh --pi` from `oh-my-setting-v2`.
+model, run `oms run --dry-run --action review "Review my changes"`.
 
 ### Update or uninstall
 
-From a clean V2 checkout on `main`, run `git pull --ff-only` and then `scripts/install.sh`.
-This updates the CLI and Pi extension without registering it again. Once running
-agents finish, use `/reload` in an open Pi session. `scripts/install.sh --uninstall`
-removes V2 but keeps your settings, run records and V1 installation.
+From a clean checkout on `main`, run `git pull --ff-only` and then `scripts/install.sh --pi`
+(omit `--pi` for CLI-only use). Once running agents finish, use `/reload` in an
+open Pi session. `scripts/install.sh --uninstall` removes OMS but keeps your
+settings and run records.
 
 ### From your other devices
 
 With tmux installed, Pi and its agents keep running when you close the terminal.
 Detach with `Ctrl-b d`, then reconnect over SSH from a laptop or phone and run
-`oms-v2` in the same project. Only the host needs OMS. A reboot ends the session.
+`oms` in the same project. Only the host needs OMS. A reboot ends the session.
 Set `tmux = false` in [settings](docs/providers.md#settings) to disable this behavior.
 
 ```bash
-oms-v2                  # in the project: the session that is open there, or a new one
-oms-v2 sessions         # all that are open, the last used first
-oms-v2 projects         # what runs, waits or failed in each project, and what waits for you
-oms-v2 status --usage --by model  # ended runs and plan readings over the last week
-oms-v2 --session NAME   # one of them, from any directory
-oms-v2 --view           # only look; also with --session
-oms-v2 --takeover       # detach the other terminals from it
-oms-v2 --new            # another session beside it
+oms                  # in the project: the session that is open there, or a new one
+oms sessions         # all that are open, the last used first
+oms projects         # what runs, waits or failed in each project, and what waits for you
+oms status --usage --by model  # ended runs and plan readings over the last week
+oms --session NAME   # one of them, from any directory
+oms --view           # only look; also with --session
+oms --takeover       # detach the other terminals from it
+oms --new            # another session beside it
 ```
 
 Several terminals can show one session at once, also from inside another tmux. There is
 one Pi behind them, and OMS starts a second one in a directory only when you say `--new`.
 Its window has the size of the terminal you typed in last; with tmux 3.0, as in Ubuntu
 20.04, that of the smallest one, a viewer's included. A Git worktree has one session:
-`oms-v2` in any of its subdirectories joins it. Another worktree, a submodule or a
+`oms` in any of its subdirectories joins it. Another worktree, a submodule or a
 directory outside Git has its own, and so does each account you open with
-`oms-v2 cli ACCOUNT`. The sessions run on a tmux server of OMS's own (`-L oms-v2`), so the
+`oms cli ACCOUNT`. The sessions run on a tmux server of OMS's own (`-L oms-v2`), so the
 options OMS sets stay away from your tmux; a plain `tmux ls` does not list them, but
-`oms-v2 sessions` or `tmux -L oms-v2 ls` does.
+`oms sessions` or `tmux -L oms-v2 ls` does.
 
 ### Optional Pi packages
 
@@ -82,14 +77,14 @@ scripts/install.sh --without lsp   # remove one again
 Alone, `--with` and `--without` only handle packages and never rebuild. A package you
 installed yourself, in any version, is left as it is and said so; `--without` and
 `--uninstall` remove only what this script added and recorded in
-`~/.local/state/oms-v2/packages`, and only while the entry in Pi's settings is still
+`~/.local/state/oms/packages`, and only while the entry in Pi's settings is still
 the same. A package that Pi cannot load is removed again, or goes back to the version
 before, and the others go on. Each needs a network and npm; a run that was interrupted
 can be repeated or taken back with `--without`. `mobile` does nothing until you use it:
 `/remote` opens a local port and starts `tailscale serve`, then and in every later
 session; before you remove the package, run `/remote off` and end the serve yourself
 (`tailscale serve status` shows it). `/dictate` and `/voice` use your ChatGPT login or
-`OPENAI_API_KEY`. `oms-v2 doctor` lists them
+`OPENAI_API_KEY`. `oms doctor` lists them
 and the other tools that OMS can use (`gh`, `tailscale`, `ssh`, `tmux`, Slurm, language
 servers); a missing one is not an error. Others that were looked at are in
 [extensions](docs/extensions.md).
@@ -151,7 +146,7 @@ leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
 The model decides when to ask for help. Automatic advisor reviews are off by default.
 
 What you need to know stays in view: uncommitted work, the checks of your commit, what is **left** of each
-plan, running agents and whatever waits for you. With `oms-v2` in tmux `auto` shows
+plan, running agents and whatever waits for you. With `oms` in tmux `auto` shows
 it in a pane that follows the shape of the window: beside Pi in a wide one (from 140
 columns), above it, as high as its content, in a tall one (from 80 by 50). A smaller window gets one to four
 lines above the input. Drag the pane's border for another size, which it then keeps, or close it like any
@@ -178,26 +173,26 @@ These review examples use this repository's `origin/main`. In other projects,
 substitute the branch your change targets.
 
 ```bash
-oms-v2 status                                       # providers, remaining limits and active runs
-oms-v2 models --all                                 # include older models and variants
-oms-v2 run "Is this locking scheme sound?"          # ask
-oms-v2 run --action review "Check the retry logic"  # gets the uncommitted diff
-oms-v2 run --action review --base origin/main "Ready to merge?"
-oms-v2 run --action review --base origin/main...FETCH_HEAD "Review the fetched PR"
-oms-v2 run --action delegate --write --provider codex "Port foo.py to Rust"
-oms-v2 run --action delegate --write --verify "cargo test" "Fix the parser"  # in the OMS sandbox
-oms-v2 run --dry-run --action review x              # who would run, and why
-oms-v2 cli codex-work login                         # a provider's own CLI, as one of your accounts
-oms-v2 agents                                       # recent runs and their IDs
-oms-v2 result ID --patch                            # inspect a worker's patch
-oms-v2 schedule                                     # list work scheduled in Pi
-oms-v2 status --usage --days 30 --by login           # group by provider, login, model or action
-oms-v2 ci                                           # waits for GitHub's checks of this commit
-oms-v2 ci --now                                     # checks, failed logs and open threads
-oms-v2 machines                                     # registered hosts and remote work
-oms-v2 on lab -- make bench                         # run on a registered host named lab
-oms-v2 storage                                      # inspect remote copies of the code
-oms-v2 bench NAME --metric M -- make bench          # records M with the code, compares it with earlier runs
+oms status                                       # providers, remaining limits and active runs
+oms models --all                                 # include older models and variants
+oms run "Is this locking scheme sound?"          # ask
+oms run --action review "Check the retry logic"  # gets the uncommitted diff
+oms run --action review --base origin/main "Ready to merge?"
+oms run --action review --base origin/main...FETCH_HEAD "Review the fetched PR"
+oms run --action delegate --write --provider codex "Port foo.py to Rust"
+oms run --action delegate --write --verify "cargo test" "Fix the parser"  # in the OMS sandbox
+oms run --dry-run --action review x              # who would run, and why
+oms cli codex-work login                         # a provider's own CLI, as one of your accounts
+oms agents                                       # recent runs and their IDs
+oms result ID --patch                            # inspect a worker's patch
+oms schedule                                     # list work scheduled in Pi
+oms status --usage --days 30 --by login           # group by provider, login, model or action
+oms ci                                           # waits for GitHub's checks of this commit
+oms ci --now                                     # checks, failed logs and open threads
+oms machines                                     # registered hosts and remote work
+oms on lab -- make bench                         # run on a registered host named lab
+oms storage                                      # inspect remote copies of the code
+oms bench NAME --metric M -- make bench          # records M with the code, compares it with earlier runs
 ```
 
 A write run works in a disposable copy and returns a patch. Nothing is applied

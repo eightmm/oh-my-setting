@@ -294,7 +294,7 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
     // It waits on with the count of its waits so far.
     let kept = rig
         .home
-        .join(".local/state/oms-v2/runs")
+        .join(".local/state/oms/runs")
         .join(&next)
         .join("request.json");
     crate::rig::eventually("it waits again", || {
@@ -335,7 +335,7 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
     // Once that time has passed, the model may go on with it.
     let file = rig
         .home
-        .join(".local/state/oms-v2/cache")
+        .join(".local/state/oms/cache")
         .join(oms_core::cache::name("goal", &["s1"]));
     let mut kept: Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
     kept["until"] = json!(clock() - 1);
@@ -508,7 +508,7 @@ fn api_keys_in_the_environment_do_not_reach_workers() {
         c.finish("x", json!({"provider": provider}));
         let env = rig.read(&format!("env.{provider}"));
         assert!(!env.contains("do-not-use"), "{env}");
-        assert!(env.contains("LANG=C.UTF-8") && env.contains("OMS_V2_DEPTH=1"));
+        assert!(env.contains("LANG=C.UTF-8") && env.contains("OMS_DEPTH=1"));
     }
 }
 
@@ -540,7 +540,7 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
                 ledger.push_str(&format!("{row}\n{rated}\n{row}\n"));
             }
         }
-        rig.put(".local/state/oms-v2/usage/runs.jsonl", &ledger);
+        rig.put(".local/state/oms/usage/runs.jsonl", &ledger);
         plan()[0]["provider"].clone()
     };
     assert_eq!(populate(7, "ask", "succeeded", now, true), "codex");
@@ -576,7 +576,7 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
 
     // AGY's catalog strips the effort from its served slug. A different
     // version or an ambiguous family alias still isn't the same model.
-    let ledger = ".local/state/oms-v2/usage/runs.jsonl";
+    let ledger = ".local/state/oms/usage/runs.jsonl";
     let original = rig.read(ledger);
     let agy = Rig::new();
     agy.config("order = [\"codex\", \"agy\"]\n");
@@ -1054,7 +1054,7 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
         )
     };
     // Off: as before.
-    let config = rig.read(".config/oms-v2/config.toml");
+    let config = rig.read(".config/oms/config.toml");
     assert!(fast().unwrap().contains("local: up"));
     rig.config(&config.replace("workers = 2", "workers = 2\nauto = false"));
     assert!(!fast().unwrap().contains("local"));
@@ -1157,10 +1157,12 @@ fn unsupported_choices_are_refused_before_any_call() {
 #[test]
 fn a_project_can_keep_a_provider_out_and_nothing_below_lets_it_in() {
     let rig = Rig::new();
-    let file = rig.repo.join(".oms-v2.toml");
-    fs::write(&file, "deny_providers = [\"codex\", \"agy\"]\n").unwrap();
+    let file = rig.repo.join(".oms.toml");
+    fs::write(&file, "deny_providers = [\"codex\"]\n").unwrap();
+    // An empty or narrower new policy must not supersede a legacy denial.
+    rig.put("repo/.oms-v2.toml", "deny_providers = [\"agy\"]\n");
     fs::create_dir(rig.repo.join("sub")).unwrap();
-    let nested = rig.repo.join("sub/.oms-v2.toml");
+    let nested = rig.repo.join("sub/.oms.toml");
     fs::write(&nested, "deny_providers = []\n").unwrap();
     let sub = rig.repo.join("sub").display().to_string();
     let mut c = rig.serve();
@@ -1360,7 +1362,7 @@ const KEY: &str = "not-a-real-key-1234";
 fn two_subscriptions_of_one_provider_work_side_by_side() {
     let rig = Rig::new();
     rig.config(&format!("order = [\"codex\", \"codex-work\"]\n{ACCOUNTS}"));
-    let home = rig.home.join(".local/state/oms-v2/accounts/codex-work");
+    let home = rig.home.join(".local/state/oms/accounts/codex-work");
     let home = format!("CODEX_HOME={}", home.display());
     let mut c = rig.serve();
     let first = c.finish("x", json!({}));
@@ -1504,7 +1506,7 @@ fn a_key_is_paid_for_only_when_its_account_is_named() {
         let out = rig.cli(args);
         assert!(!String::from_utf8_lossy(&out.stdout).contains(KEY));
     }
-    let state = rig.home.join(".local/state/oms-v2");
+    let state = rig.home.join(".local/state/oms");
     let found = std::process::Command::new("grep")
         .args(["-rl", KEY])
         .arg(state)
@@ -1702,7 +1704,7 @@ fn a_login_that_became_a_key_since_the_last_look_is_not_used() {
     );
     rig.config("[limits]\nmax_parallel_workers = 1\n");
     // A key reading is shared for 15 s only; this session starts later than that.
-    let _ = fs::remove_dir_all(rig.home.join(".local/state/oms-v2/cache"));
+    let _ = fs::remove_dir_all(rig.home.join(".local/state/oms/cache"));
     let mut c = rig.serve();
     let held = c.run("FAKE=gate", json!({"provider": "claude"}));
     crate::rig::eventually("claude works", || rig.model_calls().len() == 1);
@@ -1863,28 +1865,27 @@ fn a_broken_config_is_an_error_everywhere() {
 }
 
 #[test]
-fn only_the_v2_namespace_is_written() {
-    let rig = Rig::new();
-    for old in [
-        ".oms/state.json",
-        ".config/oms/config.toml",
-        ".local/state/oms/x",
-    ] {
-        rig.put(old, "v1");
+fn a_fresh_install_and_an_upgrade_each_use_just_one_store() {
+    for (namespace, unused) in [("oms", "oms-v2"), ("oms-v2", "oms")] {
+        let rig = Rig::new();
+        rig.put(".oms/state.json", "v1");
+        rig.put(".config/oms/other", "mine");
+        if namespace == "oms-v2" {
+            rig.put(".local/state/oms-v2/x", "keep");
+            rig.put(".config/oms-v2/config.toml", "order = [\"claude\"]\n");
+        }
+        let result = rig.json(&["run", "x"]);
+        if namespace == "oms-v2" {
+            assert_eq!(result["run"]["provider"], "claude");
+            assert_eq!(rig.read(".local/state/oms-v2/x"), "keep");
+        }
+        let state = rig.home.join(".local/state");
+        assert!(state.join(namespace).join("runs").is_dir());
+        assert!(!state.join(unused).exists());
+        assert_eq!(rig.read(".oms/state.json"), "v1");
+        assert_eq!(rig.read(".config/oms/other"), "mine");
+        assert_eq!(rig.git(&["status", "--porcelain"]), "");
     }
-    rig.json(&["run", "x"]);
-    for old in [
-        ".oms/state.json",
-        ".config/oms/config.toml",
-        ".local/state/oms/x",
-    ] {
-        assert_eq!(rig.read(old), "v1");
-    }
-    let state: Vec<_> = fs::read_dir(rig.home.join(".local/state"))
-        .unwrap()
-        .collect();
-    assert_eq!(state.len(), 2);
-    assert_eq!(rig.git(&["status", "--porcelain"]), "");
 }
 
 /// Starts of provider CLIs so far; no run was made, so every line is a probe.
@@ -1940,7 +1941,7 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
             ("TMUX", "/tmp/tmux-1/oms-v2,7,0"),
             ("TMUX_PANE", "%3"),
             ("SHLVL", "3"),
-            ("_", "/usr/bin/oms-v2"),
+            ("_", "/usr/bin/oms"),
             ("OLDPWD", "/"),
             ("WINDOWID", "41"),
             ("COLUMNS", "120"),
@@ -1958,6 +1959,7 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
             ("LC_TERMINAL_VERSION", "3.5"),
             ("LANG", "ko_KR.UTF-8"),
             ("CONDA_PREFIX", "/w/conda"),
+            ("OMS_DEPTH", "1"),
             ("OMS_V2_DEPTH", "1"),
         ],
     ];
@@ -2030,7 +2032,7 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
             ("USER", "someone"),
         ])
         .arg(format!("HOME={}", alone.home.display()))
-        .args([env!("CARGO_BIN_EXE_oms-v2"), "doctor"])
+        .args([env!("CARGO_BIN_EXE_oms"), "doctor"])
         .current_dir(&alone.home)
         .output();
     let read = String::from_utf8(doctor.unwrap().stdout).unwrap();
@@ -2154,7 +2156,7 @@ fn the_model_view_keeps_the_newest_of_each_family_and_a_hidden_model_still_runs(
         "{view}"
     );
     assert!(
-        view.contains("+3 older hidden: `oms-v2 models --all`"),
+        view.contains("+3 older hidden: `oms models --all`"),
         "{view}"
     );
     let all = text(&["models", "codex", "--all"]);

@@ -37,7 +37,8 @@ mod group;
 mod job;
 pub use group::{Group, Report, Task};
 
-pub const DEPTH_ENV: &str = "OMS_V2_DEPTH";
+pub const DEPTH_ENV: &str = "OMS_DEPTH";
+const OLD_DEPTH_ENV: &str = "OMS_V2_DEPTH";
 const STATUS_TTL: i64 = 300;
 /// How long a good reading stands in for ones that failed. Usage only rises, but by
 /// little in this time, and the margins before credits stay as they are.
@@ -299,9 +300,12 @@ impl Manager {
         let store = Store::open(&paths.state)?;
         let names = cfg.accounts.values().filter_map(|a| a.key_env.as_ref());
         scrub::hide(names.filter_map(|name| std::env::var(name).ok()));
-        let depth = std::env::var(DEPTH_ENV)
-            .ok()
-            .and_then(|d| d.parse().ok())
+        // A legacy worker cannot reset the nesting limit with a lower alias.
+        let depth = [DEPTH_ENV, OLD_DEPTH_ENV]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(|d| d.to_string_lossy().parse::<u32>().unwrap_or(u32::MAX))
+            .max()
             .unwrap_or(0);
         Ok(Arc::new(Self {
             slots: Semaphore::new(cfg.limits.max_parallel_workers.clamp(1, 64)),
@@ -1066,7 +1070,7 @@ impl Manager {
             }
             Action::Remote => {
                 return Err(Failure::invalid(
-                    "`oms-v2 on` starts a command elsewhere, no agent",
+                    "`oms on` starts a command elsewhere, no agent",
                 ));
             }
             _ => {}
@@ -1798,7 +1802,7 @@ impl Manager {
                 logged = store.log(id, &mut seq, what.clone());
             }
             if let Err(e) = logged {
-                eprintln!("oms-v2: cannot log run {id}: {e}");
+                eprintln!("oms: cannot log run {id}: {e}");
                 if opening {
                     // No supervisor will start. Preserve the reservation as a
                     // failed attempt, not a live check owned by this process.
@@ -1826,7 +1830,7 @@ impl Manager {
                 store.save_unsynced(&run)
             };
             if let Err(e) = saved {
-                eprintln!("oms-v2: cannot save run {id}: {e}");
+                eprintln!("oms: cannot save run {id}: {e}");
                 written = written.and(Err(e));
             }
         }
@@ -1850,7 +1854,7 @@ impl Manager {
         }
         let lasting = !what.iter().all(|w| matches!(w, Happened::Activity { .. }));
         if let Err(e) = self.store.log(&run.id, &mut run.seq, what) {
-            eprintln!("oms-v2: cannot log run {}: {e}", run.id);
+            eprintln!("oms: cannot log run {}: {e}", run.id);
         }
         let saved = if lasting {
             self.store.save(run)
@@ -1858,7 +1862,7 @@ impl Manager {
             self.store.save_unsynced(run)
         };
         if let Err(e) = saved {
-            eprintln!("oms-v2: cannot save run {}: {e}", run.id);
+            eprintln!("oms: cannot save run {}: {e}", run.id);
         }
     }
 
@@ -2516,8 +2520,12 @@ impl Manager {
             sandbox: sandbox.as_deref(),
         });
         let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
-        env.push((DEPTH_ENV.into(), (self.depth + 1).to_string()));
-        env.push((process::RUN_ENV.into(), call.id.into()));
+        for key in [DEPTH_ENV, OLD_DEPTH_ENV] {
+            env.push((key.into(), self.depth.saturating_add(1).to_string()));
+        }
+        for key in [process::RUN_ENV, process::OLD_RUN_ENV] {
+            env.push((key.into(), call.id.into()));
+        }
         env.extend(command.env);
         let limit = call
             .req
@@ -3072,7 +3080,7 @@ impl Manager {
     }
 
     /// Stops one run. Cancelling a finished run changes nothing. A remote job is
-    /// stopped only by the user, with `oms-v2 attach <id> --stop`.
+    /// stopped only by the user, with `oms attach <id> --stop`.
     pub fn cancel(&self, id: &str) -> Result<RunRecord> {
         if let Some(live) = lock(&self.live).get(id) {
             live.cancel.send_replace(true);
@@ -3082,7 +3090,7 @@ impl Manager {
         if run.action == Action::Remote {
             return Err(Failure::invalid(format!(
                 "{id} runs on another computer; OMS stops it only when the user runs \
-                 `oms-v2 attach {id} --stop`"
+                 `oms attach {id} --stop`"
             )));
         }
         if run.status.is_live() {

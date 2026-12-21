@@ -37,8 +37,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The commit of this build, or "unknown".
 pub const REVISION: &str = env!("OMS_REVISION");
 pub const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("OMS_REVISION"), ")");
-/// Version and revision as they stand in the file, where `oms-v2 doctor` reads them
-/// without running a binary it found.
+/// Version and revision as they stand in the file, where `oms doctor` reads them
+/// without running a binary it found. Keep the binary marker for older readers.
 pub static BUILD: &str = concat!(
     "\0oms-v2 build ",
     env!("CARGO_PKG_VERSION"),

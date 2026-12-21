@@ -516,7 +516,7 @@ impl Server {
             let what = if asked.protocol_version < PROTOCOL_VERSION {
                 "OMS was updated: run /reload in Pi"
             } else {
-                "the oms-v2 command is older than its Pi extension: install OMS again"
+                "the oms command is older than its Pi extension: install OMS again"
             };
             return Err(Fault::Failed(Failure::invalid(format!(
                 "{what} (protocol {} is not supported, this core speaks {PROTOCOL_VERSION})",

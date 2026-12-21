@@ -1,4 +1,4 @@
-//! `oms-v2 on`, `attach` and `machines`: work on the user's other computers.
+//! `oms on`, `attach` and `machines`: work on the user's other computers.
 use crate::Command;
 use oms_core::{
     config::{Config, Paths},
@@ -61,7 +61,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             if let Some(slurm) = &record.slurm {
                 let job = slurm.job.as_deref().unwrap_or("?");
                 say!(
-                    "submitted to {machine} as job {job}; `oms-v2 attach {}` waits for its end",
+                    "submitted to {machine} as job {job}; `oms attach {}` waits for its end",
                     record.id
                 );
                 return Ok(ExitCode::SUCCESS);

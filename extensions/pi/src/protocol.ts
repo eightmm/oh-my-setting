@@ -1,4 +1,4 @@
-// The wire contract of `oms-v2 serve`. tests/fixtures/protocol.json holds both
+// The wire contract of `oms serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
 export const PROTOCOL_VERSION = 5;
 
@@ -291,7 +291,7 @@ export interface Part {
 	after?: number[];
 }
 
-/** A terminal session of OMS, as `oms-v2 sessions --json` gives it. */
+/** A terminal session of OMS, as `oms sessions --json` gives it. */
 export interface TerminalSession {
 	name: string;
 	directory: string;

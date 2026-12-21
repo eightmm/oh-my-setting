@@ -1,7 +1,7 @@
 //! Work the user asked for later: at a time, again and again, or when something
 //! happens. Every schedule is in one file, changed under one lock, so each due
 //! time fires once, whoever looks first. The core of an open Pi looks while it
-//! runs; agent work is started only by `oms-v2 schedule tick`, which a transient
+//! runs; agent work is started only by `oms schedule tick`, which a transient
 //! systemd user timer runs, or the core starts apart from itself where there is
 //! no systemd: that work goes on when Pi quits. A fire starts work only through
 //! `agent.run`'s own path, with its checks and never paid. What an event said
@@ -1209,10 +1209,10 @@ fn agent_due(all: &mut [Schedule], seen: &Seen) -> bool {
         .any(|s| s.state == State::Active && s.agent() && due(s, seen).is_some())
 }
 
-/// Starts `oms-v2 schedule tick` apart from this process, where no timer does:
+/// Starts `oms schedule tick` apart from this process, where no timer does:
 /// in a process group of its own, which Pi's end does not reach.
 pub(crate) fn hand_over() -> std::io::Result<()> {
-    let exe = program().ok_or_else(|| std::io::Error::other("cannot locate oms-v2"))?;
+    let exe = program().ok_or_else(|| std::io::Error::other("cannot locate oms"))?;
     let mut tick = tokio::process::Command::new(exe);
     tick.args(["schedule", "tick"])
         .env_clear()
@@ -1466,7 +1466,7 @@ fn program() -> Option<PathBuf> {
     )
 }
 
-/// Makes sure the timer that runs `oms-v2 schedule tick` runs, while agent work is
+/// Makes sure the timer that runs `oms schedule tick` runs, while agent work is
 /// scheduled. It is no installed unit: systemd forgets it at a reboot, and at logout
 /// unless the user lingers; the next core arms it again. Blocks for a moment.
 /// Returns why it could not.
