@@ -168,6 +168,13 @@ async fn a_turn_is_compared_with_the_files_before_it() {
         "{text}"
     );
     assert!(diff(&repo, Some("HEAD..nothing")).await.is_err());
+    // A second tracked file can change entirely beyond the truncated prompt.
+    std::fs::write(repo.join("new"), "x".repeat(MAX_DIFF + 100)).unwrap();
+    std::fs::write(repo.join("staged"), "first\n").unwrap();
+    let (prompt, key) = review_input(&repo, None).await.unwrap();
+    std::fs::write(repo.join("staged"), "other\n").unwrap();
+    let (again, changed) = review_input(&repo, None).await.unwrap();
+    assert!(prompt == again && key.is_some() && key != changed);
     assert!(
         changes(Path::new("/"), None, &index)
             .await

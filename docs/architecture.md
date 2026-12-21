@@ -89,6 +89,11 @@ tools and their rules grows.
 
 1. **Admission.** Depth limit, duplicate check, resumable session. An identical
    in-flight worker request in one session returns its run on the owning core.
+   The identity includes the requested timeout and, for reviews, the Git diff
+   at admission (including text past the prompt cutoff). This is not a workspace
+   snapshot: untracked contents, for example, are not part of that diff. A
+   queued review reads the current changes again when it starts. No completed
+   answer is reused on this basis.
    Another core for that session refuses the duplicate instead of promising a
    notification it will not receive. Other sessions get their own runs. This
    lock is not a replay log: it ends with the run or process. Shell jobs, group

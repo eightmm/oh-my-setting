@@ -265,10 +265,17 @@ fn secret_note(names: &[&str]) -> String {
 /// committed, everything since a commit or branch, `A..B`, or `A...B`: B since it
 /// parted from A, as a pull request is seen.
 pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
+    review_input(cwd, base).await.map(|(text, _)| text)
+}
+
+pub(crate) async fn review_input(
+    cwd: &Path,
+    base: Option<&str>,
+) -> Result<(Option<String>, Option<String>)> {
     let Some(root) = root(cwd).await else {
         return match base {
             Some(_) => Err(Failure::invalid("`base` needs a git repository")),
-            None => Ok(None),
+            None => Ok((None, None)),
         };
     };
     let mut upto = None;
@@ -350,6 +357,8 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
     };
     let show = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
     let mut diff = git_full(&root, &args(&show), &[], Vec::new()).await?.0;
+    // Keep edits beyond the prompt cutoff distinct for live review admission.
+    let full = (diff.len() > MAX_DIFF).then(|| crate::cache::name("diff", &[&diff]));
     if diff.len() > MAX_DIFF {
         let stat = args(&["diff", "--stat=1000"]);
         let stat = git_full(&root, &stat, &[], Vec::new()).await?.0;
@@ -384,7 +393,7 @@ pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
     let mut seen = std::collections::HashSet::new();
     private.retain(|name| seen.insert(*name));
     text.push_str(&secret_note(&private));
-    Ok((!text.trim().is_empty()).then_some(text))
+    Ok(((!text.trim().is_empty()).then_some(text), full))
 }
 
 pub(crate) async fn tree(root: &Path, name: &str) -> Result<String> {

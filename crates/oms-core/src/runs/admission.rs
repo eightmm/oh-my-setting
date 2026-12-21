@@ -97,14 +97,18 @@ impl Manager {
         if req.base.is_some() && req.action != Action::Review {
             return Err(Failure::invalid("`base` belongs to a review"));
         }
-        let diff = match req.action {
-            Action::Review => workspace::diff(&cwd, req.base.as_deref()).await,
-            _ => Ok(None),
-        };
-        let size = match diff {
-            Ok(diff) => Some(diff.map_or(0, |d| d.len())),
-            Err(e) if req.base.is_some() => return Err(e),
-            Err(_) => None,
+        let (size, review) = if req.action == Action::Review {
+            match workspace::review_input(&cwd, req.base.as_deref()).await {
+                Ok((text, full)) => {
+                    let text = text.as_deref().unwrap_or_default();
+                    let key = cache::name("review", &[text, full.as_deref().unwrap_or_default()]);
+                    (Some(text.len()), Some(key))
+                }
+                Err(e) if req.base.is_some() => return Err(e),
+                Err(_) => (None, None),
+            }
+        } else {
+            (Some(0), None)
         };
         if let Some(command) = &req.verify {
             if req.mode() != Mode::Write {
@@ -116,7 +120,7 @@ impl Manager {
                 )));
             }
         }
-        let key = serde_json::json!([
+        let mut key = serde_json::json!([
             asked.session,
             asked.main_provider,
             asked.profile,
@@ -136,6 +140,10 @@ impl Manager {
             member.as_ref().map(|m| (&m.group, &m.salt))
         ])
         .to_string();
+        // Preserve existing cross-process claims for unaffected requests during upgrades.
+        if asked.timeout_secs.is_some() || review.is_some() {
+            key.push_str(&serde_json::json!([asked.timeout_secs, review]).to_string());
+        }
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
             return Err(Failure::new(
                 FailureKind::LimitReached,
