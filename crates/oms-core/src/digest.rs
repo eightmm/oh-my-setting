@@ -89,8 +89,13 @@ static MILESTONE: LazyLock<Regex> = LazyLock::new(|| {
         r#"|[{\[]\s*["']"#,
     ))
 });
-static NOT_FINITE: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r#"(?i)(?:^|[\s:=(\["',])[+-]?(?:inf|nan)\b"#));
+// `INF message` is a log level, not the first non-finite measurement.
+static NOT_FINITE: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)^\s*(?:[+-]?nan\b|[+-]inf\b|inf(?:\s*$|[,;\]]))",
+        r#"|(?:\S\s+|[:=(\["',])[+-]?(?:inf|nan)\b"#,
+    ))
+});
 /// What differs between two steps of one series is a number or a bar.
 static DIGITS: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"[+-]?\d[\d.]*(?:e[+-]?\d+)?|[█▉▊▋▌▍▎▏▓▒░]+|\s+"));
@@ -940,6 +945,7 @@ mod tests {
     #[test]
     fn summary_keeps_root_final_error_divergence_and_run_metrics() {
         let log = rows(30, "init: loaded shard §")
+            + "INF startup complete\n"
             + "error: root cause: dataloader shard 0 corrupt\n"
             + &rows(80, "error: retry worker § failed on batch §")
             + &rows(12, "saved checkpoint ckpt/step_§.pt")
@@ -990,6 +996,16 @@ mod tests {
 
     #[test]
     fn summary_avoids_metric_and_zero_error_false_positives() {
+        for line in [
+            "INF startup complete",
+            "  INF: loading weights",
+            "INF 2026-01-01 ready",
+        ] {
+            assert!(!NOT_FINITE.is_match(line), "{line}");
+        }
+        for line in ["inf", "  -Inf", "NaN", "inf,0", "INF step 3 loss=inf"] {
+            assert!(NOT_FINITE.is_match(line), "{line}");
+        }
         let zero_steps = rows(80, "step § | loss 1.2 | errors=0 | failed=0 | warnings=0");
         let reduced = reduce(&zero_steps);
         assert!(reduced.dropped > 70, "{}", reduced.text);
