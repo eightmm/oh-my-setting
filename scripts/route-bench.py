@@ -298,6 +298,12 @@ def run(args):
                                     for r in done), "fake worker failed")
                         emit(side, "workers", proc, workers=count)
 
+                # Warm routing again after dispatch so only the first (smallest)
+                # ledger doesn't bear the cost of a post-worker refresh.
+                for side in order:
+                    proc = servers[side]
+                    proc.reset()
+                    route_ok(proc.call("route.resolve", request(side, "After workers")))
                 now = int(time.time())
                 for count in (1000, 10000, 100000):
                     sizes = {side: seed(homes[side], count, now) for side in order}
