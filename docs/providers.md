@@ -575,8 +575,16 @@ This prints JSON. The RPC form is `route.resolve` with `"details": true`; in Pi 
 is `oms_status` with `about: "routes"` and a `route` object (16 rows per `offset`;
 give `provider` and `model` for one row's detail). Up to 256 routes show rank
 for automatic choices, exclusions for refused options, `route_id`, billing,
-location, context, efforts, read and
-write capability, quota, health, local load and 28-day evidence. `null` or a missing
+location, context, efforts, read and write capability, quota, health, local load
+and 28-day evidence. `automatic_exclusion` on a local option explains why it
+cannot be picked automatically even when naming it is allowed. For example, a
+successful question does not establish that the model has produced a patch
+that passed a check. `excluded` instead describes a refusal for the named route.
+
+`state` distinguishes discovery, reachability, prior successful execution and
+recorded adoption decisions. `quality-observed` can include rejected results:
+read the counts before inferring quality. `unavailable` means the endpoint
+check failed. `null` or a missing
 value means unknown or no record, never zero, healthy or unlimited. Evidence with
 `exact: false` is not limited to the requested `task_kind`. A capability says what
 the adapter can do; `observed` records when successful runs did it. Neither says
