@@ -169,19 +169,30 @@ fn catalog(list: &str, groups: &[(String, Vec<String>)]) -> Vec<ModelInfo> {
             _ => (slug, None),
         };
         let at = models.iter().position(|m| m.id == id).unwrap_or_else(|| {
-            // "Gemini 4 Neon (High)" is listed as "Gemini 4 Neon"; "Orchestrator (Neon)" as is.
-            let bare = label.rsplit_once(" (").map_or(label, |(name, _)| name);
-            let listed = groups
-                .iter()
-                .find(|(_, names)| names.iter().any(|n| n == label || n == bare))
-                .map(|(group, _)| group.as_str());
-            let group = listed.unwrap_or(if id.starts_with("gemini") {
-                "gemini"
-            } else {
-                "3p"
-            });
+            // Parentheses can name a distinct model, not just its effort.
+            // Prefer an exact label even if a shorter label comes first.
+            let listed = |name: &str| {
+                groups
+                    .iter()
+                    .find(|(_, names)| names.iter().any(|n| n == name))
+                    .map(|(group, _)| group.as_str())
+            };
+            let group = listed(label)
+                .or_else(|| {
+                    let (bare, suffix) = label.rsplit_once(" (")?;
+                    if suffix.strip_suffix(')')?.eq_ignore_ascii_case(effort?) {
+                        listed(bare)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| match id.split('-').next()? {
+                    "gemini" => Some("gemini"),
+                    "claude" | "gpt" => Some("3p"),
+                    _ => None,
+                });
             models.push(ModelInfo {
-                quota_group: Some(group.into()),
+                quota_group: group.map(Into::into),
                 ..ModelInfo::named(id)
             });
             models.len() - 1
@@ -219,6 +230,22 @@ mod tests {
         assert_eq!(models[0].default_effort.as_deref(), Some("low"));
         assert!(models[1].efforts.is_empty());
         assert_eq!(models[2].quota_group.as_deref(), Some("3p"));
+    }
+
+    #[test]
+    fn a_variant_is_not_its_parent_and_an_unlisted_family_has_no_known_pool() {
+        let groups = [
+            ("first".into(), vec!["Orchestrator".into(), "Test".into()]),
+            ("second".into(), vec!["Orchestrator (Variant)".into()]),
+        ];
+        let models = catalog(
+            "custom-variant\tOrchestrator (Variant)\ncustom-high\tTest (High)\nother\tOther\n",
+            &groups,
+        );
+        assert_eq!(models[0].quota_group.as_deref(), Some("second"));
+        assert_eq!(models[1].quota_group.as_deref(), Some("first"));
+        assert_eq!(models[2].quota_group, None);
+        assert_eq!(models[2].vendor, None);
     }
 
     fn fixture(name: &str) -> String {

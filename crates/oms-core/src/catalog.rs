@@ -278,6 +278,11 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
             Some(b) => tags.push(format!("{}, only when named", billed(b))),
             None => {}
         }
+        if status.provider == "agy" {
+            let vendor = m.vendor.as_deref().unwrap_or("unknown");
+            let pool = m.quota_group.as_deref().unwrap_or("unknown");
+            tags.push(format!("{vendor}, AGY quota: {pool}"));
+        }
         tags.extend(recent(m));
         tags
     };
@@ -350,7 +355,9 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
     let mut shown = vec![false; open.len()];
     let mut newest = BTreeMap::new();
     for (at, n) in names.iter().enumerate() {
-        shown[at] = picked.contains_key(&open[at].id) || recent(open[at]).is_some();
+        shown[at] = status.provider == "agy"
+            || picked.contains_key(&open[at].id)
+            || recent(open[at]).is_some();
         if !shown[at] {
             // A variant belongs to its base even if that row is itself hidden.
             if let Some((base, word)) = n.undated.rsplit_once('-')

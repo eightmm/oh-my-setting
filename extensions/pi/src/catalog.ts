@@ -20,11 +20,28 @@ function health(m: Model, theme: Paint): string {
 	return seen ? theme.fg(seen.up ? "success" : "error", seen.up ? "online" : "offline") : theme.fg("dim", "not checked");
 }
 
+/** Vendors can share an AGY allowance. Never turn a pool into a model list. */
+function agyVendor(m: Model): string {
+	return m.vendor === "openai" ? "OpenAI" : named(fmt.flat(m.vendor || "unknown"));
+}
+
+function pool(p: Provider, group: string): Provider {
+	if (p.provider !== "agy" || !p.quota) return p;
+	const windows = p.quota.windows.filter((w) => !w.group || w.group === group);
+	return { ...p, quota: windows.length ? { ...p.quota, windows } : null };
+}
+
 function subscriptions(providers: Provider[]): Row[] {
 	const rows: Row[] = [];
 	for (const { p, title } of accounts(providers)) {
-		const add = (title: string, value: (theme: Paint, room: number) => string, m?: Model) => {
-			rows.push({ title, model: !!m, info: (usage) => m ? details({ p, m }, usage) : warning(p) + fmt.provider(p, true), paint(theme, width) {
+		const add = (title: string, value: (theme: Paint, room: number) => string, m?: Model, group?: string) => {
+			rows.push({ title, model: !!m, info: (usage) => {
+				if (m) return details({ p, m }, usage);
+				if (p.provider !== "agy" || !group) return warning(p) + fmt.provider(p, true);
+				const models = p.models.filter((m) => m.quota_group === group);
+				return fmt.clean([warning(p) + fmt.provider(pool(p, group), true), `${named(fmt.flat(group))} · AGY quota`,
+					...models.map((m) => `  ${agyVendor(m)} · ${m.id}`)].join("\n"));
+			}, paint(theme, width) {
 				const size = column(width);
 				const short = width < 50 ? title.replace("Antigravity · ", "AGY · ") : title;
 				return `${pad(short, size)}  ${value(theme, width - size - 2)}`;
@@ -47,7 +64,7 @@ function subscriptions(providers: Provider[]): Row[] {
 		}
 		const groups = new Set(p.quota?.windows.map((w) => w.group ?? ""));
 		if (!groups.size) groups.add("");
-		for (const g of groups) add(title + (g ? ` · ${named(fmt.flat(g))}` : ""), (t, room) => balance(p, g, t, room, Date.now() / 1000));
+		for (const g of groups) add(title + (g ? ` · ${named(fmt.flat(g))}` : ""), (t, room) => balance(p, g, t, room, Date.now() / 1000), undefined, g);
 	}
 	return rows;
 }
@@ -69,7 +86,8 @@ function details({ p, m }: Route, usage?: UsageGroup[]): string {
 	const effort = m.efforts.join(" ") || "no effort setting";
 	const seen = recentHealth(m);
 	const state = billing === "local" ? [seen ? seen.up ? "online" : `offline: ${seen.why ?? "no answer"}` : "not checked"] : [];
-	return fmt.clean([warning(p) + fmt.provider(p), `${m.id} · ${billing}`, ...state, `${effort}${context}`, ...history({ p, m }, usage), ...fmt.capabilities(p), ...p.notes].join("\n"));
+	const route = p.provider === "agy" ? [`AGY · ${agyVendor(m)} · quota: ${named(fmt.flat(m.quota_group || "unknown"))}`] : [];
+	return fmt.clean([warning(p) + fmt.provider(pool(p, m.quota_group ?? "")), ...route, `${m.id} · ${billing}`, ...state, `${effort}${context}`, ...history({ p, m }, usage), ...fmt.capabilities(p), ...p.notes].join("\n"));
 }
 
 interface Group {
@@ -91,14 +109,15 @@ function families({ providers, models }: Snapshot, current?: string) {
 			const local = m.billing === "local";
 			const codex = pi && m.billing === "subscription" && m.id.startsWith("openai-codex/");
 			const id = codex ? m.id.slice("openai-codex/".length) : m.id;
-			const name = local ? (m.execution_location === "remote" ? "Remote" : "Local") : codex ? "Codex" : pi ? `Pi · ${fmt.flat(m.quota_group ?? m.id.split("/")[0] ?? p.id)}` : brand(p.provider);
+			const name = p.provider === "agy" ? `AGY · ${agyVendor(m)}`
+				: local ? (m.execution_location === "remote" ? "Remote" : "Local") : codex ? "Codex" : pi ? `Pi · ${fmt.flat(m.quota_group ?? m.id.split("/")[0] ?? p.id)}` : brand(p.provider);
 			const group: Group = groups.get(name) ?? { providers: new Set(), models: new Map() };
 			groups.set(name, group);
 			group.providers.add(p);
 			const model = group.models.get(id) ?? { routes: [], pinned: false, main: false };
 			model.routes.push({ p, m });
 			model.main ||= pi && m.id === current;
-			model.pinned ||= model.main || local || !models?.length || !!shown?.has(m.id);
+			model.pinned ||= model.main || local || p.provider === "agy" || !models?.length || !!shown?.has(m.id);
 			group.models.set(id, model);
 		}
 	}
@@ -136,6 +155,13 @@ export class Catalog {
 			const accounts = own.length > 1 ? ` · ${own.length} accounts` : "";
 			const title = `${name}  ${numbers} model${count === 1 ? "" : "s"}${accounts}`;
 			const info = () => {
+				if (own[0]?.provider === "agy") {
+					const lines = [name];
+					for (const [, model] of entries) for (const { p, m } of model.routes) {
+						lines.push(`${p.id} · ${m.id} · quota: ${named(fmt.flat(m.quota_group || "unknown"))}`);
+					}
+					return fmt.clean(lines.join("\n"));
+				}
 				const shelves = this.data.models?.filter((s) => own.some((p) => p.id === s.id));
 				const lines = own.map((p) => warning(p) + fmt.models(p, shelves, this.all));
 				// The Pi login can span unrelated endpoints: list only this group's routes.

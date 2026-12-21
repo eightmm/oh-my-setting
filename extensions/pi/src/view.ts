@@ -153,6 +153,16 @@ export function balance(p: Provider, group: string, theme: Paint, room: number, 
 	if (!w) return theme.fg("dim", q?.windows.length ? "reset · refresh" : p.provider === "pi" ? "no limits reported" : "limits unknown");
 	const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
 	const color = p.state === "unknown" || p.state === "quota_unknown" ? "dim" : level(rest);
+	// AGY's weekly and short windows are separate constraints on the same pool.
+	// Prefer both readings to a bar; narrow panes still show the binding limit.
+	if (p.provider === "agy" && windows.length > 1 && !refused) {
+		const dual = (resets: boolean) => windows.map((v) => {
+			const span = label({ ...v, group: null, id: v.id.replace(`${group}-`, "") });
+			const tint = color === "dim" ? color : level(100 - v.used_percent);
+			return `${span} ${theme.fg(tint, left(v.used_percent))}${resets ? theme.fg("muted", until(v.resets_at, now)) : ""}`;
+		}).join(SEP);
+		for (const text of [dual(true), dual(false)]) if (visibleWidth(text) <= room) return text;
+	}
 	const size = room >= 27 ? 10 : room >= 19 ? 5 : 0;
 	const n = Math.min(size, Math.max(rest > 0 ? 1 : 0, Math.floor(rest * size / 100)));
 	const bar = size ? `${theme.fg(color, "█".repeat(n))}${theme.fg("dim", "░".repeat(size - n))}  ` : "";
@@ -299,7 +309,7 @@ function limitRows(view: View, theme: Paint, inner: number, now: number, room: n
 			let quiet: string | undefined;
 			if (!used && connected(p) && p.billing === "subscription" && !stale(reading, now)) {
 				if (!windows.length && p.provider === "pi") quiet = "no limits reported";
-				else if (windows.length && p.state === "available" && windows.every((w) => w.used_percent === 0 && !refusal(w.id) && (!w.resets_at || w.resets_at > now))) quiet = "100% left";
+				else if (p.provider !== "agy" && windows.length && p.state === "available" && windows.every((w) => w.used_percent === 0 && !refusal(w.id) && (!w.resets_at || w.resets_at > now))) quiet = "100% left";
 			}
 			all.push({ name, text, quiet });
 		}
