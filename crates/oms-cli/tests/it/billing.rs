@@ -638,11 +638,37 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     assert_eq!(preview("other")["choices"][0]["provider"], "codex");
     let matched = preview("analysis");
     assert_eq!(matched["choices"][0]["provider"], "claude", "{matched}");
+    // A third, unjudged login must neither erase the comparison nor be scored as a failure.
+    rig.config("order = [\"codex\", \"agy\", \"claude\"]\n");
+    let expanded = preview("analysis");
+    let order: Vec<_> = expanded["choices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(order, ["claude", "agy", "codex"]);
+    assert!(
+        !expanded["choices"][1]["reasons"]
+            .to_string()
+            .contains("accepted")
+    );
+    rig.config("order = [\"codex\", \"claude\"]\n");
     assert!(
         matched["choices"][0]["reasons"]
             .to_string()
             .contains("28d analysis: 8/8")
     );
+    rig.put(ledger, &category.replace("analysis", "debugging"));
+    let related = preview("bug-fix");
+    assert_eq!(related["choices"][0]["provider"], "claude");
+    assert!(
+        related["choices"][0]["reasons"]
+            .to_string()
+            .contains("28d related tasks: 8/8")
+    );
+    assert_eq!(preview("documentation")["choices"][0]["provider"], "codex");
+    rig.put(ledger, &category);
     assert!(rig.model_calls().is_empty());
     let actual = rig.serve().finish(
         "compare",
@@ -929,7 +955,49 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     assert_eq!(panel[4]["health"]["up"], true, "{panel}");
     assert!(panel[4]["last_verified_at"].is_null());
     assert!(panel[5]["health"].is_null());
+    let trial = json!({"action":"ask","task":"summarize","cwd":rig.repo,"profile":"fast","requirements":{"preference":"local-only"}});
+    let mut details = trial.clone();
+    details["details"] = json!(true);
+    let plan = c.call("route.resolve", details.clone()).unwrap();
+    assert_eq!(plan["routes"][0]["state"], "reachable", "{plan}");
+    assert!(
+        plan["choices"][0]["reasons"]
+            .to_string()
+            .contains("first read-only trial")
+    );
+    for (key, value) in [
+        ("output_tokens", json!(1025)),
+        ("input_tokens", json!(4097)),
+        ("tools", json!(true)),
+    ] {
+        let mut denied = details.clone();
+        denied["requirements"][key] = value;
+        assert!(
+            c.call("route.resolve", denied).unwrap()["refusal"].is_string(),
+            "{key}"
+        );
+    }
     assert!(rig.model_calls().is_empty());
+    // Credit only the model actually served, not the fixture's default "served" alias.
+    rig.put("pi.reply", &format!("{}\n", json!({"type":"message_end","message":{"role":"assistant","model":"ollama/qwen-9-coder","content":[{"type":"text","text":"summary"}],"stopReason":"stop"}})));
+    let cold = c.finish("summarize", trial);
+    std::fs::remove_file(rig.home.join("pi.reply")).unwrap();
+    assert_eq!(cold["status"], "succeeded", "{cold}");
+    assert_eq!(cold["model"], "ollama/qwen-9-coder");
+    assert_eq!(rig.model_calls().len(), 1);
+    let unjudged = c.call("route.resolve", json!({"action":"ask", "task":"again", "cwd":rig.repo, "details":true, "requirements":{"preference":"local-only"}})).unwrap();
+    let row = &unjudged["routes"][0];
+    assert_eq!(row["state"], "task-tested");
+    assert_eq!(row["evidence_28d"]["adopted"]["of"], 0, "{row}");
+    assert!(row["evidence_28d"]["posterior_percent"].is_null());
+    let writing = c.call("route.resolve", json!({"action":"delegate", "task":"change", "mode":"write", "profile":"deep", "cwd":rig.repo, "details":true, "requirements":{"preference":"local-only"}})).unwrap();
+    let option = &writing["routes"][0];
+    assert_eq!(
+        option["automatic_exclusion"], "no recent patch with a passing check",
+        "{writing}"
+    );
+    assert!(option["route_id"].is_string() && option["rank"].is_null());
+    assert_eq!(rig.model_calls().len(), 1);
     // Picked by OMS, Pi offers only its plans.
     let run = c.finish("look", json!({"provider": "pi"}));
     assert_eq!(run["model"], "github-copilot/claude-sonnet-9", "{run}");
@@ -1100,7 +1168,8 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     ]);
     let review = String::from_utf8(review.stdout).unwrap();
     assert!(
-        review.contains("pi skipped: local models: deep work stays"),
+        review.contains("pi skipped: local models:")
+            && review.contains("no recent review with tools"),
         "{review}"
     );
     // Non-light work is previewed, not silently re-routed. No model query,
@@ -2463,4 +2532,43 @@ fn superseded_models_are_removed_from_the_catalog_and_routing() {
         .unwrap_err();
     assert_eq!(refused["data"]["kind"], "unsupported_model", "{refused}");
     assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn softer_quota_headroom_breaks_an_equal_unnamed_delegate_tie() {
+    let rig = Rig::new();
+    rig.config("order = [\"codex\", \"agy\"]\n");
+    rig.put(
+        "codex.limits",
+        r#"{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":35,"windowDurationMins":10080,"resetsAt":4102444800},"credits":{"hasCredits":false}}}}"#,
+    );
+    let agy_usage = |gemini_left: f64, three_p_left: f64| {
+        json!({"status":"SUCCESS","command":{"data":{"groups":[
+            {"buckets":[{"id":"gemini-weekly","remaining_fraction":gemini_left,"reset_time":"2099-01-01T00:00:00Z"}]},
+            {"buckets":[{"id":"3p-weekly","remaining_fraction":three_p_left,"reset_time":"2099-01-01T00:00:00Z"}]}
+        ]}}})
+        .to_string()
+    };
+    rig.put("agy.usage", &agy_usage(0.95, 0.05));
+    let mut c = rig.serve();
+    let resolve = |c: &mut crate::rig::Client| {
+        c.call(
+            "route.resolve",
+            json!({"action": "delegate", "task": "x", "cwd": rig.repo}),
+        )
+        .unwrap()
+    };
+    let plan = resolve(&mut c);
+    assert_eq!(plan["choices"][0]["provider"], "agy", "{plan}");
+    assert_eq!(plan["choices"][1]["provider"], "codex", "{plan}");
+    let run = c.finish("x", json!({"action": "delegate"}));
+    assert_eq!(run["provider"], "agy", "{run}");
+
+    rig.put("agy.usage", &agy_usage(0.05, 0.95));
+    c.call("providers.list", json!({"refresh": true})).unwrap();
+    let plan = resolve(&mut c);
+    assert_eq!(plan["choices"][0]["provider"], "codex", "{plan}");
+    assert_eq!(plan["choices"][1]["provider"], "agy", "{plan}");
+    let run = c.finish("x", json!({"action": "delegate"}));
+    assert_eq!(run["provider"], "codex", "{run}");
 }

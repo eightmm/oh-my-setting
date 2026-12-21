@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { Notifier } from "../src/notify.ts";
@@ -255,7 +255,25 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 	await r.tool("oms_agents", { action: "ask", task: "FAKE=hang", background: true });
 	const pid = join(r.home, "detached");
 	await until("worker", () => existsSync(pid) && readFileSync(pid, "utf8").endsWith("\n"));
-	execFileSync("pkill", ["-KILL", "-P", String(process.pid), "-x", "oms"]);
+	// OMS_TEST_BIN may be a renamed release. Never signal by process name.
+	const children = readFileSync(`/proc/self/task/${process.pid}/children`, "utf8").trim().split(/\s+/);
+	const exe = realpathSync(binary);
+	const cores = children.filter(id => {
+		try { return realpathSync(`/proc/${id}/exe`) === exe; } catch { return false; }
+	});
+	assert.equal(cores.length, 1);
+	const core = Number(cores[0]);
+	const start = () => {
+		const stat = readFileSync(`/proc/${core}/stat`, "utf8");
+		const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+		assert.equal(Number(fields[1]), process.pid);
+		assert.ok(fields[19]);
+		return fields[19];
+	};
+	const ticks = start();
+	assert.equal(realpathSync(`/proc/${core}/exe`), exe);
+	assert.equal(start(), ticks);
+	process.kill(core, "SIGKILL");
 	await until("message", () => r.messages.length > 0);
 	assert.match(r.messages[0]?.message.content, /interrupted/);
 	assert.match(r.notes[0] ?? "", /core stopped \(SIGKILL\)/);
@@ -761,6 +779,9 @@ run("route preview is read-only and a worker must match the requested route", as
 	const answer = await r.tool("oms_agents", { ...request, requirements: { route_id, task_kind: "summary" } });
 	assert.equal(answer.details.run.model, request.model);
 	assert.equal(answer.details.run.task_kind, "summary");
+	const compact = body(await r.tool("oms_status", { about: "routes", route: { action: "ask", task: "again", provider: request.provider } }));
+	assert.match(compact, /gpt-9-sol .*task-tested .*28d action_mode: 1\/1 ran/);
+	assert.doesNotMatch(compact, /\d+\/\d+ adopted/);
 	assert.equal(r.calls().length, 1);
 });
 

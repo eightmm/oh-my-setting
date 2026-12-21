@@ -47,6 +47,21 @@ pub struct Author<'a> {
 }
 
 impl Want<'_> {
+    /// Only a deliberate, bounded read-only request can try an untested model.
+    pub(crate) fn trial(&self) -> bool {
+        self.profile == Profile::Fast
+            && self.action == Action::Ask
+            && self.mode == Mode::ReadOnly
+            && !self.requirements.tools
+            && self.task_bytes <= 4096
+            && self.requirements.input_tokens.unwrap_or_default() <= 4096
+            && self.requirements.output_tokens.unwrap_or_default() <= 1024
+            && matches!(
+                self.requirements.preference,
+                Some(Preference::PreferLocal | Preference::LocalOnly)
+            )
+    }
+
     /// A provider may report an alias. Neither the requested route nor its
     /// reported identity is independent, even across accounts. Generic names
     /// do not identify a model across logins; check the served result later.
@@ -76,11 +91,23 @@ pub struct Choice {
     pub model: ModelInfo,
     #[serde(skip)]
     evidence_rank: Option<(bool, u8, Option<i64>)>,
+    #[serde(skip)]
+    trial: bool,
     pub effort: Option<String>,
     pub reasons: Vec<String>,
 }
 
+const TRIAL_SECS: u64 = 60;
+
 impl Choice {
+    pub(crate) fn timeout_secs(&self, limit: u64) -> u64 {
+        if self.trial {
+            limit.min(TRIAL_SECS)
+        } else {
+            limit
+        }
+    }
+
     pub(crate) fn identity(&self, s: &Status) -> String {
         let m = &self.model;
         crate::cache::name(
@@ -276,7 +303,7 @@ pub struct Excluded {
     pub reason: Failure,
 }
 
-/// Looks at `ids` in this order.
+/// Looks at `ids` in this order. `history` is used only where it can change the order.
 pub fn plan(
     want: &Want<'_>,
     ids: &[&str],
@@ -285,6 +312,19 @@ pub fn plan(
     project: &Project,
     shaky: &dyn Fn(&str) -> bool,
     history: Option<&crate::store::Store>,
+) -> Result<Plan> {
+    let recent = history.map(|store| crate::usage::Recent::new(store, want.action, want.mode));
+    plan_over(want, ids, statuses, cfg, project, shaky, recent.as_ref())
+}
+
+pub(crate) fn plan_over(
+    want: &Want<'_>,
+    ids: &[&str],
+    statuses: &[Status],
+    cfg: &Config,
+    project: &Project,
+    shaky: &dyn Fn(&str) -> bool,
+    history: Option<&crate::usage::Recent>,
 ) -> Result<Plan> {
     let main = want.main_provider.and_then(vendor);
     let mut excluded = Vec::new();
@@ -385,32 +425,20 @@ pub fn plan(
             .preference
             .unwrap_or(cfg.routing.preference);
         let prefer = matches!(pref, Preference::PreferLocal | Preference::LocalOnly);
-        let automatic = lane(want).or_else(|e| {
-            if !want.resume
-                && want.diff_bytes.is_some()
-                && (prefer
-                    || want.requirements.task_kind.is_some()
-                    || matches!(pref, Preference::LatencyFirst | Preference::QualityFirst))
-            {
-                Ok("matched experience".to_string())
-            } else {
-                Err(e)
-            }
-        });
-        if automatic.is_err() && !want.resume && want.diff_bytes.is_some() {
-            local_option = local(want, status, cfg, project, "explicit selection")
-                .ok()
-                .and_then(|v| v.into_iter().next());
-        }
-        match automatic
+        let automatic = lane(want)
             .map_err(|why| {
                 Failure::new(
                     FailureKind::PermissionDenied,
                     format!("local models: {why}"),
                 )
             })
-            .and_then(|lane| local(want, status, cfg, project, &lane))
-        {
+            .and_then(|lane| local(want, status, cfg, project, lane));
+        if automatic.is_err() && !want.resume && want.diff_bytes.is_some() {
+            local_option = local(want, status, cfg, project, "explicit selection")
+                .ok()
+                .and_then(|v| v.into_iter().next());
+        }
+        match automatic {
             Ok(options) => {
                 for mut choice in options {
                     let first = prefer || want.profile == Profile::Fast;
@@ -455,42 +483,52 @@ pub fn plan(
             && want.model.is_none()
             && !want.resume
     });
-    if let Some(store) = history.filter(|_| {
+    if let Some(recent) = history.filter(|_| {
         want.requirements.task_kind.is_some()
             || matches!(pref, Preference::QualityFirst | Preference::LatencyFirst)
     }) {
         let kind = want.requirements.task_kind.as_deref();
-        let data = crate::usage::evidence(store, want.action, want.mode, kind);
+        let data = crate::usage::evidence(recent, kind);
         // Never score a new route as a failure, or compare per-category evidence
         // with broader history. Keep a recent outage and author diversity ahead.
         let sample = |c: &Choice| data.get(&c.route_key(statuses));
-        if ranked.iter().all(|(_, _, c)| {
-            sample(c).is_some_and(|s| s.adopted.of >= 8 && s.exact == kind.is_some())
-        }) {
-            let compare_time = pref == Preference::LatencyFirst
-                && ranked
-                    .iter()
-                    .all(|(_, _, c)| sample(c).unwrap().median_secs.is_some());
-            for (_, _, c) in &mut ranked {
-                let s = sample(c).unwrap();
-                c.evidence_rank = Some((
-                    s.verified.of >= 8 && s.verified.band() == 2,
-                    s.adopted.band(),
-                    if compare_time { s.median_secs } else { None },
-                ));
-                c.reasons.push(format!(
-                    "28d {}: {}/{} accepted, {} partial, {}/{} checks passed, median {}",
-                    kind.unwrap_or("action/mode"),
-                    s.adopted.yes,
-                    s.adopted.of,
-                    s.partial,
-                    s.verified.yes,
-                    s.verified.of,
-                    s.median_secs
-                        .map_or_else(|| "unknown".into(), |v| format!("{v}s"))
-                ));
+        let comparable = |c: &Choice| {
+            let s = sample(c)?;
+            if kind.is_some() && s.scope == crate::usage::Scope::ActionMode {
+                return None;
             }
-            ranked.sort_by_key(|(rank, _, c)| {
+            Some((s, s.adopted.routing_band()?))
+        };
+        let mut observed = ranked.iter().filter_map(|(_, _, c)| comparable(c));
+        let compare_time =
+            pref == Preference::LatencyFirst && observed.all(|(s, _)| s.median_secs.is_some());
+        for (_, _, c) in &mut ranked {
+            let Some((s, band)) = comparable(c) else {
+                continue;
+            };
+            c.evidence_rank = Some((
+                s.verified.of >= 8 && s.verified.band() == 2,
+                band,
+                if compare_time { s.median_secs } else { None },
+            ));
+            c.reasons.push(format!(
+                "28d {}: {}/{} accepted, {} partial, {}/{} checks passed, median {}",
+                if s.scope == crate::usage::Scope::Related {
+                    "related tasks"
+                } else {
+                    kind.unwrap_or("action/mode")
+                },
+                s.adopted.yes,
+                s.adopted.of,
+                s.partial,
+                s.verified.yes,
+                s.verified.of,
+                s.median_secs
+                    .map_or_else(|| "unknown".into(), |v| format!("{v}s"))
+            ));
+        }
+        sort_observed(&mut ranked, |(rank, _, c)| {
+            c.evidence_rank.map(|quality| {
                 (
                     rank.0,
                     rank.2,
@@ -499,35 +537,29 @@ pub fn plan(
                     } else {
                         0
                     },
-                    c.evidence_rank,
+                    quality,
                 )
-            });
-        }
-    } else if let Some(store) = history {
-        let scores =
-            std::cell::LazyCell::new(|| crate::usage::outcomes(store, want.action, want.mode));
+            })
+        });
+    } else if let Some(recent) = history {
+        let scores = std::cell::LazyCell::new(|| crate::usage::outcomes(recent));
         for tied in ranked
             .chunk_by_mut(|a, b| a.0 == b.0)
             .filter(|t| t.len() > 1)
         {
             let score = |c: &Choice| scores.get(&c.route_key(statuses));
-            // Unknown or small samples keep the configured order. Even with
-            // evidence, distinguish only strong and weak records, not 7/8 vs 8/8.
-            if tied
-                .iter()
-                .any(|(_, _, c)| score(c).is_none_or(|s| s.of < 8))
-            {
-                continue;
-            }
             for (_, _, c) in tied.iter_mut() {
-                let s = score(c).expect("all sampled above");
-                c.evidence_rank = Some((false, s.band(), None));
+                let Some(s) = score(c) else { continue };
+                let Some(band) = s.routing_band() else {
+                    continue;
+                };
+                c.evidence_rank = Some((false, band, None));
                 c.reasons.push(format!(
                     "tie-break: {}/{} accepted for this action and mode in 28 days",
                     s.yes, s.of
                 ));
             }
-            tied.sort_by_key(|(_, _, c)| c.evidence_rank);
+            sort_observed(tied, |(_, _, c)| c.evidence_rank);
         }
     }
     // `stop` forbids moving past a spent provider, not having one further down.
@@ -623,6 +655,9 @@ pub fn plan(
             choices.push(cut.remove(at));
         }
     }
+    if peers > 1 && want.profile != Profile::Deep {
+        prefer_headroom(&mut choices[..peers], statuses);
+    }
     let others = cut.into_iter().map(|c| Excluded {
         reason: Failure::new(
             FailureKind::LimitReached,
@@ -643,6 +678,63 @@ pub fn plan(
     })
 }
 
+/// Stable insertion over the small ordered candidate list. An unscored entry
+/// keeps its original slot, not an invented zero or an advantage over a failure.
+fn sort_observed<T, K: Ord>(rows: &mut [T], key: impl Fn(&T) -> Option<K>) {
+    for i in 1..rows.len() {
+        let Some(rank) = key(&rows[i]) else { continue };
+        let mut at = i;
+        for j in (0..i).rev() {
+            let Some(prev) = key(&rows[j]) else { continue };
+            if prev <= rank {
+                break;
+            }
+            rows.swap(j, at);
+            at = j;
+        }
+    }
+}
+
+/// Break a material tie only inside the admitted subscription peer set.
+/// A kept reading can still restrict admission, but cannot earn extra traffic.
+fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
+    let now = crate::now();
+    let used = |c: &Choice| {
+        let quota = statuses
+            .iter()
+            .find(|s| s.id == c.provider)?
+            .quota
+            .as_ref()?;
+        let group = c.model.quota_group.as_deref();
+        if quota.kept
+            || !(0..=billing::FRESH).contains(&now.saturating_sub(quota.observed_at))
+            || (group.is_none() && quota.windows.iter().any(|w| w.group.is_some()))
+        {
+            return None;
+        }
+        let window = quota.fullest(group, now)?;
+        (0.0..=100.0)
+            .contains(&window.used_percent)
+            .then_some(window.used_percent)
+    };
+    let Some(first) = used(&peers[0]) else { return };
+    let Some(best) = peers
+        .iter()
+        .try_fold(first, |best, c| Some(best.min(used(c)?)))
+    else {
+        return;
+    };
+    const GAP: f64 = 20.0;
+    if first - best >= GAP {
+        let previous = peers[0].provider.clone();
+        // Stable partition, not a pairwise tolerance comparator (not transitive).
+        peers.sort_by_key(|c| used(c).is_none_or(|n| first - n < GAP));
+        peers[0].reasons.push(format!(
+            "quota: at least {GAP} percentage points more remaining than {previous} among equal plans"
+        ));
+    }
+}
+
 fn is_local(want: &Want<'_>, c: &Choice) -> bool {
     want.local == Some(c.provider.as_str()) && c.model.billing == Some(Billing::Local)
 }
@@ -650,47 +742,51 @@ fn is_local(want: &Want<'_>, c: &Choice) -> bool {
 /// Bytes of a review's diff from which it is no light work.
 const LIGHT_DIFF: usize = 20_000;
 
-/// The work a model on a computer of the user's takes unnamed: light and bounded.
-fn lane(want: &Want<'_>) -> std::result::Result<String, String> {
+/// A larger or more consequential request needs matching observations, not a
+/// special preference. An unknown review size still cannot be budgeted.
+fn lane(want: &Want<'_>) -> std::result::Result<&'static str, &'static str> {
     let fast = want.profile == Profile::Fast;
     if want.resume {
-        return Err("a follow-up stays with its session".into());
+        return Err("a follow-up stays with its session");
     }
-    if want.profile_named && want.profile == Profile::Deep {
-        return Err("deep work stays on the plans".into());
+    let bytes = want.diff_bytes.ok_or("the size of the diff is not known")?;
+    if (want.profile_named && want.profile == Profile::Deep)
+        || want.action == Action::Verify
+        || (!fast && (want.mode == Mode::Write || want.action == Action::Delegate))
+        || (want.action == Action::Review && bytes >= LIGHT_DIFF)
+    {
+        return Ok("matched experience");
     }
-    match want.action {
-        Action::Verify => Err("verification stays on the plans".into()),
-        _ if want.mode == Mode::Write && !fast => {
-            Err("it writes only for the fast profile, or when named".into())
-        }
-        Action::Delegate if !fast => {
-            Err("it takes subtasks only for the fast profile, or when named".into())
-        }
-        Action::Review => match want.diff_bytes {
-            None => Err("the size of the diff is not known".into()),
-            Some(n) if n >= LIGHT_DIFF => Err(format!(
-                "a diff of {} kB is no light review",
-                n.div_ceil(1000)
-            )),
-            Some(_) => Ok("a small review".into()),
-        },
-        Action::Ask if want.mode == Mode::ReadOnly => Ok("a read-only question".into()),
-        _ if fast => Ok("fast work".into()),
-        _ => Err("only light work goes to it unnamed".into()),
-    }
+    Ok(match want.action {
+        Action::Review => "a small review",
+        Action::Ask if want.mode == Mode::ReadOnly => "a read-only question",
+        _ => "fast work",
+    })
 }
 
 fn recent_observation(at: Option<i64>, now: i64) -> bool {
     at.is_some_and(|t| (0..=28 * 86_400).contains(&now.saturating_sub(t)))
 }
 
+/// A named preview can be valid even when a local model lacks experience
+/// for automatic selection. Keep that distinction visible on the same row.
+pub(crate) fn automatic_exclusion(want: &Want<'_>, model: &ModelInfo) -> Option<String> {
+    let lane = match lane(want) {
+        Ok(lane) => lane,
+        Err(why) => return Some(why.into()),
+    };
+    eligible(want, model, lane).err()
+}
+
 /// Why a model may take this request unnamed, or why it may not.
 fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Result<String, String> {
     let now = crate::now();
-    let Some(verified) = model.last_verified_at else {
-        return Err("no run on it has succeeded yet; name it once".into());
-    };
+    let trial = model.on_this_host() && want.trial();
+    if model.last_verified_at.is_none() && !trial {
+        return Err(
+            "no run on it has succeeded yet; name it once or use a short fast local ask".into(),
+        );
+    }
     let health = model.health.as_ref().ok_or("its server was not checked")?;
     if !health.up {
         return Err(format!(
@@ -702,17 +798,22 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
         .context_window
         .ok_or("its context window is not known")?;
     context_budget(want, window)?;
+    let Some(verified) = model.last_verified_at else {
+        return Ok(format!(
+            "local: reachable; first read-only trial (at most {TRIAL_SECS}s), quality and tools unknown"
+        ));
+    };
     if lane == "matched experience" {
         let recent = |at| recent_observation(at, now);
         let o = model.observed;
-        if want.mode == Mode::Write && !recent(o.checked_patch) {
-            return Err("no recent patch with a passing check".into());
-        }
         if want.action == Action::Review && !recent(o.reviewed) {
             return Err("no recent review with tools".into());
         }
         if want.action == Action::Verify && !recent(o.verified) {
             return Err("no recent verification run with tools".into());
+        }
+        if want.mode == Mode::Write && !recent(o.checked_patch) {
+            return Err("no recent patch with a passing check".into());
         }
         if !recent(o.tools) {
             return Err("no recent tool use".into());
@@ -787,6 +888,7 @@ fn local(
             };
             let mut choice =
                 candidate(&named, status, cfg, project, false).map_err(|e| e.message)?;
+            choice.trial = model.last_verified_at.is_none();
             for line in &mut choice.reasons {
                 if line == "model requested" {
                     line.clone_from(&reason);
@@ -797,6 +899,7 @@ fn local(
         match checked {
             Ok(choice) => {
                 let score = (
+                    model.last_verified_at.is_some(),
                     want.mode == Mode::Write && model.observed.checked_patch.is_some(),
                     model.observed.tools.is_some(),
                     model.context_window,
@@ -969,6 +1072,7 @@ pub(crate) fn candidate(
     let choice = Choice {
         provider: id.into(),
         evidence_rank: None,
+        trial: false,
         model,
         effort,
         reasons,
@@ -1694,6 +1798,45 @@ mod tests {
     }
 
     #[test]
+    fn quota_headroom_breaks_ties_only_on_a_known_wide_gap() {
+        let base = want(Action::Delegate);
+        let with = |percents: [Option<f64>; 3]| {
+            let mut s = all();
+            for (s, percent) in s.iter_mut().zip(percents) {
+                if let Some(percent) = percent {
+                    *s = used(s.clone(), percent);
+                }
+            }
+            s
+        };
+        // At 20 points or more, the first of the roomier accounts leads.
+        for high in [22.0, 32.0] {
+            let p = go(&base, &with([Some(high), Some(2.0), Some(2.0)])).unwrap();
+            assert_eq!(ids(&p), ["claude", "agy", "codex"], "{high}% used");
+            assert_eq!(p.peers, 3);
+            assert!(p.excluded.is_empty());
+        }
+        // A smaller gap, or no quota data, leaves the configured order.
+        for percents in [[Some(21.0), Some(2.0), Some(2.0)], [Some(32.0), None, None]] {
+            let p = go(&base, &with(percents)).unwrap();
+            assert_eq!(ids(&p), ["codex", "claude", "agy"], "{percents:?}");
+            assert_eq!(p.peers, 3);
+        }
+        let named = Want {
+            provider: Some("codex"),
+            ..base.clone()
+        };
+        let mut s = with([Some(32.0), Some(2.0), Some(2.0)]);
+        assert_eq!(ids(&go(&named, &s).unwrap()), ["codex"]);
+        s[2].quota.as_mut().unwrap().kept = true;
+        assert_eq!(ids(&go(&base, &s).unwrap())[0], "codex");
+        let quota = s[2].quota.as_mut().unwrap();
+        quota.kept = false;
+        quota.observed_at -= billing::FRESH + 1;
+        assert_eq!(ids(&go(&base, &s).unwrap())[0], "codex");
+    }
+
+    #[test]
     fn low_quota_and_recent_failures_lower_the_rank() {
         let mut s = all();
         s[0] = used(s[0].clone(), 95.0);
@@ -2005,13 +2148,16 @@ mod tests {
             observed.verified = Some(now);
             let plan = go(&w, &statuses).unwrap();
             assert_eq!(ids(&plan)[0], "pi", "{plan:?}");
+            w.requirements.preference = None;
+            let balanced = go(&w, &statuses).unwrap();
+            assert_eq!(ids(&balanced).last(), Some(&"pi"));
             w.requirements.output_tokens = Some(65_537);
             assert!(go(&w, &statuses).is_err());
         }
     }
 
     #[test]
-    fn a_local_model_takes_light_work_unnamed_and_nothing_else() {
+    fn local_without_matching_observations_takes_only_light_work_unnamed() {
         let s = with_local();
         let light = |w: Want<'static>| Want {
             local: Some("pi"),
@@ -2046,6 +2192,13 @@ mod tests {
         let routes = go(&strict, &two).unwrap();
         assert_eq!(ids(&routes), ["pi", "pi"]);
         assert_eq!(routes.choices[1].model.id, "other/model");
+        let mut cold = two.clone();
+        cold.last_mut().unwrap().models[1].last_verified_at = None;
+        let ranked = go(&strict, &cold).unwrap();
+        assert_eq!(ranked.choices[0].model.id, "other/model");
+        assert_eq!(ranked.choices[0].timeout_secs(300), 300);
+        assert_eq!(ranked.choices[1].timeout_secs(300), 60);
+        assert_eq!(ranked.choices[1].timeout_secs(15), 15);
         assert_ne!(
             routes.choices[0].identity(two.last().unwrap()),
             routes.choices[1].identity(two.last().unwrap())
@@ -2142,17 +2295,17 @@ mod tests {
             diff_bytes: Some(10),
             ..want(Action::Review)
         });
-        assert!(skipped(deep, &s).contains("deep work stays on the plans"));
+        assert!(skipped(deep, &s).contains("no recent review with tools"));
         let large = light(Want {
             diff_bytes: Some(20_000),
             ..want(Action::Review)
         });
-        assert!(skipped(large, &s).contains("a diff of 20 kB is no light review"));
+        assert!(skipped(large, &s).contains("no recent review with tools"));
         let write = light(Want {
             mode: Mode::Write,
             ..want(Action::Delegate)
         });
-        assert!(skipped(write, &s).contains("writes only for the fast profile"));
+        assert!(skipped(write, &s).contains("no recent patch with a passing check"));
         assert_eq!(
             ids(&go(
                 &Want {
@@ -2164,7 +2317,7 @@ mod tests {
             .unwrap())[0],
             "pi"
         );
-        assert!(skipped(light(want(Action::Verify)), &s).contains("verification stays"));
+        assert!(skipped(light(want(Action::Verify)), &s).contains("no recent verification run"));
         let huge = Want {
             task_bytes: 200_000,
             ..fast(Action::Ask)
@@ -2197,6 +2350,66 @@ mod tests {
             ..fast(Action::Ask)
         };
         assert_eq!(ids(&go(&named, &s).unwrap()), ["claude"]);
+    }
+
+    #[test]
+    fn one_request_ranks_and_explains_over_one_reading_of_the_ledger() {
+        use crate::types::{RunRecord, RunStatus, Verdict};
+        use crate::usage::{self, Recent};
+        let top = std::env::temp_dir().join(format!(
+            "oms-recent-{}-{}",
+            std::process::id(),
+            crate::millis()
+        ));
+        std::fs::create_dir(&top).unwrap();
+        let store = crate::store::Store::open(&top.join("state")).unwrap();
+        let s = all();
+        let w = want(Action::Delegate);
+        let over = |w: &Want<'_>, recent: &Recent| {
+            let ids = w.provider.map_or(vec!["codex", "claude"], |id| vec![id]);
+            let (cfg, project) = (Config::default(), Project::default());
+            super::plan_over(w, &ids, &s, &cfg, &project, &|_| false, Some(recent)).unwrap()
+        };
+        let fresh = || Recent::new(&store, w.action, w.mode);
+        let first = over(&w, &fresh());
+        assert_eq!(ids(&first), ["codex", "claude"]);
+
+        // A named provider needs no ranking, so nothing is read yet.
+        let recent = fresh();
+        let named = Want {
+            provider: Some("codex"),
+            ..want(Action::Delegate)
+        };
+        over(&named, &recent);
+        for choice in &first.choices {
+            let verdict = match choice.provider.as_str() {
+                "claude" => Verdict::Accepted,
+                _ => Verdict::Rejected,
+            };
+            for n in 0..8 {
+                let id = format!("{}-{n}", choice.provider);
+                let mut run = RunRecord::new(id, w.action, w.mode, "task".into(), "/tmp".into());
+                run.provider = Some(choice.provider.clone());
+                run.model = Some(choice.model.id.clone());
+                run.status = RunStatus::Succeeded;
+                run.finished_at = Some(run.created_at);
+                usage::ran(&store, &run, &choice.provider);
+                usage::judged(&store, &run.id, verdict);
+            }
+        }
+        assert_eq!(ids(&over(&w, &recent)), ["claude", "codex"]);
+
+        // Ranked once, the view no longer needs the ledger; another request does.
+        std::fs::remove_file(store.usage().join("runs.jsonl")).unwrap();
+        assert_eq!(ids(&over(&w, &recent)), ["claude", "codex"]);
+        let (costs, evidence) = (usage::costs(&recent), usage::evidence(&recent, None));
+        for (choice, yes) in first.choices.iter().zip([0, 8]) {
+            let key = choice.route_key(&s);
+            assert_eq!((costs[&key].1.of, costs[&key].1.yes), (8, yes));
+            assert_eq!((evidence[&key].runs, evidence[&key].adopted.yes), (8, yes));
+        }
+        assert_eq!(ids(&over(&w, &fresh())), ["codex", "claude"]);
+        let _ = std::fs::remove_dir_all(top);
     }
 
     #[test]

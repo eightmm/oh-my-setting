@@ -11,12 +11,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
 };
 
 /// A file is moved aside at this size, and the one moved aside before goes.
 const MOST_BYTES: u64 = 2 << 20;
+/// The longest line read back, without its LF. Every text in a row is a short name
+/// or ID, so a row written here stays near 1 KiB at most.
+const MOST_ROW: usize = 4 << 10;
 /// How far back a summary may look; older rows are gone anyway by then, mostly.
 pub const LONGEST: i64 = 90 * 86_400;
 pub const WEEK: i64 = 7 * 86_400;
@@ -107,13 +110,31 @@ fn append(file: &Path, row: &impl Serialize) -> bool {
         .is_ok()
 }
 
-/// The rows of both files, the older first; a line that does not parse is skipped.
+/// The rows of both files, the older first, read a line at a time. A line that is too
+/// long, not UTF-8 or does not parse is skipped.
 fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
+    let mut line = Vec::new();
     for path in [file.with_extension("jsonl.1").as_path(), file] {
-        if let Ok(text) = fs::read_to_string(path) {
-            text.lines()
-                .filter_map(|l| serde_json::from_str(l).ok())
-                .for_each(&mut accept);
+        let Ok(open) = fs::File::open(path) else {
+            continue;
+        };
+        let mut input = BufReader::new(open);
+        loop {
+            line.clear();
+            let mut bounded = (&mut input).take(MOST_ROW as u64 + 1);
+            if !matches!(bounded.read_until(b'\n', &mut line), Ok(1..)) {
+                break;
+            }
+            if line.len() > MOST_ROW && line.last() != Some(&b'\n') {
+                if input.skip_until(b'\n').is_err() {
+                    break;
+                }
+            } else if let Some(row) = std::str::from_utf8(&line)
+                .ok()
+                .and_then(|text| serde_json::from_str(text).ok())
+            {
+                accept(row);
+            }
         }
     }
 }
@@ -137,6 +158,17 @@ pub(crate) fn category(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
         && identifier(s)
+}
+
+/// Spellings and close names of one kind of work, for matching only: the ledger
+/// keeps the category as the caller wrote it.
+fn family(kind: &str) -> String {
+    let mut name = kind.to_ascii_lowercase();
+    name.retain(|c| !matches!(c, '-' | '_'));
+    match name.as_str() {
+        "debugging" | "fixbug" => "bugfix".into(),
+        _ => name,
+    }
 }
 
 /// An agent's run that ended, by the login and provider that ran it last.
@@ -357,12 +389,44 @@ impl Share {
         }
     }
 
+    /// Mean of Beta(2,2) after these judgments, so 1/1 is 60% and not 100%.
+    /// No judgment is no estimate.
+    pub(crate) fn posterior_percent(&self) -> Option<u8> {
+        (self.of > 0).then(|| percent(u64::from(self.yes) + 2, u64::from(self.of) + 4))
+    }
+
+    /// Keep weak evidence neutral for routing. Use coarse bands rather than
+    /// interpreting tiny differences between smoothed estimates as expertise.
+    pub(crate) fn routing_band(&self) -> Option<u8> {
+        if self.of < ENOUGH {
+            return None;
+        }
+        self.posterior_percent().map(|pct| match pct {
+            75.. => 0,
+            50.. => 1,
+            _ => 2,
+        })
+    }
+
+    /// The weight of the judgments against the four that the prior counts for,
+    /// not a probability of being right.
+    pub(crate) fn confidence_percent(&self) -> u8 {
+        percent(self.of.into(), u64::from(self.of) + 4)
+    }
+
     fn count(&mut self, accepted: bool) {
         self.of += 1;
         self.yes += u32::from(accepted);
     }
 }
 
+/// Rounded half up. `part` is at most `whole`, which is not zero.
+fn percent(part: u64, whole: u64) -> u8 {
+    ((200 * part + whole) / (2 * whole)) as u8
+}
+
+/// The quality label of a run, if it has one: a partial or superseded judgment
+/// has none, and neither has a run that did not succeed.
 fn adoption(r: &Ran, verdict: Option<Verdict>, applied: bool) -> Option<bool> {
     if r.status != RunStatus::Succeeded {
         return None;
@@ -411,30 +475,63 @@ fn route_key(r: &Ran) -> Option<RouteKey> {
     ))
 }
 
-fn recent_routes(
-    store: &Store,
+/// The ended runs of one action and mode in the last four weeks, for one request.
+/// The ledger is read on first use and only then: a later request makes its own.
+pub(crate) struct Recent {
+    store: Store,
     action: Action,
     mode: Mode,
-) -> impl Iterator<Item = (RouteKey, Ran, Option<Verdict>, bool)> {
-    let now = crate::now();
-    history(store, now - 4 * WEEK).filter_map(move |(r, verdict, applied)| {
-        if r.action != action
-            || r.mode != mode
-            || r.status.is_live()
-            || r.finished > now
-            || r.created < 0
-            || r.finished < r.created
-        {
-            return None;
-        }
-        Some((route_key(&r)?, r, verdict, applied))
-    })
+    runs: std::sync::OnceLock<Vec<(Ran, Option<Verdict>, bool)>>,
 }
 
-pub(crate) fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
+impl Recent {
+    pub(crate) fn new(store: &Store, action: Action, mode: Mode) -> Self {
+        Self {
+            store: store.clone(),
+            action,
+            mode,
+            runs: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Reads the ledger now, away from the async threads.
+    pub(crate) async fn load(self) -> crate::types::Result<Self> {
+        crate::blocking(move || {
+            self.runs();
+            Ok(self)
+        })
+        .await
+    }
+
+    fn runs(&self) -> &[(Ran, Option<Verdict>, bool)] {
+        self.runs.get_or_init(|| {
+            let now = crate::now();
+            history(&self.store, now - 4 * WEEK)
+                .filter(|(r, _, _)| {
+                    r.action == self.action
+                        && r.mode == self.mode
+                        && !r.status.is_live()
+                        && r.finished <= now
+                })
+                .collect()
+        })
+    }
+
+    /// Those with a model and times that make sense.
+    fn routes(&self) -> impl Iterator<Item = (RouteKey, &Ran, Option<Verdict>, bool)> {
+        self.runs().iter().filter_map(|(r, verdict, applied)| {
+            if r.created < 0 || r.finished < r.created {
+                return None;
+            }
+            Some((route_key(r)?, r, *verdict, *applied))
+        })
+    }
+}
+
+pub(crate) fn costs(recent: &Recent) -> RouteCosts {
     let mut costs = HashMap::new();
-    for (key, r, verdict, applied) in recent_routes(store, action, mode) {
-        let accepted = adoption(&r, verdict, applied);
+    for (key, r, verdict, applied) in recent.routes() {
+        let accepted = adoption(r, verdict, applied);
         let cost = costs.entry(key).or_insert_with(Cost::default);
         if let Some(accepted) = accepted {
             cost.accepted.count(accepted);
@@ -457,40 +554,59 @@ pub(crate) fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
 
 /// A reply alone is no evidence. Only explicit decisions or actual patch
 /// adoption count; a failed check may be infrastructure, not model quality.
-pub(crate) fn outcomes(store: &Store, action: Action, mode: Mode) -> HashMap<RouteKey, Share> {
+pub(crate) fn outcomes(recent: &Recent) -> HashMap<RouteKey, Share> {
     let mut out = HashMap::new();
-    let now = crate::now();
-    for (r, verdict, applied) in history(store, now - 4 * WEEK) {
-        if r.action != action
-            || r.mode != mode
-            || r.status != RunStatus::Succeeded
-            || r.finished > now
-        {
-            continue;
-        }
-        let Some(accepted) = adoption(&r, verdict, applied) else {
+    for (r, verdict, applied) in recent.runs() {
+        let Some(accepted) = adoption(r, *verdict, *applied) else {
             continue;
         };
-        let Some(key) = route_key(&r) else { continue };
+        let Some(key) = route_key(r) else { continue };
         let n = out.entry(key).or_insert_with(Share::default);
         n.count(accepted);
     }
     out
 }
 
-/// Recent process and quality observations for one route. Adoption includes
-/// partial judgments in its denominator; verification is a separate share.
+/// Which runs of a route its evidence counts. Each includes the ones before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Scope {
+    /// The requested category as written.
+    Exact,
+    /// Its other spellings and close names too.
+    Related,
+    /// Every run of this action and mode.
+    #[default]
+    ActionMode,
+}
+
+/// Recent process and quality observations for one route. Counts are of runs, each
+/// counted once. `succeeded`, `failed`, `cancelled` and `timed_out` add up to `runs`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct Evidence {
     pub(crate) runs: u32,
     pub(crate) succeeded: u32,
+    /// Neither cancelled nor out of time; an interrupted run is one of these.
+    pub(crate) failed: u32,
+    pub(crate) cancelled: u32,
+    pub(crate) timed_out: u32,
+    /// Another attempt came first. The ledger does not say whose.
+    pub(crate) fell_back: u32,
+    /// Its patch was put in, whatever was judged of it.
+    pub(crate) applied: u32,
+    /// Quality labels only: accepted or put in, of those and the rejected.
     pub(crate) adopted: Share,
     pub(crate) partial: u32,
+    /// `adopted` smoothed; missing without a judgment.
+    pub(crate) posterior_percent: Option<u8>,
+    pub(crate) confidence_percent: u8,
     pub(crate) verified: Share,
     pub(crate) median_secs: Option<i64>,
     pub(crate) mean_secs: Option<i64>,
     pub(crate) last_failure: Option<FailureKind>,
     pub(crate) last_at: i64,
+    pub(crate) scope: Scope,
+    /// `scope` is `exact`.
     pub(crate) exact: bool,
 }
 
@@ -506,16 +622,21 @@ impl Observations {
         let e = &mut self.evidence;
         e.runs += 1;
         e.last_at = e.last_at.max(r.finished);
+        e.fell_back += u32::from(r.fallbacks > 0);
+        e.applied += u32::from(applied);
+        match r.status {
+            RunStatus::Succeeded => e.succeeded += 1,
+            RunStatus::Cancelled => e.cancelled += 1,
+            RunStatus::TimedOut => e.timed_out += 1,
+            _ => e.failed += 1,
+        }
         if r.status == RunStatus::Succeeded {
             // Fast failures and cancellations aren't evidence of fast delivery.
             if let Some(elapsed) = r.finished.checked_sub(r.created).filter(|t| *t >= 0) {
                 self.elapsed.push(elapsed);
             }
-            e.succeeded += 1;
-            if verdict == Some(Verdict::PartiallyAccepted) {
-                e.partial += 1;
-                e.adopted.count(false);
-            } else if let Some(accepted) = adoption(r, verdict, applied) {
+            e.partial += u32::from(verdict == Some(Verdict::PartiallyAccepted));
+            if let Some(accepted) = adoption(r, verdict, applied) {
                 e.adopted.count(accepted);
             }
             if let Some(passed) = r.verified {
@@ -532,7 +653,7 @@ impl Observations {
         }
     }
 
-    fn finish(mut self, exact: bool) -> Evidence {
+    fn finish(mut self, scope: Scope) -> Evidence {
         self.elapsed.sort_unstable();
         let n = self.elapsed.len();
         let e = &mut self.evidence;
@@ -541,37 +662,43 @@ impl Observations {
             let sum: i128 = self.elapsed.iter().map(|&s| i128::from(s)).sum();
             e.mean_secs = Some((sum / n as i128) as i64);
         }
-        e.exact = exact;
+        e.posterior_percent = e.adopted.posterior_percent();
+        e.confidence_percent = e.adopted.confidence_percent();
+        e.scope = scope;
+        e.exact = scope == Scope::Exact;
         self.evidence
     }
 }
 
-/// Use the requested category per route only when at least eight adoption
-/// decisions support it. Otherwise use all recent runs of the action and mode.
-pub(crate) fn evidence(
-    store: &Store,
-    action: Action,
-    mode: Mode,
-    task_kind: Option<&str>,
-) -> HashMap<RouteKey, Evidence> {
-    let category = task_kind.filter(|s| category(s));
-    let mut broad: HashMap<RouteKey, Observations> = HashMap::new();
-    let mut exact: HashMap<RouteKey, Observations> = HashMap::new();
-    for (key, r, verdict, applied) in recent_routes(store, action, mode) {
-        if category.is_some() && r.task_kind.as_deref() == category {
-            exact
-                .entry(key.clone())
-                .or_default()
-                .count(&r, verdict, applied);
+/// Judgments a narrower scope needs before it stands for its route.
+const ENOUGH: u32 = 8;
+
+/// Each route on its own: the narrowest scope with enough judgments, else all recent
+/// runs of the action and mode, however few.
+pub(crate) fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<RouteKey, Evidence> {
+    let wanted = task_kind.filter(|s| category(s)).map(|s| (s, family(s)));
+    // Exact, related, all: a run counts in its own scope and the wider ones.
+    let mut routes: HashMap<RouteKey, [Observations; 3]> = HashMap::new();
+    for (key, r, verdict, applied) in recent.routes() {
+        let narrowest = match (&wanted, r.task_kind.as_deref()) {
+            (Some((name, _)), Some(kind)) if kind == *name => 0,
+            (Some((_, like)), Some(kind)) if family(kind) == *like => 1,
+            _ => 2,
+        };
+        for scope in &mut routes.entry(key).or_default()[narrowest..] {
+            scope.count(r, verdict, applied);
         }
-        broad.entry(key).or_default().count(&r, verdict, applied);
     }
-    broad
+    let enough = |o: &Observations| o.evidence.adopted.of >= ENOUGH;
+    routes
         .into_iter()
-        .map(|(key, all)| {
-            let e = match exact.remove(&key) {
-                Some(matched) if matched.evidence.adopted.of >= 8 => matched.finish(true),
-                _ => all.finish(false),
+        .map(|(key, [exact, related, all])| {
+            let e = if enough(&exact) {
+                exact.finish(Scope::Exact)
+            } else if enough(&related) {
+                related.finish(Scope::Related)
+            } else {
+                all.finish(Scope::ActionMode)
             };
             (key, e)
         })
@@ -780,6 +907,58 @@ mod tests {
     use super::*;
     use crate::types::Failure;
 
+    fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
+        super::costs(&Recent::new(store, action, mode))
+    }
+
+    fn evidence(
+        store: &Store,
+        action: Action,
+        mode: Mode,
+        task_kind: Option<&str>,
+    ) -> HashMap<RouteKey, Evidence> {
+        super::evidence(&Recent::new(store, action, mode), task_kind)
+    }
+
+    #[test]
+    fn rows_skip_bad_lines_and_read_on() {
+        let top = std::env::temp_dir().join(format!(
+            "oms-rows-{}-{}",
+            std::process::id(),
+            crate::millis()
+        ));
+        fs::create_dir(&top).unwrap();
+        let file = top.join("runs.jsonl");
+        // A JSON number padded to a line of `len` bytes, without its LF.
+        let line = |n: u32, len: usize| format!("{n:<len$}\n").into_bytes();
+        let older = [
+            line(1, MOST_ROW),
+            line(90, MOST_ROW + 1),
+            line(2, 1),
+            line(91, 5 * MOST_ROW),
+            b"\"\xff\"\n{broken\n\n".to_vec(),
+            b"3\r\n".to_vec(),
+            line(92, 3 * MOST_ROW),
+        ]
+        .concat();
+        fs::write(file.with_extension("jsonl.1"), older).unwrap();
+        // The last line needs no LF, up to the same length.
+        for (len, kept) in [(1, true), (MOST_ROW, true), (MOST_ROW + 1, false)] {
+            let mut last = line(5, len);
+            last.pop();
+            fs::write(&file, [b"4\n".to_vec(), last].concat()).unwrap();
+            let mut seen = Vec::new();
+            rows(&file, |n: u32| seen.push(n));
+            let want: &[u32] = if kept {
+                &[1, 2, 3, 4, 5]
+            } else {
+                &[1, 2, 3, 4]
+            };
+            assert_eq!(seen, want, "{len}");
+        }
+        let _ = fs::remove_dir_all(top);
+    }
+
     #[test]
     fn evidence_prefers_categories_with_enough_judgments() {
         let top = std::env::temp_dir().join(format!(
@@ -826,6 +1005,10 @@ mod tests {
         ran(&store, &run, "provider");
         applied(&store, &run.id);
         judged(&store, &run.id, Verdict::PartiallyAccepted);
+        assert!(!get()[&key].exact, "a partial judgment is not a label");
+        run.id = "eighth".into();
+        ran(&store, &run, "provider");
+        judged(&store, &run.id, Verdict::Rejected);
         for (id, status, failure) in [
             ("infra", RunStatus::Failed, FailureKind::TransportError),
             ("cancel", RunStatus::Cancelled, FailureKind::Cancelled),
@@ -840,9 +1023,9 @@ mod tests {
         }
         let e = &get()[&key];
         assert!(e.exact);
-        assert_eq!((e.runs, e.succeeded, e.partial), (11, 8, 1));
+        assert_eq!((e.runs, e.succeeded, e.partial), (12, 9, 1));
         assert_eq!(e.adopted, Share { of: 8, yes: 7 });
-        assert_eq!(e.verified, Share { of: 8, yes: 0 });
+        assert_eq!(e.verified, Share { of: 9, yes: 0 });
         assert_eq!((e.median_secs, e.mean_secs), (Some(10), Some(10)));
         assert_eq!(e.last_failure, Some(FailureKind::Unknown));
         assert_eq!(e.last_at, now);
@@ -862,10 +1045,145 @@ mod tests {
         run.created_at = now - 4 * WEEK - 10;
         ran(&store, &run, "provider");
         let all = evidence(&store, Action::Delegate, Mode::Write, None);
-        assert_eq!(all[&key].runs, 12);
+        assert_eq!(all[&key].runs, 13);
         assert!(!all[&key].exact);
         assert!(evidence(&store, Action::Delegate, Mode::ReadOnly, None).is_empty());
         let _ = fs::remove_dir_all(top);
+    }
+
+    #[test]
+    fn evidence_backs_off_per_route_and_counts_each_run_once() {
+        let top = std::env::temp_dir().join(format!(
+            "oms-backoff-{}-{}",
+            std::process::id(),
+            crate::millis()
+        ));
+        fs::create_dir(&top).unwrap();
+        let store = Store::open(&top.join("state")).unwrap();
+        let now = crate::now();
+        let mut run = RunRecord::new(
+            String::new(),
+            Action::Delegate,
+            Mode::Write,
+            "task".into(),
+            "/tmp".into(),
+        );
+        run.model = Some("model".into());
+        run.status = RunStatus::Succeeded;
+        run.created_at = now - 10;
+        run.finished_at = Some(now);
+        run.patch = Some("patch".into());
+        let mut next = 0;
+        let mut add = |run: &RunRecord, login: &str, kind: &str, verdict: Option<Verdict>| {
+            let mut run = run.clone();
+            next += 1;
+            run.id = format!("r{next}");
+            run.provider = Some(login.into());
+            run.task_kind = Some(kind.into());
+            ran(&store, &run, "provider");
+            if let Some(v) = verdict {
+                judged(&store, &run.id, v);
+                // Settled and judged twice, as after a recovery.
+                ran(&store, &run, "provider");
+                judged(&store, &run.id, v);
+            }
+            run.id
+        };
+        let yes = Some(Verdict::Accepted);
+        let no = Some(Verdict::Rejected);
+        for _ in 0..8 {
+            add(&run, "exact", "bugfix", yes);
+        }
+        for kind in ["bug-fix", "review", "docs"] {
+            add(&run, "exact", kind, no);
+        }
+        for kind in ["bugfix", "bug-fix", "debugging", "fix-bug", "Bug_Fix"] {
+            add(&run, "related", kind, yes);
+        }
+        for kind in ["bugfix", "bug-fix", "debugging"] {
+            add(&run, "related", kind, no);
+        }
+        add(&run, "related", "review", no);
+        add(&run, "broad", "bugfix", yes);
+        add(&run, "broad", "bug-report", no);
+        // Work without a quality label: unjudged, partial, superseded, trouble.
+        add(&run, "unlabelled", "bugfix", None);
+        let partial = Some(Verdict::PartiallyAccepted);
+        let id = add(&run, "unlabelled", "bugfix", partial);
+        applied(&store, &id);
+        applied(&store, &id);
+        add(&run, "unlabelled", "bugfix", Some(Verdict::Superseded));
+        run.attempts = vec![crate::types::Attempt {
+            provider: "other".into(),
+            model: None,
+            error: Failure::new(FailureKind::RateLimited, "busy"),
+        }];
+        for (status, kind) in [
+            (RunStatus::Failed, FailureKind::TransportError),
+            (RunStatus::Interrupted, FailureKind::Interrupted),
+            (RunStatus::Cancelled, FailureKind::Cancelled),
+            (RunStatus::TimedOut, FailureKind::Timeout),
+        ] {
+            run.status = status;
+            run.error = Some(Failure::new(kind, "trouble"));
+            add(&run, "unlabelled", "bugfix", no);
+        }
+
+        let all = evidence(&store, Action::Delegate, Mode::Write, Some("bugfix"));
+        let of = |login: &str| &all[&(login.into(), "model".into(), None)];
+        let e = of("exact");
+        assert_eq!((e.scope, e.exact, e.runs), (Scope::Exact, true, 8));
+        assert_eq!(e.adopted, Share { of: 8, yes: 8 });
+        assert_eq!((e.posterior_percent, e.confidence_percent), (Some(83), 67));
+        let e = of("related");
+        assert_eq!((e.scope, e.exact, e.runs), (Scope::Related, false, 8));
+        assert_eq!(e.adopted, Share { of: 8, yes: 5 });
+        assert_eq!((e.posterior_percent, e.confidence_percent), (Some(58), 67));
+        let e = of("broad");
+        assert_eq!((e.scope, e.exact, e.runs), (Scope::ActionMode, false, 2));
+        assert_eq!(e.adopted, Share { of: 2, yes: 1 });
+        assert_eq!((e.posterior_percent, e.confidence_percent), (Some(50), 33));
+        let e = of("unlabelled");
+        assert_eq!(e.adopted, Share::default());
+        assert_eq!((e.posterior_percent, e.confidence_percent), (None, 0));
+        assert_eq!((e.runs, e.succeeded, e.partial), (7, 3, 1));
+        assert_eq!((e.failed, e.cancelled, e.timed_out), (2, 1, 1));
+        assert_eq!((e.fell_back, e.applied), (4, 1));
+        let json = serde_json::to_value(of("related")).unwrap();
+        assert_eq!(json["scope"], "related");
+        assert_eq!(json["posterior_percent"], 58);
+        assert_eq!(json["adopted"], serde_json::json!({"of": 8, "yes": 5}));
+        let json = serde_json::to_value(of("broad")).unwrap();
+        assert_eq!(json["scope"], "action_mode");
+
+        // Without a category every run counts, each once.
+        let all = evidence(&store, Action::Delegate, Mode::Write, None);
+        let e = &all[&("exact".into(), "model".into(), None)];
+        assert_eq!((e.scope, e.runs), (Scope::ActionMode, 11));
+        assert_eq!(e.adopted, Share { of: 11, yes: 8 });
+        // Matching never rewrites what was recorded.
+        let ledger = fs::read_to_string(store.usage().join("runs.jsonl")).unwrap();
+        for kind in ["bugfix", "bug-fix", "debugging", "fix-bug", "Bug_Fix"] {
+            assert!(ledger.contains(&format!("\"task_kind\":\"{kind}\"")));
+        }
+        let _ = fs::remove_dir_all(top);
+    }
+
+    #[test]
+    fn a_small_sample_is_drawn_to_the_middle() {
+        for (of, yes, posterior, confidence) in [
+            (0, 0, None, 0),
+            (1, 1, Some(60), 20),
+            (1, 0, Some(40), 20),
+            (4, 4, Some(75), 50),
+            (8, 0, Some(17), 67),
+            (100, 100, Some(98), 96),
+            (u32::MAX, u32::MAX, Some(100), 100),
+        ] {
+            let share = Share { of, yes };
+            assert_eq!(share.posterior_percent(), posterior, "{yes}/{of}");
+            assert_eq!(share.confidence_percent(), confidence, "{yes}/{of}");
+        }
     }
 
     #[test]
@@ -1023,7 +1341,7 @@ mod tests {
             ran(&store, &judged_run, "scoped");
             judged(&store, id, Verdict::Accepted);
         }
-        let scores = outcomes(&store, Action::Delegate, Mode::Write);
+        let scores = outcomes(&Recent::new(&store, Action::Delegate, Mode::Write));
         for config in [None, Some("a"), Some("b")] {
             let key = (
                 "scoped".to_string(),

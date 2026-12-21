@@ -134,6 +134,7 @@ impl Manager {
             .req
             .timeout_secs
             .unwrap_or(self.cfg.limits.timeout_secs);
+        let limit = call.choice.timeout_secs(limit);
         let spec = Spec {
             program: call.program.into(),
             args: command.args,

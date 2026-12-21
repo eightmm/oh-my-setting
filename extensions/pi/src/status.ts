@@ -6,7 +6,7 @@ import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { describe, inspect } from "./main.ts";
-import { type GitState, type Goal, type Hosted, isLive, type Reading, type Machine, type Provider, type Run, type RunRequest, type Work } from "./protocol.ts";
+import { type GitState, type Goal, type Hosted, isLive, type Reading, type Machine, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, type Work } from "./protocol.ts";
 import { lives, OLD, silent, span } from "./view.ts";
 
 export interface StatusHost {
@@ -471,6 +471,28 @@ async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Pr
 	return out.join("\n");
 }
 
+/** What the last 28 days showed of one route, as OMS counted it; no samples is no evidence, not a zero. */
+const evidence28d = (e: RouteEvidence | null | undefined): string => {
+	if (!e) return "";
+	const parts = [`${e.succeeded}/${e.runs} ran`];
+	if (e.adopted.of > 0) {
+		parts.push(`${e.adopted.yes}/${e.adopted.of} adopted`);
+		if (e.confidence_percent !== undefined) parts.push(`sample weight ${e.confidence_percent}%`);
+	}
+	if (e.partial > 0) parts.push(`${e.partial} partial`);
+	if (typeof e.median_secs === "number") parts.push(`median ${e.median_secs}s`);
+	return `28d ${e.scope ?? ""}: ${parts.join(", ")}`;
+};
+
+/** One route as a compact row: its place, who would run, what OMS can do there and what its last 28 days showed. An excluded row says only why it cannot take the request. */
+const routeRow = (c: RouteRow): string =>
+	`${c.rank ?? "-"} ${c.provider} ${c.model} ${c.billing} ${
+		c.excluded ??
+		[c.effort, c.route_id, c.state, c.read && `read ${c.read}`, c.write && `write ${c.write}`, evidence28d(c.evidence_28d), c.automatic_exclusion && `not automatic: ${c.automatic_exclusion}`]
+			.filter(Boolean)
+			.join(" ")
+	}`;
+
 export function status(pi: ExtensionAPI, host: StatusHost) {
 	const abouts = ["work", "projects", "recap", "checks", "models", "all_models", "routes", "usage", "context"] as const;
 	const status = defineTool({
@@ -503,7 +525,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 				const lines = plan.refusal ? [plan.refusal] : format.why(plan.candidates).slice(0, 12);
 				if (plan.parallel_peers?.length) lines.unshift(`Parallel workers spread across free places: ${plan.parallel_peers.join(", ")}.`);
 				for (const c of plan.routes.slice(offset, offset + 16)) {
-					lines.push(model ? JSON.stringify(c) : `${c.rank ?? "-"} ${c.provider} ${c.model} ${c.billing} ${c.excluded ?? [c.effort, c.route_id].filter(Boolean).join(" ")}`);
+					lines.push(model ? JSON.stringify(c) : routeRow(c));
 				}
 				if (plan.routes.length > offset + 16) lines.push(`More: offset ${offset + 16}`);
 				if ((plan.total ?? 0) > plan.routes.length) lines.push("Narrow by provider and model for remaining routes.");
