@@ -729,6 +729,33 @@ run("agents go on over /new; their result waits for the session that asked", asy
 	assert.equal(told().length, 2, "not told to a session that did not ask");
 });
 
+run("both team modes retain local-only without starting an external worker", async (r) => {
+	const requirements = { preference: "local-only" };
+	for (const group of [
+		{ action: "independent", accounts: ["codex", "claude"] },
+		{ action: "batch", provider: "codex", parts: [{ task: "one" }, { task: "two" }] },
+	]) {
+		const result = await r.tool("oms_team", { ...group, task: "restricted", requirements });
+		assert.match(body(result), /local-only/);
+		assert.equal(r.calls().length, 0);
+	}
+});
+
+run("route preview is read-only and a worker must match the requested route", async (r) => {
+	const request = { action: "ask", task: "explain", provider: "codex", model: "gpt-9-sol" };
+	const preview = body(await r.tool("oms_status", { about: "routes", route: request }));
+	const route_id = /"route_id":"([^"]+)"/.exec(preview)?.[1];
+	assert.ok(route_id, preview);
+	assert.equal(r.calls().length, 0);
+	await assert.rejects(r.tool("oms_agents", { ...request, requirements: { route_id: "stale" } }), /route_id/);
+	await assert.rejects(r.tool("oms_agents", { ...request, requirements: { preference: "local-only" } }), /local-only/);
+	assert.equal(r.calls().length, 0);
+	const answer = await r.tool("oms_agents", { ...request, requirements: { route_id, task_kind: "summary" } });
+	assert.equal(answer.details.run.model, request.model);
+	assert.equal(answer.details.run.task_kind, "summary");
+	assert.equal(r.calls().length, 1);
+});
+
 run("the status names what waits, other sessions and what fills the context", async (r) => {
 	await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true });
 	await r.tool("oms_agents", { action: "ask", task: "FAKE=gate", background: true });
@@ -741,7 +768,7 @@ run("the status names what waits, other sessions and what fills the context", as
 	const models = body(await r.tool("oms_status", { about: "models" }));
 	assert.match(models, /^codex: logged in, subscription \(pro\), [^\n]*\n {2}gpt-9-astra {2}low…high {2}deep\n/);
 	assert.match(models, /\nclaude: login required, [^\n]*\n {2}login required: 3 models\n/);
-	assert.match(models, /\nabout=all_models lists every model\.\nRouting now/);
+	assert.match(models, /\nabout=all_models lists all current variants\.\nRouting now/);
 	assert.match(body(await r.tool("oms_status", { about: "all_models" })), /^codex: [^\n]*\n {2}gpt-9-astra /);
 	// Why each provider would or would not run, read without asking a model.
 	assert.match(models, /\nread-only asks:\n {2}agy gemini-9-neon chosen: [^\n]*left out unless named: gemini-9-argon/);
@@ -1374,6 +1401,7 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	};
 	const claude = await start("FAKE=steer", "claude");
 	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
+	await assert.rejects(r.tool("oms_agents", { ...ask, task: "private", id: claude, requirements: { preference: "local-only" } }), /local-only/);
 	const told = await r.tool("oms_agents", { ...ask, task: "and b.txt", id: claude });
 	assert.match(body(told), new RegExp(`^${claude} acknowledged it: its CLI took it in`));
 	await until("one result", () => r.messages.length === 1);
@@ -1381,6 +1409,7 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	assert.match(readFileSync(join(r.home, "more.claude"), "utf8"), /and b\.txt/);
 
 	const codex = await start("FAKE=gate", "codex");
+	await assert.rejects(r.tool("oms_agents", { ...ask, task: "private", id: codex, requirements: { preference: "local-only" } }), /local-only/);
 	const queued = await r.tool("oms_agents", { ...ask, task: "and why?", id: codex });
 	assert.match(body(queued), new RegExp(`^Started: r\\w+, waiting for ${codex}\\. It is queued: it starts on that session when ${codex} has ended`));
 	assert.match(body(await r.tool("oms_status", {})), new RegExp(`waiting ask .*waiting for ${codex}`));

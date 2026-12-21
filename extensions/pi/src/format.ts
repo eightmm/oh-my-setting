@@ -273,11 +273,13 @@ export function models(p: Provider, shelves?: Shelf[], all = false): string {
 	return [provider(p), ...shelf(p, shelves, all), ...capabilities(p)].join("\n");
 }
 
-/** The line after a view that shows fewer models than there are, with `how` to see them all. */
+/** The line after a view that shows fewer models than there are, with `how` to expand it. */
 export function hidden(shelves: Shelf[] | undefined, how: string): string[] {
 	const count = (shelves ?? []).reduce((sum, s) => sum + s.hidden, 0);
+	// An older core still counts superseded models here; keep its line for it.
 	if (count) return [`+${count} older hidden: ${how} lists every model; a hidden one still runs when named.`];
-	return (shelves ?? []).some((s) => s.lines.length < s.all.length) ? [`${how} lists every model.`] : [];
+	// Superseded models are gone from both views, so a shorter view only groups current ones.
+	return (shelves ?? []).some((s) => s.lines.length < s.all.length) ? [`${how} lists all current variants.`] : [];
 }
 
 /** What OMS can do with it, by level; unsupported is left out, never shown as more. */

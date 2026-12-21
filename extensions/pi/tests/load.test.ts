@@ -37,6 +37,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		turn === 1
 			? [
 					call({ action: "review", task: "check it" }),
+					call({ action: "ask", task: "stay here", provider: "codex", requirements: { preference: "local-only" } }),
 					call({ action: "ask", task: "FAKE=slow", background: true }),
 					call({ action: "ask", task: "pay", provider: "codex-api", paid: "codex-api" }),
 				]
@@ -63,7 +64,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		assert.match(rules.join("\n"), /keep short commands in the foreground[^]*outlast Pi as a detached process or cluster job/);
 		assert.match(JSON.stringify(requests[0].tools.find((t: { function: { name: string } }) => t.function.name === "bash")), /record_workspace[^}]*omit for ordinary jobs/);
 		const answers = requests[1].messages.filter((m: { role: string }) => m.role === "tool");
-		assert.match(JSON.stringify(answers), /The change is fine[^]*Started: r\w+[^]*Nobody answered whether to pay for codex-api/);
+		assert.match(JSON.stringify(answers), /The change is fine[^]*local-only[^]*Started: r\w+[^]*Nobody answered whether to pay for codex-api/);
 		assert.equal(r.calls().length, 2);
 	} finally {
 		delete process.env.HOME_KEY;

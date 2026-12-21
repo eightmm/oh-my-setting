@@ -472,22 +472,42 @@ async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Pr
 }
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
-	const abouts = ["work", "projects", "recap", "checks", "models", "all_models", "usage", "context"] as const;
+	const abouts = ["work", "projects", "recap", "checks", "models", "all_models", "routes", "usage", "context"] as const;
 	const status = defineTool({
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Git, CI, PR, agents, jobs, machines, limits, approvals. projects: anonymous progress. " +
-			"recap: where work stands after resume, handoff or compaction. checks: tests project files name, not run, with last results. " +
-			"models: providers, efforts. usage: weekly runs and limits. context: token use. revoke_paid: revoke if asked.",
+			"Git, CI, PR, jobs, limits. recap after resume. checks: known tests. models: accounts. routes: worker preview. revoke_paid only on request.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
 		],
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
 			revoke_paid: Type.Optional(Type.Boolean()),
+			route: Type.Optional(Type.Unsafe<Partial<RunRequest> & { offset?: number; write?: boolean; id?: string }>({ type: "object", description: "routes: agent fields, requirements, offset; provider + model for detail" })),
 		}),
-		async execute(_id, { about, revoke_paid }, _signal, _onUpdate, ctx) {
+		async execute(_id, { about, revoke_paid, route }, _signal, _onUpdate, ctx) {
+			if (about === "routes") {
+				const { action = "ask", task = "", provider, model, profile, effort, mode, write, of, id, continue_run, base, requirements, offset = 0, ...extra } = route ?? {};
+				if (Object.keys(extra).length) throw new Error("Use worker selection fields and requirements only for routes.");
+				if (write !== undefined && mode !== undefined) throw new Error("Use write or mode, not both.");
+				if (id && (of || continue_run)) throw new Error("Use one run ID.");
+				if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Use a nonnegative route offset.");
+				const plan = await host.core.call("route.resolve", {
+					...host.base(ctx), action, task, provider, model, profile, effort, base, requirements, details: true,
+					mode: write ? "write" : mode,
+					of: of ?? (action === "verify" ? id : undefined),
+					continue_run: continue_run ?? (action !== "verify" ? id : undefined),
+				});
+				if (!plan.routes) throw new Error("Update the core to preview routes.");
+				const lines = plan.refusal ? [plan.refusal] : format.why(plan.candidates).slice(0, 12);
+				for (const c of plan.routes.slice(offset, offset + 16)) {
+					lines.push(model ? JSON.stringify(c) : `${c.rank ?? "-"} ${c.provider} ${c.model} ${c.billing} ${c.excluded ?? [c.effort, c.route_id].filter(Boolean).join(" ")}`);
+				}
+				if (plan.routes.length > offset + 16) lines.push(`More: offset ${offset + 16}`);
+				if ((plan.total ?? 0) > plan.routes.length) lines.push("Narrow by provider and model for remaining routes.");
+				return { content: [{ type: "text", text: lines.map(format.flat).join("\n") }], details: { about } };
+			}
 			if (revoke_paid) {
 				const gone = host.paid.revoke();
 				const text = gone.length ? host.paid.withdrawn(gone) : "No paid account was approved.";
