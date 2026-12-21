@@ -292,6 +292,31 @@ test("panel refresh replaces a failed reading; duplicate shelves never re-pin ol
 	h.hub.dispose();
 });
 
+test("AGY shows each actual vendor, but the shared allowance only once", async () => {
+	const now = Math.floor(Date.now() / 1000);
+	const window = (group: string, span: string, used_percent: number) => ({ group, id: `${group}-${span}`, used_percent, resets_at: now + 7200 });
+	const model = (id: string, vendor: string | null, quota_group: string) => ({ id, vendor, quota_group, efforts: ["high"] });
+	const agy = { id: "agy", provider: "agy", program: "agy", auth: "ok", billing: "subscription", state: "available", notes: [],
+		quota: { observed_at: now, overage: "disabled", windows: [window("gemini", "weekly", 1), window("3p", "weekly", 30), window("3p", "5h", 2)] },
+		models: [model("gemini-test", "google", "gemini"), model("gemini-test-variant", "google", "gemini"),
+			model("claude-test", "anthropic", "3p"), model("gpt-test", "openai", "3p"), model("new-model", null, "3p")] };
+	const h = open([], { "providers.list": { providers: [agy], models: [{ id: "agy", lines: ["gemini-test"], all: [], hidden: 4 }] } });
+	await h.settle();
+	await h.press(TAB as string, TAB as string);
+	assert.equal(h.text().match(/Claude\/GPT/g)?.length, 1);
+	assert.match(h.text(), /week 70%.*5h 98%/);
+	await h.press(DOWN as string, ENTER as string);
+	assert.match(h.text(), /Anthropic · claude-test[^]*OpenAI · gpt-test/);
+	assert.doesNotMatch(h.text(), /gemini-weekly|gemini-test/);
+	await h.press(ESC as string, TAB as string);
+	assert.match(h.text(), /AGY · Google +2 models[^]*gemini-test-variant[^]*AGY · Anthropic[^]*AGY · OpenAI[^]*AGY · Unknown/);
+	await h.press(DOWN as string, DOWN as string, DOWN as string, ENTER as string);
+	assert.match(h.text(), /claude-test · quota: Claude\/GPT/);
+	assert.doesNotMatch(h.text(), /gemini-test|gpt-test|new-model/);
+	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);
+	h.hub.dispose();
+});
+
 test("the Hub merges model names, not logins, prices, limits or local health", async () => {
 	const now = Math.floor(Date.now() / 1000);
 	const model = { id: "gpt-example", efforts: ["low", "high"], context_window: 128000 };

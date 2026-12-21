@@ -86,7 +86,14 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Machines { name: Some(name) } => {
             let machine = machines::allowed(&cfg, &name, false)?;
             let lines = Link::new(&store, &name, machine).describe().await?;
-            say!("{name}: {}", lines.join("\n  "));
+            if json {
+                say!(
+                    "{:#}",
+                    serde_json::json!({"name": name, "description": lines})
+                );
+            } else {
+                say!("{name}: {}", lines.join("\n  "));
+            }
             return Ok(ExitCode::SUCCESS);
         }
         _ => {

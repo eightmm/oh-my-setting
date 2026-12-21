@@ -38,6 +38,10 @@ Logins are `ssh`'s business: host, user, key and jump host belong in `~/.ssh/con
 no password, stores none, and cannot use a machine that wants a one-time code each time. Only
 machines listed here are ever contacted; OMS looks at no other device of your Tailscale network.
 
+`oms-v2 --json machines` lists registrations and running jobs. Adding a name,
+for example `oms-v2 --json machines lab`, probes that machine and returns `name`
+and `description` (the same lines as the text display, as an array of strings).
+
 A project keeps its code off some or all of them in its `.oms-v2.toml`:
 `deny_machines = ["lab"]` or `["*"]`.
 

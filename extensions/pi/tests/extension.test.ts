@@ -1122,6 +1122,35 @@ test("the status asks for this session's runs by session, so other sessions cann
 	assert.match(recap, /^Goal \(active, turn 3\/20\): ship the parser; last check: two tests fail\n/);
 });
 
+run("a handoff moves only the goal it saw when it began", async (r) => {
+	r.ctx.mode = "rpc";
+	const set = (objective: string) => r.tool("oms_goal", { action: "set", objective, criteria: [{ text: "x" }] });
+	for (const [from, to, before] of [["session-1", "session-2", "seen"], ["session-3", "session-4", undefined]] as const) {
+		await r.replace("new", from);
+		if (before) await set(before);
+		await r.tool("oms_handoff", { goal: "GOAL", next: "NEXT" });
+		// Another client of this session puts a goal there before the switch.
+		await r.emit("before_agent_start", { prompt: "another one", messageType: "user" });
+		if (before) await r.tool("oms_goal", { action: "clear" });
+		await set("replacement");
+		await r.emit("agent_settled", { aborted: false });
+		r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+			await r.replace("new", to);
+			const sendUserMessage = async (prompt: string) => {
+				await r.emit("before_agent_start", { prompt, messageType: "user" });
+				await r.emit("agent_start");
+			};
+			await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });
+			return { cancelled: false };
+		};
+		await r.command("handoff");
+		await assert.rejects(r.tool("oms_goal", { action: "status" }), /This session has no goal/);
+		await r.replace("resume", from);
+		assert.match(body(await r.tool("oms_goal", { action: "status" })), /^goal: replacement\n/);
+	}
+	assert.equal(r.notes.filter((note) => /goal changed since the handoff/.test(note)).length, 1, r.notes.join("\n"));
+});
+
 run("news of the agents waits while a handoff is under way and comes after the brief", async (r) => {
 	const brief = { goal: "GOAL", remaining: "TESTS", proposed: "REFACTOR", next: "NEXT" };
 	await assert.rejects(r.tool("oms_handoff", brief), /needs a running Pi session.*print mode/);
@@ -1172,12 +1201,12 @@ run("news of the agents waits while a handoff is under way and comes after the b
 
 	const sent: string[] = [];
 	const told: number[] = [];
+	// A goal goes along too.
+	await r.tool("oms_goal", { action: "set", objective: "ship it", criteria: [{ text: "shipped" }] });
 	const id = await hand();
 	// The old turn requested handoff before another client made this edit.
 	writeFileSync(join(r.repo, "a.txt"), "edited while the handoff was queued\n");
 	await r.emit("agent_settled", { aborted: false });
-	// A goal goes along too.
-	await r.tool("oms_goal", { action: "set", objective: "ship it", criteria: [{ text: "shipped" }] });
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-2");
 		const sendUserMessage = async (text: string) => {

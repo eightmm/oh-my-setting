@@ -44,6 +44,8 @@ struct Ran {
     login: String,
     provider: String,
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_config: Option<String>,
     action: Action,
     mode: Mode,
     status: RunStatus,
@@ -145,6 +147,7 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
             .flatten()
             .find(|m| identifier(m))
             .cloned(),
+        local_config: run.local_config.clone(),
         action: run.action,
         mode: run.mode,
         status: run.status,
@@ -324,6 +327,36 @@ struct Cost {
     elapsed: Vec<u64>,
     input: Vec<u64>,
     unsuccessful: usize,
+    accepted: Share,
+}
+
+impl Share {
+    pub(crate) fn band(&self) -> u8 {
+        if 4 * self.yes >= 3 * self.of {
+            0
+        } else if 2 * self.yes >= self.of {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn count(&mut self, accepted: bool) {
+        self.of += 1;
+        self.yes += u32::from(accepted);
+    }
+}
+
+fn adoption(r: &Ran, verdict: Option<Verdict>, applied: bool) -> Option<bool> {
+    if r.status != RunStatus::Succeeded {
+        return None;
+    }
+    match verdict {
+        Some(Verdict::Accepted) => Some(true),
+        Some(Verdict::Rejected) => Some(false),
+        None if applied && r.patch => Some(true),
+        _ => None,
+    }
 }
 
 impl Cost {
@@ -349,14 +382,12 @@ impl Cost {
     }
 }
 
-pub(crate) fn costs(
-    store: &Store,
-    action: Action,
-    mode: Mode,
-) -> HashMap<(String, String), String> {
+type RouteCosts = HashMap<(String, String, Option<String>), (String, Share)>;
+
+pub(crate) fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
     let mut costs = HashMap::new();
     let now = crate::now();
-    for (r, _, _) in history(store, now - 4 * WEEK) {
+    for (r, verdict, applied) in history(store, now - 4 * WEEK) {
         if r.action != action
             || r.mode != mode
             || r.status.is_live()
@@ -366,9 +397,13 @@ pub(crate) fn costs(
         {
             continue;
         }
+        let accepted = adoption(&r, verdict, applied);
         let Some(model) = r.model else { continue };
-        let key = (r.login, crate::served::outcome_key(&model));
+        let key = (r.login, crate::served::outcome_key(&model), r.local_config);
         let cost = costs.entry(key).or_insert_with(Cost::default);
+        if let Some(accepted) = accepted {
+            cost.accepted.count(accepted);
+        }
         cost.elapsed.push((r.finished - r.created) as u64);
         cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
         // Older rows used zero for an absent provider report.
@@ -376,7 +411,13 @@ pub(crate) fn costs(
             cost.input.push(r.input_tokens);
         }
     }
-    costs.into_iter().map(|(k, c)| (k, c.describe())).collect()
+    costs
+        .into_iter()
+        .map(|(k, mut c)| {
+            let share = std::mem::take(&mut c.accepted);
+            (k, (c.describe(), share))
+        })
+        .collect()
 }
 
 /// A reply alone is no evidence. Only explicit decisions or actual patch
@@ -396,18 +437,14 @@ pub(crate) fn outcomes(
         {
             continue;
         }
-        let Some(model) = r.model else { continue };
-        let accepted = match verdict {
-            Some(Verdict::Accepted) => true,
-            Some(Verdict::Rejected) => false,
-            None if applied && r.patch => true,
-            _ => continue,
+        let Some(accepted) = adoption(&r, verdict, applied) else {
+            continue;
         };
+        let Some(model) = r.model else { continue };
         let n = out
             .entry((r.login, crate::served::outcome_key(&model)))
             .or_insert_with(Share::default);
-        n.of += 1;
-        n.yes += u32::from(accepted);
+        n.count(accepted);
     }
     out
 }
@@ -738,9 +775,9 @@ mod tests {
         // Time covers the whole request, not just execution. Duplicate IDs,
         // future observations and unknown token counts cannot bias the medians.
         let costs_for = || costs(&store, Action::Delegate, Mode::Write);
-        let key = ("codex-work".to_string(), "gpt-x".to_string());
+        let key = ("codex-work".to_string(), "gpt-x".to_string(), None);
         assert_eq!(
-            costs_for()[&key],
+            costs_for()[&key].0,
             "28d: n=2 (small sample), 2 unsuccessful, median wall 30s, median input 10 tokens (2 reported)"
         );
         let mut sample = run.clone();
@@ -751,9 +788,9 @@ mod tests {
         sample.id = "future".into();
         sample.finished_at = Some(now + WEEK);
         ran(&store, &sample, "other");
-        let other = ("other".to_string(), "gpt-x".to_string());
+        let other = ("other".to_string(), "gpt-x".to_string(), None);
         assert_eq!(
-            costs_for()[&other],
+            costs_for()[&other].0,
             "28d: n=1 (small sample), 1 unsuccessful, median wall 30s, input unknown"
         );
         assert!(costs(&store, Action::Delegate, Mode::ReadOnly).is_empty());

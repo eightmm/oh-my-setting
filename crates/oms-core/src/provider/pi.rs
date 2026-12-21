@@ -125,7 +125,15 @@ pub fn events(row: &Value) -> Vec<Event> {
             else {
                 return vec![];
             };
-            let mut out = vec![Event::Served(text(message, "model").into())];
+            // Pi reports the two parts of the catalog id separately. Do not
+            // infer a missing namespace from the request or strip a nested id.
+            let (provider, model) = (text(message, "provider"), text(message, "model"));
+            let served = if provider.is_empty() || model.is_empty() {
+                model.to_owned()
+            } else {
+                format!("{provider}/{model}")
+            };
+            let mut out = vec![Event::Served(served)];
             let parts = message.get("content").and_then(Value::as_array);
             let body: String = parts
                 .into_iter()
@@ -841,7 +849,7 @@ mod tests {
             .flat_map(|l| events(&serde_json::from_str(l).unwrap()))
             .collect();
         assert!(
-            events.contains(&Event::Served("claude-sonnet-9".into())),
+            events.contains(&Event::Served("github-copilot/claude-sonnet-9".into())),
             "{events:?}"
         );
         assert!(matches!(events.last(), Some(Event::Done(None))));

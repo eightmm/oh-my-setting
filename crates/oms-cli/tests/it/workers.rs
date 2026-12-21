@@ -235,6 +235,9 @@ fn every_method_and_notification_keeps_its_contract() {
         assert_eq!(keys(&group["parts"][0]), names(&contract["group_part"]));
         if method == "agent.batch" {
             assert_eq!(keys(&group["combined"]), names(&contract["group_combined"]));
+            let run = &reply["runs"][0];
+            assert!(run["patch"].is_string());
+            assert!(run.get("patch_identity").is_none());
         } else {
             let compared = &reply["comparison"];
             assert_eq!(keys(compared), names(&contract["group_comparison"]));
@@ -2558,6 +2561,20 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
     let tried = c.call("history.undo", third).unwrap();
     assert!(tried["conflicts"].to_string().contains("x/one"), "{tried}");
     let id = &done["group"]["id"];
+    // A prefix ending between files is a valid patch, but it isn't the batch.
+    let patch = Path::new(combined["patch"].as_str().unwrap());
+    let saved = fs::read_to_string(patch).unwrap();
+    fs::write(patch, &saved[..saved.rfind("diff --git ").unwrap()]).unwrap();
+    let partial = c.call(
+        "history.undo",
+        json!({"id": id, "forward": true, "cwd": rig.repo}),
+    );
+    assert!(
+        partial.is_err(),
+        "applied a truncated combined patch: {partial:?}"
+    );
+    assert_eq!(rig.git(&["status", "--porcelain"]), before);
+    fs::write(patch, saved).unwrap();
     let applied = c.call(
         "history.undo",
         json!({"id": id, "forward": true, "cwd": rig.repo}),
@@ -2566,6 +2583,62 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
     for name in ["x/one", "y", "z"] {
         assert!(rig.repo.join(name).is_file(), "{name}");
     }
+}
+
+#[test]
+fn a_replaced_member_patch_cannot_enter_the_stack() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request = json!({"action":"delegate", "task":"FAKE=put", "cwd":rig.repo});
+    let tasks = json!([{"task":"PUT=one PUT=two"},{"task":"FAKE=gate"},
+        {"task":"PUT=child", "after":[1,2]}, {"task":"PUT=other"}]);
+    let started = c
+        .call("agent.batch", json!({"request":request, "tasks":tasks}))
+        .unwrap();
+    let id = &started["group"]["id"];
+    eventually("first patch collected", || {
+        c.call("agent.group", json!({"id":id})).unwrap()["group"]["parts"][0]["state"]
+            == "succeeded"
+    });
+    let seen = c.call("agent.group", json!({"id":id})).unwrap();
+    let patch = Path::new(seen["runs"][0]["patch"].as_str().unwrap());
+    let original = fs::read_to_string(patch).unwrap();
+    // Still applies, even the byte count is unchanged.
+    let changed = original.replace("two", "bad");
+    assert_ne!(original, changed);
+    fs::write(patch, changed).unwrap();
+    rig.put("open", "");
+    let done = c
+        .call("agent.group", json!({"id":id, "wait":true}))
+        .unwrap();
+    let g = &done["group"];
+    assert_eq!(g["parts"][2]["state"], "blocked", "{}", g["combined"]);
+    assert_eq!(g["parts"][2]["runs"], json!([]));
+    assert_eq!(g["combined"]["parts"], json!(["4"]));
+    assert!(
+        g["combined"]["omitted"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("patch")
+    );
+    let kept = fs::read_to_string(g["combined"]["patch"].as_str().unwrap()).unwrap();
+    assert!(kept.contains("other") && !kept.contains("bad"));
+
+    // Neither asking for the part alone nor verifying its files should
+    // circumvent the same check. No verifier sees a different patch.
+    let member = &g["parts"][0]["runs"][0];
+    let apply = json!({"id":member, "forward":true, "cwd":rig.repo});
+    let refused = c.call("history.undo", apply).unwrap_err();
+    assert!(refused.to_string().contains("recorded change"), "{refused}");
+    assert!(!rig.repo.join("one").exists() && !rig.repo.join("bad").exists());
+    let before = rig.model_calls();
+    let check = c.finish("verify files", json!({"action":"verify", "of":member}));
+    assert_eq!(check["status"], "failed", "{check}");
+    assert!(
+        check["error"].to_string().contains("recorded change"),
+        "{check}"
+    );
+    assert_eq!(rig.model_calls(), before);
 }
 
 #[test]
@@ -2752,7 +2825,7 @@ fn individually_green_parts_cannot_offer_a_failing_integration() {
         fs::write(path, patch.replace("file1", "other")).unwrap();
         blocked(&mut c, &apply);
         assert!(!rig.repo.join("other").exists());
-        fs::write(path, patch).unwrap();
+        fs::write(path, &patch).unwrap();
         // A legacy checked batch is not an unchecked batch.
         let group = Path::new(path).with_file_name("group.json");
         let saved = fs::read(&group).unwrap();
@@ -2772,9 +2845,24 @@ fn individually_green_parts_cannot_offer_a_failing_integration() {
             true
         );
         apply["forward"] = json!(false);
+        // A still-applicable prefix must not silently undo only part of the batch.
+        let cut = patch.rfind("diff --git ").unwrap();
+        assert!(cut > 0);
+        fs::write(path, &patch[..cut]).unwrap();
+        let partial = c.call("history.undo", apply.clone());
+        assert!(
+            partial
+                .unwrap_err()
+                .to_string()
+                .contains("original checked patch")
+        );
+        for i in 1..=5 {
+            assert!(rig.repo.join(format!("file{i}")).exists());
+        }
+        fs::write(path, &patch).unwrap();
+        rig.git(&["commit", "--allow-empty", "-qm", "moved"]);
         assert!(c.call("history.undo", apply.clone()).unwrap()["entry"].is_object());
         apply["forward"] = json!(true);
-        rig.git(&["commit", "--allow-empty", "-qm", "moved"]);
         blocked(&mut c, &apply);
         let shown = c
             .call("history.show", json!({"id":apply["id"],"cwd":rig.repo}))
@@ -3272,4 +3360,170 @@ fn permanent_storage_errors_end_the_wait_without_restarting_the_worker() {
     let record = restarted.call("agent.get", json!({"id":ids[1]})).unwrap();
     assert_eq!(record["run"]["status"], "succeeded", "{record}");
     assert_eq!(rig.model_calls().len(), 3);
+}
+
+#[test]
+#[ignore = "240 randomized batches through real Git and fake CLIs; opt-in stress test"]
+fn randomized_batch_stress() {
+    const SEED: u64 = 271828;
+    let mut seed = SEED;
+    // A fixed LCG keeps failures reproducible without a random-number dependency.
+    let mut pick = |n: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 32) as usize) % n
+    };
+    for trial in 0..240 {
+        let workers = [2, 4, 8][pick(3)];
+        let count = [2, 4, 8][pick(3)];
+        let keep = 1 + pick(2);
+        let collision = pick(4) == 0;
+        eprintln!(
+            "seed {SEED}, trial {trial}: workers={workers}, parts={count}, keep={keep}, collision={collision}"
+        );
+        let rig = Rig::new();
+        rig.config(&format!(
+            "[limits]\nmax_parallel_workers = {workers}\nmax_global_workers = {workers}\nmax_provider_workers = {workers}\nkeep_runs = {keep}\n"
+        ));
+        let mut c = rig.serve();
+        let mut tasks = Vec::new();
+        let mut expected = Vec::new();
+        let mut included = Vec::new();
+        let mut unchanged = Vec::new();
+        let mut omitted = Vec::new();
+        let mut manifest = BTreeSet::from(["a.txt".to_string()]);
+        let mut flaky = false;
+        for i in 0..count {
+            let label = (i + 1).to_string();
+            let file = format!("part-{i}.txt");
+            let mut task = json!({"task":format!("PUT={file}")});
+            let mut runs = 1;
+            let mut outside = json!([]);
+            let mut why = None;
+            let mut noop = false;
+            let colliding = collision && i >= count - 2;
+            if colliding {
+                task = json!({"task":format!("PUT=a.txt edit {i}")});
+            } else {
+                match pick(6) {
+                    0 => {
+                        task = json!({"task":"nothing to put"});
+                        noop = true;
+                    }
+                    1 => {
+                        let stray = format!("stray-{i}.txt");
+                        task = json!({"task":format!("PUT={file} PUT={stray}"),"scope":[file]});
+                        outside = json!([stray]);
+                        why = Some("changed files outside its scope");
+                    }
+                    2 if i > 0 => {
+                        let parent = pick(i);
+                        task["after"] = json!([parent + 1]);
+                        let parent_label = (parent + 1).to_string();
+                        if omitted.iter().any(|o: &Value| o["part"] == parent_label) {
+                            runs = 0;
+                            why = Some("blocked");
+                        }
+                    }
+                    3 if !flaky => {
+                        flaky = true;
+                        runs = 2;
+                        task["task"] = json!(format!("FAKE=flaky PUT={file}"));
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(why) = why {
+                omitted.push(json!({"part":label,"why":why}));
+            } else if noop {
+                unchanged.push(label);
+            } else if !colliding || i == count - 2 {
+                included.push(label);
+                if !colliding {
+                    manifest.insert(file);
+                }
+            }
+            expected.push((runs, outside));
+            tasks.push(task);
+        }
+        let done = group(
+            &mut c,
+            "agent.batch",
+            json!({"request":{"action":"delegate","task":"FAKE=put","cwd":rig.repo},"tasks":tasks}),
+        )
+        .unwrap();
+        assert_eq!(done["group"]["status"], "done", "{done}");
+        let parts = done["group"]["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), count, "{done}");
+        let mut latest = Vec::new();
+        let mut ids = BTreeSet::new();
+        let mut total = 0;
+        for (i, (part, (runs, outside))) in parts.iter().zip(expected).enumerate() {
+            assert_eq!(part["label"], (i + 1).to_string(), "{done}");
+            assert_eq!(
+                part["state"],
+                if runs == 0 { "blocked" } else { "succeeded" },
+                "{done}"
+            );
+            assert_eq!(part["outside"], outside, "{done}");
+            let attempts = part["runs"].as_array().unwrap();
+            assert_eq!(attempts.len(), runs, "{done}");
+            total += runs;
+            for id in attempts {
+                assert!(ids.insert(id.as_str().unwrap()), "duplicate run: {done}");
+            }
+            if let Some(id) = attempts.last() {
+                latest.push(id);
+            }
+        }
+        assert_eq!(rig.model_calls().len(), total, "{done}");
+        let reported = done["runs"].as_array().unwrap();
+        assert_eq!(
+            reported.iter().map(|r| &r["id"]).collect::<Vec<_>>(),
+            latest,
+            "{done}"
+        );
+        assert!(
+            reported.iter().all(|r| r["status"] == "succeeded"),
+            "{done}"
+        );
+        let combined = &done["group"]["combined"];
+        assert_eq!(combined["parts"], json!(included), "{done}");
+        assert_eq!(combined["unchanged"], json!(unchanged), "{done}");
+        assert_eq!(combined["omitted"], json!(omitted), "{done}");
+        assert_eq!(rig.git(&["status", "--porcelain"]), "", "{done}");
+        assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1, "{done}");
+        if collision {
+            assert_eq!(
+                combined["conflicts"],
+                json!([format!(
+                    "part {count} does not fit with part {} (a.txt)",
+                    count - 1
+                )]),
+                "{done}"
+            );
+            assert!(combined["patch"].is_null(), "{done}");
+        } else {
+            assert_eq!(combined["conflicts"], json!([]), "{done}");
+            if included.is_empty() {
+                assert!(combined["patch"].is_null(), "{done}");
+            } else {
+                // Rig owns this disposable repository; apply only after checking
+                // that the batch itself left the caller's files untouched.
+                rig.git(&["apply", "--index", combined["patch"].as_str().unwrap()]);
+            }
+            let files = rig.git(&["ls-files", "-z"]);
+            assert_eq!(
+                files
+                    .split_terminator('\0')
+                    .map(str::to_owned)
+                    .collect::<BTreeSet<_>>(),
+                manifest,
+                "{done}"
+            );
+        }
+        assert_eq!(
+            fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
+            "hello\n"
+        );
+    }
 }

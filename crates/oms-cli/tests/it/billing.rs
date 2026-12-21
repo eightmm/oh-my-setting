@@ -554,6 +554,22 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     assert_eq!(populate(8, "ask", "succeeded", now, false), "codex");
     assert_eq!(populate(8, "ask", "succeeded", now, true), "claude");
     assert!(plan()[0]["reasons"].to_string().contains("8/8"));
+    // A preference backed by verdicts can cross a soft vendor preference
+    // in the preview, never in the actual dispatch order.
+    let preview = rig
+        .serve()
+        .call(
+            "route.resolve",
+            json!({"action":"ask","task":"compare", "main_provider":"anthropic", "cwd":rig.repo}),
+        )
+        .unwrap();
+    assert_eq!(preview["choices"][0]["provider"], "codex", "{preview}");
+    assert!(
+        preview["candidates"][0]["reasons"]
+            .to_string()
+            .contains("acceptance shadow only: claude"),
+        "{preview}"
+    );
     let named = rig.json(&["run", "--dry-run", "--provider", "codex", "compare"]);
     assert_eq!(named["choices"][0]["provider"], "codex");
     assert!(rig.model_calls().is_empty());
@@ -571,6 +587,11 @@ case $1 in
   *) exit 1 ;;
 esac
 "#);
+    let catalog = agy.cli(&["models", "agy"]);
+    let shown = String::from_utf8(catalog.stdout).unwrap();
+    assert!(shown.contains("google, AGY quota: gemini"), "{shown}");
+    assert!(shown.contains("anthropic, AGY quota: 3p"), "{shown}");
+    assert!(agy.model_calls().is_empty());
     let routed = |served: &str| {
         let rows = original
             .replace(
@@ -941,7 +962,28 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
             .contains("active generation")
     );
     assert_eq!(calls(), local_before);
+    // A queued request must not reuse the old local billing decision if the
+    // same Pi model ID has moved to an external endpoint while it waited.
+    let dispatches = rig.model_calls();
+    let queued = c.run("local while queued", named.clone());
+    crate::rig::eventually("local waits before catalog change", || {
+        c.call("agent.get", json!({"id":queued})).unwrap()["run"]["status"] == "waiting"
+    });
+    let mut redirected = catalog.clone();
+    redirected["data"]["models"][5]["baseUrl"] = json!("https://other.example.invalid/v1");
+    // Without a fake login Pi omits the cloud entry altogether. Keep the
+    // exact ID selectable so this exercises billing, not catalog absence.
+    rig.put(
+        "pi.auth.ollama",
+        r#"{"status":"ready","authType":"api_key"}"#,
+    );
+    rig.put("pi.models", &redirected.to_string());
     loaded.store(0, std::sync::atomic::Ordering::SeqCst);
+    let refused = c.wait(&queued);
+    assert_eq!(kind(&refused), "billing_blocked", "{refused}");
+    assert_eq!(rig.model_calls(), dispatches);
+    rig.put("pi.models", &catalog.to_string());
+    c.call("providers.list", json!({"refresh":true})).unwrap();
     assert_eq!(c.finish("local now", named)["provider"], "pi");
     let plan = String::from_utf8(rig.cli(&["run", "--dry-run", "x"]).stdout).unwrap();
     let last = plan
@@ -966,6 +1008,45 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
         review.contains("pi skipped: local models: deep work stays"),
         "{review}"
     );
+    // Non-light work is previewed, not silently re-routed. No model query,
+    // no invented proof of reasoning from a successful read-only ask.
+    let before = rig.model_calls();
+    assert!(
+        review.contains("preview only: pi ollama/qwen-9-coder"),
+        "{review}"
+    );
+    for (action, mode) in [
+        ("delegate", "write"),
+        ("verify", "read_only"),
+        ("ask", "read_only"),
+    ] {
+        let plan = c
+            .call(
+                "route.resolve",
+                json!({"action":action,"mode":mode,"task":"x","cwd":rig.repo,"profile":"deep"}),
+            )
+            .unwrap();
+        assert_ne!(plan["choices"][0]["provider"], "pi");
+        assert!(
+            plan["candidates"][0]["reasons"]
+                .to_string()
+                .contains("preview only: pi ollama/qwen-9-coder"),
+            "{plan}"
+        );
+    }
+    let own = c
+        .call(
+            "route.resolve",
+            json!({"action":"verify","of":local["id"],"task":"x","cwd":rig.repo}),
+        )
+        .unwrap();
+    assert!(
+        !own.to_string()
+            .contains("preview only: pi ollama/qwen-9-coder")
+    );
+    let huge = c.call("route.resolve",json!({"action":"ask","provider":"pi","model":"ollama/qwen-9-coder","task":"x".repeat(70000),"cwd":rig.repo}));
+    assert!(huge.unwrap_err().to_string().contains("context"));
+    assert_eq!(rig.model_calls(), before);
     let fast = || {
         String::from_utf8(
             rig.cli(&["run", "--dry-run", "--profile", "fast", "x"])
@@ -996,6 +1077,14 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     assert_eq!(listed(&mut c, refresh.clone())[4]["health"]["up"], false);
     stopped.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(listed(&mut c, refresh)[4]["health"]["up"], true);
+    // A changed catalog at the same address also invalidates the old evidence.
+    let mut resized = catalog.clone();
+    resized["data"]["models"][5]["contextWindow"] = json!(16384);
+    rig.put("pi.models", &resized.to_string());
+    let fresh = listed(&mut c, json!({"refresh":true}));
+    assert_eq!(fresh[4]["context_window"], 16384, "{fresh}");
+    assert_eq!(fresh[4]["last_verified_at"], Value::Null);
+    assert!(fast().unwrap().starts_with("codex"));
     // The same model at another address has not worked there yet.
     let moved = catalog
         .to_string()
@@ -1148,6 +1237,11 @@ fn a_plan_that_runs_out_during_a_run_stops_it_and_keeps_the_work() {
 #[test]
 fn pi_runs_without_the_limits_of_another_tool() {
     let rig = Rig::new();
+    let reply = json!({"type":"message_end", "message":{
+        "role":"assistant", "provider":"openai-codex", "model":"gpt-9-luna",
+        "content":[{"type":"text", "text":"ok"}], "stopReason":"stop"
+    }});
+    rig.put("pi.reply", &format!("{reply}\n"));
     let run = rig.json(&[
         "run",
         "--provider",
@@ -1160,6 +1254,22 @@ fn pi_runs_without_the_limits_of_another_tool() {
         run["run"]["route"].to_string().contains("quota unknown"),
         "{run}"
     );
+    let plan = rig.json(&[
+        "run",
+        "--dry-run",
+        "--provider",
+        "pi",
+        "--model",
+        "openai-codex/gpt-9-luna",
+        "x",
+    ]);
+    assert!(
+        plan["choices"][0]["reasons"]
+            .to_string()
+            .contains("28d: n=1"),
+        "{plan}"
+    );
+    assert_eq!(run["run"]["served_model"], "openai-codex/gpt-9-luna");
     let calls = rig.read("calls");
     assert!(!calls.lines().any(|l| l.starts_with("codex ")), "{calls}");
     let status = rig.json(&["status"]);

@@ -358,6 +358,18 @@ fn only_machines_that_may_be_used_are_reached() {
     rig.put("far.fail", "");
     let look = rig.cli(&["machines", "lab"]);
     assert!(out(&look).contains("has git"), "{look:?}");
+    let before = connections(&rig);
+    let probe = rig.json(&["machines", "lab"]);
+    assert_eq!(probe["name"], "lab");
+    assert!(
+        probe["description"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| { line.as_str().is_some_and(|s| s.contains("has git")) }),
+        "{probe}"
+    );
+    assert_eq!(connections(&rig), before + 1);
     assert_eq!(state("lab"), "available");
     assert!(out(&rig.cli(&["machines"])).contains("for benchmark"));
 
@@ -1216,7 +1228,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
          [machines.nos]\nscheduler = \"slurm\"\n[machines.box]\nhost = \"lab\""
     ));
     // One job of OMS, 101 on lab; the same number on the other cluster is another job.
-    let sent = rig.cli(&[
+    let submit = [
         "on",
         "lab",
         "--submit",
@@ -1224,7 +1236,8 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         "--gpus=1",
         "--time=1:00:00",
         "job.sh",
-    ]);
+    ];
+    let sent = rig.cli(&submit);
     assert!(out(&sent).contains("as job 101"), "{sent:?}");
     let oms = out(&sent)
         .split("attach ")
@@ -1388,6 +1401,14 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         "{ssh}"
     );
 
+    // While accounting is down, the other queue reports completion of 101.
+    // This must neither end lab's job nor permit a second submission there.
+    job(
+        &rig,
+        "far-gpu-a",
+        "101",
+        &["COMPLETED", "None", "1", "UNLIMITED", "0:0", w],
+    );
     // The user asks again, with time enough: every machine is asked anew, also those
     // that failed a moment ago, and the slow one answers.
     let text = out(&rig.cli(&["jobs", "--wait", "8"]));
@@ -1423,7 +1444,8 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         (calls, ssh)
     );
     for line in [
-        "gpu: ok, 1 running; its accounting did not answer, so ended jobs are missing",
+        "gpu: ok, 1 done; its accounting did not answer, so ended jobs are missing",
+        "  gpu 101 a job COMPLETED",
         "lab: ok, 2 running, 3 waiting, 2 failed (ended: last 24 h)",
         "old: not asked: its use ended on 2020-01-31",
         &format!("  lab 101 a job PENDING (Priority), gpu, 1 a100 GPU, OMS {oms}, log "),
@@ -1435,6 +1457,16 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     assert!(
         text.contains("down: unreachable (ssh: connect to host down"),
         "{text}"
+    );
+    assert_eq!(text.matches(&format!("OMS {oms}")).count(), 1, "{text}");
+    let live = rig.json(&["machines"])["running"].clone();
+    assert_eq!(live.as_array().unwrap().len(), 1, "{live}");
+    assert_eq!(live[0]["id"], oms);
+    assert_eq!(live[0]["slurm"]["job"], "101");
+    let twin = rig.cli(&submit);
+    assert!(
+        err(&twin).contains(&format!("the same job was submitted as {oms}")),
+        "{twin:?}"
     );
     let failed = out(&rig.cli(&["jobs", "--failed", "--machine", "lab"]));
     let rows: Vec<_> = failed.lines().filter(|l| l.starts_with("  ")).collect();

@@ -153,7 +153,7 @@ pub struct Step {
     pub label: String,
     pub(crate) check: Integration,
     before: String,
-    after: String,
+    pub(crate) after: String,
     by_tool: HashSet<String>,
     left_out: Vec<String>,
 }
@@ -245,7 +245,7 @@ struct Job {
 type Blob = (String, String);
 
 /// A file or directory to work with, removed when no longer needed.
-struct Temp(PathBuf);
+pub(crate) struct Temp(pub(crate) PathBuf);
 
 /// Unique among the cores that run at the same time.
 fn serial() -> String {
@@ -255,7 +255,7 @@ fn serial() -> String {
 }
 
 impl Temp {
-    fn new(dir: &Path) -> Self {
+    pub(crate) fn new(dir: &Path) -> Self {
         Self(dir.join(format!("tmp-{}", serial())))
     }
 }
@@ -704,15 +704,18 @@ impl History {
         })
     }
 
-    /// Only a pending forward write of a checked group pays for a full look.
-    /// Compare both ends: the destination may have moved or the patch changed.
-    async fn still_checked(&self, step: &Step) -> bool {
+    /// Both directions need the original checked patch. Only applying it
+    /// requires that the destination still matches the pre-check workspace.
+    async fn still_checked(&self, step: &Step, forward: bool) -> bool {
         let Integration::Passed { root, head, commit } = &step.check else {
             return matches!(step.check, Integration::NotRequested);
         };
         let check = async {
             if root != &self.root || tree(root, commit).await? != step.after {
                 return Ok(false);
+            }
+            if !forward {
+                return Ok(true);
             }
             let seen = observe(&self.store, root).await?;
             Ok::<_, Failure>(
@@ -734,6 +737,12 @@ impl History {
     /// they are now. What was done later in other places stays.
     pub async fn revert(&self, mut step: Step, request: &Request) -> Result<Outcome> {
         let _lock = self.lock().await?;
+        // Check the entire batch before selecting an explicit subset to undo.
+        if !request.forward && !self.still_checked(&step, false).await {
+            return Err(Failure::invalid(
+                "cannot undo a batch without its original checked patch",
+            ));
+        }
         let mut rows = self.select(&mut step, &request.files).await?;
         if !request.forward {
             rows = rows.into_iter().map(Row::back).collect();
@@ -760,7 +769,7 @@ impl History {
         if outcome.already || !outcome.conflicts.is_empty() {
             return Ok(outcome);
         }
-        if request.forward && !self.still_checked(&step).await {
+        if request.forward && !self.still_checked(&step, true).await {
             let why = "the integration check does not cover this base and patch; review and check the change again";
             if !request.dry_run {
                 return Err(Failure::invalid(why));

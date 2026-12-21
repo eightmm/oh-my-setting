@@ -312,8 +312,21 @@ tool's text, `oms_changes` and the change's label all begin with what it holds a
 leaves out ("Parts 1, 3 of 3 (not 2: failed)"). `oms_changes` applies it under the
 group's id, all or nothing as any change; with conflicts it refuses and single parts
 can still be inspected by their run ids. Ask for a command with `verify` to check
-both each part and the exact combined change, in separate sandboxed copies. Parts
-whose check failed or could not run are omitted, as are their dependents. A failed
+both each part and the exact combined change, in separate sandboxed copies.
+
+Git can apply a patch cut between complete file diffs. A new run therefore
+records its base commit, patch byte length and resulting Git tree in
+`patch_identity`. Collection checks a replay against the staged tree. Before a
+patch can enter a batch or seed a dependent copy, the driver checks its owner,
+base and length, replays a private copy and compares the entire tree. It uses
+that same copy for stacking. An older part without that proof cannot be used
+to reconstruct a new stack. The combined diff must reproduce the integrated
+tree even when no test command was requested. The recorded `result_tree`
+protects new unchecked batches from later partial application; checked batches
+retain their stricter commit and workspace guard. These are consistency checks,
+not authentication of the local state directory.
+
+Parts whose check failed or could not run are omitted, as are their dependents. A failed
 or unavailable integration check withholds the combined patch without discarding
 individual changes. Without `verify`, fitting together does not mean tests passed.
 Cancel reaches every member and the integration check. A group whose core ended
@@ -331,8 +344,10 @@ holds the repository history lock for each comparison. If it cannot establish
 a match, including a partial selection or an older checked group without those
 identities, the diff stays available for review but the group cannot be applied.
 Review the individual changes and check the new combination again. The core
-never starts a replacement check on its own. Already-applied files, undo and
-unchecked batches keep their usual behavior. Ignored build products are not
+never starts a replacement check on its own. Undo checks the original checkout
+and the full patch against the checked commit before selecting files. It does
+not require the pre-apply workspace or HEAD. If that proof is unavailable, undo
+the recorded application entry instead. Ignored build products are not
 inputs; this does not lock out external editors or check external dependencies.
 
 ## A background command
@@ -710,7 +725,10 @@ survives `/reload`, and a handoff moves an active goal to the new session; a pau
 stopped one stays, for the user to resume or end (the new session says so, and the
 core, which notes it, lets it set no other goal until the user asks in a message of
 their own, also after a reload), and the handoff's brief
-does not count as the user's message. Pi's shell prefix is kept redacted, as runs keep
+does not count as the user's message. The move names the goal the source session had
+when `oms_handoff` was called: one set there since stays, none is moved if there was
+none or it could not be read, and a core too old to check the name refuses the move.
+An older extension names none, so its moves are unchecked. Pi's shell prefix is kept redacted, as runs keep
 commands. It holds the objective, the
 check (a command, or CI) or criteria, one of which it needs, when to give up, the
 limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
