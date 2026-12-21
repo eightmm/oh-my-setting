@@ -358,6 +358,18 @@ fn only_machines_that_may_be_used_are_reached() {
     rig.put("far.fail", "");
     let look = rig.cli(&["machines", "lab"]);
     assert!(out(&look).contains("has git"), "{look:?}");
+    let before = connections(&rig);
+    let probe = rig.json(&["machines", "lab"]);
+    assert_eq!(probe["name"], "lab");
+    assert!(
+        probe["description"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| { line.as_str().is_some_and(|s| s.contains("has git")) }),
+        "{probe}"
+    );
+    assert_eq!(connections(&rig), before + 1);
     assert_eq!(state("lab"), "available");
     assert!(out(&rig.cli(&["machines"])).contains("for benchmark"));
 
