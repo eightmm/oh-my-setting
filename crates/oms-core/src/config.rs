@@ -457,6 +457,9 @@ impl LocalSettings {
             }
             group.sort();
             group.dedup();
+            if group.len() < 2 {
+                return Err(wrong("list at least two distinct servers"));
+            }
             if !group.iter().all(|m| seen.insert(m.clone())) {
                 return Err(wrong("a server is in another group already"));
             }

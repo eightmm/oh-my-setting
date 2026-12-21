@@ -523,7 +523,11 @@ model is still used or refused, never replaced. `subscription-only` is separate 
 `[billing] subscription_only` and does not change it. If the config's `preference`
 is `local-only` or `subscription-only`, a request with a different one is refused.
 
-`local-only` applies to workers, including follow-ups and checks of that run.
+`subscription-only` is per request, not a privacy boundary: repeat it for a new
+verification request or set it as the default. A resume pins the original login
+and model. `local-only` applies to workers, including follow-ups and checks of
+that run. If you switched the Pi account, explicitly name that account and its
+local model; unnamed local-only routing refuses rather than ignoring the switch.
 An external main model has already received your input; use a local main session
 for end-to-end locality. This setting cannot move existing queued or live work. Without a named model it looks only at the CLI's own `pi` login,
 needs `[local] auto = true`, and the [local rules](#models-on-your-computers) apply.

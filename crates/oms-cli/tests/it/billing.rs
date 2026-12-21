@@ -28,17 +28,27 @@ fn looking_around_never_calls_a_model() {
 #[test]
 fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     let rig = Rig::new();
-    rig.config("[providers.pi]\nown_hosts = [\"gpu-box\"]\n");
+    rig.config(
+        "[providers.pi]\nown_hosts = [\"gpu-box\"]\n[accounts.pi-work]\nprovider = \"pi\"\n",
+    );
     rig.put(
         "pi.models",
         &json!({"id":"1","data":{"models":[
             {"provider":"lab","id":"m","baseUrl":"http://gpu-box:8000/v1","contextWindow":32768},
+            {"provider":"lab","id":"m","baseUrl":"http://gpu-box:8001/v1","contextWindow":32768},
             {"provider":"loop","id":"m","baseUrl":"http://127.0.0.1:1/v1","contextWindow":32768}
         ]}})
         .to_string(),
     );
     let mut c = rig.serve();
     let mut req = json!({"action":"ask","task":"private","cwd":rig.repo,"requirements":{"preference":"local-only"}});
+    let mut switched = req.clone();
+    switched["accounts"] = json!(["pi-work"]);
+    let err = c.call("agent.run", switched).unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap().contains("pi-work"),
+        "{err}"
+    );
     for provider in ["codex", "claude", "agy"] {
         req["provider"] = json!(provider);
         assert!(c.call("agent.run", req.clone()).is_err());
@@ -1300,6 +1310,7 @@ fn servers_in_one_group_share_its_places() {
         r#"[["http://localhost:1", "localhost:2"]]"#,
         r#"[["me:hunter2@localhost:1", "localhost:2"]]"#,
         r#"[["localhost:1", "localhost:2"], ["127.0.0.1:1", "localhost:3"]]"#,
+        r#"[["localhost:1", "127.0.0.1:1"]]"#,
     ] {
         rig.config(&config(groups));
         let out = rig.cli(&["status"]);

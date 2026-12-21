@@ -59,8 +59,11 @@ const LOCAL_LOGIN: &str = "pi";
 /// Pi selector cannot safely be disambiguated by removing it from the list.
 fn restrict_to_host(statuses: &mut [Status]) -> Result<()> {
     for s in statuses {
-        let mut ids = std::collections::HashSet::new();
-        if s.models.iter().any(|m| !ids.insert(&m.id)) {
+        let mut ids = std::collections::HashMap::new();
+        for m in &s.models {
+            *ids.entry(&m.id).or_insert(0usize) += 1;
+        }
+        if s.models.iter().any(|m| m.on_this_host() && ids[&m.id] > 1) {
             return Err(Failure::invalid("local-only: ambiguous Pi model ID"));
         }
         s.models.retain(ModelInfo::on_this_host);
@@ -779,6 +782,12 @@ impl Manager {
         let ids: &[String] = match &req.provider {
             Some(id) => std::slice::from_ref(id),
             None if only => {
+                let account = self.switched(LOCAL_LOGIN, &req.accounts)?;
+                if account != LOCAL_LOGIN {
+                    return Err(Failure::invalid(format!(
+                        "local-only: name the switched Pi account `{account}` and its local model explicitly"
+                    )));
+                }
                 if !self.cfg.local.auto {
                     return Err(Failure::invalid(
                         "local-only with local.auto=false needs a named local model",
