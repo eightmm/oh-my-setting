@@ -947,6 +947,12 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     c.call("goal.update", clear).unwrap();
     let refused = c.call("goal.update", claim).unwrap_err();
     assert!(message(refused).contains("only an active goal takes ticks"));
+    // A handoff names the goal it saw: one set in its place since stays.
+    let stale = json!({"session": "s1", "op": "move", "to": "s2", "goal_id": "replaced"});
+    let refused = c.call("goal.update", stale).unwrap_err();
+    assert!(message(refused).contains("goal changed since the handoff"));
+    assert_eq!(get(&mut c, "s2"), Value::Null);
+    let seen = get(&mut c, "s1")["id"].clone();
     // No crash window with two active owners: move the file itself. Holding
     // the old descriptor excludes an inode reused after unlink.
     use std::os::unix::fs::MetadataExt;
@@ -958,7 +964,7 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let source = fs::File::open(path("s1")).unwrap();
     c.call(
         "goal.update",
-        json!({"session": "s1", "op": "move", "to": "s2"}),
+        json!({"session": "s1", "op": "move", "to": "s2", "goal_id": seen}),
     )
     .unwrap();
     assert_eq!(get(&mut c, "s1"), Value::Null);

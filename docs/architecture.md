@@ -723,7 +723,10 @@ survives `/reload`, and a handoff moves an active goal to the new session; a pau
 stopped one stays, for the user to resume or end (the new session says so, and the
 core, which notes it, lets it set no other goal until the user asks in a message of
 their own, also after a reload), and the handoff's brief
-does not count as the user's message. Pi's shell prefix is kept redacted, as runs keep
+does not count as the user's message. The move names the goal the source session had
+when `oms_handoff` was called: one set there since stays, none is moved if there was
+none or it could not be read, and a core too old to check the name refuses the move.
+An older extension names none, so its moves are unchecked. Pi's shell prefix is kept redacted, as runs keep
 commands. It holds the objective, the
 check (a command, or CI) or criteria, one of which it needs, when to give up, the
 limits (turns, default 20 and at most 50; tokens; hours; agents at once, which

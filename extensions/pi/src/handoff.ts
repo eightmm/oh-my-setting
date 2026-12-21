@@ -37,8 +37,8 @@ interface Handed {
 	model: Pick<Model, "provider" | "id">;
 	thinking: ExtensionContext["thinkingLevel"];
 	runs: string[];
-	/** The session it came from. */
-	from: string;
+	/** The session it came from, and the goal that session had when the handoff began. */
+	from: { session: string; goal?: string };
 	expected?: string;
 	finish?: () => Promise<void>;
 }
@@ -83,7 +83,7 @@ function pick({ model: current, modelRegistry }: ExtensionContext, wanted: strin
 
 export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 	const { core, background } = host;
-	let pending: { brief: string; model: Model; here: string; leaf: string | null } | undefined;
+	let pending: { brief: string; model: Model; here: string; leaf: string | null; goal?: string } | undefined;
 	let receive: ((prompt?: string, model?: Model) => Promise<void>) | undefined;
 	let landing = false;
 	/** The turn has ended, so the command may take the brief. */
@@ -135,6 +135,17 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			const here = ctx.sessionManager.getSessionId();
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;
 			const current = host.sessionGuard(here, signal);
+			// Capture the source before waiting on model policy or the session switch.
+			let goal: string | undefined;
+			if (params.fresh !== false) {
+				try {
+					goal = (await core.call("goal.get", { session: here })).goal?.id;
+				} catch (error) {
+					current();
+					ctx.ui.notify(`The goal cannot be read, so it stays in this session: ${format.clean((error as Error).message)}`, "warning");
+				}
+				current();
+			}
 			const wanted = params.model?.trim();
 			const model = wanted ? pick(ctx, wanted, await core.policy()) : ctx.model;
 			current();
@@ -159,7 +170,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			].join("\n\n");
 			// From here on results wait for the new session; the old one would lose them.
 			host.hold();
-			pending = { brief, model, here, leaf };
+			pending = { brief, model, here, leaf, goal };
 			settledOnce = spoke = false;
 			return {
 				content: [{ type: "text", text: `The new session with ${name(model)} starts when this turn ends. Stop here.` }],
@@ -213,7 +224,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 		async go(ctx: ExtensionCommandContext): Promise<void> {
 			if (!pending) return ctx.ui.notify("Ask for it in your own words, such as: continue this in a new session.", "info");
 			if (!settledOnce) return ctx.ui.notify("The handoff starts when this turn has ended.", "info");
-			const { brief, model, here, leaf } = pending;
+			const { brief, model, here, leaf, goal } = pending;
 			pending = undefined;
 			const current = host.sessionGuard(here);
 			try {
@@ -237,7 +248,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 					file ? `Earlier session, only if something is missing: ${file}` : "The earlier session was not saved.",
 				].join("\n");
 				const same = ctx.model && name(ctx.model) === name(model);
-				const handed: Handed = { model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id), from: here };
+				const handed: Handed = { model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id), from: { session: here, goal } };
 				shelf[HANDED] = handed;
 				const { cancelled } = await ctx.newSession({
 					...(file ? { parentSession: file } : {}),
@@ -273,7 +284,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 		},
 
 		/** Pi confirms the actual destination model in withSession, after session_start. */
-		async arrive(ctx: ExtensionContext, loadGoal: (from?: string) => Promise<void>): Promise<boolean> {
+		async arrive(ctx: ExtensionContext, loadGoal: (from?: Handed["from"]) => Promise<void>): Promise<boolean> {
 			const handed = shelf[HANDED];
 			delete shelf[HANDED];
 			if (!handed) return false;

@@ -469,7 +469,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		},
 
 		/** Loads this session's goal, taking it over from the session a handoff came from. */
-		async arrive(ctx: ExtensionContext, from: string | undefined, reload = false): Promise<void> {
+		async arrive(ctx: ExtensionContext, from: { session: string; goal?: string } | undefined, reload = false): Promise<void> {
 			context = ctx;
 			handed = from !== undefined;
 			unreadable = undefined;
@@ -478,12 +478,16 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			if (ctx.mode !== "tui" && !core.started && !from) return;
 			try {
 				// A paused or stopped goal stays where it is, the user's to resume or end.
-				if (from) {
-					await core.call("goal.update", { session: from, op: "move", to: session() }).catch((error: Error) => {
-						// The core keeps the new session from setting another until the user asks.
-						if (/unsettled goal check/.test(error.message)) return ctx.ui.notify(`${format.clean(error.message)}. Use /resume to go back.`, "warning");
-						if (!/stays until the user/.test(error.message)) return;
-						ctx.ui.notify("The paused goal stays in the earlier session; /resume goes back to it, where the Agent Hub resumes or ends it.", "info");
+				if (from?.goal) {
+					await core.call("goal.update", { session: from.session, op: "move", to: session(), goal_id: from.goal }).catch((error: Error) => {
+						// Don't replay a move on an ambiguous reply, or retry without the
+						// goal ID against an older core. Read the destination below.
+						if (/stays until the user/.test(error.message)) {
+							return ctx.ui.notify("The paused goal stays in the earlier session; /resume goes back to it, where the Agent Hub resumes or ends it.", "info");
+						}
+						if (!/this session has no goal/.test(error.message)) {
+							ctx.ui.notify(`Goal handoff: ${format.clean(error.message)}. Use /resume to go back.`, "warning");
+						}
 					});
 				}
 				// Without a handoff the goal stays where it was set; the user hears where it is.

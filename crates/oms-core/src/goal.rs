@@ -242,8 +242,9 @@ pub enum Op {
         #[serde(default)]
         asked: bool,
     },
-    /// A handoff: the goal goes on in the session `to`.
-    Move { to: String },
+    /// A handoff: the goal goes on in the session `to`. `goal_id` is the one the
+    /// client saw before it began; older clients omit it.
+    Move { to: String, goal_id: Option<String> },
     /// Progress in the model's words, and or a criterion, counted from 1, ticked
     /// with evidence; `run`, the id of a run of its command, verifies it.
     Update {
@@ -900,7 +901,7 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
             }
             None
         }
-        Op::Move { to } => {
+        Op::Move { to, goal_id } => {
             let goal = found?.ok_or_else(none)?;
             if matches!(goal.state, State::Paused | State::Stopped) {
                 // So that the session it was handed to knows, also after a reload.
@@ -914,6 +915,11 @@ fn apply(manager: &Manager, request: Request, seen: Seen) -> Result<(Option<Goal
                 return Err(Failure::invalid(format!(
                     "unsettled goal check {id} stays in the earlier session; settle it there before handing off"
                 )));
+            }
+            if outdated(&goal, goal_id.as_deref(), None) {
+                return Err(Failure::invalid(
+                    "the goal changed since the handoff began; it stays in the earlier session",
+                ));
             }
             if get(manager, &to)?.is_some() {
                 return Err(Failure::invalid(format!("session {to} has a goal already")));
