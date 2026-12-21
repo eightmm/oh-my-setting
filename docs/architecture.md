@@ -312,8 +312,21 @@ tool's text, `oms_changes` and the change's label all begin with what it holds a
 leaves out ("Parts 1, 3 of 3 (not 2: failed)"). `oms_changes` applies it under the
 group's id, all or nothing as any change; with conflicts it refuses and single parts
 can still be inspected by their run ids. Ask for a command with `verify` to check
-both each part and the exact combined change, in separate sandboxed copies. Parts
-whose check failed or could not run are omitted, as are their dependents. A failed
+both each part and the exact combined change, in separate sandboxed copies.
+
+Git can apply a patch cut between complete file diffs. A new run therefore
+records its base commit, patch byte length and resulting Git tree in
+`patch_identity`. Collection checks a replay against the staged tree. Before a
+patch can enter a batch or seed a dependent copy, the driver checks its owner,
+base and length, replays a private copy and compares the entire tree. It uses
+that same copy for stacking. An older part without that proof cannot be used
+to reconstruct a new stack. The combined diff must reproduce the integrated
+tree even when no test command was requested. The recorded `result_tree`
+protects new unchecked batches from later partial application; checked batches
+retain their stricter commit and workspace guard. These are consistency checks,
+not authentication of the local state directory.
+
+Parts whose check failed or could not run are omitted, as are their dependents. A failed
 or unavailable integration check withholds the combined patch without discarding
 individual changes. Without `verify`, fitting together does not mean tests passed.
 Cancel reaches every member and the integration check. A group whose core ended

@@ -468,6 +468,9 @@ pub struct RunRecord {
     pub changed_files: Vec<String>,
     /// Path of the patch a write run produced; nothing is applied for the caller.
     pub patch: Option<String>,
+    /// The complete tree collected before running any verification command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_identity: Option<crate::workspace::PatchIdentity>,
     /// The repository the patch applies to.
     #[serde(default)]
     pub root: Option<String>,
@@ -557,6 +560,7 @@ impl RunRecord {
             tools: 0,
             changed_files: vec![],
             patch: None,
+            patch_identity: None,
             root: None,
             left_out: vec![],
             kept: None,

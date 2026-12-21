@@ -2307,7 +2307,17 @@ impl Manager {
             ))
         });
         match stacked? {
-            (files, misfits) if misfits.iter().all(Option::is_none) => Ok(Some(files)),
+            (files, misfits) if misfits.iter().all(Option::is_none) => {
+                if let Some(expected) = author.patch_identity
+                    && (expected.base != base.commit
+                        || expected.tree != workspace::tree(&repo, &files.commit).await?)
+                {
+                    return Err(Failure::invalid(
+                        "the worker patch no longer matches its recorded change",
+                    ));
+                }
+                Ok(Some(files))
+            }
             (_, misfits) => Err(Failure::invalid(format!(
                 "the patch of run {of} does not fit the files it started from: {}",
                 misfits.into_iter().flatten().collect::<Vec<_>>().join("; ")
@@ -2569,6 +2579,7 @@ impl Manager {
             )
         })?;
         run.changed_files = change.files;
+        run.patch_identity = change.identity;
         if !run.changed_files.is_empty() {
             run.patch = Some(patch.display().to_string());
         }
@@ -2651,6 +2662,7 @@ impl Manager {
         let found = self.update(&run.id, |live| {
             live.changed_files = run.changed_files.clone();
             live.patch = run.patch.clone();
+            live.patch_identity.clone_from(&run.patch_identity);
             live.left_out = run.left_out.clone();
             live.kept = run.kept.clone();
         });
@@ -2723,9 +2735,17 @@ impl Manager {
             let text = format!("run {id} has no patch; it is {:?}", run.status);
             return Err(Failure::invalid(text.to_lowercase()));
         };
-        history
+        let step = history
             .patched(history::label(&run.task), &base, Path::new(patch))
-            .await
+            .await?;
+        if let Some(expected) = run.patch_identity
+            && (expected.base != base || expected.tree != step.after)
+        {
+            return Err(Failure::invalid(
+                "the worker patch no longer matches its recorded change",
+            ));
+        }
+        Ok(step)
     }
 
     pub async fn show_change(&self, ask: &history::Request) -> Result<history::Shown> {

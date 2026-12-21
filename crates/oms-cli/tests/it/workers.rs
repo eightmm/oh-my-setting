@@ -2558,6 +2558,20 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
     let tried = c.call("history.undo", third).unwrap();
     assert!(tried["conflicts"].to_string().contains("x/one"), "{tried}");
     let id = &done["group"]["id"];
+    // A prefix ending between files is a valid patch, but it isn't the batch.
+    let patch = Path::new(combined["patch"].as_str().unwrap());
+    let saved = fs::read_to_string(patch).unwrap();
+    fs::write(patch, &saved[..saved.rfind("diff --git ").unwrap()]).unwrap();
+    let partial = c.call(
+        "history.undo",
+        json!({"id": id, "forward": true, "cwd": rig.repo}),
+    );
+    assert!(
+        partial.is_err(),
+        "applied a truncated combined patch: {partial:?}"
+    );
+    assert_eq!(rig.git(&["status", "--porcelain"]), before);
+    fs::write(patch, saved).unwrap();
     let applied = c.call(
         "history.undo",
         json!({"id": id, "forward": true, "cwd": rig.repo}),
@@ -2566,6 +2580,62 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
     for name in ["x/one", "y", "z"] {
         assert!(rig.repo.join(name).is_file(), "{name}");
     }
+}
+
+#[test]
+fn a_replaced_member_patch_cannot_enter_the_stack() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request = json!({"action":"delegate", "task":"FAKE=put", "cwd":rig.repo});
+    let tasks = json!([{"task":"PUT=one PUT=two"},{"task":"FAKE=gate"},
+        {"task":"PUT=child", "after":[1,2]}, {"task":"PUT=other"}]);
+    let started = c
+        .call("agent.batch", json!({"request":request, "tasks":tasks}))
+        .unwrap();
+    let id = &started["group"]["id"];
+    eventually("first patch collected", || {
+        c.call("agent.group", json!({"id":id})).unwrap()["group"]["parts"][0]["state"]
+            == "succeeded"
+    });
+    let seen = c.call("agent.group", json!({"id":id})).unwrap();
+    let patch = Path::new(seen["runs"][0]["patch"].as_str().unwrap());
+    let original = fs::read_to_string(patch).unwrap();
+    // Still applies, even the byte count is unchanged.
+    let changed = original.replace("two", "bad");
+    assert_ne!(original, changed);
+    fs::write(patch, changed).unwrap();
+    rig.put("open", "");
+    let done = c
+        .call("agent.group", json!({"id":id, "wait":true}))
+        .unwrap();
+    let g = &done["group"];
+    assert_eq!(g["parts"][2]["state"], "blocked", "{}", g["combined"]);
+    assert_eq!(g["parts"][2]["runs"], json!([]));
+    assert_eq!(g["combined"]["parts"], json!(["4"]));
+    assert!(
+        g["combined"]["omitted"][0]["why"]
+            .as_str()
+            .unwrap()
+            .contains("patch")
+    );
+    let kept = fs::read_to_string(g["combined"]["patch"].as_str().unwrap()).unwrap();
+    assert!(kept.contains("other") && !kept.contains("bad"));
+
+    // Neither asking for the part alone nor verifying its files should
+    // circumvent the same check. No verifier sees a different patch.
+    let member = &g["parts"][0]["runs"][0];
+    let apply = json!({"id":member, "forward":true, "cwd":rig.repo});
+    let refused = c.call("history.undo", apply).unwrap_err();
+    assert!(refused.to_string().contains("recorded change"), "{refused}");
+    assert!(!rig.repo.join("one").exists() && !rig.repo.join("bad").exists());
+    let before = rig.model_calls();
+    let check = c.finish("verify files", json!({"action":"verify", "of":member}));
+    assert_eq!(check["status"], "failed", "{check}");
+    assert!(
+        check["error"].to_string().contains("recorded change"),
+        "{check}"
+    );
+    assert_eq!(rig.model_calls(), before);
 }
 
 #[test]

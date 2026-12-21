@@ -153,7 +153,7 @@ pub struct Step {
     pub label: String,
     pub(crate) check: Integration,
     before: String,
-    after: String,
+    pub(crate) after: String,
     by_tool: HashSet<String>,
     left_out: Vec<String>,
 }
@@ -245,7 +245,7 @@ struct Job {
 type Blob = (String, String);
 
 /// A file or directory to work with, removed when no longer needed.
-struct Temp(PathBuf);
+pub(crate) struct Temp(pub(crate) PathBuf);
 
 /// Unique among the cores that run at the same time.
 fn serial() -> String {
@@ -255,7 +255,7 @@ fn serial() -> String {
 }
 
 impl Temp {
-    fn new(dir: &Path) -> Self {
+    pub(crate) fn new(dir: &Path) -> Self {
         Self(dir.join(format!("tmp-{}", serial())))
     }
 }
