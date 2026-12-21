@@ -174,7 +174,7 @@ follow-up that waits for the run (`queued_followup`).
   functions, which a worker's shell would run first. `oms doctor` lists what was kept back.
 - `subscription` runs. `metered` and `unknown` are refused, in fallback too.
   `local`, a model on a computer of yours that Pi reaches, runs when it is named,
-  and for light work also unnamed ([models on your computers](#models-on-your-computers)).
+  and for eligible work also unnamed ([models on your computers](#models-on-your-computers)).
 - A plan login and its remaining quota are separate questions, and so are
   credits. Status shows each one, or says that it is not known.
 
@@ -195,7 +195,7 @@ call. Percentages in the pane and in status are the share *left* ("8% left · we
 | claude | `claude -p` control request `get_usage` | `rate_limits.limits[]` (`kind`, `percent_precise`, `resets_at`, model `scope`, `is_active`), `locked_reason`, `extra_usage.is_enabled`, `credits_can_pay`, `spend_limit_reached` | `weekly`, `5h`, and `<model>-weekly` for a limit of one model; one that is not active is left out only while extra usage cannot pay (off, or at its spend limit, which also adds the note "extra usage spend limit reached: credits can't pay"); extra usage on → refuse from 98%; a locked plan is a refusal | |
 | agy | `agy usage --json` | groups of models, each with buckets (`remaining_fraction`, `reset_time`) | `gemini-weekly`, `3p-5h` …, each for its own group of models; the pane shows the remaining share and reset for Gemini and Claude/GPT on separate rows | the group descriptions |
 | kiro | `kiro-cli chat --no-interactive /usage` (text) | `resets on DATE \| PLAN` and `Credits (X of N covered in plan), P%` | one `monthly` window of P% used; credits beyond the plan unknown → refuse from 98% | — |
-| pi | — | Pi reads no plan limits | "Pi reports no limits"; its routes run only when named, a local one also for light work | — |
+| pi | — | Pi reads no plan limits | "Pi reports no limits"; its routes run only when named, eligible local ones also unnamed | — |
 
 A reading that fails says why in the provider's notes, such as Codex's own `failed to
 fetch codex rate limits`; how long the last good one stands in is under
@@ -419,13 +419,14 @@ be observed:
 5. only when all those rules tie (and no `task_kind`, `quality-first` or
    `latency-first` applies, see [below](#routing-preferences-and-requirements)),
    compare outcomes for that exact login, model,
-   action and read/write mode over the last 28 days. Every tied candidate needs
-   eight distinct completed runs with a clear verdict or a patch applied in OMS.
+   action and read/write mode over the last 28 days. Only candidates with eight
+   distinct successful runs with a clear verdict or an otherwise unjudged patch
+   applied in OMS exchange positions. Unscored entries keep their places here.
    For this comparison, an effort suffix on a Gemini or versioned Claude slug
    does not change the model. Dotted and dashed Claude versions and their date
    stamps follow the served-model check. Provider-qualified names stay distinct.
-   At least 75% accepted ranks before 50–74%, then below 50%. With insufficient
-   evidence this step leaves the order alone. These thresholds are conservative
+   The smoothed adoption estimate below ranks 75% or more before 50–74%,
+   then below 50%. These thresholds are conservative
    defaults, not a measured prediction of quality.
 6. For non-`deep` work, among otherwise tied subscription accounts within the
    fallback budget, move those with at least **20 percentage points more left**
@@ -519,7 +520,7 @@ travel with the run through fallbacks and group parts. Unknown fields are refuse
 
 | Preference | Effect |
 |---|---|
-| `balanced` | the default order; local models for light work |
+| `balanced` | the default order; experienced local models can also take heavier work |
 | `prefer-local` (alias `conserve-subscription`) | an eligible local model ranks first; plans remain fallbacks. Includes `own_hosts` |
 | `local-only` | only models at a loopback endpoint on **this computer**, not `own_hosts`; otherwise the run is refused |
 | `subscription-only` | only subscription models; no local, metered or unknown ones |
@@ -546,10 +547,14 @@ when a Pi login lists the same model ID twice. It restricts the endpoint OMS cal
 it cannot tell whether a server or tunnel there forwards requests elsewhere.
 
 **History.** With a `task_kind`, `quality-first` or `latency-first`, automatic
-choices are reordered only if **every** one has at least 8 judged or applied
-results in the last 28 days for this action and read/write mode, and for that
-`task_kind` when given. Otherwise history changes nothing (the rule 5 tie-break
-is not used either). Here `partially_accepted` counts as not accepted. A route
+choices are compared independently using the same minimum of 8 adoption
+outcomes per route in 28 days. A category query first looks for exact matches,
+then related labels (ignoring case, `-` and `_`, and grouping `debugging` and
+`fixbug` with `bugfix`). Broader action/mode results remain visible but cannot
+rank a route for a specific category. Partial acceptance is counted separately,
+not as a rejection. The estimate is `(accepted + 2) / (judged + 4)`, rounded to
+a percent, or unknown without judgments. The sample weight `judged / (judged + 4)`
+is not the probability of a correct answer. A route
 with at least 8 check results and fewer than half passing moves down; then come
 the 75% and 50% adoption bands, then, for `latency-first`, median time from request
 to successful completion including queueing, excluding failed and cancelled runs.
@@ -628,13 +633,16 @@ these hold:
   no user name, password, query or fragment.
 - a run on it has succeeded before (`last_verified_at`) with the same endpoint,
   model ID, Pi version, context window and effort settings. Name it once to
-  start and again after a change or when only older, unfingerprinted records
-  exist. A server replacing weights behind identical metadata is not detectable.
+  start or after a change. For loopback only, a `fast` read-only `ask` with
+  `prefer-local` or `local-only` can instead try a new model without required
+  tools (task ≤4,096 bytes, declared input ≤4,096 tokens). Discovery itself
+  never sends a test prompt. Success does not establish tool use or quality.
+  Replacing weights behind identical metadata is not detectable.
 - the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless
   it asks for `deep`, or a subtask or write run of the `fast` profile. Other work
-  (`deep`, verification, larger reviews) goes unnamed to a local model only with
-  `prefer-local`, `local-only`, `quality-first`, `latency-first` or a `task_kind`,
-  and only with tool use on it in the last 28 days. A write run also needs a patch
+  (`deep`, verification, larger reviews, non-fast delegates or writes) can also
+  go unnamed to a local model under `balanced`, but only with tool use on it
+  in the last 28 days. A write run also needs a patch
   with a passing check, a review an earlier review with tools, and a verification
   an earlier verification with tools, in the same period. Follow-ups never do.
 - the task and diff, at about 4 characters a token, take at most half of its
