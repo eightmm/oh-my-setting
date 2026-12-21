@@ -125,6 +125,14 @@ run("independent answers come back labelled, with where they differ and no vote"
 	await assert.rejects(r.tool("oms_team", { action: "batch", accounts: ["codex"], base: "main", parts: [{ task: "y" }, { task: "z" }] }), /batch takes no accounts, base/);
 });
 
+run("independent without accounts returns two automatically routed answers", async (r) => {
+	const text = body(await r.tool("oms_team", { action: "independent", task: "is it right?" }));
+	assert.match(text, /independent · 2 answers · done/);
+	const providers = [...text.matchAll(/^Answer of (\S+)/gm)].map((m) => m[1]);
+	assert.equal(new Set(providers).size, 2, text);
+	assert.equal(r.calls().length, 2);
+});
+
 run("a background batch arrives as one message and its parts go in together, naming any left out", async (r) => {
 	const crash = ["codex", "claude", "agy", "kiro", "pi"].map((p) => `FAKE=crash@${p}`).join(" ");
 	const parts = [{ task: "PUT=x" }, { task: crash }, { task: "PUT=y", scope: ["y"] }];

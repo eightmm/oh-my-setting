@@ -501,6 +501,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 				});
 				if (!plan.routes) throw new Error("Update the core to preview routes.");
 				const lines = plan.refusal ? [plan.refusal] : format.why(plan.candidates).slice(0, 12);
+				if (plan.parallel_peers?.length) lines.unshift(`Parallel workers spread across free places: ${plan.parallel_peers.join(", ")}.`);
 				for (const c of plan.routes.slice(offset, offset + 16)) {
 					lines.push(model ? JSON.stringify(c) : `${c.rank ?? "-"} ${c.provider} ${c.model} ${c.billing} ${c.excluded ?? [c.effort, c.route_id].filter(Boolean).join(" ")}`);
 				}

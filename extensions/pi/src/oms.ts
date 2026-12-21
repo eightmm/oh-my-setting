@@ -506,6 +506,9 @@ export default function oms(pi: ExtensionAPI): void {
 		description:
 			"Coding workers for substantial tasks. Give paths and constraints; check claims. review: changes since base or uncommitted. " +
 			"write: isolated patch for oms_changes. background: notified, never poll. cancel also stops jobs.",
+		promptGuidelines: [
+			"Skip trivial delegation. For parallel oms_agents work, omit provider to spread across eligible peers unless pinned. oms_team independent can pick two CLIs automatically.",
+		],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
@@ -607,7 +610,7 @@ export default function oms(pi: ExtensionAPI): void {
 		label: "OMS team",
 		description:
 			"Several agents at once, for the occasional hard case; one oms_agents run is the default. " +
-			"independent: the same question to 2-5 accounts from oms_status, each alone (review: their review of the diff). " +
+			"independent: the same question to each alone; omit accounts to auto-select two distinct providers, or name 2-5 (review: their review of the diff). " +
 			"The result labels each answer by account and model, says which answers share a model, and lists where their findings differ by place; it never votes. " +
 			"batch: a large change split into parts that write in parallel, each in its own copy; how many run at once follows free places and limits. " +
 			"A part that fails for a reason outside its task runs once more. Patches that fit together become one patch for oms_changes, naming any part left out; conflicts are named and nothing is applied. " +
@@ -615,7 +618,7 @@ export default function oms(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			action: choice(teamActions),
 			task: Type.Optional(Type.String({ description: "independent: the question. batch: the whole change, which every part sees" })),
-			accounts: Type.Optional(Type.Array(Type.String(), { description: "independent: 2-5 accounts" })),
+			accounts: Type.Optional(Type.Array(Type.String(), { description: "independent: omit to auto-select two distinct providers, or name 2-5 accounts" })),
 			review: Type.Optional(Type.Boolean({ description: "independent: review the uncommitted diff, or changes since base" })),
 			base: Type.Optional(Type.String({ description: "review: commit, branch or A..B" })),
 			parts: Type.Optional(
